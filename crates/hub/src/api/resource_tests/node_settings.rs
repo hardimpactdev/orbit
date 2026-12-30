@@ -973,8 +973,8 @@ async fn strict_node(state: &TestState, name: &str, address: &str) {
 type Answers = fn(i64, &str, &str) -> Option<Result<Value, orbit_proto::ActionError>>;
 
 /// The answers in the test `N`.
-static ANSWERS: [std::sync::Mutex<Answers>; 4] =
-    [const { std::sync::Mutex::new(|_, _, _| None) }; 4];
+static ANSWERS: [std::sync::Mutex<Answers>; 5] =
+    [const { std::sync::Mutex::new(|_, _, _| None) }; 5];
 
 fn answers<const N: usize>(answers: Answers) {
     *ANSWERS[N].lock().unwrap() = answers;
@@ -1359,6 +1359,104 @@ async fn an_unanswered_worker_keeps_both_listeners_until_it_is_settled(app: Appl
     assert_eq!(named(&state).await, []);
     assert_eq!(listeners(&state), sides(&[APPS, WORKER], &[]));
     assert_eq!(change(Method::DELETE, news).await, "succeeded");
+    assert_eq!(listeners(&state), sides(&[APPS], &[]));
+}
+
+/// Before the first release of a production Instance its worker can go to another node. The former one lost the answer about its
+/// listener. That doubt and its paths are its own, so they go with it, and the next worker takes over none of them.
+#[laravel::test(app = moving_app::<4>)]
+async fn a_worker_that_is_taken_off_leaves_no_listener_in_doubt(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let state = state(&app).await;
+    let [_, shop, news] = Box::pin(reverb_fleet(&state)).await;
+    let now = Utc::now();
+    db::instances::set_production(shop, shop, "main", &"a".repeat(40), now)
+        .await
+        .unwrap();
+    // Nobody answers for the workers of `shop`. Those of `news` keep the source for certain.
+    answers::<4>(|id, side, _| (id == 2 && side == "worker").then(no_answer)?);
+    assert_eq!((shop, news), (2, 3));
+    let request = async |method: Method, uri: String, body: Option<Value>| {
+        let (status, reply) = Box::pin(call(&state, method, &uri, body)).await;
+        Box::pin(refresh(&state)).await;
+        (status, reply)
+    };
+    let place = async |worker: Value| {
+        let body = json!({"worker_node": worker});
+        let uri = format!("/api/v1/instances/{shop}");
+        let (status, reply) = request(Method::PATCH, uri, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    };
+    let mine = vec![(shop, "worker".to_owned())];
+    let doubt = ["source", "target"].map(|node| (node.to_owned(), mine.clone()));
+    let both = sides(&[APPS, WORKER], &[WORKER]);
+    let settled = sides(&[APPS, WORKER], &[]);
+    for next in [json!("other"), Value::Null] {
+        // The answer that the first move waits for is about the worker that got the order, so no other one takes its place then.
+        let agent = state.bus.agent().unwrap();
+        if next != Value::Null {
+            agent.hold_nth_kind(orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT, 3);
+        }
+        let moves = Box::pin(move_reverb(&state));
+        let meanwhile = async {
+            if next != Value::Null {
+                agent.wait_for_held_receipt().await;
+                let uri = format!("/api/v1/instances/{shop}");
+                let body = json!({"worker_node": next});
+                let (status, reply) = Box::pin(call(&state, Method::PATCH, &uri, Some(body))).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+                assert_eq!(reply["error"]["code"], "operation.target_busy", "{reply}");
+                state.bus.release_held();
+            }
+        };
+        let (done, ()) = futures::join!(moves, Box::pin(meanwhile));
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(listeners(&state), both);
+        assert_eq!(named(&state).await, doubt);
+        // The same one again changes nothing about it.
+        place(json!("worker")).await;
+        assert_eq!(listeners(&state), both);
+        assert_eq!(named(&state).await, doubt);
+
+        // `news` still has its workers there, and both keep their web sides.
+        place(next.clone()).await;
+        assert_eq!(listeners(&state), settled, "{next}");
+        assert_eq!(named(&state).await, [], "{next}");
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+        assert_eq!(bound().await, "source source source source", "{next}");
+        if next != Value::Null {
+            // Back to where another move can fail.
+            db::delete_role("target", "websocket").await.unwrap();
+            place(json!("worker")).await;
+            db::websockets::bind(
+                shop,
+                db::websockets::Side::Worker,
+                &db::websockets::Binding::To("source".into()),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let detach = async |id: i64| {
+        let uri = format!("/api/v1/instances/{id}/websocket-apps/chat");
+        let (status, reply) = request(Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    };
+    detach(shop).await;
+    for _start in 0..2 {
+        orbit_hub_core::operations::resume(&state, |_, _| None)
+            .await
+            .unwrap();
+        refresh(&state).await;
+        assert_eq!(listeners(&state), settled);
+        assert_eq!(named(&state).await, []);
+    }
+    // The last one with workers there. Nobody else kept a path for that node.
+    detach(news).await;
+    refresh(&state).await;
     assert_eq!(listeners(&state), sides(&[APPS], &[]));
 }
 

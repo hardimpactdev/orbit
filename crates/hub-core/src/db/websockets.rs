@@ -347,6 +347,14 @@ impl Side {
             Self::Worker => "worker",
         }
     }
+
+    pub(super) fn named(name: &str) -> Result<Self> {
+        let sides = [Self::Web, Self::Worker].into_iter();
+        let mut named = sides.filter(|side| side.as_str() == name);
+        named
+            .next()
+            .ok_or_else(|| laravel::Error::msg("a side of an Instance does not read"))
+    }
 }
 
 /// The listener a container has.

@@ -81,7 +81,8 @@ An attachment writes the Instance's `.env` first and is recorded after that. Whe
 When Reverb moves, each side of an attached Instance gets another listener. If its node does not confirm that, the container may use either one, and closing one of them could cut it off. So the Hub saves the side's paths to both before the order goes out. They belong to that side of that Instance alone.
 
 - **When they are kept.** After every order without a confirmation, also when the Hub restarts, a backup is restored or the way back fails as well. The destination then keeps its Reverb with a `failed` role, and its port stays open to that side. A side whose node confirmed keeps only its own listener.
-- **How they end.** With the next deploy or attachment change that surely gives this side a listener, or with a detach. What is certain about the web side says nothing about the worker. Deleting the Instance ends them too. No time limit does.
+- **How they end.** With the next deploy or attachment change that surely gives this side a listener, or with a detach. What is certain about the web side says nothing about the worker. When you give a production Instance another `worker_node`, or none, before its first release, the former worker's paths end and the next one takes over none of them. Deleting the Instance ends them too. No time limit does.
+- **After a restored backup.** The doubt is as old as the backup. When the side was settled since, both listeners open to it again. When it came up since, the Hub knows nothing of it and [leaves the node's firewall alone](/architecture/node-firewall) until an operator converges the node.
 - **What stays open.** A side can keep a path to a listener it does not use until it is settled. When one Instance is settled, another one on the same node keeps its own paths.
 
 ## Freed addresses

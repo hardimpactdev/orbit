@@ -85,9 +85,9 @@ pub async fn forget_ahead(node: &str) -> Result<()> {
     Ok(())
 }
 
-/// The policy that a node's records alone give it. The paths that running Operations opened come and go with them, so two
-/// numbers with the same one differ in nothing that anybody decided about the node. The path of an unfinished attachment stays, so
-/// it counts as a record.
+/// The policy that a node's records alone give it. The paths that running Operations opened come and go with them, and those of an
+/// unresolved websocket listener with the doubt, so two numbers with the same one differ in nothing that anybody decided about the
+/// node. The path of an unfinished attachment stays, so it counts as a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recorded {
     /// The digest of what every node uses: the operator rules, the transport ports and the Cluster LAN.

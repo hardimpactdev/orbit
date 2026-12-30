@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
-use super::{Encrypted, Result, encrypt, nested_fleets::task_slot_weight, sql, time, ts};
+use super::{
+    Encrypted, Result, encrypt, nested_fleets::task_slot_weight, sql, time, ts, websockets,
+};
 use crate::realtime::{self, Record};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -240,10 +242,19 @@ fn row(r: &Row) -> Result<Instance> {
 }
 
 /// Sets or clears a production Instance's build/worker node, and keeps any pre-release Process records aligned with
-/// `effective_worker_node()`.
+/// `effective_worker_node()`. What is on record about the worker's websocket listener is the former node's, a doubt and the paths
+/// kept for it included. No release serves there, so none of it is the next one's and it goes. The same node keeps it.
 pub async fn set_worker_node(id: i64, worker_node: Option<&str>, now: DateTime<Utc>) -> Result<()> {
     let now = ts(now);
     crate::db::transaction(async |_| {
+        let moves = sql("SELECT worker_node IS NOT (SELECT id FROM nodes WHERE name = ?2) FROM instances WHERE id = ?1")?
+            .bind(id)
+            .bind(worker_node)
+            .scalar::<bool>()
+            .await?;
+        if moves == Some(true) {
+            websockets::bind(id, websockets::Side::Worker, &websockets::Binding::None).await?;
+        }
         sql("UPDATE instances SET worker_node = COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), updated_at = ?3 WHERE id = ?1")?
             .bind(id)
             .bind(worker_node)

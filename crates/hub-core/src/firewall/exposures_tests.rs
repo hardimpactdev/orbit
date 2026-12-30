@@ -1930,6 +1930,24 @@ async fn the_paths_of_an_unresolved_side_go_with_its_doubt(app: Application) {
     operations::resume(&state, |_, _| None).await.unwrap();
     assert_eq!(kept().await, 0);
 
+    // Another worker node: what is in doubt was about the former one. The web side keeps its own.
+    moves(false, true).await;
+    bind(id, Side::Web, &Binding::Unresolved).await.unwrap();
+    let now = Utc::now();
+    db::instances::set_worker_node(id, None, now).await.unwrap();
+    assert_eq!(kept().await, 2, "the node is the same");
+    node("spare", 13, &[]).await;
+    db::instances::set_worker_node(id, Some("spare"), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (kept().await, admits().await),
+        (0, (1, 0)),
+        "the web side's"
+    );
+    assert!(!is_unresolved(id, side).await.unwrap());
+    assert!(is_unresolved(id, Side::Web).await.unwrap());
+
     moves(false, true).await;
     assert_eq!(kept().await, 2);
     let gone = "DELETE FROM instances";

@@ -6714,7 +6714,7 @@
             }
           },
           "409": {
-            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`), `worker_node` cannot be changed once a release is live (`instance.worker_node_locked`), the worker node is being removed (`node.removing`), or the worker node has no active `app-prod` role (`instance.host_unavailable`).",
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`), `worker_node` cannot be changed once a release is live (`instance.worker_node_locked`) or, with a WebSocket app attached, while the `websocket` role moves (`operation.target_busy`), the worker node is being removed (`node.removing`), or the worker node has no active `app-prod` role (`instance.host_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

@@ -268,31 +268,54 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// A restore does not turn the nodes' firewalls back. Notes for each node the higher number that the stopped Hub gave it. The
 /// restored one decides at its start whether it goes on from there or leaves the node to an operator
 /// (`firewall::snapshot::take_up_restored`).
+///
+/// The policy of a number leaves out the paths of websocket listeners in doubt. A doubt that came up since the backup is one that the
+/// restored Hub knows nothing of: it would close a path that a container may use. So such a node gets no note, and an operator decides.
 fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    let has = |schema: &str| {
+    let has = |schema: &str, table: &str, column: &str| {
         tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes', ?1) WHERE name = 'firewall_ahead')",
-            [schema],
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?2, ?1) WHERE name = ?3)",
+            [schema, table, column],
             |row| row.get::<_, bool>(0),
         )
     };
-    if has("live")? && has("main")? {
-        // A policy that is not of the row's own revision says nothing: an earlier release gave that number. Nor does a node
-        // that waits for a rule change, or holds something its Hub never sent it.
-        tx.execute_batch(
-            "UPDATE main.nodes SET firewall_ahead = NULL;
-             UPDATE main.nodes SET firewall_ahead = json_object(
-                 'revision', l.firewall_revision, 'digest', l.firewall_digest,
-                 'exposures', substr(l.firewall_exposures, instr(l.firewall_exposures, ' ') + 1),
-                 'peer_addresses', json(l.firewall_peer_addresses),
-                 'sources', json(CASE WHEN json_extract(l.firewall_sources, '$.revision') = l.firewall_revision
-                     THEN json_extract(l.firewall_sources, '$.addresses') END),
-                 'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
-             FROM live.nodes l
-             WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
-               AND l.firewall_change IS NULL AND l.firewall_conflict = 0
-               AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
-        )?;
+    let numbers = |schema| has(schema, "nodes", "firewall_ahead");
+    let doubts = |schema| has(schema, "instance_unfinished_environments", "side");
+    if !numbers("live")? || !numbers("main")? {
+        return Ok(());
+    }
+    // A policy that is not of the row's own revision says nothing: an earlier release gave that number. Nor does a node
+    // that waits for a rule change, or holds something its Hub never sent it.
+    tx.execute_batch(
+        "UPDATE main.nodes SET firewall_ahead = NULL;
+         UPDATE main.nodes SET firewall_ahead = json_object(
+             'revision', l.firewall_revision, 'digest', l.firewall_digest,
+             'exposures', substr(l.firewall_exposures, instr(l.firewall_exposures, ' ') + 1),
+             'peer_addresses', json(l.firewall_peer_addresses),
+             'sources', json(CASE WHEN json_extract(l.firewall_sources, '$.revision') = l.firewall_revision
+                 THEN json_extract(l.firewall_sources, '$.addresses') END),
+             'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
+         FROM live.nodes l
+         WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
+           AND l.firewall_change IS NULL AND l.firewall_conflict = 0
+           AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
+    )?;
+    if doubts("live")? {
+        let ways = |schema: &str| {
+            format!(
+                "SELECT p.node, p.consumer_node, p.service, p.zone, p.port, p.protocol, p.path
+                 FROM {schema}.firewall_held_paths p
+                 JOIN {schema}.instance_unfinished_environments u ON u.id = p.unfinished_id AND u.side IS NOT NULL"
+            )
+        };
+        let known = match doubts("main")? {
+            true => format!(" EXCEPT {}", ways("main")),
+            false => String::new(),
+        };
+        tx.execute_batch(&format!(
+            "UPDATE main.nodes SET firewall_ahead = NULL WHERE id IN (SELECT node FROM ({}{known}));",
+            ways("live"),
+        ))?;
     }
     Ok(())
 }
@@ -899,38 +922,116 @@ mod tests {
         }
     }
 
-    /// A move of Reverb left the worker of an Instance with a listener that nobody knows, before the backup. That was settled since.
-    /// The restored Hub knows only what the backup says, so both listeners let the worker in again until it is settled once more.
+    /// What happens to the listener of a worker between the backup and the restore.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Listener {
+        /// The backup has it in doubt, and it is settled on the former listener since.
+        Settled,
+        /// The same, and a grant is revoked as well.
+        Revoked,
+        /// It is certain in the backup, and in doubt since.
+        Doubted,
+    }
+
+    /// A move of Reverb left the worker with a listener that nobody knows, before the backup. That was settled since, and the target
+    /// closed. The restored Hub knows only what the backup says, so both listeners let the worker in again until it is settled once
+    /// more, which closes the one alone that it does not use.
     #[tokio::test]
-    async fn a_restore_keeps_both_listeners_of_an_unresolved_side() {
+    async fn a_restore_opens_both_listeners_of_an_unresolved_side_again() {
+        listener_restored(Listener::Settled).await;
+    }
+
+    /// Another policy since the backup is an operator's to decide about. So is a path that the restored Hub knows nothing of, and that
+    /// the worker may use: the node keeps it.
+    #[tokio::test]
+    async fn a_restore_leaves_a_listener_with_another_policy_or_a_later_doubt_as_it_is() {
+        listener_restored(Listener::Revoked).await;
+        listener_restored(Listener::Doubted).await;
+    }
+
+    async fn listener_restored(since: Listener) {
         use orbit_hub_core::db::held_paths;
         use orbit_hub_core::db::websockets::{Binding, Side, bind, doubt_keeping};
-        use orbit_hub_core::firewall::exposures::{Derived, Opening, Records};
+        use orbit_hub_core::firewall::exposures::{Opening, refresh};
+        use orbit_hub_core::firewall::fake;
         use orbit_hub_core::operations::interrupt;
         use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
 
+        const NODES: [&str; 2] = ["old", "next"];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
         let target = dir.path().join("backup");
         let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        // Both nodes keep their firewalls while the Hub stops, restores and starts.
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
-        // What each node offers to whom.
-        let listeners = async |state: &crate::AppState| -> [Derived; 2] {
-            let records = Records::load(state, None).await.unwrap();
-            ["old", "next"].map(|node| records.derive(records.node(node).unwrap()))
-        };
-        let admits = |derived: &[Derived; 2]| -> [Vec<String>; 2] {
-            [0, 1].map(|node| {
-                let exposures = derived[node].exposures.iter();
-                let reverb = exposures.filter(|d| d.exposure.name.starts_with("reverb"));
-                let consumers = reverb.filter_map(|declared| declared.consumers.as_ref());
-                consumers.flat_map(|names| names.keys().cloned()).collect()
+        let held = || NODES.map(|node| agent.firewall(node, |f| f.held.clone()).unwrap());
+        // Whether each node lets the worker in to Reverb, by the snapshot that it applied.
+        let admits = || {
+            held().map(|held| {
+                let mut exposures = held.exposures.iter();
+                exposures.any(|e| {
+                    let orbit_proto::firewall::exposure::Source::Set(set) = &e.source else {
+                        return false;
+                    };
+                    let worker: std::net::IpAddr = [10, 44, 0, 13].into();
+                    e.port.get() == 8443 && held.source_sets[set].contains(&worker)
+                })
             })
         };
+        let reports = async |state: &crate::AppState| {
+            for node in NODES {
+                let now = chrono::Utc::now();
+                let report = fake::report(state, node);
+                let taken = crate::presence::test_report(state, report, now).await;
+                taken.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let settles = async |state: &crate::AppState| {
+            reports(state).await;
+            refresh(state).await;
+            reports(state).await;
+        };
+        let starts = async |state: &crate::AppState| {
+            for node in NODES {
+                fake::announce_strict(state, node).await;
+                let mut known = state.node_states.known_roles(node);
+                let grants = orbit_proto::FIREWALL_GRANTS_CAPABILITY;
+                known.capabilities.push(grants.into());
+                state.node_states.record_known_roles(node, known);
+                let now = chrono::Utc::now();
+                let online = crate::presence::test_come_online(state, node, now).await;
+                online.unwrap();
+            }
+        };
         let side = Side::Worker;
+        // The worker's order to take the listener on `next` gets no answer.
+        let doubts = async |state: &crate::AppState, instance: i64| {
+            let moves = operations::record("old", "proof.moves", serde_json::json!({})).await?;
+            let moved = operations::run_and_wait(state, moves, move |_| async move {
+                let ways = NODES.map(|node| Opening {
+                    node: node.into(),
+                    consumer: Some("worker".into()),
+                    service: "reverb".into(),
+                    zone: Zone::Wireguard,
+                    port: 8443,
+                    protocol: Protocol::Tcp,
+                    path: Path::Host,
+                    at: None,
+                });
+                let next = Binding::To("next".into());
+                let doubted = doubt_keeping(instance, side, &next, &ways).await;
+                doubted.map_err(|e| e.to_string())?;
+                Err("no answer in time".into())
+            });
+            assert_eq!(moved.await?.status, db::Status::Failed);
+            Ok::<_, laravel::Error>(())
+        };
+        let old = Binding::To("old".into());
+
         let app = hub();
-        let (operation, instance, before) = app
+        let (operation, instance) = app
             .scope(async || {
                 let state = app.resolve::<crate::AppState>().await;
                 let now = chrono::Utc::now();
@@ -940,40 +1041,41 @@ mod tests {
                     let at = Some(address.as_str());
                     db::insert_node_with_settings(name, &address, &[], &settings, at, now).await?;
                 }
+                for node in NODES {
+                    db::set_nats_key(node, &format!("synthetic-{node}")).await?;
+                    db::record_seal_key(node, &agent.seal_key(node)).await?;
+                    agent.keep_firewall(node, fake::Node::default());
+                }
                 db::set_role("old", "websocket", "active", now).await?;
                 db::set_role("next", "websocket", "failed", now).await?;
+                let serving = orbit_hub_core::testing::SERVING_NODE;
+                db::access::add_grant("web", serving, now).await?;
                 let active = db::instances::status::ACTIVE;
                 let instance =
                     crate::api::tests::instance_on("web", "shop", "laravel-app", active).await;
                 db::instances::set_worker_node(instance, Some("worker"), now).await?;
-                let (old, next) = (Binding::To("old".into()), Binding::To("next".into()));
                 bind(instance, side, &old).await?;
-                let moves = operations::record("old", "proof.moves", serde_json::json!({})).await?;
-                let moved = operations::run_and_wait(&state, moves, move |_| async move {
-                    let ways = ["old", "next"].map(|node| Opening {
-                        node: node.into(),
-                        consumer: Some("worker".into()),
-                        service: "reverb".into(),
-                        zone: Zone::Wireguard,
-                        port: 8443,
-                        protocol: Protocol::Tcp,
-                        path: Path::Host,
-                        at: None,
-                    });
-                    let doubted = doubt_keeping(instance, side, &next, &ways).await;
-                    doubted.map_err(|e| e.to_string())?;
-                    Err("no answer in time".into())
-                });
-                assert_eq!(moved.await?.status, db::Status::Failed);
-                let before = listeners(&state).await;
-                assert_eq!(admits(&before), [["worker"], ["worker"]]);
-                assert!(before.iter().all(|node| node.unresolved.len() == 1));
+                starts(&state).await;
+                if since != Listener::Doubted {
+                    Box::pin(doubts(&state, instance)).await?;
+                }
+                Box::pin(settles(&state)).await;
+                assert_eq!(admits(), [true, since != Listener::Doubted]);
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
-                bind(instance, side, &old).await?;
-                let settled = listeners(&state).await;
-                assert_eq!(admits(&settled), [vec!["worker".to_owned()], vec![]]);
+                let backup = held()[1].revision;
+                match since {
+                    Listener::Doubted => Box::pin(doubts(&state, instance)).await?,
+                    _ => bind(instance, side, &old).await?,
+                }
+                if since == Listener::Revoked {
+                    db::access::remove_grant("web", serving).await?;
+                }
+                // The nodes applied that before the restore.
+                Box::pin(settles(&state)).await;
+                assert_eq!(admits(), [true, since == Listener::Doubted]);
+                assert!(held()[1].revision > backup);
                 let admission = Admission {
                     commit: FIRST,
                     trigger: Trigger::Rollback,
@@ -982,25 +1084,37 @@ mod tests {
                 };
                 let (op, _) = records::admit("old", admission).await?;
                 laravel::db::default_connection()?.close().await;
-                Ok::<_, laravel::Error>((op.id, instance, before))
+                Ok::<_, laravel::Error>((op.id, instance))
             })
             .await
             .unwrap();
         drop(app);
+        let before = held();
         restore(&path, &target, operation).await.unwrap();
 
         for start in 1..=2 {
             let app = hub();
             app.scope(async || {
                 let state = app.resolve::<crate::AppState>().await;
+                starts(&state).await;
+                // The nodes report before the Hub looked at what they got since.
+                reports(&state).await;
                 interrupt::release_restored(&state).await?;
                 operations::resume(&state).await?;
-                assert_eq!(listeners(&state).await, before, "{start}");
-                if start == 2 {
-                    bind(instance, side, &Binding::To("old".into())).await?;
-                    let settled = listeners(&state).await;
-                    assert_eq!(admits(&settled), [vec!["worker".to_owned()], vec![]]);
-                    assert_eq!(settled[1].unresolved, []);
+                Box::pin(settles(&state)).await;
+                let node = db::get_node("next").await?.unwrap();
+                if since == Listener::Settled {
+                    assert!(!node.firewall.conflict, "{start}");
+                    assert_eq!(admits(), [true, true], "{start}");
+                    assert!(held()[1].revision > before[1].revision);
+                } else {
+                    assert!(node.firewall.conflict, "{since:?} {start}");
+                    assert_eq!(held()[1], before[1], "{since:?} {start}");
+                }
+                if since == Listener::Settled && start == 2 {
+                    bind(instance, side, &old).await?;
+                    Box::pin(settles(&state)).await;
+                    assert_eq!(admits(), [true, false]);
                     assert_eq!(held_paths::list().await?, []);
                 }
                 laravel::db::default_connection()?.close().await;

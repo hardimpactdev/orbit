@@ -24,6 +24,8 @@ pub struct Held {
     pub operation: Uuid,
     /// The Instance whose unfinished environment, or unresolved listener, keeps it. None is a path that ends with `operation`.
     pub unfinished: Option<i64>,
+    /// The side of that Instance whose listener is unresolved. None is the path of an environment, or of `operation` alone.
+    pub side: Option<Side>,
 }
 
 /// The wire name of a zone, protocol or path.
@@ -56,7 +58,7 @@ fn opening(row: &Row) -> Result<Opening> {
 /// Every held path, in the order they were opened.
 pub async fn list() -> Result<Vec<Held>> {
     sql(
-        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
+        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id, u.side
          FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
          LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
          ORDER BY p.id",
@@ -72,6 +74,10 @@ pub async fn list() -> Result<Vec<Held>> {
                 .parse()
                 .map_err(|_| laravel::Error::msg("a held path names no Operation"))?,
             unfinished: r.try_get(8)?,
+            side: r
+                .try_get::<Option<String>>(9)?
+                .map(|side| Side::named(&side))
+                .transpose()?,
         })
     })
     .collect()

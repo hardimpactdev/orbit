@@ -4,8 +4,8 @@
 //!
 //! - [`Records`] is one read of everything the derivation uses. Each kind of record has one function, which names the
 //!   [`Opening`]s of one node: [`web`], [`dns`], [`broker`], [`databases`], [`processes`], [`mailpit`], [`reverb`],
-//!   [`conn_server`], [`extensions`], [`unfinished`] for those of a change that failed on its way, and [`held`] for the paths that
-//!   running Operations opened ([`super::paths`]).
+//!   [`conn_server`], [`extensions`], [`unfinished`] for those of an attachment that failed on its way, [`in_doubt`] for those of a
+//!   side whose listener is unresolved, and [`held`] for the paths that running Operations opened ([`super::paths`]).
 //! - Consumers are nodes. An Instance leaves its node with the node's own address, on WireGuard and on the LAN. One on the
 //!   same node comes over the Instance bridge, which the node's own policy guards.
 //! - Nothing marks the nodes a changed record touches. [`supervise`] derives every node again and compares it with what the
@@ -531,10 +531,13 @@ impl Records {
     /// What `node` offers now.
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {
-        self.derive_from(node, RECORDED.into_iter().chain([unfinished as Kind, held]))
+        let kinds = RECORDED.into_iter();
+        self.derive_from(node, kinds.chain([unfinished as Kind, in_doubt, held]))
     }
 
-    /// What `node` offers without the paths that end with their Operation. That of an unfinished attachment does not.
+    /// What `node` offers without the paths that come and go with what an Operation did, which nobody decided about the node: those
+    /// that end with their Operation, and those of a side whose listener is unresolved, which end when that is certain. That of an
+    /// unfinished attachment counts as a record.
     pub(super) fn derive_recorded(&self, node: &Node) -> Derived {
         self.derive_from(node, RECORDED.into_iter().chain([unfinished as Kind]))
     }
@@ -1658,10 +1661,19 @@ fn held(records: &Records, node: &Node) -> Vec<Entry> {
     })
 }
 
-/// The paths of the changes that failed after they may have written an environment or given a side another listener.
+/// The paths of the attachments that failed after they may have written an environment.
 fn unfinished(records: &Records, node: &Node) -> Vec<Entry> {
     opened(records, node, |held| {
-        held.unfinished.map(Reason::Unfinished)
+        let environment = held.unfinished.filter(|_| held.side.is_none());
+        environment.map(Reason::Unfinished)
+    })
+}
+
+/// The paths of the sides that may have another listener than the one on record.
+fn in_doubt(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        let listener = held.unfinished.filter(|_| held.side.is_some());
+        listener.map(Reason::Unfinished)
     })
 }
 
