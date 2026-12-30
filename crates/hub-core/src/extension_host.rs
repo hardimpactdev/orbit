@@ -1427,6 +1427,14 @@ impl<S: Resources> Host for HubHost<S> {
                     name: p.name,
                     status: p.status,
                     runtime_status: p.runtime_status,
+                    arguments: p
+                        .spec
+                        .get("startup")
+                        .and_then(|startup| startup["command"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|argument| argument.as_str().map(str::to_owned))
+                        .collect(),
                 }))
         })
     }

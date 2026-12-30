@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { request } from "../lib/api";
+import { cadvisorGaps } from "../lib/cadvisor";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { ask, fixture } from "../lib/fixture";
@@ -96,7 +97,9 @@ test(
         expect([http(node, `http://${ip}:19102/healthz`), http(node, "http://127.0.0.1:19102/healthz")]).toEqual(["200", "000"]);
         const groups = [...new Set([...text(node, `http://${ip}:19102/metrics`).matchAll(/[{,]id="([^"]*)"/g)].map((m) => m[1]))];
         expect(groups).toContain("/");
-        expect(groups.length).toBeGreaterThan(1);
+        // cAdvisor sees at least itself in Docker, which the Instances cannot stand in for.
+        const container = new RegExp(`^/(system\\.slice/docker-|docker/)${first.id}(\\.scope)?$`);
+        expect(groups.filter((id) => container.test(id))).toHaveLength(1);
         expect(groups.filter((id) => new RegExp(`^/lxc\\.payload\\.[^/]+_instance-${instance.id}$`).test(id))).toHaveLength(1);
         expect(groups.filter((id) => id !== "/" && !id.startsWith("/lxc.payload.") && !/docker[-/][0-9a-f]{64}(\.scope)?$/.test(id))).toEqual([]);
         refuse([[409, "process.extension_managed", "PATCH", `/processes/${first.process}`, { restart_policy: "always" }]]);
@@ -217,10 +220,10 @@ test(
         const query = (q: string) => ask(w, node, `${prometheus}/api/v1/query?query=${encodeURIComponent(q)}`).data.result as any[];
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
         // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
-        const kept = [...new Set(query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric.id as string))];
-        expect(kept).toContain("/");
-        expect(kept.filter((id) => new RegExp(`^/lxc\\.payload\\.[^/]+_instance-${instance.id}$`).test(id))).toHaveLength(1);
-        expect(kept.filter((id) => !/^\/(lxc\.payload\.[^/]+|(system\.slice\/docker-|docker\/)[0-9a-f]{64}(\.scope)?)?$/.test(id))).toEqual([]);
+        const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);
+        expect(cadvisorGaps(kept, instance.id, cadvisor()!.id)).toEqual([]);
+        expect(query(`container_cpu_usage_seconds_total{node="${node}"}`).length).toBeGreaterThan(1);
+        expect(query(`{job="cadvisor",__orbit_reads_instances!=""}`)).toEqual([]);
         await until("the native cAdvisor to be scraped", 100, () => up().some((t) => t.job === "cadvisor" && t.node === other && t.health === "up"), true);
         expect(query(`container_cpu_usage_seconds_total{node="${other}",id="/"}`)).toHaveLength(1);
 

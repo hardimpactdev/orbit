@@ -19,7 +19,7 @@ Orbit starts Prometheus with a 32-day retention period. This covers the previous
 
 ## Changed settings
 
-When the running Prometheus has other settings than Orbit gives it now, enabling Metrics again on the same node replaces its container and keeps the data volume. Scraping pauses for a moment. Prometheus checks the new configuration first. When the check or the replacement fails, the running one stays and the Operation fails. When the settings match, nothing changes. See [Container metrics](/concepts/metrics#container-metrics) for what Prometheus keeps of cAdvisor.
+When the running Prometheus has other settings than Orbit gives it now, enabling Metrics again on the same node replaces its container and keeps the data volume. Scraping pauses for a moment. Prometheus checks the new configuration first. When the check or the replacement fails, the running one stays and the Operation fails. When the settings match, nothing changes. An `orbit-agent` that has not reported that it can run the check gets no new Prometheus: the Operation fails with `process.startup_check_unsupported`. See [Container metrics](/concepts/metrics#container-metrics) for what Prometheus keeps of cAdvisor.
 
 ## Flow
 

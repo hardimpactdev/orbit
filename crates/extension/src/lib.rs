@@ -23,7 +23,7 @@ pub use orbit_proto::instance::{
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
     ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT, NODE_EXPORTER_PORT,
-    cadvisor_arguments, page_key,
+    cadvisor_arguments, page_key, reads_instances,
 };
 pub mod live;
 mod rotation;

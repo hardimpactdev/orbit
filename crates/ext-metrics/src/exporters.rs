@@ -12,7 +12,7 @@ use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CadvisorConverge, CadvisorReads, DockerProcess,
     DockerRestart, DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host,
     HostInspection, HostLock, HostResult, NATIVE_CADVISOR_PORT, NODE_EXPORTER_PORT, NodeExposure,
-    NodeFacts, Refusal, StartProcess, cadvisor_arguments,
+    NodeFacts, Refusal, StartProcess, cadvisor_arguments, reads_instances,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ const DOCKER_PORT: u16 = 19100;
 const CADVISOR_PORT: u16 = 19102;
 /// The most of a `/metrics` body a probe reads before it hangs up.
 const PROBE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// What only cAdvisor reports. It sorts before all that it measures.
+const CADVISOR_METRIC: &[u8] = b"cadvisor_version_info";
 /// The lock on what Prometheus and the exporters know of each other ([`publishing`]).
 const PUBLISH: &str = "publish";
 
@@ -167,10 +169,7 @@ impl EnableBody {
                 return Err(invalid("A custom port requires host or external mode."));
             }
             (ExporterMode::Docker, None) => DOCKER_PORT,
-            (
-                ExporterMode::Host,
-                Some(DOCKER_PORT | CADDY_METRICS_PORT | CADVISOR_PORT | NATIVE_CADVISOR_PORT),
-            ) => {
+            (ExporterMode::Host, Some(DOCKER_PORT | CADDY_METRICS_PORT | CADVISOR_PORT)) => {
                 return Err(invalid(
                     "That port is reserved for another Metrics listener.",
                 ));
@@ -281,9 +280,9 @@ fn exposed(placement: &Exporters, on: &[Exporter], scraper: Option<&str>) -> Vec
     });
     let host = placement.mode == ExporterMode::Host;
     let caddy = placement.caddy_metrics_port.filter(|_| host);
-    let native = placement.native_cadvisor && host;
+    let native = placement.native_cadvisor_port.filter(|_| host);
     exporters
-        .chain(native.then(|| expose("cadvisor", NATIVE_CADVISOR_PORT, true)))
+        .chain(native.map(|port| expose("cadvisor", port, true)))
         .chain(caddy.map(|port| expose("caddy-metrics", port, false)))
         .collect()
 }
@@ -457,7 +456,7 @@ fn placement(node: &str, address: Ipv4Addr, mode: ExporterMode, port: u16) -> Ex
         port,
         docker_available: false,
         caddy_metrics_port: None,
-        native_cadvisor: false,
+        native_cadvisor_port: None,
     }
 }
 
@@ -467,9 +466,50 @@ fn hosts_instances(facts: &NodeFacts) -> bool {
     facts.platform == "linux" && facts.roles.iter().any(hosts)
 }
 
-/// Where the native cAdvisor of `placement` listens.
-pub(super) fn native_cadvisor(placement: &Exporters) -> SocketAddrV4 {
-    SocketAddrV4::new(placement.address, NATIVE_CADVISOR_PORT)
+/// The port for the native cAdvisor of a node whose `node_exporter` goes to `port`. It stays where it is unless that is in the way. A
+/// `node_exporter` can be on any port, and holds its earlier one until it moves, so a new cAdvisor keeps clear of both.
+fn native_cadvisor_port(existing: Option<&Exporters>, port: u16) -> u16 {
+    let earlier = existing.map(|old| old.port);
+    let taken = |candidate: &u16| *candidate == port || Some(*candidate) == earlier;
+    existing
+        .and_then(|old| old.native_cadvisor_port)
+        .filter(|current| *current != port)
+        .or_else(|| {
+            (NATIVE_CADVISOR_PORT..=NATIVE_CADVISOR_PORT + 2).find(|candidate| !taken(candidate))
+        })
+        .unwrap_or(NATIVE_CADVISOR_PORT)
+}
+
+/// Where Prometheus reads the cAdvisor of `placement`, and whether that one reads what is inside Instances. A native one goes
+/// first, because it serves until the one in Docker does.
+pub(super) async fn cadvisor_target(
+    host: &dyn Host,
+    placement: &Exporters,
+    facts: &NodeFacts,
+) -> HostResult<Option<(SocketAddrV4, CadvisorReads)>> {
+    let in_docker = match placement.mode {
+        ExporterMode::External => return Ok(None),
+        ExporterMode::Docker => true,
+        ExporterMode::Host => {
+            if let Some(address) = placement.native_cadvisor() {
+                return Ok(Some((address, CadvisorReads::Instances)));
+            }
+            placement.docker_available
+        }
+    };
+    let process = host
+        .process(&placement.node, &Exporter::Cadvisor.name(placement))
+        .await?
+        .filter(|process| in_docker && process.runtime_status.as_deref() == Some("running"));
+    // What it was started with counts as much as the roles of the node: a role can fail for a while, and cAdvisor reads on.
+    Ok(process.map(|process| {
+        let reads = if hosts_instances(facts) || reads_instances(&process.arguments) {
+            CadvisorReads::Instances
+        } else {
+            CadvisorReads::Docker
+        };
+        (Exporter::Cadvisor.address(placement.address), reads)
+    }))
 }
 
 /// Whether an exporter that Orbit runs for the enabled `placement` listens on `port`. What the Hub last heard of a container does
@@ -479,9 +519,7 @@ async fn manages(host: &dyn Host, placement: &Exporters, port: u16) -> HostResul
         ExporterMode::External => return Ok(false),
         ExporterMode::Docker if port == DOCKER_PORT => Exporter::Node,
         ExporterMode::Host if port == placement.port => return Ok(true),
-        ExporterMode::Host if port == NATIVE_CADVISOR_PORT => {
-            return Ok(placement.native_cadvisor);
-        }
+        ExporterMode::Host if Some(port) == placement.native_cadvisor_port => return Ok(true),
         ExporterMode::Docker | ExporterMode::Host if port == CADVISOR_PORT => Exporter::Cadvisor,
         ExporterMode::Docker | ExporterMode::Host => {
             return Ok(placement.caddy_metrics_port == Some(port));
@@ -556,7 +594,7 @@ async fn replace(
         next.docker_available = true;
         // The host enrollment had succeeded, so its unit stops, also when only a repeat gets to it.
         next.caddy_metrics_port = (!old.gives_back()).then_some(CADDY_METRICS_PORT);
-        next.native_cadvisor = old.native_cadvisor;
+        next.native_cadvisor_port = old.native_cadvisor_port;
     }
     publish(host, db, next).await?;
     retire(host, db, old, next).await
@@ -659,9 +697,10 @@ async fn bring_back(
         kept.docker_available = next.mode == ExporterMode::Host;
     }
     publish(host, db, &kept).await?;
-    if old.mode == ExporterMode::Host && old.native_cadvisor {
-        host.metrics_cadvisor_converge(&old.node, native_order(old))
-            .await?;
+    if old.mode == ExporterMode::Host
+        && let Some(order) = native_order(old)
+    {
+        host.metrics_cadvisor_converge(&old.node, order).await?;
     }
     if old.mode != ExporterMode::External {
         restart_process(host, db, old, Exporter::Cadvisor).await?;
@@ -705,7 +744,7 @@ async fn install_docker(
 ) -> HostResult<()> {
     finish_switch(host, db, existing.as_mut()).await?;
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
-    selected.native_cadvisor = existing.as_ref().is_some_and(|old| old.native_cadvisor);
+    selected.native_cadvisor_port = existing.as_ref().and_then(|old| old.native_cadvisor_port);
     open(host, db, &selected, &Exporter::ALL).await?;
     if let Some(old) = &existing {
         if old.address != address {
@@ -795,7 +834,7 @@ async fn converge_host(
     let mut selected = placement(node, address, ExporterMode::Host, port);
     if let Some(old) = &existing {
         selected.deployment.clone_from(&old.deployment);
-        selected.native_cadvisor = old.native_cadvisor;
+        selected.native_cadvisor_port = old.native_cadvisor_port;
     }
     let caddy_metrics = if facts.serves_routes {
         listener(scraper(host, db).await?)
@@ -821,11 +860,16 @@ async fn converge_host(
             // One that an earlier switch to Docker left.
             remove_process(host, &selected, Exporter::Node).await?;
         }
-    } else if asked
-        && hosts_instances(facts)
-        && let Some(old) = &mut existing
-    {
-        ensure_native_cadvisor(host, db, &mut selected, old).await?;
+    }
+    if asked && let Some(old) = &mut existing {
+        // Where the order moves node_exporter to, nothing else can listen.
+        let in_the_way = old.native_cadvisor_port == Some(port);
+        if hosts_instances(facts) && (in_the_way || !prepared) {
+            ensure_native_cadvisor(host, db, &mut selected, old).await?;
+        } else if in_the_way {
+            remove_native_cadvisor(host, db, old).await?;
+            selected.native_cadvisor_port = None;
+        }
     }
     if let Some(old) = &existing
         && old.mode != ExporterMode::Host
@@ -847,7 +891,7 @@ async fn converge_host(
         if let Some(old) = existing.as_ref().filter(|old| !old.gives_back()) {
             // Its disable may not have got to the node. What is left of that enrollment is no unit that somebody else runs.
             uninstall(host, old).await?;
-            selected.native_cadvisor = false;
+            selected.native_cadvisor_port = None;
         }
         let begun = Exporters {
             enabled: false,
@@ -958,11 +1002,13 @@ async fn converge_host(
     Ok(())
 }
 
-fn native_order(placement: &Exporters) -> CadvisorConverge {
-    CadvisorConverge {
-        wireguard_ip: placement.address,
-        port: NATIVE_CADVISOR_PORT,
-    }
+/// The order that gets the native cAdvisor of `placement` to run, when it has one.
+fn native_order(placement: &Exporters) -> Option<CadvisorConverge> {
+    let endpoint = placement.native_cadvisor()?;
+    Some(CadvisorConverge {
+        wireguard_ip: *endpoint.ip(),
+        port: endpoint.port(),
+    })
 }
 
 /// Gets the native cAdvisor of a node without Docker to run for `selected`, and notes it on `recorded`, the exporters on record.
@@ -974,20 +1020,22 @@ async fn ensure_native_cadvisor(
     recorded: &mut Exporters,
 ) -> HostResult<()> {
     stack::converge_prometheus(host, db).await?;
-    let first = !recorded.native_cadvisor;
-    selected.native_cadvisor = true;
+    let before = recorded.native_cadvisor_port;
+    let port = native_cadvisor_port(Some(recorded), selected.port);
+    selected.native_cadvisor_port = Some(port);
     open(host, db, selected, &[]).await?;
-    if first {
-        recorded.native_cadvisor = true;
+    if before != Some(port) {
+        recorded.native_cadvisor_port = Some(port);
         store::select_exporters(db, recorded).await?;
     }
-    let ordered = host
-        .metrics_cadvisor_converge(&selected.node, native_order(selected))
-        .await;
-    if let Err(error) = ordered {
-        // An agent that does not know the order has nothing to remove, and could not.
-        if first && error.code == "metrics.agent_upgrade_required" {
-            recorded.native_cadvisor = false;
+    let Some(order) = native_order(selected) else {
+        return Ok(());
+    };
+    if let Err(error) = host.metrics_cadvisor_converge(&selected.node, order).await {
+        // The agent leaves the one from before on its port. One that does not know the order has none, and could not remove it.
+        let back = before.is_some() || error.code == "metrics.agent_upgrade_required";
+        if back && before != Some(port) {
+            recorded.native_cadvisor_port = before;
             store::select_exporters(db, recorded).await?;
         }
         return Err(error);
@@ -1001,9 +1049,9 @@ async fn remove_native_cadvisor(
     db: &Connection,
     placement: &mut Exporters,
 ) -> HostResult<()> {
-    if placement.native_cadvisor {
+    if placement.native_cadvisor_port.is_some() {
         host.metrics_cadvisor_remove(&placement.node).await?;
-        placement.native_cadvisor = false;
+        placement.native_cadvisor_port = None;
         store::select_exporters(db, placement).await?;
     }
     Ok(())
@@ -1128,10 +1176,10 @@ async fn ensure_process(
         CadvisorReads::Docker
     };
     let desired = exporter.spec(placement, reads);
-    let reads_instances =
-        matches!(exporter, Exporter::Cadvisor) && reads == CadvisorReads::Instances;
+    let needs_rule = matches!(exporter, Exporter::Cadvisor) && reads == CadvisorReads::Instances;
     // A native cAdvisor goes next. So this one has to read what that one does, and to serve by now.
-    let takes_over = matches!(exporter, Exporter::Cadvisor) && placement.native_cadvisor;
+    let takes_over =
+        matches!(exporter, Exporter::Cadvisor) && placement.native_cadvisor_port.is_some();
     let answers = async || {
         if takes_over {
             verify_cadvisor(&placement.node, exporter.address(placement.address)).await
@@ -1151,7 +1199,7 @@ async fn ensure_process(
     if runs && running == RunningProcess::Keep && !takes_over {
         return Ok(());
     }
-    if reads_instances {
+    if needs_rule {
         // Without the rule, Prometheus would take in every group inside the Instances.
         stack::converge_prometheus(host, db).await?;
     }
@@ -1211,7 +1259,7 @@ async fn uninstall(host: &dyn Host, placement: &Exporters) -> HostResult<()> {
         host.metrics_exporter_remove(&placement.node, unit_after(placement))
             .await?;
     }
-    if placement.native_cadvisor {
+    if placement.native_cadvisor_port.is_some() {
         host.metrics_cadvisor_remove(&placement.node).await?;
     }
     Ok(())
@@ -1247,22 +1295,19 @@ impl Runtime {
 }
 
 async fn verify_native_exporter(node: &str, endpoint: SocketAddrV4) -> HostResult<()> {
-    verify(
-        "Native node_exporter",
-        node,
-        endpoint,
-        Duration::from_secs(3),
-    )
-    .await
+    let window = Duration::from_secs(3);
+    verify("Native node_exporter", b"", node, endpoint, window).await
 }
 
 /// cAdvisor listens once it has read every cgroup of the node.
 async fn verify_cadvisor(node: &str, endpoint: SocketAddrV4) -> HostResult<()> {
-    verify("cAdvisor", node, endpoint, Duration::from_secs(30)).await
+    let window = Duration::from_secs(30);
+    verify("cAdvisor", CADVISOR_METRIC, node, endpoint, window).await
 }
 
 async fn verify(
     what: &str,
+    metric: &'static [u8],
     node: &str,
     endpoint: SocketAddrV4,
     startup_window: Duration,
@@ -1274,7 +1319,7 @@ async fn verify(
         retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             retries.tick().await;
-            if matches!(probe(&client, endpoint).await, Runtime::Running) {
+            if matches!(probe_for(&client, endpoint, metric).await, Runtime::Running) {
                 break;
             }
         }
@@ -1303,6 +1348,16 @@ pub(super) fn probe_client(idle: Duration, total: Duration) -> HostResult<Client
 }
 
 pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
+    probe_for(client, endpoint, b"").await
+}
+
+/// [`probe`], where anything but a cAdvisor counts as none.
+pub(super) async fn probe_cadvisor(client: &Client, endpoint: SocketAddrV4) -> Runtime {
+    probe_for(client, endpoint, CADVISOR_METRIC).await
+}
+
+/// Whether metrics with `metric` among them answer at `endpoint`.
+async fn probe_for(client: &Client, endpoint: SocketAddrV4, metric: &'static [u8]) -> Runtime {
     match client
         .get(format!("http://{endpoint}/metrics"))
         .send()
@@ -1321,7 +1376,7 @@ pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
                         || media_type.eq_ignore_ascii_case("application/openmetrics-text")
                 })
             {
-                drain(response).await
+                drain(response, metric).await
             } else {
                 Runtime::Stopped
             }
@@ -1344,17 +1399,31 @@ pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
 }
 
 /// Reads a metrics body to its end without keeping it. Hanging up earlier makes `node_exporter` log a broken pipe
-/// for every metric it still has to write.
-async fn drain(mut response: reqwest::Response) -> Runtime {
+/// for every metric it still has to write. Metrics without `metric` are those of another exporter.
+async fn drain(mut response: reqwest::Response, metric: &'static [u8]) -> Runtime {
     let mut read = 0;
+    let mut found = metric.is_empty();
+    // The end of what was read, which can hold the start of the metric.
+    let mut tail = Vec::new();
     while read < PROBE_BODY_LIMIT {
         match response.chunk().await {
-            Ok(Some(chunk)) => read += chunk.len(),
+            Ok(Some(chunk)) => {
+                read += chunk.len();
+                if !found {
+                    tail.extend_from_slice(&chunk);
+                    found = tail.windows(metric.len()).any(|part| part == metric);
+                    tail.drain(..tail.len().saturating_sub(metric.len()));
+                }
+            }
             Ok(None) => break,
             Err(_) => return Runtime::Unknown,
         }
     }
-    Runtime::Running
+    if found {
+        Runtime::Running
+    } else {
+        Runtime::Stopped
+    }
 }
 
 pub(super) async fn runtime(
@@ -1407,7 +1476,8 @@ mod tests {
 
     use super::{
         CADVISOR_PORT, DOCKER_PORT, EnableBody, Exporter, ExporterMode, Exporters,
-        NODE_EXPORTER_PORT, PROBE_BODY_LIMIT, Runtime, probe, probe_client,
+        NODE_EXPORTER_PORT, PROBE_BODY_LIMIT, Runtime, native_cadvisor_port, placement, probe,
+        probe_cadvisor, probe_client,
     };
 
     const CHUNK: [u8; 16 * 1024] = [b'#'; 16 * 1024];
@@ -1501,6 +1571,55 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_cadvisor_passes_for_one() {
+        const HEAD: &str = "200 OK\r\nContent-Type: text/plain";
+        async fn asked(parts: &'static [&'static str]) -> Runtime {
+            let (endpoint, server) = serve_once(HEAD, move |mut stream| {
+                for part in parts {
+                    stream.write_all(part.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let timeout = Duration::from_secs(30);
+            let client = probe_client(timeout, timeout).unwrap();
+            let runtime = probe_cadvisor(&client, endpoint).await;
+            server.join().unwrap();
+            runtime
+        }
+        // The name can arrive in two pieces.
+        assert!(matches!(
+            asked(&["# HELP cadvisor_ver", "sion_info A metric\n", "more 1\n"]).await,
+            Runtime::Running
+        ));
+        assert!(matches!(
+            asked(&["node_exporter_build_info 1\n", "node_cpu 1\n"]).await,
+            Runtime::Stopped
+        ));
+    }
+
+    #[test]
+    fn a_native_cadvisor_keeps_clear_of_node_exporter() {
+        let on = |port, native| Exporters {
+            native_cadvisor_port: native,
+            ..placement("node", Ipv4Addr::LOCALHOST, ExporterMode::Host, port)
+        };
+        for (existing, port, native) in [
+            (None, 9100, 19104),
+            (None, 19104, 19105),
+            (Some(on(19104, None)), 19104, 19105),
+            // node_exporter listens on its earlier port until it moves.
+            (Some(on(19104, None)), 9100, 19105),
+            (Some(on(19104, None)), 19105, 19106),
+            // One that runs stays, unless node_exporter comes to its port.
+            (Some(on(9100, Some(19105))), 19104, 19105),
+            (Some(on(9100, Some(19104))), 19104, 19105),
+        ] {
+            assert_eq!(native_cadvisor_port(existing.as_ref(), port), native);
+        }
+    }
+
     #[test]
     fn enable_body_defaults_to_host_and_accepts_explicit_legacy_modes() {
         for body in ["", " \r\n\t", "{}"] {
@@ -1517,13 +1636,17 @@ mod tests {
             EnableBody::parse(br#"{"mode":"external"}"#).unwrap(),
             (ExporterMode::External, NODE_EXPORTER_PORT),
         );
+        // Any port that no container of Orbit has can be node_exporter's.
+        assert_eq!(
+            EnableBody::parse(br#"{"port":19104}"#).unwrap(),
+            (ExporterMode::Host, 19104),
+        );
         for body in [
             "{",
             "[]",
             "null",
             r#"{"mode":"external","port":65536}"#,
             r#"{"mode":"host","port":19101}"#,
-            r#"{"mode":"host","port":19104}"#,
         ] {
             assert!(EnableBody::parse(body.as_bytes()).is_err(), "{body}");
         }
@@ -1540,7 +1663,7 @@ mod tests {
             port: NODE_EXPORTER_PORT,
             docker_available: true,
             caddy_metrics_port: None,
-            native_cadvisor: false,
+            native_cadvisor_port: None,
         };
         let cadvisor = Exporter::Cadvisor.spec(&placement, CadvisorReads::Docker);
         assert_eq!(

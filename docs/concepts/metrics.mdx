@@ -8,7 +8,7 @@ description: "Prometheus and Grafana with native node exporters, HTTP Service Di
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. A node that hosts Instances and has no Docker gets a native cAdvisor on port `19104`. |
+| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. A node that hosts Instances and has no Docker gets a native cAdvisor on port `19104`, or on the next free port when `node_exporter` is there. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
 | `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
@@ -32,13 +32,13 @@ Enabling the stack refreshes its scraper address on online host nodes that serve
 
 ## Container metrics
 
-Every Linux node that hosts Instances, so every node with an active `app-dev` or `app-prod` role, runs cAdvisor. Prometheus applies one rule to all of them. It keeps CPU and memory of:
+Every Linux node that hosts Instances, so every node with an active `app-dev` or `app-prod` role, runs cAdvisor. Prometheus applies one rule to all of these nodes. It keeps CPU and memory of:
 
 - each whole Instance, as `id="/lxc.payload.<Incus project>_<container>"`
 - each Docker container of the node, with its `name` and `image`
 - the node itself, as `id="/"`
 
-It drops the groups inside an Instance, such as its services, user sessions and own Docker containers, and the node's systemd units. On a node without Instances, cAdvisor reports only Docker containers and the node.
+It drops the groups inside an Instance, such as its services, user sessions and own Docker containers, and the node's systemd units. The rule does not touch nodes without Instances: there cAdvisor reports the Docker containers and the node, and Prometheus keeps every metric of it.
 
 | Metric | What it measures |
 | --- | --- |
@@ -72,7 +72,7 @@ cAdvisor can include cgroups by the start of their name, but cannot stop at whol
 
 ### Apply it to a node
 
-Run [`metrics:exporter:enable`](/api/metrics/exporter-enable) on one node at a time. When the running Prometheus does not have this rule, Orbit gives it to Prometheus first, which checks the new configuration before it takes the place of the running one. [`metrics:enable`](/api/metrics/enable) does the same. Then Orbit updates the node's cAdvisor, which leaves a short gap in its series. When the check, an image or a replacement fails, the running Prometheus and cAdvisor stay. Repeating a successful call changes nothing.
+Run [`metrics:exporter:enable`](/api/metrics/exporter-enable) on one node at a time. When Prometheus does not have this rule, Orbit gives it to Prometheus first, which checks the new configuration before it takes the place of the current one. A Prometheus that you stopped gets it too and stays stopped. [`metrics:enable`](/api/metrics/enable) does the same. The `orbit-agent` on the Metrics node has to report that it can run this check. Otherwise the call fails with `process.startup_check_unsupported` and changes nothing, so update that agent first. Then Orbit updates the node's cAdvisor, which leaves a short gap in its series. When the check, an image or a replacement fails, the running Prometheus and cAdvisor stay. Repeating a successful call changes nothing.
 
 When Docker comes to a node with a native cAdvisor, the next convergence starts cAdvisor in Docker beside it. Orbit removes the native one only after the other answers.
 

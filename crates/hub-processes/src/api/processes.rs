@@ -642,7 +642,7 @@ async fn create_operation(
             check_instance_port_conflict(i, None, &body.spec).await?;
         }
         if body.runtime == "docker" {
-            require_docker_command(state, &node, &body.spec)?;
+            require_docker_support(state, &node, &body.spec)?;
         }
         let (target_type, target_id, instance_id) = match &body.owner {
             Owner::Node(n) => ("node", json!(n), None),
@@ -960,6 +960,7 @@ pub async fn reconcile_docker(
         if !jobs::contacts_node(&p, &candidate) {
             return Ok(None);
         }
+        require_docker_support(state, &p.node, &spec)?;
         guard_process(&p, Some(&spec), false).await?;
         if jobs::busy(state, id) {
             return Err(busy());
@@ -989,19 +990,17 @@ pub async fn reconcile_docker(
     Ok(Some(op))
 }
 
-/// `409 process.docker_command_unsupported` when `spec` has a `command` and `node`'s agent cannot run it: refused before
-/// anything is recorded.
-fn require_docker_command(
+/// `409` when `node`'s agent cannot do all that is in the docker `spec` ([`jobs::docker_refusal`]): refused before anything is
+/// recorded.
+fn require_docker_support(
     state: &AppState,
     node: &str,
     spec: &Map<String, Value>,
 ) -> ApiResult<()> {
-    if spec.contains_key("command")
-        && let Some(reason) = jobs::docker_command_refusal(state, node)
-    {
-        return Err(ApiError::conflict(jobs::DOCKER_COMMAND_UNSUPPORTED, reason));
+    match jobs::docker_refusal(state, node, spec) {
+        Some((code, reason)) => Err(ApiError::conflict(code, reason)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn update_operation(
@@ -1072,7 +1071,7 @@ async fn update_operation(
                 ..p.clone()
             };
             if jobs::contacts_node(&p, &candidate) {
-                require_docker_command(state, &p.node, &spec)?;
+                require_docker_support(state, &p.node, &spec)?;
             }
         }
         if let Some(i) = p.instance_id {

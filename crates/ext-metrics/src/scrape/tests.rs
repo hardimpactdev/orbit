@@ -6,7 +6,7 @@ use std::{
 
 use regex::Regex;
 
-use super::{CGROUP_METRICS, MACHINE_METRICS, Then, config, rules};
+use super::{CGROUP_METRICS, MACHINE_METRICS, config, kept};
 
 const SAMPLE: &str = include_str!("cadvisor.prom");
 const DOCS: &str = include_str!("../../../../docs/concepts/metrics.mdx");
@@ -34,28 +34,14 @@ fn scraped(text: &str, job: &str, node: &str) -> Vec<Labels> {
         .collect()
 }
 
-/// What Prometheus stores of `samples`: `metric_relabel_configs`, whose expressions match whole values.
+/// What Prometheus stores of the `samples` of an exporter that reads Instances. An expression matches whole values.
 fn stored(samples: Vec<Labels>) -> Vec<Labels> {
-    let rules = rules().map(|rule| {
-        let whole = Regex::new(&format!("^(?s:{})$", rule.regex)).unwrap();
-        (rule, whole)
-    });
-    let keep = |mut labels: Labels| {
-        for (rule, whole) in &rules {
-            let value = |name: &&str| labels.get(*name).cloned().unwrap_or_default();
-            let joined: Vec<_> = rule.labels.iter().map(value).collect();
-            if !whole.is_match(&joined.join(";")) {
-                continue;
-            }
-            match rule.then {
-                Then::Drop => return None,
-                Then::Mark("") => drop(labels.remove(super::MARK)),
-                Then::Mark(mark) => drop(labels.insert(super::MARK.into(), mark.into())),
-            }
-        }
-        Some(labels)
+    let whole = Regex::new(&format!("^(?s:{})$", kept())).unwrap();
+    let keep = |labels: &Labels| {
+        let value = |name: &str| labels.get(name).cloned().unwrap_or_default();
+        whole.is_match(&["__name__", "id", "name"].map(value).join(";"))
     };
-    samples.into_iter().filter_map(keep).collect()
+    samples.into_iter().filter(keep).collect()
 }
 
 fn values<'a>(samples: &'a [Labels], label: &str) -> BTreeSet<&'a str> {
@@ -105,14 +91,6 @@ fn only_whole_instances_docker_containers_and_the_node_are_kept() {
             "__name__ id job node".to_owned()
         ])
     );
-}
-
-#[test]
-fn other_jobs_keep_every_sample() {
-    for job in ["node_exporter", "caddy", "frankenphp", "event-counters", ""] {
-        let samples = scraped(SAMPLE, job, "app-dev");
-        assert_eq!(stored(samples.clone()), samples, "{job}");
-    }
 }
 
 /// The ID in the group's name is what an Instance keeps for life. The rule and the exporter know no Instance, so nothing has to
@@ -174,20 +152,25 @@ fn the_docs_list_what_is_kept_and_how_to_find_an_instance() {
     assert!(DOCS.contains(&INSTANCE.replace('\\', "\\\\")));
 }
 
+/// Every target is in exactly one job. Only that of the exporters that read Instances has a rule on samples.
 #[test]
-fn the_configuration_has_one_job_and_every_rule() {
-    let config = config("10.44.0.7:8080".parse().unwrap());
-    assert!(config.starts_with(
-        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://10.44.0.7:8080/api/v1/metrics/discovery\n        refresh_interval: 30s\n    metric_relabel_configs:\n      - source_labels: [job]\n        regex: 'cadvisor'\n        target_label: __tmp_drop\n        replacement: 'drop'\n      - source_labels: [job, __name__, id, name]\n"
-    ), "{config}");
-    assert!(config.ends_with(
-        "        target_label: __tmp_drop\n        replacement: ''\n      - source_labels: [__tmp_drop]\n        regex: 'drop'\n        action: drop\n"
-    ), "{config}");
-    for rule in rules() {
-        // Single quotes keep YAML from reading anything in it.
-        assert!(!rule.regex.contains('\''));
-        assert!(config.contains(&format!("regex: '{}'\n", rule.regex)));
-    }
+fn the_configuration_keeps_the_rule_to_exporters_that_read_instances() {
+    let job = |name: &str, action: &str| {
+        format!(
+            "  - job_name: {name}\n    http_sd_configs:\n      - url: http://10.44.0.7:8080/api/v1/metrics/discovery\n        refresh_interval: 30s\n    relabel_configs:\n      - source_labels: [__orbit_reads_instances]\n        regex: 'true'\n        action: {action}\n"
+        )
+    };
+    let rule = kept();
+    assert_eq!(
+        config("10.44.0.7:8080".parse().unwrap()),
+        format!(
+            "scrape_configs:\n{}{}    metric_relabel_configs:\n      - source_labels: [__name__, id, name]\n        regex: '{rule}'\n        action: keep\n",
+            job("orbit", "drop"),
+            job("orbit-instances", "keep"),
+        )
+    );
+    // Single quotes keep YAML from reading anything in it.
+    assert!(!rule.contains('\''));
 }
 
 /// `ORBIT_TEST_PROMTOOL` names the promtool of the Prometheus release that Orbit pins.
@@ -197,7 +180,7 @@ fn promtool_accepts_the_configuration_and_refuses_a_broken_one() {
     let promtool = std::env::var("ORBIT_TEST_PROMTOOL").expect("ORBIT_TEST_PROMTOOL");
     let path = std::env::temp_dir().join(format!("orbit-prometheus-{}.yml", uuid::Uuid::new_v4()));
     let config = config("10.44.0.7:8080".parse().unwrap());
-    let broken = config.replace("action: drop", "action: discard");
+    let broken = config.replacen("action: keep", "action: discard", 1);
     for (config, accepted) in [(&config, true), (&broken, false)] {
         fs::write(&path, config).unwrap();
         let check = Command::new(&promtool)

@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub const NODE_EXPORTER_PORT: u16 = 9100;
 pub const CADDY_METRICS_PORT: u16 = 19101;
-/// The port of the native cAdvisor. The one that runs in Docker has another, so both can run while one takes over.
+/// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
+/// another, so both can run while one takes over.
 pub const NATIVE_CADVISOR_PORT: u16 = 19104;
-/// What the name of every Instance's own cgroup starts with: `/lxc.payload.<Incus project>_<container>`.
-pub const INSTANCE_CGROUPS: &str = "/lxc.payload.";
+/// Has cAdvisor read what is under every Instance's own cgroup, `/lxc.payload.<Incus project>_<container>`.
+const INSTANCES_ARGUMENT: &str = "--raw_cgroup_prefix_whitelist=/lxc.payload.";
 
 /// What cAdvisor reads beside the node itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +34,17 @@ pub fn cadvisor_arguments(address: SocketAddrV4, reads: CadvisorReads) -> Vec<St
         "--docker_only=true".into(),
     ];
     if reads == CadvisorReads::Instances {
-        arguments.push(format!("--raw_cgroup_prefix_whitelist={INSTANCE_CGROUPS}"));
+        arguments.push(INSTANCES_ARGUMENT.into());
     }
     arguments
+}
+
+/// Whether a cAdvisor with these `arguments` was told to read the Instances ([`cadvisor_arguments`]).
+#[must_use]
+pub fn reads_instances(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|argument| argument == INSTANCES_ARGUMENT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

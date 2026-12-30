@@ -445,6 +445,8 @@ pub struct ProcessFacts {
     pub status: String,
     /// The latest runtime state reported through the Process family.
     pub runtime_status: Option<String>,
+    /// The arguments that its extension starts the container with.
+    pub arguments: Vec<String>,
 }
 
 /// What becomes of the unit of a native exporter that is removed.

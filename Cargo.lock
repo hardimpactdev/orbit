@@ -4141,6 +4141,7 @@ dependencies = [
  "orbit-redact",
  "pem",
  "rcgen",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustls-pki-types",

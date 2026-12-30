@@ -1786,7 +1786,34 @@ mod tests {
         assert_eq!(*world.spec.borrow(), running);
         assert_eq!(world.container.borrow().as_ref().unwrap().status, "running");
 
+        // A stopped one is checked and replaced too. It stays stopped, and a start runs the new files.
+        let target = target("docker");
+        control(&engine, "orbit", &target, Control::Stop).unwrap();
+        let update_stopped = |config| {
+            let input = DockerInput {
+                start: false,
+                ..with(config)
+            };
+            update(
+                &engine,
+                &place,
+                &input,
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+        };
+        assert_eq!(
+            update_stopped("second").unwrap_err().code(),
+            "process.invalid"
+        );
+        assert_eq!(*world.spec.borrow(), running);
         world.check_error.set(None);
+        assert_eq!(update_stopped("stopped").unwrap()["state"], "exited");
+        assert_ne!(*world.spec.borrow(), running);
+        let staged = world.spec.borrow().clone();
+        control(&engine, "orbit", &target, Control::Start).unwrap();
+        assert_eq!(*world.spec.borrow(), staged);
+
         assert_eq!(update_to("second").unwrap()["outcome"], "applied");
         assert_ne!(*world.spec.borrow(), running);
         assert_eq!(update_to("second").unwrap()["outcome"], "unchanged");

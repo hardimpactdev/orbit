@@ -267,6 +267,11 @@ pub const FIREWALL_GRANTS_CAPABILITY: &str = "firewall.grants";
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
 
+/// The agent has a docker Process's image check its files before a container with them takes the place of another
+/// ([`docker::DockerStartup::check_command`]). An older agent would drop the member and replace the container unchecked, so the
+/// Hub sends it no such order.
+pub const PROCESS_STARTUP_CHECK_CAPABILITY: &str = "process.startup_check";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[
@@ -278,6 +283,7 @@ pub const CAPABILITIES: &[&str] = &[
     FIREWALL_STRICT_CAPABILITY,
     FIREWALL_GRANTS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
+    PROCESS_STARTUP_CHECK_CAPABILITY,
 ];
 
 /// The role of the Hub's own node.

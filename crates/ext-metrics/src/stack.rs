@@ -121,8 +121,9 @@ pub(super) async fn enable(
     exporters::refresh_listeners(host, db, exporters::scraper(host, db).await?).await
 }
 
-/// Gives a Prometheus that runs the scrape rule of this release. It checks the configuration before it is replaced, and an earlier
-/// one runs on when that or the replacement fails. A Prometheus that does not run gets its configuration when it is made.
+/// Gives the Prometheus on record the scrape rule of this release. It checks the configuration before its container is replaced, and
+/// the one from before stays when that or the replacement fails. A stopped one gets it too and stays stopped: somebody can start it
+/// again at any time. After this, no Prometheus is left that would take in what is inside the Instances.
 pub(super) async fn converge_prometheus(host: &dyn Host, db: &Connection) -> HostResult<()> {
     // `metrics.enable` and any number of exporters can want it at once. Nobody who holds it waits for another Metrics lock.
     let _lock = host.lock(SLUG, "prometheus").await?;
@@ -130,13 +131,17 @@ pub(super) async fn converge_prometheus(host: &dyn Host, db: &Connection) -> Hos
         return Ok(());
     };
     let name = Workload::Prometheus.name(&placement);
-    let Some(process) = host
-        .process(&placement.node, &name)
-        .await?
-        .filter(|process| process.runtime_status.as_deref() == Some("running"))
-    else {
+    let Some(process) = host.process(&placement.node, &name).await? else {
         return Ok(());
     };
+    // One on its way is made with this configuration: a Hub that restarts gives up on those of the release before.
+    if process.status == "creating" {
+        return Ok(());
+    }
+    // The answer to a create can be lost, so Docker says whether there is a container that never told of itself.
+    if process.runtime_status.is_none() && host.docker_process_state(&process).await?.is_none() {
+        return Ok(());
+    }
     let hub = host.node_http_address().ok_or_else(|| {
         Refusal::conflict(
             "metrics.discovery_unavailable",
