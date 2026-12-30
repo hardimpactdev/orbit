@@ -7,10 +7,13 @@
 //! [`Session`]: crate::Session
 //! [`ProviderEvent`]: crate::ProviderEvent
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use conn_contract::{ModelSelection, ProviderThread, ThreadId};
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
 
 use crate::RuntimePolicy;
 
@@ -28,6 +31,10 @@ pub const MAX_SDP_BYTES: usize = 64 * 1024;
 /// `initialItems`).
 pub const MAX_SEED_ITEMS: usize = 128;
 pub const MAX_SEED_TOKENS: usize = 8_192;
+
+/// From the acceptance of a call to its answer: opening the session, loading the thread, its
+/// settings, the start and the negotiation. One clock for all of it.
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Codex's estimate of a text's tokens: four bytes each, rounded up.
 pub fn estimated_tokens(text: &str) -> usize {
@@ -92,6 +99,8 @@ pub struct StartVoiceInput {
     pub model_selection: ModelSelection,
     /// Turns the call starts by itself run with this policy.
     pub runtime_policy: RuntimePolicy,
+    /// Without an answer by then the call ends ([`SETUP_TIMEOUT`]).
+    pub deadline: Instant,
 }
 
 /// Why a call ended. No provider text: it can quote the signaling.

@@ -176,6 +176,10 @@ struct State {
     pending: HashMap<(u64, u64), oneshot::Sender<Result<Value, RpcError>>>,
     // A successful resume transfers the route before the reader processes the next line.
     resumes: HashMap<(u64, u64), (String, mpsc::Sender<SessionMsg>)>,
+    /// `thread/start` requests whose caller gave up. A thread one still makes is unloaded.
+    abandoned_starts: HashSet<(u64, u64)>,
+    /// The process that carried a voice call. Its last words on stderr may quote the signaling.
+    voice_generation: Option<u64>,
     routes: HashMap<String, mpsc::Sender<SessionMsg>>,
     /// Every open session's inbox, for exit notices; keyed by session id.
     sessions: HashMap<String, mpsc::Sender<SessionMsg>>,
@@ -651,6 +655,11 @@ impl AppServer {
         (id, rx)
     }
 
+    /// The process of `generation` carries a voice call from now on.
+    pub(crate) fn carries_voice(&self, generation: u64) {
+        self.lock().voice_generation = Some(generation);
+    }
+
     /// A request on the process of `generation` only: it never starts another one.
     pub(crate) async fn request_on(
         &self,
@@ -679,6 +688,7 @@ impl AppServer {
             server: self,
             generation,
             id,
+            makes_thread: method == "thread/start",
         };
         self.write_until(
             generation,
@@ -821,6 +831,18 @@ impl AppServer {
                 }
                 if let Some(tx) = state.pending.remove(&(generation, *id)) {
                     let _ = tx.send(result.clone());
+                }
+                if state.abandoned_starts.remove(&(generation, *id))
+                    && let Ok(made) = result
+                    && let Some(native) = made["thread"]["id"].as_str()
+                {
+                    let (server, native) = (Arc::clone(self), native.to_owned());
+                    tokio::spawn(async move {
+                        let params = serde_json::json!({ "threadId": native });
+                        let _ = server
+                            .request_on(generation, "thread/unsubscribe", params)
+                            .await;
+                    });
                 }
                 return;
             }
@@ -1018,6 +1040,7 @@ impl AppServer {
                 None
             };
             state.pending.retain(|(g, _), _| *g != generation);
+            state.abandoned_starts.retain(|(g, _)| *g != generation);
             let mut inboxes: Vec<_> = if current {
                 state.sessions.values().cloned().collect()
             } else {
@@ -1065,6 +1088,7 @@ impl AppServer {
             }
             // Requests waiting on the dead process fail with `Stopped`.
             state.pending.retain(|(g, _), _| *g != generation);
+            state.abandoned_starts.retain(|(g, _)| *g != generation);
             let mut inboxes: Vec<_> = if current {
                 state.sessions.values().cloned().collect()
             } else {
@@ -1094,9 +1118,14 @@ impl AppServer {
             inboxes
         };
         self.process_ended.notify_waiters();
+        let carried_voice = self.lock().voice_generation == Some(generation);
         let detail = format!(
             "The Codex app-server exited unexpectedly ({}).",
-            info.describe()
+            if carried_voice {
+                info.status()
+            } else {
+                info.describe()
+            }
         );
         for inbox in inboxes {
             self.deliver(&inbox, SessionMsg::Exited(detail.clone()));
@@ -1194,12 +1223,20 @@ struct PendingSlot<'a> {
     server: &'a AppServer,
     generation: u64,
     id: u64,
+    makes_thread: bool,
 }
 
 impl Drop for PendingSlot<'_> {
     fn drop(&mut self) {
         let mut state = self.server.lock();
-        state.pending.remove(&(self.generation, self.id));
+        let unanswered = state.pending.remove(&(self.generation, self.id)).is_some();
+        let runs = state
+            .live
+            .as_ref()
+            .is_some_and(|live| live.generation == self.generation);
+        if unanswered && self.makes_thread && runs {
+            state.abandoned_starts.insert((self.generation, self.id));
+        }
         state.resumes.remove(&(self.generation, self.id));
     }
 }

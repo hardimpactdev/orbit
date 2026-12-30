@@ -1139,7 +1139,8 @@ impl ThreadActorHub {
         now_ms: i64,
     ) -> Result<(), String> {
         match event {
-            ProviderEvent::MessageUpdated { message } => {
+            ProviderEvent::MessageUpdated { message }
+            | ProviderEvent::SpeechMessageUpdated { message } => {
                 let kind = match message.role {
                     conn_contract::OrchestrationV2LatestVisibleMessageSummaryRole::User => {
                         TurnItemKind::UserMessage
@@ -1169,7 +1170,8 @@ impl ThreadActorHub {
                 )
                 .await
             }
-            ProviderEvent::TurnItemUpdated { turn_item } => {
+            ProviderEvent::TurnItemUpdated { turn_item }
+            | ProviderEvent::SpeechItemUpdated { turn_item } => {
                 let mut value = serde_json::to_value(turn_item).unwrap_or(serde_json::Value::Null);
                 let item_id = value["id"].as_str().unwrap_or_default().to_owned();
                 if item_id.is_empty() {

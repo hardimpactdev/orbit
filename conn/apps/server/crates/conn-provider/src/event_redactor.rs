@@ -187,6 +187,15 @@ impl EventRedactor {
                     evidence,
                 })
             }
+            // Their JSON does not tell them from other rows.
+            ProviderEvent::SpeechMessageUpdated { message } => self
+                .secrets
+                .redacted(&message)
+                .map(|message| ProviderEvent::SpeechMessageUpdated { message }),
+            ProviderEvent::SpeechItemUpdated { turn_item } => self
+                .secrets
+                .redacted(&turn_item)
+                .map(|turn_item| ProviderEvent::SpeechItemUpdated { turn_item }),
             event => self.secrets.redacted(&event),
         };
         // Only texts change, so an event keeps its shape. One that did not would show nothing.

@@ -49,6 +49,7 @@ pub(super) struct Scope {
     model_selection: Value,
     runtime_mode: String,
     has_policy_override: bool,
+    voice: bool,
     subagent: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl Turn {
             model_selection: self.model_selection.clone(),
             runtime_mode: self.runtime_mode.clone(),
             has_policy_override: self.has_policy_override,
+            voice: self.voice,
             subagent: self.subagent.clone(),
         }
     }
@@ -1013,6 +1015,7 @@ impl<E: Env> Mapper<E> {
             context_window: None,
             runtime_mode: parent.runtime_mode.clone(),
             has_policy_override: parent.has_policy_override,
+            voice: parent.voice,
             subagent: Some(child.to_owned()),
             provider_thread_id: sub.provider_thread["id"]
                 .as_str()

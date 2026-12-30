@@ -1084,6 +1084,14 @@ pub enum ProviderEvent {
     MessageUpdated { message: ConversationMessage },
     #[serde(rename = "turn_item.updated")]
     TurnItemUpdated { turn_item: TurnItem },
+    /// Words spoken in a voice call. The row says itself which run it belongs to: without one it
+    /// belongs to none, also while another run is active. Every other row without a run gets
+    /// the active one.
+    #[serde(rename = "message.updated", skip_deserializing)]
+    SpeechMessageUpdated { message: ConversationMessage },
+    /// The timeline row of [`Self::SpeechMessageUpdated`].
+    #[serde(rename = "turn_item.updated", skip_deserializing)]
+    SpeechItemUpdated { turn_item: TurnItem },
     /// Private evidence for terminal corrections. Public replays use the normal item.
     #[serde(rename = "turn_item.updated", skip_deserializing)]
     NativeCommandExit {

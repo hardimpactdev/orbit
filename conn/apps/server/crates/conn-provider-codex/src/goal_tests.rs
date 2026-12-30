@@ -106,8 +106,7 @@ impl Fixture {
                 attachments_dir: Some(dir.clone()),
                 goal_continuation_grace: grace,
                 stop_confirm_timeout: Duration::from_secs(2),
-                voice_setup_timeout: Duration::from_secs(3),
-                voice_close_timeout: Duration::from_millis(300),
+                voice_close_timeout: Duration::from_millis(1500),
                 ..CodexConfig::default()
             },
         );

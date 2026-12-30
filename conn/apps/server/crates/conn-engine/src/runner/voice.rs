@@ -10,10 +10,18 @@
 //! - a turn the call itself starts runs as an ordinary run
 //!   ([`conn_provider::voice::VOICE_DELIVERY`]).
 //!
-//! The signaling goes from the provider to the caller's stream and nowhere else.
+//! The signaling and the call's id go to the caller's stream and nowhere else.
+//!
+//! One clock and one hang-up cover the call from its acceptance on. Whatever is still being
+//! opened or loaded when the caller leaves is given up: dropping a load sends nothing more, and
+//! what must run to its end (a checkout, a session opening) finishes on a task of its own that
+//! takes nothing from the thread's next user.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 use conn_contract::{ProviderThread, from_json, to_json};
 use conn_provider::voice::{
@@ -22,7 +30,10 @@ use conn_provider::voice::{
 };
 use conn_provider::{EnsureThreadInput, ResumeThreadInput, RuntimePolicy};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::{Instant, timeout_at},
+};
 
 use super::{Inner, LiveThread, is_subagent, lock, native_history, thread_load_key};
 use crate::commands::{CommandError, active_run, is_non_human, start_next_queued};
@@ -89,8 +100,13 @@ impl Drop for Reservation {
             runtime.spawn(async move {
                 let started = inner
                     .write(move |tx| {
-                        let next = start_next_queued(tx, &thread_id, None)?;
-                        tx.enqueue(None, next.as_slice())
+                        // As a run's end: a settled thread keeps no session, then the queue.
+                        let mut effects: Vec<crate::commands::Effect> =
+                            crate::families::close_settled(tx, &thread_id)?
+                                .into_iter()
+                                .collect();
+                        effects.extend(start_next_queued(tx, &thread_id, None)?);
+                        tx.enqueue(None, &effects)
                     })
                     .await;
                 if let Err(e) = started {
@@ -403,6 +419,19 @@ impl Inner {
                 "The agent is working. Call when it is done.",
             ));
         }
+        // A subagent at work has no run: its parent's session follows it.
+        if crate::membership::native_work_active(tx, &thread)? {
+            return Err(refused(
+                Reason::Busy,
+                "This agent is working. Call when it is done.",
+            ));
+        }
+        if tx.closing_session(thread_id)? {
+            return Err(refused(
+                Reason::Busy,
+                "The thread's last session is closing. Try again.",
+            ));
+        }
         let provider_thread = callable_thread(tx, &thread, instance)?;
         if provider_thread
             .as_ref()
@@ -474,10 +503,21 @@ impl Inner {
             fields["callId"] = json!(call_id);
             Ok(fields)
         };
-        // Not cut short by a hang-up: a session that is opening must be registered or closed.
-        let end = match self.open_voice_call(&admitted, offer).await {
+        let deadline = Instant::now() + self.voice_setup_timeout;
+        let opened = {
+            let open = self.open_voice_call(&admitted, offer, deadline);
+            tokio::select! {
+                biased;
+                () = hang_up.notified() => Err(VoiceEnd::HungUp),
+                () = events.closed() => Err(VoiceEnd::HungUp),
+                opened = timeout_at(deadline, open) => {
+                    opened.unwrap_or(Err(VoiceEnd::TimedOut))
+                }
+            }
+        };
+        let end = match opened {
             Err(end) => end,
-            Ok((live, mut call)) => {
+            Ok((session, mut call)) => {
                 let mut hung_up = false;
                 let end = loop {
                     tokio::select! {
@@ -501,8 +541,7 @@ impl Inner {
                         }
                     }
                 };
-                live.touch(self.clock.now_millis());
-                lock(&live.state).voice = false;
+                session.0.touch(self.clock.now_millis());
                 end
             }
         };
@@ -523,22 +562,14 @@ impl Inner {
     }
 
     /// The thread's session with its native thread loaded, as a turn start prepares it, and the
-    /// call on it.
+    /// call on it. Safe to drop at any point.
     async fn open_voice_call(
         self: &Arc<Self>,
         admitted: &Admitted,
         offer: Sdp,
-    ) -> Result<(Arc<LiveThread>, VoiceCall), VoiceEnd> {
+        deadline: Instant,
+    ) -> Result<(CallHold, VoiceCall), VoiceEnd> {
         let thread = &admitted.thread;
-        let thread_id = admitted.reservation.thread_id.as_str();
-        // Names the step only: a provider's own words never reach a log.
-        let failed = |what: &str| {
-            eprintln!("conn-engine: a voice call could not {what}");
-            VoiceEnd::Failed
-        };
-        let instance = thread["modelSelection"]["instanceId"]
-            .as_str()
-            .unwrap_or_default();
         let model_selection: conn_contract::ModelSelection =
             from_json(thread["modelSelection"].clone()).map_err(|_| failed("read its model"))?;
         let mut runtime_policy: RuntimePolicy = from_json(json!({
@@ -553,66 +584,107 @@ impl Inner {
             }
             policy.apply(&mut runtime_policy);
         }
+        let wanted = Wanted(Arc::new(AtomicBool::new(true)));
+        let opening = tokio::spawn(Arc::clone(self).open_called_session(
+            Opening {
+                thread: thread.clone(),
+                worktree: admitted.worktree.clone(),
+                folder: admitted.folder.clone(),
+                model_selection: model_selection.clone(),
+                runtime_policy: runtime_policy.clone(),
+            },
+            Arc::clone(&wanted.0),
+        ));
+        let live = opening.await.map_err(|_| failed("open its session"))??;
+        // From here on the idle reaper leaves the session alone.
+        let hold = CallHold::new(live);
+        let call = self
+            .start_on_session(
+                &hold.0,
+                admitted,
+                offer,
+                model_selection,
+                runtime_policy,
+                deadline,
+            )
+            .await?;
+        Ok((hold, call))
+    }
+
+    /// The thread's session in its folder. It runs to its end even when the call is given up,
+    /// but once nobody wants it (`wanted`) it closes and opens nothing: the thread may have
+    /// another user by then.
+    async fn open_called_session(
+        self: Arc<Self>,
+        opening: Opening,
+        wanted: Arc<AtomicBool>,
+    ) -> Result<Arc<LiveThread>, VoiceEnd> {
+        let Opening {
+            thread,
+            worktree,
+            folder,
+            model_selection,
+            runtime_policy,
+        } = opening;
+        let thread_id = thread["id"].as_str().unwrap_or_default();
+        let instance = thread["modelSelection"]["instanceId"]
+            .as_str()
+            .unwrap_or_default();
         let _lease = match (&self.checkpoints, &runtime_policy.cwd) {
             (Some(locks), Some(cwd)) => Some(locks.workspace(cwd).await),
             _ => None,
         };
-        if let Some(worktree) = &admitted.worktree
-            && self.ensure_worktree(worktree.clone()).await.is_err()
+        if let Some(worktree) = worktree
+            && self.ensure_worktree(worktree).await.is_err()
         {
             return Err(failed("find its worktree"));
         }
         let mut folder_identity = None;
-        if let Some(folder) = &admitted.folder {
+        if let Some(folder) = &folder {
             crate::directory::verify_folder_async(folder.clone())
                 .await
                 .map_err(|_| failed("use its folder"))?;
             folder_identity = crate::directory::folder_identity_async(folder.clone()).await;
         }
+        if !wanted.load(Ordering::SeqCst) {
+            return Err(VoiceEnd::HungUp);
+        }
         if let Some(live) = self.live_thread(thread_id) {
             let stale = live.instance != instance
-                || live.subagent != is_subagent(thread)
-                || (admitted.folder.is_some()
+                || live.subagent != is_subagent(&thread)
+                || (folder.is_some()
                     && live
                         .folder_identity
                         .is_none_or(|seen| Some(seen) != folder_identity));
-            if stale && live.has_background_work() {
+            if !stale {
+                return Ok(live);
+            }
+            if live.has_background_work() {
                 return Err(failed("replace a session with background work"));
             }
-            if stale {
-                self.close_session(thread_id).await;
-            }
+            self.close_session(thread_id).await;
         }
-        let live = match self.live_thread(thread_id) {
-            Some(live) => live,
-            None if self.shutting_down() => return Err(VoiceEnd::ProviderLost),
-            None => self
-                .open_live(
-                    thread_id,
-                    instance,
-                    &format!(
-                        "provider-session:{thread_id}:{}",
-                        admitted.reservation.call_id
-                    ),
-                    &model_selection,
-                    &runtime_policy,
-                )
-                .await
-                .map_err(|_| failed("open its session"))?
-                .ok_or(VoiceEnd::ProviderLost)?,
-        };
-        // From here on the idle reaper leaves the session alone.
-        lock(&live.state).voice = true;
-        let started = self
-            .start_on_session(&live, admitted, offer, model_selection, runtime_policy)
-            .await;
-        match started {
-            Ok(call) => Ok((live, call)),
-            Err(end) => {
-                lock(&live.state).voice = false;
-                Err(end)
-            }
+        if self.shutting_down() {
+            return Err(VoiceEnd::ProviderLost);
         }
+        if !wanted.load(Ordering::SeqCst) {
+            return Err(VoiceEnd::HungUp);
+        }
+        // Stored with the session, so it says nothing of the call.
+        let session_id = format!(
+            "provider-session:{thread_id}:voice:{}",
+            conn_support::uuid_v4()
+        );
+        self.open_live(
+            thread_id,
+            instance,
+            &session_id,
+            &model_selection,
+            &runtime_policy,
+        )
+        .await
+        .map_err(|_| failed("open its session"))?
+        .ok_or(VoiceEnd::ProviderLost)
     }
 
     async fn start_on_session(
@@ -622,13 +694,11 @@ impl Inner {
         offer: Sdp,
         model_selection: conn_contract::ModelSelection,
         runtime_policy: RuntimePolicy,
+        deadline: Instant,
     ) -> Result<VoiceCall, VoiceEnd> {
         let thread_id = admitted.reservation.thread_id.as_str();
         live.touch(self.clock.now_millis());
-        let failed = |_: conn_provider::ProviderError| {
-            eprintln!("conn-engine: a voice call could not load its thread");
-            VoiceEnd::Failed
-        };
+        let unloaded = |_: conn_provider::ProviderError| failed("load its thread");
         let known = lock(&live.state).provider_thread.clone();
         let stored = match (known, &admitted.provider_thread) {
             (Some(known), _) => Some(known),
@@ -656,7 +726,7 @@ impl Inner {
                     runtime_policy: Some(runtime_policy.clone()),
                 })
                 .await
-                .map_err(failed)?,
+                .map_err(unloaded)?,
             None => live
                 .session
                 .ensure_thread(EnsureThreadInput {
@@ -667,16 +737,13 @@ impl Inner {
                     existing_provider_thread: None,
                 })
                 .await
-                .map_err(failed)?,
+                .map_err(unloaded)?,
         };
         *lock(&live.loaded_key) = Some(key(&loaded));
         let provider_thread = self
             .store_called_thread(thread_id, &live.instance, to_json(&loaded))
             .await
-            .map_err(|e| {
-                eprintln!("conn-engine: a voice call could not store its thread: {e}");
-                VoiceEnd::Failed
-            })?;
+            .map_err(|_| failed("store its thread"))?;
         let provider_thread: ProviderThread =
             from_json(provider_thread).map_err(|_| VoiceEnd::Failed)?;
         lock(&live.state).provider_thread = Some(provider_thread.clone());
@@ -688,6 +755,7 @@ impl Inner {
                 seed: admitted.seed.clone(),
                 model_selection,
                 runtime_policy,
+                deadline,
             })
             .await
             .map_err(|refusal| match refusal {
@@ -728,6 +796,45 @@ impl Inner {
         })
         .await
     }
+}
+
+/// Names the step only: a provider's own words never reach a log.
+fn failed(what: &str) -> VoiceEnd {
+    eprintln!("conn-engine: a voice call could not {what}");
+    VoiceEnd::Failed
+}
+
+/// Marks the session as in a call; dropping it lets the idle reaper have it again.
+struct CallHold(Arc<LiveThread>);
+
+impl CallHold {
+    fn new(live: Arc<LiveThread>) -> Self {
+        lock(&live.state).voice = true;
+        Self(live)
+    }
+}
+
+impl Drop for CallHold {
+    fn drop(&mut self) {
+        lock(&self.0.state).voice = false;
+    }
+}
+
+/// True until dropped: whether the call that asked for a session still waits for it.
+struct Wanted(Arc<AtomicBool>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct Opening {
+    thread: Value,
+    worktree: Option<crate::ThreadWorktree>,
+    folder: Option<String>,
+    model_selection: conn_contract::ModelSelection,
+    runtime_policy: RuntimePolicy,
 }
 
 enum Denied {

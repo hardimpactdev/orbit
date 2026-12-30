@@ -5143,6 +5143,15 @@ fn is_grok_command_correction(
 }
 
 /// Maps one provider event to a domain event. Adding an event kind is one arm here.
+/// Spoken words, with the run and node their row names and no other.
+fn speech(thread_id: &str, event_type: &'static str, payload: Value) -> Draft {
+    let field = |key: &str| payload[key].as_str().map(str::to_owned);
+    let (run, node) = (field("runId"), field("nodeId"));
+    Draft::new(thread_id, event_type, payload)
+        .run(run.as_deref())
+        .node(node.as_deref())
+}
+
 fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) -> Translated {
     let run_id = active.map(|a| a.run_id.as_str());
     let root = active.map(|a| a.root_node_id.as_str());
@@ -5227,6 +5236,12 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
         }
         ProviderEvent::MessageUpdated { message } => {
             Translated::Event(scoped("message.updated", to_json(&message)))
+        }
+        ProviderEvent::SpeechMessageUpdated { message } => {
+            Translated::Event(speech(thread_id, "message.updated", to_json(&message)))
+        }
+        ProviderEvent::SpeechItemUpdated { turn_item } => {
+            Translated::Event(speech(thread_id, "turn-item.updated", to_json(&turn_item)))
         }
         ProviderEvent::TurnItemUpdated { turn_item }
         | ProviderEvent::NativeCommandExit { turn_item, .. }

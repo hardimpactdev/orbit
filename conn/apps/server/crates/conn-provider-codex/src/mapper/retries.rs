@@ -108,7 +108,7 @@ pub(super) fn retry_failure(error: &Value, retryable: bool) -> Value {
 }
 
 // Native messages can include an attempt such as "Reconnecting... 2 / 5".
-fn progress(message: &str) -> Option<(i64, i64)> {
+pub(super) fn progress(message: &str) -> Option<(i64, i64)> {
     for (slash, _) in message.match_indices('/') {
         let left = message[..slash].trim_end();
         let right = message[slash + 1..].trim_start();

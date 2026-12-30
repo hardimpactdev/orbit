@@ -10,16 +10,20 @@
 //!   while the engine makes a run for it, asked for once with `continuation.requested`. The
 //!   run's start then registers the turn and plays the frames. Nothing is sent to Codex.
 //!
-//! `turnInputAccepted` names the segments a turn answers. Their messages then join its run.
+//! `turnInputAccepted` names the segments a turn answers, by item id within its own realtime
+//! session. Their messages then join its run; all other speech has none, whatever runs.
+//!
+//! What Codex says about a failed voice turn can quote the signaling. Only its classification
+//! passes ([`shown_error`]).
 
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 use conn_provider::voice::VOICE_DELIVERY;
 use serde_json::{Value, json};
 
 use super::{
-    AbandonedStart, DRIVER, Env, Inbound, Mapper, Out, TurnInput, ids, ms_time, push_event,
-    ref_strong,
+    AbandonedStart, DRIVER, Env, Inbound, Mapper, Out, TurnInput, failure_json, ids, ms_time,
+    push_event, ref_strong, retries,
 };
 
 /// Turns waiting for their run. Codex runs one turn at a time on a thread.
@@ -34,6 +38,9 @@ const MAX_SPOKEN: usize = 64;
 const MAX_SPOKEN_BYTES: usize = 1024 * 1024;
 
 const NOTICE: &str = "Voice request";
+/// What a voice turn's failure says instead of the provider's words.
+const FAILED: &str = "Codex could not finish the voice request.";
+pub(super) const LOST: &str = "Codex stopped before it finished the voice request.";
 const OVERFLOW: &str =
     "Codex reported more of this voice request than Conn could hold before its run started.";
 
@@ -43,7 +50,8 @@ pub(super) struct Voice {
     native: Option<String>,
     /// A call is being set up, runs or is being torn down.
     live: bool,
-    /// Turn id and the source segments' ids of each `turnInputAccepted`, oldest first.
+    /// Turn id and the keys ([`speech_key`]) of the source segments of each
+    /// `turnInputAccepted`, oldest first.
     accepted: VecDeque<(String, Vec<String>)>,
     /// Voice turns that got a run: native turn id, run id.
     runs: VecDeque<(String, String)>,
@@ -53,7 +61,9 @@ pub(super) struct Voice {
 
 /// A segment already shown, kept so a later `turnInputAccepted` can link it to a run.
 struct Spoken {
+    /// The native item id.
     item: String,
+    /// [`speech_key`].
     key: String,
     user: bool,
     text: String,
@@ -81,11 +91,11 @@ impl Voice {
             .map(|(_, run)| run.as_str())
     }
 
-    /// The run whose turn answers the segment `item`, once both are known.
-    fn run_for(&self, item: &str) -> Option<String> {
+    /// The run whose turn answers the segment `key`, once both are known.
+    fn run_for(&self, key: &str) -> Option<String> {
         self.accepted
             .iter()
-            .filter(|(_, sources)| sources.iter().any(|s| s == item))
+            .filter(|(_, sources)| sources.iter().any(|s| s == key))
             .find_map(|(turn, _)| self.run_of(turn))
             .map(str::to_owned)
     }
@@ -94,6 +104,43 @@ impl Voice {
     pub(super) fn sizes(&self) -> usize {
         self.accepted.len() + self.runs.len() + self.spoken.len() + self.parked.len()
     }
+}
+
+/// The one identity of an utterance. Codex numbers the items of each realtime session afresh.
+fn speech_key(thread: &str, session: &str, item: &str) -> String {
+    ids::join_id(
+        "voice",
+        &["thread", thread, "session", session, "item", item],
+    )
+}
+
+/// A Codex error as a turn may show it: unchanged, or for a voice turn only what classifies it,
+/// which is Codex's own code, its HTTP status, the retry count and the account codes Conn knows.
+pub(super) fn shown_error(voice: bool, error: &Value) -> Cow<'_, Value> {
+    if !voice || error.is_null() {
+        return Cow::Borrowed(error);
+    }
+    let texts = ["additionalDetails", "message"].map(|key| error[key].as_str().unwrap_or(""));
+    let known = texts
+        .iter()
+        .map(|text| failure_json("", text, None, None))
+        .find_map(|known| known["code"].as_str().map(str::to_owned));
+    let message = known.unwrap_or_else(|| match retries::progress(texts[1]) {
+        Some((attempt, max)) => format!("{FAILED} Attempt {attempt}/{max}."),
+        None => FAILED.to_owned(),
+    });
+    let plain = |code: &str| code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric());
+    let info = match &error["codexErrorInfo"] {
+        Value::String(code) if plain(code) => json!(code),
+        Value::Object(info) => match info.iter().next() {
+            Some((code, detail)) if plain(code) => {
+                json!({code: {"httpStatusCode": detail["httpStatusCode"].as_u64()}})
+            }
+            _ => Value::Null,
+        },
+        _ => Value::Null,
+    };
+    Cow::Owned(json!({"message": message, "codexErrorInfo": info}))
 }
 
 fn keep<T>(list: &mut VecDeque<T>, entry: T, max: usize) {
@@ -128,6 +175,13 @@ impl<E: Env> Mapper<E> {
     /// The call ended. A turn it had accepted keeps running.
     pub fn end_voice(&mut self) {
         self.voice.live = false;
+    }
+
+    /// Whether the running turn behind a provider turn id came from a voice call.
+    pub fn is_voice_turn(&self, provider_turn_id: &str) -> bool {
+        self.native_turn(provider_turn_id)
+            .and_then(|native| self.turns.get(&native))
+            .is_some_and(|turn| turn.voice)
     }
 
     /// Whether a voice turn still waits for its run, or an earlier one is being stopped.
@@ -256,7 +310,8 @@ impl<E: Env> Mapper<E> {
         let parked = self.voice.parked.pop_front()?;
         let mut out = Vec::new();
         self.begin_turn(native, input);
-        let pending = self.pending_turns.remove(native)?;
+        let mut pending = self.pending_turns.remove(native)?;
+        pending.voice = true;
         let run = pending.run_id.clone();
         self.register(native, &parked.turn, pending, parked.started_at, &mut out);
         if parked.overflow
@@ -329,13 +384,14 @@ impl<E: Env> Mapper<E> {
                 let Some(turn) = turn.as_ref().and_then(Value::as_str) else {
                     return;
                 };
+                let session = item["realtimeSessionId"].as_str().unwrap_or_default();
                 let sources = field("source_event_ids", "sourceEventIds");
                 let sources: Vec<String> = sources
                     .as_ref()
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .filter_map(|id| Some(speech_key(thread, session, id.as_str()?)))
                     .take(MAX_SPOKEN)
                     .collect();
                 keep(
@@ -377,7 +433,7 @@ impl<E: Env> Mapper<E> {
         if self.voice.spoken.iter().any(|s| s.key == key) {
             return;
         }
-        let run = self.voice.run_for(id);
+        let run = self.voice.run_for(&key);
         let spoken = Spoken {
             item: id.to_owned(),
             key,
@@ -406,7 +462,7 @@ impl<E: Env> Mapper<E> {
     fn link_speech(&mut self, thread: &str, out: &mut Vec<Out>) {
         let mut spoken = std::mem::take(&mut self.voice.spoken);
         for segment in spoken.iter_mut().filter(|s| !s.linked) {
-            if let Some(run) = self.voice.run_for(&segment.item) {
+            if let Some(run) = self.voice.run_for(&segment.key) {
                 segment.linked = true;
                 self.show(thread, segment, Some(&run), out);
             }
@@ -448,7 +504,7 @@ impl<E: Env> Mapper<E> {
         } else {
             item["streaming"] = json!(false);
         }
-        push_event(out, json!({"type": "message.updated", "message": message}));
-        push_event(out, json!({"type": "turn_item.updated", "turnItem": item}));
+        push_event(out, json!({"type": "speech.message", "message": message}));
+        push_event(out, json!({"type": "speech.item", "turnItem": item}));
     }
 }

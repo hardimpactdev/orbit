@@ -6,8 +6,9 @@
 //! a [`VoiceEnd`] leaves here.
 //!
 //! `thread/realtime/closed`, `error` and `sdp` name the thread but no call. A teardown
-//! therefore waits for `closed` before it frees the thread. When that never came, the next
-//! call ignores these frames until its own `started`, or until the late `closed` arrives.
+//! therefore waits for `closed` before it frees the thread. When that never came, the next call
+//! first unloads the native thread: its `thread/closed` comes after everything the old call can
+//! still say, so whatever comes later is the new call's.
 
 use std::sync::{
     Arc,
@@ -39,9 +40,8 @@ enum Signal {
 pub(super) struct Slot {
     id: u64,
     signals: mpsc::Sender<Signal>,
-    /// `thread/realtime/start` went out.
+    /// `thread/realtime/start` went out: from here on the signals are this call's.
     sent: bool,
-    started: bool,
 }
 
 #[derive(Default)]
@@ -50,6 +50,8 @@ pub(super) struct Voice {
     seq: u64,
     /// An earlier call was freed without its `closed`.
     unconfirmed: bool,
+    /// The native thread's `thread/closed` came since [`separate_from_last_call`] asked.
+    unloaded: bool,
 }
 
 impl Voice {
@@ -71,16 +73,12 @@ pub(super) fn frame(inner: &Inner, method: &str, params: &Value) {
     }
     let voice = &mut state.voice;
     let closed = method == "thread/realtime/closed";
+    // Before its own start a call has said nothing: this is an earlier one's.
     let Some(slot) = voice.slot.as_mut().filter(|slot| slot.sent) else {
         voice.unconfirmed &= !closed;
         return;
     };
     let signal = match method {
-        "thread/realtime/started" => {
-            slot.started = true;
-            voice.unconfirmed = false;
-            return;
-        }
         "thread/realtime/sdp" => {
             Signal::Answer(params["sdp"].as_str().and_then(|s| Sdp::new(s.to_owned())))
         }
@@ -88,12 +86,20 @@ pub(super) fn frame(inner: &Inner, method: &str, params: &Value) {
         "thread/realtime/closed" => Signal::Closed,
         _ => return,
     };
-    if voice.unconfirmed && !slot.started {
-        voice.unconfirmed = !closed;
-        return;
-    }
     // Full: the task has more than one reason to end already.
     let _ = slot.signals.try_send(signal);
+}
+
+/// Codex unloaded the root thread, in order with the frames before it.
+pub(super) fn unloaded(inner: &Inner, thread: &str) {
+    let mut state = inner.lock();
+    if state
+        .thread
+        .as_ref()
+        .is_some_and(|(root, _)| root == thread)
+    {
+        state.voice.unloaded = true;
+    }
 }
 
 /// The app-server is gone, and every call with it.
@@ -156,6 +162,10 @@ impl CodexSession {
                 || state.orphan_turns.contains_key(&native)
                 || state.restart_loads.contains_key(&native)
                 || mapper.goal_status(&native).as_deref() == Some("active")
+                // The unload that parts the calls would end this work.
+                || (state.voice.unconfirmed
+                    && (!mapper.idle_targets(&native).is_empty()
+                        || !mapper.open_child_threads().is_empty()))
             {
                 return Err(VoiceRefusal::Busy);
             }
@@ -171,7 +181,6 @@ impl CodexSession {
                 id,
                 signals,
                 sent: false,
-                started: false,
             });
             id
         };
@@ -240,6 +249,43 @@ fn end_of(error: &CallError) -> VoiceEnd {
     }
 }
 
+/// Unloads the native thread after a call whose end Codex never confirmed, and waits until the
+/// last frame of its old life was read. The load that follows starts a new one.
+async fn separate_from_last_call(inner: &Inner, native: &str) -> Result<(), VoiceEnd> {
+    if !inner.lock().voice.unconfirmed {
+        return Ok(());
+    }
+    if let Some(generation) = inner.server.generation() {
+        inner.lock().voice.unloaded = false;
+        let answer = inner
+            .server
+            .request_on(
+                generation,
+                "thread/unsubscribe",
+                json!({"threadId": native}),
+            )
+            .await
+            .map_err(|e| end_of(&e))?;
+        inner.server.forget_loaded(native);
+        if let Some((_, loaded_on)) = &mut inner.lock().thread {
+            *loaded_on = None;
+        }
+        if answer["status"] != "notLoaded" {
+            loop {
+                let progressed = inner.progressed.notified();
+                tokio::pin!(progressed);
+                progressed.as_mut().enable();
+                if inner.lock().voice.unloaded {
+                    break;
+                }
+                progressed.await;
+            }
+        }
+    }
+    inner.lock().voice.unconfirmed = false;
+    Ok(())
+}
+
 /// Loads the thread, gives it the settings a text turn would run with, and starts the call.
 /// Codex starts the call's turns itself, so they take their permissions from the thread.
 async fn set_up(
@@ -249,6 +295,7 @@ async fn set_up(
     input: &StartVoiceInput,
     sent: &AtomicBool,
 ) -> Result<(), VoiceEnd> {
+    separate_from_last_call(inner, native).await?;
     let listing = inner.listing();
     let model = launch::ThreadModel::of(&listing, &input.model_selection);
     inner
@@ -284,6 +331,7 @@ async fn set_up(
         slot_of(&mut state, id).ok_or(VoiceEnd::Failed)?.sent = true;
     }
     sent.store(true, Ordering::SeqCst);
+    inner.server.carries_voice(generation);
     let result = inner
         .server
         .request_on(generation, "thread/realtime/start", params)
@@ -311,8 +359,6 @@ async fn run(
         let set_up = set_up(&inner, id, &native, &input, &sent);
         tokio::pin!(set_up);
         let (mut ready, mut answered) = (false, false);
-        // Loading the thread, its settings, the start and the answer.
-        let deadline = Instant::now() + inner.voice_setup_timeout;
         loop {
             tokio::select! {
                 biased;
@@ -340,7 +386,7 @@ async fn run(
                     Ok(()) => ready = true,
                     Err(end) => break end,
                 },
-                () = tokio::time::sleep_until(deadline), if !(ready && answered) => {
+                () = tokio::time::sleep_until(input.deadline), if !(ready && answered) => {
                     break VoiceEnd::TimedOut;
                 }
             }

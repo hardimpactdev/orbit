@@ -39,6 +39,18 @@ fn validate_child(tx: &Tx<'_>, child: &Value) -> Result<(), CommandError> {
     if !child["deletedAt"].is_null() {
         return reject("A deleted thread cannot change subagent membership.");
     }
+    if native_work_active(tx, child)? {
+        return reject(
+            "An active provider-native child cannot change subagent membership; wait for its work to finish.",
+        );
+    }
+    Ok(())
+}
+
+/// Whether the provider works on the thread outside the engine's runs: a native subagent, seen
+/// from its parent's task, its own root node or its own provider turn. The parent's session
+/// follows that work, so nothing else may take the native thread meanwhile.
+pub(crate) fn native_work_active(tx: &Tx<'_>, child: &Value) -> crate::store::StoreResult<bool> {
     let child_id = child["id"].as_str().unwrap_or_default();
     let native_task_active = if let Some(parent) = current_parent(child) {
         tx.entities_where(parent, "subagents", "childThreadId", child_id)?
@@ -54,12 +66,7 @@ fn validate_child(tx: &Tx<'_>, child: &Value) -> Result<(), CommandError> {
         .entities(child_id, "providerTurns")?
         .iter()
         .any(|turn| turn["runAttemptId"].is_null() && families::work_active(turn));
-    if native_task_active || runless_node_active || runless_turn_active {
-        return reject(
-            "An active provider-native child cannot change subagent membership; wait for its work to finish.",
-        );
-    }
-    Ok(())
+    Ok(native_task_active || runless_node_active || runless_turn_active)
 }
 
 /// A change computed against a parent the child no longer has is refused, so a tool never

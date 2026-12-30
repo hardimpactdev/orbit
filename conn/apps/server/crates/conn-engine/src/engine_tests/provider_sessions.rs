@@ -1027,7 +1027,8 @@ const OFFER: &str = "v=0\r\na=ice-pwd:synthetic-offer-secret\r\n";
 const ANSWER: &str = "v=0\r\na=ice-pwd:synthetic-answer-secret\r\n";
 
 /// Answers calls at once and text turns with `pong` (a text with `hang` waits). The frames a
-/// test writes to `emit` go out as if Codex sent them.
+/// test writes to `emit` go out as if Codex sent them, also as late answers. While `stall`
+/// exists, loads of a thread get no answer. `stderr` is what the process says as it exits.
 const APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 (while test -e "$0"; do
@@ -1036,29 +1037,38 @@ emit() { printf '%s\n' "$1"; }
 done) &
 trap "kill $!" EXIT
 turns=0
+threads=0
 while IFS= read -r line; do
+  # Before the line is logged: a test that saw the line may remove the file.
+  stalled=no; test -e "$0.stall" && stalled=yes
   printf '%s\n' "$line" >> "$0.stdin"
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+  thread=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"Conn/0.180.0 (x)\"}}" ;;
     *'"method":"initialized"'*) ;;
     *'"method":"config/read"'*) emit "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
     *'"method":"thread/goal/get"'*) emit "{\"id\":$id,\"result\":{\"goal\":null}}" ;;
     *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
-      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
+      test $stalled = yes && continue
+      case "$line" in *thread/start*) threads=$((threads + 1)); thread="th$threads" ;; esac
+      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
+    *'"method":"thread/read"'*)
+      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"model\":\"gpt-6-luna\"}}}" ;;
     *'"method":"turn/start"'*)
       turns=$((turns + 1))
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"text$turns\",\"startedAt\":null}}}"
-      case "$line" in *hang*) continue ;; esac
-      emit "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"th1\",\"turnId\":\"text$turns\",\"item\":{\"type\":\"agentMessage\",\"id\":\"pong$turns\",\"text\":\"pong $turns\",\"phase\":\"final_answer\"}}}"
-      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th1\",\"turn\":{\"id\":\"text$turns\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+      case "$line" in *hang*) continue ;; *die*) cat "$0.stderr" >&2; exit 3 ;; esac
+      emit "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"text$turns\",\"item\":{\"type\":\"agentMessage\",\"id\":\"pong$turns\",\"text\":\"pong $turns\",\"phase\":\"final_answer\"}}}"
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$thread\",\"turn\":{\"id\":\"text$turns\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+    *'"method":"turn/interrupt"'*'"die"'*) cat "$0.stderr" >&2; exit 3 ;;
     *'"method":"thread/realtime/start"'*)
       emit "{\"id\":$id,\"result\":{}}"
-      emit '{"method":"thread/realtime/started","params":{"threadId":"th1","realtimeSessionId":"rt1","version":"v3"}}'
-      emit '{"method":"thread/realtime/sdp","params":{"threadId":"th1","sdp":"v=0\r\na=ice-pwd:synthetic-answer-secret\r\n"}}' ;;
+      emit "{\"method\":\"thread/realtime/started\",\"params\":{\"threadId\":\"$thread\",\"realtimeSessionId\":\"rt1\",\"version\":\"v3\"}}"
+      emit "{\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"$thread\",\"sdp\":\"v=0\\r\\na=ice-pwd:synthetic-answer-secret\\r\\n\"}}" ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
-      emit '{"method":"thread/realtime/closed","params":{"threadId":"th1","reason":"requested"}}' ;;
+      emit "{\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"$thread\",\"reason\":\"requested\"}}" ;;
     *'"id":'*) emit "{\"id\":$id,\"result\":{}}" ;;
   esac
 done
@@ -1074,6 +1084,11 @@ type CallStream = tokio::sync::mpsc::Receiver<Result<Value, Value>>;
 
 impl Voice {
     async fn open(name: &str) -> Self {
+        Self::open_within(name, Duration::from_secs(20)).await
+    }
+
+    /// A call that has no answer within `setup` times out.
+    async fn open_within(name: &str, setup: Duration) -> Self {
         let db = TempDb::new(&format!("voice-{name}"));
         let binary = db.0.join("codex");
         conn_support::test_util::executable(&binary, APP_SERVER).unwrap();
@@ -1098,6 +1113,7 @@ impl Voice {
         config.clock = clock.clone();
         config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
         config.idle_max_hold = Duration::from_secs(60);
+        config.voice_setup_timeout = setup;
         let engine = SqliteEngine::open(config).unwrap();
         std::fs::create_dir_all(ROOT).unwrap();
         let mut thread = create("t1", "create");
@@ -1125,7 +1141,18 @@ impl Voice {
 
     /// An answered call of `owner` and its id.
     async fn call(&self, owner: u64) -> (CallStream, String) {
-        let mut items = self.start(owner).await.expect("the thread is free");
+        // As a client does: a session that still closes is busy for a moment.
+        let mut items = timeout(Duration::from_secs(10), async {
+            loop {
+                match self.start(owner).await {
+                    Ok(items) => return items,
+                    Err(refused) => assert_eq!(refused["retryable"], true, "{refused}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the thread is free");
         let accepted = item(&mut items).await;
         assert_eq!(accepted["type"], "accepted");
         let id = accepted["callId"].as_str().unwrap().to_owned();
@@ -1757,5 +1784,422 @@ async fn realtime_direct_tail_once() {
             "pong 2"
         ]
     );
+    v.finish().await;
+}
+
+/// Until the call's thread is free again.
+async fn freed(v: &Voice, thread: &str) {
+    timeout(Duration::from_secs(5), async {
+        while v.engine.inner().voice.holds(thread) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the call frees its thread");
+}
+
+/// Everything stored of or sent to clients about `t1`: events, projection, a replay for a new
+/// subscriber, and the database files.
+async fn durable(v: &Voice) -> Vec<u8> {
+    let mut stream = v
+        .engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    let mut all = format!(
+        "{:?}{}{}",
+        v.engine.test_events("t1").await,
+        projection(&v.engine, "t1").await,
+        next(&mut stream).await
+    )
+    .into_bytes();
+    for file in ["engine.sqlite", "engine.sqlite-wal"] {
+        all.extend(std::fs::read(v.db.0.join(file)).unwrap_or_default());
+    }
+    all
+}
+
+fn holds(bytes: &[u8], needle: &str) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// The call's id and descriptions are for its owner's stream. A session that the call opens,
+/// cold or after an eviction, leaves no trace of them for anyone else.
+#[tokio::test]
+async fn realtime_signaling_is_never_stored() {
+    let v = Voice::open("transient").await;
+    for round in ["cold", "evicted"] {
+        let (mut items, id) = v.call(1).await;
+        assert_eq!(
+            v.engine.stop_voice_call(1, "t1", &id).unwrap(),
+            json!({"stopping": true})
+        );
+        assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+        let unique = id.strip_prefix("voice-call:").unwrap();
+        let durable = durable(&v).await;
+        for needle in [id.as_str(), unique, "ice-pwd"] {
+            assert!(!holds(&durable, needle), "{round}: {needle} is stored");
+        }
+        v.clock.advance(Duration::from_secs(3600));
+        v.engine.release_idle_sessions().await;
+        assert_eq!(v.engine.inner().live_count(), 0);
+    }
+    assert_eq!(v.wire("thread/resume").len(), 1);
+    v.finish().await;
+}
+
+/// A subagent at work has no run of its own, and its parent's session follows it. A call on it
+/// is busy, and the parent still hears how it ends.
+#[tokio::test]
+async fn realtime_owner_lifetime_leaves_a_working_native_child_alone() {
+    let v = Voice::open("child").await;
+    dispatch(&v.engine, message("t1", "spawn", "hang")).await;
+    v.until("the turn runs", |view| {
+        view["providerTurns"][0]["status"] == "running"
+    })
+    .await;
+    let child_turn = |method: &str, status: &str| {
+        json!({"method": method, "params": {"threadId": "ch1",
+            "turn": {"id": "ct1", "status": status, "startedAt": 1, "completedAt": 4}}})
+    };
+    v.emit(&[
+        frame(
+            "item/started",
+            json!({"turnId": "text1", "item": {"type": "subAgentActivity", "id": "a1",
+                "kind": "started", "agentThreadId": "ch1", "agentPath": "/root/helper"}}),
+        ),
+        child_turn("turn/started", "inProgress"),
+        voice_turn("text1", Some("completed")),
+    ])
+    .await;
+    let view = v
+        .until("the child works alone", |view| {
+            view["runs"][0]["status"] == "completed"
+                && view["subagents"][0]["status"] == "running"
+                && view["subagents"][0]["childThreadId"].is_string()
+        })
+        .await;
+    let child = view["subagents"][0]["childThreadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    timeout(Duration::from_secs(5), async {
+        while projection(&v.engine, &child).await["providerTurns"][0]["status"] != "running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child's turn runs");
+
+    let refused = v.engine.start_voice_call(1, child, OFFER.into()).await;
+    assert!(
+        matches!(&refused, Err(EngineError::Rejected(e))
+            if e["reason"] == "busy" && e["retryable"] == true),
+        "{refused:?}"
+    );
+    assert!(v.wire("thread/resume").is_empty());
+    assert!(v.wire("thread/realtime/start").is_empty());
+    v.emit(&[child_turn("turn/completed", "completed")]).await;
+    v.until("the parent hears of the end", |view| {
+        view["subagents"][0]["status"] == "completed"
+    })
+    .await;
+    v.finish().await;
+}
+
+/// Until Codex loaded the thread there is no call yet, but the thread is held. Hanging up,
+/// going away and the deadline each free it, start nothing late, and leave other threads' work
+/// alone.
+#[tokio::test]
+async fn realtime_owner_lifetime_ends_a_stalled_load() {
+    let v = Voice::open_within("stall", Duration::from_secs(3)).await;
+    // Another thread works on the same app-server throughout.
+    let mut other = create("t2", "create-2");
+    other["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-6-luna"});
+    dispatch(&v.engine, other).await;
+    dispatch(&v.engine, message("t2", "work", "hang")).await;
+    timeout(Duration::from_secs(5), async {
+        while projection(&v.engine, "t2").await["providerTurns"][0]["status"] != "running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the other thread works");
+
+    let stall = v.db.0.join("codex.stall");
+    for (load, loads_before) in [("thread/start", 1), ("thread/resume", 0)] {
+        let calls = v.wire("thread/realtime/start").len();
+        for (n, way) in ["hangs up", "disconnects", "waits"].into_iter().enumerate() {
+            std::fs::write(&stall, "").unwrap();
+            let mut items = v.start(1).await.expect("the thread is free");
+            let id = item(&mut items).await["callId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            timeout(Duration::from_secs(5), async {
+                while v.wire(load).len() <= loads_before + n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the load is under way");
+            let request = v.wire(load).pop().unwrap()["id"].clone();
+            match way {
+                "hangs up" => {
+                    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+                    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+                }
+                "disconnects" => drop(items),
+                _ => assert_eq!(item(&mut items).await, ended(&id, "timed_out")),
+            }
+            freed(&v, "t1").await;
+            // The thread takes text at once: nothing waits for the load.
+            assert_eq!(projection(&v.engine, "t1").await["runs"], json!([]));
+            // The load's late answer starts no call.
+            std::fs::remove_file(&stall).unwrap();
+            v.emit(&[
+                json!({"id": request, "result": {"thread": {"id": "late", "createdAt": 1,
+                "updatedAt": 2}}}),
+            ])
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(v.wire("thread/realtime/start").len(), calls);
+        }
+        // A thread that a given-up start still made is unloaded again. A resumed one is t1's.
+        let unloaded = || {
+            let frames = v.wire("thread/unsubscribe");
+            let late = |f: &&Value| f["params"]["threadId"] == "late";
+            frames.iter().filter(late).count()
+        };
+        timeout(Duration::from_secs(5), async {
+            while unloaded() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{}",
+                std::fs::read_to_string(v.db.0.join("codex.stdin")).unwrap()
+            )
+        });
+        assert_eq!(unloaded(), 3);
+        // A clean retry.
+        let (mut items, id) = v.call(1).await;
+        assert_eq!(v.wire("thread/realtime/start").len(), calls + 1);
+        v.engine.stop_voice_call(1, "t1", &id).unwrap();
+        assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+        v.engine.inner().close_session("t1").await;
+    }
+    assert_eq!(v.wire("initialize").len(), 1, "one app-server all along");
+    v.emit(&[
+        json!({"method": "turn/completed", "params": {"threadId": "th1",
+        "turn": {"id": "text1", "status": "completed", "completedAt": 3}}}),
+    ])
+    .await;
+    let view = run_to_end(&v.engine, "t2", "run:t2:1").await;
+    assert_eq!(view["runs"][0]["status"], "completed");
+    v.finish().await;
+}
+
+/// A settled thread stays settled while its user talks in it. Its cleanup waits for the end of
+/// the call, not for the end of each request.
+#[tokio::test]
+async fn realtime_handoff_once_keeps_the_call_on_a_settled_thread() {
+    let v = Voice::open("settled").await;
+    v.text("first", "hello", "run:t1:1").await;
+    dispatch(
+        &v.engine,
+        json!({"type": "thread.settle", "commandId": "settle", "threadId": "t1"}),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while v.engine.inner().live_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settling closes the session");
+    let (mut items, id) = v.call(1).await;
+    for (n, turn) in ["v1", "v2"].into_iter().enumerate() {
+        v.emit(&[
+            speech(&format!("e{n}"), "user", "a synthetic request"),
+            voice_turn(turn, None),
+            project_show(turn, "completed"),
+            voice_turn(turn, Some("completed")),
+        ])
+        .await;
+        run_to_end(&v.engine, "t1", &format!("run:t1:{}", n + 2)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(items.try_recv().is_err(), "the call goes on after {turn}");
+        assert_eq!(v.engine.inner().live_count(), 1);
+    }
+    assert_eq!(v.wire("thread/realtime/start").len(), 1);
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    timeout(Duration::from_secs(5), async {
+        while v.engine.inner().live_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the settled thread's session closes after the call");
+    let view = projection(&v.engine, "t1").await;
+    assert_eq!(view["thread"]["settledOverride"], "settled");
+    assert_eq!(items_of(&view, "dynamic_tool").len(), 2);
+
+    // Settling it again, as an explicit act, still ends a call.
+    dispatch(
+        &v.engine,
+        json!({"type": "thread.unsettle", "commandId": "unsettle", "threadId": "t1",
+            "reason": "user"}),
+    )
+    .await;
+    let (mut items, id) = v.call(1).await;
+    dispatch(
+        &v.engine,
+        json!({"type": "thread.settle", "commandId": "settle-2", "threadId": "t1"}),
+    )
+    .await;
+    assert_eq!(item(&mut items).await, ended(&id, "provider_lost"));
+    v.finish().await;
+}
+
+/// Talking on while a request is at work: only the words that a turn accepted join its run.
+#[tokio::test]
+async fn realtime_direct_tail_once_beside_running_work() {
+    let v = Voice::open("beside").await;
+    let (mut items, id) = v.call(1).await;
+    v.emit(&[
+        speech("asked", "user", "show the project"),
+        voice_turn("v1", None),
+        project_show("v1", "inProgress"),
+    ])
+    .await;
+    v.until("the voice run works", |view| {
+        items_of(view, "dynamic_tool").len() == 1
+    })
+    .await;
+    v.emit(&[
+        speech("aside", "user", "nice weather"),
+        speech("reply", "assistant", "It is."),
+        frame(
+            "thread/realtime/item/completed",
+            json!({"item": {"type": "turnInputAccepted", "id": "a1", "realtimeSessionId": "rt1",
+                "handoff_id": "h1", "mode": "start", "input": "x", "input_item_id": "in1",
+                "source_event_ids": ["asked"], "turn_id": "v1"}}),
+        ),
+        project_show("v1", "completed"),
+        voice_turn("v1", Some("completed")),
+    ])
+    .await;
+    let view = run_to_end(&v.engine, "t1", "run:t1:1").await;
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    for (text, run) in [
+        ("show the project", json!("run:t1:1")),
+        ("nice weather", Value::Null),
+        ("It is.", Value::Null),
+    ] {
+        for rows in ["messages", "turnItems"] {
+            let rows: Vec<&Value> = view[rows]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["text"] == text)
+                .collect();
+            assert_eq!(rows.len(), 1, "{text}");
+            assert_eq!(rows[0]["runId"], run, "{text}");
+        }
+    }
+    // The events name no run either.
+    let stored: Vec<Value> = v
+        .engine
+        .stored_events(0, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e["event"].clone())
+        .filter(|e| {
+            ["nice weather", "It is."].contains(&e["payload"]["text"].as_str().unwrap_or(""))
+        })
+        .collect();
+    assert_eq!(stored.len(), 4);
+    assert!(
+        stored
+            .iter()
+            .all(|e| e["runId"].is_null() && e["nodeId"].is_null()),
+        "{stored:?}"
+    );
+    v.finish().await;
+}
+
+/// A voice request that fails says so without the provider's words, which can quote the
+/// signaling: not in history, and not in the log.
+#[tokio::test]
+async fn realtime_handoff_failure_keeps_the_providers_words_out() {
+    let marker = "synthetic-diagnostic a=ice-pwd:synthetic-quoted";
+    // The log is the process's stderr.
+    if let Some(log) =
+        in_own_process("provider_sessions::realtime_handoff_failure_keeps_the_providers_words_out")
+    {
+        for needle in ["synthetic-diagnostic", "ice-pwd"] {
+            assert!(!holds(&log, needle), "{needle} is logged");
+        }
+        return;
+    }
+    let v = Voice::open("failure").await;
+    std::fs::write(v.db.0.join("codex.stderr"), format!("Error: {marker}\n")).unwrap();
+    let (items, _) = v.call(1).await;
+    let error = json!({"message": marker, "additionalDetails": marker,
+        "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 503}}});
+    let mut retry = frame(
+        "error",
+        json!({"turnId": "v1", "willRetry": true, "error": error}),
+    );
+    retry["params"]["error"]["message"] = json!(format!("{marker} 2/5"));
+    let mut failed = voice_turn("v1", Some("failed"));
+    failed["params"]["turn"]["error"] = error.clone();
+    v.emit(&[
+        voice_turn("v1", None),
+        retry,
+        frame(
+            "error",
+            json!({"turnId": "v1", "willRetry": false, "error": error}),
+        ),
+        failed,
+    ])
+    .await;
+    let view = run_to_end(&v.engine, "t1", "run:t1:1").await;
+    assert_eq!(view["runs"][0]["status"], "failed");
+    let failure = &items_of(&view, "error").last().unwrap()["failure"];
+    assert_eq!(failure["code"], "responseStreamDisconnected", "{failure}");
+
+    // The app-server dies while an adopted voice turn works.
+    v.emit(&[voice_turn("die", None)]).await;
+    v.until("the second request runs", |view| {
+        view["runs"][1]["status"] == "running" && view["providerTurns"][1]["status"] == "running"
+    })
+    .await;
+    dispatch(
+        &v.engine,
+        json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1",
+            "runId": "run:t1:2"}),
+    )
+    .await;
+    run_to_end(&v.engine, "t1", "run:t1:2").await;
+    drop(items);
+    freed(&v, "t1").await;
+
+    // A text turn on a process that carried a call: its last words are not shown either.
+    let (items, _) = v.call(1).await;
+    drop(items);
+    freed(&v, "t1").await;
+    let view = v.text("dies", "die", "run:t1:3").await;
+    assert_eq!(view["runs"][2]["status"], "failed");
+    let durable = durable(&v).await;
+    for needle in ["synthetic-diagnostic", "ice-pwd"] {
+        assert!(!holds(&durable, needle), "{needle} is stored");
+    }
     v.finish().await;
 }

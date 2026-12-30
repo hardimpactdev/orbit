@@ -2943,3 +2943,187 @@ fn realtime_direct_tail_once() {
         .unwrap();
     assert!(size <= 65 + 4, "voice state holds {size} entries");
 }
+
+/// Codex numbers a call's items afresh. Speech belongs to a handoff only when both are of the
+/// same call, in whatever order and however late the receipts come.
+#[test]
+fn realtime_handoff_once_across_calls_with_the_same_item_ids() {
+    let receipt = |session: &str, turn: &str| {
+        let mut frame = accepted(turn, json!(["e1"]));
+        frame["params"]["item"]["realtimeSessionId"] = json!(session);
+        frame
+    };
+    /// The run of each utterance's latest row, by its text.
+    fn runs(events: &[Value]) -> std::collections::BTreeMap<String, Value> {
+        rows(events, "user_message")
+            .iter()
+            .map(|row| {
+                (
+                    row["text"].as_str().unwrap().to_owned(),
+                    row["runId"].clone(),
+                )
+            })
+            .collect()
+    }
+    for (receipt_a, receipt_b, late) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let (mut mapper, input) = calling();
+        let mut second = input.clone();
+        second.run_id = "run-b".into();
+        let mut shown = events(&feed(
+            &mut mapper,
+            &[said("A", "e1", "user", "words of A"), turn_begin("va")],
+        ));
+        if receipt_a && !late {
+            shown.extend(events(&feed(&mut mapper, &[receipt("A", "va")])));
+        }
+        shown.extend(events(&mapper.adopt_voice_turn("th", &input).unwrap()));
+        shown.extend(events(&feed(&mut mapper, &[turn_end("va", "completed")])));
+        mapper.end_voice();
+        mapper.begin_voice("th");
+        shown.extend(events(&feed(
+            &mut mapper,
+            &[said("B", "e1", "user", "words of B"), turn_begin("vb")],
+        )));
+        if receipt_b && !late {
+            shown.extend(events(&feed(&mut mapper, &[receipt("B", "vb")])));
+        }
+        shown.extend(events(&mapper.adopt_voice_turn("th", &second).unwrap()));
+        shown.extend(events(&feed(&mut mapper, &[turn_end("vb", "completed")])));
+        if late {
+            let mut receipts = vec![receipt("B", "vb")];
+            if receipt_a {
+                receipts.push(receipt("A", "va"));
+            }
+            shown.extend(events(&feed(&mut mapper, &receipts)));
+        }
+        let run = |accepted: bool, id: &str| if accepted { json!(id) } else { Value::Null };
+        assert_eq!(
+            runs(&shown),
+            [
+                (
+                    "words of A".to_owned(),
+                    run(receipt_a, input.run_id.as_str())
+                ),
+                ("words of B".to_owned(), run(receipt_b, "run-b")),
+            ]
+            .into(),
+            "receipts: A {receipt_a}, B {receipt_b}, late {late}"
+        );
+    }
+}
+
+/// A failed voice turn keeps its status and classification, not Codex's words: they can quote
+/// the signaling. That holds before and after its run took it, for its subagents, and when the
+/// app-server dies. A text turn's failure still says what Codex said.
+#[test]
+fn realtime_handoff_once_failure_keeps_only_its_class() {
+    let words = "synthetic-diagnostic a=ice-pwd:synthetic-quoted";
+    let error = |info: Value| {
+        json!({"message": format!("{words} 2/5"), "additionalDetails": words,
+            "codexErrorInfo": info})
+    };
+    let failed = |turn: &str, info: Value| {
+        let mut end = turn_end(turn, "failed");
+        end["params"]["turn"]["error"] = error(info);
+        end
+    };
+    let notice = |turn: &str, retry: bool, info: Value| {
+        on(
+            turn,
+            "error",
+            json!({"willRetry": retry, "error": error(info)}),
+        )
+    };
+    let http = json!({"responseStreamDisconnected": {"httpStatusCode": 503, "detail": words}});
+    for (info, code, class) in [
+        (http, "responseStreamDisconnected", "provider_error"),
+        (
+            json!("usageLimitExceeded"),
+            "usageLimitExceeded",
+            "usage_limit",
+        ),
+    ] {
+        for parked in [true, false] {
+            let (mut mapper, input) = calling();
+            let frames = [
+                notice("v1", true, info.clone()),
+                notice("v1", false, info.clone()),
+                failed("v1", info.clone()),
+            ];
+            let mut shown = events(&feed(&mut mapper, &[turn_begin("v1")]));
+            if parked {
+                shown.extend(events(&feed(&mut mapper, &frames)));
+            }
+            shown.extend(events(&mapper.adopt_voice_turn("th", &input).unwrap()));
+            if !parked {
+                shown.extend(events(&feed(&mut mapper, &frames)));
+            }
+            let end = of_type(&shown, "turn.terminal")[0];
+            assert_eq!(end["status"], "failed");
+            assert_eq!(end["failure"]["code"], code);
+            assert_eq!(end["failure"]["class"], class);
+            assert!(
+                rows(&shown, "error")
+                    .iter()
+                    .any(|row| row["retry"]["attempt"] == 2 && row["retry"]["maxAttempts"] == 5)
+            );
+            assert!(
+                !json!(shown).to_string().contains("synthetic-"),
+                "{shown:?}"
+            );
+        }
+    }
+    for parked in [true, false] {
+        let (mut mapper, input) = calling();
+        let mut shown = events(&feed(&mut mapper, &[turn_begin("v1")]));
+        if parked {
+            shown.extend(events(&mapper.on_exit(false, words)));
+        }
+        shown.extend(events(&mapper.adopt_voice_turn("th", &input).unwrap()));
+        if !parked {
+            // Its subagent dies with it.
+            shown.extend(events(&feed(
+                &mut mapper,
+                &[
+                    on(
+                        "v1",
+                        "item/started",
+                        json!({"item": {"type": "subAgentActivity", "id": "a1",
+                    "kind": "started", "agentThreadId": "child", "agentPath": "/root/helper"}}),
+                    ),
+                    json!({"method": "turn/started", "params": {"threadId": "child",
+                    "turn": {"id": "c1", "status": "inProgress", "startedAt": 1}}}),
+                    json!({"method": "error", "params": {"threadId": "child", "turnId": "c1",
+                    "willRetry": true, "error": error(json!("other"))}}),
+                ],
+            )));
+            shown.extend(events(&mapper.on_exit(false, words)));
+        }
+        let end = of_type(&shown, "turn.terminal")[0];
+        assert_eq!(end["status"], "failed");
+        assert_eq!(end["failure"]["code"], "codex_process_exited");
+        assert!(
+            !json!(shown).to_string().contains("synthetic-"),
+            "{shown:?}"
+        );
+    }
+
+    let (mut mapper, input) = calling();
+    mapper.end_voice();
+    mapper.begin_turn("th", &input);
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "t1", "startedAt": null}}));
+    let text = events(&feed(&mut mapper, &[failed("t1", json!("other"))]));
+    let end = of_type(&text, "turn.terminal")[0];
+    assert!(
+        end["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic-diagnostic")
+    );
+}

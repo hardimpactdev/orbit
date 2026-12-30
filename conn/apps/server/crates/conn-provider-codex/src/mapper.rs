@@ -192,6 +192,9 @@ struct Turn {
     context_window: Option<u64>,
     runtime_mode: String,
     has_policy_override: bool,
+    /// A voice call started it, or a turn it continues or belongs to: what the provider says
+    /// about its failure can quote the signaling ([`voice::safe_error`]).
+    voice: bool,
     /// The child native thread when this is a subagent's turn (a key of `subagents`).
     subagent: Option<String>,
     provider_thread_id: String,
@@ -260,6 +263,8 @@ struct UsageState {
 #[derive(Clone)]
 struct PendingTurn {
     has_prompt: bool,
+    /// See [`Turn::voice`].
+    voice: bool,
     thread_id: String,
     run_id: String,
     run_ordinal: u32,
@@ -443,6 +448,10 @@ fn push_event(out: &mut Vec<Out>, mut value: Value) {
         }
         "turn_item.updated" => take(&mut value, "turnItem")
             .map(|turn_item| ProviderEvent::TurnItemUpdated { turn_item }),
+        "speech.message" => take(&mut value, "message")
+            .map(|message| ProviderEvent::SpeechMessageUpdated { message }),
+        "speech.item" => take(&mut value, "turnItem")
+            .map(|turn_item| ProviderEvent::SpeechItemUpdated { turn_item }),
         "plan.updated" => take(&mut value, "plan").map(|plan| ProviderEvent::PlanUpdated { plan }),
         "runtime_request.updated" => take(&mut value, "threadId").and_then(|thread_id| {
             Ok(ProviderEvent::RuntimeRequestUpdated {
@@ -568,6 +577,7 @@ impl<E: Env> Mapper<E> {
             native_thread_id.to_owned(),
             PendingTurn {
                 has_prompt: false,
+                voice: false,
                 thread_id: input.thread_id.as_str().to_owned(),
                 run_id: input.run_id.as_str().to_owned(),
                 run_ordinal: input.run_ordinal,
@@ -798,6 +808,7 @@ impl<E: Env> Mapper<E> {
             context_window: p.context_window,
             runtime_mode: p.runtime_mode,
             has_policy_override: p.has_policy_override,
+            voice: p.voice,
             subagent: None,
             provider_thread_id: p.provider_thread_id,
             provider_session_id: p.provider_session_id,
@@ -1055,6 +1066,10 @@ impl<E: Env> Mapper<E> {
             self.finalize(native, "interrupted", now, None, None, out);
             return;
         }
+        let detail = match self.turns.get(native) {
+            Some(turn) if turn.voice => voice::LOST,
+            _ => detail,
+        };
         if let Some(turn) = self.turns.get_mut(native) {
             let mut failure = failure_json(
                 "transport_error",
@@ -2181,15 +2196,16 @@ impl<E: Env> Mapper<E> {
         let Some(turn) = self.turns.get_mut(turn_id) else {
             return;
         };
+        let error = voice::shown_error(turn.voice, &p["error"]);
+        let error = error.as_ref();
         if p["willRetry"] == true {
             let at = self.env.now();
             self.retries
                 .entry(turn_id.to_owned())
                 .or_insert_with(|| retries::Retry::new(turn, &at))
-                .notice(&p["error"], &at, out);
+                .notice(error, &at, out);
             return;
         }
-        let error = &p["error"];
         let code = error_info_code(&error["codexErrorInfo"]);
         let message = error["message"].as_str().unwrap_or_default().to_owned();
         let shown = trimmed(&error["additionalDetails"]).unwrap_or_else(|| message.clone());
@@ -2299,7 +2315,9 @@ impl<E: Env> Mapper<E> {
             status = "interrupted";
         }
         let completed_at = codex_time(&mut self.env, &p["turn"]["completedAt"]);
-        let error = &p["turn"]["error"];
+        let voice = self.turns.get(&native).is_some_and(|turn| turn.voice);
+        let error = voice::shown_error(voice, &p["turn"]["error"]);
+        let error = error.as_ref();
         let message = error["message"].as_str();
         let info = (!error["codexErrorInfo"].is_null()).then(|| error["codexErrorInfo"].clone());
         let fails_with = (status != "failed")

@@ -382,6 +382,21 @@ impl Tx<'_> {
     }
 }
 
+impl Tx<'_> {
+    /// Whether an earlier write still has the thread's provider session to close.
+    pub(crate) fn closing_session(&self, thread_id: &str) -> StoreResult<bool> {
+        self.sql()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM effect_outbox
+                 WHERE thread_id = ?1 AND status IN ('pending', 'running')
+                   AND effect_type IN ('provider-session.detach', 'provider-session.detach-thread'))",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(err)
+    }
+}
+
 impl Store {
     /// Whether a settle of the thread still has its scheduled tasks to disable.
     pub(crate) fn disabling_schedules(&self, thread_id: &str) -> StoreResult<bool> {

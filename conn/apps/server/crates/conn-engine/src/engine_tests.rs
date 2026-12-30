@@ -15210,6 +15210,28 @@ async fn force_stop_during_a_slow_start_ends_the_run_before_provider_start() {
     );
 }
 
+/// Runs the calling test (`test`, its path below this module) again in a process of its own, for
+/// one that changes or reads what a process has only once. `Some` with that process's output in
+/// the caller, once the test passed there; `None` in that process, which goes on with the body.
+fn in_own_process(test: &str) -> Option<Vec<u8>> {
+    const MARK: &str = "CONN_TEST_OWN_PROCESS";
+    if std::env::var_os(MARK).is_some() {
+        return None;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("engine_tests::{test}"), "--nocapture"])
+        .env(MARK, "1")
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let shown = String::from_utf8_lossy(&text);
+    assert!(
+        output.status.success() && shown.contains("1 passed"),
+        "{shown}"
+    );
+    Some(text)
+}
+
 /// A host whose user manager runs every scope, for [`force_stop_kills_the_agent_scope_of_a_slow_start`].
 struct ScopeHost {
     killed: std::sync::Mutex<Vec<std::path::PathBuf>>,
@@ -15265,9 +15287,12 @@ impl conn_provider_support::agent_scope::SystemHost for ScopeHost {
 
 /// Force stop before the provider accepted the turn (a throttled Claude boot, a hung ACP open)
 /// SIGKILLs the thread's agent scope too, as upstream does first in every case. The scope is
-/// installed for the whole test binary; only this test's thread is ever tracked in it.
+/// installed for the whole process, which would wrap the CLIs other tests start as well.
 #[tokio::test(flavor = "current_thread")]
 async fn force_stop_kills_the_agent_scope_of_a_slow_start() {
+    if in_own_process("force_stop_kills_the_agent_scope_of_a_slow_start").is_some() {
+        return;
+    }
     use conn_provider_support::agent_scope::{self, AgentScope, ScopeTarget};
     let host = Arc::new(ScopeHost {
         killed: std::sync::Mutex::new(Vec::new()),

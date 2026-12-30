@@ -73,6 +73,9 @@ pub struct EngineConfig {
     /// How long background work (a background subagent) may keep an idle session open past
     /// `idle_session`. Default 4 hours, as upstream.
     pub idle_max_hold: Duration,
+    /// How long a voice call may take from its acceptance to its answer
+    /// ([`conn_provider::voice::SETUP_TIMEOUT`]). Tests shorten it.
+    pub voice_setup_timeout: Duration,
     /// How long shutdown lets an admitted launch commit or clean up after it cancels the
     /// launch's preparation. A launch still running then is left; the next start removes the
     /// worktree it made. Default 10 seconds.
@@ -179,6 +182,7 @@ impl EngineConfig {
             provider_set: None,
             idle_session: IdleTimeout::ProviderDefault,
             idle_max_hold: Duration::from_secs(4 * 60 * 60),
+            voice_setup_timeout: conn_provider::voice::SETUP_TIMEOUT,
             launch_grace: Duration::from_secs(10),
             host: None,
             title_generator: None,
@@ -342,6 +346,8 @@ pub(crate) struct Inner {
     pub(crate) observer: Option<Arc<dyn crate::TurnObserver>>,
     pub(crate) host: Option<Arc<dyn crate::EngineHost>>,
     pub(crate) idle_max_hold: Duration,
+    /// [`EngineConfig::voice_setup_timeout`].
+    pub(crate) voice_setup_timeout: Duration,
     /// [`EngineConfig::launch_grace`].
     launch_grace: Duration,
     /// Threads whose launch is making a worktree now; shutdown cancels their setup.
@@ -686,6 +692,7 @@ impl SqliteEngine {
                 observer: config.turn_observer.clone(),
                 host: config.host.clone(),
                 idle_max_hold: config.idle_max_hold,
+                voice_setup_timeout: config.voice_setup_timeout,
                 launch_grace: config.launch_grace,
                 preparing: Mutex::new(std::collections::HashSet::new()),
                 checkpoints: config

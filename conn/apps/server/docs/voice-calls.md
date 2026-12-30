@@ -44,7 +44,11 @@ The device gets no key.
    It answers `{"stopping": true}`, or `false` when that call already ended. Wait for `ended`, then
    close the peer connection. Cancelling the stream hangs up too, without an `ended`.
 
-The answer normally comes within seconds, and the server gives up after 45 seconds.
+The answer normally comes within seconds. The server gives up 45 seconds after `accepted`,
+whatever it still waits for. A hang-up or a lost connection frees the thread at once while the
+thread still loads, and within seconds after that.
+
+`callId` is for this stream and `stopVoiceCall` only. It appears nowhere else.
 
 | `reason` | Meaning |
 | --- | --- |
@@ -73,7 +77,7 @@ A refused start fails the stream before `accepted`. The thread is unchanged.
 
 | `reason` | When |
 | --- | --- |
-| `busy` | A turn or an active goal runs, or the thread is in a call. The only retryable one. |
+| `busy` | A turn or an active goal runs, the thread is a subagent at work, its last session is still closing, or it is in a call. The only retryable one. |
 | `unsupported` | The thread is not Codex's, or is a task review. |
 | `unavailable` | The thread is archived, its provider is off, or its conversation has to be rebuilt by a text message first (after a provider switch or a fork). |
 | `not_found` | No such thread. |
@@ -101,10 +105,14 @@ answers with the defect `ConnServerNotSupported`.
 - **Queued work stays.** Messages from agents, schedules and Conn Server wait in the queue and
   start after the call.
 - **What is said** appears on `orchestration.subscribeThread` as ordinary `user_message` and
-  `assistant_message` items, once per utterance. Words that start no work have `runId: null`. Words
-  that do get the id of their run in a later update of the same item.
+  `assistant_message` items, once per utterance. Words that start no work have `runId: null`,
+  also when another run works meanwhile. Words that do get the id of their run in a later update
+  of the same item.
 - **Work the voice starts** is an ordinary run with its tools, approvals and results. It opens
   with a `notification` item whose `source.kind` is `voice`. A hang-up does not stop it. Stop does.
+  When it fails, its error has a status and a class but not the provider's words.
+- **A settled thread** stays settled, and the call stays open from request to request. Settling the
+  thread during a call ends the call.
 
 The next text message continues the same Codex conversation, spoken words included. A hang-up
 makes no model call.

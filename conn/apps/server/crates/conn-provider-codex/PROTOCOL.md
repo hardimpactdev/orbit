@@ -170,13 +170,17 @@ Conn's own, not upstream's. Checked against the schema Codex 0.180.0 prints
   Handoffs stay automatic, and Codex's start-up context stays on.
 - **Signals:** `sdp` brings the answer, before or after the reply. `started`, `error` and `closed`
   name the thread but no call, so a teardown (`thread/realtime/stop`) waits for `closed` before the
-  next call may start. An `error` text is never logged or passed on.
+  next call may start. When `closed` never came, the next call first unloads the thread
+  (`thread/unsubscribe`, then `thread/closed` or the status `notLoaded`): what the old call still
+  says comes before that. An `error` text is never logged or passed on.
 - **Speech:** `item/completed` with a `transcriptSegment` is the one committed copy of an
   utterance, keyed by thread, `realtimeSessionId` and item id. The audio and transcript deltas,
   `transcript/done`, `itemAdded` and `frame` items repeat it and are dropped.
 - **Handoffs:** `turn/started` comes with no `turn/start` of ours. `turnInputAccepted`
   (`turn_id`, `source_event_ids`; its `input` wraps the words in instructions) links the segments to
-  the turn.
+  the turn. Item ids start again in each realtime session, so they match within one only.
+- **Failures:** a voice turn's `error`, a failed `turn/completed` and the exit of an app-server that
+  carried a call keep their code, HTTP status and retry count. Texts and stderr are left out.
 - **Hang-up:** Codex saves the words no turn took (`sessionInputSaved`, `reason: "sessionEnd"`) for
   the thread's next turn by itself. Conn sends nothing for it.
 

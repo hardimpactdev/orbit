@@ -412,6 +412,7 @@ impl<E: Env> Mapper<E> {
         let seq = self.goals.seq;
         let next = PendingTurn {
             has_prompt: false,
+            voice: turn.voice,
             thread_id: turn.thread_id.clone(),
             run_id,
             run_ordinal: turn.run_ordinal,

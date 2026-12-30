@@ -919,6 +919,10 @@ const REALTIME: &str = r#"    *'"method":"thread/settings/update"'*) emit "{\"id
       emit "{\"id\":$id,\"result\":{}}"
       cat "$0.stopped" 2>/dev/null ;;
     *'"method":"test/emit"'*) cat "$0.emit"; emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/unsubscribe"'*)
+      emit "{\"id\":$id,\"result\":{\"status\":\"unsubscribed\"}}"
+      cat "$0.unloads" 2>/dev/null
+      emit '{"method":"thread/closed","params":{"threadId":"th1"}}' ;;
     *'"method":"test/exit"'*) exit 3 ;;"#;
 
 fn realtime(method: &str, thread: &str, mut fields: Value) -> Value {
@@ -986,6 +990,7 @@ impl Fixture {
             seed,
             model_selection: selection(),
             runtime_policy: policy(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(3),
         }
     }
 
@@ -1115,13 +1120,14 @@ async fn realtime_owner_lifetime() {
     assert_eq!(f.count("thread/realtime/stop"), stops + 1);
 
     // A stop Codex never confirms frees the thread too. The late end of that call, and what
-    // else it still says, leaves the next call alone.
+    // else it still says, leaves the next call alone: Codex says it before the thread's old life
+    // ends (`thread/closed`), and the call waits for that.
     f.sends("stopped", &[]);
     let mut call = f.answered().await;
     call.hang_up.notify_one();
     assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
     f.sends(
-        "before",
+        "unloads",
         &[
             realtime("error", "th1", json!({"message": "late"})),
             closed(),
@@ -1129,6 +1135,12 @@ async fn realtime_owner_lifetime() {
     );
     f.sends("stopped", &[closed()]);
     let mut call = f.answered().await;
+    assert_eq!(f.count("thread/unsubscribe"), 1);
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+    // A confirmed end needs no such parting.
+    let mut call = f.answered().await;
+    assert_eq!(f.count("thread/unsubscribe"), 1);
     call.hang_up.notify_one();
     assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
 
@@ -1162,6 +1174,7 @@ async fn realtime_owner_lifetime() {
 
     // The app-server dies. The next call loads the same native thread on a new one.
     let mut call = f.answered().await;
+    let resumes = f.count("thread/resume");
     let server = f.provider.server.clone();
     let _ = server.request("test/exit", json!({})).await;
     assert_eq!(
@@ -1169,7 +1182,7 @@ async fn realtime_owner_lifetime() {
         VoiceEvent::Ended(VoiceEnd::ProviderLost)
     );
     let call = f.answered().await;
-    assert_eq!(f.count("thread/resume"), 1);
+    assert_eq!(f.count("thread/resume"), resumes + 1);
     drop(call);
 
     // After the call a text turn runs, once, on the same thread.
@@ -1448,5 +1461,103 @@ async fn realtime_handoff_once_on_the_wire() {
         .find(|v| v["method"] == "turn/start")
         .unwrap();
     assert_eq!(start["params"]["threadId"], "th1");
+    f.finish().await;
+}
+
+/// After a stop Codex never confirmed, the next call's answer counts whatever its order, and
+/// nothing the old call still says does.
+#[tokio::test]
+async fn realtime_owner_lifetime_after_an_unconfirmed_stop() {
+    let f = Fixture::realtime("realtime-unconfirmed").await;
+    let new = "v=0\r\ns=the new answer\r\n";
+    let answers = |sdp: &str| realtime("sdp", "th1", json!({"sdp": sdp}));
+    let new_answer = VoiceEvent::Answer(Sdp::new(new.into()).unwrap());
+    for late in [
+        vec![],
+        vec![
+            answers("v=0\r\ns=a late old answer\r\n"),
+            realtime("error", "th1", json!({"message": "late"})),
+            closed(),
+        ],
+    ] {
+        // One call without an answer and one with, both without a `closed`.
+        for first in [vec![], vec![started("rt1"), sdp("th1")]] {
+            f.sends("before", &[]);
+            f.sends("after", &first);
+            f.sends("stopped", &[]);
+            let mut call = f.call().await;
+            if first.is_empty() {
+                let starts = f.count("thread/realtime/start");
+                until_count(&f, "thread/realtime/start", starts.max(1)).await;
+            } else {
+                assert_eq!(next(&mut call).await, answer());
+            }
+            call.hang_up.notify_one();
+            assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+
+            f.sends("unloads", &late);
+            f.sends("before", &[answers(new), started("rt2")]);
+            f.sends("after", &[]);
+            f.sends("stopped", &[closed()]);
+            let mut call = f.call().await;
+            assert_eq!(next(&mut call).await, new_answer);
+            assert!(call.events.try_recv().is_err());
+            call.hang_up.notify_one();
+            assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+        }
+    }
+    f.finish().await;
+}
+
+/// Codex refuses the stop of a voice turn: the error that callers log does not quote it.
+#[tokio::test]
+async fn realtime_handoff_once_refused_stop_keeps_codexs_words_out() {
+    let cases = format!(
+        "{}\n{REALTIME}",
+        r#"    *'"method":"turn/interrupt"'*|*'"method":"turn/steer"'*)
+      emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no: a=ice-pwd:synthetic-quoted\"}}" ;;"#
+    );
+    let f = Fixture::open(
+        "realtime-refused-stop",
+        &script_with("null", &[], &cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    f.sends("after", &[started("rt1"), sdp("th1")]);
+    f.sends("stopped", &[closed()]);
+    let _call = f.answered().await;
+    f.emit(&[
+        json!({"method": "turn/started", "params": {"threadId": "th1",
+        "turn": {"id": "v1", "status": "inProgress", "startedAt": 1}}}),
+    ])
+    .await;
+    let mut input = turn(&f.thread, 1, "Voice request");
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
+    let steer = conn_provider::SteerInput {
+        thread_id: input.thread_id.clone(),
+        run_id: input.run_id.clone(),
+        provider_thread: f.thread.clone(),
+        provider_turn_id: from_json(json!(ids::provider_turn_id(DRIVER, "v1"))).unwrap(),
+        message: conn_provider::TurnMessage::user("m2".into(), "more".into(), vec![]),
+        model_selection: None,
+        app_context: vec![],
+    };
+    f.session.start_turn(input).await.unwrap();
+    let stop = InterruptInput {
+        provider_thread: f.thread.clone(),
+        provider_turn_id: steer.provider_turn_id.clone(),
+    };
+    let steered = f.session.steer_turn(steer).await.unwrap_err().to_string();
+    let stopped = f
+        .session
+        .interrupt_turn(stop)
+        .await
+        .unwrap_err()
+        .to_string();
+    for error in [steered, stopped] {
+        assert!(error.contains("Codex did not take"), "{error}");
+        assert!(!error.contains("ice-pwd"), "{error}");
+    }
     f.finish().await;
 }

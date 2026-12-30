@@ -104,8 +104,7 @@ struct Inner {
     child_check_interval: Duration,
     /// `CodexConfig::goal_continuation_grace`.
     goal_continuation_grace: Duration,
-    /// `CodexConfig::voice_setup_timeout` and `voice_close_timeout`.
-    voice_setup_timeout: Duration,
+    /// `CodexConfig::voice_close_timeout`.
     voice_close_timeout: Duration,
     server: Arc<AppServer>,
     /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
@@ -147,6 +146,24 @@ fn is_goals_unsupported_error(err: &CallError) -> bool {
                         || rpc.message.starts_with("Invalid request: unknown variant")))
         }
         _ => false,
+    }
+}
+
+/// Shows held goal updates if the load that holds them is dropped before it ends.
+struct HeldGoalUpdates<'a>(Option<(&'a Arc<Inner>, &'a str)>);
+
+impl Drop for HeldGoalUpdates<'_> {
+    fn drop(&mut self) {
+        let Some((inner, native)) = self.0.take() else {
+            return;
+        };
+        let outs = inner.lock().mapper.release_goal_updates(native);
+        if !outs.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let inner = Arc::clone(inner);
+            runtime.spawn(async move { inner.deliver(outs).await });
+        }
     }
 }
 
@@ -240,6 +257,8 @@ impl CodexSession {
             state.mapper.hold_goal_updates(&native);
             tracked
         };
+        // A voice call can give the load up; the goal must not stay hidden then.
+        let mut held = HeldGoalUpdates(Some((inner, &native)));
         let model = inner.thread_model(input.model_selection.as_ref());
         let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
         let result = inner
@@ -254,6 +273,7 @@ impl CodexSession {
                 load_permissions,
             )
             .await;
+        held.0 = None;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -752,7 +772,17 @@ impl CodexSession {
             .is_ok();
         match sent {
             Ok(_) | Err(CallError::Stopped) => {}
-            Err(e) => return Err(failed("interrupt_turn", e.to_string())),
+            Err(e) => {
+                let voice = roots
+                    .iter()
+                    .any(|root| inner.lock().mapper.is_voice_turn(root));
+                let detail = if voice {
+                    "Codex did not take the stop.".to_owned()
+                } else {
+                    e.to_string()
+                };
+                return Err(failed("interrupt_turn", detail));
+            }
         }
         // `deferToActiveRoots`: past the deadline, a root Codex already ended no longer
         // waits for silent descendants; the rest of the lineage settles now.
@@ -1109,7 +1139,6 @@ impl CodexSession {
             abandoned_start_timeout: config.abandoned_start_timeout,
             child_check_interval: config.child_check_interval,
             goal_continuation_grace: config.goal_continuation_grace,
-            voice_setup_timeout: config.voice_setup_timeout,
             voice_close_timeout: config.voice_close_timeout,
             server,
             catalog,
@@ -2089,6 +2118,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 inner.end_orphan_turn(thread, params["turn"]["id"].as_str());
             } else if method == "thread/closed" {
                 inner.end_orphan_turn(thread, None);
+                voice::unloaded(&inner, thread);
             }
             let context = {
                 let mut state = inner.lock();
@@ -3196,7 +3226,15 @@ impl Session for CodexSession {
                     }),
                 )
                 .await
-                .map_err(call_failed("steer_turn"));
+                .map_err(|e| {
+                    let turn = input.provider_turn_id.as_str();
+                    match e {
+                        CallError::Rpc(_) if inner.lock().mapper.is_voice_turn(turn) => {
+                            failed("steer_turn", "Codex did not take the message.")
+                        }
+                        e => call_failed("steer_turn")(e),
+                    }
+                });
             if let Err(err) = steer_result {
                 // A steer Codex did not take is not waiting to be read; the caller handles it.
                 let removed = pending_steers
