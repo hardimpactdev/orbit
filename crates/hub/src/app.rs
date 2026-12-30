@@ -482,7 +482,9 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
                 crate::api::github::spawn_webhook_catchup((*state).clone());
                 laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
+                let unsettled = crate::api::routes::unsettled_nodes().await?;
                 operations::resume(&state).await?;
+                crate::api::routes::restore_recorded(&state, unsettled).await;
                 if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
                 }

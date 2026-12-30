@@ -124,18 +124,13 @@ impl Desired {
             routes::set_status(candidate.id, "pending", Utc::now())
                 .await
                 .map_err(db_err)?;
+            candidate.status = "pending".into();
         }
         let changed = !self.matches(&candidate);
         candidate.domain = self.domain;
         candidate.upstream = Some(self.upstream);
-        converge_locked(
-            state,
-            &self.node,
-            &[candidate.id],
-            Some(&candidate),
-            Some(step),
-        )
-        .await?;
+        let candidates = std::slice::from_ref(&candidate);
+        converge_locked(state, &self.node, candidates, Some(step)).await?;
         if changed {
             routes::activate_mailpit(&candidate, Utc::now())
                 .await
@@ -200,7 +195,7 @@ async fn remove(
         .await
         .map_err(db_err)?;
     if caddy_remains {
-        converge_locked(state, node, &[], None, Some(step)).await?;
+        converge_locked(state, node, &[], Some(step)).await?;
     } else {
         cluster = cluster.without_member_caddies();
     }

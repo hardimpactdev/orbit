@@ -1,6 +1,7 @@
 //! Publishes the GitHub App webhook as a managed public Route.
 
 use chrono::Utc;
+use orbit_hub_core::firewall::paths;
 use orbit_hub_core::state::{GitHubWebhookCleanup, GitHubWebhookRoute};
 use orbit_proto::action;
 use serde_json::json;
@@ -149,6 +150,8 @@ async fn apply_github_webhook_route(
         .await
         .map_err(|_| "Could not hold the webhook Route publishers")?;
     let candidate_site = site(candidate, None)?.ok_or("Webhook Route has no site")?;
+    // A refusal leaves both nodes as they are: the previous site was never touched.
+    paths::open_route(state, candidate).await?;
     let outcome = async {
         operations::send_step(
             state,

@@ -7774,3 +7774,126 @@ async fn a_closed_owner_keeps_its_rule_for_a_later_site(app: Application) {
     assert_eq!(admits, [NETWORK]);
     assert_idle(&s).await;
 }
+
+/// F9 on the way of the Router itself: a private site is proxied by the Router once it is on record. A strict member that denies the
+/// Router gets no new one, before anything goes to its Caddy, and one with another domain keeps the site it has.
+#[laravel::test(app = router_agent)]
+async fn a_private_site_waits_until_its_member_admits_the_router(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    strict_member(&s).await;
+    let settings = orbit_proto::RoleSettings {
+        caddy_https_port: Some(8443),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("existing", &settings)
+        .await
+        .unwrap();
+    let rule = deny(&s, LAN).await;
+    db::sql("UPDATE firewall_rules SET port = '8443' WHERE id = ?1")
+        .unwrap()
+        .bind(rule)
+        .statement()
+        .await
+        .unwrap();
+    orbit_hub_core::firewall::exposures::refresh(&s).await;
+    let existing = route_id("existing.prod").await;
+    let create = async || {
+        let body = Some(route_body("existing", "beside.prod"));
+        router_operation(&s, Method::POST, "/api/v1/routes", body, "route.create").await
+    };
+    let rename = async || {
+        let body = Some(json!({"domain": "renamed.prod"}));
+        let path = format!("/api/v1/routes/{existing}");
+        router_operation(&s, Method::PATCH, &path, body, "route.update").await
+    };
+    let agent = s.bus.agent().unwrap();
+    let sites = || {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| {
+            run.kind.starts_with("route.") || run.kind.starts_with("cluster.") || carries_zone(run)
+        })
+        .count()
+    };
+    let (orders, zone) = (sites(), zone_answer(&s).await);
+    for op in [create().await, rename().await] {
+        assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+        let error = op["error"].as_str().unwrap();
+        assert!(error.contains("denies 8443/tcp"), "{error}");
+    }
+    assert_eq!((sites(), zone_answer(&s).await), (orders, zone));
+    let kept = db::routes::get(existing).await.unwrap().unwrap();
+    assert_eq!((&*kept.domain, &*kept.status), ("existing.prod", "active"));
+    let refused = db::routes::by_domain("beside.prod").await.unwrap().unwrap();
+    assert_eq!(refused.status, "failed");
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    // The way to another member is another matter.
+    private_route(&s, "joining", "other.prod").await;
+
+    admit(&s, rule).await;
+    for op in [create().await, rename().await] {
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    let config = last_config(&s, "router");
+    for name in ["renamed.prod", "beside.prod"] {
+        assert_eq!(upstream(&config, name), "192.168.6.11:8443");
+    }
+}
+
+/// A Router that missed its last configuration takes it before a new site is checked, so that the check is about the way its Caddy
+/// will dial. When it has to keep the earlier one, a strict member refuses the site and Caddy gets nothing.
+#[laravel::test(app = router_agent)]
+async fn a_new_site_of_an_outdated_router_is_checked_by_its_next_dial(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let live = front(&s, "router", "live.example.test").await;
+    let outside = "http://203.0.113.20:8080";
+    let other = public_site(&s, "router", "other.example.test", outside).await;
+    strict_member(&s).await;
+    detached_behind_the_router(&s, &refuses, &[]).await;
+    let rule = deny(&s, WIREGUARD).await;
+    let create = async || {
+        let body = json!({"node": "router", "domain": "next.example.test",
+            "publication": "public", "upstream": "https://existing.prod"});
+        router_operation(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(body),
+            "route.create",
+        )
+        .await
+    };
+    let switch = async || {
+        let body = Some(json!({"upstream": "https://existing.prod"}));
+        let path = format!("/api/v1/routes/{other}");
+        router_operation(&s, Method::PATCH, &path, body, "route.update").await
+    };
+    let orders = || {
+        let runs = s.bus.agent().unwrap().runs().into_iter();
+        runs.filter(|run| run.kind.starts_with("route.") || run.kind.starts_with("cluster."))
+            .count()
+    };
+    let before = orders();
+    for op in [create().await, switch().await] {
+        assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+    }
+    assert_eq!(orders(), before);
+    let kept = db::routes::get(other).await.unwrap().unwrap();
+    assert_eq!(kept.upstream.as_deref(), Some(outside));
+    assert_eq!(dialled(&caddies, "router", live), OVER_LAN);
+    assert_eq!(pending().await, ["router"]);
+
+    admit(&s, rule).await;
+    for op in [switch().await, create().await] {
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    assert!(pending().await.is_empty());
+    for id in [live, other, route_id("next.example.test").await] {
+        assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    }
+}

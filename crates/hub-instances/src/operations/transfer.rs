@@ -992,14 +992,14 @@ async fn finish_move(
     };
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         let step = attempt_step("forward-dest", attempt);
-        crate::api::routes::converge_step(state, &plan.destination, &[], None, &step)
+        crate::api::routes::converge_step(state, &plan.destination, &step)
             .await
             .map_err(|e| format!("route on {}: {e}", plan.destination))?;
         record_step(STEP_CONVERGE_DEST, &json!({})).await?;
     }
     if load_step(STEP_CONVERGE_SOURCE).await?.is_none() {
         let step = attempt_step("forward-source", attempt);
-        crate::api::routes::converge_step(state, &plan.source, &[], None, &step)
+        crate::api::routes::converge_step(state, &plan.source, &step)
             .await
             .map_err(|e| format!("route on {}: {e}", plan.source))?;
         record_step(STEP_CONVERGE_SOURCE, &json!({})).await?;
@@ -1239,13 +1239,11 @@ async fn roll_back(
             record_step(STEP_ROLLBACK_RECORDS, &json!({})).await?;
         }
         if load_step(STEP_ROLLBACK_CONVERGE_DEST).await?.is_none() {
-            crate::api::routes::converge_step(state, &plan.destination, &[], None, "rollback-dest")
-                .await?;
+            crate::api::routes::converge_step(state, &plan.destination, "rollback-dest").await?;
             record_step(STEP_ROLLBACK_CONVERGE_DEST, &json!({})).await?;
         }
         if load_step(STEP_ROLLBACK_CONVERGE_SOURCE).await?.is_none() {
-            crate::api::routes::converge_step(state, &plan.source, &[], None, "rollback-source")
-                .await?;
+            crate::api::routes::converge_step(state, &plan.source, "rollback-source").await?;
             record_step(STEP_ROLLBACK_CONVERGE_SOURCE, &json!({})).await?;
         }
         cluster.refresh().await?;

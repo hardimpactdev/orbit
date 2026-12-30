@@ -3,6 +3,7 @@ use super::JobError;
 use crate::{
     AppState,
     db::{Node, clusters},
+    firewall::paths,
     locks::{Claim, Key, ResourceKind},
     state::ClusterRoutesStep,
 };
@@ -96,6 +97,21 @@ impl<'a> RouteChanges<'a> {
             routers,
             _claim: claim,
         })
+    }
+
+    /// Makes sure that the Routers reach the changed members, before one of those gets a new private site.
+    ///
+    /// # Errors
+    ///
+    /// As [`paths::open_routed_member`].
+    pub async fn open_members(&self) -> Result<(), JobError> {
+        for (id, router) in &self.routers {
+            let changed = self.members.get(id).into_iter().flatten();
+            for member in changed.filter(|member| **member != router) {
+                Box::pin(paths::open_routed_member(self.state, member)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Records that the Routers, and the rules of the changed members, have yet to follow the Routes, in the transaction that commits
