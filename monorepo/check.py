@@ -312,6 +312,11 @@ def always_steps() -> list[Step]:
     ]
 
 
+# The publisher of builds-main, and the Hub code that selects a release from it.
+RELEASE_SELECTION = (".github/workflows/ci.yml", "tools/ci-plan/github.py", "tools/main_deploy_ready.py",
+                     "tools/test_main_deploy_ready.py", "crates/hub-projects/src/github/release")
+
+
 def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
@@ -470,6 +475,15 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
             Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
+        ]
+    if any(p.startswith(RELEASE_SELECTION) for p in paths):
+        # What the Hub releases depends on what these files publish. Few and fast, so a task check runs them too.
+        steps += [
+            Step("release-selection", "main build admission and readiness tests", ".",
+                 ["python3", "-m", "unittest", "discover", "-s", "tools", "-p", "test_main_deploy_ready.py", "-v"]),
+            Step("release-selection", "release selection tests", ".",
+                 [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects", "--lib", "github::release::"],
+                 {"CARGO_INCREMENTAL": "0"}),
         ]
     if prose_only(paths) and not steps:
         # Only exempt prose or AGENTS.md files changed (no CI job reads them): their links, offline.
@@ -1475,7 +1489,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     if (any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in paths)
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
-    groups = {"tooling"}
+    groups = {"tooling", "release-selection"}
     if any(surfaces.hub_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
         groups.add("hub-inventory")
     if any(surfaces.proofs_offline_input(p) for p in paths):

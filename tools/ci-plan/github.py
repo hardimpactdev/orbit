@@ -444,8 +444,8 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False, pending=
         yield run_id, attempt
 
 
-def attempt_jobs(run_id, attempt):
-    """{job name: [conclusions]} of one run attempt."""
+def attempt_job_rows(run_id, attempt):
+    """{job name: [job objects]} of one run attempt, each with a valid name and conclusion."""
     jobs = {}
     for page in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
         for job in listed(field(page, "jobs")):
@@ -459,8 +459,13 @@ def attempt_jobs(run_id, attempt):
             conclusion = job["conclusion"]
             if conclusion is not None and (not isinstance(conclusion, str) or not conclusion.strip()):
                 raise Malformed(f"job {name!r} has invalid conclusion")
-            jobs.setdefault(name, []).append(conclusion)
+            jobs.setdefault(name, []).append(job)
     return jobs
+
+
+def attempt_jobs(run_id, attempt):
+    """{job name: [conclusions]} of one run attempt."""
+    return {name: [row["conclusion"] for row in rows] for name, rows in attempt_job_rows(run_id, attempt).items()}
 
 
 def proved(tree, base_tree, plan_digest, *, merge_group_only=False):
@@ -1117,6 +1122,58 @@ def conn_server_locked_assets(release_id, holder, asset_id=None):
     return rows
 
 
+def upload_lock(release_id, name, holder, body):
+    """Create the lock asset `name`. GitHub's answer, or None when it already exists: only one job can create it."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / name
+            payload.write_bytes(body)
+            # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
+            # passing a real file path makes `gh api` send an exact Content-Length header.
+            return json.loads(gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
+                                 upload_url(release_id, name, holder), "--input", str(payload)))
+    except subprocess.CalledProcessError as error:
+        if "(HTTP 422)" not in (error.stderr or ""):
+            raise
+        return None
+
+
+# The one main build that ci.yml's Admit main build let in (tools/main_deploy_ready.py). It stays until that run's
+# build is over, and the next push to build removes it.
+MAIN_BUILD_LOCK = "main-build.lock"
+MAIN_BUILD_HOLDER = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)-build")
+# An upload that broke off names no holder. No job takes this long to finish one.
+BROKEN_LOCK_SECONDS = 10 * 60
+
+
+def main_build_holder(lock):
+    """The (run id, attempt) that holds `lock`, or None when it was never written whole."""
+    label = text(lock, "label")
+    match = MAIN_BUILD_HOLDER.fullmatch(label)
+    digest = hashlib.sha256(f"{label}\n".encode()).hexdigest()
+    if not match or lock.get("state") != "uploaded" or lock.get("digest") != f"sha256:{digest}":
+        return None
+    return int(match[1]), int(match[2])
+
+
+def main_build_lock(rows):
+    locks = [asset for asset in rows if asset.get("name") == MAIN_BUILD_LOCK]
+    if len(locks) > 1:
+        raise Malformed("more than one main build lock")
+    return locks[0] if locks else None
+
+
+def claim_main_build(sha, run_id, attempt):
+    """Take the lock for this run attempt of `sha`: the lock asset, or None when another one holds it."""
+    require_channel(MAIN)
+    release_id = rolling_release(os.environ["GITHUB_REPOSITORY"], sha)
+    holder = f"{run_id}-{attempt}-build"
+    lock = upload_lock(release_id, MAIN_BUILD_LOCK, holder, f"{holder}\n".encode())
+    if lock is not None and (type(field(lock, "id")) is not int or lock["id"] <= 0):
+        raise Malformed("GitHub gave the main build lock no valid ID")
+    return lock
+
+
 def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
     """Acquire the Conn Server mutation lock and return its verified GitHub asset ID."""
     sleep, now = sleep or time.sleep, now or time.time
@@ -1125,20 +1182,10 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
     while True:
         current = conn_server_lock(assets(release_id))
         if current is None:
-            try:
-                with tempfile.TemporaryDirectory() as tmp:
-                    payload = Path(tmp) / CONN_SERVER_LOCK
-                    payload.write_bytes(body)
-                    # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
-                    # passing a real file path makes `gh api` send an exact Content-Length header.
-                    response = gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
-                                  upload_url(release_id, CONN_SERVER_LOCK, holder), "--input", str(payload))
-            except subprocess.CalledProcessError as error:
-                if "(HTTP 422)" not in error.stderr:
-                    raise
+            uploaded = upload_lock(release_id, CONN_SERVER_LOCK, holder, body)
+            if uploaded is None:
                 continue  # another job created it first
             # Bind cleanup to this POST's asset ID even if the listing fails or lags.
-            uploaded = json.loads(response)
             asset_id = field(uploaded, "id")
             if type(asset_id) is not int or asset_id <= 0:
                 raise ConnServerError("invalid Conn Server lock upload ID")

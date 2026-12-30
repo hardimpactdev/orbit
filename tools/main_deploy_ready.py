@@ -4,9 +4,13 @@
     python3 tools/main_deploy_ready.py --supplement-plan  # what an admitted push has to build
     python3 tools/main_deploy_ready.py                    # the readiness check of a push that was not superseded
 
-A main push builds only after every build admitted before it has ended, and not at all once a newer main commit
-passed its checks: that commit's build covers it. What an admitted push builds is decided last, from the pairs
-builds-main holds then, so it includes whatever superseded, failed or cancelled pushes left unpublished.
+Two rules hold everywhere here.
+
+- A push builds only while it holds the one main build lock, after a look at main that found nothing ahead of it. It
+  ends without a build only once a newer commit passed Linux deploy ready, which covers it. What could not be read is
+  neither: the push goes on waiting, and in the end fails.
+- An existing pair spares a build only when releasable() says so: the exact commit's own accepted run built and
+  published that binary, and the Hub would release it. Whatever is not known to be covered is built.
 """
 
 from dataclasses import dataclass
@@ -15,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,17 +54,28 @@ VERDICT_JOB = github.VERDICT
 ADMISSION_JOB = "Admit main build"
 LINUX_JOB = "Build Linux release binaries"
 PUBLISH_JOB = "Publish main builds"
+READY_JOB = "Linux deploy ready"
 # Jobs in ci.yml that gate `Publish main builds` for Linux release binaries, and that job itself.
 REQUIRED_RELEASE_JOBS = (PLAN_JOB, VERDICT_JOB, ADMISSION_JOB, LINUX_JOB, PUBLISH_JOB)
 LINUX_ARM64_AGENT_JOB = "Build orbit-agent for Linux ARM64"
 DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
-# How long a push waits for the builds before it. Longer than a build and its publication may take together (60 + 15
-# minutes in ci.yml). A build stuck past this, such as on a runner that is offline, holds nobody back any longer: every
-# asset is keyed by its commit, so building beside it is safe.
-ADMISSION_WAIT_SECONDS = 100 * 60
-# The jobs of all runs share one hourly request budget, so this looks less often than wait_for_builds().
-ADMISSION_POLL_SECONDS = 30
-# Failed looks in a row before a push stops waiting for an answer about the others.
+# The runners ci.yml gives the jobs that make a release, by the label GitHub records on the job.
+RELEASE_RUNNERS = {
+    LINUX_JOB: {"orbit-linux-release", "ubuntu-24.04"},
+    LINUX_ARM64_AGENT_JOB: {"ubuntu-24.04-arm"},
+    DARWIN_AGENT_JOB: {"orbit-studio", "xcode-27"},
+    PUBLISH_JOB: {"ubuntu-24.04"},
+}
+# The publish step's name goes on with the JSON list of the binaries it verified and published.
+PUBLISH_STEP = "Upload the commit assets to builds-main "
+# Only a workflow of this repository uploads as this account.
+PUBLISHER = "github-actions[bot]"
+# Almost as long as GitHub lets a hosted job run. After it the push fails without a build: waiting never turns into
+# permission. A build stuck on a runner that is offline has to be cancelled, or its runner brought back.
+ADMISSION_WAIT_SECONDS = 340 * 60
+# The jobs of all runs share one hourly request budget, and every push that waits looks.
+ADMISSION_POLL_SECONDS = 60
+# Looks in a row that do not find the push on main before it is refused. GitHub can show a new tip a moment late.
 ADMISSION_ATTEMPTS = 10
 HISTORY_PAGES = 10
 
@@ -67,6 +83,11 @@ HISTORY_PAGES = 10
 def released(tokens, binaries):
     """The `binaries` a planner's release tokens name, in `binaries` order."""
     return [binary for binary in binaries if binary in tokens]
+
+
+def without_token():
+    """The environment of a planner, which reads the checkout and never GitHub."""
+    return {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
 
 
 def time_left(deadline, subject):
@@ -112,7 +133,7 @@ def releases(base, deadline):
                  "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                  "sys.argv[0] = sys.path[0] + '/plan.py'; runpy.run_path(sys.argv[0], run_name='__main__')",
                  folder, *args],
-                env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
+                env=without_token(),
                 text=True, timeout=min(180, time_left(deadline, base)),
             )
         except subprocess.CalledProcessError as error:
@@ -142,7 +163,7 @@ def current_releases(base, deadline):
     remaining = time_left(deadline, f"planner at {base}")
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), "--releases-only", base],
-        capture_output=True, text=True, timeout=remaining,
+        capture_output=True, text=True, timeout=remaining, env=without_token(),
     )
     if completed.returncode != 0:
         return None
@@ -164,11 +185,11 @@ def all_releases(base, deadline):
 
 
 def github_read(read, arg):
-    """Retry a transient server error once without restarting the polling deadline."""
+    """Retry a transient error once without restarting the polling deadline."""
     try:
         return read(arg)
-    except subprocess.CalledProcessError as error:
-        if "(HTTP 5" not in (error.stderr or ""):
+    except subprocess.SubprocessError as error:
+        if not github.transient(error):
             raise
         time.sleep(5)
         return read(arg)
@@ -249,7 +270,8 @@ def run_key(run):
 
 def published_pair(uploaded, binary, sha):
     """Whether builds-main holds the whole pair of `binary` at `sha` for every platform: True, None when a member is
-    missing or partial, or False when a checksum file is provably not the one of its binary."""
+    missing or partial, or False when GitHub's digests do not prove that each checksum file is the one of its binary
+    and that a workflow uploaded both. True says nothing yet about the run that made it: releasable() does."""
     sound = True
     for platform in PLATFORMS[binary]:
         for suffix in SUFFIXES[binary]:
@@ -259,31 +281,89 @@ def published_pair(uploaded, binary, sha):
                 break
         else:
             return None
-        # github.py publish writes exactly this line, and GitHub reports the digest of what it stores.
-        digest, recorded = asset.get("digest"), checksum.get("digest")
-        if digest and recorded:
-            line = f"{digest.removeprefix('sha256:')}  {name}\n".encode()
-            sound = sound and recorded == f"sha256:{hashlib.sha256(line).hexdigest()}"
+        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", github.text(asset, "digest"))
+        # github.py publish writes exactly this line.
+        line = f"{digest[1]}  {name}\n".encode() if digest else b""
+        sound = (sound and digest is not None
+                 and github.text(checksum, "digest") == f"sha256:{hashlib.sha256(line).hexdigest()}"
+                 and all(github.text(member, "uploader", "login") == PUBLISHER for member in (asset, checksum)))
     return sound
 
 
-def missing_pairs(chain, assets, deadline, binaries=BINARIES):
-    """{binary: how far back its newest pair is} for each binary that HEAD has no usable pair of."""
+def releasable(sha, own_run=0):
+    """The binaries whose builds-main pair at `sha` the Hub would release, by the runs of that exact commit.
+
+    This is the Linux release policy: a ci.yml push run of main in this repository passed its checks, built the binary
+    on an allowed runner, where the build itself checks the embedded commit, published it, which checks every digest,
+    and passed Linux deploy ready. As the Hub does, it refuses a commit on which any run of that check did not pass. A
+    tree proof is no such run. `own_run` is the run that asks: it has not finished, so it vouches for nothing."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    found = set()
+    for run in runs_for_sha(sha):
+        key = run_key(run)
+        if key is None or (github.field(run, "path"), github.field(run, "event"), github.field(run, "head_branch"),
+                           github.field(run, "head_sha"), github.field(run, "repository", "full_name"),
+                           github.field(run, "head_repository", "full_name")) != (
+                github.WORKFLOW, "push", github.BRANCH, sha, repository, repository):
+            continue
+        if key[0] == own_run:
+            continue
+        jobs = github_read(lambda target: github.attempt_job_rows(*target), key)
+
+        def passed(name):
+            rows = jobs.get(name, [])
+            return len(rows) == 1 and rows[0]["conclusion"] == "success" and (
+                name not in RELEASE_RUNNERS
+                or rows[0].get("labels") in [[label] for label in RELEASE_RUNNERS[name]])
+        if not passed(READY_JOB):
+            if READY_JOB in jobs:
+                return frozenset()
+            continue
+        if not all(passed(name) for name in (PLAN_JOB, VERDICT_JOB, LINUX_JOB, PUBLISH_JOB)):
+            continue
+        for step in github.nullable_list(jobs[PUBLISH_JOB][0], "steps"):
+            name = github.text(step, "name")
+            if name.startswith(PUBLISH_STEP) and github.field(step, "conclusion") == "success":
+                try:
+                    binaries = json.loads(name.removeprefix(PUBLISH_STEP))
+                except ValueError:
+                    continue  # It names nothing, so it vouches for nothing.
+                found.update(binary for binary in released(binaries, SUPPLEMENT_BINARIES) if binary != "orbit-agent"
+                             or (passed(LINUX_ARM64_AGENT_JOB) and passed(DARWIN_AGENT_JOB)))
+    return frozenset(found)
+
+
+def changed_since(sha, binary, deadline):
+    """Whether HEAD needs another build of `binary` than the one of `sha`."""
+    return binary in (releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline))
+
+
+def missing_pairs(chain, assets, deadline, binaries=BINARIES, *, own_run=0, own=()):
+    """{binary: how far back its last verified coverage is} for each binary that HEAD is not covered for.
+
+    A pair covers HEAD when it is sound, releasable() and unchanged since. `own` names what the run that asks, which
+    cannot have passed Linux deploy ready yet, published at HEAD itself."""
     uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
-    missing = {}
+    missing, verified = {}, {}
     for binary in binaries:
+        broken = False
         for index, sha in enumerate(chain):
             pair = published_pair(uploaded, binary, sha)
             if pair is None:
                 continue
-            # The runtime stops at the newest complete pair set, even on a revert, and refuses one with another
-            # checksum. An older sound pair behind it helps nobody.
             if not pair:
+                # The runtime stops at the newest complete pair, even on a revert, and refuses its checksum. An older
+                # sound pair behind it helps nobody.
+                broken = True
+                continue
+            if index or binary not in own:
+                if sha not in verified:
+                    time_left(deadline, f"the runs of {sha}")
+                    verified[sha] = releasable(sha, own_run)
+                if binary not in verified[sha]:
+                    continue
+            if broken or (index and changed_since(sha, binary, deadline)):
                 missing[binary] = index
-            elif index:
-                changed = releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline)
-                if binary in changed:
-                    missing[binary] = index
             break
         else:
             missing[binary] = len(chain)
@@ -291,8 +371,8 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
 
 
 def run_will_publish(jobs, binary):
-    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped."""
-    for name in REQUIRED_RELEASE_JOBS:
+    """Return True while no job that `binary` needs to become releasable has failed, cancelled, or skipped."""
+    for name in (*REQUIRED_RELEASE_JOBS, READY_JOB):
         if any(conclusion not in (None, "success") for conclusion in jobs.get(name, ())):
             return False
     agent_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
@@ -315,23 +395,23 @@ class Push:
         return self.jobs.get(job) == [conclusion]
 
     @property
-    def planned(self):
-        return self._is(PLAN_JOB, "success")
-
-    @property
     def failed(self):
-        """It never publishes: a job on the way there ended without success. A skipped build is no failure."""
-        return any(conclusion not in (None, "success") for job in (PLAN_JOB, VERDICT_JOB, ADMISSION_JOB)
+        """It never releases: a job on the way there ended without success. A skipped build is no failure."""
+        return any(conclusion not in (None, "success") for job in (PLAN_JOB, VERDICT_JOB, ADMISSION_JOB, READY_JOB)
                    for conclusion in self.jobs.get(job, ())) or any(
             conclusion not in (None, "success", "skipped")
             for job in (LINUX_JOB, LINUX_ARM64_AGENT_JOB, DARWIN_AGENT_JOB, PUBLISH_JOB)
             for conclusion in self.jobs.get(job, ()))
 
     @property
+    def final(self):
+        """Nothing it does later changes what it means for another push."""
+        return not self.active or self.failed or self._is(READY_JOB, "success")
+
+    @property
     def settled(self):
-        """Its build is over: published, failed, or never needed."""
-        return (not self.active or self.failed or self._is(PUBLISH_JOB, "success")
-                or (self._is(ADMISSION_JOB, "success") and self._is(LINUX_JOB, "skipped")))
+        """Its build is over: verified, failed, or never needed. A publication still has to pass Linux deploy ready."""
+        return self.final or (self._is(ADMISSION_JOB, "success") and self._is(LINUX_JOB, "skipped"))
 
     @property
     def building(self):
@@ -340,34 +420,17 @@ class Push:
 
     @property
     def eligible(self):
-        """Its checks passed and its build has not failed, so it covers every commit before it."""
-        return self._is(VERDICT_JOB, "success") and not self.failed and (
-            self.active or self._is(PUBLISH_JOB, "success") or self._is(LINUX_JOB, "skipped"))
+        """Its checks passed and nothing it needs has failed."""
+        return self._is(VERDICT_JOB, "success") and not self.failed
+
+    @property
+    def covers(self):
+        """builds-main verifiably has what its commit needs, and so what every commit before it needs."""
+        return self.eligible and self._is(READY_JOB, "success")
 
 
-def decide(me, others, newer):
-    """What the push `me` does now: ("refused" | "superseded" | "wait" | "admitted", detail).
-
-    `newer` is main's first parents after `me`, newest first, and `others` every other main push run. A push waits only
-    for builds and for pushes before it, and a push before it that finds it eligible gives way, so no two ever wait for
-    each other and an event that arrives late never takes the place of a newer one."""
-    if me.failed:
-        return "refused", "its checks failed"
-    for sha in newer:
-        if any(push.sha == sha and push.eligible for push in others):
-            return "superseded", sha
-    after = set(newer)
-    waiting = []
-    for push in others:
-        if push.settled:
-            continue
-        before = push.sha not in after and (push.sha != me.sha or push.run_id < me.run_id)
-        # One that is still planning looks at main only later. By then it finds an eligible newer push.
-        if push.building or (before and (push.planned or not me.eligible)):
-            waiting.append(f"run {push.run_id} at {push.sha}")
-    if waiting:
-        return "wait", ", ".join(waiting)
-    return "admitted", ""
+class NotOnMain(Exception):
+    pass
 
 
 def main_history(sha):
@@ -395,26 +458,31 @@ def main_history(sha):
         if at is None:
             break
         start = at
-    raise LookupError(f"{sha} is not on main")
+    raise NotOnMain(f"{sha} is not on main")
 
 
 class Admission:
-    """Reads the main push runs. What is over stays over, so a settled run is read once."""
+    """One push that wants to build. It reads the other main push runs, and what is final is read once."""
 
     def __init__(self, sha, run_id, attempt):
         self.sha, self.run_id, self.attempt = sha, run_id, attempt
-        self.over = {}
+        self.finals = {}
+        self.release_id = None
+        self.lock = None  # The lock asset while this push holds it.
 
     def push(self, sha, key, active):
-        if (key, active) in self.over:
-            return self.over[key, active]
+        if (key, active) in self.finals:
+            return self.finals[key, active]
         push = Push(sha, key[0], active, github.attempt_jobs(*key))
-        # A push with nothing to build can settle before its own checks do, and only those make it eligible.
-        if push.settled and push.jobs.get(VERDICT_JOB, [None]) != [None]:
-            self.over[key, active] = push
+        if push.final:
+            self.finals[key, active] = push
         return push
 
     def look(self, *, thorough=False):
+        """What this push does now: ("refused" | "superseded" | "wait" | "free", detail).
+
+        A newer eligible push builds before it, and covers it only once that build is verified. Until then this one
+        stays, so when the newer one is cancelled or fails, it is still here to build."""
         newer, seen = main_history(self.sha)
         recent = recent_push_runs()
         if thorough:
@@ -422,60 +490,140 @@ class Admission:
             for sha in (*newer[:KEYED_LOOKUPS], *seen):
                 known = {run_key(run) for run in recent.get(sha, ())}
                 recent.setdefault(sha, []).extend(run for run in runs_for_sha(sha) if run_key(run) not in known)
+        me = self.push(self.sha, (self.run_id, self.attempt), True)
+        if me.failed:
+            return "refused", "its checks failed"
+        first = None
+        for sha in newer:
+            for run in recent.get(sha, ()):
+                if (key := run_key(run)) is None:
+                    continue
+                push = self.push(sha, key, is_active_run(run))
+                if push.covers:
+                    return "superseded", sha
+                if first is None and push.active and push.eligible:
+                    first = push
+        if first:
+            return "wait", f"run {first.run_id} at {first.sha} is newer and builds first"
+        if blocker := self.lock_holder():
+            return "wait", blocker
         after = set(newer)
-        others = []
         for sha, runs in recent.items():
             for run in runs:
-                key, active = run_key(run), is_active_run(run)
-                # Only a newer run still matters once it is over.
-                if key is None or key[0] == self.run_id or not (active or sha in after):
+                key = run_key(run)
+                if key is None or key[0] == self.run_id or not is_active_run(run):
                     continue
-                others.append(self.push(sha, key, active))
-        me = Push(self.sha, self.run_id, True, github.attempt_jobs(self.run_id, self.attempt))
-        return decide(me, others, newer)
+                push = self.push(sha, key, True)
+                if push.building:
+                    return "wait", f"run {push.run_id} at {sha} builds"
+                # A build can start beside its own checks, but not in the place of one whose checks have passed.
+                if sha not in after and push.eligible and not push.settled and not me.eligible:
+                    return "wait", f"run {push.run_id} at {sha} already passed its checks"
+        return "free", ""
+
+    def lock_holder(self):
+        """Why another push still holds the main build lock, or None. A lock whose build is over is removed.
+
+        It is read each time: a push can give it back and go on waiting, for this one."""
+        if self.lock:
+            return None
+        if self.release_id is None:
+            try:
+                self.release_id = github.api(f"releases/tags/{github.TAG}")["id"]
+            except subprocess.CalledProcessError as error:
+                if "(HTTP 404)" in (error.stderr or ""):
+                    return None  # Nothing was ever published.
+                raise
+        lock = github.main_build_lock(github.assets(self.release_id))
+        if lock is None:
+            return None
+        holder = github.main_build_holder(lock)
+        if holder == (self.run_id, self.attempt):
+            self.lock = lock  # Taken by a request whose answer got lost.
+            return None
+        if holder is None:
+            created = github.asset_created_at(lock)
+            if created is None or time.time() - created < github.BROKEN_LOCK_SECONDS:
+                return "the main build lock names no run yet"
+        elif busy := self.busy(holder):
+            return busy
+        # By its ID: when another push replaced it meanwhile, this removes nothing.
+        github.delete_asset(os.environ["GITHUB_REPOSITORY"], lock)
+        return None
+
+    def busy(self, holder):
+        run_id, attempt = holder
+        try:
+            run = github.api(f"actions/runs/{run_id}")
+        except subprocess.CalledProcessError as error:
+            if "(HTTP 404)" in (error.stderr or ""):
+                return None
+            raise
+        # A later attempt of the run has to take the lock itself.
+        if github.field(run, "id") != run_id or type(github.field(run, "run_attempt")) is not int:
+            raise github.Malformed(f"GitHub's answer is not run {run_id}")
+        if run["run_attempt"] != attempt:
+            return None
+        push = self.push(github.text(run, "head_sha"), holder, github.field(run, "status") != "completed")
+        return None if push.settled else f"run {run_id} at {push.sha} builds"
+
+    def claim(self):
+        if not self.lock:
+            self.lock = github.claim_main_build(self.sha, self.run_id, self.attempt)
+        return bool(self.lock)
+
+    def give_back(self):
+        if self.lock:
+            github.delete_asset(os.environ["GITHUB_REPOSITORY"], self.lock)
+            self.lock = None
+
+    def step(self):
+        """One round: what this push does now. "admitted" takes the lock, and then a complete look that still finds
+        nothing ahead. When an answer is missing it raises, and a lock it holds stays: nobody else may build on what
+        this push could not read."""
+        decision, detail = self.look()
+        if decision == "free":
+            if self.claim():
+                decision, detail = self.look(thorough=True)
+                if decision == "free":
+                    return "admitted", ""
+            else:
+                decision, detail = "wait", "another push took the main build lock first"
+        self.give_back()
+        return decision, detail
 
 
 def admit(sha, run_id, attempt):
-    """Wait until this push may build, and say so, or that it never will: (decision, the newer commit that covers it)."""
-    admission, deadline, errors = Admission(sha, run_id, attempt), time.monotonic() + ADMISSION_WAIT_SECONDS, 0
+    """Wait until this push may build or never has to: (decision, the newer commit that covers it)."""
+    admission, deadline, absent = Admission(sha, run_id, attempt), time.monotonic() + ADMISSION_WAIT_SECONDS, 0
     while True:
         try:
-            decision, detail = admission.look()
-            if decision == "admitted":
-                decision, detail = admission.look(thorough=True)
-            errors = 0
-        except LookupError as error:
-            errors += 1
-            if errors >= ADMISSION_ATTEMPTS:
+            decision, detail = admission.step()
+            absent = 0
+        except NotOnMain as error:
+            absent += 1
+            if absent >= ADMISSION_ATTEMPTS:
                 raise SystemExit(f"builds-main: {error}; it is never built") from None
             decision, detail = "wait", str(error)
         except (subprocess.SubprocessError, ValueError) as error:
-            errors += 1
-            if errors >= ADMISSION_ATTEMPTS:
-                print(f"::warning::builds-main: could not read the other main pushes ({github.describe(error)}); "
-                      "building without waiting for them", file=sys.stderr)
-                return "admitted", ""
             decision, detail = "wait", f"could not read the other main pushes: {github.describe(error)}"
         if decision == "superseded":
-            print(f"builds-main: superseded by {detail}, whose build covers {sha}", file=sys.stderr)
+            print(f"builds-main: superseded by {detail}, whose verified build covers {sha}", file=sys.stderr)
             return decision, detail
         if decision != "wait":
             print(f"builds-main: {sha} {decision} {detail}".rstrip(), file=sys.stderr)
             return decision, ""
         if time.monotonic() >= deadline:
-            print(f"::warning::builds-main: still waiting after {ADMISSION_WAIT_SECONDS} seconds ({detail}); "
-                  "building beside it", file=sys.stderr)
-            return "admitted", ""
+            raise SystemExit(f"builds-main: {sha} is not built: it still had to wait after {ADMISSION_WAIT_SECONDS} "
+                             f"seconds ({detail}). The next main push builds what is missing.")
         print(f"Waiting to build: {detail}", file=sys.stderr, flush=True)
         time.sleep(ADMISSION_POLL_SECONDS)
 
 
-def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    hub_changed, agent_changed, dns_changed, bus_changed, deadline):
-    """Supplement an admitted main push's plan with any builds-main binary that is missing or stale.
+def supplement_plan(chain, missing, plan_releases, plan_packages, hub_changed, agent_changed, dns_changed, bus_changed):
+    """Add to an admitted main push's plan every binary that is `missing` verified coverage (missing_pairs()).
 
-    No other build is running by then, so whatever has no usable pair now was superseded, failed or never built."""
-    missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
+    No other build is running by then, so such a binary was superseded, failed, never verified or never built."""
     selected = set(plan_releases) | set(missing)
     ordered = [b for b in SUPPLEMENT_BINARIES if b in selected]
     packages = dict(plan_packages)
@@ -487,17 +635,17 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     new_bus = bus_changed or ("orbit-bus" in missing)
     supplement_agent_base = ""
     # Also when this push changed the agent itself: a push it covers may be the one that changed the macOS agent.
-    if "orbit-agent" in missing:
-        idx = missing["orbit-agent"]
-        if 0 < idx < len(chain):
-            supplement_agent_base = chain[idx]
+    # Without any verified agent, compare from as far back as this history goes.
+    if missing.get("orbit-agent"):
+        supplement_agent_base = chain[min(missing["orbit-agent"], len(chain) - 1)]
+        if supplement_agent_base == chain[0]:
+            supplement_agent_base = ""
     return ordered, packages, new_hub, new_agent, new_dns, new_bus, supplement_agent_base
 
 
-def needs_clean_build(chain, assets, deadline):
-    """Whether a commit since the pairs being replaced asked for a clean build. A superseded push never built its own,
-    so the build that covers it starts cold in its place."""
-    missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
+def needs_clean_build(chain, missing, deadline):
+    """Whether a commit since the last verified coverage asked for a clean build. A superseded push never built its
+    own, so the build that covers it starts cold in its place."""
     oldest = max(missing.values(), default=0)
     if oldest <= 1:
         return False  # This push's own plan already answers for its own change.
@@ -505,7 +653,7 @@ def needs_clean_build(chain, assets, deadline):
         return True
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), chain[oldest]],
-        capture_output=True, text=True, timeout=time_left(deadline, f"planner at {chain[oldest]}"),
+        capture_output=True, text=True, timeout=time_left(deadline, f"planner at {chain[oldest]}"), env=without_token(),
     )
     return completed.returncode != 0 or "clean=false" not in completed.stdout.splitlines()
 
@@ -520,9 +668,13 @@ def published_assets():
     return github_read(github.assets, release_id)
 
 
-def wait_for_builds(chain):
+def wait_for_builds(chain, *, own_run=0, own=()):
+    """Wait until every binary HEAD needs is covered: by what this run published (`own`), or by a verified pair."""
     deadline = time.monotonic() + 900
-    missing = missing_pairs(chain, published_assets(), deadline)
+
+    def uncovered():
+        return missing_pairs(chain, published_assets(), deadline, SUPPLEMENT_BINARIES, own_run=own_run, own=own)
+    missing = uncovered()
     while missing:
         waiting = ", ".join(missing)
         time_left(deadline, waiting)
@@ -534,15 +686,16 @@ def wait_for_builds(chain):
             candidates = []
             for sha in chain[1:limit]:
                 time_left(deadline, binary)
-                if binary not in releases(sha, deadline):
+                if not changed_since(sha, binary, deadline):
                     candidates.append(sha)
             time_left(deadline, binary)
-            if not has_active_ancestor(binary, candidates, recent, keyed_cache):
+            # GitHub may still have to show what this run just published.
+            if binary not in own and not has_active_ancestor(binary, candidates, recent, keyed_cache):
                 blockers.append(binary)
         remaining = time_left(deadline, waiting)
         if blockers:
             # Publication may have finished between the assets and workflow queries.
-            latest = missing_pairs(chain, published_assets(), deadline)
+            latest = uncovered()
             if latest != missing:
                 missing = latest
                 continue
@@ -551,14 +704,14 @@ def wait_for_builds(chain):
             details = []
             for binary in blockers:
                 limit = missing[binary]
-                last = f"incompatible pair at {chain[limit]}" if limit < len(chain) else "no complete pair"
+                last = f"incompatible pair at {chain[limit]}" if limit < len(chain) else "no verified pair"
                 details.append(f"{binary} at {chain[0]} (first parent {parent}, {last})")
             raise SystemExit(f"builds-main: {reason}: " + "; ".join(details))
         print(f"Waiting for builds-main: {waiting}", flush=True)
         time.sleep(min(15, remaining))
         time_left(deadline, waiting)
-        missing = missing_pairs(chain, published_assets(), deadline)
-    print("builds-main has compatible Linux pairs for orbit-hub and orbit-agent")
+        missing = uncovered()
+    print("builds-main has verified compatible Linux pairs for " + ", ".join(SUPPLEMENT_BINARIES))
 
 
 def emit_supplement_plan():
@@ -576,33 +729,28 @@ def emit_supplement_plan():
         ).splitlines()
         if not chain or chain[0] != os.environ["GITHUB_SHA"]:
             raise SystemExit("Expected the main push commit at HEAD")
+        own_run, deadline = int(os.environ.get("GITHUB_RUN_ID", "0")), time.monotonic() + 300
         try:
             assets = published_assets()
-        except Exception as error:
-            print(
-                f"builds-main: could not read published assets ({error}); rebuilding runtime binaries",
-                file=sys.stderr,
-            )
-            ordered = [b for b in SUPPLEMENT_BINARIES if b in (set(plan_releases) | set(BINARIES))]
-            packages = dict(plan_packages)
-            for b in ordered:
-                packages.setdefault(b, plan.RELEASE_PACKAGES[b])
-            gw, ag, clean = True, True, True
-        else:
-            deadline = time.monotonic() + 300
             if os.environ.get("GITHUB_RUN_ATTEMPT", "1") == "1":
-                # Another run of this very commit already published these. A rerun builds them again: its artifacts,
+                # Another run of this very commit already released these. A rerun builds them again: its artifacts,
                 # such as the macOS agent that is signed next, must all be its own.
                 uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
-                done = {b for b in SUPPLEMENT_BINARIES if published_pair(uploaded, b, chain[0])}
+                done = {b for b in plan_releases if published_pair(uploaded, b, chain[0])}
+                done = done and done & releasable(chain[0], own_run)
                 plan_releases = [b for b in plan_releases if b not in done]
                 plan_packages = {b: package for b, package in plan_packages.items() if b not in done}
                 gw, ag = gw and "orbit-hub" not in done, ag and "orbit-agent" not in done
                 dns, bus = dns and "orbit-dns" not in done, bus and "orbit-bus" not in done
-            ordered, packages, gw, ag, dns, bus, agent_base = supplement_plan(
-                chain, assets, plan_releases, plan_packages, gw, ag, dns, bus, deadline,
-            )
-            clean = clean or needs_clean_build(chain, assets, deadline)
+            missing = missing_pairs(chain, assets, deadline, SUPPLEMENT_BINARIES, own_run=own_run)
+            clean = clean or needs_clean_build(chain, missing, deadline)
+        except (subprocess.SubprocessError, ValueError, KeyError, SystemExit) as error:
+            # Nothing is known to be covered, so every binary may be owed: whatever a superseded push left included.
+            print(f"builds-main: could not verify what is covered ({type(error).__name__}: "
+                  f"{github.describe(error)}); building every binary", file=sys.stderr)
+            missing, clean = dict.fromkeys(SUPPLEMENT_BINARIES, len(chain)), True
+        ordered, packages, gw, ag, dns, bus, agent_base = supplement_plan(
+            chain, missing, plan_releases, plan_packages, gw, ag, dns, bus)
     else:
         ordered, packages = plan_releases, plan_packages
     print(f"releases={json.dumps(ordered, separators=(',', ':'))}")
@@ -632,7 +780,7 @@ def main():
     ).splitlines()
     if not chain or chain[0] != os.environ["GITHUB_SHA"]:
         raise SystemExit("Expected the main push commit at HEAD")
-    wait_for_builds(chain)
+    wait_for_builds(chain, own_run=int(os.environ["GITHUB_RUN_ID"]), own=json.loads(os.environ["PUBLISHED"]))
 
 
 if __name__ == "__main__":

@@ -1139,6 +1139,43 @@ class GitHubTests(unittest.TestCase):
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz",
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz.sha256"])
 
+    def test_only_one_run_takes_the_main_build_lock_and_no_publisher_touches_it(self):
+        repo, sha = "hardimpactdev/orbit", "a" * 40
+        fake = TwoReleases(repo)
+        fake.release(github.TAG)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", fake.gh):
+            lock = github.claim_main_build(sha, 7, 1)
+            self.assertIsNone(github.claim_main_build(sha, 8, 1))
+            self.assertIsNone(github.claim_main_build(sha, 7, 2))
+            rows = fake.snapshot(github.TAG)
+            self.assertEqual(github.main_build_holder(github.main_build_lock(rows)), (7, 1))
+            self.assertEqual(lock["id"], rows[0]["id"])
+            # Publication and retention of every product go on beside it.
+            with tempfile.TemporaryDirectory() as directory:
+                self.hub_directory(Path(directory), sha)
+                github.publish(Path(directory), sha, ["orbit-hub"])
+            github.prune_builds(sha)
+            self.assertIn(github.MAIN_BUILD_LOCK, fake.names(github.TAG))
+            self.assertIsNone(github.conn_server_lock(rows))
+            github.delete_asset(repo, lock)
+            github.delete_asset(repo, lock)  # Gone already, by its ID: a newer lock would stay.
+            self.assertEqual(github.main_build_holder(github.claim_main_build(sha, 8, 1) | {
+                "state": "uploaded", "label": "8-1-build",
+                "digest": "sha256:" + github.hashlib.sha256(b"8-1-build\n").hexdigest()}), (8, 1))
+        # Whoever did not write it whole holds nothing.
+        whole = rows[0]
+        for change in ({"state": "starter"}, {"label": "7-1-publish"}, {"label": None}, {"digest": None},
+                       {"label": "8-1-build"}, {"label": "7-1-build\n"}):
+            self.assertIsNone(github.main_build_holder(whole | change), change)
+        with self.assertRaises(github.Malformed):
+            github.main_build_lock([whole, whole])
+        # Any other refusal is no answer about the lock.
+        denied = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "rolling_release", return_value=1),
+              patch.object(github, "upload_url", return_value="u"), patch.object(github, "gh", side_effect=denied)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github.claim_main_build(sha, 9, 1)
+
     def test_retention_refuses_a_commit_it_cannot_protect(self):
         for sha in ("", None, "main", "a" * 39, "A" * 40, "a" * 40 + "\n"):
             with self.subTest(sha=sha), patch.object(github, "gh") as gh:

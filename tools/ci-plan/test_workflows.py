@@ -6,9 +6,11 @@ conn-ios-checks.yml apple, apple-signing-inputs.yml build-conn-server/build-conn
 conn-server-release.yml macos/verify-signed on orbit-nick) and the live proofs on orbit-proof, and the moved Conn workflows read
 their files from conn/."""
 
+import contextlib
 from functools import cache
 from graphlib import TopologicalSorter
 import gzip
+import io
 from itertools import product
 import json
 from pathlib import Path
@@ -23,6 +25,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -531,7 +534,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_publish_hands_github_py_the_built_assets_alone(self):
         step = next(s for s in self.jobs["publish"]["steps"]
-                    if s.get("name") == "Upload the commit assets to builds-main")
+                    if s.get("name", "").startswith("Upload the commit assets to builds-main "))
         sha = "a" * 40
         for binary in ("orbit-hub", "orbit-dns", "orbit-bus"):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
@@ -664,6 +667,9 @@ class WorkflowTests(unittest.TestCase):
                              (event, ref) == ("push", "refs/heads/main"))
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
         self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
+            context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
+            self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
         results = ("success", "failure", "cancelled", "skipped")
         cases = [(*case, "success", "true") for case in product(results, results, results, ("true", "false"))]
         cases += [("success", "success", "skipped", "false", admission, switch)
@@ -701,6 +707,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
         self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
+            context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
+            self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
         for results in product(("success", "failure", "cancelled", "skipped"), repeat=3):
             with self.subTest(results=results):
                 required, verdict, publish = results
@@ -5786,7 +5795,8 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
 
     def test_admission_waits_without_cancelling_anything(self):
         job = self.jobs["admission"]
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        # Write for the lock asset alone. Only main's own code runs here, and no planner sees the token.
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "read"})
         self.assertNotIn("concurrency", job)
         # Each push keeps its own group, so no newer push replaces a waiting one behind the admission's back.
         self.assertIn("github.run_id", self.ci["concurrency"]["group"])
@@ -5796,6 +5806,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         import main_deploy_ready
         self.assertEqual(job["name"], main_deploy_ready.ADMISSION_JOB)
         self.assertLess(main_deploy_ready.ADMISSION_WAIT_SECONDS + 10 * 60, job["timeout-minutes"] * 60)
+        self.assertLess(job["timeout-minutes"], 360)  # GitHub ends a hosted job then.
         built = max(self.jobs[name]["timeout-minutes"] for name in gate.RELEASE_JOBS if name != "publish")
         self.assertGreater(main_deploy_ready.ADMISSION_WAIT_SECONDS,
                            (built + self.jobs["publish"]["timeout-minutes"]) * 60)
@@ -5805,6 +5816,70 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
                        "needs.plan.outputs.publish": publish}
             self.assertEqual(bool(eval_github_expression(job["if"], context)),
                              (event, ref, publish) == ("push", "refs/heads/main", "true"))
+
+    def test_a_batch_that_verifies_clean_records_every_one_of_its_merges(self):
+        """Merge queue batches of two and more, from the plan job's own shallow checkout. Whether the push verifies
+        clean, or is superseded later, changes nothing: each merge has its own entry, oldest first."""
+        import other_runtimes
+        steps = self.jobs["plan"]["steps"]
+        ids = [step.get("id") or step.get("name") for step in steps]
+        history = steps[ids.index("Fetch the history of the push")]
+        self.assertLess(ids.index("plan"), ids.index("Fetch the history of the push"))
+        self.assertLess(ids.index("Fetch the history of the push"), ids.index("push_commits"))
+        self.assertEqual(history["if"], self.plan_steps["push_commits"]["if"])
+        record = self.jobs["linux-deploy-ready"]["steps"][0]
+        self.assertNotIn("admission", str(record))
+        for size in (1, 2, 8):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as folder:
+                origin, clone = Path(folder) / "origin", Path(folder) / "clone"
+
+                def git(*args, cwd=origin):
+                    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+                                           "-c", "protocol.file.allow=always", *args], cwd=cwd, check=True,
+                                          capture_output=True, text=True).stdout.strip()
+                origin.mkdir()
+                git("init", "-q", "-b", "main")
+                merges = []
+                for number in range(size + 3):
+                    # As a merge queue lands a pull request: a merge whose first parent is main.
+                    git("checkout", "-q", "-B", "topic")
+                    (origin / f"orbit-{number}").write_text("x")
+                    git("add", "-A")
+                    git("commit", "-q", "-m", "change")
+                    if merges:
+                        git("checkout", "-q", "main")
+                        git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+                    else:
+                        git("checkout", "-q", "-B", "main")
+                    merges.append(git("rev-parse", "HEAD"))
+                base, batch, head = merges[-size - 1], merges[-size:], merges[-1]
+                # The checkout, and what "Plan affected surfaces" fetches when the base is not in it.
+                git("clone", "-q", "--depth=2", f"file://{origin}", str(clone), cwd=folder)
+                if size > 1:
+                    git("fetch", "-q", "--no-tags", "--depth=1", "origin", base, cwd=clone)
+
+                def entries():
+                    planned = lambda checkout, paths, parent: sorted(paths)
+                    with (mock.patch.object(other_runtimes.plan, "releases_only", side_effect=planned),
+                          mock.patch.object(other_runtimes, "other_runtimes", return_value=[]),
+                          contextlib.redirect_stderr(io.StringIO())):
+                        return other_runtimes.push_commits(clone, base, [])
+                if size > 1:
+                    self.assertEqual([entry["sha"] for entry in entries()], [head], "the checkout alone is enough")
+                status, _, _, log = run_step(history["run"], {
+                    "PUSH_BEFORE": base, "GITHUB_SHA": head, "GH_TOKEN": "synthetic", "GITHUB_SERVER_URL": "https://github.com",
+                    "GIT_ALLOW_PROTOCOL": "file"}, cwd=clone)
+                self.assertEqual(status, 0, log)
+                found = entries()
+                self.assertEqual(found, [{"sha": sha, "releases": [f"orbit-{len(merges) - size + index}"], "other_runtimes": []}
+                                         for index, sha in enumerate(batch)])
+                # What the Hub reads: the base it knows, and exactly the commits since, up to the one that carries it.
+                status, _, _, log = run_step(record["run"], {"BASE": base, "COMMITS": json.dumps(found), "GITHUB_SHA": head})
+                self.assertEqual(status, 0, log)
+                plan = json.loads(log.split("::notice title=Linux release plan::", 1)[1])
+                self.assertEqual((plan["base"], [commit["sha"] for commit in plan["commits"]]), (base, batch))
+        # A push without a base has no history to fetch, as before.
+        self.assertEqual(run_step(history["run"], {"PUSH_BEFORE": "0" * 40, "GITHUB_SHA": "a" * 40, "GH_TOKEN": "x"})[0], 0)
 
     def test_the_agent_signing_plan_passes_on_only_the_agent(self):
         script = self.admission_steps["agent_signing_plan"]["run"]

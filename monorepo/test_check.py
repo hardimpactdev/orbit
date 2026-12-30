@@ -3196,7 +3196,7 @@ esac
             with self.subTest(extra=extra):
                 steps, _ = self.cli_steps(workflow, *extra)
                 local = [s for s in steps if not s.deferred]
-                groups = {"tooling", "conn-server-release-tools"}
+                groups = {"tooling", "conn-server-release-tools", "release-selection"}
                 if extra:
                     groups.add("hub-inventory")
                 self.assertEqual({s.group for s in local}, groups)
@@ -3207,6 +3207,21 @@ esac
         fast, = [s for s in steps if s.group == "conn-server" and not s.deferred]
         self.assertEqual(fast.argv, ["tools/check.sh", "--group", "fast-lint"])
         self.assertTrue(any(s.group == "conn-server-release-tools" and not s.deferred for s in steps))
+
+    def test_the_main_build_and_release_selection_tests_run_in_a_task_check(self):
+        """No other local step runs them, and what the publisher and the Hub's release code agree on is their subject."""
+        for path in (".github/workflows/ci.yml", "tools/main_deploy_ready.py", "tools/test_main_deploy_ready.py",
+                     "tools/ci-plan/github.py", "crates/hub-projects/src/github/release.rs",
+                     "crates/hub-projects/src/github/release/plan.rs"):
+            with self.subTest(path=path):
+                steps, _ = self.cli_steps(path)
+                python, rust = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual((python.deferred, rust.deferred), ("", ""))
+                self.assertEqual(python.argv[-5:], ["-s", "tools", "-p", "test_main_deploy_ready.py", "-v"])
+                self.assertEqual(rust.argv, [*check.orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects",
+                                             "--lib", "github::release::"])
+        steps, _ = self.cli_steps("tools/ci-plan/surfaces.py", "crates/agent/src/lib.rs")
+        self.assertFalse([s for s in steps if s.group == "release-selection"])
 
     def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
         agent = "crates/agent/src/lib.rs"

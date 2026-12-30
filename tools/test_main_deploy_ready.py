@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -23,7 +24,10 @@ def pair(binary, sha, platforms=None):
         name = f"{binary}-{sha}-{platform}"
         if binary == AGENT:
             name += ".tar.gz"
-        rows.extend({"name": name + ext, "state": "uploaded", "size": 42} for ext in ("", ".sha256"))
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        line = hashlib.sha256(f"{digest}  {name}\n".encode()).hexdigest()
+        rows.extend({"name": name + ext, "state": "uploaded", "size": 42, "digest": f"sha256:{sha256}",
+                     "uploader": {"login": gate.PUBLISHER}} for ext, sha256 in (("", digest), (".sha256", line)))
     return rows
 
 
@@ -35,6 +39,7 @@ def servers(sha):
 OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
 REAL_RELEASES = gate.releases
 REAL_NEEDS_CLEAN = gate.needs_clean_build
+REAL_RELEASABLE = gate.releasable
 # A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
 CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
                     b"'conn/apps/gpui/panels/bundled-panels.txt')")
@@ -73,6 +78,8 @@ class PlannerTests(unittest.TestCase):
         self.deadline = gate.time.monotonic() + 900
         self.addCleanup(gate.releases.cache_clear)
         self.addCleanup(gate.current_releases.cache_clear)
+        # Which run made a pair is DeploymentTests' subject. Here every sound pair is released.
+        self.enterContext(patch.object(gate, "releasable", return_value=frozenset(gate.SUPPLEMENT_BINARIES)))
 
     def test_only_exact_historical_declaration_enables_releases_only(self):
         for declaration, extra in [
@@ -106,10 +113,11 @@ class PlannerTests(unittest.TestCase):
 
     def test_supplement_selects_the_hub_only_without_its_pair(self):
         others = pair(AGENT, HEAD) + servers(HEAD)
-        plan = gate.supplement_plan(CHAIN, pair(HUB, HEAD) + others, [], {}, False, False, False, False, self.deadline)
-        self.assertEqual(plan, ([], {}, False, False, False, False, ""))
-        plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, False, self.deadline)
-        self.assertEqual(plan, ([HUB], {HUB: "orbit-hub"}, True, False, False, False, ""))
+        def supplement(assets):
+            missing = gate.missing_pairs(CHAIN, assets, self.deadline, gate.SUPPLEMENT_BINARIES)
+            return gate.supplement_plan(CHAIN, missing, [], {}, False, False, False, False)
+        self.assertEqual(supplement(pair(HUB, HEAD) + others), ([], {}, False, False, False, False, ""))
+        self.assertEqual(supplement(others), ([HUB], {HUB: "orbit-hub"}, True, False, False, False, ""))
 
     def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
         bumped = b"PLANNER_LAYOUT_VERSION = 1\n"
@@ -217,7 +225,8 @@ class PlannerTests(unittest.TestCase):
 def ended(**conclusions):
     """The jobs of a main push run, by short name; `None` is a job that is still queued or running."""
     names = {"plan": gate.PLAN_JOB, "verdict": gate.VERDICT_JOB, "admission": gate.ADMISSION_JOB, "linux": gate.LINUX_JOB,
-             "arm64": gate.LINUX_ARM64_AGENT_JOB, "darwin": gate.DARWIN_AGENT_JOB, "publish": gate.PUBLISH_JOB}
+             "arm64": gate.LINUX_ARM64_AGENT_JOB, "darwin": gate.DARWIN_AGENT_JOB, "publish": gate.PUBLISH_JOB,
+             "ready": gate.READY_JOB}
     return [{"name": names[key], "conclusion": conclusion} for key, conclusion in conclusions.items()]
 
 
@@ -225,8 +234,29 @@ PLANNED = dict(plan="success")
 CHECKED = dict(plan="success", verdict="success")
 WAITING = CHECKED | dict(admission=None)
 BUILDING = CHECKED | dict(admission="success", linux=None)
-PUBLISHED = CHECKED | dict(admission="success", linux="success", publish="success")
-NOT_BUILT = CHECKED | dict(admission="success", linux="skipped", arm64="skipped", darwin="skipped", publish="skipped")
+PUBLISHED = CHECKED | dict(admission="success", linux="success", publish="success", ready="success")
+NOT_BUILT = CHECKED | dict(admission="success", linux="skipped", arm64="skipped", darwin="skipped", publish="skipped",
+                           ready="success")
+RUNNERS = {gate.LINUX_JOB: "orbit-linux-release", gate.LINUX_ARM64_AGENT_JOB: "ubuntu-24.04-arm",
+           gate.DARWIN_AGENT_JOB: "orbit-studio", gate.PUBLISH_JOB: "ubuntu-24.04"}
+
+
+def producer(binaries, *, agent=None, **conclusions):
+    """The jobs of a run that published `binaries`, as GitHub reports them with their runner and steps."""
+    agent = "success" if (AGENT in binaries if agent is None else agent) else "skipped"
+    rows = ended(**PUBLISHED | dict(arm64=agent, darwin=agent) | conclusions)
+    for row in rows:
+        row["labels"] = [RUNNERS.get(row["name"], "ubuntu-24.04")]
+        if row["name"] == gate.PUBLISH_JOB:
+            row["steps"] = [{"name": "Set up job", "conclusion": "success"},
+                            {"name": gate.PUBLISH_STEP + json.dumps(list(binaries)), "conclusion": row["conclusion"]}]
+    return rows
+
+
+def push_run(run_id, sha, **fields):
+    repository = {"full_name": "hardimpactdev/orbit"}
+    return {"id": run_id, "run_attempt": 1, "head_sha": sha, "status": "in_progress", "path": gate.github.WORKFLOW,
+            "event": "push", "head_branch": "main", "repository": repository, "head_repository": repository} | fields
 
 
 class DeploymentTests(unittest.TestCase):
@@ -252,6 +282,13 @@ class DeploymentTests(unittest.TestCase):
                 return [row for sha, parent in zip(rows, [*rows[1:], None]) for row in (
                     {"sha": sha, "parents": [{"sha": parent}, {"sha": f"side-{sha}"}] if parent else []},
                     {"sha": f"side-{sha}", "parents": [{"sha": parent}] if parent else []})][:self.page]
+            if (parts := path.split("/"))[:2] == ["actions", "runs"] and len(parts) == 3:
+                listed = self.recent_runs() if callable(self.recent_runs) else self.recent_runs
+                known = [run for runs in (listed, *self.sha_runs.values()) for run in runs if isinstance(run, dict)]
+                run = next((run for run in known if run.get("id") == int(parts[2])), None)
+                if run is None:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+                return run
             if path == "releases/tags/builds-main":
                 if self.release_responses is not None:
                     result = self.release_responses.pop(0)
@@ -285,7 +322,20 @@ class DeploymentTests(unittest.TestCase):
             raise AssertionError(f"unexpected api path: {path}")
 
         self.api = self.enterContext(patch.object(gate.github, "api", side_effect=fake_api))
-        self.assets = self.enterContext(patch.object(gate.github, "assets"))
+        # builds-main: what is published, and the main build lock.
+        self.published, self.lock, self.deleted = [], None, []
+        self.assets = self.enterContext(patch.object(gate.github, "assets", side_effect=lambda _: [
+            *self.published, *([self.lock] if self.lock else [])]))
+        self.enterContext(patch.object(gate.github, "rolling_release", return_value=42))
+        self.enterContext(patch.object(gate.github, "require_channel"))
+        self.enterContext(patch.object(gate.github, "upload_lock", side_effect=self.upload_lock))
+        self.enterContext(patch.object(gate.github, "delete_asset", side_effect=self.delete_asset))
+        self.enterContext(patch.dict(gate.os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}))
+        # The runs that made a pair are the subject of the tests that call real_releasable(). Elsewhere every sound
+        # pair is released, except at the commits a test puts in `unreleased`.
+        self.unreleased = set()
+        self.releasable = self.enterContext(patch.object(gate, "releasable", side_effect=lambda sha, own_run=0: (
+            frozenset() if sha in self.unreleased else frozenset(gate.SUPPLEMENT_BINARIES))))
         self.clock = self.enterContext(patch.object(gate.time, "monotonic", return_value=0))
         self.sleep = self.enterContext(patch.object(gate.time, "sleep", side_effect=self.advance))
         self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha, deadline:
@@ -296,17 +346,46 @@ class DeploymentTests(unittest.TestCase):
         # Runs the whole planner against real history. test_a_cold_build_is_owed_until_it_happened covers it.
         self.needs_clean = self.enterContext(patch.object(gate, "needs_clean_build", return_value=False))
 
+    def wait(self, **options):
+        """wait_for_builds() with both servers covered. A test of the servers calls it itself."""
+        real = gate.published_assets
+        with patch.object(gate, "published_assets", side_effect=lambda: [*real(), *servers(HEAD)]):
+            gate.wait_for_builds(CHAIN, **options)
+
+    def real_releasable(self):
+        self.releasable.side_effect = REAL_RELEASABLE
+
+    def upload_lock(self, release_id, name, holder, body):
+        """GitHub keeps asset names unique, so one of any number of requests creates the lock."""
+        self.assertEqual((release_id, name, body), (42, gate.github.MAIN_BUILD_LOCK, f"{holder}\n".encode()))
+        if self.lock:
+            return None
+        self.lock_id = getattr(self, "lock_id", 900) + 1
+        self.lock = {"id": self.lock_id, "name": name, "label": holder, "state": "uploaded", "size": len(body),
+                     "digest": "sha256:" + hashlib.sha256(body).hexdigest(), "created_at": "2026-12-30T00:00:00Z"}
+        return self.lock
+
+    def delete_asset(self, repository, asset):
+        if self.lock and self.lock["id"] == asset["id"]:
+            self.deleted.append(self.lock["label"])
+            self.lock = None
+
+    def hold(self, run_id, attempt=1):
+        holder = f"{run_id}-{attempt}-build"
+        self.lock = None
+        self.upload_lock(42, gate.github.MAIN_BUILD_LOCK, holder, f"{holder}\n".encode())
+
     def runs(self, *runs):
         """Main push runs, as (id, sha, jobs) or (id, sha, jobs, run fields)."""
         self.recent_runs = []
         for run_id, sha, jobs, *fields in runs:
-            run = {"id": run_id, "run_attempt": 1, "head_sha": sha, "status": "in_progress"} | (fields[0] if fields else {})
+            run = push_run(run_id, sha, **(fields[0] if fields else {}))
             self.recent_runs.append(run)
             self.run_jobs[run_id, run["run_attempt"]] = ended(**jobs) if isinstance(jobs, dict) else jobs
 
-    def look(self, sha, run_id, attempt=1, **options):
+    def step(self, sha, run_id, attempt=1):
         """What the waiting run decides now. A new process each time, so nothing is remembered from an earlier look."""
-        return gate.Admission(sha, run_id, attempt).look(**options)
+        return gate.Admission(sha, run_id, attempt).step()
 
     def admit(self, sha, run_id, attempt=1):
         with contextlib.redirect_stderr(io.StringIO()) as err:
@@ -328,14 +407,14 @@ class DeploymentTests(unittest.TestCase):
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         error = subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")
         self.assets.side_effect = [OLD_PAIRS, error, OLD_PAIRS + pair(HUB, PARENT)]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.assertEqual(self.sleep.call_args_list, [call(15), call(5)])
 
     def test_parent_upload_in_two_parts(self):
         hub = pair(HUB, PARENT)
         self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + hub[:1], OLD_PAIRS + hub]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.assertEqual(self.sleep.call_args_list, [call(15), call(15)])
         run_queries = [p for p in self.api_paths if "ci.yml/runs" in p]
         self.assertTrue(run_queries)
@@ -345,7 +424,7 @@ class DeploymentTests(unittest.TestCase):
     def test_non_queued_non_in_progress_status_still_waits(self):
         self.recent_runs = [{"head_sha": PARENT, "status": "waiting"}]
         self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.sleep.assert_called_once_with(15)
 
     def test_active_parent_omitted_from_branch_listing_recovered_by_head_sha(self):
@@ -354,18 +433,18 @@ class DeploymentTests(unittest.TestCase):
         self.recent_runs = []
         self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "in_progress"}]}
         self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.sleep.assert_called_once_with(15)
         self.assertIn(f"actions/workflows/ci.yml/runs?head_sha={PARENT}&event=push&per_page=100", self.api_paths)
 
     def test_new_build_and_unchanged_ancestor(self):
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
-        gate.wait_for_builds(CHAIN)
+        self.published = pair(HUB, HEAD) + pair(AGENT, OLD)
+        self.wait()
         self.plan.assert_called_once_with(OLD, 900)
         self.assertFalse([p for p in self.api_paths if "ci.yml/runs" in p])
 
     def test_failed_parent_and_unrelated_runs(self):
-        self.assets.return_value = OLD_PAIRS
+        self.published = OLD_PAIRS
         self.recent_runs = [
             {"head_sha": PARENT, "status": "completed", "conclusion": "failure"},
             {"head_sha": HEAD, "status": "in_progress"},
@@ -374,19 +453,19 @@ class DeploymentTests(unittest.TestCase):
         ]
         self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "completed", "conclusion": "failure"}]}
         with self.assertRaisesRegex(SystemExit, f"orbit-hub.*{PARENT}.*{OLD}"):
-            gate.wait_for_builds(CHAIN)
+            self.wait()
         self.sleep.assert_not_called()
 
     def test_completion_between_api_calls(self):
         self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.sleep.assert_not_called()
 
     def test_first_publication(self):
         self.release_responses = [subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)"), {"id": 42}]
         self.recent_runs = [{"head_sha": PARENT, "status": "queued"}]
-        self.assets.return_value = pair(HUB, PARENT) + pair(AGENT, PARENT)
-        gate.wait_for_builds(CHAIN)
+        self.published = pair(HUB, PARENT) + pair(AGENT, PARENT)
+        self.wait()
         self.sleep.assert_called_once_with(15)
 
     def test_timeout(self):
@@ -397,11 +476,11 @@ class DeploymentTests(unittest.TestCase):
         self.assets.side_effect = assets
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         with self.assertRaisesRegex(SystemExit, "timed out.*orbit-hub"):
-            gate.wait_for_builds(CHAIN)
+            self.wait()
         self.sleep.assert_called_once_with(1)
 
     def test_deadline_stops_ancestor_scan_and_bounds_subprocesses(self):
-        self.assets.return_value = pair(AGENT, HEAD)
+        self.published = pair(AGENT, HEAD)
         self.addCleanup(REAL_RELEASES.cache_clear)
 
         def evaluate(sha, deadline):
@@ -413,7 +492,7 @@ class DeploymentTests(unittest.TestCase):
         self.plan.side_effect = evaluate
         with fake_git({PARENT: planner([])}) as run:
             with self.assertRaisesRegex(SystemExit, "timed out.*orbit-hub"):
-                gate.wait_for_builds(CHAIN)
+                self.wait()
         self.plan.assert_called_once_with(PARENT, 900)
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
         self.assertTrue(all(c.kwargs["timeout"] <= 2 for c in run.call_args_list))
@@ -426,9 +505,9 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(value=value):
                 agent = pair(AGENT, PARENT)
                 agent[index][key] = value
-                self.assets.return_value = pair(HUB, HEAD) + agent
+                self.published = pair(HUB, HEAD) + agent
                 with self.assertRaisesRegex(SystemExit, f"orbit-agent.*{PARENT}"):
-                    gate.wait_for_builds(CHAIN)
+                    self.wait()
         self.sleep.assert_not_called()
 
     def stale_agent(self, planners):
@@ -441,19 +520,19 @@ class DeploymentTests(unittest.TestCase):
 
     def test_stale_agent_with_crashed_planner_fails_cleanly(self):
         self.stale_agent({PARENT: planner([])})
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
+        self.published = pair(HUB, HEAD) + pair(AGENT, OLD)
         self.recent_runs = [{"head_sha": PARENT, "status": "completed", "conclusion": "success"}]
         with self.assertRaisesRegex(
                 SystemExit, "no compatible ancestor CI run active: "
                 f"orbit-agent at {HEAD} \\(first parent {PARENT}, incompatible pair at {OLD}\\)$"):
-            gate.wait_for_builds(CHAIN)
+            self.wait()
         self.sleep.assert_not_called()
 
     def test_fresh_agent_pair_restores_readiness_over_crashed_planner(self):
         # The new pair on main is the newest one, so the crashed planner of OLD is never run.
         self.stale_agent({PARENT: planner([HUB])})
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
-        gate.wait_for_builds(CHAIN)
+        self.published = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
+        self.wait()
         self.assertEqual(self.plan.call_args_list, [call(PARENT, 900)])
 
     def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
@@ -461,14 +540,14 @@ class DeploymentTests(unittest.TestCase):
         stale = pair(HUB, HEAD) + pair(AGENT, OLD)
         self.assets.side_effect = [stale, stale + pair(AGENT, PARENT)]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
-        gate.wait_for_builds(CHAIN)
+        self.wait()
         self.sleep.assert_called_once_with(15)
 
     def test_revert_does_not_skip_newest_complete_pair(self):
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == PARENT else []
-        self.assets.return_value = OLD_PAIRS + pair(AGENT, PARENT)
+        self.published = OLD_PAIRS + pair(AGENT, PARENT)
         with self.assertRaisesRegex(SystemExit, f"orbit-agent.*incompatible pair at {PARENT}"):
-            gate.wait_for_builds(CHAIN)
+            self.wait()
         self.sleep.assert_not_called()
 
     def test_supplement_plan_recovers_stale_agent_after_earlier_failed_push(self):
@@ -478,7 +557,8 @@ class DeploymentTests(unittest.TestCase):
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
         with patch.object(gate, "all_releases", return_value=[]):
             rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, False, 900
+                CHAIN, gate.missing_pairs(CHAIN, assets, 900, gate.SUPPLEMENT_BINARIES),
+                [], {}, False, False, False, False,
             )
         self.assertEqual(rels, [AGENT])
         self.assertEqual(pkgs, {AGENT: AGENT})
@@ -494,24 +574,28 @@ class DeploymentTests(unittest.TestCase):
         self.plan.side_effect = lambda sha, deadline: []
         with patch.object(gate, "all_releases", return_value=[]):
             rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, False, 900
+                CHAIN, gate.missing_pairs(CHAIN, assets, 900, gate.SUPPLEMENT_BINARIES),
+                [], {}, False, False, False, False,
             )
         self.assertEqual(rels, [AGENT, "orbit-dns", "orbit-bus"])
         self.assertEqual(pkgs, {AGENT: AGENT, "orbit-dns": "orbit-dns", "orbit-bus": "orbit-bus"})
         self.assertFalse(gw)
         self.assertTrue(ag)
         self.assertTrue(dns and bus)
-        self.assertEqual(agent_base, "")
+        # No agent was ever verified: signing compares from as far back as the history goes.
+        self.assertEqual(agent_base, OLD)
 
     def test_a_compressed_hub_counts_and_a_pair_never_mixes_archive_and_binary(self):
-        archive = [{"name": f"orbit-hub-{HEAD}-linux-x86_64.tar.gz" + ext, "state": "uploaded", "size": 42}
-                   for ext in ("", ".sha256")]
+        name = f"orbit-hub-{HEAD}-linux-x86_64.tar.gz"
+        archive = [{"name": name + ext, "state": "uploaded", "size": 42, "digest": f"sha256:{digest}",
+                    "uploader": {"login": gate.PUBLISHER}} for ext, digest in (
+                        ("", "a" * 64), (".sha256", hashlib.sha256(f"{'a' * 64}  {name}\n".encode()).hexdigest()))]
         agent = pair(AGENT, HEAD)
         self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
         self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
 
     def emit_plan(self, assets, env, chain=CHAIN):
-        self.assets.return_value = assets
+        self.published = assets
         out, err = io.StringIO(), io.StringIO()
         with (patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out),
               contextlib.redirect_stderr(err),
@@ -532,82 +616,204 @@ class DeploymentTests(unittest.TestCase):
         self.current_plan.side_effect = lambda sha, deadline: changed[sha]
         docs_only = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": c}
 
+        self.hold(1)
         self.runs((3, c, WAITING), (2, b, WAITING), (1, a, BUILDING))
-        self.assertEqual(self.look(b, 2), ("superseded", c))
-        decision, detail = self.look(c, 3)
-        self.assertEqual(decision, "wait")
-        self.assertIn("run 1 at a", detail)  # Publication that already runs is waited for, never cancelled.
-        # B ended without a build. A still publishes.
-        self.runs((3, c, WAITING), (2, b, NOT_BUILT), (1, a, BUILDING | dict(linux="success", publish=None)))
-        self.assertEqual(self.look(c, 3), ("wait", "run 1 at a"))
-        self.runs((3, c, WAITING), (2, b, NOT_BUILT), (1, a, PUBLISHED))
-        self.assertEqual(self.look(c, 3), ("admitted", ""))
+        self.assertEqual(self.step(b, 2), ("wait", "run 3 at c is newer and builds first"))
+        self.assertEqual(self.step(c, 3), ("wait", "run 1 at a builds"))
+        # A publication that runs is waited for, never cancelled, and it counts only once Linux deploy ready passed.
+        for jobs in (PUBLISHED | dict(publish=None, ready=None), PUBLISHED | dict(ready=None)):
+            self.runs((3, c, WAITING), (2, b, WAITING), (1, a, jobs))
+            self.assertEqual(self.step(c, 3), ("wait", "run 1 at a builds"))
+        self.runs((3, c, WAITING), (2, b, WAITING), (1, a, PUBLISHED))
+        self.assertEqual(self.step(b, 2)[0], "wait")
+        self.assertEqual(self.step(c, 3), ("admitted", ""))
+        self.assertEqual(self.lock["label"], "3-1-build")
         outputs, _ = self.emit_plan(assets + pair(HUB, a), docs_only, chain=self.main)
         self.assertEqual(json.loads(outputs["releases"]), ["orbit-bus"])
         self.assertEqual(json.loads(outputs["release_packages"]), {"orbit-bus": "orbit-bus"})
         self.assertEqual([outputs[f"{name}_changed"] for name in ("hub", "agent", "dns", "bus")],
                          ["false", "false", "false", "true"])
-        # Once C published, nothing is left: the next docs push builds nothing.
+        # B stays until C's build is verified, and then ends without one.
+        self.runs((3, c, BUILDING), (2, b, WAITING), (1, a, PUBLISHED))
+        self.assertEqual(self.step(b, 2)[0], "wait")
+        self.runs((3, c, PUBLISHED), (2, b, WAITING), (1, a, PUBLISHED))
+        self.assertEqual(self.step(b, 2), ("superseded", c))
+        # Nothing is left: the next docs push builds nothing.
         self.main = ["d", *self.main]
         changed["d"] = []
         self.runs((4, "d", WAITING), (3, c, PUBLISHED), (2, b, NOT_BUILT), (1, a, PUBLISHED))
-        self.assertEqual(self.look("d", 4), ("admitted", ""))
+        self.assertEqual(self.step("d", 4), ("admitted", ""))
         outputs, _ = self.emit_plan(assets + pair(HUB, a) + pair("orbit-bus", c), docs_only | {"GITHUB_SHA": "d"},
                                     chain=self.main)
         self.assertEqual(json.loads(outputs["releases"]), [])
 
-    def test_a_burst_builds_each_binary_once_whatever_order_the_jobs_run_in(self):
-        """Every interleaving of B, C and D behind A: one more build, of D, and never two builds at once."""
-        from itertools import permutations
+    def simulate(self, order, *, rounds=16, events=None):
+        """Every waiting run takes its step() in `order`, round after round, on one shared GitHub. A build takes two
+        rounds. `events` change the runs at the start of a round. Returns the commits built and each run's end."""
         shas = {1: "a", 2: "b", 3: "c", 4: "d"}
+        self.main = ["d", "c", "b", "a", OLD]
+        self.hold(1)
+        state, built, ends, until = {1: BUILDING} | {i: WAITING for i in order}, [], {}, {1: 3}
+        pushes = {i: gate.Admission(shas[i], i, 1) for i in order}
+        for number in range(rounds):
+            for run_id, jobs in ((events or {}).get(number) or {}).items():
+                state[run_id] = jobs
+            for run_id, end in list(until.items()):
+                if number == end and state[run_id] is BUILDING:
+                    state[run_id] = PUBLISHED
+            for run_id in order:
+                self.runs(*((i, shas[i], jobs) for i, jobs in state.items()))
+                if state[run_id] not in (WAITING, PLANNED | dict(admission=None)):
+                    continue
+                decision, detail = pushes[run_id].step()
+                if decision == "admitted":
+                    self.assertNotIn(BUILDING, state.values(), "two builds at once")
+                    state[run_id], until[run_id] = BUILDING, number + 2
+                    built.append(shas[run_id])
+                elif decision == "superseded":
+                    state[run_id], ends[shas[run_id]] = NOT_BUILT, detail
+        return built, ends
+
+    def test_a_burst_builds_only_the_newest_whatever_order_the_jobs_run_in(self):
+        from itertools import permutations
         for order in permutations((2, 3, 4)):
             with self.subTest(order=order):
-                self.main = ["d", "c", "b", "a", OLD]
-                state = {1: BUILDING, 2: WAITING, 3: WAITING, 4: WAITING}
-                built = []
-                for step in range(12):
-                    if step == 4:
-                        state[1] = PUBLISHED
-                    for run_id in order:
-                        if state[run_id] is WAITING:
-                            self.runs(*((i, shas[i], jobs) for i, jobs in state.items()))
-                            decision, _ = self.look(shas[run_id], run_id)
-                            if decision == "superseded":
-                                state[run_id] = NOT_BUILT
-                            elif decision == "admitted":
-                                self.assertNotIn(BUILDING, state.values())
-                                state[run_id] = BUILDING
-                                built.append(shas[run_id])
-                self.assertEqual(built, ["d"])
+                self.assertEqual(self.simulate(order), (["d"], {"b": "d", "c": "d"}))
+
+    def test_a_cancelled_newer_push_leaves_the_build_to_the_one_before_it(self):
+        """A publishes, B, C and D passed their checks and wait, and B has seen them. A run that is then cancelled, or
+        whose build fails, hands its turn to the next newest. No further push is needed, and each builds once."""
+        from itertools import permutations
+        cancelled = CHECKED | dict(admission="cancelled")
+        broken = CHECKED | dict(admission="success", linux="failure", publish="skipped", ready="failure")
+        for order in permutations((2, 3, 4)):
+            for label, events, built in [
+                ("before admission", {1: {3: cancelled, 4: cancelled}}, ["b"]),
+                ("only the newest", {1: {4: cancelled}}, ["c"]),
+                ("the one in between", {1: {3: cancelled}}, ["d"]),
+                ("during its build", {5: {4: broken}}, ["d", "c"]),
+                ("its checks fail after all", {1: {3: cancelled, 4: PLANNED | dict(verdict="failure")}}, ["b"]),
+            ]:
+                with self.subTest(label, order=order):
+                    found, ends = self.simulate(order, events=events)
+                    self.assertEqual(found, built)
+                    self.assertTrue(set(ends.values()) <= {built[-1]}, ends)
+
+    def test_two_pushes_that_see_a_free_turn_never_both_build(self):
+        """The lock decides, and whoever takes it looks again: what changed between the two looks still counts."""
+        self.main = ["c", "b", OLD]
+        unchecked = PLANNED | dict(admission=None)
+        self.runs((2, "b", unchecked), (3, "c", unchecked))
+        b, c = gate.Admission("b", 2, 1), gate.Admission("c", 3, 1)
+        self.assertEqual((b.look(), c.look()), (("free", ""), ("free", "")))
+        self.assertTrue(b.claim())
+        self.assertFalse(c.claim())
+        self.assertEqual(c.step(), ("wait", "run 2 at b builds"))
+        # C passes its checks right after B took the lock: B gives it back, and C builds.
+        self.runs((2, "b", unchecked), (3, "c", WAITING))
+        self.assertEqual(b.step(), ("wait", "run 3 at c is newer and builds first"))
+        self.assertEqual(self.deleted, ["2-1-build"])
+        self.assertEqual(c.step(), ("admitted", ""))
+        # The same when it happens between B's own two looks.
+        self.lock = None
+        self.runs((2, "b", WAITING), (3, "c", unchecked))
+        late = gate.Admission("b", 2, 1)
+        claim = late.claim
+
+        def claimed():
+            self.runs((2, "b", WAITING), (3, "c", WAITING))
+            return claim()
+        with patch.object(late, "claim", side_effect=claimed):
+            self.assertEqual(late.step(), ("wait", "run 3 at c is newer and builds first"))
+        self.assertIsNone(self.lock)
+
+    def test_a_push_that_lost_the_lock_never_builds_without_it(self):
+        """Another push took it first, and gives it back a moment later. The loser still has to take it itself."""
+        self.main = ["b", OLD]
+        self.runs((2, "b", WAITING))
+        push = gate.Admission("b", 2, 1)
+        with patch.object(gate.github, "upload_lock", return_value=None):
+            self.assertEqual(push.step(), ("wait", "another push took the main build lock first"))
+        self.assertIsNone(self.lock)
+        self.assertEqual(push.step(), ("admitted", ""))
+        self.assertEqual(self.lock["label"], "2-1-build")
+
+    def test_the_lock_outlives_nobody_and_yields_to_nobody_alive(self):
+        self.main = ["b", "a", OLD]
+        over = {"status": "completed"}
+        for label, jobs, fields, removed in [
+            ("building", BUILDING, {}, False),
+            ("just admitted", CHECKED | dict(admission="success"), {}, False),
+            ("deciding", WAITING, {}, False),
+            ("not verified yet", PUBLISHED | dict(ready=None), {}, False),
+            ("verified", PUBLISHED, {}, True),
+            ("nothing to build", NOT_BUILT | dict(ready=None), {}, True),
+            ("red", PUBLISHED | dict(ready="failure"), {}, True),
+            ("cancelled", CHECKED | dict(admission="cancelled"), over, True),
+            ("a later attempt", BUILDING, {"run_attempt": 2}, None),
+        ]:
+            with self.subTest(label):
+                self.deleted.clear()
+                self.hold(1)
+                self.runs((2, "b", WAITING), (1, "a", jobs, fields))
+                decision, _ = self.step("b", 2)
+                self.assertEqual(self.deleted, [] if removed is False else ["1-1-build"])
+                # The second attempt builds without the lock of the first. It is found by its jobs.
+                self.assertEqual(decision, "admitted" if removed else "wait")
+        # A run GitHub no longer has holds nothing.
+        self.hold(77)
+        self.runs((2, "b", WAITING))
+        self.assertEqual(self.step("b", 2), ("admitted", ""))
+        # A lock that names nobody is an upload that goes on, or one that broke off long ago.
+        for change, age, decision in [({"state": "starter"}, 60, "wait"), ({"state": "starter"}, 3600, "admitted"),
+                                      ({"label": "x"}, 60, "wait"), ({"digest": None}, 60, "wait"),
+                                      ({"state": "starter", "created_at": None}, 3600, "wait")]:
+            with self.subTest(change=change, age=age):
+                self.hold(1)
+                self.lock |= change
+                created = gate.github.asset_created_at({"created_at": "2026-12-30T00:00:00Z"})
+                with patch.object(gate.time, "time", return_value=created + age):
+                    self.assertEqual(self.step("b", 2)[0], decision)
+        # The answer to the claim got lost, and the lock is this push's own.
+        self.hold(2)
+        self.assertEqual(self.step("b", 2), ("admitted", ""))
+        self.assertEqual(self.lock["label"], "2-1-build")
 
     def test_a_stale_event_never_displaces_the_newest_push(self):
         """B's run starts only after C's: GitHub promises no order."""
         self.main = ["c", "b", "a", OLD]
-        for newest in (WAITING, BUILDING, PUBLISHED, NOT_BUILT):
+        for newest, decision in ((WAITING, "wait"), (BUILDING, "wait"), (PUBLISHED, "superseded"), (NOT_BUILT, "superseded")):
             with self.subTest(newest=newest):
                 self.runs((9, "b", WAITING), (3, "c", newest))
-                self.assertEqual(self.look("b", 9), ("superseded", "c"))
-        # Beside C it changes nothing for C, also while B is still planning: it finds C whenever it looks.
-        self.runs((9, "b", PLANNED | dict(plan=None)), (3, "c", WAITING))
-        self.assertEqual(self.look("c", 3), ("admitted", ""))
+                self.assertEqual(self.step("b", 9)[0], decision)
+                self.assertIsNone(self.lock)
+        # Beside C it changes nothing for C, whatever B does.
+        for late in (PLANNED | dict(plan=None), PLANNED | dict(admission=None), WAITING):
+            self.lock = None
+            self.runs((9, "b", late), (3, "c", WAITING))
+            self.assertEqual(self.step("c", 3), ("admitted", ""))
         # C builds beside its checks. Until they pass it covers nobody, and B still does not build next to it.
+        self.hold(3)
         self.runs((9, "b", WAITING), (3, "c", BUILDING | dict(verdict=None)))
-        self.assertEqual(self.look("b", 9), ("wait", "run 3 at c"))
+        self.assertEqual(self.step("b", 9), ("wait", "run 3 at c builds"))
+        self.lock = None
+        self.assertEqual(self.step("b", 9), ("wait", "run 3 at c builds"))
         # Only main's real tip counts. A newer run that is not on main covers nobody.
         self.main = ["b", "a", OLD]
         self.runs((9, "b", WAITING), (12, "side", PUBLISHED))
-        self.assertEqual(self.look("b", 9), ("admitted", ""))
+        self.assertEqual(self.step("b", 9), ("admitted", ""))
 
     def test_main_is_followed_by_first_parents_across_pages(self):
         self.main = [f"m{i}" for i in range(9)] + CHAIN
         self.page = 4
         self.assertEqual(gate.main_history(PARENT), ([*self.main[:9], HEAD], [PARENT, OLD]))
         self.assertEqual(gate.main_history("m0")[0], [])
-        with self.assertRaisesRegex(LookupError, "is not on main"):
+        with self.assertRaisesRegex(gate.NotOnMain, "is not on main"):
             gate.main_history("side-m0")
         self.runs((1, "gone", WAITING))
         with self.assertRaisesRegex(SystemExit, "gone is not on main; it is never built"):
             self.admit("gone", 1)
+        self.assertIsNone(self.lock)
 
     def test_a_newer_push_that_cannot_publish_covers_nobody(self):
         """No push gives way to a failed verdict or a broken build, so the newest eligible one is never lost."""
@@ -621,154 +827,154 @@ class DeploymentTests(unittest.TestCase):
             ("failed build", CHECKED | dict(admission="success", linux="failure", publish="skipped"), over),
             ("failed agent build", BUILDING | dict(linux="success", arm64="failure")),
             ("failed publication", CHECKED | dict(admission="success", linux="success", publish="failure"), over),
+            ("published, but not ready", PUBLISHED | dict(ready="failure"), over),
             ("cancelled run", CHECKED | dict(admission="cancelled"), over),
+            ("over without an answer", CHECKED, over),
         ]:
             with self.subTest(label):
+                self.lock = None
                 self.runs((2, "b", WAITING), (3, "c", jobs, *fields))
-                self.assertEqual(self.look("b", 2), ("admitted", ""))
-        # While C's checks still run, B is the newest eligible push. C then waits for B's build.
+                self.assertEqual(self.step("b", 2), ("admitted", ""))
+        # While C's checks still run, B is the newest eligible push, and C does not build in its place.
+        self.lock = None
         self.runs((2, "b", WAITING), (3, "c", PLANNED | dict(admission=None)))
-        self.assertEqual(self.look("b", 2), ("admitted", ""))
-        self.assertEqual(self.look("c", 3), ("wait", "run 2 at b"))
-        self.runs((2, "b", BUILDING), (3, "c", WAITING))
-        self.assertEqual(self.look("c", 3), ("wait", "run 2 at b"))
+        self.assertEqual(self.step("c", 3), ("wait", "run 2 at b already passed its checks"))
+        self.assertIsNone(self.lock)
+        self.assertEqual(self.step("b", 2), ("admitted", ""))
 
     def test_a_push_whose_own_checks_failed_is_refused(self):
         self.main = ["b", "a", OLD]
         for verdict in ("failure", "cancelled", "skipped"):
             self.runs((2, "b", PLANNED | dict(verdict=verdict, admission=None)), (1, "a", PUBLISHED))
-            self.assertEqual(self.look("b", 2), ("refused", "its checks failed"))
+            self.assertEqual(self.step("b", 2), ("refused", "its checks failed"))
+            self.assertIsNone(self.lock)
         # A build starts beside the checks, as long as they have not failed.
         self.runs((2, "b", PLANNED | dict(verdict=None, admission=None)), (1, "a", PUBLISHED))
-        self.assertEqual(self.look("b", 2), ("admitted", ""))
+        self.assertEqual(self.step("b", 2), ("admitted", ""))
 
     def test_a_push_during_the_build_waits_and_builds_next(self):
         self.main = ["c", "b", "a", OLD]
+        self.hold(2)
         self.runs((1, "a", PUBLISHED), (2, "b", BUILDING), (3, "c", WAITING))
-        self.assertEqual(self.look("c", 3), ("wait", "run 2 at b"))
+        self.assertEqual(self.step("c", 3), ("wait", "run 2 at b builds"))
         self.runs((1, "a", PUBLISHED), (2, "b", PUBLISHED), (3, "c", WAITING))
-        self.assertEqual(self.look("c", 3), ("admitted", ""))
-
-    def test_a_second_run_of_one_commit_waits_and_builds_nothing_again(self):
-        self.runs((1, HEAD, BUILDING), (2, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 2), ("wait", f"run 1 at {HEAD}"))
-        # Both wait: the first one goes first, and neither waits for the other for ever.
-        self.runs((1, HEAD, WAITING), (2, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 1), ("admitted", ""))
-        self.assertEqual(self.look(HEAD, 2), ("wait", f"run 1 at {HEAD}"))
-        self.runs((1, HEAD, PUBLISHED), (2, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 2), ("admitted", ""))
-        self.plan.side_effect = lambda sha, deadline: []
-        env = {"PLAN_RELEASES": '["orbit-hub","orbit-agent"]', "PLAN_HUB_CHANGED": "true", "PLAN_AGENT_CHANGED": "true",
-               "PLAN_RELEASE_PACKAGES": '{"orbit-hub":"orbit-hub","orbit-agent":"orbit-agent"}', "GITHUB_SHA": HEAD}
-        assets = pair(HUB, HEAD) + servers(OLD)
-        outputs, _ = self.emit_plan(assets + pair(AGENT, HEAD), env | {"GITHUB_RUN_ATTEMPT": "1"})
-        self.assertEqual((outputs["releases"], outputs["release_packages"]), ("[]", "{}"))
-        self.assertEqual((outputs["hub_changed"], outputs["agent_changed"]), ("false", "false"))
-        # Half an Agent is none.
-        outputs, _ = self.emit_plan(assets + pair(AGENT, HEAD, platforms=("linux-x86_64",)), env | {"GITHUB_RUN_ATTEMPT": "1"})
-        self.assertEqual(json.loads(outputs["releases"]), [AGENT])
-        # A full rerun rebuilds everything: publication and signing take only artifacts of their own attempt.
-        outputs, _ = self.emit_plan(assets + pair(AGENT, HEAD), env | {"GITHUB_RUN_ATTEMPT": "2"})
-        self.assertEqual(json.loads(outputs["releases"]), [HUB, AGENT])
-        self.assertEqual((outputs["hub_changed"], outputs["agent_changed"]), ("true", "true"))
+        self.assertEqual(self.step("c", 3), ("admitted", ""))
 
     def test_the_wait_ends_with_the_build_before_it(self):
         self.main = ["b", "a", OLD]
-        stages = [BUILDING, BUILDING | dict(linux="success", publish=None), PUBLISHED]
-
-        def jobs():
-            return ended(**stages[min(self.sleep.call_count, 2)])
-        self.runs((1, "a", jobs), (2, "b", WAITING))
+        stages = [BUILDING, PUBLISHED | dict(ready=None), PUBLISHED]
+        self.hold(1)
+        self.runs((1, "a", lambda: ended(**stages[min(self.sleep.call_count, 2)])), (2, "b", WAITING))
         decision, log = self.admit("b", 2)
         self.assertEqual(decision, ("admitted", ""))
         self.assertEqual(self.sleep.call_args_list, [call(gate.ADMISSION_POLL_SECONDS)] * 2)
         self.assertIn("Waiting to build: run 1 at a", log)
 
-    def test_a_push_waiting_gives_way_as_soon_as_a_newer_one_is_eligible(self):
+    def test_a_waiting_push_ends_once_a_newer_one_is_verified(self):
         self.main = lambda: ["b", "a", OLD] if self.sleep.call_count < 2 else ["c", "b", "a", OLD]
-        self.runs((1, "a", BUILDING), (2, "b", WAITING), (3, "c", WAITING))
+        self.hold(1)
+        self.runs((1, "a", BUILDING), (2, "b", WAITING),
+                  (3, "c", lambda: ended(**(WAITING if self.sleep.call_count < 4 else PUBLISHED))))
         decision, log = self.admit("b", 2)
         self.assertEqual(decision, ("superseded", "c"))
-        self.assertEqual(self.sleep.call_count, 2)
-        self.assertIn("superseded by c, whose build covers b", log)
+        self.assertEqual(self.sleep.call_count, 4)
+        self.assertIn("superseded by c, whose verified build covers b", log)
 
-    def test_a_build_that_never_ends_holds_nobody_back_for_ever(self):
+    def test_a_build_that_never_ends_is_never_permission(self):
+        """A runner that is offline keeps A queued. B fails in the end, says why, and holds nothing."""
         self.main = ["b", "a", OLD]
+        self.hold(1)
         self.runs((1, "a", BUILDING | dict(linux="success", darwin=None)), (2, "b", WAITING))
-        decision, log = self.admit("b", 2)
-        self.assertEqual(decision, ("admitted", ""))
+        with self.assertRaisesRegex(SystemExit, "b is not built: it still had to wait .*run 1 at a builds"):
+            self.admit("b", 2)
         self.assertGreaterEqual(self.clock.return_value, gate.ADMISSION_WAIT_SECONDS)
-        self.assertIn("::warning::builds-main: still waiting", log)
-
-    def test_a_settled_push_is_read_once_and_one_whose_checks_still_run_again(self):
+        self.assertEqual(self.lock["label"], "1-1-build")
+        # It is not lost either: the next push finds A gone, and builds both.
         self.main = ["c", "b", "a", OLD]
-        verdicts = [None, "success"]
-        self.runs((1, "a", BUILDING), (2, "b", NOT_BUILT | dict(verdict="failure")), (3, "c", WAITING),
+        self.runs((1, "a", CHECKED | dict(admission="success", darwin="cancelled"), {"status": "completed"}),
+                  (2, "b", CHECKED | dict(admission="failure"), {"status": "completed"}), (3, "c", WAITING))
+        self.assertEqual(self.step("c", 3), ("admitted", ""))
+
+    def test_an_outage_is_never_permission(self):
+        """B and C wait behind A when GitHub stops answering. However long that takes, neither builds. When it
+        answers again they look at main as it is then: A still publishes, and after it only C builds."""
+        failures = [("runs", "recent_runs", subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")),
+                    ("no list", "recent_runs", lambda: None),
+                    ("history", "main", subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")),
+                    ("timeout", "main", subprocess.TimeoutExpired("gh", 60))]
+        for label, name, failure in failures:
+            with self.subTest(label):
+                self.main = ["c", "b", "a", OLD]
+                self.hold(1)
+                self.deleted.clear()
+                self.clock.return_value = 0
+                a = lambda: ended(**(BUILDING if self.sleep.call_count < 70 else PUBLISHED))
+                self.runs((1, "a", a), (2, "b", WAITING), (3, "c", WAITING))
+                good, looks = getattr(self, name), []
+                setattr(self, name, failure)
+                self.sleep.reset_mock()
+
+                def sleep(seconds):
+                    self.advance(seconds)
+                    self.assertEqual(self.lock["label"], "1-1-build")
+                    looks.append(seconds)
+                    if len(looks) == 60:
+                        setattr(self, name, good)
+                self.sleep.side_effect = sleep
+                decision, log = self.admit("c", 3)
+                self.assertEqual(decision, ("admitted", ""))
+                self.assertGreaterEqual(len(looks), 70)
+                self.assertIn("could not read the other main pushes", log)
+                self.assertNotIn("Traceback", log)
+                self.assertEqual(self.step("b", 2), ("wait", "run 3 at c is newer and builds first"))
+                # An outage that lasts ends the push without a build.
+                self.hold(1)
+                self.clock.return_value = 0
+                setattr(self, name, failure)
+                self.sleep.side_effect = self.advance
+                with self.assertRaisesRegex(SystemExit, "c is not built.*could not read"):
+                    self.admit("c", 3)
+                self.assertEqual(self.lock["label"], "1-1-build")
+                setattr(self, name, good)
+
+    def test_an_outage_after_the_lock_was_taken_keeps_everybody_out(self):
+        """The second look fails. The push keeps the lock, and decides only once it has read everything."""
+        self.main = ["b", "a", OLD]
+        self.runs((2, "b", WAITING), (1, "a", PUBLISHED))
+        push, reads = gate.Admission("b", 2, 1), []
+        look = push.look
+
+        def flaky(*, thorough=False):
+            if thorough and not reads:
+                reads.append(1)
+                raise subprocess.TimeoutExpired("gh", 60)
+            return look(thorough=thorough)
+        with patch.object(push, "look", side_effect=flaky):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                push.step()
+            self.assertEqual(self.lock["label"], "2-1-build")
+            self.main = ["c", *self.main]
+            self.runs((3, "c", WAITING), (2, "b", WAITING))
+            self.assertEqual(self.step("c", 3), ("wait", "run 2 at b builds"))
+            self.assertEqual(push.step(), ("wait", "run 3 at c is newer and builds first"))
+        self.assertEqual(self.step("c", 3), ("admitted", ""))
+
+    def test_what_is_final_is_read_once_and_what_can_still_change_again(self):
+        self.main = ["c", "b", "a", OLD]
+        self.hold(1)
+        self.runs((1, "a", BUILDING), (2, "b", CHECKED | dict(admission="failure")), (3, "c", WAITING),
                   (4, "old", PUBLISHED, {"status": "completed"}))
         waiting = gate.Admission("c", 3, 1)
-        waiting.look()
-        waiting.look()
+        waiting.step()
+        waiting.step()
         reads = lambda run: self.api_paths.count(f"actions/runs/{run}/attempts/1/jobs?per_page=100")
-        self.assertEqual([reads(1), reads(2), reads(4)], [2, 1, 0])
-        # C needs no build, which settles it before its checks do. B must still see them pass.
-        self.runs((2, "b", WAITING), (3, "c", lambda: ended(**NOT_BUILT | dict(verdict=verdicts.pop(0)))), (1, "a", BUILDING))
+        self.assertEqual([reads(1), reads(4)], [2, 0])
+        # C needs no build and is not ready yet. B must still see it become so.
+        ready = [None, "success"]
+        self.runs((2, "b", WAITING), (3, "c", lambda: ended(**NOT_BUILT | dict(ready=ready.pop(0)))), (1, "a", BUILDING))
         waiting = gate.Admission("b", 2, 1)
-        self.assertEqual(waiting.look(), ("wait", "run 1 at a"))
-        self.assertEqual(waiting.look(), ("superseded", "c"))
-
-    # ---- what an admitted push builds, and who it waits for, after each way an earlier one can end ----------------
-
-    def test_an_active_build_is_waited_for_and_never_repeated(self):
-        # PARENT changed orbit-agent and is actively building it across its lifecycle. HEAD changed
-        # only orbit-hub, so HEAD must not queue a redundant orbit-agent rebuild on orbit-linux-release.
-        dns = servers(HEAD)
-        env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
-               "GITHUB_SHA": HEAD}
-        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
-        for label, status, jobs in [
-            ("queued-before-jobs", "queued", {}),
-            ("building-before-verdict", "in_progress", PLANNED | dict(admission="success", linux=None, darwin=None)),
-            ("admitted-before-its-builds-are-listed", "in_progress", CHECKED | dict(admission="success")),
-            ("publishing-after-verdict", "in_progress",
-             CHECKED | dict(admission="success", linux="success", darwin="success", publish=None)),
-        ]:
-            with self.subTest(stage=label):
-                self.runs((7, PARENT, jobs, {"status": status}), (8, HEAD, PLANNED | dict(admission=None)))
-                self.assertEqual(self.look(HEAD, 8), ("wait", f"run 7 at {PARENT}"))
-        self.runs((7, PARENT, PUBLISHED), (8, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 8), ("admitted", ""))
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns + pair(AGENT, PARENT), env)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB])
-        self.assertEqual((outputs["hub_changed"], outputs["agent_changed"], outputs["supplement_agent_base"]),
-                         ("true", "false", ""))
-
-    def test_an_active_dns_build_is_waited_for_and_never_repeated(self):
-        self.plan.side_effect = lambda sha, deadline: []
-        self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
-        runtime = pair(HUB, HEAD) + pair(AGENT, HEAD)
-        self.runs((12, PARENT, BUILDING | dict(darwin="skipped")), (13, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 13), ("wait", f"run 12 at {PARENT}"))
-        outputs, _ = self.emit_plan(runtime + servers(OLD) + pair("orbit-dns", PARENT), env)
-        self.assertEqual((outputs["releases"], outputs["dns_changed"]), ("[]", "false"))
-        # orbit-dns is selected on its own: a compatible Hub and Agent stay as they are.
-        outputs, _ = self.emit_plan(runtime + servers(OLD), env)
-        self.assertEqual((outputs["releases"], outputs["dns_changed"], outputs["hub_changed"], outputs["agent_changed"]),
-                         ('["orbit-dns"]', "true", "false", "false"))
-
-    def test_self_heal_when_boundary_ancestor_failed_or_cancelled(self):
-        dns = servers(HEAD)
-        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
-        for conclusion in ("failure", "cancelled"):
-            with self.subTest(conclusion=conclusion):
-                self.runs((7, PARENT, CHECKED | dict(admission="success", linux=conclusion),
-                           {"status": "completed", "conclusion": conclusion}), (8, HEAD, WAITING))
-                self.assertEqual(self.look(HEAD, 8), ("admitted", ""))
-                outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
-                self.assertEqual(json.loads(outputs["releases"]), [AGENT])
-                self.assertEqual((outputs["agent_changed"], outputs["supplement_agent_base"]), ("true", OLD))
+        self.assertEqual(waiting.step()[0], "wait")
+        self.assertEqual(waiting.step(), ("superseded", "c"))
 
     def test_an_active_run_with_a_failed_release_path_job_is_not_waited_for(self):
         for jobs, settled in [
@@ -787,131 +993,81 @@ class DeploymentTests(unittest.TestCase):
             # Skipped agent-only builds are normal for a push that builds no Agent.
             (BUILDING | dict(arm64="skipped"), False),
             (BUILDING | dict(darwin="skipped"), False),
+            # Admitted, and its builds are not listed yet.
+            (CHECKED | dict(admission="success"), False),
+            ({}, False),
         ]:
-            with self.subTest(jobs=jobs):
-                self.runs((15, PARENT, jobs), (16, HEAD, WAITING))
-                self.assertEqual(self.look(HEAD, 16)[0], "admitted" if settled else "wait")
-
-    def test_failed_ancestor_not_masked_by_a_later_push(self):
-        # Chain: C (HEAD, docs-only) -> B -> A (changed Hub and already failed) -> OLD.
-        c, b, a, old = "c0000001", "b0000001", "a0000001", OLD
-        self.main = chain = [c, b, a, old]
-        dns = servers(c)
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": c}
-        failed = (20, a, CHECKED | dict(admission="success", linux="failure"), {"status": "completed", "conclusion": "failure"})
-
-        # Case 1: B is docs-only and gives way to C. A's Hub change still reaches C's build.
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == old else []
-        self.runs((22, c, WAITING), (21, b, WAITING), failed)
-        self.assertEqual(self.look(b, 21), ("superseded", c))
-        self.assertEqual(self.look(c, 22), ("wait", f"run 21 at {b}"))
-        self.runs((22, c, WAITING), (21, b, NOT_BUILT), failed)
-        self.assertEqual(self.look(c, 22), ("admitted", ""))
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["hub_changed"]), ([HUB], "true"))
-
-        # Case 2: B changed Agent and published while A changed Hub and failed. C heals the Hub alone.
-        changed = {old: [HUB, AGENT], a: [AGENT]}
-        self.plan.side_effect = lambda sha, deadline: changed.get(sha, [])
-        outputs, _ = self.emit_plan(OLD_PAIRS + pair(AGENT, b) + dns, env, chain=chain)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([HUB], ""))
-        # B gave way instead: C builds both.
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([HUB, AGENT], old))
-
-        # Case 3: Both A and B changed Hub; B failed after A published. A is incompatible with C.
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (old, a) else []
-        outputs, _ = self.emit_plan(OLD_PAIRS + pair(HUB, a) + dns, env, chain=chain)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB])
-
-    def test_own_commit_changes_are_always_built_and_keep_the_agents_signing_base(self):
-        dns = servers(HEAD)
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (OLD, PARENT) else []
-        env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
-               "GITHUB_SHA": HEAD}
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["hub_changed"]), ([HUB], "true"))
-        self.assertFalse([p for p in self.api_paths if "runs" in p])
-        # HEAD and the push it covers both changed the Agent. Signing compares from before both of them.
-        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha in (OLD, PARENT) else []
-        env = {"PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_AGENT_CHANGED": "true",
-               "GITHUB_SHA": HEAD}
-        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([AGENT], OLD))
+            for held in (True, False):
+                with self.subTest(jobs=jobs, held=held):
+                    self.lock = None
+                    if held:
+                        self.hold(15)
+                    self.runs((15, PARENT, jobs), (16, HEAD, WAITING))
+                    # Without the lock a run that has not been admitted is just one more that waits.
+                    free = settled or (not held and "admission" not in jobs)
+                    self.assertEqual(self.step(HEAD, 16)[0], "admitted" if free else "wait")
 
     def test_an_active_run_the_branch_listing_left_out_is_found_by_its_commit(self):
-        active = {"id": 9, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}
+        active = push_run(9, PARENT)
         self.runs((10, HEAD, WAITING))
         self.sha_runs = {PARENT: [active]}
         self.run_jobs[9, 1] = ended(**BUILDING)
-        self.assertEqual(self.look(HEAD, 10), ("admitted", ""))
-        self.assertEqual(self.look(HEAD, 10, thorough=True), ("wait", f"run 9 at {PARENT}"))
-        # admit() never builds on the listing alone.
+        self.assertEqual(gate.Admission(HEAD, 10, 1).look(), ("free", ""))
+        # No push builds on the listing alone.
+        self.assertEqual(self.step(HEAD, 10), ("wait", f"run 9 at {PARENT} builds"))
+        self.assertIsNone(self.lock)
         self.run_jobs[9, 1] = lambda: ended(**(PUBLISHED if self.sleep.call_count else BUILDING))
         decision, _ = self.admit(HEAD, 10)
         self.assertEqual((decision, self.sleep.call_count), (("admitted", ""), 1))
         # The same for a newer push, and a run in both answers is read once.
+        self.lock = None
         self.main = ["newer", *CHAIN]
-        self.sha_runs = {"newer": [active | {"id": 11, "head_sha": "newer"}], HEAD: list(self.recent_runs)}
-        self.run_jobs[11, 1] = ended(**WAITING)
-        self.assertEqual(self.look(HEAD, 10, thorough=True), ("superseded", "newer"))
+        self.sha_runs = {"newer": [push_run(11, "newer")], HEAD: list(self.recent_runs)}
+        self.run_jobs[11, 1] = ended(**PUBLISHED)
+        self.assertEqual(self.step(HEAD, 10), ("superseded", "newer"))
 
     def test_a_rerun_is_waited_for_until_it_is_over(self):
         # A partial rerun carries the first attempt's jobs over, and its publication refuses them.
         carried_over = PLANNED | dict(verdict=None, admission="success", linux="success", darwin="success")
-        for jobs in (carried_over, {}, BUILDING):
+        for jobs in (carried_over, BUILDING):
             with self.subTest(jobs=jobs):
                 self.runs((18, PARENT, jobs, {"run_attempt": 2}), (19, HEAD, PLANNED | dict(admission=None)))
-                self.assertEqual(self.look(HEAD, 19), ("wait", f"run 18 at {PARENT}"))
+                self.assertEqual(self.step(HEAD, 19), ("wait", f"run 18 at {PARENT} builds"))
         self.runs((18, PARENT, carried_over | dict(verdict="success", publish="failure"), {"run_attempt": 2}), (19, HEAD, WAITING))
-        self.assertEqual(self.look(HEAD, 19), ("admitted", ""))
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
-        outputs, _ = self.emit_plan(OLD_PAIRS + servers(HEAD), env)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual(self.step(HEAD, 19), ("admitted", ""))
         # A rerun of an old push finds the newer one that covers it.
         self.runs((18, PARENT, PLANNED | dict(admission=None), {"run_attempt": 2}), (19, HEAD, PUBLISHED, {"status": "completed"}))
-        self.assertEqual(self.look(PARENT, 18, attempt=2), ("superseded", HEAD))
+        self.assertEqual(self.step(PARENT, 18, attempt=2), ("superseded", HEAD))
 
     def test_malformed_run_status_and_job_records_fail_closed(self):
         for status in ("queued", "in_progress", "waiting", "requested", "pending"):
             with self.subTest(active_status=status):
                 self.assertTrue(gate.is_active_run({"status": status}))
-
-        for bad_run in [
-            None,
-            "in_progress",
-            123,
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT},
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": None},
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": ""},
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": 123},
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": "unknown"},
-            {"id": 40, "run_attempt": 1, "head_sha": PARENT, "status": "completed"},
-        ]:
+        for bad_run in [None, "in_progress", 123, *({"id": 40, "run_attempt": 1, "head_sha": PARENT} | status for status in (
+                {}, {"status": None}, {"status": ""}, {"status": 123}, {"status": "unknown"}, {"status": "completed"}))]:
             with self.subTest(bad_run=bad_run):
                 self.assertFalse(gate.is_active_run(bad_run))
+                self.lock = None
                 self.runs((41, HEAD, WAITING))
                 self.recent_runs.append(bad_run)
                 self.sha_runs = {PARENT: [bad_run]}
                 self.run_jobs[40, 1] = ended(**BUILDING)
-                self.assertEqual(self.look(HEAD, 41, thorough=True), ("admitted", ""))
-                self.assets.return_value = OLD_PAIRS
+                self.assertEqual(self.step(HEAD, 41), ("admitted", ""))
+                self.published = OLD_PAIRS
                 self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
                 with self.assertRaisesRegex(SystemExit, "no compatible ancestor CI run active"):
-                    gate.wait_for_builds(CHAIN)
-
-        # Active, but without a usable ID there is nothing to follow. It neither blocks nor covers anybody.
+                    self.wait()
+        # Active, but without a usable ID there is nothing to follow. The lock still keeps its build apart.
         self.sha_runs = {}
-        for ids in [{}, {"id": 0, "run_attempt": 1}, {"id": -1, "run_attempt": 1}, {"id": True, "run_attempt": 1},
-                    {"id": "30", "run_attempt": 1}, {"id": 30, "run_attempt": 0}, {"id": 30, "run_attempt": -1},
-                    {"id": 30, "run_attempt": True}, {"id": 30, "run_attempt": "1"}]:
+        for ids in [{"id": None}, {"id": 0}, {"id": -1}, {"id": True}, {"id": "30"}, {"run_attempt": 0},
+                    {"run_attempt": -1}, {"run_attempt": True}, {"run_attempt": "1"}, {"run_attempt": None}]:
             with self.subTest(ids=ids):
+                self.lock = None
                 self.runs((41, HEAD, WAITING))
-                self.recent_runs.append({"head_sha": PARENT, "status": "in_progress"} | ids)
-                self.assertEqual(self.look(HEAD, 41), ("admitted", ""))
+                self.recent_runs.append(push_run(30, PARENT) | ids)
+                self.assertEqual(self.step(HEAD, 41), ("admitted", ""))
 
-    def test_an_unreadable_answer_is_asked_again_and_never_admits_or_supersedes_at_once(self):
+    def test_an_unreadable_answer_decides_nothing(self):
         self.main = ["c", *CHAIN]
         for label, jobs in [
             ("missing-name-failure", [{"conclusion": "failure"}]),
@@ -928,49 +1084,111 @@ class DeploymentTests(unittest.TestCase):
         ]:
             with self.subTest(malformed_jobs=label):
                 self.sleep.reset_mock()
-                # Unreadable once, and then a build that is still going, and then a newer eligible push.
-                answers = [jobs, ended(**BUILDING), ended(**BUILDING)]
-                self.runs((41, PARENT, lambda: answers[min(self.sleep.call_count, 2)]), (42, HEAD, WAITING),
-                          (43, "c", lambda: ended(**(WAITING if self.sleep.call_count >= 2 else PLANNED))))
+                self.hold(41)
+                # Unreadable once, then a build that is still going, then a newer push that is verified.
+                self.runs((41, PARENT, lambda: ended(**BUILDING) if self.sleep.call_count else jobs), (42, HEAD, WAITING),
+                          (43, "c", lambda: ended(**(PUBLISHED if self.sleep.call_count >= 2 else PLANNED))))
                 decision, log = self.admit(HEAD, 42)
                 self.assertEqual(decision, ("superseded", "c"))
                 self.assertIn("could not read the other main pushes", log)
                 self.assertEqual(self.sleep.call_count, 2)
 
-    def test_a_push_builds_when_github_keeps_failing(self):
+    # ---- coverage: what an admitted push still has to build -------------------------------------------------------
+
+    ENV = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+
+    def test_a_red_publication_covers_nothing_it_uploaded(self):
+        """A published its changed Hub, and then orbit-dns failed to upload, so Linux deploy ready is red and the Hub
+        releases neither. The docs push after it builds both at its own commit."""
+        self.real_releasable()
+        self.main = chain = ["d", "c", "a", OLD]
+        changed = {OLD: [HUB, "orbit-dns"]}
+        self.plan.side_effect = lambda sha, deadline: [b for b in changed.get(sha, []) if b in gate.BINARIES]
+        self.current_plan.side_effect = lambda sha, deadline: changed.get(sha, [])
+        red = producer([HUB, "orbit-dns"], publish="failure", ready="failure")
+        self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], "a": [push_run(2, "a", status="completed")]}
+        self.run_jobs = {(1, 1): producer(gate.SUPPLEMENT_BINARIES), (2, 1): red}
+        assets = OLD_PAIRS + servers(OLD) + pair(HUB, "a") + pair("orbit-dns", "a")[:1]
+        outputs, _ = self.emit_plan(assets, self.ENV | {"GITHUB_SHA": "c"}, chain=chain[1:])
+        self.assertEqual(json.loads(outputs["releases"]), [HUB, "orbit-dns"])
+        self.assertEqual((outputs["hub_changed"], outputs["dns_changed"], outputs["agent_changed"], outputs["bus_changed"]),
+                         ("true", "true", "false", "false"))
+        # C is verified: the next push builds neither again, and the Agent and orbit-bus of OLD were never rebuilt.
+        self.sha_runs["c"] = [push_run(3, "c", status="completed")]
+        self.run_jobs[3, 1] = producer([HUB, "orbit-dns"])
+        assets += pair(HUB, "c") + pair("orbit-dns", "c")
+        outputs, _ = self.emit_plan(assets, self.ENV | {"GITHUB_SHA": "d"}, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [])
+        # Published in full and still red, for whatever reason: the same.
+        self.run_jobs[3, 1] = producer([HUB, "orbit-dns"], ready="failure")
+        outputs, _ = self.emit_plan(assets, self.ENV | {"GITHUB_SHA": "d"}, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB, "orbit-dns"])
+
+    def test_an_unreadable_baseline_owes_every_binary(self):
+        """B changed only orbit-bus, or only orbit-dns, and gave way to docs-only C. C cannot read what is published."""
         forbidden = subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")
-        for label, change in [("runs", {"recent_runs": forbidden}), ("no list", {"recent_runs": lambda: None}),
-                              ("history", {"main": forbidden}), ("timeout", {"main": subprocess.TimeoutExpired("gh", 60)})]:
-            with self.subTest(label):
-                self.main = list(CHAIN)
-                self.runs((1, PARENT, BUILDING), (2, HEAD, WAITING))
-                self.sleep.reset_mock()
-                for name, value in change.items():
-                    setattr(self, name, value)
-                decision, log = self.admit(HEAD, 2)
-                self.assertEqual(decision, ("admitted", ""))
-                waits = [c for c in self.sleep.call_args_list if c == call(gate.ADMISSION_POLL_SECONDS)]
-                self.assertEqual(len(waits), gate.ADMISSION_ATTEMPTS - 1)
-                self.assertIn("::warning::builds-main: could not read the other main pushes", log)
-                self.assertNotIn("Traceback", log)
+        for server in ("orbit-bus", "orbit-dns"):
+            for label in ("assets", "release", "runs", "slow"):
+                with self.subTest(server=server, label=label):
+                    self.current_plan.side_effect = lambda sha, deadline: [server] if sha == OLD else []
+                    self.release_responses = [forbidden] if label == "release" else None
+                    self.assets.side_effect = forbidden if label == "assets" else lambda _: list(self.published)
+                    self.releasable.side_effect = {"runs": forbidden, "slow": SystemExit("timed out")}.get(
+                        label, lambda *_: frozenset(gate.SUPPLEMENT_BINARIES))
+                    outputs, log = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV)
+                    self.assertEqual(json.loads(outputs["releases"]), list(gate.SUPPLEMENT_BINARIES))
+                    self.assertEqual(json.loads(outputs["release_packages"]),
+                                     {name: gate.plan.RELEASE_PACKAGES[name] for name in gate.SUPPLEMENT_BINARIES})
+                    self.assertEqual({outputs[f"{name}_changed"] for name in ("hub", "agent", "dns", "bus")}, {"true"})
+                    self.assertEqual((outputs["clean"], outputs["supplement_agent_base"]), ("true", OLD))
+                    self.assertIn("building every binary", log)
+        # One transient failure is only asked again.
+        self.plan.side_effect = lambda sha, deadline: []
+        self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
+        self.release_responses = [subprocess.TimeoutExpired("gh", 60), {"id": 42}]
+        self.assets.side_effect = lambda _: list(self.published)
+        self.releasable.side_effect = lambda *_: frozenset(gate.SUPPLEMENT_BINARIES)
+        outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV)
+        self.assertEqual(json.loads(outputs["releases"]), ["orbit-dns"])
+        self.release_responses = None
         # A planner that cannot answer selects the binary instead of dropping it.
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
         self.current_plan.side_effect = lambda sha, deadline: None
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
-        outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), env)
-        self.assertEqual(json.loads(outputs["releases"]), [HUB, "orbit-dns", "orbit-bus"])
-        # Without the list of published assets nothing is known to be covered: both runtime binaries, from cold.
-        self.release_responses = [forbidden]
-        outputs, _ = self.emit_plan([], env)
-        self.assertEqual((json.loads(outputs["releases"]), outputs["clean"]), ([HUB, AGENT], "true"))
+        outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV)
+        self.assertEqual(json.loads(outputs["releases"]), ["orbit-dns", "orbit-bus"])
+
+    def test_readiness_covers_the_servers_too(self):
+        """No push reports success while it leaves out an owed server."""
+        for server in ("orbit-dns", "orbit-bus"):
+            with self.subTest(server):
+                self.current_plan.side_effect = lambda sha, deadline: [server] if sha == OLD else []
+                self.plan.side_effect = lambda sha, deadline: []
+                self.published = OLD_PAIRS + servers(OLD)
+                with self.assertRaisesRegex(SystemExit, f"{server} at {HEAD}"):
+                    gate.wait_for_builds(CHAIN)
+                self.published += pair(server, HEAD)
+                gate.wait_for_builds(CHAIN, own=[server])
+
+    def test_readiness_takes_this_runs_own_publication_and_nobody_elses_word(self):
+        self.real_releasable()
+        self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], HEAD: [push_run(5, HEAD)]}
+        self.run_jobs = {(1, 1): producer(gate.SUPPLEMENT_BINARIES), (5, 1): producer([HUB], ready=None)}
+        self.published = OLD_PAIRS + servers(OLD) + pair(HUB, HEAD)
+        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        with self.assertRaisesRegex(SystemExit, "orbit-hub"):
+            gate.wait_for_builds(CHAIN, own_run=5, own=[])
+        # GitHub shows the digest of a fresh upload a moment late.
+        late = [row | {"digest": None} for row in pair(HUB, HEAD)]
+        self.assets.side_effect = [OLD_PAIRS + servers(OLD) + late, self.published]
+        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        self.sleep.assert_called_once_with(15)
 
     def test_readiness_never_waits_for_a_superseded_push(self):
         """PARENT gave way and still runs its other jobs. It never gets a pair, so waiting for one is pointless."""
         self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
-        self.assets.return_value = OLD_PAIRS
+        self.published = OLD_PAIRS
         self.runs((7, PARENT, NOT_BUILT))
         with self.assertRaisesRegex(SystemExit, "no compatible ancestor CI run active"):
-            gate.wait_for_builds(CHAIN)
+            self.wait()
         self.sleep.assert_not_called()
         # One that builds is still waited for, also while its jobs cannot be read.
         for jobs in (BUILDING, WAITING, subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")):
@@ -978,69 +1196,253 @@ class DeploymentTests(unittest.TestCase):
                 self.sleep.reset_mock()
                 self.runs((7, PARENT, jobs))
                 self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(HUB, PARENT)]
-                gate.wait_for_builds(CHAIN)
+                self.wait()
                 self.sleep.assert_called_once_with(15)
 
-    # ---- which published artifacts count --------------------------------------------------------------------------
-
     def test_latest_main_build_requires_provenance(self):
-        """Only a whole, matching pair of its exact commit on builds-main spares a build. A tree proof never does."""
+        """Only a pair the exact commit's accepted run built, published and verified spares a build. A pair of the
+        right name does not, nor do matching digests alone, nor a tree proof."""
+        self.real_releasable()
         self.plan.side_effect = lambda sha, deadline: []
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD, "PLAN_PROVED": "true"}
         others = pair(AGENT, OLD) + servers(OLD)
-        name = f"orbit-hub-{PARENT}-linux-x86_64.tar.gz"
-        digest = "d" * 64
-        line = hashlib.sha256(f"{digest}  {name}\n".encode()).hexdigest()
+        good = push_run(4, PARENT, status="completed")
+        old = {OLD: [push_run(1, OLD, status="completed")]}
 
-        def hub(**change):
-            rows = [{"name": name, "state": "uploaded", "size": 42, "digest": f"sha256:{digest}"},
-                    {"name": f"{name}.sha256", "state": "uploaded", "size": 120, "digest": f"sha256:{line}"}]
-            for key, value in change.items():
-                index, field = int(key[-1]), key[:-1]
-                rows[index][field] = value
+        def releases(rows=None, run=good, jobs=None, extra=()):
+            self.sha_runs = old | {PARENT: [*([run] if run else []), *(r for r, _ in extra)]}
+            self.run_jobs = {(1, 1): producer([AGENT, "orbit-dns", "orbit-bus"]),
+                             (4, 1): producer([HUB]) if jobs is None else jobs} | {(r["id"], 1): j for r, j in extra}
+            outputs, _ = self.emit_plan((pair(HUB, PARENT) if rows is None else rows) + others,
+                                        self.ENV | {"PLAN_PROVED": "true"})
+            self.assertEqual(outputs["hub_changed"], str(HUB in outputs["releases"]).lower())
+            return json.loads(outputs["releases"])
+
+        self.assertEqual(releases(), [])
+        for label in ("ubuntu-24.04", "orbit-linux-release"):
+            self.assertEqual(releases(jobs=[row | {"labels": [label]} if row["name"] == gate.LINUX_JOB else row
+                                            for row in producer([HUB])]), [])
+
+        def changed(index, **fields):
+            rows = pair(HUB, PARENT)
+            rows[index] |= fields
             return rows
-
-        self.assertEqual(self.emit_plan(hub() + others, env)[0]["releases"], "[]")
+        other = f"sha256:{'e' * 64}"
         for label, rows in [
             ("nothing published", []),
-            ("no checksum", hub()[:1]),
-            ("only the checksum", hub()[1:]),
-            ("unfinished binary", hub(state0="starter")),
-            ("unfinished checksum", hub(state1="starter")),
-            ("empty binary", hub(size0=0)),
-            ("oversized checksum", hub(size1=513)),
-            ("checksum of other bytes", hub(digest0="sha256:" + "e" * 64)),
-            ("rewritten checksum", hub(digest1="sha256:" + "e" * 64)),
-            ("another commit", [row | {"name": row["name"].replace(PARENT, "f" * 40)} for row in hub()]),
-            ("checksum of another commit", [hub()[0], hub()[1] | {"name": f"orbit-hub-{OLD}-linux-x86_64.tar.gz.sha256"}]),
-            ("another platform", [row | {"name": row["name"].replace("x86_64", "aarch64")} for row in hub()]),
-            ("another binary", [row | {"name": row["name"].replace("orbit-hub", "orbit-hubs")} for row in hub()]),
+            ("no checksum", pair(HUB, PARENT)[:1]),
+            ("only the checksum", pair(HUB, PARENT)[1:]),
+            ("unfinished binary", changed(0, state="starter")),
+            ("unfinished checksum", changed(1, state="starter")),
+            ("empty binary", changed(0, size=0)),
+            ("oversized checksum", changed(1, size=513)),
+            ("checksum of other bytes", changed(0, digest=other)),
+            ("rewritten checksum", changed(1, digest=other)),
+            ("no digest", changed(0, digest=None)),
+            ("no checksum digest", changed(1, digest=None)),
+            ("malformed digest", changed(0, digest="sha256:short")),
+            ("another algorithm", changed(0, digest="sha512:" + "a" * 64)),
+            ("a person's upload", changed(0, uploader={"login": "someone"})),
+            ("a person's checksum", changed(1, uploader={"login": "someone"})),
+            ("nobody's upload", changed(0, uploader=None)),
+            ("another commit", pair(HUB, "f" * 40)),
+            ("another platform", pair(HUB, PARENT, platforms=("linux-aarch64",))),
+            ("another binary", pair("orbit-hubs", PARENT)),
         ]:
             with self.subTest(label):
-                outputs, _ = self.emit_plan(rows + others, env)
-                self.assertEqual((json.loads(outputs["releases"]), outputs["hub_changed"]), ([HUB], "true"))
-        # A corrupt newest pair is what the runtime would pick, so an older sound one behind it does not count.
-        self.assertEqual(gate.missing_pairs(CHAIN, hub(digest1="sha256:" + "e" * 64) + OLD_PAIRS, 900), {HUB: 1})
+                self.assertEqual(releases(rows), [HUB])
+        fork = {"full_name": "fork/orbit"}
+        without_labels = [{k: v for k, v in row.items() if k != "labels"} for row in producer([HUB])]
+        for label, run, jobs in [
+            ("no run", None, None),
+            ("a pull request", good | {"event": "pull_request"}, None),
+            ("a merge group, whose tree proof spares only checks", good | {"event": "merge_group"}, None),
+            ("a manual run", good | {"event": "workflow_dispatch"}, None),
+            ("another workflow", good | {"path": ".github/workflows/other.yml"}, None),
+            ("another branch", good | {"head_branch": "topic"}, None),
+            ("another commit", good | {"head_sha": OLD}, None),
+            ("another repository", good | {"repository": fork}, None),
+            ("a fork's branch", good | {"head_repository": fork}, None),
+            ("no attempt", good | {"run_attempt": None}, None),
+            ("published another binary", good, producer(["orbit-dns"])),
+            ("published nothing", good, producer([])),
+            ("no record of what it published", good, [row | {"steps": None} for row in producer([HUB])]),
+            ("a record that is no list", good, [row | {"steps": [{"name": gate.PUBLISH_STEP + "orbit-hub", "conclusion": "success"}]}
+                                              for row in producer([HUB])]),
+            ("not ready", good, producer([HUB], ready="failure")),
+            ("ready twice", good, [*producer([HUB]), *ended(ready="success")]),
+            ("ready still runs", good, producer([HUB], ready=None)),
+            ("failed checks", good, producer([HUB], verdict="failure")),
+            ("failed build", good, producer([HUB], linux="failure")),
+            ("failed publication", good, producer([HUB], publish="failure")),
+            ("unknown runner", good, without_labels),
+            ("another runner", good, [row | {"labels": ["self-hosted"]} for row in producer([HUB])]),
+            ("one more label", good, [row | {"labels": [*row["labels"], "x"]} for row in producer([HUB])]),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(releases(run=run, jobs=jobs), [HUB])
+        # The Hub takes no commit on which another run of the check is red, however good this one is.
+        self.assertEqual(releases(extra=[(good | {"id": 6}, producer([HUB], ready="failure"))]), [HUB])
+        self.assertEqual(releases(extra=[(good | {"id": 6}, ended(plan="cancelled"))]), [])
+        # An Agent needs both of its other platforms from the same run.
+        self.sha_runs = {PARENT: [good]}
+        for change, expected in [({}, {AGENT, HUB}), ({"arm64": "skipped"}, {HUB}), ({"darwin": "failure"}, {HUB})]:
+            self.run_jobs = {(4, 1): producer([HUB, AGENT], **change)}
+            self.assertEqual(gate.releasable(PARENT), expected)
+        self.assertEqual(gate.releasable(PARENT, own_run=4), frozenset())
+
+    def test_a_corrupt_newest_pair_is_replaced_and_compared_from_the_last_sound_one(self):
+        self.plan.side_effect = lambda sha, deadline: []
+        corrupt = pair(HUB, PARENT)
+        corrupt[1]["digest"] = f"sha256:{'e' * 64}"
+        # It is what the runtime would pick, so an older sound pair behind it does not count.
+        self.assertEqual(gate.missing_pairs(CHAIN, corrupt + OLD_PAIRS, 900), {HUB: 2})
+        # A sound pair that was never released only does not count itself.
+        self.unreleased = {PARENT}
+        self.assertEqual(gate.missing_pairs(CHAIN, pair(HUB, PARENT) + OLD_PAIRS, 900), {})
+        self.assertEqual(gate.missing_pairs(CHAIN, pair(HUB, PARENT) + pair(AGENT, OLD), 900), {HUB: 3})
+
+    def test_a_second_run_of_one_commit_builds_only_what_no_accepted_run_published(self):
+        self.hold(1)
+        self.runs((1, HEAD, BUILDING), (2, HEAD, WAITING))
+        self.assertEqual(self.step(HEAD, 2), ("wait", f"run 1 at {HEAD} builds"))
+        self.runs((1, HEAD, PUBLISHED), (2, HEAD, WAITING))
+        self.assertEqual(self.step(HEAD, 2), ("admitted", ""))
+        self.real_releasable()
+        self.plan.side_effect = lambda sha, deadline: []
+        env = {"PLAN_RELEASES": '["orbit-hub","orbit-agent"]', "PLAN_HUB_CHANGED": "true", "PLAN_AGENT_CHANGED": "true",
+               "PLAN_RELEASE_PACKAGES": '{"orbit-hub":"orbit-hub","orbit-agent":"orbit-agent"}', "GITHUB_SHA": HEAD,
+               "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1", "PLAN_PROVED": "true"}
+        assets = pair(HUB, HEAD) + pair(AGENT, HEAD) + servers(OLD)
+        first, second = push_run(1, HEAD, status="completed"), push_run(2, HEAD)
+
+        def builds(assets=assets, jobs=None, runs=(first, second), **change):
+            self.sha_runs = {OLD: [push_run(9, OLD)], HEAD: list(runs)}
+            self.run_jobs = {(9, 1): producer(gate.SUPPLEMENT_BINARIES), (2, 1): ended(**WAITING | dict(ready="success")),
+                             (1, 1): jobs or producer([HUB, AGENT])}
+            outputs, _ = self.emit_plan(assets, env | change)
+            self.assertEqual((outputs["hub_changed"], outputs["agent_changed"]),
+                             tuple(str(b in outputs["releases"]).lower() for b in (HUB, AGENT)))
+            self.assertLessEqual(set(json.loads(outputs["releases"])), set(json.loads(outputs["release_packages"])))
+            return json.loads(outputs["releases"])
+
+        self.assertEqual(builds(), [])  # Verified: built once.
+        no_digest = [row | {"digest": None} if row["name"].startswith(HUB) else row for row in assets]
+        self.assertEqual(builds(no_digest), [HUB])
+        self.assertEqual(builds([row | {"digest": "sha256:x"} for row in assets]), [HUB, AGENT, "orbit-dns", "orbit-bus"])
+        # Pairs of the right names and digests, but no accepted run behind them. Its own run vouches for nothing.
+        self.assertEqual(builds(runs=[second]), [HUB, AGENT])
+        self.assertEqual(builds(runs=[first | {"event": "merge_group"}, second]), [HUB, AGENT])
+        self.assertEqual(builds(jobs=producer([HUB, AGENT], ready="failure")), [HUB, AGENT])
+        self.assertEqual(builds(jobs=producer([HUB])), [AGENT])
+        self.assertEqual(builds(pair(HUB, HEAD) + pair(AGENT, HEAD, platforms=("linux-x86_64",)) + servers(OLD)), [AGENT])
+        # HEAD reverts to what OLD already released. Its own unverified pair still does not stand in for its build.
+        self.assertEqual(builds(assets + OLD_PAIRS, runs=[second]), [HUB, AGENT])
+        # A full rerun rebuilds everything: publication and signing take only artifacts of their own attempt.
+        self.assertEqual(builds(GITHUB_RUN_ATTEMPT="2"), [HUB, AGENT])
+
+    def test_self_heal_when_boundary_ancestor_failed_or_cancelled(self):
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.hold(7)
+                self.runs((7, PARENT, CHECKED | dict(admission="success", linux=conclusion),
+                           {"status": "completed", "conclusion": conclusion}), (8, HEAD, WAITING))
+                self.assertEqual(self.step(HEAD, 8), ("admitted", ""))
+                outputs, _ = self.emit_plan(OLD_PAIRS + servers(HEAD), self.ENV)
+                self.assertEqual(json.loads(outputs["releases"]), [AGENT])
+                self.assertEqual((outputs["agent_changed"], outputs["supplement_agent_base"]), ("true", OLD))
+
+    def test_a_verified_build_is_never_repeated(self):
+        # PARENT built orbit-agent and orbit-dns. HEAD changed only orbit-hub.
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
+        env = self.ENV | {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_HUB_CHANGED": "true"}
+        assets = OLD_PAIRS + servers(OLD) + pair(AGENT, PARENT) + pair("orbit-dns", PARENT)
+        outputs, _ = self.emit_plan(assets, env)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+        self.assertEqual((outputs["agent_changed"], outputs["dns_changed"], outputs["supplement_agent_base"]), ("false", "false", ""))
+        # orbit-dns is selected on its own: a compatible Hub and Agent stay as they are.
+        outputs, _ = self.emit_plan(pair(HUB, HEAD) + pair(AGENT, HEAD) + servers(OLD), self.ENV)
+        self.assertEqual((outputs["releases"], outputs["dns_changed"], outputs["hub_changed"], outputs["agent_changed"]),
+                         ('["orbit-dns"]', "true", "false", "false"))
+
+    def test_failed_ancestor_not_masked_by_a_later_push(self):
+        # Chain: C (HEAD, docs-only) -> B -> A (changed Hub and already failed) -> OLD.
+        c, b, a, old = "c0000001", "b0000001", "a0000001", OLD
+        self.main = chain = [c, b, a, old]
+        dns = servers(c)
+        env = self.ENV | {"GITHUB_SHA": c}
+        failed = (20, a, CHECKED | dict(admission="success", linux="failure"), {"status": "completed", "conclusion": "failure"})
+
+        # Case 1: B is docs-only and lets C go first. A's Hub change still reaches C's build.
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == old else []
+        self.runs((22, c, WAITING), (21, b, WAITING), failed)
+        self.assertEqual(self.step(b, 21)[0], "wait")
+        self.assertEqual(self.step(c, 22), ("admitted", ""))
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
+        self.assertEqual((json.loads(outputs["releases"]), outputs["hub_changed"]), ([HUB], "true"))
+
+        # Case 2: B changed Agent and published while A changed Hub and failed. C heals the Hub alone.
+        changed = {old: [HUB, AGENT], a: [AGENT]}
+        self.plan.side_effect = lambda sha, deadline: changed.get(sha, [])
+        outputs, _ = self.emit_plan(OLD_PAIRS + pair(AGENT, b) + dns, env, chain=chain)
+        self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([HUB], ""))
+        # B let C go first instead: C builds both.
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env, chain=chain)
+        self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([HUB, AGENT], old))
+
+        # Case 3: Both A and B changed Hub; B failed after A published. A is incompatible with C.
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (old, a) else []
+        outputs, _ = self.emit_plan(OLD_PAIRS + pair(HUB, a) + dns, env, chain=chain)
+        self.assertEqual(json.loads(outputs["releases"]), [HUB])
+
+    def test_own_commit_changes_are_always_built_and_keep_the_agents_signing_base(self):
+        dns = servers(HEAD)
+        self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (OLD, PARENT) else []
+        env = self.ENV | {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_HUB_CHANGED": "true"}
+        outputs, _ = self.emit_plan(OLD_PAIRS + dns, env)
+        self.assertEqual((json.loads(outputs["releases"]), outputs["hub_changed"]), ([HUB], "true"))
+        # HEAD and the push it covers both changed the Agent. Signing compares from before both of them, and from
+        # before a push whose Agent was published but never released.
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha in (OLD, PARENT) else []
+        env = self.ENV | {"PLAN_RELEASES": '["orbit-agent"]', "PLAN_AGENT_CHANGED": "true"}
+        self.unreleased = {PARENT}
+        for assets in (OLD_PAIRS, OLD_PAIRS + pair(AGENT, PARENT)):
+            outputs, _ = self.emit_plan(assets + dns, env)
+            self.assertEqual((json.loads(outputs["releases"]), outputs["supplement_agent_base"]), ([AGENT], OLD))
 
     def test_a_cold_build_is_owed_until_it_happened(self):
         """A superseded push that asked for a clean build never made one. The build that covers it starts cold."""
         chain = ["c", "b", "a", OLD]
-        everywhere = pair(HUB, "a") + pair(AGENT, "a") + servers("a")
-        self.plan.side_effect = lambda sha, deadline: [HUB] if sha == "a" else []
-        self.current_plan.side_effect = lambda sha, deadline: []
         for label, stdout, code, expected in [("clean", "clean=true\n", 0, True), ("warm", "clean=false\nrust=true\n", 0, False),
                                               ("failed planner", "", 1, True), ("no answer", "rust=true\n", 0, True)]:
-            with self.subTest(label), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                    [], code, stdout=stdout, stderr="")) as run:
-                self.assertIs(REAL_NEEDS_CLEAN(chain, everywhere, 900), expected)
-                self.assertEqual(run.call_args.args[0][-1], "a")  # From the last published pair, over every push since.
+            with (self.subTest(label), patch.dict(gate.os.environ, {"GH_TOKEN": "synthetic"}),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, stdout=stdout, stderr="")) as run):
+                self.assertIs(REAL_NEEDS_CLEAN(chain, {HUB: 2, AGENT: 1}, 900), expected)
+                self.assertEqual(run.call_args.args[0][-1], "a")  # From the last verified pair, over every push since.
+                self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])
         with patch.object(subprocess, "run", side_effect=AssertionError("planned")):
-            self.assertIs(REAL_NEEDS_CLEAN(chain, pair(HUB, "b") + pair(AGENT, "b") + servers("b"), 900), False)
-            self.assertIs(REAL_NEEDS_CLEAN(chain, [], 900), True)  # Nothing to compare with.
-        env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
+            self.assertIs(REAL_NEEDS_CLEAN(chain, {HUB: 1}, 900), False)
+            self.assertIs(REAL_NEEDS_CLEAN(chain, {}, 900), False)
+            self.assertIs(REAL_NEEDS_CLEAN(chain, {HUB: 4}, 900), True)  # Nothing to compare with.
         for planned, owed, expected in (("true", False, "true"), ("false", True, "true"), ("false", False, "false")):
             with patch.object(gate, "needs_clean_build", return_value=owed):
-                self.assertEqual(self.emit_plan(OLD_PAIRS, env | {"PLAN_CLEAN": planned})[0]["clean"], expected)
+                outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV | {"PLAN_CLEAN": planned})
+                self.assertEqual(outputs["clean"], expected)
+
+    def test_the_release_policy_names_what_ci_does(self):
+        """Runner labels and the publish step are read from GitHub's record of a run, so they must be ci.yml's own."""
+        import yaml
+        workflow = yaml.safe_load((Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml").read_text())
+        jobs = {job["name"]: job for job in workflow["jobs"].values()}
+        for name, labels in gate.RELEASE_RUNNERS.items():
+            with self.subTest(name):
+                runner = " ".join(jobs[name]["runs-on"].split())
+                found = {runner} if "${{" not in runner else set(re.search(r"&& '([^']+)' \|\| '([^']+)' }}$", runner).groups())
+                self.assertEqual(found, labels)
+        names = [step["name"] for step in jobs[gate.PUBLISH_JOB]["steps"] if "name" in step]
+        self.assertIn(gate.PUBLISH_STEP + "${{ needs.admission.outputs.releases }}", names)
+        self.assertIn(f"'{gate.READY_JOB}'", workflow["jobs"]["linux-deploy-ready"]["name"])
 
     def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
         dns_pair = servers(OLD)
@@ -1048,7 +1450,8 @@ class DeploymentTests(unittest.TestCase):
         self.plan.side_effect = lambda sha, deadline: []
         with patch.object(gate, "all_releases", return_value=[]):
             rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, False, 900
+                CHAIN, gate.missing_pairs(CHAIN, assets, 900, gate.SUPPLEMENT_BINARIES),
+                [], {}, False, False, False, False,
             )
         self.assertEqual(rels, [])
         self.assertEqual(pkgs, {})
