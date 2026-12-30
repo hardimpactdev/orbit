@@ -67,6 +67,6 @@ sequenceDiagram
       %%> - the node says nothing of the order, names another snapshot for it, reports no snapshot or another digest, or what it says contradicts itself. Holding the snapshot alone is not enough, so a switch waits while an earlier agent runs that says nothing of its access
       %%> Result:
       %%> - no other snapshot goes to the node, and an order that would carry one fails. The next report is another try
-      %%> - a cancel ends the wait, not the switch: the next report still settles it. A new switch takes its place in one write with its own Operation, and only while the node is at rest, holds one of the two snapshots and knows nothing of the open order
+      %%> - a cancel ends the wait, not the switch: the next report still settles it. A new switch takes its place in one write with its own Operation, and only while the node is at rest, holds one of the two snapshots and knows nothing of the open order. The snapshot and access it holds go on record in that write, so when the new switch fails too, the Operation and the record say what the node kept
     end
   end

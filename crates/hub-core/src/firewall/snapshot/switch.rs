@@ -8,7 +8,8 @@
 //!   order and snapshot.
 //! - A report that leaves something out or contradicts itself settles nothing. The switch stays open, and no other snapshot goes
 //!   to the node meanwhile ([`UNSETTLED`]). The next report is another try. When the Operation was cancelled meanwhile, a new
-//!   switch can take the place of the open one ([`gives_way`]). Both happen in one write, or the open one stays as it is.
+//!   switch can take the place of the open one ([`gives_way`]). Both happen in one write, or the open one stays as it is. When the
+//!   node holds the open one's snapshot, that write records it too, so a switch always begins from what the row has.
 //! - An order that never began changed nothing: the Hub did not send it, the node refused it before it did anything, or its
 //!   journal fenced it ([`fence`]).
 //! - A switch that was taken back keeps its number, and nobody confirms its snapshot any more.
@@ -103,8 +104,9 @@ fn about<'a>(switch: &Switch, report: &'a Report) -> Option<&'a Progress> {
 }
 
 /// Whether another switch can take the place of the `open` one, whose Operation is over: the node is at rest, says which access it
-/// has, holds one of the two snapshots, and knows nothing of the order. The next number then comes after both of them. What it
-/// does know of the order is still to settle that one.
+/// has, holds one of the two snapshots, and knows nothing of the order. The next number then comes after both of them, and what the
+/// node holds is what the other one begins from ([`fdb::reserve_switch`]). What it does know of the order is still to settle that
+/// one.
 fn gives_way(open: &Switch, report: &Report) -> bool {
     let holds = [
         (open.former, open.former_access),
@@ -342,9 +344,10 @@ async fn settled(state: &AppState, node: &str, operation: Uuid) -> Result<Switch
 
 /// The result of an Operation whose switch to `access` ended so. A failed one says which access the node has.
 async fn answer(node: &str, access: Access, ended: Result<Switched, JobError>) -> JobResult {
+    // Also a switch that came to nothing can have recorded what the node kept of the one before it.
+    crate::extensions::firewall_changed(node.to_owned());
     let error = match ended {
         Ok(Switched::Confirmed(revision)) => {
-            crate::extensions::firewall_changed(node.to_owned());
             return Ok(json!({"access": access, "revision": revision}));
         }
         Ok(Switched::Reverted(Failure { code, reason })) => {

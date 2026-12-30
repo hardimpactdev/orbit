@@ -79,7 +79,7 @@ pub struct Switch {
     pub access: Access,
     /// Its snapshot. The node may ask to have it confirmed for as long as the switch is open ([`issued`]).
     pub candidate: Given,
-    /// What the node held, and confirmed, when this began.
+    /// What the node held, and confirmed, when this began. The row has the same for as long as this is open.
     pub former: Applied,
     pub former_access: Access,
     /// Whether the order may have gone out.
@@ -304,13 +304,34 @@ fn switch_json(switch: &Switch) -> Result<String> {
 }
 
 /// Reserves the number of `switch` for `node`, in the transaction that records its Operation. From then on the node may have
-/// it confirmed, and nobody else gets that number, whatever becomes of the switch. An open one goes in the same write, and only
-/// when it is the one that this `replaces`: nobody confirms that one any more.
+/// it confirmed, and nobody else gets that number, whatever becomes of the switch.
+///
+/// An open one goes in the same write, and only when it is the one that this `replaces`. When the node said that it holds that
+/// one's snapshot, that is what `switch` begins from: it is the last one the Hub gave out, with its access, before anything is
+/// asked of the node again. So the row always has what the node keeps when `switch` comes to nothing. Otherwise nobody confirms
+/// that snapshot any more.
 ///
 /// # Errors
 ///
-/// When another switch of the node is open.
+/// When another switch of the node is open, or `switch` begins from something else than the row has then.
 pub async fn reserve_switch(node: &str, switch: &Switch, replaces: Option<&Switch>) -> Result<()> {
+    super::transaction(async |_| {
+        if let Some(open) = replaces.filter(|open| open.candidate.applied == switch.former) {
+            hold_candidate(node, open).await?;
+        }
+        let row = super::get_node(node).await?.map(|row| row.firewall);
+        let begins = (Some(switch.former), switch.former_access);
+        if row.is_none_or(|row| (row.wanted, row.access) != begins) {
+            return Err(laravel::Error::msg(
+                "the switch of the firewall's access begins from another snapshot than the node's row",
+            ));
+        }
+        put_switch(node, switch, replaces).await
+    })
+    .await
+}
+
+async fn put_switch(node: &str, switch: &Switch, replaces: Option<&Switch>) -> Result<()> {
     let revision = revision_of(switch.candidate.applied)?;
     let reserved = sql(
         "UPDATE nodes SET firewall_switch = ?2, firewall_highest = max(firewall_highest, ?3)
@@ -375,32 +396,37 @@ async fn close_switch(node: &str, switch: &Switch, ended: &Switched) -> Result<b
 /// The node said that it confirmed `switch`: it has that access from now on, and its snapshot is the last one the Hub gave out.
 pub async fn confirm_switch(node: &str, switch: &Switch) -> Result<()> {
     super::transaction(async |_| {
-        let given = &switch.candidate;
-        let ended = Switched::Confirmed(given.applied.revision);
-        let Some(before) = super::get_node(node).await? else {
-            return Ok(());
-        };
-        if !close_switch(node, switch, &ended).await? {
-            return Ok(());
-        }
-        confirm_access(node, switch.access).await?;
-        let beside = Beside {
-            peer_addresses: given.peer_addresses.as_ref(),
-            exposures: given.exposures,
-            recorded: Some(given.recorded),
-            sources: given.sources.clone(),
-        };
-        number(node, given.applied, beside, None).await?;
-        // The snapshot is from before a change of the LAN records that came meanwhile.
-        if before.firewall.stale {
-            sql("UPDATE nodes SET firewall_stale = 1 WHERE name = ?1")?
-                .bind(node)
-                .update()
-                .await?;
+        let ended = Switched::Confirmed(switch.candidate.applied.revision);
+        if close_switch(node, switch, &ended).await? {
+            hold_candidate(node, switch).await?;
         }
         Ok(())
     })
     .await
+}
+
+/// Records that `node` holds the snapshot of `switch`, with its access.
+async fn hold_candidate(node: &str, switch: &Switch) -> Result<()> {
+    let Some(before) = super::get_node(node).await? else {
+        return Ok(());
+    };
+    let given = &switch.candidate;
+    confirm_access(node, switch.access).await?;
+    let beside = Beside {
+        peer_addresses: given.peer_addresses.as_ref(),
+        exposures: given.exposures,
+        recorded: Some(given.recorded),
+        sources: given.sources.clone(),
+    };
+    number(node, given.applied, beside, None).await?;
+    // The snapshot is from before a change of the LAN records that came meanwhile.
+    if before.firewall.stale {
+        sql("UPDATE nodes SET firewall_stale = 1 WHERE name = ?1")?
+            .bind(node)
+            .update()
+            .await?;
+    }
+    Ok(())
 }
 
 /// The node kept the access it had, for the reason `failure`. Nobody confirms the snapshot of `switch` any more, and its number

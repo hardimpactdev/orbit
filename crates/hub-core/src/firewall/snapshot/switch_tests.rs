@@ -1081,7 +1081,8 @@ async fn an_open_switch_can_be_replaced_by_the_access_the_node_has(app: Applicat
         assert_eq!((row.access, row.switch), (stays, None));
         assert_eq!(row.wanted.unwrap().revision, candidate.revision + 1);
         assert_eq!(row.wanted, applied(state));
-        assert!(!fdb::issued("n1", candidate).await.unwrap());
+        // What the node kept is a former snapshot like any other. One that it did not keep is nobody's any more.
+        assert_eq!(fdb::issued("n1", candidate).await.unwrap(), kept);
     }
 }
 
@@ -1391,4 +1392,179 @@ async fn an_order_that_configures_the_node_repeats_no_snapshot_it_just_confirmed
             lose_answer(state);
         }
     }
+}
+
+/// Leaves a switch of `n1` to `access` open, whose Operation somebody cancelled and of which the node says nothing. It `kept` the
+/// snapshot, or has what it had before.
+async fn leaves_open(state: &AppState, access: Access, kept: bool) -> Applied {
+    let former = on(state, |f| f.clone());
+    let operation = unanswered(state, access).await;
+    let candidate = last_sent(state).applied();
+    if !kept {
+        on(state, |f| *f = former);
+    }
+    on(state, |f| f.switch = None);
+    lose_answer(state);
+    while state.locks.try_claim([Queue::key("n1")]).is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert!(state.operation_runs.request(operation.id));
+    assert_eq!(over(&operation).await.status, Status::Cancelled);
+    assert!(numbered("n1").await.switch.is_some());
+    candidate
+}
+
+/// A switch that took the place of an open one does not come about either. What the Operation and the records say is what the
+/// node has, at once and whichever of the two snapshots it held.
+#[laravel::test(app = app)]
+async fn a_replacement_that_fails_leaves_the_access_the_node_kept_on_record(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    for first in [Access::Strict, Access::Legacy] {
+        let other = match first {
+            Access::Strict => Access::Legacy,
+            Access::Legacy => Access::Strict,
+        };
+        for kept in [true, false] {
+            for how in ["put back", "never began", "cancelled", "restarted"] {
+                let why = format!("{first:?} {kept} {how}");
+                for statement in [
+                    "DELETE FROM firewall_rules",
+                    "DELETE FROM nodes WHERE name = 'n1'",
+                ] {
+                    db::sql(statement).unwrap().statement().await.unwrap();
+                }
+                node(state, "n1").await;
+                if first == Access::Legacy {
+                    switched_to(state, Access::Strict).await;
+                    reports(state, "n1").await;
+                }
+                let open = leaves_open(state, first, kept).await;
+                let (has, held_before) = (on(state, |f| f.access()), applied(state));
+                assert_eq!(has, if kept { first } else { other }, "{why}");
+                assert_eq!(held_before == Some(open), kept, "{why}");
+                // It asks for the access that the node does not have.
+                let wanted = if kept { other } else { first };
+                match how {
+                    "never began" => on(state, |f| f.never_begins = Some("firewall.busy")),
+                    _ => on(state, |f| {
+                        f.reverts = Some(("firewall.unconfirmed", "no answer"))
+                    }),
+                }
+                let ended = match how {
+                    "cancelled" | "restarted" => {
+                        let operation = unanswered(state, wanted).await;
+                        let row = numbered("n1").await;
+                        assert_eq!((row.access, row.wanted), (has, held_before), "{why}");
+                        if how == "restarted" {
+                            restarts(state).await;
+                            let ended = over(&operation).await;
+                            lose_answer(state);
+                            ended
+                        } else {
+                            // The node cannot say how it ended until afterwards.
+                            on(state, |f| f.busy = true);
+                            lose_answer(state);
+                            while state.locks.try_claim([Queue::key("n1")]).is_err() {
+                                tokio::task::yield_now().await;
+                            }
+                            assert!(state.operation_runs.request(operation.id));
+                            over(&operation).await
+                        }
+                    }
+                    _ => switched_to(state, wanted).await,
+                };
+                let (status, code) = match how {
+                    "cancelled" => (Status::Cancelled, "operation.cancelled"),
+                    "never began" => (Status::Failed, "firewall.busy"),
+                    _ => (Status::Failed, "firewall.unconfirmed"),
+                };
+                assert_eq!(
+                    (ended.status, ended.error_code.as_deref()),
+                    (status, Some(code)),
+                    "{why}"
+                );
+                if code == "firewall.unconfirmed" {
+                    assert!(ended.error.unwrap().contains("no answer"), "{why}");
+                }
+                assert_eq!(
+                    ended.result.unwrap(),
+                    json!({"access": has, "requested": wanted}),
+                    "{why}"
+                );
+                let row = numbered("n1").await;
+                assert_eq!((row.access, row.wanted), (has, held_before), "{why}");
+                assert_eq!(
+                    (on(state, |f| f.access()), applied(state)),
+                    (has, held_before)
+                );
+                let replacement = Applied {
+                    revision: open.revision + 1,
+                    digest: last_sent(state).digest(),
+                };
+                if how == "cancelled" {
+                    on(state, |f| f.busy = false);
+                    deliver(state, "n1").await.unwrap();
+                }
+                let row = numbered("n1").await;
+                assert_eq!(
+                    (row.access, row.switch, row.conflict),
+                    (has, None, false),
+                    "{why}"
+                );
+                assert!(!fdb::issued("n1", replacement).await.unwrap(), "{why}");
+                assert_eq!(fdb::issued("n1", open).await.unwrap(), kept, "{why}");
+
+                // The Hub goes on from there by itself: nothing is foreign to it, and what follows carries that access.
+                let sent = snapshots(state).len();
+                assert_eq!(
+                    deliver(state, "n1").await.unwrap()["skipped"],
+                    "firewall.unchanged"
+                );
+                assert_eq!(snapshots(state).len(), sent, "{why}");
+                held(state, "n1", "deny", "25").await;
+                let next = last_sent(state);
+                assert_eq!(next.access, Some(has), "{why}");
+                assert!(next.revision > replacement.revision, "{why}");
+            }
+        }
+    }
+}
+
+/// What the node kept goes on record with the switch that begins from it, or not at all.
+#[laravel::test(app = app)]
+async fn a_replacement_that_is_not_recorded_records_nothing_of_the_open_one(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let kept = leaves_open(state, Access::Strict, true).await;
+    let before = numbered("n1").await;
+    let open = *before.switch.clone().unwrap();
+    let next = Switch {
+        operation: Uuid::new_v4(),
+        former: kept,
+        former_access: Access::Strict,
+        access: Access::Legacy,
+        ..open.clone()
+    };
+    let another = Switch {
+        operation: Uuid::new_v4(),
+        ..open.clone()
+    };
+    // It is not the open one, or what the node is said to have is not what that one gave it.
+    let misread = Switch {
+        former_access: Access::Legacy,
+        ..next.clone()
+    };
+    for (switch, replaces) in [
+        (&next, Some(&another)),
+        (&next, None),
+        (&misread, Some(&open)),
+    ] {
+        let refused = fdb::reserve_switch("n1", switch, replaces).await;
+        assert!(refused.is_err());
+        assert_eq!(numbered("n1").await, before);
+    }
+    fdb::reserve_switch("n1", &next, Some(&open)).await.unwrap();
+    let row = numbered("n1").await;
+    assert_eq!((row.access, row.wanted), (Access::Strict, Some(kept)));
+    assert_eq!(row.switch.unwrap().operation, next.operation);
 }
