@@ -10,7 +10,7 @@ use orbit_extension::{
     Host,
     ci::{
         CiScope, FailedAttempt, FailedCheckRun, FailedJob, FailureHistory, FailureHistoryQuery,
-        FailurePeer, FailureSignature, JobFailure,
+        FailurePeer, FailureSignature, HistoryGap, JobFailure,
     },
 };
 
@@ -424,12 +424,21 @@ async fn compare(
                 Ok(change) => relate(change, &job.name, failure),
                 Err(missing) => Relation::Unknown(missing.why()),
             };
-            let (shared, peers) =
-                shared(red.repository, history.as_ref(), &failure.signature).await;
-            let compared = if listed == Compared::InFull {
-                peers
-            } else {
+            let mut gaps = history.as_ref().map_or_else(
+                || BTreeSet::from([HistoryGap::GitHub]),
+                |history| history.gaps.clone(),
+            );
+            let shared = shared(
+                red.repository,
+                history.as_ref(),
+                &failure.signature,
+                &mut gaps,
+            )
+            .await;
+            let compared = if gaps.is_empty() {
                 listed
+            } else {
+                Compared::InPart
             };
             let (whose, note) = decide(&relation, shared.as_ref(), compared);
             let (history, base) = match shared {
@@ -438,10 +447,7 @@ async fn compare(
                     "no unrelated run of the last 24 hours fails this way".to_owned(),
                     BTreeSet::new(),
                 ),
-                None => (
-                    "no match, but the last 24 hours could not be read in full".to_owned(),
-                    BTreeSet::new(),
-                ),
+                None => (incomplete(&gaps), BTreeSet::new()),
             };
             result.findings.push(Finding {
                 check: job.name.clone(),
@@ -456,6 +462,28 @@ async fn compare(
             });
         }
     }
+}
+
+/// Keep the reason in the finding, without including response bodies or log text.
+fn incomplete(gaps: &BTreeSet<HistoryGap>) -> String {
+    let mut why = "no match, but the last 24 hours could not be read in full".to_owned();
+    for gap in gaps {
+        let detail = match gap {
+            HistoryGap::BaseMatched => "all failures matched the base branch".to_owned(),
+            HistoryGap::RunLimit => "run listing limit reached".to_owned(),
+            HistoryGap::AttemptLimit(n) => format!("limit of {n} attempt reads reached"),
+            HistoryGap::LogLimit(n) => format!("limit of {n} log reads reached"),
+            HistoryGap::ScopeLimit(n) => format!("limit of {n} scope reads reached"),
+            HistoryGap::PeerLimit(n) => {
+                format!("more matches remain after {n} inconclusive pull requests")
+            }
+            HistoryGap::GitHub => "GitHub API read failed or returned incomplete data".to_owned(),
+            HistoryGap::ShortLog => "a log did not identify every failure".to_owned(),
+            HistoryGap::Cache => "the Hub could not access its failure history cache".to_owned(),
+        };
+        let _ = write!(why, " ({detail})");
+    }
+    why
 }
 
 /// Why a job whose log does not name every failure is not judged, with what the log shows.
@@ -684,7 +712,8 @@ async fn shared(
     repository: &Repository,
     history: Option<&FailureHistory>,
     signature: &FailureSignature,
-) -> (Option<Match>, Compared) {
+    gaps: &mut BTreeSet<HistoryGap>,
+) -> Option<Match> {
     let peers = || {
         history
             .into_iter()
@@ -705,9 +734,8 @@ async fn shared(
             what: seen(newest, "the base branch"),
             base: base().map(|peer| peer.job).collect(),
         };
-        return (Some(found), Compared::InFull);
+        return Some(found);
     }
-    let mut compared = Compared::InFull;
     let mut judged = 0;
     for peer in peers() {
         // Without a scope a run can prove nothing about its own change.
@@ -715,19 +743,20 @@ async fn shared(
             continue;
         };
         if judged == MAX_PEERS {
-            return (None, Compared::InPart);
+            gaps.insert(HistoryGap::PeerLimit(MAX_PEERS));
+            return None;
         }
         judged += 1;
         let change = match change(repository, number, &peer.head, peer.scope.as_ref()).await {
             Ok(change) => change,
             Err(Missing::Unfit(_)) => continue,
             Err(Missing::Unread(_)) => {
-                compared = Compared::InPart;
+                gaps.insert(HistoryGap::GitHub);
                 continue;
             }
         };
         if matches!(change.scope, Err(Missing::Unread(_))) {
-            compared = Compared::InPart;
+            gaps.insert(HistoryGap::GitHub);
             continue;
         }
         let failure = JobFailure {
@@ -742,10 +771,10 @@ async fn shared(
                 what: seen(peer, &format!("unrelated pull request #{number}")),
                 base: BTreeSet::new(),
             };
-            return (Some(found), Compared::InFull);
+            return Some(found);
         }
     }
-    (None, compared)
+    None
 }
 
 #[cfg(test)]
