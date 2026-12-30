@@ -275,6 +275,51 @@ pub async fn taken_linux_task_slots(node: &str, except: Option<i64>) -> crate::d
     crate::db::instances::taken_linux_task_slots(node, &claimed, except).await
 }
 
+/// Whether sleeping Instance `instance` on `node` may not wake for its task yet: it is a Linux task copy, its node limits
+/// `task_slots`, and no extension claimed its slots ([`orbit_extension::Extension::claimed_linux_wakes`]). It was awake
+/// when its wake was admitted, for example because its sleep still ran, so the wake never asked for them. Read it in the
+/// transaction that records the wake.
+pub async fn wake_lacks_task_slots(instance: i64, node: &str) -> crate::db::Result<bool> {
+    if !crate::db::instances::is_sleeping_linux_task_copy(instance).await?
+        || crate::db::get_node(node)
+            .await?
+            .is_none_or(|node| node.settings.task_slots.is_none())
+    {
+        return Ok(false);
+    }
+    for slug in crate::db::extensions::enabled().await? {
+        if let Some(extension) = registry().find(&slug)
+            && extension
+                .claimed_linux_wakes(node)
+                .await
+                .contains(&instance)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The Linux nodes whose next free task slots a deferred wake waits for, so they take no new task copy
+/// ([`orbit_extension::Extension::deferred_linux_wake_nodes`]). They are no usage: [`taken_linux_task_slots`] leaves them
+/// out. A caller that places a copy on the answer reads it in the transaction that records the copy.
+pub async fn linux_nodes_reserved_for_wakes()
+-> crate::db::Result<std::collections::BTreeSet<String>> {
+    let mut reserved = std::collections::BTreeSet::new();
+    for slug in crate::db::extensions::enabled().await? {
+        if let Some(extension) = registry().find(&slug) {
+            let nodes = extension.deferred_linux_wake_nodes().await;
+            reserved.extend(nodes.map_err(|error| {
+                laravel::Error::msg(format!(
+                    "extension {slug} could not name the nodes its deferred wakes wait for: {}",
+                    error.code
+                ))
+            })?);
+        }
+    }
+    Ok(reserved)
+}
+
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
 /// Settings and template changes can open capacity for queued starts.
 pub async fn vm_capacity_raised(node: &str) -> crate::db::Result<()> {

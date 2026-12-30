@@ -932,7 +932,8 @@ pub async fn other_linux_task_node(state: &AppState, project: i64, node: &str) -
 
 /// With `excluded`, a start already failed on that node: it is no candidate, but it still counts for the fleet's opt-in.
 /// The start then waits only while another node can still take it, which is checked before anything else, so a seed in
-/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not.
+/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not,
+/// and a node whose next free slots a deferred wake waits for takes no copy, also while it still has a free slot.
 async fn linux_task_node(
     state: &AppState,
     p: &Project,
@@ -962,6 +963,7 @@ async fn linux_task_node(
         }
         refuse_held_up_task_node(state, &node).await?;
         refuse_full_task_node(&node, nodes.needed).await?;
+        refuse_reserved_task_node(&node).await?;
         node
     } else {
         // Explicit opt-in mode, or a start that left a node: only the candidates are eligible.
@@ -997,8 +999,12 @@ async fn linux_task_node(
             }
             settled_seed(&nodes.seed).await?;
         }
+        let reserved = crate::extensions::linux_nodes_reserved_for_wakes().await?;
         let mut ready = Vec::new();
         for (node, cap) in fit {
+            if reserved.contains(&node.name) {
+                continue;
+            }
             if cdb::free_port(&node.name, state.conn_ports)
                 .await?
                 .is_none()
@@ -1021,7 +1027,7 @@ async fn linux_task_node(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
                 format!(
-                    "Every eligible Linux task node for project {} currently has fewer than {} free task slots, is offline, or waits on a ready replica.",
+                    "Every eligible Linux task node for project {} currently has fewer than {} free task slots, keeps them for a task wake that waits, is offline, or waits on a ready replica.",
                     p.slug, nodes.needed
                 ),
             ));
@@ -1161,6 +1167,25 @@ pub(crate) async fn refuse_full_task_node(node: &db::Node, needed: usize) -> Api
     ))
 }
 
+/// Makes a Linux task start wait while a deferred wake waits for `node`'s next free `task_slots`: the start would take them
+/// again and again. The wake's admission or end wakes the start.
+async fn refuse_reserved_task_node(node: &db::Node) -> ApiResult<()> {
+    if !crate::extensions::linux_nodes_reserved_for_wakes()
+        .await?
+        .contains(&node.name)
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+        format!(
+            "Linux task node {} keeps its next free task slots for a task wake that waits.",
+            node.name
+        ),
+    ))
+}
+
 /// Makes a Linux task start wait while `node` takes no new work: an app-dev relocation empties it, or it could not
 /// activate its approved provider CLIs, so a create there would fail. The end of either wakes the start.
 async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResult<()> {
@@ -1186,7 +1211,7 @@ async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResul
     Ok(())
 }
 
-/// Enforces live readiness and `task_slots` capacity on the pinned node before retrying a `failed` Linux task Instance (`status::FAILED -> status::CREATING`). A copy already in
+/// Enforces live readiness, `task_slots` capacity and the reservation of a deferred wake on the pinned node before retrying a `failed` Linux task Instance (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
 async fn enforce_pinned_linux_task_capacity(
     state: &AppState,
@@ -1215,7 +1240,8 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     refuse_held_up_task_node(state, node).await?;
-    refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await
+    refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await?;
+    refuse_reserved_task_node(node).await
 }
 
 /// Linux bootstrap can use an SSH relay on a different machine. When the node has

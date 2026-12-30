@@ -971,6 +971,109 @@ async fn a_slot_freed_during_a_drain_goes_to_the_older_start(_app: Application) 
     assert_eq!(*fake.cloned_names.lock().unwrap(), names);
 }
 
+/// A restart finds a deferred wake and a queued start: the wake is admitted first, whichever waited longer.
+#[laravel::test(app = app)]
+async fn a_restart_admits_a_deferred_wake_before_a_queued_start(_app: Application) {
+    let fake = fake("asleep").await;
+    let start = task("todo", "task-start").await;
+    tasks_store::request_start(start, Utc::now()).await.unwrap();
+    tasks_store::wait_linux_capacity(
+        start,
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+        "No free slot.",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let parked = task("running", NAME).await;
+    tasks_store::provisioned(parked, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    tasks_store::request_wake(parked, Utc::now()).await.unwrap();
+
+    crate::queue::wake_queued(&fake.host()).await.unwrap();
+    crate::queue::settled().await;
+    let started: Vec<_> = fake
+        .operation_inputs()
+        .into_iter()
+        .map(|(_, kind, input)| (kind, input["task_id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        started[..2],
+        [
+            (crate::wake::KIND.to_owned(), parked),
+            ("tasks.provision".to_owned(), start)
+        ]
+    );
+    assert_eq!(*fake.cloned_names.lock().unwrap(), ["task-start"]);
+}
+
+/// A start queued for Linux task capacity.
+async fn queued_for_capacity(name: &str) -> i64 {
+    let id = task("todo", name).await;
+    tasks_store::request_start(id, Utc::now()).await.unwrap();
+    tasks_store::wait_linux_capacity(
+        id,
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+        "No free slot.",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// The start worker passes over a task whose holder waits for a node to remove its copy, also when it waits for that task
+/// already. The holder's end alone has the start looked at again.
+#[laravel::test(app = app)]
+async fn a_start_whose_copy_is_being_removed_is_passed_over_and_looked_at_again(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let held = queued_for_capacity("task-held").await;
+    queued_for_capacity("task-free").await;
+    let cloned = || fake.cloned_names.lock().unwrap().clone();
+
+    // The worker reaches the task first, and the removal begins while it waits for the task's lock.
+    let locks = Arc::clone(&fake);
+    let key = held.to_string();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(key.clone(), barrier);
+    crate::queue::wake_linux(&host).await;
+    for _ in 0..500 {
+        if !locks.task_lock_barriers.lock().unwrap().contains_key(&key) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cloned(), [""; 0]);
+    let node = Arc::new(tokio::sync::Notify::new());
+    let answer = Arc::clone(&node);
+    let removal = laravel::task::spawn(async move {
+        crate::queue::removing(&host, held, answer.notified()).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cloned().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the removal held up another start");
+    // Another signal meanwhile passes it over at once.
+    crate::queue::wake_linux(&fake.host()).await;
+    tokio::time::timeout(Duration::from_secs(5), crate::queue::settled())
+        .await
+        .expect("the removal held up the queue");
+    assert_eq!(cloned(), ["task-free"]);
+
+    node.notify_one();
+    removal.await.unwrap();
+    crate::queue::settled().await;
+    assert_eq!(cloned(), ["task-free", "task-held"]);
+}
+
 /// A Linux start leaves the node its copy failed on once, and survives a restart, a cancel or a newer attempt at every
 /// step of the move ([`crate::failover`]).
 mod start_failover_is_durable {
@@ -979,7 +1082,7 @@ mod start_failover_is_durable {
     };
 
     use super::{
-        super::wake_tests::{CreateEnd, Fake, Placed},
+        super::wake_tests::{CreateEnd, Fake, Placed, undrained_app},
         *,
     };
     use crate::{failover, lifecycle};
@@ -1152,7 +1255,7 @@ mod start_failover_is_durable {
         assert_eq!((fake.operation_inputs().len(), created(fake)), before);
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_partly_provisioned_copy_goes_first_and_the_other_node_binds_once(_app: Application) {
         let (fake, id) = begin(&[BROKEN, CreateEnd::Active]).await;
         let first = resume(&fake).await;
@@ -1195,7 +1298,7 @@ mod start_failover_is_durable {
         assert_eq!((created(&fake).len(), destroys(&fake)), (2, 1));
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_failed_other_copy_stops_the_start_until_a_new_request(_app: Application) {
         let (fake, id) = begin(&[BROKEN, BROKEN, CreateEnd::Active]).await;
         resume(&fake).await;
@@ -1230,7 +1333,7 @@ mod start_failover_is_durable {
         binds(&fake, id, INSTANCE + 1).await;
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn no_other_node_or_an_unconfirmed_removal_stops_the_start_and_keeps_the_copy(
         _app: Application,
     ) {
@@ -1257,7 +1360,7 @@ mod start_failover_is_durable {
         assert_eq!(failover::excluded_node(id).await.unwrap(), None);
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn an_unconfirmed_failure_or_an_older_one_retries_in_place(_app: Application) {
         let (fake, id) = begin(&[CreateEnd::Failed(None)]).await;
         let failed = resume(&fake).await;
@@ -1284,7 +1387,7 @@ mod start_failover_is_durable {
         binds(&fake, id, INSTANCE).await;
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_restart_continues_the_move_from_every_step(_app: Application) {
         // The create failed while the Hub was away: the resumed start moves without another create there.
         let (fake, id) = begin(&[CreateEnd::Active]).await;
@@ -1311,7 +1414,7 @@ mod start_failover_is_durable {
         binds(&fake, id, INSTANCE).await;
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_lost_acknowledgement_never_makes_a_third_copy(_app: Application) {
         for (status, ready) in [("active", true), ("failed", false)] {
             let (fake, id) = begin(&[]).await;
@@ -1334,7 +1437,7 @@ mod start_failover_is_durable {
         }
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_first_copy_that_came_up_late_binds_and_is_not_removed(_app: Application) {
         let (fake, id) = begin(&[]).await;
         let failure = left_failed(&fake, chrono::TimeDelta::zero());
@@ -1345,7 +1448,7 @@ mod start_failover_is_durable {
         binds(&fake, id, INSTANCE).await;
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_cancel_or_a_newer_attempt_during_the_removal_wins(_app: Application) {
         let (fake, id) = begin(&[BROKEN]).await;
         *fake.before_destroy.lock().unwrap() = Some(Arc::new(move || {
@@ -1388,7 +1491,7 @@ mod start_failover_is_durable {
         binds(&fake, id, INSTANCE + 1).await;
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn a_transient_refusal_before_the_other_copy_keeps_the_one_attempt(_app: Application) {
         let (fake, id) = begin(&[BROKEN, BROKEN]).await;
         placed(&fake, |placed| {
@@ -1411,7 +1514,7 @@ mod start_failover_is_durable {
         assert_eq!(created(&fake).len(), 2);
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn an_admitted_other_copy_that_goes_away_is_not_made_again(_app: Application) {
         // Its base lacks the merge of a blocker, as when the seed is behind. An ordinary start waits for a newer seed and
         // clones again; this one already had its other copy.
@@ -1461,7 +1564,7 @@ mod start_failover_is_durable {
         assert_eq!(created(&fake).len(), 2);
     }
 
-    #[laravel::test(app = app)]
+    #[laravel::test(app = undrained_app)]
     async fn an_attempt_is_spent_only_with_the_admission_it_owns(_app: Application) {
         let (fake, id) = begin(&[BROKEN]).await;
         resume(&fake).await;
@@ -1486,5 +1589,48 @@ mod start_failover_is_durable {
         assert_eq!(created(&fake), ["dev"]);
         assert!(!claimed(id).await);
         assert!(tasks::find(id).await.unwrap().attention.is_none());
+    }
+
+    /// A queued start that removes its failed copy waits for that copy's node without the start worker.
+    #[laravel::test(app = app)]
+    async fn removing_a_failed_copy_holds_up_no_other_queued_start(_app: Application) {
+        let fake = fake("awake").await;
+        *fake.placed.lock().unwrap() = Some(Placed {
+            ends: [CreateEnd::Active, CreateEnd::Active].into(),
+            ..Placed::default()
+        });
+        let first = queued_for_capacity(NAME).await;
+        let second = queued_for_capacity("task-second").await;
+        left_failed(&fake, chrono::TimeDelta::seconds(-1));
+        let (entered, node) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (enter, answer) = (Arc::clone(&entered), Arc::clone(&node));
+        *fake.before_destroy.lock().unwrap() = Some(Arc::new(move || {
+            let (enter, answer) = (Arc::clone(&enter), Arc::clone(&answer));
+            Box::pin(async move {
+                enter.notify_one();
+                answer.notified().await;
+            })
+        }));
+
+        crate::queue::wake_linux(&fake.host()).await;
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the first start removes its failed copy");
+        tokio::time::timeout(Duration::from_secs(5), crate::queue::settled())
+            .await
+            .expect("the removal held up the queue");
+        let provisions = |task: i64| {
+            let runs = fake.operation_inputs();
+            let runs = runs.iter().filter(|(_, kind, input)| {
+                kind == "tasks.provision" && input["task_id"].as_i64() == Some(task)
+            });
+            runs.count()
+        };
+        assert_eq!((provisions(first), provisions(second)), (1, 1));
+        assert_eq!(created(&fake), [""; 0]);
+        node.notify_one();
     }
 }

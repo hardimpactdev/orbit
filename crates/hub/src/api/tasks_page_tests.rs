@@ -171,6 +171,27 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
         insert([project, other][i % 2], "backlog", false).await;
         insert([project, other][i % 2], "completed", false).await;
     }
+    // One parked task waits for its node's slots.
+    let (deferred, copy) = (
+        json!({
+            "code": "instance.task_capacity_reached",
+            "message": "Linux task node beast has 2 of its 2 task slots taken and the wake needs 1.",
+            "since": "2026-12-30T08:00:00Z",
+        }),
+        "active-0",
+    );
+    db::sql(
+        "UPDATE task_instances SET wake_requested_at = ?2, wake_waiting_code = ?3, wake_waiting_message = ?4,
+             wake_waiting_since = ?2 WHERE name = ?1",
+    )
+    .unwrap()
+    .bind(copy)
+    .bind(deferred["since"].as_str().unwrap())
+    .bind(deferred["code"].as_str().unwrap())
+    .bind(deferred["message"].as_str().unwrap())
+    .statement()
+    .await
+    .unwrap();
     let log = Arc::new(Mutex::new(None::<Vec<String>>));
     let sink = Arc::clone(&log);
     laravel::db::listen(move |query| {
@@ -201,6 +222,24 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
             assert_eq!((one.len(), rows.len()), (1, ROWS));
             for row in &rows {
                 assert_eq!(row.pointer(field), Some(&expected), "{filter}{view}");
+            }
+            // Every row has the field, set for the one wake that waits only.
+            let waits: Vec<_> = rows
+                .iter()
+                .map(|row| (row.get("wake_waiting").unwrap(), row))
+                .filter(|(waiting, _)| !waiting.is_null())
+                .collect();
+            if filter.ends_with("mode=automated") {
+                let [(waiting, row)] = waits[..] else {
+                    panic!("{filter}{view}: {} rows wait for a wake", waits.len());
+                };
+                assert_eq!(*waiting, deferred);
+                assert_eq!(row["start_waiting"], Value::Null);
+                assert_eq!(row["hub"]["instance_state"], "waking");
+                let shown = super::show(&s, &row["id"]).await;
+                assert_eq!(shown["wake_waiting"], deferred, "{shown}");
+            } else {
+                assert!(waits.is_empty(), "{filter}{view}");
             }
             assert!(few.iter().any(|sql| sql.contains("pull_requests")));
             assert_eq!(few, many, "{filter}{view}");

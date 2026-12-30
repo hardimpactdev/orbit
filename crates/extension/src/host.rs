@@ -1197,6 +1197,10 @@ pub trait Host: Transactions {
     ///
     /// `files` are the current [`RestrictedClone::files`]: a macOS VM's wake brings them and its Conn Server up to date
     /// before it answers. Empty updates neither.
+    ///
+    /// Refuses with `instance.task_capacity_reached`, and sends nothing, when a Linux task Instance sleeps on a node with
+    /// `task_slots` and its wake [claimed](crate::Extension::claimed_linux_wakes) none: it was awake when the wake was
+    /// admitted, and the Operation that held it put it to sleep.
     fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
     /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
     /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is

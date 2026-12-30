@@ -250,6 +250,7 @@ pub fn assemble(
             "project",
             "instance_id",
             "start_waiting",
+            "wake_waiting",
             "start_requested_at",
             "title",
             "link",

@@ -66,9 +66,11 @@ sequenceDiagram
     G->>D: Check capacity on the original node<br/>Linux task_slots · Mac max_concurrent_vms
     %%> Checks:
     %%> - a sleeping Linux container needs its task slots free: `2` when its Project has a `nested_fleet`, else `1`, beside those of awake copies, incoming transfers and other wakes in flight. A wake counts once, from its claim until it settles. A parked VM needs a running slot on its pinned `host`. Another Mac cannot wake this VM
+    %%> - free slots of a Linux node that an older deferred wake waits for are not free for this request
     alt node full or pinned Mac offline
       G--xC: 409 instance.task_capacity_reached<br/>no wake recorded · retries unchanged
       %%> What it does:
+      %%> - the refusal never sets `wake_waiting`, and leaves the one of a step that already waits as it was
       %%> - repeat the request when capacity returns. Automatic work stays pending without blocking wakes or starts on other Macs (see `task/park-and-wake`)
     else capacity available
       G->>D: Record tasks.wake and map request_id to the task and instance_id<br/>claim the pinned Mac's slot in the same transaction

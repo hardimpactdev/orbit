@@ -245,6 +245,8 @@ pub(crate) struct Fake {
     used_task_slots: Mutex<usize>,
     /// Whether the task instance's Project has a nested fleet, so its wake needs two `task_slots`.
     nested_fleet: Mutex<bool>,
+    /// The `task_slots` the wake of a given task instance needs, before `nested_fleet` says it for all.
+    needed_task_slots: Mutex<HashMap<i64, usize>>,
     /// Simulated live status returned by `Host::task_turn_status` (defaults to `TaskTurnStatus::Unknown`).
     turn_status: Mutex<Option<TaskTurnStatus>>,
     /// While set, `Host::task_turn_status` waits for it (to test unlocked Conn RPC discipline).
@@ -1148,16 +1150,20 @@ impl Host for Fake {
         })
     }
 
-    fn wake_task_slots(&self, _instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
-        let slots = TaskSlots {
-            used: *self.used_task_slots.lock().unwrap(),
-            needed: if *self.nested_fleet.lock().unwrap() {
-                2
-            } else {
-                1
-            },
-        };
-        Box::pin(async move { Ok(slots) })
+    fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
+        Box::pin(async move {
+            // As core does: the slots other wakes claimed are taken, those of this one are not.
+            let claimed = wake::claimed_on("dev").await;
+            let needed = |id: i64| {
+                let own = self.needed_task_slots.lock().unwrap().get(&id).copied();
+                own.unwrap_or(1 + usize::from(*self.nested_fleet.lock().unwrap()))
+            };
+            let others = claimed.into_iter().filter(|id| *id != instance);
+            Ok(TaskSlots {
+                used: *self.used_task_slots.lock().unwrap() + others.map(needed).sum::<usize>(),
+                needed: needed(instance),
+            })
+        })
     }
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
@@ -1375,7 +1381,7 @@ impl Host for Fake {
         })
     }
 
-    fn instance_wake(&self, _id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
             self.wake_files.lock().unwrap().push(files);
@@ -1391,6 +1397,15 @@ impl Host for Fake {
             // The wake waits for a running sleep to end: then the task instance sleeps.
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
                 *self.power.lock().unwrap() = "asleep";
+            }
+            // As core does: a copy that fell asleep since its wake was admitted without slots stays asleep.
+            if self.power() == "asleep"
+                && self.node_task_slots.lock().unwrap().is_some()
+                && !wake::claimed_on("dev").await.contains(&id)
+            {
+                self.called("instance_wake_refused");
+                let code = orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+                return Err(Refusal::new(429, code, "It holds no task slots."));
             }
             let error = self.wake_error.lock().unwrap().clone();
             mac_power("instance.wake", error.is_none().then_some("awake")).await?;
@@ -1997,9 +2012,17 @@ impl TaskMergeQueue for MergeQueue {
     }
 }
 
-/// The test database with one [`Fake`] bound as the Hub's Host, so live events and the steps both reach it, and a
-/// [`MergeQueue`] that starts no round until a test gives it one.
+/// The test database with one [`Fake`] bound as the Hub's Host, so live events and the steps both reach it, a
+/// [`MergeQueue`] that starts no round until a test gives it one, and the queue workers that admit wakes and starts.
 pub(crate) fn app() -> Application {
+    crate::tests::app_with(|services| {
+        register(services);
+        services.instance(crate::queue::Queues::default());
+    })
+}
+
+/// [`app`] without the queue workers, for tests that do what the workers do step by step.
+pub(crate) fn undrained_app() -> Application {
     crate::tests::app_with(register)
 }
 
@@ -4648,7 +4671,7 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     *fake.used_task_slots.lock().unwrap() = 2;
 
     feedback_round(&fake.host(), &group).await;
-    wake::settled().await;
+    wake::settled_claims().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Must NOT oversubscribe the full node and must NOT flag `wake_failed`: defers cleanly.
@@ -4659,8 +4682,8 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
 
     // Once a slot opens (1 of 2 is taken) and capacity changes, deferred wake runs.
     *fake.used_task_slots.lock().unwrap() = 1;
-    wake::wake_deferred(&fake.host()).await.unwrap();
-    wake::settled().await;
+    crate::queue::wake_linux(&fake.host()).await;
+    wake::settled_claims().await;
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
@@ -4691,15 +4714,15 @@ async fn a_nested_fleet_wake_needs_two_free_task_slots(_app: Application) {
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
     );
     feedback_round(&host, &group).await;
-    wake::settled().await;
+    wake::settled_claims().await;
     assert_eq!(fake.calls(), Vec::<&str>::new());
     assert_eq!(claimed_wakes().await, 0);
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
     *fake.used_task_slots.lock().unwrap() = 1;
-    wake::wake_deferred(&host).await.unwrap();
-    wake::settled().await;
+    crate::queue::wake_linux(&host).await;
+    wake::settled_claims().await;
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     assert_eq!(fake.power(), "awake");
@@ -4791,7 +4814,7 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
     *fake.used_task_slots.lock().unwrap() = 0;
 
-    wake::wake_deferred(&fake.host()).await.unwrap();
+    crate::queue::wake_linux(&fake.host()).await;
     wake::settled_claims().await;
 
     // The deferred wake claimed the 1 freed slot immediately, and core hears of it while it decides on a queued start,
@@ -4845,7 +4868,7 @@ async fn settled_claims_never_waits_behind_a_running_wake(_app: Application) {
     assert_eq!(wake_operations(&fake), 1);
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
 
-    wake::wake_deferred(&fake.host()).await.unwrap();
+    crate::queue::wake_linux(&fake.host()).await;
     tokio::time::timeout(Duration::from_secs(5), wake::settled_claims())
         .await
         .expect("settled_claims waited behind the running wake");
@@ -4901,6 +4924,483 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
     assert!(!crate::queue::is_eligible_linux_task_node(
         &opted_in, "unopted"
     ));
+}
+
+/// A requested wake that its Linux node has no slots for says why it waits, keeps its place and holds the node for itself
+/// (`task/park-and-wake`).
+mod deferred_wakes {
+    use orbit_extension::{Extension, INSTANCE_TASK_CAPACITY_REACHED};
+
+    use super::*;
+    use crate::{queue, teardown};
+
+    pub(super) const OTHER: i64 = INSTANCE + 1;
+
+    pub(super) fn slots(fake: &Fake, cap: u16, used: usize) {
+        *fake.node_task_slots.lock().unwrap() = Some(cap);
+        *fake.used_task_slots.lock().unwrap() = used;
+    }
+
+    /// Holds each wake at the node until notified.
+    fn hold(fake: &Fake) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// A step of `task` asks for its wake.
+    pub(super) async fn ask(fake: &Arc<Fake>, task: i64) {
+        tasks_store::request_wake(task, Utc::now()).await.unwrap();
+        signal(fake).await;
+    }
+
+    pub(super) async fn signal(fake: &Arc<Fake>) {
+        queue::wake_linux(&fake.host()).await;
+        queue::settled().await;
+    }
+
+    /// Another running task, with sleeping task instance [`OTHER`].
+    pub(super) async fn another() -> i64 {
+        let id = tasks_store::insert(
+            &tasks_store::New {
+                parent: None,
+                objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+                project_id: 1,
+                title: "Other work",
+                brief: "Fix cart",
+                status: "running",
+                issue: None,
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        tasks_store::reserve_instance(id, "task-2-copy")
+            .await
+            .unwrap();
+        tasks_store::provisioned(id, OTHER, Utc::now())
+            .await
+            .unwrap();
+        id
+    }
+
+    pub(super) async fn waiting(task: i64) -> Value {
+        let shown = tasks::show(task).await.unwrap();
+        assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
+        shown["wake_waiting"].clone()
+    }
+
+    fn updates(fake: &Fake) -> usize {
+        let events = fake.live_events.lock().unwrap();
+        events.iter().filter(|(k, _)| *k == tasks::UPDATED).count()
+    }
+
+    /// The tasks whose `tasks.wake` Operation started, in order.
+    fn woke(fake: &Fake) -> Vec<i64> {
+        fake.operation_inputs()
+            .into_iter()
+            .filter(|(_, kind, _)| kind == wake::KIND)
+            .map(|(_, _, input)| input["task_id"].as_i64().unwrap())
+            .collect()
+    }
+
+    pub(super) async fn reserved() -> Vec<String> {
+        crate::Tasks.deferred_linux_wake_nodes().await.unwrap()
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_shows_a_deferral_once_until_its_admission(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 2, 2);
+        assert_eq!(waiting(group.id).await, Value::Null);
+
+        feedback_round(&host, &group).await;
+        wake::settled_claims().await;
+        let first = waiting(group.id).await;
+        assert_eq!(first["code"], INSTANCE_TASK_CAPACITY_REACHED);
+        assert_eq!(
+            first["message"],
+            "Linux task node dev has 2 of its 2 task slots taken and the wake needs 1."
+        );
+        assert!(first["since"].is_string(), "{first}");
+        let row = tasks::find(group.id).await.unwrap();
+        assert_eq!(attention(&row), None);
+        let caller = operator();
+        for view in [json!({}), json!({"view": "summary"})] {
+            let args = tasks::ListArgs::parse(view.as_object().unwrap()).unwrap();
+            let reader = tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            };
+            let page = tasks::list(reader, &args).await.unwrap();
+            assert_eq!(page["data"][0]["wake_waiting"], first, "{view}");
+            assert_eq!(page["data"][0]["start_waiting"], Value::Null, "{view}");
+            assert_eq!(page["data"][0]["hub"]["instance_state"], "waking");
+        }
+
+        // The same refusal again, also after a restart, is no news.
+        let told = updates(&fake);
+        signal(&fake).await;
+        queue::wake_queued(&host).await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, first);
+        assert_eq!(updates(&fake), told);
+        // Another number of taken slots is, and the wait keeps its first time.
+        *fake.used_task_slots.lock().unwrap() = 3;
+        signal(&fake).await;
+        let second = waiting(group.id).await;
+        assert!(second["message"].as_str().unwrap().contains("3 of its 2"));
+        assert_eq!(second["since"], first["since"]);
+        assert_eq!(updates(&fake), told + 1);
+
+        // The Hub's start admits it with no start queued. The wait is over before the node answers.
+        let gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 1;
+        reconcile(&host).await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert_eq!(claimed_wakes().await, 1);
+        assert_eq!(updates(&fake), told + 2);
+        assert!(tasks_store::wake_requested(group.id).await.unwrap());
+        gate.notify_one();
+        woken(&fake).await;
+        assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_is_never_recorded_for_a_refused_task_wake(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        let refuse = async || {
+            let told = updates(&fake);
+            let refused = explicit_request(&host, group.id, Uuid::new_v4())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, INSTANCE_TASK_CAPACITY_REACHED);
+            queue::settled().await;
+            assert_eq!(updates(&fake), told);
+        };
+        refuse().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert_eq!(reserved().await, [""; 0]);
+
+        // Nor does it reword the wait of a step that waits already.
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        *fake.used_task_slots.lock().unwrap() = 2;
+        refuse().await;
+        assert_eq!(waiting(group.id).await, before);
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_survives_an_admission_that_rolls_back(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        let database = laravel::db::default_connection().unwrap();
+        database
+            .query(
+                "CREATE TRIGGER t1605_fail BEFORE UPDATE OF wake_operation_id ON task_instances
+                 WHEN NEW.wake_operation_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )
+            .statement()
+            .await
+            .unwrap();
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, before);
+        assert_eq!(fake.calls(), [""; 0]);
+        assert_eq!(claimed_wakes().await, 0);
+        assert_eq!(reserved().await, ["dev"]);
+
+        database
+            .query("DROP TRIGGER t1605_fail")
+            .statement()
+            .await
+            .unwrap();
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        woken(&fake).await;
+        let sent = fake.calls();
+        let sent = sent.iter().filter(|call| **call == "instance_wake");
+        assert_eq!(
+            sent.count(),
+            1,
+            "only the admitted attempt reached the node"
+        );
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_when_someone_else_woke_the_task_instance(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        feedback_round(&host, &group).await;
+        wake::settled_claims().await;
+        assert_eq!(reserved().await, ["dev"]);
+
+        *fake.power.lock().unwrap() = "awake";
+        assert_eq!(reserved().await, [""; 0], "it needs no slot any more");
+        assert!(wake::ready(&*host, group.id).await.unwrap());
+        assert_eq!(waiting(group.id).await, Value::Null);
+        // The step that waited for the wake still goes out, on a full node.
+        wake::settled_claims().await;
+        woken(&fake).await;
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert!(fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_with_the_task_and_reopens_its_node(_app: Application) {
+        let group = task_with_instance().await;
+        let other = another().await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, group.id).await;
+        ask(&fake, other).await;
+        let before = waiting(group.id).await;
+
+        // A cancel that first needs to read the work keeps the wake and its place.
+        let cancel =
+            async |check| lifecycle::close(&host, group.id, lifecycle::End::Cancel, check).await;
+        let refused = cancel(teardown::Check::Work).await.unwrap_err();
+        assert_eq!(refused.code, teardown::WAKING);
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, before);
+        assert_eq!(reserved().await, ["dev"]);
+        assert_eq!(woke(&fake), [0; 0]);
+
+        // With `force` it ends, and nothing else signals the queue: no slot was freed.
+        let gate = hold(&fake);
+        cancel(teardown::Check::Skip).await.unwrap();
+        queue::settled().await;
+        let shown = tasks::show(group.id).await.unwrap();
+        assert_eq!(shown["status"], "cancelled");
+        assert_eq!(shown["wake_waiting"], Value::Null);
+        assert_eq!(woke(&fake), [other]);
+        assert_eq!(waiting(other).await, Value::Null);
+        assert_eq!(reserved().await, [""; 0]);
+        gate.notify_one();
+    }
+
+    /// A merged task that finishes parked needs no wake: its request, wait and reservation go together.
+    #[laravel::test(app = app)]
+    async fn wake_waiting_ends_with_a_completion_that_needs_no_wake(_app: Application) {
+        let group = task_with_instance().await;
+        let other = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, group.id).await;
+        ask(&fake, other).await;
+        assert_eq!(reserved().await, ["dev"]);
+        let gate = hold(&fake);
+        assert!(wake::finish_parked(&fake.host(), group.id).await.unwrap());
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+        assert_eq!(woke(&fake), [other]);
+        gate.notify_one();
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_waiting_reserves_no_offline_or_too_small_node(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        *fake.nested_fleet.lock().unwrap() = true;
+        slots(&fake, 1, 0);
+        ask(&fake, group.id).await;
+        let small = waiting(group.id).await;
+        assert_eq!(
+            small["message"],
+            "Linux task node dev has 1 task slots and the wake needs 2: it waits until the node's task_slots are raised."
+        );
+        assert_eq!(reserved().await, [""; 0]);
+
+        slots(&fake, 2, 1);
+        signal(&fake).await;
+        assert_eq!(reserved().await, ["dev"]);
+        assert_eq!(waiting(group.id).await["since"], small["since"]);
+
+        // Free slots on an offline node wake nothing and fail nothing.
+        *fake.node_offline.lock().unwrap() = true;
+        slots(&fake, 2, 0);
+        signal(&fake).await;
+        let offline = waiting(group.id).await;
+        assert!(offline["message"].as_str().unwrap().contains("is offline"));
+        assert_eq!(offline["since"], small["since"]);
+        assert_eq!(reserved().await, [""; 0]);
+        assert_eq!(fake.calls(), [""; 0]);
+        assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+        *fake.node_offline.lock().unwrap() = false;
+        assert_eq!(reserved().await, ["dev"]);
+        crate::Tasks.linux_task_capacity_changed().await.unwrap();
+        queue::settled().await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        woken(&fake).await;
+        assert_eq!(fake.calls()[0], "instance_wake");
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    /// A node that loses its slot limit while it is offline keeps its deferred wakes until it is back.
+    #[laravel::test(app = app)]
+    async fn wake_waiting_outlives_a_slot_limit_removed_offline(_app: Application) {
+        let group = task_with_instance().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        *fake.node_offline.lock().unwrap() = true;
+        *fake.node_task_slots.lock().unwrap() = None;
+        signal(&fake).await;
+        let offline = waiting(group.id).await;
+        assert_eq!(
+            offline["message"],
+            "Linux task node dev is offline: the wake waits until it comes online."
+        );
+        assert_eq!(offline["since"], before["since"]);
+        assert_eq!(reserved().await, [""; 0]);
+        assert_eq!(woke(&fake), [0; 0]);
+
+        let _gate = hold(&fake);
+        *fake.node_offline.lock().unwrap() = false;
+        signal(&fake).await;
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, Value::Null);
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    /// Two tasks on one node: the older wake needs two slots, the younger one.
+    async fn heavy_and_light() -> (i64, i64, Arc<Fake>) {
+        let heavy = task_with_instance().await.id;
+        let light = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 1);
+        ask(&fake, heavy).await;
+        ask(&fake, light).await;
+        (heavy, light, fake)
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_fifo_keeps_a_free_slot_for_an_older_heavier_wake(_app: Application) {
+        let (heavy, light, fake) = heavy_and_light().await;
+        assert_eq!(
+            woke(&fake),
+            [0; 0],
+            "one slot is free, and the older wake needs two"
+        );
+        assert_eq!(
+            waiting(light).await["message"],
+            "Linux task node dev has 1 of its 2 task slots taken and an older wake waits for the free ones."
+        );
+        assert_eq!(reserved().await, ["dev"]);
+
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [heavy]);
+        assert_eq!(waiting(heavy).await, Value::Null);
+        assert!(
+            waiting(light).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("2 of its 2")
+        );
+        assert_eq!(reserved().await, ["dev"], "for the younger wake now");
+    }
+
+    #[laravel::test(app = app)]
+    async fn wake_fifo_never_waits_behind_a_wake_the_node_cannot_hold(_app: Application) {
+        let (heavy, light, fake) = heavy_and_light().await;
+        let _gate = hold(&fake);
+        slots(&fake, 1, 0);
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [light]);
+        assert!(!waiting(heavy).await.is_null());
+        assert_eq!(reserved().await, [""; 0]);
+    }
+
+    /// A wake that fails gives its slot to the one that waits, and neither runs twice.
+    #[laravel::test(app = app)]
+    async fn wake_fifo_goes_on_after_a_failed_wake_without_doubling_it(_app: Application) {
+        let first = task_with_instance().await;
+        published(&first).await;
+        let second = another().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 0);
+        fake.fail_wakes(Some("The node said no."));
+        let gate = hold(&fake);
+        ask(&fake, first.id).await;
+        ask(&fake, second).await;
+        assert_eq!(woke(&fake), [first.id]);
+        assert!(!waiting(second).await.is_null());
+
+        *fake.gate.lock().unwrap() = None;
+        gate.notify_one();
+        woken(&fake).await;
+        queue::settled().await;
+        woken(&fake).await;
+        assert_eq!(woke(&fake), [first.id, second]);
+        assert_eq!(fake.calls(), ["instance_wake", "instance_wake"]);
+        assert_eq!(claimed_wakes().await, 0);
+        assert_eq!(
+            attention(&tasks::find(first.id).await.unwrap()),
+            Some(AttentionReason::WakeFailed)
+        );
+    }
+
+    /// Every signal that may free slots looks at the deferred wakes again, with no start queued.
+    #[laravel::test(app = app)]
+    async fn wake_retry_runs_on_every_signal_without_a_queued_start(_app: Application) {
+        let group = task_with_instance().await;
+        published(&group).await;
+        let fake = fake("asleep").await;
+        let host = fake.host();
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        assert!(!tasks_store::has_linux_queued_starts().await.unwrap());
+        for used in 2..=6 {
+            *fake.used_task_slots.lock().unwrap() = used;
+            match used {
+                2 => crate::Tasks.linux_task_capacity_changed().await.unwrap(),
+                3 => crate::Tasks
+                    .copy_admission_may_have_reopened(1)
+                    .await
+                    .unwrap(),
+                4 => crate::Tasks.node_converged("dev").await.unwrap(),
+                5 => reconcile(&host).await.unwrap(),
+                _ => queue::wake_queued(&host).await.unwrap(),
+            }
+            queue::settled().await;
+            let message = waiting(group.id).await["message"].to_string();
+            assert!(
+                message.contains(&format!("has {used} of its 1")),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[path = "park_tests.rs"]

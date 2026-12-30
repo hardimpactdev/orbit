@@ -42428,6 +42428,7 @@
           "brief_review",
           "ready_at",
           "start_waiting",
+          "wake_waiting",
           "archived_at",
           "provenance",
           "start_requested_at",
@@ -42562,6 +42563,17 @@
                 "type": "null"
               }
             ]
+          },
+          "wake_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskWakeWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "status": {
             "type": "string",
@@ -44159,6 +44171,32 @@
               "type": "integer"
             },
             "description": "With `tasks.blocked`: the IDs of the blockers that have not completed. Null for every other wait."
+          }
+        }
+      },
+      "TaskWakeWaiting": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "since"
+        ],
+        "description": "A requested wake of a sleeping Linux task Instance that waits for its node's `task_slots`. The Hub tries it again, without a timer, whenever task capacity changes, a Linux task node comes online or converges, or the Hub starts. Wakes on one node go in request order, and before any `todo` start: while the node can hold the wake at all, it takes no new task copy. A wake on an offline node, or one that needs more than the node's whole `task_slots`, keeps waiting without holding the node back for others.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "instance.task_capacity_reached"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "The node, its task slots and what the wake waits for."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the wake was first refused its slots. Later refusals keep it."
           }
         }
       },
@@ -47354,6 +47392,7 @@
           "brief_review",
           "ready_at",
           "start_waiting",
+          "wake_waiting",
           "archived_at",
           "provenance",
           "start_requested_at",
@@ -47415,6 +47454,9 @@
           },
           "start_waiting": {
             "$ref": "#/components/schemas/Task/properties/start_waiting"
+          },
+          "wake_waiting": {
+            "$ref": "#/components/schemas/Task/properties/wake_waiting"
           },
           "status": {
             "type": "string",
@@ -47537,6 +47579,7 @@
           "project",
           "instance_id",
           "start_waiting",
+          "wake_waiting",
           "start_requested_at",
           "title",
           "link",
@@ -47623,6 +47666,17 @@
                 "type": "null"
               }
             ]
+          },
+          "wake_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskWakeWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "start_requested_at": {
             "type": [
