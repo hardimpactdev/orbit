@@ -244,6 +244,10 @@ them. Nodes is the first, with CPU, memory and disk.
 - **Together:** a name or a line that is pointed at marks its line in the list, and a line in the list its names and
   its lines in the charts (`onPoint` and `marked`, on `Recording` and on `Table`). A name, a line and a row's number lead
   to the thing itself. Nothing leads to the page one is on.
+- **A thing's own page** opens with its own rows (`recording/node.ts`). There the names are what is inside it, for a
+  node its instances and the node itself, and they come to the row's number. They are drawn while they are pointed
+  at, and mark their line in the page's own list. One line alone has no colour. Vulnerabilities are a row there where
+  there are any, since that page has no list to put them in. A node that nothing measures has no rows.
 - **States:** the Dashboard's `dashboardState` is that of the whole fleet, and holds on these pages too. A row that did
   not load says so in its place while the list stays; a list that did not load leaves its rows.
 
