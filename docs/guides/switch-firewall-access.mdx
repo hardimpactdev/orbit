@@ -1,0 +1,67 @@
+---
+title: "Switch a node to strict access"
+sidebarTitle: "Strict firewall access"
+description: "Protect SSH, clear the preview, switch one node at a time, and check it before the next one."
+---
+
+Under [strict access](/architecture/firewall-access) a node opens only the ports that Orbit's records and your rules name. This guide takes one node there, or back. Switch one node, check it, and only then start with the next. Leave the `vpn` node for last, and switch it only when you have verified its console.
+
+<Warning>
+**Legacy access allows SSH broadly: from the internet too, on every port `sshd` listens on.** A node has legacy access before the switch, after a switch to strict that failed, and after you put it back. So Orbit's table alone never keeps public SSH closed through this rollout.
+</Warning>
+
+These are your checks. The API does not make them for you, and accepts the switch without them.
+
+## Protect SSH first
+
+Do this before the switch to strict, and again before a deliberate return to legacy. **Stop here while any point is unverified.**
+
+1. **List every SSH port.** `ssh_ports` in [`node:firewall-access:show`](/api/node/firewall-access-show) has the ports the node keeps for SSH. Compare them with what `sshd` really listens on (`sudo sshd -T | grep -E '^(port|listenaddress)'`), custom ports included.
+2. **Show that each port is closed to the public,** on IPv4 and on IPv6, with one of these:
+   - No public path leads to it. The node has no public address of that family, and no router, load balancer or provider forwards a port to it. A forwarded port can have another number outside.
+   - A block that does not depend on Orbit's table, such as the provider's firewall. It has to stay through an automatic rollback and a reboot, so a rule in the table you switch does not count, and neither does one that is lost at boot.
+3. **Try it from outside.** From a machine on the internet, open a new connection to each port on each public address, IPv4 and IPv6. All of them have to fail.
+4. **Log in privately.** Open a new SSH session over WireGuard from an `admin` node. A session that is open already proves nothing, because open connections survive the switch.
+5. **Open the console.** Log in through the provider's or the machine's own console, without the node's network, and become root. There you can run [`firewall emergency-open`](/architecture/node-firewall#open-ssh-and-wireguard-from-the-console) when nothing else reaches the node.
+
+Keep the independent block active for the whole rollout, and afterwards.
+
+## Clear the preview
+
+Read [`node:firewall-access:show`](/api/node/firewall-access-show) and work through what it lists until nothing in `closed_flows` is needed any more. Take the causes in this order:
+
+1. **Remove what nobody needs.** Take away unnecessary published ports first. Keep local services private: on loopback, a Unix socket or a private container network.
+2. **Settle unresolved listeners.** Deploy each Instance in `unresolved_listeners`. The switch is refused while one is left.
+3. **Correct missing managed access where it belongs.** When Orbit manages the caller, its port belongs in `exposures`. Correct the attachment, Route, role or grant. When that is right and the exposure is still missing, have the Hub's derivation fixed. Do not add a rule for it.
+4. **Add an explicit exception only for an external service.** Name the exact source and port in a [firewall rule](/api/firewall-rule/create).
+5. **Narrow the rules you have.** Your rules stay in force. Remove an allow that nobody needs, and narrow one that `widens` an exposure or admits `any`.
+6. **Check each temporary path.** For every exposure with an `operation` or `unfinished` reason, and every grant in [`firewall:audit`](/api/firewall/audit), find the real owner, a narrow scope, and when it expires or what settles it. Resolve one that has none of these before you go on.
+
+The preview records WireGuard over IPv4 only. Check callers from the LAN and the internet yourself, and give rarely used services time to show up since `observed_since`.
+
+## Switch and check
+
+```bash
+curl -s -X PUT "$HUB/api/v1/nodes/node-a/firewall-access" -d '{"access": "strict"}'
+```
+
+[Follow the Operation](/guides/follow-an-operation). When the node cannot confirm the new table, it goes back to the former one by itself and the Operation fails with the reason. Then the node has legacy access again, so check that the independent block still holds.
+
+After it succeeds, check from new connections:
+
+- a private SSH login from an `admin` node works, and SSH from the internet fails on every port and on both IP families;
+- the services that others use on this node answer, such as an attached database, Conn Server and metrics;
+- a port that no exposure and no rule names is refused;
+- all of this still holds after a reboot.
+
+When something is cut off, return the node to legacy access and correct the cause before you try again.
+
+## Return to legacy access
+
+Repeat [Protect SSH first](#protect-ssh-first), then send `{"access": "legacy"}`. It works whenever the node is online, also with failed rules or an unresolved listener. Check public SSH from outside again afterwards: from now on only the independent block keeps it closed.
+
+When the Hub cannot reach the node, use its console.
+
+## After a Hub backup is restored
+
+A backup from before the switch still says `legacy`. The Hub never reopens the node because of it: it takes strict access over from the node's own report before it sends anything. The node then shows [`firewall.revision_conflict`](/architecture/node-firewall) until you [converge it](/api/node/converge), and keeps strict access through that. A backup from before a return to legacy says `strict`. Converging the node applies that, so read `access.current` in the preview first.

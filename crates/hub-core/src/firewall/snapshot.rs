@@ -21,6 +21,11 @@
 //!   rules it says it holds. A missing capability alone says nothing about a change ([`took`]).
 //! - A node that holds something this Hub never sent it (a Hub restored from a backup) gets nothing: only a converge an
 //!   operator starts goes past it ([`overrule`]).
+//! - Every snapshot carries the access that the node confirmed last. Another one is sent by its own Operation alone
+//!   ([`switch`]), whose candidate stays apart from the node's number until the node says that it holds it.
+//! - Before anything is numbered the node says what it holds, once no change of its own is under way ([`Queue::inspect`]). Strict
+//!   access that this Hub does not know of is taken over from there, and nothing is sent to a node whose access nobody knows
+//!   ([`Queue::knows_access`]): a legacy snapshot would open it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -30,13 +35,14 @@ use std::time::{Duration, Instant};
 
 use orbit_proto::firewall::exposure::{ADMIN_SET, Access, Source, Zone};
 use orbit_proto::firewall::{
-    Applied, Apply, ClusterLanAllow, ClusterLanProtocol, Digest, FirewallRule, Report, Snapshot,
-    Transport, TransportPorts, Verdict,
+    Applied, Apply, ClusterLanAllow, ClusterLanProtocol, Digest, FirewallRule, Progress, Report,
+    Snapshot, Transport, TransportPorts, Unconfirmed, Verdict, confirm,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::rpc::{self, FirewallList};
 use orbit_proto::{
-    FIREWALL_GRANTS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action,
+    FIREWALL_ACCESS_CAPABILITY, FIREWALL_GRANTS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY,
+    FIREWALL_STRICT_CAPABILITY, action,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -62,6 +68,12 @@ pub const REVISION_CONFLICT: &str = "firewall.revision_conflict";
 pub const REVISION_MISMATCH: &str = "firewall.revision_mismatch";
 /// The node's agent takes no snapshots.
 pub const UNSUPPORTED: &str = "firewall.snapshot_unsupported";
+/// Nobody knows which access the node has, so a snapshot could open a strict one.
+pub const ACCESS_UNKNOWN: &str = "firewall.access_unknown";
+/// A change of the node's firewall was sent, and the node has yet to say for certain how it ended.
+pub const CHANGE_UNFINISHED: &str = "firewall.change_unfinished";
+
+pub mod switch;
 
 /// The last delivery the Hub tried per node: over which connection of its agent, and which revision. A report makes the
 /// Hub try each pair once. The connection is the one that reaches the node, over which a new order goes: each new one is
@@ -83,6 +95,17 @@ const FIRST_WAIT: Duration = if cfg!(any(test, feature = "test-fixtures")) {
     Duration::ZERO
 } else {
     Duration::from_secs(10)
+};
+
+/// How long the Hub waits for a change that the node itself has under way, and how often it asks meanwhile. The node ends every
+/// change within its turn and the time for the Hub's answer.
+const BUSY: (Duration, Duration) = if cfg!(any(test, feature = "test-fixtures")) {
+    (Duration::from_millis(200), Duration::from_millis(20))
+} else {
+    (
+        confirm::TURN.saturating_add(confirm::LIMIT),
+        Duration::from_secs(1),
+    )
 };
 
 /// How long to leave a node alone after `tries` deliveries of one revision that it did not take: `first`, then twice as long each
@@ -430,6 +453,7 @@ pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
     let numbered = &node.firewall;
     let recorded = numbered.recorded.and_then(|recorded| recorded.strict);
     numbered.change.is_none()
+        && numbered.switch.is_none()
         && !numbered.conflict
         && (numbered.exposures != strict_digest(node, records, &records.derive(node))
             || recorded != strict_digest(node, records, &records.derive_recorded(node)))
@@ -474,6 +498,7 @@ pub(crate) async fn take_up_restored(state: &AppState) -> db::Result<()> {
         let rules = fdb::list(Some(&node.name)).await?;
         let settled = !numbered.conflict
             && numbered.change.is_none()
+            && numbered.switch.is_none()
             && rules.iter().all(|rule| rule.held.is_some());
         let same = records.as_ref().filter(|_| settled).is_some_and(|records| {
             let Ok(rules) = held_rules(&rules, None) else {
@@ -497,10 +522,8 @@ pub(crate) async fn take_up_restored(state: &AppState) -> db::Result<()> {
         });
         if same {
             let beside = fdb::Beside {
-                peer_addresses: ahead.peer_addresses.as_ref(),
-                exposures: ahead.exposures,
-                sources: ahead.sources.clone(),
-                recorded: Some(ahead.recorded),
+                access: Some(numbered.access),
+                ..fdb::Beside::of(ahead)
             };
             fdb::number(&node.name, ahead.applied, beside, None).await?;
         } else {
@@ -511,7 +534,8 @@ pub(crate) async fn take_up_restored(state: &AppState) -> db::Result<()> {
 }
 
 /// What `node` holds, when it settled on the revision that `records` give: it said that it applied the snapshot the Hub numbered
-/// last, and nothing would change that one. The node can be away. None when it may have yet to hear of something.
+/// last, and nothing would change that one. The node can be away. None when it may have yet to hear of something, and while it
+/// waits for strict access: what it holds then is about to go.
 ///
 /// # Errors
 ///
@@ -522,6 +546,9 @@ pub(super) async fn held_by(
     records: &Records,
 ) -> Result<Option<Table>, JobError> {
     let numbered = &node.firewall;
+    if numbered.access != Access::Strict || numbered.switch.is_some() {
+        return Ok(None);
+    }
     let reported = state.node_states.latest(&node.name);
     let reported = reported.and_then(|report| report.firewall);
     let applied = reported.as_ref().and_then(|firewall| firewall.applied);
@@ -554,7 +581,8 @@ pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
         last.revision == wanted.revision
             && last.at.elapsed() >= wait(attempts.first_wait, last.tries)
     });
-    numbered.change.is_none() && !numbered.conflict && !holds && due
+    let open = numbered.change.is_some() || numbered.switch.is_some();
+    !open && !numbered.conflict && !holds && due
 }
 
 /// [`deliver`], and answers the table only once `node` itself said that it applied the snapshot, which is what the Hub wants now.
@@ -579,7 +607,7 @@ pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Table, JobEr
         };
         queue.send_alone(apply).await?;
     }
-    let report = queue.ask().await?;
+    let report = queue.stable().await?;
     if report.applied != wanted {
         return Err(JobError::coded(
             REVISION_MISMATCH,
@@ -615,7 +643,8 @@ pub async fn admit(state: &AppState, node: &str, planned: db::clusters::Cluster)
 }
 
 /// The snapshot an order that configures `node` carries, with the queue its sender holds until the order ended. None for
-/// an agent that takes none, and while the node holds something this Hub never sent it.
+/// an agent that takes none, while the node holds something this Hub never sent it, and when nobody knows the node's access: the
+/// order goes without it, since it can be the one that updates the agent.
 ///
 /// # Errors
 ///
@@ -636,7 +665,14 @@ pub async fn beside<'a>(
         return Ok(None);
     }
     let queue = Queue::enter(state, node).await?;
-    let Some(snapshot) = queue.prepare(None, false, None).await? else {
+    let prepared = match queue.prepare(None, false, None).await {
+        Err(error) if error.code() == ACCESS_UNKNOWN => {
+            tracing::warn!(%node, %error, "an order leaves the node's firewall as it is");
+            None
+        }
+        prepared => prepared?,
+    };
+    let Some(snapshot) = prepared else {
         return Ok(None);
     };
     state.firewall_attempts.mark(state, node, snapshot.revision);
@@ -669,6 +705,20 @@ pub async fn overrule(state: &AppState, node: &str) -> Result<(), JobError> {
     queue.send_alone(apply).await.map(drop)
 }
 
+/// Asks `node` what it holds before somebody plans with the records: what it says ends an unfinished change, and it shows strict
+/// access and a firewall that this Hub never sent, whatever the last report said. Nothing is sent.
+///
+/// # Errors
+///
+/// Why the node could not say it.
+pub async fn look(state: &AppState, node: &str) -> Result<(), JobError> {
+    let queue = Queue::enter(state, node).await?;
+    if takes(state, &queue.record().await?) {
+        queue.inspect(false).await?;
+    }
+    Ok(())
+}
+
 /// Whether the last snapshot the Hub numbered for `node` holds what it wants now.
 ///
 /// # Errors
@@ -676,7 +726,8 @@ pub async fn overrule(state: &AppState, node: &str) -> Result<(), JobError> {
 /// When the records do not read.
 pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError> {
     let rules = fdb::list(Some(&node.name)).await.map_err(db_err)?;
-    if node.firewall.change.is_some() || rules.iter().any(|rule| rule.held.is_none()) {
+    let open = node.firewall.change.is_some() || node.firewall.switch.is_some();
+    if open || rules.iter().any(|rule| rule.held.is_none()) {
         return Ok(false);
     }
     let (content, _) = content(state, &node.name, &rules, None, None, None).await?;
@@ -708,6 +759,7 @@ pub(crate) fn reported(state: &AppState, node: &db::Node) {
     }
     let revision = numbered.wanted.map_or(0, |wanted| wanted.revision);
     if numbered.change.is_none()
+        && numbered.switch.is_none()
         && !numbered.stale
         && state.firewall_attempts.made(state, &node.name, revision)
     {
@@ -784,64 +836,89 @@ impl<'a> Queue<'a> {
         self.state.node_states.latest(self.node)?.firewall?.applied
     }
 
-    /// Asks the node what it holds now.
+    /// Asks the node what it holds now. A change can be under way there ([`Self::stable`]).
     async fn ask(&self) -> Result<Report, JobError> {
         call(self.state, self.node, &FirewallList {})
             .await
             .map_err(JobError::from)
     }
 
-    /// Settles what an earlier sender left open, then builds and numbers the next snapshot, saved with `change` before
-    /// anything is sent. None while the node holds something this Hub never sent it, unless an `operator` goes past it, and when
-    /// something changed the node's row since its caller read the [`Self::records`].
-    async fn prepare(
-        &self,
-        change: Option<&Change>,
-        operator: bool,
-        planned: Option<Cluster>,
-    ) -> Result<Option<Snapshot>, JobError> {
-        let numbered = self.record().await?.firewall;
+    /// [`Self::ask`] once the node says that no change is under way, which it waits for. An agent that cannot say so is taken at its
+    /// word.
+    async fn stable(&self) -> Result<Report, JobError> {
+        let (limit, pause) = BUSY;
+        let give_up = Instant::now() + limit;
+        loop {
+            let report = self.ask().await?;
+            if report.progress.is_none_or(Progress::is_stable) {
+                return Ok(report);
+            }
+            if Instant::now() >= give_up {
+                return Err(unfinished(self.node, "another change is still under way"));
+            }
+            cancel::wait(async {
+                tokio::time::sleep(pause).await;
+                Ok(())
+            })
+            .await?;
+        }
+    }
+
+    /// Asks the node what it holds, and settles with that what an earlier sender left open: a rule change, a switch of its access,
+    /// and strict access that this Hub does not know of. None while the node holds something this Hub never sent it, unless an
+    /// `operator` goes past it.
+    ///
+    /// # Errors
+    ///
+    /// When the node could not say it for certain, or nobody knows its access.
+    async fn inspect(&self, operator: bool) -> Result<Option<Inspected>, JobError> {
+        let mut numbered = self.record().await?.firewall;
         if numbered.ahead.is_some() {
             return Err(JobError::coded(
                 REVISION_MISMATCH,
                 "the Hub was restored from a backup and has yet to look at the revisions since",
             ));
         }
+        // A conflict stands until an operator converges the node, whatever the node says later.
+        let stands = numbered.conflict && !operator;
+        let mut report = match self.stable().await {
+            Err(_) if stands && numbered.change.is_none() && numbered.switch.is_none() => {
+                return Ok(None);
+            }
+            report => report?,
+        };
+        if let Some(saved) = &numbered.switch {
+            report = self.settle_switch(saved, report, None).await?.1;
+            numbered = self.record().await?.firewall;
+        }
+        if report.access == Some(Access::Strict) && numbered.access == Access::Legacy {
+            tracing::warn!(
+                node = self.node,
+                "the node has strict access that this Hub's records do not know of"
+            );
+            fdb::set_access(self.node, Access::Strict)
+                .await
+                .map_err(db_err)?;
+            numbered.access = Access::Strict;
+        }
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
         let first = numbered.wanted.is_none() || rules.iter().any(|rule| rule.held.is_none());
-        // A conflict stands until an operator converges the node, whatever the node says later.
-        if numbered.conflict && !operator && numbered.change.is_none() {
-            return Ok(None);
-        }
-        let reported = self.applied();
-        let ask = first
-            || operator
-            || numbered.change.is_some()
-            || reported.is_none_or(|held| held.conflicts_with(numbered.wanted))
-            || self
-                .differs(&numbered, &rules, change, planned.clone())
-                .await?;
-        let report = if ask { Some(self.ask().await?) } else { None };
-        let applied = report.as_ref().map_or(reported, |report| report.applied);
+        let applied = report.applied;
         // Without a revision the node's rules must be the ones on record: leaving out or adding one would change access.
         let contradicts = applied.is_none()
-            && report.as_ref().is_some_and(|report| {
-                contradicts(
-                    report,
-                    &rules,
-                    numbered.change.as_ref().map(|saved| saved.rule),
-                )
-            });
+            && contradicts(
+                &report,
+                &rules,
+                numbered.change.as_ref().map(|saved| saved.rule),
+            );
         let conflict = numbered.conflict
             || contradicts
             || applied.is_some_and(|held| held.conflicts_with(numbered.wanted));
         // The node answered for the saved change too, also when that answer is a conflict.
-        if let (Some(saved), Some(wanted), Some(report)) =
-            (&numbered.change, numbered.wanted, &report)
-        {
+        if let (Some(saved), Some(wanted)) = (&numbered.change, numbered.wanted) {
             let rule = rules.iter().find(|rule| rule.id == saved.rule);
-            let ended = if took(saved, rule, wanted, report) {
-                confirmed(saved, wanted, report)
+            let ended = if took(saved, rule, wanted, &report) {
+                confirmed(saved, wanted, &report)
             } else if conflict {
                 Ended::Refused(conflict_code(self.node))
             } else {
@@ -850,14 +927,17 @@ impl<'a> Queue<'a> {
             self.settle(saved, &ended).await?;
         }
         if conflict && !operator {
-            tracing::warn!(
-                node = self.node,
-                "the node's firewall is ahead of this Hub's records"
-            );
+            if !numbered.conflict {
+                tracing::warn!(
+                    node = self.node,
+                    "the node's firewall is ahead of this Hub's records"
+                );
+            }
             fdb::set_conflict(self.node).await.map_err(db_err)?;
             return Ok(None);
         }
-        if let Some(report) = report.filter(|_| first) {
+        self.knows_access(&numbered, &report).await?;
+        if first {
             let holds: Vec<i64> = rules
                 .iter()
                 .filter(|rule| holds(&report, rule))
@@ -871,6 +951,102 @@ impl<'a> Queue<'a> {
             rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
             crate::extensions::firewall_changed(self.node.to_owned());
         }
+        numbered = self.record().await?.firewall;
+        Ok(Some(Inspected {
+            numbered,
+            rules,
+            report,
+            conflict,
+        }))
+    }
+
+    /// Whether the Hub knows the access of the node, which the row in `numbered` has by now, so that a snapshot with it opens
+    /// nothing that was closed.
+    ///
+    /// An agent from before [`FIREWALL_ACCESS_CAPABILITY`] does not say it. A legacy snapshot goes to one only when the node, by the
+    /// `report` it gave just now, holds one that this Hub gave out with legacy access. Nothing of that is ever proof for a change
+    /// of the access ([`switch`]).
+    async fn knows_access(
+        &self,
+        numbered: &fdb::Numbered,
+        report: &Report,
+    ) -> Result<(), JobError> {
+        let known = self.state.node_states.known_roles(self.node);
+        let unknown = |why: &str| {
+            JobError::coded(
+                ACCESS_UNKNOWN,
+                format_args!(
+                    "nobody knows the firewall access of node {}: {why}; update its agent",
+                    self.node
+                ),
+            )
+        };
+        if numbered.access == Access::Strict {
+            // A snapshot without the member is a legacy one.
+            return if known.supports(FIREWALL_STRICT_CAPABILITY) {
+                Ok(())
+            } else {
+                Err(unknown(
+                    "it is strict, and its agent takes no strict access",
+                ))
+            };
+        }
+        let says = report.access.is_some() || report.progress.is_some();
+        if says || known.supports(FIREWALL_ACCESS_CAPABILITY) {
+            return match report.access {
+                Some(_) => Ok(()),
+                None => Err(unknown("its agent does not say it")),
+            };
+        }
+        let latest = self.state.node_states.latest(self.node);
+        let latest = latest.and_then(|state| state.firewall);
+        if let Some(latest) = latest {
+            if latest.unconfirmed == Some(Unconfirmed::Waiting) {
+                return Err(unfinished(self.node, "another change is still under way"));
+            }
+            if latest.access == Some(Access::Strict) {
+                return Err(unknown("it was strict before its agent was changed"));
+            }
+        }
+        let proven = match report.applied {
+            Some(applied) => fdb::issued_legacy(self.node, applied)
+                .await
+                .map_err(db_err)?,
+            None => false,
+        };
+        if proven {
+            Ok(())
+        } else {
+            Err(unknown(
+                "its agent does not say it, and holds no legacy snapshot of this Hub",
+            ))
+        }
+    }
+
+    /// Settles what an earlier sender left open, then builds and numbers the next snapshot, saved with `change` before
+    /// anything is sent. None while the node holds something this Hub never sent it, unless an `operator` goes past it, and when
+    /// something changed the node's row since its caller read the [`Self::records`].
+    async fn prepare(
+        &self,
+        change: Option<&Change>,
+        operator: bool,
+        planned: Option<Cluster>,
+    ) -> Result<Option<Snapshot>, JobError> {
+        let Some(inspected) = self.inspect(operator).await? else {
+            return Ok(None);
+        };
+        let next = inspected.next();
+        let Inspected {
+            numbered,
+            rules,
+            conflict,
+            ..
+        } = inspected;
+        // The access of these records can be the one from before the node was asked.
+        let read = self.records.and_then(|records| records.node(self.node));
+        if read.is_some_and(|read| read.firewall != numbered) {
+            return Ok(None);
+        }
         let change = change.map(|change| Change {
             held: rules
                 .iter()
@@ -880,33 +1056,30 @@ impl<'a> Queue<'a> {
         let change = change.as_ref();
         let (mut snapshot, recorded) = self.content(&rules, change, planned).await?;
         snapshot.revision = match numbered.wanted {
-            Some(wanted) if !conflict && numbered.names(&snapshot) => wanted.revision,
-            wanted => {
-                let highest = |held: Option<Applied>| held.map_or(0, |held| held.revision);
-                highest(wanted).max(highest(applied)) + 1
+            // A switch that the node put back took a later one. An order of it can still be under way, so it has to be stale.
+            Some(wanted)
+                if !conflict
+                    && wanted.revision >= numbered.reserved
+                    && numbered.names(&snapshot) =>
+            {
+                wanted.revision
             }
+            _ => next,
         };
-        let next = snapshot.applied();
-        // An agent that begins to take the addresses is told apart from then on, also while there are none.
-        let known = self.state.node_states.known_roles(self.node);
-        let takes_addresses = known.supports(FIREWALL_GRANTS_CAPABILITY);
-        let addresses = takes_addresses.then_some(&snapshot.peer_addresses);
-        let exposures = snapshot.strict_digest();
-        let sources = exposures.map(|_| wireguard_sources(&snapshot));
+        let given = self.given(&snapshot, recorded);
+        let next = given.applied;
         if change.is_some()
             || numbered.stale
             || numbered.conflict
             || numbered.wanted != Some(next)
-            || numbered.peer_addresses.as_ref() != addresses
-            || numbered.exposures != exposures
-            || numbered.recorded != Some(recorded)
-            || numbered.sources != sources
+            || numbered.peer_addresses != given.peer_addresses
+            || numbered.exposures != given.exposures
+            || numbered.recorded != Some(given.recorded)
+            || numbered.sources != given.sources
         {
             let beside = fdb::Beside {
-                peer_addresses: addresses,
-                exposures,
-                recorded: Some(recorded),
-                sources,
+                access: Some(snapshot.access.unwrap_or_default()),
+                ..fdb::Beside::of(&given)
             };
             if self.records.is_some() {
                 // The node was asked meanwhile, and what changed since is not in these records.
@@ -933,16 +1106,19 @@ impl<'a> Queue<'a> {
         content(self.state, self.node, rules, change, planned, self.records).await
     }
 
-    /// Whether the Hub wants other content than what it numbered last, so that it needs a new number.
-    async fn differs(
-        &self,
-        numbered: &fdb::Numbered,
-        rules: &[fdb::Rule],
-        change: Option<&Change>,
-        planned: Option<Cluster>,
-    ) -> Result<bool, JobError> {
-        let (content, _) = self.content(rules, change, planned).await?;
-        Ok(!numbered.names(&content))
+    /// What the row keeps of `snapshot` beside its number.
+    fn given(&self, snapshot: &Snapshot, recorded: Recorded) -> fdb::Ahead {
+        // An agent that begins to take the addresses is told apart from then on, also while there are none.
+        let known = self.state.node_states.known_roles(self.node);
+        let takes_addresses = known.supports(FIREWALL_GRANTS_CAPABILITY);
+        let exposures = snapshot.strict_digest();
+        fdb::Ahead {
+            applied: snapshot.applied(),
+            exposures,
+            peer_addresses: takes_addresses.then(|| snapshot.peer_addresses.clone()),
+            sources: exposures.map(|_| wireguard_sources(snapshot)),
+            recorded,
+        }
     }
 
     async fn send(&self, apply: Apply) -> Result<OrderReceiptOutcome, JobError> {
@@ -1007,9 +1183,14 @@ impl<'a> Queue<'a> {
         fdb::settle(self.node, change, ended)
             .await
             .map_err(db_err)?;
+        self.wake();
+        Ok(())
+    }
+
+    /// Wakes the jobs that wait for a change to be settled.
+    fn wake(&self) {
         let settled = &self.state.firewall_attempts.settled;
         settled.send_modify(|count| *count = count.wrapping_add(1));
-        Ok(())
     }
 
     /// Settles the change sent to a node whose agent takes no snapshots any more, from the rules that agent loaded.
@@ -1074,7 +1255,7 @@ impl<'a> Queue<'a> {
         };
         let error = super::rule_failure(error);
         let rule = fdb::get(self.node, change.rule).await.map_err(db_err)?;
-        match self.ask().await {
+        match self.stable().await {
             Ok(report) if took(change, rule.as_ref(), wanted, &report) => {
                 let ended = confirmed(change, wanted, &report);
                 self.settle(change, &ended).await?;
@@ -1147,6 +1328,33 @@ impl<'a> Queue<'a> {
     }
 }
 
+/// What a node said just now, and its row and rules once everything was settled with that.
+struct Inspected {
+    numbered: fdb::Numbered,
+    rules: Vec<fdb::Rule>,
+    report: Report,
+    /// The node holds something this Hub never sent it, and an operator goes past it.
+    conflict: bool,
+}
+
+impl Inspected {
+    /// The next number: above everything that the Hub gave out or reserved, and everything that the node says it loaded.
+    fn next(&self) -> u64 {
+        let of = |held: Option<Applied>| held.map_or(0, |held| held.revision);
+        let reverted = self.report.reverted.as_ref().map(|undone| undone.applied);
+        [
+            of(self.numbered.wanted),
+            of(self.report.applied),
+            of(reverted),
+            self.numbered.reserved,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_default()
+            + 1
+    }
+}
+
 /// Whether the node took `change`, which the snapshot `wanted` carried, as its `report` tells: by the snapshot it names, or
 /// by the rules it holds when it names none.
 fn took(change: &Change, rule: Option<&fdb::Rule>, wanted: Applied, report: &Report) -> bool {
@@ -1195,6 +1403,13 @@ fn conflict(node: &str) -> JobError {
         format_args!(
             "node {node} holds a firewall this Hub never sent it; converge the node to replace it with the Hub's rules"
         ),
+    )
+}
+
+fn unfinished(node: &str, why: &str) -> JobError {
+    JobError::coded(
+        CHANGE_UNFINISHED,
+        format_args!("node {node} has yet to say how a change of its firewall ended: {why}"),
     )
 }
 

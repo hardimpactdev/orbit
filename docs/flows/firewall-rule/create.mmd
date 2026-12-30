@@ -65,11 +65,12 @@ sequenceDiagram
         Note over GW: Build and number the snapshot<br/>Save it with the rule change
         %%> What it does:
         %%> - holds everything the Hub decides about the node's firewall: the operator rules, the transport ports and the Cluster LAN peers. Roles, SSH ports and bridges stay facts the agent reads itself; it renders the snapshot on the ones the Hub confirmed, so a failed role order never comes in with a rule
-        %%> - for an agent that announces `firewall.strict` it also names the node's access, which is `legacy`, and its LAN address. Any other agent never gets these members; a missing `access` means `legacy`. For one that announces `firewall.grants` it names the node's own addresses that its peers dial (`peer_addresses`)
+        %%> - for an agent that announces `firewall.strict` it also names the access that the node confirmed last (`node:firewall-access:set` alone changes it), and its LAN address. Any other agent never gets these members; a missing `access` means `legacy`. For one that announces `firewall.grants` it names the node's own addresses that its peers dial (`peer_addresses`)
         %%> - a rule belongs to it when the last acknowledged snapshot held it or this change adds it; no other sender carries this rule before the change is settled
         %%> - at the first contact with an agent that takes snapshots, the node's own `firewall.list` says which recorded rules it holds
         %%> - the revision rises only when the content differs from the last numbered one. Before it gives out a new one, the Hub asks the node what it holds (`firewall.list`); its last report can be older than a revocation
         %%> - when the node reports a revision this Hub never gave out, or the same one with other content (a Hub restored from a backup), nothing is sent (`firewall.revision_conflict`) until an operator converges the node
+        %%> - while another change is under way on the node, or a switch of its access is not settled, it waits and then fails (`firewall.change_unfinished`). When nobody knows the node's access, because its agent does not report it and holds no legacy snapshot of this Hub, nothing is sent (`firewall.access_unknown`)
         GW->>N: Send the order<br/>firewall.apply · NATS
         %%> Inputs:
         %%> - `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`, and with `firewall.strict` also `access`, `lan_address`, `source_sets` and `exposures`, and with `firewall.grants` also `peer_addresses`) and `adds`, the id of the added rule; the label stays in the Hub
@@ -112,6 +113,8 @@ sequenceDiagram
         %% path: failed
         %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Hub sends no order.
         %% outcome: revision-conflict | GW | failed | firewall_rule.revision_conflict | The Node holds a firewall this Hub never sent it. Nothing is sent until an operator converges the Node.
+        %% outcome: change-unfinished | GW | failed | firewall_rule.change_unfinished | The Node has yet to say how an earlier change of its firewall ended.
+        %% outcome: access-unknown | GW | failed | firewall_rule.access_unknown | Nobody knows the Node's access, so a snapshot could open a strict Node.
         %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
         %% outcome: agent-conflict | N | failed | firewall_rule.conflict | The Node stores the opposite action for this rule.
         %% outcome: agent-overlap | N | failed | firewall_rule.overlap | The Node finds overlapping protocol scopes.

@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use chrono::Utc;
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
-    Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
-    Snapshot,
+    Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Progress, Report, Reverted,
+    SNAPSHOT_PARAM, Snapshot, Unconfirmed,
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
-    ActionError, FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
+    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_GRANTS_CAPABILITY,
+    FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -38,11 +39,30 @@ pub struct Node {
     pub overtaken_by: Option<Snapshot>,
     /// The ports it keeps for SSH beside 22.
     pub ssh_ports: Vec<u16>,
+    /// The Hub never confirms a changed table, so it puts each one back. One equal to what it holds needs no confirmation.
+    pub reverts: bool,
+    /// The snapshot it put back last.
+    pub reverted: Option<Reverted>,
+    /// How far its last change is, when that is not settled.
+    pub under_way: Option<Progress>,
+    /// Its agent is one from before [`FIREWALL_ACCESS_CAPABILITY`]: it says neither its access nor how far a change is.
+    pub silent: bool,
 }
 
 impl Node {
     pub fn applied(&self) -> Option<Applied> {
         self.held.as_ref().map(Snapshot::applied)
+    }
+
+    /// The access it has, as its table shows it.
+    pub fn access(&self) -> Access {
+        let held = self.held.as_ref();
+        held.and_then(|held| held.access).unwrap_or_default()
+    }
+
+    /// The access it says it has.
+    fn says(&self) -> Option<Access> {
+        (!self.silent && !self.earlier).then(|| self.access())
     }
 
     /// What it says about SSH.
@@ -119,6 +139,16 @@ impl Node {
             }
         }
         let rules = snapshot.rules.len();
+        self.reverted = None;
+        let held = self.held.as_ref().map(Snapshot::digest);
+        if self.reverts && held != Some(snapshot.digest()) {
+            let error = "firewall.unconfirmed: the test node reached no Hub".to_owned();
+            self.reverted = Some(Reverted {
+                applied: snapshot.applied(),
+                error: error.clone(),
+            });
+            return Err(ActionError::from(error).with_code("firewall.unconfirmed"));
+        }
         self.held = Some(snapshot);
         Ok(answer(true, rules))
     }
@@ -159,6 +189,11 @@ impl Node {
             live,
             applied: self.applied().filter(|_| !self.earlier),
             ssh_ports: Some(self.ssh()),
+            access: self.says(),
+            progress: self
+                .says()
+                .map(|_| self.under_way.unwrap_or(Progress::Settled)),
+            reverted: self.reverted.clone().filter(|_| self.says().is_some()),
         }))
     }
 }
@@ -168,7 +203,32 @@ pub fn announce(state: &AppState, node: &str) {
     state.node_states.record_known_roles(
         node,
         orbit_proto::state::KnownRoles {
-            capabilities: vec![FIREWALL_SNAPSHOT_CAPABILITY.into()],
+            capabilities: vec![
+                FIREWALL_SNAPSHOT_CAPABILITY.into(),
+                FIREWALL_ACCESS_CAPABILITY.into(),
+            ],
+            ..Default::default()
+        },
+    );
+}
+
+/// The agent of `node` can do everything that a switch of its access needs.
+pub fn announce_switchable(state: &AppState, node: &str) {
+    let capabilities = [
+        FIREWALL_SNAPSHOT_CAPABILITY,
+        FIREWALL_STRICT_CAPABILITY,
+        FIREWALL_GRANTS_CAPABILITY,
+        FIREWALL_ACCESS_CAPABILITY,
+    ];
+    announce_only(state, node, &capabilities);
+}
+
+/// The agent of `node` announces `capabilities` and nothing else.
+pub fn announce_only(state: &AppState, node: &str, capabilities: &[&str]) {
+    state.node_states.record_known_roles(
+        node,
+        orbit_proto::state::KnownRoles {
+            capabilities: capabilities.iter().map(|&one| one.to_owned()).collect(),
             ..Default::default()
         },
     );
@@ -176,14 +236,12 @@ pub fn announce(state: &AppState, node: &str) {
 
 /// The agent of `node` can also render strict access, and the Hub gives it that.
 pub async fn announce_strict(state: &AppState, node: &str) {
-    let capabilities = [FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY];
-    state.node_states.record_known_roles(
-        node,
-        orbit_proto::state::KnownRoles {
-            capabilities: capabilities.map(str::to_owned).into(),
-            ..Default::default()
-        },
-    );
+    let capabilities = [
+        FIREWALL_SNAPSHOT_CAPABILITY,
+        FIREWALL_STRICT_CAPABILITY,
+        FIREWALL_ACCESS_CAPABILITY,
+    ];
+    announce_only(state, node, &capabilities);
     crate::db::firewall::set_access(node, Access::Strict)
         .await
         .expect("the node is on record");
@@ -192,9 +250,10 @@ pub async fn announce_strict(state: &AppState, node: &str) {
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
-    let (applied, ssh_ports) = agent.firewall(node, |firewall| {
+    let (applied, ssh_ports, access, waits) = agent.firewall(node, |firewall| {
         let applied = firewall.applied().filter(|_| !firewall.earlier);
-        (applied, firewall.ssh())
+        let waits = firewall.under_way.is_some();
+        (applied, firewall.ssh(), firewall.says(), waits)
     });
     let mut report: NodeState = serde_json::from_value(json!({
         "node": node, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
@@ -205,7 +264,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         detected_mode: Some(PolicyMode::Enforce),
         transport_ports: Some(state.firewall_ports.transport()),
         in_sync: Some(true),
-        unconfirmed: None,
+        unconfirmed: waits.then_some(Unconfirmed::Waiting),
         emergency_open: None,
         unsettled: Default::default(),
         revoking: false,
@@ -213,6 +272,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         wireguard_listen_port: None,
         applied,
         ssh_ports: Some(ssh_ports),
+        access,
     });
     report
 }

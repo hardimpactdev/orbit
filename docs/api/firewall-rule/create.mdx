@@ -67,5 +67,7 @@ A failed Operation's `error` starts with its code:
 | `firewall_rule.apply_failed`, `firewall_rule.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall_rule.read_failed`, `firewall_rule.store_failed` | The node could not read its table or save its snapshot. |
 | `firewall_rule.revision_conflict` | The node holds a firewall this Hub never sent it, for example after the Hub was restored from a backup. Run [`node:converge`](/api/node/converge) to replace it with the Hub's rules. |
+| `firewall_rule.change_unfinished` | The node has yet to say how an earlier change of its firewall ended. Its next report settles that. |
+| `firewall_rule.access_unknown` | Nobody knows whether the node has strict access, so the Hub sends it nothing. Update its agent. |
 | `operation.interrupted` | The Hub restarted and the node does not hold the rule. |
 | `firewall_rule.agent_failed` | The agent did not answer, or answered without a code. |

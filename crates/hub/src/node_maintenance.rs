@@ -325,6 +325,7 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
         desired.firewall = node.firewall.wanted;
         desired.firewall_stale = node.firewall.stale;
         desired.firewall_conflict = node.firewall.conflict;
+        desired.firewall_switching = node.firewall.switching();
     }
     let items = converge::items(
         &desired,

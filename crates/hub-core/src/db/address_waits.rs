@@ -11,19 +11,39 @@ use orbit_proto::firewall::Applied;
 
 use super::{Result, sql};
 
+/// A node that admits its peers by address, or will once it confirms the strict snapshot of a running switch
+/// ([`super::firewall::Switch`]).
+macro_rules! strict {
+    () => {
+        "(firewall_access = 'strict' OR json_extract(firewall_switch, '$.access') = 'strict')"
+    };
+}
+
+/// Drops every wait of `node`, which no longer admits anybody by address.
+pub(super) async fn forget(node: &str) -> Result<()> {
+    sql("DELETE FROM wireguard_address_waits WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
+        .bind(node)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// Records, in the transaction that takes `address` from its node, every strict node that may still admit it.
 /// `former` is that node while it stays: it can take the address back at once.
 pub(super) async fn freed(address: &str, former: Option<&str>) -> Result<()> {
-    sql(
+    sql(concat!(
         "INSERT INTO wireguard_address_waits (address, node, revision, former_node)
          SELECT ?1, id,
                 CASE WHEN json_extract(firewall_sources, '$.revision') = firewall_revision
                           AND NOT EXISTS (SELECT 1 FROM json_each(firewall_sources, '$.addresses') WHERE value = ?1)
+                          AND NOT EXISTS (SELECT 1 FROM json_each(firewall_switch, '$.candidate.sources') WHERE value = ?1)
                      THEN firewall_revision END,
                 (SELECT id FROM nodes WHERE name = ?2)
-         FROM nodes WHERE firewall_access = 'strict' AND name IS NOT ?2
-         ON CONFLICT (address, node) DO UPDATE SET revision = excluded.revision, former_node = excluded.former_node",
-    )?
+         FROM nodes WHERE ",
+        strict!(),
+        " AND name IS NOT ?2
+         ON CONFLICT (address, node) DO UPDATE SET revision = excluded.revision, former_node = excluded.former_node"
+    ))?
     .bind(address)
     .bind(former)
     .statement()
@@ -101,14 +121,17 @@ pub async fn confirmed(node: &str, applied: Applied) -> Result<()> {
 /// The strict nodes that may still admit `address`, by name, when it goes to `node`: those that wait, and those whose last
 /// snapshot names it. For an address that no other node has. A node that has it, or had it, may.
 pub async fn waiting(address: &str, node: &str) -> Result<Vec<String>> {
-    sql(
+    sql(concat!(
         "SELECT n.name FROM nodes n LEFT JOIN wireguard_address_waits w ON w.node = n.id AND w.address = ?1
-         WHERE n.firewall_access = 'strict' AND w.former_node IS NOT coalesce((SELECT id FROM nodes WHERE name = ?2), '')
+         WHERE ",
+        strict!(),
+        " AND w.former_node IS NOT coalesce((SELECT id FROM nodes WHERE name = ?2), '')
            AND (w.address IS NOT NULL
-                OR EXISTS (SELECT 1 FROM json_each(n.firewall_sources, '$.addresses') WHERE value = ?1))
+                OR EXISTS (SELECT 1 FROM json_each(n.firewall_sources, '$.addresses') WHERE value = ?1)
+                OR EXISTS (SELECT 1 FROM json_each(n.firewall_switch, '$.candidate.sources') WHERE value = ?1))
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?2 AND wireguard_ip = ?1)
-         ORDER BY n.name",
-    )?
+         ORDER BY n.name"
+    ))?
     .bind(address)
     .bind(node)
     .select()

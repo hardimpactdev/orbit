@@ -321,6 +321,8 @@ pub struct Records {
     /// The nodes whose changed addresses their Cluster has not converged on yet.
     unfinished_addresses: BTreeSet<String>,
     unresolved: Vec<UnresolvedListener>,
+    /// The nodes with strict access, and those that are about to get it ([`db::firewall::guarded`]).
+    guarded: BTreeSet<String>,
     conn_servers: BTreeSet<String>,
     /// The node whose broker the fleet still dials while a `nats` relocation has yet to finish its handoff.
     former_broker: Option<String>,
@@ -538,6 +540,7 @@ impl Records {
             served,
             listener_uses: db::websockets::listener_uses().await?,
             unresolved: db::websockets::unresolved_listeners().await?,
+            guarded: db::firewall::guarded().await?,
             conn_servers: db::conn::list_node_env_summaries()
                 .await?
                 .into_iter()
@@ -573,10 +576,23 @@ impl Records {
     /// put in place, as its snapshot would carry it. Nothing is stored. None when the node is not on record.
     #[must_use]
     pub fn derive_strict(&self, name: &str) -> Option<Derived> {
-        let mut records = self.clone();
-        let mut nodes = records.fleet.nodes.iter_mut();
-        nodes.find(|node| node.name == name)?.firewall.access = Access::Strict;
+        let records = self.with_access(name, Access::Strict);
         records.node(name).map(|node| records.derive(node))
+    }
+
+    /// These records with `access` for the node `name` in place of the one on record.
+    pub(super) fn with_access(&self, name: &str, access: Access) -> Self {
+        let mut records = self.clone();
+        let nodes = records.fleet.nodes.iter_mut();
+        for node in nodes.filter(|node| node.name == name) {
+            node.firewall.access = access;
+        }
+        records
+    }
+
+    /// Whether an Operation has to wait until the node `name` admits a new path: it has strict access, or a switch gives it that.
+    pub(super) fn guards(&self, name: &str) -> bool {
+        self.guarded.contains(name)
     }
 
     /// What `node` offers now.

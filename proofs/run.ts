@@ -252,6 +252,7 @@ export const catalog: Record<Topology, Proof[]> = {
       seconds: 115,
     },
     { test: "firewall/audit", chart: "firewall/audit", seconds: 40 },
+    { test: "firewall/access", chart: "node/firewall-access-set", covers: ["node/firewall-access-show"], seconds: 180 },
     {
       test: "websocket/lifecycle",
       chart: "websocket/app-create",

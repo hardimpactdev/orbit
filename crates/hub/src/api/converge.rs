@@ -736,6 +736,7 @@ mod tests {
                     boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                     wireguard_listen_port: None,
                     applied: None,
+                    access: None,
                 }),
                 reserved: BTreeMap::new(),
             },
@@ -1513,6 +1514,63 @@ mod tests {
         assert_eq!(applied().revision, 10);
         let record = db::get_node("n1").await.unwrap().unwrap();
         assert_eq!(record.firewall.wanted, Some(applied()));
+    }
+
+    /// The Hub is restored from a backup from before the node got strict access, with the node's report from then still at hand. The
+    /// converge that an operator starts replaces the older policy, and never the access.
+    #[laravel::test(app = with_converge_agent)]
+    async fn an_operators_converge_after_a_restore_never_puts_a_strict_node_on_legacy(
+        app: Application,
+    ) {
+        use orbit_hub_core::firewall::{fake, snapshot};
+        use orbit_proto::firewall::exposure::Access;
+        let state = state(&app).await;
+        orbit_hub_core::testing::record_serving().await;
+        node("n1", &[]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        agent.keep_firewall("n1", fake::Node::default());
+        fake::announce_switchable(&state, "n1");
+        snapshot::deliver(&state, "n1").await.unwrap();
+        state
+            .node_states
+            .record(fake::report(&state, "n1"), Utc::now());
+        // The node went on to strict access under a Hub that these records do not know.
+        let strict = agent.firewall("n1", |firewall| {
+            let held = firewall.held.as_mut().unwrap();
+            held.revision += 1;
+            held.access = Some(Access::Strict);
+            held.applied()
+        });
+        for full in [false, true] {
+            let (_, body) = post(
+                &state,
+                "/api/v1/nodes/n1/converge",
+                Some(json!({"full": full})),
+            )
+            .await;
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            let held = agent.firewall("n1", |firewall| firewall.held.clone().unwrap());
+            assert_eq!(held.access, Some(Access::Strict));
+            assert!(held.revision > strict.revision);
+            let record = db::get_node("n1").await.unwrap().unwrap().firewall;
+            assert_eq!((record.access, record.conflict), (Access::Strict, false));
+        }
+        let snapshots = agent.runs().into_iter().filter_map(|run| {
+            let sent = [&run.params["snapshot"], &run.params["firewall_snapshot"]];
+            sent.into_iter().find(|sent| sent.is_object()).cloned()
+        });
+        // The first one is from before the node was strict.
+        let accesses: Vec<_> = snapshots.map(|sent| sent["access"].clone()).collect();
+        assert_eq!(accesses[0], "legacy");
+        assert!(accesses.len() > 1);
+        assert!(accesses[1..].iter().all(|access| access == "strict"));
     }
 
     #[laravel::test(app = with_converge_agent)]

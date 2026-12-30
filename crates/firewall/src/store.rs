@@ -256,6 +256,8 @@ impl<N: Netfilter> Firewall<N> {
     /// `rules` are the recorded rules, `live` the table's input rules read back from their expressions, `in_sync` whether
     /// the table is the one the rules render as, and `applied` the snapshot the rules come from.
     ///
+    /// The access, and how far a change of it is, are the caller's to say.
+    ///
     /// # Errors
     ///
     /// `firewall.read_failed`.
@@ -275,6 +277,9 @@ impl<N: Netfilter> Firewall<N> {
             live: described,
             applied,
             ssh_ports: Some(self.policy.ssh_ports.iter().copied().collect()),
+            access: None,
+            progress: None,
+            reverted: None,
         })
     }
 

@@ -12,6 +12,8 @@ use crate::firewall::fake::{self, Node, announce};
 use crate::operations::kinds::firewall::{ALLOW, REMOVE};
 use crate::presence;
 
+mod switching;
+
 fn app() -> Application {
     crate::testing::testing_with(|state| {
         let agent = Agent::new(|_, _| Ok(json!({})));
@@ -1138,7 +1140,10 @@ async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Applicat
     };
     let common = ["cluster_lan", "revision", "rules", "transport_ports"];
     let announces = |strict: bool| {
-        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        let mut capabilities = vec![
+            FIREWALL_SNAPSHOT_CAPABILITY.to_owned(),
+            FIREWALL_ACCESS_CAPABILITY.to_owned(),
+        ];
         capabilities.extend(strict.then(|| FIREWALL_STRICT_CAPABILITY.to_owned()));
         let known = orbit_proto::state::KnownRoles {
             capabilities,
@@ -1200,7 +1205,10 @@ async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Applicat
 async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Application) {
     let state = &*crate::testing::state(&app).await;
     let announces = |name: &str, grants: bool| {
-        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        let mut capabilities = vec![
+            FIREWALL_SNAPSHOT_CAPABILITY.to_owned(),
+            FIREWALL_ACCESS_CAPABILITY.to_owned(),
+        ];
         capabilities.extend(grants.then(|| FIREWALL_GRANTS_CAPABILITY.to_owned()));
         let known = orbit_proto::state::KnownRoles {
             capabilities,
@@ -1304,6 +1312,7 @@ async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
         capabilities: vec![
             FIREWALL_SNAPSHOT_CAPABILITY.into(),
             FIREWALL_GRANTS_CAPABILITY.into(),
+            FIREWALL_ACCESS_CAPABILITY.into(),
         ],
         ..Default::default()
     };

@@ -36,8 +36,8 @@ use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::ActionError;
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
-    Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
-    SNAPSHOT_PARAM, Snapshot, TransportPorts, Unconfirmed,
+    Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Progress,
+    Report, Reverted, SNAPSHOT_PARAM, Snapshot, TransportPorts, Unconfirmed,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -165,6 +165,14 @@ impl Stored {
             revision: self.revision,
             digest: self.digest()?,
         })
+    }
+
+    /// The access this content gives the node.
+    fn access(&self) -> Access {
+        match self.strict {
+            Some(_) => Access::Strict,
+            None => Access::Legacy,
+        }
     }
 
     fn digest(&self) -> Option<Digest> {
@@ -462,6 +470,10 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
         }
     }
 }
+
+/// How long [`HostFirewall::list`] waits for its turn. Another reader is done by then, and a change that waits for the Hub can take
+/// much longer: the Hub asks again.
+const READ_TURN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Marker type for read-only firewall planning; never implements [`Netfilter`].
 #[derive(Clone, Copy)]
@@ -1266,16 +1278,33 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             revoking: self.is_revoking(),
             ssh_ports: Some(firewall.policy.ssh_ports.iter().copied().collect()),
             boot: (mode == PolicyMode::Enforce).then(|| self.boot_unit()),
+            access: self.candidates()?.access(&stored),
         }))
     }
 
     /// The node's rules, its table and its snapshot. It answers before the external firewall could be checked too, with
     /// the coexistence table such a node runs: the Hub needs the rules to build the first snapshot.
+    ///
+    /// It takes a turn, so that no change is under way while it reads, and what it says about the snapshot and the access fits
+    /// together. When another change has the turn, it reads all the same and says so: the Hub asks again.
     fn list(&self) -> Result<Report, String> {
+        let turn = match self.turn(READ_TURN) {
+            Err(error) if error.starts_with("firewall.busy") => None,
+            turn => Some(turn?),
+        };
         let stored = self.held()?;
-        self.confirmed_firewall(&stored)
-            .list(self.applied(&stored)?)
-            .map_err(|error| error.to_string())
+        let candidates = self.candidates()?;
+        let mut report = self
+            .confirmed_firewall(&stored)
+            .list(candidates.applied(&stored))
+            .map_err(|error| error.to_string())?;
+        report.access = candidates.access(&stored);
+        report.reverted = candidates.undone().cloned();
+        report.progress = Some(match turn {
+            Some(_) => candidates.progress(),
+            None => Progress::Busy,
+        });
+        Ok(report)
     }
 
     fn set_lan_database(

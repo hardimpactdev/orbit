@@ -21,6 +21,17 @@ pub enum Access {
     Strict,
 }
 
+impl Access {
+    /// The access's name on the wire and in the Hub's records.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 /// Where traffic comes in. An interface can be in two zones, or in none: strict opens nothing on that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

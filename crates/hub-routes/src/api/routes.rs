@@ -28,7 +28,7 @@ use chrono::Utc;
 use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
 use orbit_hub_core::firewall::paths;
-use orbit_proto::{action, firewall::exposure::Access};
+use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1921,8 +1921,8 @@ async fn hold_member(
     state: &AppState,
     route: &Route,
 ) -> Result<Option<crate::locks::Claim>, JobError> {
-    let node = db::get_node(&route.node).await.map_err(db_err)?;
-    let strict = node.is_some_and(|node| node.firewall.access == Access::Strict);
+    let guarded = db::firewall::guarded().await.map_err(db_err)?;
+    let strict = guarded.contains(&route.node);
     if route.publication != "private" || !strict {
         return Ok(None);
     }

@@ -318,4 +318,6 @@ pub mod firewall {
     pub const ALLOW: &str = "firewall.allow";
     pub const DENY: &str = "firewall.deny";
     pub const REMOVE: &str = "firewall.remove";
+    /// `node:firewall-access:set`: gives the node the `access` in its input. It takes the same queue as the rule changes.
+    pub const ACCESS: &str = "firewall.access";
 }

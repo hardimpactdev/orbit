@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use orbit_proto::action;
-use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use serde_json::json;
 use tokio::sync::Notify;
 

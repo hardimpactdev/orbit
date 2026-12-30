@@ -50,7 +50,7 @@ pub struct Numbered {
     /// The node's addresses that `wanted` named for its peers, none of them while no peer could reach it. Its digest leaves
     /// them out ([`orbit_proto::firewall::Snapshot::digest`]). None while its agent takes none.
     pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
-    /// The access the Hub gives the node.
+    /// The access that the node confirmed last. Every snapshot carries it but the one of a [`Switch`].
     pub access: Access,
     /// The [`Snapshot::strict_digest`] of `wanted`. None while the node's agent takes no exposures.
     pub exposures: Option<Digest>,
@@ -60,10 +60,28 @@ pub struct Numbered {
     pub ahead: Option<Ahead>,
     /// The WireGuard addresses in the source sets of `wanted`. None while the node's agent takes no exposures.
     pub sources: Option<BTreeSet<IpAddr>>,
+    /// The change of the access that was sent, or is about to be, until the node's own report settles it.
+    pub switch: Option<Switch>,
+    /// The highest revision that a [`Switch`] ever took. No later number is as low, also when the node put that one back.
+    pub reserved: u64,
 }
 
-/// The number that a node got after the backup this database was restored from (`hub_release::backup`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A snapshot with another access than the confirmed one, saved before its order. It is no number of the node yet: `wanted` stays
+/// what it was, so nothing else ever sends its access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switch {
+    /// The Operation that carries it out.
+    pub operation: Uuid,
+    pub access: Access,
+    pub candidate: Ahead,
+    /// The Hub gave it up, and confirms it no more. Only whether it confirmed it before is left to find out.
+    #[serde(default)]
+    pub retired: bool,
+}
+
+/// A number beside the one of the node's row, with everything the row keeps of one: what a node got after the backup this
+/// database was restored from (`hub_release::backup`), or the candidate of a [`Switch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ahead {
     #[serde(flatten)]
     pub applied: Applied,
@@ -102,6 +120,15 @@ impl std::fmt::Display for Recorded {
         self.strict
             .iter()
             .try_for_each(|strict| write!(f, " {strict}"))
+    }
+}
+
+impl Serialize for Recorded {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -149,22 +176,164 @@ pub(super) fn access(name: &str) -> Result<Access> {
     }
 }
 
-/// Gives `node` another access. No route does yet.
-#[cfg(any(test, feature = "test-fixtures"))]
+/// Records the access that `node` itself said the Hub confirmed. Nothing else changes it: a [`Switch`] keeps its own apart
+/// until the node says so.
 pub async fn set_access(node: &str, access: Access) -> Result<()> {
-    let name = match access {
-        Access::Legacy => "legacy",
-        Access::Strict => "strict",
-    };
-    sql("UPDATE nodes SET firewall_access = ?2 WHERE name = ?1")?
+    super::transaction(async |_| {
+        let changed =
+            sql("UPDATE nodes SET firewall_access = ?2 WHERE name = ?1 AND firewall_access <> ?2")?
+                .bind(node)
+                .bind(access.as_str())
+                .update()
+                .await?;
+        if changed > 0 {
+            super::realtime::updated(super::realtime::Record::Node(node)).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Reserves the candidate of `switch` for its running Operation, before anything of it is sent: from here on the Hub confirms it to
+/// `node`, and no other number is as low. Answers whether it did: not when the Operation ended meanwhile, nor when the row is no
+/// longer as it was `read`.
+pub async fn reserve(node: &str, read: &Numbered, switch: &Switch) -> Result<bool> {
+    let revision = revision_of(switch.candidate.applied)?;
+    let saved = text(switch)?;
+    super::transaction(async |_| {
+        let now = super::get_node(node).await?;
+        if now.is_none_or(|now| now.firewall != *read) {
+            return Ok(false);
+        }
+        let reserved = sql(
+            "UPDATE nodes SET firewall_switch = ?2, firewall_reserved = max(firewall_reserved, ?3)
+             WHERE name = ?1 AND EXISTS (SELECT 1 FROM operations WHERE id = ?4 AND node = nodes.id AND status = 'running')",
+        )?
         .bind(node)
-        .bind(name)
-        .statement()
+        .bind(&saved)
+        .bind(revision)
+        .bind(switch.operation.to_string())
+        .update()
         .await?;
+        Ok(reserved > 0)
+    })
+    .await
+}
+
+/// Confirms the candidate of the saved switch no more. The node can have the answer already, so its next word still decides.
+pub async fn retire(node: &str, switch: &Switch) -> Result<()> {
+    sql(
+        "UPDATE nodes SET firewall_switch = json_set(firewall_switch, '$.retired', json('true'))
+         WHERE name = ?1 AND json_extract(firewall_switch, '$.operation') = ?2",
+    )?
+    .bind(node)
+    .bind(switch.operation.to_string())
+    .update()
+    .await?;
     Ok(())
 }
 
+/// How a [`Switch`] ended, kept as a step of its Operation like [`Ended`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Switched {
+    /// The node confirmed this revision with the access that was asked for.
+    Confirmed { revision: u64 },
+    /// The node has the access that it confirmed before, for this reason.
+    Kept {
+        access: Access,
+        code: String,
+        reason: String,
+    },
+}
+
+/// The Operation step that ends a switch.
+const SWITCHED: &str = "firewall.switched";
+
+/// How the switch of Operation `operation` ended, once the node said so.
+pub async fn switched(operation: Uuid) -> Result<Option<Switched>> {
+    let step = super::operation_step(operation, SWITCHED).await?;
+    let read = |step: super::OperationStep| {
+        serde_json::from_value(step.result)
+            .map_err(|e| laravel::Error::msg(format!("the end of the switch does not read: {e}")))
+    };
+    step.map(read).transpose()
+}
+
+/// Ends the saved `switch` as the node said. Its candidate becomes the node's number with its access, or nothing of it stays but the
+/// reserved revision, and the node has the access it named.
+pub async fn end_switch(node: &str, switch: &Switch, ended: &Switched) -> Result<()> {
+    let step = serde_json::to_value(ended)
+        .map_err(|e| laravel::Error::msg(format!("serialize the end of the switch: {e}")))?;
+    super::transaction(async |_| {
+        sql("UPDATE nodes SET firewall_switch = NULL WHERE name = ?1")?
+            .bind(node)
+            .update()
+            .await?;
+        let access = match ended {
+            Switched::Confirmed { .. } => switch.access,
+            Switched::Kept { access, .. } => *access,
+        };
+        set_access(node, access).await?;
+        if let Switched::Confirmed { .. } = ended {
+            // A change of the LAN records since the candidate was built still counts.
+            let row = super::get_node(node).await?;
+            let stale = row.is_some_and(|row| row.firewall.stale);
+            let applied = switch.candidate.applied;
+            let beside = Beside {
+                access: Some(access),
+                ..Beside::of(&switch.candidate)
+            };
+            number(node, applied, beside, None).await?;
+            if stale {
+                sql("UPDATE nodes SET firewall_stale = 1 WHERE name = ?1")?
+                    .bind(node)
+                    .update()
+                    .await?;
+            }
+            super::address_waits::confirmed(node, applied).await?;
+        }
+        if access == Access::Legacy {
+            super::address_waits::forget(node).await?;
+        }
+        super::put_operation_step(switch.operation, SWITCHED, &step, Utc::now()).await?;
+        super::realtime::updated(super::realtime::Record::Node(node)).await
+    })
+    .await
+}
+
+/// The nodes whose firewall an Operation has to wait for before it uses a new path to them: those with strict access, and those
+/// that a running or unsettled switch gives it, from the moment it is recorded.
+pub async fn guarded() -> Result<BTreeSet<String>> {
+    sql(
+        "SELECT name FROM nodes WHERE firewall_access = 'strict' OR json_extract(firewall_switch, '$.access') = 'strict'
+             OR EXISTS (SELECT 1 FROM operations WHERE node = nodes.id AND kind = 'firewall.access'
+                 AND status IN ('queued', 'running') AND json_extract(params, '$.access') = 'strict')",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+fn revision_of(applied: Applied) -> Result<i64> {
+    i64::try_from(applied.revision)
+        .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))
+}
+
+fn text(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value)
+        .map_err(|e| laravel::Error::msg(format!("serialize the firewall record: {e}")))
+}
+
 impl Numbered {
+    /// The snapshot of the open [`Switch`].
+    #[must_use]
+    pub fn switching(&self) -> Option<Applied> {
+        self.switch.as_ref().map(|switch| switch.candidate.applied)
+    }
+
     /// Whether `wanted` is the number of this `content`.
     #[must_use]
     pub fn names(&self, content: &Snapshot) -> bool {
@@ -468,6 +637,22 @@ pub struct Beside<'a> {
     pub recorded: Option<Recorded>,
     /// The WireGuard addresses in its source sets. None while the node's agent takes no exposures.
     pub sources: Option<BTreeSet<IpAddr>>,
+    /// The access it gives. None when nobody said.
+    pub access: Option<Access>,
+}
+
+impl<'a> Beside<'a> {
+    /// What lies beside the digest of `given`.
+    #[must_use]
+    pub fn of(given: &'a Ahead) -> Self {
+        Self {
+            peer_addresses: given.peer_addresses.as_ref(),
+            exposures: given.exposures,
+            recorded: Some(given.recorded),
+            sources: given.sources.clone(),
+            access: None,
+        }
+    }
 }
 
 /// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
@@ -502,31 +687,27 @@ pub async fn number(
         exposures,
         recorded,
         sources,
+        access,
     } = beside;
     let sources = sources
         .map(|addresses| {
-            serde_json::to_string(&Sources {
+            text(&Sources {
                 revision: wanted.revision,
                 addresses,
             })
         })
-        .transpose()
-        .map_err(|e| laravel::Error::msg(format!("serialize the firewall sources: {e}")))?;
-    let revision = i64::try_from(wanted.revision)
-        .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
-    let change = change
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
-    let addresses = peer_addresses
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| laravel::Error::msg(format!("serialize the peer addresses: {e}")))?;
+        .transpose()?;
+    let revision = revision_of(wanted)?;
+    let change = change.map(text).transpose()?;
+    let addresses = peer_addresses.map(text).transpose()?;
     super::transaction(async |_| {
-        // The same number comes again with the same content only.
+        // The same number comes again with the same content only. One that an earlier release gave has no access on record: it is a
+        // legacy one when it holds nothing but what every node uses.
         sql(
-            "INSERT INTO firewall_revisions (node, revision, digest)
-             SELECT id, firewall_revision, firewall_digest FROM nodes WHERE name = ?1 AND firewall_digest IS NOT NULL
+            "INSERT INTO firewall_revisions (node, revision, digest, access)
+             SELECT id, firewall_revision, firewall_digest,
+                    CASE WHEN firewall_recorded GLOB firewall_revision || ' ' || firewall_digest || '*' THEN 'legacy' END
+             FROM nodes WHERE name = ?1 AND firewall_digest IS NOT NULL
              ON CONFLICT (node, revision) DO NOTHING",
         )?
         .bind(node)
@@ -537,6 +718,16 @@ pub async fn number(
             .bind(revision.saturating_sub(FORMER_REVISIONS))
             .delete()
             .await?;
+        sql(
+            "INSERT INTO firewall_revisions (node, revision, digest, access) SELECT id, ?2, ?3, ?4 FROM nodes WHERE name = ?1
+             ON CONFLICT (node, revision) DO UPDATE SET access = excluded.access WHERE digest = excluded.digest",
+        )?
+        .bind(node)
+        .bind(revision)
+        .bind(wanted.digest.to_string())
+        .bind(access.map(Access::as_str))
+        .statement()
+        .await?;
         // What the last snapshot names and nobody has, before this one takes its place.
         super::address_waits::unowned(node).await?;
         sql(
@@ -561,7 +752,25 @@ pub async fn number(
     .await
 }
 
-/// Whether the Hub gave out the snapshot `applied` to the enrolled `node`, now or before.
+/// Whether the Hub gave out the snapshot `applied` to `node` as one with legacy access, by its own records.
+pub async fn issued_legacy(node: &str, applied: Applied) -> Result<bool> {
+    let Ok(revision) = i64::try_from(applied.revision) else {
+        return Ok(false);
+    };
+    Ok(sql(
+        "SELECT 1 FROM firewall_revisions WHERE node = (SELECT id FROM nodes WHERE name = ?1)
+             AND revision = ?2 AND digest = ?3 AND access = 'legacy'",
+    )?
+    .bind(node)
+    .bind(revision)
+    .bind(applied.digest.to_string())
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether the Hub gave out the snapshot `applied` to the enrolled `node`, now or before, or is about to as the candidate of a
+/// switch it did not give up.
 pub async fn issued(node: &str, applied: Applied) -> Result<bool> {
     let Ok(revision) = i64::try_from(applied.revision) else {
         return Ok(false);
@@ -569,6 +778,9 @@ pub async fn issued(node: &str, applied: Applied) -> Result<bool> {
     Ok(sql(
         "SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL
          AND ((firewall_revision = ?2 AND firewall_digest = ?3)
+             OR (json_extract(firewall_switch, '$.candidate.revision') = ?2
+                 AND json_extract(firewall_switch, '$.candidate.digest') = ?3
+                 AND NOT coalesce(json_extract(firewall_switch, '$.retired'), 0))
              OR EXISTS (SELECT 1 FROM firewall_revisions WHERE node = nodes.id AND revision = ?2 AND digest = ?3))",
     )?
     .bind(node)
@@ -715,11 +927,12 @@ pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
         .collect()
 }
 
-/// Whether a firewall Operation (`firewall.allow`, `firewall.deny`, `firewall.remove`) still runs on `node`.
+/// Whether a firewall Operation still runs on `node`: a rule change (`firewall.allow`, `firewall.deny`, `firewall.remove`) or a
+/// switch of its access (`firewall.access`).
 pub async fn change_running(node: &str) -> Result<bool> {
     Ok(sql(
         "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
-         AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove') LIMIT 1",
+         AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove', 'firewall.access') LIMIT 1",
     )?
     .bind(node)
     .scalar::<i64>()

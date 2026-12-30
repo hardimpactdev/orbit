@@ -2054,6 +2054,7 @@ pub(super) mod tests {
                     boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                     wireguard_listen_port: None,
                     applied: None,
+                    access: None,
                 }),
                 reserved: BTreeMap::new(),
             },

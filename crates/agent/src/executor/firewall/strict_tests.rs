@@ -526,3 +526,97 @@ fn an_added_allow_is_judged_by_the_access_its_own_snapshot_brings() {
     let table = kernel.ruleset();
     assert!(holds(&table, "orbit:rule-9") && !holds(&table, "floor:role-https"));
 }
+
+/// What `firewall.list` says of the snapshot and the access, how far the change is, and which snapshot was put back.
+fn told(
+    host: &HostFirewall<'_, &TestKernel>,
+) -> (Option<u64>, Option<Access>, Option<Progress>, Option<u64>) {
+    let report = host.list().unwrap();
+    let state = host.observe(enforce).unwrap().unwrap();
+    assert_eq!(
+        (report.applied, report.access),
+        (state.applied, state.access)
+    );
+    if let Some(reverted) = &report.reverted {
+        assert!(reverted.error.starts_with("firewall.unconfirmed"));
+    }
+    (
+        report.applied.map(|applied| applied.revision),
+        report.access,
+        report.progress,
+        report.reverted.map(|reverted| reverted.applied.revision),
+    )
+}
+
+/// The Hub settles a switch from this answer alone, so it never names a table that waits, and says when it could still change.
+#[test]
+fn a_list_names_the_confirmed_access_while_a_switch_waits_and_what_was_put_back_after_it() {
+    use Access::{Legacy, Strict};
+    use Progress::{Busy, Settled, Waiting};
+    for (from, to) in [(Legacy, Strict), (Strict, Legacy)] {
+        for ends in ["confirmed", "reverted", "killed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(&dir);
+            let (ask, asked) = std::sync::mpsc::channel();
+            let (answer, answers) = std::sync::mpsc::channel::<()>();
+            let answers = std::sync::Mutex::new(answers);
+            let kernel = TestKernel::confirmed_by(move |applied| {
+                if applied.revision != 2 {
+                    return Ok(());
+                }
+                ask.send(()).unwrap();
+                answers.lock().unwrap().recv().unwrap();
+                assert_ne!(ends, "killed", "the agent is killed");
+                (ends == "confirmed")
+                    .then_some(())
+                    .ok_or_else(|| "no answer".into())
+            });
+            let host = node(&kernel, &settings, &["ingress"]);
+            assert_eq!(told(&host), (None, Some(Legacy), Some(Settled), None));
+            host.apply_snapshot(&only(with_access(1, from))).unwrap();
+            let before = (Some(1), Some(from));
+            assert_eq!(told(&host), (before.0, before.1, Some(Settled), None));
+
+            let sent = only(with_access(2, to));
+            let ended = std::thread::scope(|scope| {
+                let change = scope.spawn(|| {
+                    let mut host = kernel.host(&settings);
+                    host.zones = one_card;
+                    host.apply_snapshot(&sent)
+                });
+                asked.recv().unwrap();
+                // Each read ends by itself, and none of them holds up the answer.
+                for _ in 0..2 {
+                    assert_eq!(told(&host), (before.0, before.1, Some(Busy), None));
+                }
+                answer.send(()).unwrap();
+                change.join()
+            });
+            if ends == "killed" {
+                assert!(ended.is_err());
+                assert_eq!(told(&host), (before.0, before.1, Some(Waiting), None));
+                host.restore(|| panic!("the mode is known")).unwrap();
+            } else {
+                assert_eq!(ended.unwrap().is_ok(), ends == "confirmed");
+            }
+            let after = if ends == "confirmed" {
+                (Some(2), Some(to), Some(Settled), None)
+            } else {
+                (before.0, before.1, Some(Settled), Some(2))
+            };
+            assert_eq!(told(&host), after, "{from:?} {ends}");
+            // It outlives a reboot, and the next snapshot that is loaded ends it.
+            kernel.reboot();
+            host.restore(|| panic!("the mode is known")).unwrap();
+            assert_eq!(told(&host), after, "{from:?} {ends}");
+            assert_eq!(
+                holds(&kernel.ruleset(), "floor:wireguard-if"),
+                after.1 == Some(Legacy)
+            );
+            let mut next = with_access(3, after.1.unwrap());
+            next.cluster_lan.clear();
+            host.apply_snapshot(&only(next)).unwrap();
+            assert_eq!(told(&host), (Some(3), after.1, Some(Settled), None));
+        }
+    }
+}

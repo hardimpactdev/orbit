@@ -1131,6 +1131,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         firewall: None,
         firewall_stale: false,
         firewall_conflict: false,
+        firewall_switching: None,
         agent_roles: Default::default(),
     };
     let mut observed = orbit_proto::state::NodeState {
@@ -1633,6 +1634,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         firewall: None,
         firewall_stale: false,
         firewall_conflict: false,
+        firewall_switching: None,
         agent_roles: Default::default(),
     };
     let observed = orbit_proto::state::NodeState {

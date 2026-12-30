@@ -52,6 +52,10 @@ pub(super) struct Candidates {
     /// The confirmed policy is being saved, in more than one file. `rules.json` comes last and alone counts until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) keeping: bool,
+    /// The last snapshot whose table was loaded and put back, until another one is loaded. The Hub learns from it how a change
+    /// ended whose answer it lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undone: Option<Reverted>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +64,9 @@ struct Waiting {
     mode: PolicyMode,
     /// Its identity: a crash after it was saved leaves the confirmed table on record as one that waits.
     table: Option<String>,
+    /// The snapshot it comes from. None in what an earlier agent recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<Applied>,
     /// What counts as put back once it is.
     tried: Facts,
 }
@@ -68,9 +75,60 @@ struct Waiting {
 struct Cleaning {
     /// The last snapshot whose rules `ufw` held alone.
     former: Option<Applied>,
+    /// Its access. None in what an earlier agent recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<Access>,
 }
 
 impl Candidates {
+    /// How far the last change is, for a reader that has the turn.
+    pub(super) fn progress(&self) -> Progress {
+        match self {
+            Self {
+                waiting: Some(_), ..
+            } => Progress::Waiting,
+            Self {
+                cleaning: Some(_), ..
+            } => Progress::Cleaning,
+            _ => Progress::Settled,
+        }
+    }
+
+    /// The snapshot that the node applied last, which it `held` since: the former one while `ufw` holds rules that the newer
+    /// one takes away.
+    pub(super) fn applied(&self, held: &Stored) -> Option<Applied> {
+        match &self.cleaning {
+            Some(cleaning) => cleaning.former,
+            None => held.applied(),
+        }
+    }
+
+    /// The access of [`Self::applied`]. None when nobody recorded it.
+    pub(super) fn access(&self, held: &Stored) -> Option<Access> {
+        match &self.cleaning {
+            Some(cleaning) => cleaning.access,
+            None => Some(held.access()),
+        }
+    }
+
+    /// Records that the snapshot `applied` was put back for `error`. A change of the node's facts alone tried no other one than
+    /// the node `held`.
+    fn took_back(
+        &mut self,
+        applied: Option<Applied>,
+        held: &Stored,
+        error: impl FnOnce() -> String,
+    ) {
+        if let Some(applied) = applied.filter(|applied| held.applied() != Some(*applied)) {
+            let error = error();
+            self.undone = Some(Reverted { applied, error });
+        }
+    }
+
+    pub(super) fn undone(&self) -> Option<&Reverted> {
+        self.undone.as_ref()
+    }
+
     /// What of the `node` was put back and is still so, in place of the `confirmed` facts.
     fn put_back(&self, node: &Facts, confirmed: &Facts) -> Facts {
         match &self.reverted {
@@ -179,10 +237,7 @@ impl<N: Copy> HostFirewall<'_, N> {
 
     /// The snapshot the node says it applied: that of the confirmed policy once `ufw` holds no rule it takes away.
     pub(super) fn applied(&self, held: &Stored) -> Result<Option<Applied>, String> {
-        Ok(match self.candidates()?.cleaning {
-            Some(cleaning) => cleaning.former,
-            None => held.applied(),
-        })
+        Ok(self.candidates()?.applied(held))
     }
 
     /// Whether a fact that was put back changed since, so that it has to be forgotten.
@@ -232,13 +287,18 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             self.hold(&held)?;
         }
         if let Some(waiting) = self.candidates()?.waiting {
-            if waiting.table != held.table() {
+            let undone = waiting.table != held.table();
+            if undone {
                 tracing::warn!("a firewall change was cut off before the Hub confirmed it");
                 self.put_back(&held, waiting.mode, None)?;
             }
+            let applied = waiting.applied.filter(|_| undone);
             self.record(|candidates| {
                 candidates.waiting = None;
                 candidates.reverted = Some(waiting.tried);
+                candidates.took_back(applied, &held, || {
+                    unconfirmed("the change was cut off before the Hub confirmed it")
+                });
             })?;
         }
         Ok(held)
@@ -322,6 +382,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         self.record(|candidates| {
             candidates.cleaning.get_or_insert(Cleaning {
                 former: former.applied(),
+                access: Some(former.access()),
             });
         })
     }
@@ -471,8 +532,10 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             candidates.waiting = Some(Waiting {
                 mode: next.mode.unwrap_or_default(),
                 table: next.table(),
+                applied: Some(applied),
                 tried: tried.clone(),
             });
+            candidates.undone = None;
         })?;
         let until = Instant::now() + self.limit;
         let tried_out = self.load_kernel(next).and_then(|changed| {
@@ -498,6 +561,9 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         let recorded = self.record(|candidates| {
             if settled {
                 candidates.waiting = None;
+                if let Err((error, _)) = &ended {
+                    candidates.took_back(Some(applied), confirmed, || error.clone());
+                }
             }
             candidates.reverted = Some(tried);
         });

@@ -194,7 +194,7 @@ fn takes_changes(state: &AppState, n: &db::Node) -> ApiResult<()> {
 }
 
 /// 409 `operation.target_busy` while another firewall change runs on the node.
-async fn not_busy(node: &str) -> ApiResult<()> {
+pub(super) async fn not_busy(node: &str) -> ApiResult<()> {
     if fdb::change_running(node).await? {
         return Err(ApiError::conflict(
             "operation.target_busy",

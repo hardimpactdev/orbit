@@ -3855,6 +3855,7 @@ mod tests {
             boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
+            access: None,
         });
         s.seq = 5;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);

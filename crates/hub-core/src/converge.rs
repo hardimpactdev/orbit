@@ -1237,6 +1237,8 @@ pub struct Desired {
     pub firewall_stale: bool,
     /// Whether the node said it holds something this Hub never sent it, whatever its last report says.
     pub firewall_conflict: bool,
+    /// The snapshot of a running switch of the node's access. One that the node holds already is no conflict.
+    pub firewall_switching: Option<Applied>,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
     pub agent_roles: KnownRoles,
 }
@@ -1259,6 +1261,7 @@ impl Default for Desired {
             firewall: None,
             firewall_stale: false,
             firewall_conflict: false,
+            firewall_switching: None,
             agent_roles: KnownRoles::default(),
         }
     }
@@ -1537,6 +1540,7 @@ pub fn desired(
         firewall: node.firewall.wanted,
         firewall_stale: node.firewall.stale,
         firewall_conflict: node.firewall.conflict,
+        firewall_switching: node.firewall.switching(),
         agent_roles: KnownRoles::default(),
     }
 }
@@ -1746,11 +1750,35 @@ fn snapshot_drift(
     use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
 
     let wanted = desired.firewall;
-    if desired.firewall_conflict || applied.is_some_and(|held| held.conflicts_with(wanted)) {
+    let switched = applied.is_some() && applied == desired.firewall_switching;
+    let ahead = applied.is_some_and(|held| held.conflicts_with(wanted)) && !switched;
+    if desired.firewall_conflict || ahead {
         return Some(REVISION_CONFLICT);
     }
     let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;
     (!settled && (takes_snapshots || wanted.is_some())).then_some(REVISION_MISMATCH)
+}
+
+/// What keeps the firewall that `node` reported from being the one the Hub wants, as its drift names it. Empty for a node in sync.
+pub(crate) fn firewall_drift(
+    node: &db::Node,
+    reported: &FirewallState,
+    ports: TransportPorts,
+) -> Vec<String> {
+    let desired = Desired {
+        firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale,
+        firewall_conflict: node.firewall.conflict,
+        firewall_switching: node.firewall.switching(),
+        ..Desired::default()
+    };
+    let snapshot = snapshot_drift(reported.applied, &desired, true);
+    let mut drift = firewall_item(reported, Some(ports), snapshot).drift;
+    // Nobody could read the table, which the item counts as unverifiable.
+    if reported.in_sync.is_none() {
+        drift.push("firewall.table_unread".into());
+    }
+    drift
 }
 
 fn firewall_item(
@@ -2440,6 +2468,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
+            access: None,
         };
         state.firewall = Some(healthy.clone());
         assert!(plan(&desired, Some(&state), None, false).is_empty());
@@ -2481,6 +2510,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
+            access: None,
         };
         let shown = |firewall: FirewallState| {
             let item = firewall_item(&firewall, None, None);
@@ -2626,6 +2656,7 @@ mod tests {
                 boot: Some(BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied,
+                access: None,
             });
             let shown = compare_items(&desired, Some(&state), None, None, capable);
             let [item] = shown.try_into().unwrap();
@@ -2714,6 +2745,7 @@ mod tests {
                 boot: Some(BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied: None,
+                access: None,
             });
             assert_eq!(
                 plan(&desired, Some(&state), None, false).is_empty(),
@@ -3131,6 +3163,7 @@ mod tests {
             boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
+            access: None,
         });
         changed.seq = 5;
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(10)));

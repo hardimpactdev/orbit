@@ -1,0 +1,79 @@
+---
+title: "node:firewall-access:set"
+sidebarTitle: "node:firewall-access:set"
+openapi: "/openapi.json PUT /api/v1/nodes/{node}/firewall-access"
+description: "Give one node strict firewall access, or put it back on legacy access."
+---
+
+Switch one Linux node to [strict access](/architecture/firewall-access), so that it opens only what Orbit declares and your rules allow, or put it back on `legacy`. Follow [Switch a node to strict access](/guides/switch-firewall-access) for a real node: the request does not check which traffic would close or how SSH is protected.
+
+```bash
+curl -s -X PUT "$HUB/api/v1/nodes/node-a/firewall-access" -d '{"access": "strict"}'
+```
+
+The reply is a `firewall.access` Operation. It succeeds only when the node itself says that it holds the new access:
+
+```json
+{ "node": "node-a", "access": "strict", "changed": true, "revision": 18 }
+```
+
+`changed` is false when the node had this access already. Then nothing is sent.
+
+## Behavior
+
+- **Hub authority.** A grant to the node is not enough, because the switch can close the node to everyone else.
+- **One node.** No other node gets a new firewall revision. Without this request, no node changes its access.
+- **Confirmed, or put back.** The node loads the new table and has to reach the Hub with it over a new connection within 20 seconds. Otherwise it loads its former table again and the Operation fails with the reason. This works the same in both directions. It proves the way to the Hub only, not that each service can be reached.
+- **Your rules stay in force,** denies included. An allow that is broader than needed keeps its port open under strict access too.
+- **One change at a time.** A switch and a rule change on the same node wait for each other, and a request while one runs answers `409 operation.target_busy`.
+- **Changes meanwhile.** While a node is being made strict, an attachment or another Operation that needs a new path to it waits for the switch, and then until the node admits that path.
+- **A lost answer.** The Operation keeps running until the node says what it holds, also when the Hub restarts or the node is away. The Hub never sends the switch again. A cancel ends the wait, and the node's next report still settles the access.
+
+## When strict access is refused
+
+Strict access is refused before anything changes, with a code that names what to resolve. The Hub checks all of it again when the switch gets its turn.
+
+| Code | What to do |
+| --- | --- |
+| `node.offline` | Bring the node online. |
+| `firewall.agent_outdated` | Update the agent. The message names what it lacks. |
+| `firewall.ufw_active` | Nothing on this node: an active `ufw` decides there, so its access has no effect. |
+| `firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown` | Repair the [unit that loads the firewall at boot](/architecture/node-firewall#load-the-table-before-the-network-starts). |
+| `firewall.change_unfinished` | Wait for the node's next report. The answer to an earlier change was lost. |
+| `firewall.revision_conflict` | [Converge the node](/api/node/converge). It holds a firewall this Hub never sent. |
+| `firewall.not_in_sync` | Converge the node and wait until it is in sync. The message names the drift. |
+| `firewall.rules_unfinished` | Create or remove the named firewall rules again. |
+| `firewall.listener_unresolved` | [Deploy](/api/instance/deploy) each named Instance, or change its attachments. `error.details.unresolved_listeners` lists the Instance, side and node. |
+
+Going back to `legacy` needs only an online node whose agent reports its access. It also works with failed rules, an unresolved listener, a missing boot unit or a firewall this Hub never sent.
+
+<Warning>
+Legacy access admits SSH from anywhere but Docker and the Instance bridge. Before either direction, check that something else keeps public SSH closed. See [Protect SSH first](/guides/switch-firewall-access#protect-ssh-first).
+</Warning>
+
+## Flow
+
+<div className="flow-at" data-chart="node/firewall-access-set"></div>
+
+## Error codes
+
+These come beside the refusals above, which all answer `409`.
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a caller without Hub authority. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `operation.target_busy` | Another firewall Operation runs on the node. |
+| `422` | `validation.failed` | `access` is missing or neither `strict` nor `legacy`, or another field is sent. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `node.agent_required` | The node runs no agent, so Orbit keeps no firewall there. |
+| `500` | `internal` | The Hub could not read its records. |
+
+A failed Operation has one of the refusals above, or the reason why the node keeps the access it had:
+
+| Code | Meaning |
+| --- | --- |
+| `firewall.unconfirmed` | The node did not reach the Hub with the new table and loaded the former one again. |
+| `firewall.admin_set_empty`, `firewall.zone_unresolved` | The node refused the strict table: nobody could reach SSH, or it finds no interface for a zone. |
+| `firewall.busy`, `firewall.apply_failed`, `firewall.verify_failed`, `firewall.store_failed` | The node could not load or save the table. [Node firewall](/architecture/node-firewall) explains each one. |
+| `operation.interrupted` | The Hub restarted or the answer was lost, and the node does not hold the new access. |

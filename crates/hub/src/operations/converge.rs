@@ -283,7 +283,7 @@ pub async fn run_with_pin(
             node_mailpit: format!("node-mailpit-node-{i}"),
         })
         .collect();
-    let mut prepared = plans(&state, &targets, full, origin.agent_fleet).await?;
+    let mut prepared = plans(&state, &targets, full, origin).await?;
     let mut seen_singletons: HashMap<String, String> = HashMap::new();
     for (target, entry) in targets.iter().zip(&mut prepared) {
         if entry.is_err() {
@@ -612,7 +612,7 @@ async fn plans(
     state: &AppState,
     targets: &[Target],
     full: bool,
-    agent_fleet: bool,
+    origin: Origin,
 ) -> Result<Vec<Result<Prepared, JobError>>, JobError> {
     if let Some(stored) = load_step(STEP_PLAN).await? {
         let mut out = Vec::new();
@@ -625,13 +625,13 @@ async fn plans(
                         observed_at: s.observed_at,
                         agent_already_current: s.agent_already_current,
                     }),
-                    Err(_) => prepare(state, target, full, agent_fleet).await,
+                    Err(_) => prepare(state, target, full, origin).await,
                 },
             );
         }
         return Ok(out);
     }
-    let prepared = join_all(targets.iter().map(|t| prepare(state, t, full, agent_fleet))).await;
+    let prepared = join_all(targets.iter().map(|t| prepare(state, t, full, origin))).await;
     let nodes: Map<String, Value> = targets
         .iter()
         .zip(&prepared)
@@ -672,9 +672,18 @@ async fn prepare(
     state: &AppState,
     target: &Target,
     full: bool,
-    agent_fleet: bool,
+    origin: Origin,
 ) -> Result<Prepared, crate::operations::JobError> {
     let started = Instant::now();
+    let agent_fleet = origin.agent_fleet;
+    // An operator's converge can replace the node's firewall, so the plan starts from what the node says now, not from its last
+    // report. When it cannot say it, whatever carries a snapshot later asks again, and is refused.
+    if origin.operator
+        && state.presence.is_online(&target.node)
+        && let Err(error) = orbit_hub_core::firewall::snapshot::look(state, &target.node).await
+    {
+        tracing::warn!(node = %target.node, code = error.code(), %error, "the plan goes by the node's last firewall report");
+    }
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
     };
@@ -723,6 +732,7 @@ async fn prepare(
         firewall_stale: node.firewall.stale
             || !orbit_hub_core::firewall::snapshot::current(state, &node).await?,
         firewall_conflict: node.firewall.conflict,
+        firewall_switching: node.firewall.switching(),
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),

@@ -7,7 +7,7 @@ use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use orbit_proto::rpc;
 use serde_json::{Value, json};
 
-use crate::api::tests::{TestState, call, state};
+use crate::api::tests::{TestState, call, finished, state};
 use crate::db::websockets::{Binding, Side, bind, doubt_keeping};
 use crate::db::{self, firewall as fdb, held_paths};
 use crate::firewall::{exposures::Opening, fake, snapshot};
@@ -475,3 +475,289 @@ async fn macos_and_agentless_nodes_are_refused(app: Application) {
 // The grant to a node named in the path is checked by the whole Hub: see `a_firewall_preview_needs_a_grant_to_its_node`
 // in `crates/hub/src/api/resource_tests/node_access.rs`. The reasons of the exporters and the AI Router are in the tests of
 // those extensions (`crates/hub`).
+
+/// `n1` as [`fleet`] leaves it, on record with its WireGuard address and ready for a switch, and the peer `n2` beside it.
+async fn switchable(app: &Application) -> TestState {
+    let state = state(app).await;
+    orbit_hub_core::testing::record_serving().await;
+    fleet(&state).await;
+    let now = Utc::now();
+    let agent = state.bus.agent().unwrap();
+    db::insert_node("n2", "10.44.0.20", &[], now).await.unwrap();
+    for name in ["n1", "n2"] {
+        db::set_nats_key(name, &format!("synthetic-{name}"))
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+        if name == "n2" {
+            agent.keep_firewall(name, fake::Node::default());
+        }
+        fake::announce_switchable(&state, name);
+    }
+    for name in ["n1", "n2"] {
+        snapshot::deliver(&state, name).await.unwrap();
+        settled(&state, name);
+    }
+    state
+}
+
+/// The Hub gets the report that `name` sends now.
+fn settled(state: &TestState, name: &str) {
+    let report = fake::report(state, name);
+    state.node_states.record(report, Utc::now());
+}
+
+async fn put(state: &TestState, node: &str, body: Value) -> (StatusCode, Value) {
+    let path = format!("/api/v1/nodes/{node}/firewall-access");
+    call(state, Method::PUT, &path, Some(body)).await
+}
+
+/// What a refused request leaves alone: the records of the switch, every table, and what was sent.
+async fn untouched(state: &TestState) -> impl PartialEq + std::fmt::Debug + use<> {
+    let agent = state.bus.agent().unwrap();
+    let mut nodes = Vec::new();
+    for name in ["n1", "n2"] {
+        let row = db::get_node(name).await.unwrap().unwrap().firewall;
+        nodes.push((row, agent.firewall(name, |f| f.held.clone())));
+    }
+    let operations = db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'firewall.access'");
+    let operations = operations.unwrap().scalar::<i64>().await.unwrap();
+    let applies = agent
+        .runs()
+        .iter()
+        .filter(|run| run.kind == "firewall.apply")
+        .count();
+    (nodes, operations, applies)
+}
+
+fn switching() -> Application {
+    crate::app::testing_with(|state| {
+        answered_by(state, |kind, _| {
+            panic!("the node answers {kind} from the firewall it keeps")
+        });
+    })
+}
+
+#[laravel::test(app = switching)]
+async fn a_switch_is_accepted_and_ends_with_what_the_node_confirmed(app: Application) {
+    let state = switchable(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let other = agent.firewall("n2", |f| f.held.clone());
+    for (access, changed) in [("strict", true), ("strict", false), ("legacy", true)] {
+        let (status, body) = put(&state, "n1", json!({"access": access})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = &body["data"];
+        assert_eq!(
+            (&op["kind"], &op["node"]),
+            (&json!("firewall.access"), &json!("n1"))
+        );
+        assert_eq!(op["input"], json!({"access": access}));
+        let done = finished(&state, op["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let revision = agent.firewall("n1", |f| f.applied()).unwrap().revision;
+        assert_eq!(
+            done["result"],
+            json!({"node": "n1", "access": access, "changed": changed, "revision": revision})
+        );
+        settled(&state, "n1");
+        let row = db::get_node("n1").await.unwrap().unwrap().firewall;
+        assert_eq!(row.access.as_str(), access);
+        assert_eq!(agent.firewall("n1", |f| f.access()), row.access);
+    }
+    assert_eq!(agent.firewall("n2", |f| f.held.clone()), other);
+
+    // One that the node cannot confirm fails with the node's reason, and leaves everything as it was.
+    agent.firewall("n1", |f| f.reverts = true);
+    let (_, body) = put(&state, "n1", json!({"access": "strict"})).await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        (&done["status"], &done["error_code"]),
+        (&json!("failed"), &json!("firewall.unconfirmed"))
+    );
+    assert_eq!(agent.firewall("n1", |f| f.access()), Access::Legacy);
+}
+
+#[laravel::test(app = switching)]
+async fn a_switch_refuses_what_is_still_to_resolve_and_changes_nothing(app: Application) {
+    use orbit_proto::firewall::{BootUnitState, FirewallState, PolicyMode};
+
+    let state = switchable(&app).await;
+    let now = Utc::now();
+    db::insert_node("mac", "10.44.0.21", &[], now)
+        .await
+        .unwrap();
+    db::node_settings::set_platform("mac", "macos")
+        .await
+        .unwrap();
+    let agentless = db::insert_node("bare", "10.44.0.22", &[], now).await;
+    agentless.unwrap();
+    db::sql("UPDATE nodes SET agent = 0 WHERE name = 'bare'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    // The new nodes marked the others, whose peers can dial them.
+    for name in ["n1", "n2"] {
+        snapshot::deliver(&state, name).await.unwrap();
+        settled(&state, name);
+    }
+    let before = untouched(&state).await;
+    let strict = || json!({"access": "strict"});
+    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+    for (node, body, status, code) in [
+        ("nope", strict(), StatusCode::NOT_FOUND, "not_found"),
+        (
+            "mac",
+            strict(),
+            unprocessable,
+            "firewall_rule.platform_unsupported",
+        ),
+        ("bare", strict(), unprocessable, "node.agent_required"),
+        ("n1", json!({}), unprocessable, "validation.failed"),
+        (
+            "n1",
+            json!({"access": "open"}),
+            unprocessable,
+            "validation.failed",
+        ),
+        (
+            "n1",
+            json!({"access": true}),
+            unprocessable,
+            "validation.failed",
+        ),
+        (
+            "n1",
+            json!({"access": "strict", "force": true}),
+            unprocessable,
+            "validation.failed",
+        ),
+        ("n1", json!(["strict"]), unprocessable, "validation.failed"),
+    ] {
+        let (got, answer) = put(&state, node, body.clone()).await;
+        assert_eq!(
+            (got, &answer["error"]["code"]),
+            (status, &json!(code)),
+            "{node} {body}"
+        );
+    }
+
+    // The node itself is not ready. The way back is held up by none of it.
+    type Change = fn(&mut FirewallState);
+    let reports: [(&str, Change); 5] = [
+        ("firewall.boot_unit_missing", |f| f.boot = None),
+        ("firewall.boot_unit_disabled", |f| {
+            f.boot = Some(BootUnitState::Disabled.into())
+        }),
+        ("firewall.boot_unit_failed", |f| {
+            f.boot.as_mut().unwrap().failure = Some("firewall.store_failed: synthetic".into());
+        }),
+        ("firewall.ufw_active", |f| f.mode = PolicyMode::Coexist),
+        ("firewall.not_in_sync", |f| f.in_sync = Some(false)),
+    ];
+    let n1 = async || db::get_node("n1").await.unwrap().unwrap();
+    let refuses = async |code: &str| {
+        let (status, answer) = put(&state, "n1", strict()).await;
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (StatusCode::CONFLICT, &json!(code))
+        );
+        let back = snapshot::switch::refuse(&state, &n1().await, Access::Legacy).await;
+        assert_eq!(back, Ok(()), "{code}");
+        answer
+    };
+    for (code, change) in reports {
+        let mut report = fake::report(&state, "n1");
+        change(report.firewall.as_mut().unwrap());
+        assert!(state.node_states.record(report, Utc::now()));
+        refuses(code).await;
+    }
+    settled(&state, "n1");
+    let failed = rule("allow", "9000", "any", Some("firewall_rule.apply_failed")).await;
+    let answer = refuses("firewall.rules_unfinished").await;
+    let text = answer["error"]["message"].as_str().unwrap();
+    assert!(text.contains(&failed.to_string()), "{text}");
+    fdb::delete(failed).await.unwrap();
+
+    // A side of an Instance may have the listener of `n1`, and nobody can tell.
+    db::set_role("n1", "websocket", "active", now)
+        .await
+        .unwrap();
+    let instance =
+        orbit_hub_core::testing::instance_on("dev", "shop", "laravel-app", "active").await;
+    let side = Side::Web;
+    bind(instance, side, &Binding::Unresolved).await.unwrap();
+    let answer = refuses("firewall.listener_unresolved").await;
+    let named = json!([{"instance_id": instance, "side": "web", "node": "dev"}]);
+    assert_eq!(answer["error"]["details"]["unresolved_listeners"], named);
+    bind(instance, side, &Binding::None).await.unwrap();
+
+    fake::announce(&state, "n1");
+    let (_, answer) = put(&state, "n1", strict()).await;
+    assert_eq!(answer["error"]["code"], "firewall.agent_outdated");
+    fake::announce_switchable(&state, "n1");
+
+    // Another firewall change runs, and it is refused beside a switch as well.
+    let running = operations::record("n1", "firewall.allow", json!({"rule_id": 99}))
+        .await
+        .unwrap();
+    for access in ["strict", "legacy"] {
+        let (status, answer) = put(&state, "n1", json!({"access": access})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], "operation.target_busy");
+    }
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(running.id.to_string())
+        .statement()
+        .await
+        .unwrap();
+    crate::presence::test_go_offline(&state, "n1", now).await;
+    for access in ["strict", "legacy"] {
+        let (status, answer) = put(&state, "n1", json!({"access": access})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], "node.offline");
+    }
+    assert_eq!(untouched(&state).await, before);
+}
+
+/// What refuses strict access never keeps a node from going back.
+#[laravel::test(app = switching)]
+async fn legacy_is_allowed_with_failed_rules_and_an_unresolved_listener(app: Application) {
+    let state = switchable(&app).await;
+    let (_, body) = put(&state, "n1", json!({"access": "strict"})).await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    rule("allow", "9000", "any", Some("firewall_rule.apply_failed")).await;
+    db::set_role("n1", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    let instance =
+        orbit_hub_core::testing::instance_on("dev", "shop", "laravel-app", "active").await;
+    bind(instance, Side::Web, &Binding::Unresolved)
+        .await
+        .unwrap();
+    let running = operations::record("n1", "firewall.access", json!({"access": "strict"}));
+    let running = running.await.unwrap();
+    let rule = json!({"action": "deny", "port": "25", "protocol": "tcp"});
+    let path = "/api/v1/nodes/n1/firewall-rules";
+    let (_, busy) = call(&state, Method::POST, path, Some(rule)).await;
+    assert_eq!(busy["error"]["code"], "operation.target_busy");
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(running.id.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = put(&state, "n1", json!({"access": "legacy"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let agent = state.bus.agent().unwrap();
+    assert_eq!(agent.firewall("n1", |f| f.access()), Access::Legacy);
+}

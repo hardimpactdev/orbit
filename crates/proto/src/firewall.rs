@@ -12,6 +12,7 @@ pub mod confirm;
 pub mod exposure;
 mod snapshot;
 
+use exposure::Access;
 pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
 
 /// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
@@ -53,6 +54,51 @@ pub struct Report {
     /// exposure says. None from an agent that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_ports: Option<BTreeSet<u16>>,
+    /// The access of the table the Hub confirmed last, which `applied` names the snapshot of. None from an agent without
+    /// [`crate::FIREWALL_ACCESS_CAPABILITY`]: then nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+    /// Whether `applied` and `access` can still change without another order. None from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+    /// The last snapshot the node loaded and put back, until it loads another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted: Option<Reverted>,
+}
+
+/// How far the node is with the last change of its firewall, as it answers [`Report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Progress {
+    /// Every change ended, and none had its turn while the node read this.
+    Settled,
+    /// The Hub confirmed another table, and `ufw` still has to delete rules that it takes away: the report names the former
+    /// snapshot until then.
+    Cleaning,
+    /// A changed table is on record and waits for the Hub, or for the agent to put the confirmed one back.
+    Waiting,
+    /// Another change has its turn. Whatever else the report names can be over by now.
+    Busy,
+    /// What a newer agent names. It settles nothing.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Progress {
+    /// Whether the node said for certain what it holds.
+    #[must_use]
+    pub const fn is_stable(self) -> bool {
+        matches!(self, Self::Settled | Self::Cleaning)
+    }
+}
+
+/// A snapshot whose table the node loaded and did not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reverted {
+    #[serde(flatten)]
+    pub applied: Applied,
+    /// Why, starting with its `firewall.*` code.
+    pub error: String,
 }
 
 /// Allow or deny.
@@ -284,6 +330,10 @@ pub struct FirewallState {
     /// An enforcing node whose agent reports none counts as without it: that agent is from before the unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootUnit>,
+    /// The access of the last confirmed table. None from an agent without [`crate::FIREWALL_ACCESS_CAPABILITY`]. It can be
+    /// old by the time somebody reads it: only `firewall.list` settles a change of the access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
 }
 
 /// The systemd unit that loads the confirmed table before the node's network starts.
@@ -388,6 +438,40 @@ mod tests {
             serde_json::from_value::<FirewallState>(encoded).unwrap(),
             with_port
         );
+    }
+
+    #[test]
+    fn the_access_a_node_reports_is_additive_and_an_unknown_progress_is_not_stable() {
+        let earlier = serde_json::json!({
+            "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+        });
+        let report: Report = serde_json::from_value(earlier.clone()).unwrap();
+        assert_eq!(
+            (report.access, report.progress, &report.reverted),
+            (None, None, &None)
+        );
+        assert_eq!(serde_json::to_value(&report).unwrap(), earlier);
+
+        let digest = "ab".repeat(32);
+        let mut current = earlier;
+        current["access"] = "strict".into();
+        current["progress"] = "settled".into();
+        current["reverted"] = serde_json::json!({"revision": 7, "digest": digest, "error": "firewall.unconfirmed: synthetic"});
+        let report: Report = serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(report.access, Some(Access::Strict));
+        assert_eq!(report.reverted.as_ref().unwrap().applied.revision, 7);
+        assert_eq!(serde_json::to_value(&report).unwrap(), current);
+
+        for (name, stable) in [
+            ("settled", true),
+            ("cleaning", true),
+            ("waiting", false),
+            ("busy", false),
+            ("later", false),
+        ] {
+            let progress: Progress = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(progress.is_stable(), stable, "{name}");
+        }
     }
 
     #[test]

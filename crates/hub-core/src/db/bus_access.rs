@@ -251,6 +251,11 @@ mod tests {
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
         // The later columns of the same table, so that all come back in their order.
+        run("ALTER TABLE firewall_revisions DROP COLUMN access").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_reserved").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_switch").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_30_140000_firewall_access_switch'")
+            .await;
         run("ALTER TABLE nodes DROP COLUMN login_user").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_30_110000_node_login_user'").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_ahead").await;

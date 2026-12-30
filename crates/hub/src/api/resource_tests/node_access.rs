@@ -1746,6 +1746,38 @@ async fn a_firewall_preview_needs_a_grant_to_its_node(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn a_firewall_switch_needs_hub_authority_and_a_grant_is_not_enough(app: Application) {
+    let now = Utc::now();
+    db::insert_node("sabre", "10.0.0.7", &[], now)
+        .await
+        .unwrap();
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let switch = async |from_ip: Ipv4Addr| {
+        let path = "/api/v1/nodes/sabre/firewall-access";
+        let request = app.request(Method::PUT, path).with_ip(from_ip);
+        let reply = request.json(json!({"access": "strict"})).await;
+        (reply.status(), reply.json())
+    };
+    for (from_ip, code) in [
+        (MAC, "node_access.required"),
+        (Ipv4Addr::new(10, 44, 0, 99), "peer.identity_unknown"),
+    ] {
+        let (status, body) = switch(from_ip).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], code);
+    }
+    let started = "SELECT COUNT(*) FROM operations";
+    let started = db::sql(started).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(started, Some(0));
+    // With authority over the Hub it is judged by the node, which is away.
+    grant(&app, SERVING_NODE, "nick").await;
+    let (status, body) = switch(MAC).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.offline");
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
     let now = Utc::now();
     for (node, address) in [("sabre", "10.0.0.7"), ("shark", "10.0.0.8")] {

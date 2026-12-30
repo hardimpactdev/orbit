@@ -102,6 +102,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied: None,
+                access: None,
             }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),

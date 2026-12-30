@@ -101,6 +101,7 @@ fn firewall_agent() -> Application {
             }
             rpc::kind::FIREWALL_LIST => Ok(
                 json!({"table": "orbit_firewall", "present": true, "in_sync": true,
+                    "access": "legacy", "progress": "settled",
                     "rules": holds.lock().unwrap().as_ref().map(|held| held.rules.clone()).unwrap_or_default(),
                     "applied": holds.lock().unwrap().as_ref().map(|held| held.applied()), "live": [
                     {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "tcp", "port": "9001", "source": "any", "comment": "orbit:rule-1"},
@@ -918,6 +919,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
+            access: None,
         }),
         instance_power: BTreeMap::new(),
         remote_control: None,

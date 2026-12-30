@@ -122,6 +122,7 @@
               "guides/follow-an-operation",
               "guides/adopt-a-github-app",
               "guides/restore-a-hub",
+              "guides/switch-firewall-access",
               "guides/rename-the-hub-node"
             ]
           },
@@ -357,7 +358,8 @@
               "api/firewall-rule/create",
               "api/firewall-rule/destroy",
               "api/firewall/audit",
-              "api/node/firewall-access-show"
+              "api/node/firewall-access-show",
+              "api/node/firewall-access-set"
             ]
           },
           {

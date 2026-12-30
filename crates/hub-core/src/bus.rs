@@ -1065,7 +1065,8 @@ pub mod fake {
             kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
             kind::TOOL_SCAN => serde_json::json!({"managers": []}),
             kind::FIREWALL_LIST => serde_json::json!({
-                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [],
+                "access": "legacy", "progress": "settled"
             }),
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})

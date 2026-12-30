@@ -48,10 +48,12 @@ curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
 
 ## Before you switch a node
 
+[Switch a node to strict access](/guides/switch-firewall-access) has the whole procedure, with the SSH protection to verify first. [`node:firewall-access:set`](/api/node/firewall-access-set) is the switch itself.
+
 A firewall rule is the last answer to a flow that would close, not the first. Work through the list in this order:
 
 1. **Ask whether the listener or published port is needed.** Remove a publication that nobody uses. Keep local traffic on loopback, a Unix socket or a private container network where that works, so it needs no open port at all.
-2. **Settle every unresolved listener.** While `unresolved_listeners` names a side, the node must not get strict access. [Deploy](/api/instance/deploy) that Instance, or change its attachments.
+2. **Settle every unresolved listener.** While `unresolved_listeners` names a side, the switch to strict access is refused. [Deploy](/api/instance/deploy) that Instance, or change its attachments.
 3. **Find the missing relationship.** When the caller is something Orbit manages, such as an Instance that uses a database server on this node, the port should be in `exposures`. Correct the attachment, Route, role or grant that is missing. When the record is right and the exposure is still missing, the Hub's derivation is wrong: have that fixed before you switch. A rule would only hide it.
 4. **Add a rule only for a service outside Orbit.** Name the exact source and port in a [firewall rule](/api/firewall-rule/create), and write down why the service needs it.
 

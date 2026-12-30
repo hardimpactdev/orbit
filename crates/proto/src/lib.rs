@@ -263,6 +263,11 @@ pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
 /// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
 pub const FIREWALL_GRANTS_CAPABILITY: &str = "firewall.grants";
 
+/// The agent says which access the table has that the Hub confirmed last, and whether a change of it is still under way
+/// ([`firewall::Report::access`], [`firewall::Report::progress`]). Without it the Hub never knows whether a snapshot reopens
+/// a strict node, so it changes no node's access.
+pub const FIREWALL_ACCESS_CAPABILITY: &str = "firewall.access_report";
+
 /// The agent runs a docker Process with the `command` its order carries, in place of the image's `CMD`. An older agent
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
@@ -277,6 +282,7 @@ pub const CAPABILITIES: &[&str] = &[
     FIREWALL_SNAPSHOT_CAPABILITY,
     FIREWALL_STRICT_CAPABILITY,
     FIREWALL_GRANTS_CAPABILITY,
+    FIREWALL_ACCESS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
 ];
 

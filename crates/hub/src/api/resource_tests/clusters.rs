@@ -3179,7 +3179,10 @@ async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application)
         op["result"]["nodes"]["mmail"]["status"], "unchanged",
         "{op}"
     );
-    assert!(runs.is_empty(), "{runs:?}");
+    // It only asks the node which firewall it holds, before it plans.
+    let mut orders = runs.iter();
+    let asks = orbit_proto::rpc::kind::FIREWALL_LIST;
+    assert!(orders.all(|run| run.kind == asks), "{runs:?}");
 }
 
 #[laravel::test(app = router_agent)]

@@ -234,6 +234,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'offline_since', n.offline_since,
     'firewall_revision', n.firewall_revision, 'firewall_digest', n.firewall_digest,
     'firewall_stale', n.firewall_stale, 'firewall_conflict', n.firewall_conflict,
+    'firewall_switch', json(n.firewall_switch),
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'approval', json((SELECT record FROM provider_approval WHERE id = 1)),
@@ -554,6 +555,8 @@ struct StoredNode {
     firewall_stale: i64,
     #[serde(default)]
     firewall_conflict: i64,
+    #[serde(default)]
+    firewall_switch: Option<db::firewall::Switch>,
     created_at: String,
     platform: String,
     wireguard_ip: Option<String>,
@@ -776,6 +779,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     recorded: None,
                     ahead: None,
                     sources: None,
+                    switch: n.firewall_switch,
+                    reserved: 0,
                 },
             };
             let newest = state.node_states.newest(&n.name);

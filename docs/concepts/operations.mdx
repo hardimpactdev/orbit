@@ -157,6 +157,7 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | `instance.deploy` | The Instance, its Project, the commit in `input` and the recorded deploy steps. |
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
+| `firewall.access` | The switch saved on the node's record. Its order is not sent again: the access, revision and digest the node reports decide how it ended. While the node is away or busy with the change, the Operation waits. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The change saved on the node's record. Its order is not sent again: the revision and digest the node reports decide whether it took effect. While the node is away, the Operation waits for its first report. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
@@ -209,6 +210,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `tool.apt_repository_add`, `tool.apt_repository_remove` | The repository is `failed`. |
 | `schedule.create`, `schedule.destroy` | A `provisioning` or `removing` Schedule is `failed`. |
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
+| `firewall.access` | The node keeps the access it had, or has the one that was asked for, as it says itself. A switch that was never sent changes nothing. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
 | any | The [firewall paths](/architecture/firewall-access#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture/firewall-access#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |

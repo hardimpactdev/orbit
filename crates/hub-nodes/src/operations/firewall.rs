@@ -5,12 +5,14 @@
 //! The outcome is the rule's own: `changed: false` on an allow or deny is `rule_exists` (the node already held the rule),
 //! a remove of a rule the node did not hold is `rule_absent` (a success). A refusal or failure marks the rule `failed`
 //! with its `firewall_rule.*` code ([`crate::firewall::error`]).
+//!
+//! `firewall.access` gives the node another access through the same queue ([`crate::firewall::snapshot::switch`]).
 
 use crate::operations::JobError;
 
 use chrono::Utc;
 use orbit_proto::{
-    firewall::{Report, audit::Audit},
+    firewall::{Report, audit::Audit, exposure::Access},
     rpc::{Call, FirewallAudit, FirewallList},
 };
 use serde_json::json;
@@ -22,11 +24,15 @@ use crate::{
         Operation,
         firewall::{self as fdb, Change, Ended, Outcome, drift},
     },
-    firewall::{self, snapshot},
+    firewall::{
+        self,
+        snapshot::{self, switch},
+    },
     operations::interrupt,
     presence::Liveness,
 };
 
+pub use orbit_hub_core::operations::kinds::firewall::ACCESS;
 pub use orbit_hub_core::operations::kinds::firewall::ALLOW;
 pub use orbit_hub_core::operations::kinds::firewall::DENY;
 pub use orbit_hub_core::operations::kinds::firewall::REMOVE;
@@ -74,6 +80,39 @@ pub async fn resume(state: AppState, op: Operation) -> JobResult {
     .await;
     crate::extensions::firewall_changed(op.node);
     result
+}
+
+/// The job of `firewall.access`: succeeds only once the node said that it has the access.
+pub async fn switch(state: AppState, op: Operation) -> JobResult {
+    let access = access_of(&op)?;
+    let done = switch::switch(&state, &op.node, op.id, access).await?;
+    Ok(switched(&op, access, &done))
+}
+
+/// The job of a `firewall.access` that a Hub restart cut off. It sends nothing a second time: the node's own report says how it ended.
+pub async fn resume_switch(state: AppState, op: Operation) -> JobResult {
+    let access = access_of(&op)?;
+    let done = switch::recover(&state, &op.node, op.id).await?;
+    Ok(switched(&op, access, &done))
+}
+
+/// The access that the Operation asks for.
+///
+/// # Errors
+///
+/// When its input names none.
+pub fn access_of(op: &Operation) -> Result<Access, JobError> {
+    serde_json::from_value(op.input["access"].clone())
+        .map_err(|_| "the firewall Operation names no access".into())
+}
+
+fn switched(op: &Operation, access: Access, done: &switch::Done) -> serde_json::Value {
+    json!({
+        "node": op.node,
+        "access": access,
+        "changed": done.changed,
+        "revision": done.revision,
+    })
 }
 
 fn change_of(op: &Operation) -> Result<Change, JobError> {

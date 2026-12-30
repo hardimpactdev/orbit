@@ -17326,6 +17326,84 @@
             }
           }
         }
+      },
+      "put": {
+        "operationId": "node-firewall-access-set",
+        "summary": "Switch one node's firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Gives one Linux node `strict` firewall access, or puts it back on `legacy`, as the Operation `firewall.access`. It succeeds only when the node itself confirms the new access. When the node cannot confirm it, it keeps the access it had and the Operation fails with the reason. No other node changes. Strict access is refused before any change while something is still to resolve on the node; the code names it. Needs Hub authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "access"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "strict",
+                      "legacy"
+                    ],
+                    "description": "`strict` opens only what the Hub declares and the operator rules allow. `legacy` also opens WireGuard whole, SSH and the ports of the node's roles."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `firewall.access` Operation. Its result has `node`, `access`, `changed` (false when the node had this access already) and `revision`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another firewall Operation runs on the node (`operation.target_busy`), the node is offline (`node.offline`), or its agent cannot carry out the switch or say how it ended (`firewall.agent_outdated`). For `strict` also: an active `ufw` decides on the node (`firewall.ufw_active`); it would boot without its firewall (`firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown`); an earlier change is not settled (`firewall.change_unfinished`); the node holds a firewall this Hub never sent it (`firewall.revision_conflict`); it is not in sync (`firewall.not_in_sync`); a firewall rule failed or is not finished (`firewall.rules_unfinished`); or no record names the websocket listener of a side that can be on this node (`firewall.listener_unresolved`, with `details.unresolved_listeners`: `instance_id`, `side` and `node` of each).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`access` is missing or invalid (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it runs no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/firewall-rules": {

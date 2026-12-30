@@ -41,6 +41,11 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
                 Box::pin(orbit_hub_nodes::operations::firewall::resume(s, op.clone())) as Job,
             )
         }
+        kinds::firewall::ACCESS => {
+            use orbit_hub_nodes::operations::firewall as jobs;
+            jobs::access_of(op).ok()?;
+            Resumed::from(Box::pin(jobs::resume_switch(s, op.clone())) as Job)
+        }
         kinds::tools::UPDATE
             if op.status == db::Status::Queued
                 && op.input["manager"]
@@ -231,6 +236,7 @@ mod resume_tests {
             (firewall::ALLOW, json!({"rule_id": 3})),
             (firewall::DENY, json!({"rule_id": 3})),
             (firewall::REMOVE, json!({"rule_id": 3})),
+            (firewall::ACCESS, json!({"access": "strict"})),
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
                 kind::NODE_CONVERGE,
@@ -309,6 +315,7 @@ mod resume_tests {
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::INSTANCE_TRANSFER, json!({}))).is_none());
+        assert!(resumable(&state, &op(firewall::ACCESS, json!({"access": "open"}))).is_none());
         // Generic iOS delivery is durable and resumes on any named delivery node with validated input.
         let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let ios_input = json!({

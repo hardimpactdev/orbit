@@ -1,14 +1,15 @@
 //! Opens a new path before an Operation uses it.
 //!
 //! [`open`] saves a path that no record gives for the running Operation and, for each `strict` node it leads to, waits until
-//! that node said it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
+//! that node said it applied the snapshot that opens it. A node that a switch is about to make strict counts as one from the moment the
+//! switch is recorded: the Operation waits for the switch, and then for its own revision. The path ends with the Operation (`db::held_paths`); by then the Hub's records
 //! name what the Operation set up, or the attachment it left unfinished has the path. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
 //! exposure with the next derivation. A path that ended closes with the next derivation too.
 
 use std::collections::BTreeSet;
 
 use orbit_proto::cluster::UpstreamUrl;
-use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
+use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
 use orbit_proto::{BUS_ROLE, MailTarget, rpc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -88,11 +89,13 @@ pub(crate) async fn open_by(
     }
     hold(&records, operation, &new).await?;
     needed.extend(new);
-    let nodes = strict(&records, needed.iter().chain(&unsettled));
-    if nodes.is_empty() {
+    if needed.is_empty() && unsettled.is_empty() {
         return Ok(());
     }
+    // Only now that the paths are on record: a switch to strict access that began before has to be waited for, and one that begins
+    // from here on finds them.
     let records = Records::load(state, None).await?;
+    let nodes = strict(&records, needed.iter().chain(&unsettled));
     for node in &nodes {
         let table = snapshot::confirm(state, node).await.map_err(|error| {
             if error.code() == rpc::CANCELLED {
@@ -408,11 +411,7 @@ fn ways(records: &Records, dials: impl IntoIterator<Item = Dial>) -> Result<Ways
             Dial::Recorded(opening) => ways.opened.push(opening),
             Dial::Existing(opening) => ways.existing.push(opening),
             Dial::Unknown { nodes, why } => {
-                let strict = |name: &&String| {
-                    let node = records.node(name);
-                    node.is_some_and(|node| node.firewall.access == Access::Strict)
-                };
-                if let Some(strict) = nodes.iter().find(strict) {
+                if let Some(strict) = nodes.iter().find(|name| records.guards(name)) {
                     return Err(not_open(strict, &why));
                 }
             }
@@ -528,11 +527,10 @@ pub async fn close(service: &str) -> Result<(), JobError> {
 }
 
 fn is_strict(records: &Records, opening: &Opening) -> bool {
-    let node = records.node(&opening.node);
-    opening.leaves() && node.is_some_and(|node| node.firewall.access == Access::Strict)
+    opening.leaves() && records.guards(&opening.node)
 }
 
-/// The strict nodes that `openings` lead to.
+/// The nodes with strict access, or about to get it, that `openings` lead to.
 fn strict<'a>(
     records: &Records,
     openings: impl IntoIterator<Item = &'a Opening>,
@@ -586,8 +584,11 @@ pub async fn refused_beside(node: &str, error: JobError) -> Result<JobError, Job
     if error.code() == NOT_OPEN || !error.code().starts_with("firewall.") {
         return Ok(error);
     }
-    let record = db::get_node(node).await.map_err(db_err)?;
-    if record.is_none_or(|node| node.firewall.access != Access::Strict) {
+    if !db::firewall::guarded()
+        .await
+        .map_err(db_err)?
+        .contains(node)
+    {
         return Ok(error);
     }
     Ok(not_open(node, &format!("{} ({error})", error.code())))

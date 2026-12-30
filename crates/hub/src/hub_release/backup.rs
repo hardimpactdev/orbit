@@ -303,7 +303,12 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
     // A policy that is not of the row's own revision says nothing: an earlier release gave that number. Nor does a node
     // that waits for a rule change, or holds something its Hub never sent it.
-    tx.execute_batch(
+    let settled = if has("live", "nodes", "firewall_switch")? {
+        "AND l.firewall_switch IS NULL"
+    } else {
+        ""
+    };
+    tx.execute_batch(&format!(
         "UPDATE main.nodes SET firewall_ahead = NULL;
          UPDATE main.nodes SET firewall_ahead = json_object(
              'revision', l.firewall_revision, 'digest', l.firewall_digest,
@@ -314,9 +319,17 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
              'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
          FROM live.nodes l
          WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
-           AND l.firewall_change IS NULL AND l.firewall_conflict = 0
+           AND l.firewall_change IS NULL AND l.firewall_conflict = 0 {settled}
            AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
-    )?;
+    ))?;
+    // No number is as low as one that a switch of the access reserved, also when the node put that one back.
+    let reserves = |schema| has(schema, "nodes", "firewall_reserved");
+    if reserves("live")? && reserves("main")? {
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_reserved = max(nodes.firewall_reserved, l.firewall_reserved)
+             FROM live.nodes l WHERE l.id = nodes.id;",
+        )?;
+    }
     let kept = doubts("main")?;
     if kept {
         tx.execute_batch(
@@ -948,6 +961,117 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// The backup is from before a node got strict access. The Hub of the restored database takes that over from the node, and never gives
+    /// out a revision that the stopped one reserved.
+    #[tokio::test]
+    async fn a_restore_from_before_a_switch_leaves_the_node_strict() {
+        use orbit_hub_core::firewall::snapshot::{self, switch};
+        use orbit_hub_core::firewall::{exposures::refresh, fake};
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::Access;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        // The node keeps its firewall while the Hub stops, restores and starts.
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
+        let starts = async |state: &crate::AppState| {
+            fake::announce_switchable(state, "data");
+            let now = chrono::Utc::now();
+            let online = crate::presence::test_come_online(state, "data", now).await;
+            online.unwrap();
+        };
+        let reports = async |state: &crate::AppState| {
+            let report = fake::report(state, "data");
+            let now = chrono::Utc::now();
+            let taken = crate::presence::test_report(state, report, now).await;
+            taken.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let to_strict = async |state: &crate::AppState| {
+            let kind = operations::kinds::firewall::ACCESS;
+            let op = operations::record("data", kind, serde_json::json!({"access": "strict"}));
+            let mut op = op.await.unwrap();
+            let done = switch::switch(state, "data", op.id, Access::Strict).await;
+            let ended = done.as_ref().map(|_| serde_json::Value::Null);
+            operations::conclude(&mut op, ended.map_err(Clone::clone));
+            db::finish_operation(&op).await.unwrap();
+            done
+        };
+        let app = hub();
+        let operation = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                orbit_hub_core::testing::record_serving().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                let at = Some("10.44.0.10");
+                db::insert_node_with_settings("data", "10.44.0.10", &[], &settings, at, now)
+                    .await?;
+                db::set_nats_key("data", "synthetic-data").await?;
+                db::record_seal_key("data", &agent.seal_key("data")).await?;
+                agent.keep_firewall("data", fake::Node::default());
+                starts(&state).await;
+                snapshot::deliver(&state, "data").await.unwrap();
+                reports(&state).await;
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                to_strict(&state).await.unwrap();
+                reports(&state).await;
+                // A later switch that the node put back reserved a higher number.
+                db::sql("UPDATE nodes SET firewall_reserved = 40 WHERE name = 'data'")?
+                    .statement()
+                    .await?;
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("data", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(op.id)
+            })
+            .await
+            .unwrap();
+        drop(app);
+        let strict = held();
+        assert_eq!(strict.access, Some(Access::Strict));
+        restore(&path, &target, operation).await.unwrap();
+
+        let app = hub();
+        app.scope(async || {
+            let state = app.resolve::<crate::AppState>().await;
+            let row = async || db::get_node("data").await.unwrap().unwrap().firewall;
+            assert_eq!(
+                (row().await.access, row().await.reserved),
+                (Access::Legacy, 40)
+            );
+            starts(&state).await;
+            reports(&state).await;
+            interrupt::release_restored(&state).await?;
+            operations::resume(&state).await?;
+            reports(&state).await;
+            refresh(&state).await;
+            assert_eq!(
+                (row().await.access, row().await.conflict),
+                (Access::Strict, true)
+            );
+            assert_eq!(held(), strict, "nobody sent it anything");
+            snapshot::overrule(&state, "data").await.unwrap();
+            assert_eq!(held().access, Some(Access::Strict));
+            assert!(held().revision > 40);
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
     }
 
     /// What happens to the listener of a worker between the backup and the restore.

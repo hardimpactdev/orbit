@@ -841,6 +841,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", &[]),
         ("firewall-audit", &["node"]),
         ("node-firewall-access-show", &["node"]),
+        ("node-firewall-access-set", &["node", "access"]),
         ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
@@ -931,6 +932,8 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", "node", "string"),
         ("firewall-audit", "node", "string"),
         ("node-firewall-access-show", "node", "string"),
+        ("node-firewall-access-set", "node", "string"),
+        ("node-firewall-access-set", "access", "string"),
         ("firewall-rule-list", "managed", "boolean"),
         ("firewall-rule-list", "live", "boolean"),
         ("node-add", "wireguard_ip", "string"),
@@ -2537,5 +2540,50 @@ mod firewall_access {
             "firewall:audit succeeded",
         ];
         assert_eq!(recorded().await, expected);
+    }
+
+    /// The same switch over HTTP and MCP. It is recorded as what it is, and only the node it names gets a revision.
+    #[laravel::test(app = answering)]
+    async fn a_switch_works_over_http_and_mcp_alike(app: Application) {
+        record_serving().await;
+        let state = api::tests::state(&app).await;
+        for (name, address) in [("over-http", "10.44.0.11"), ("over-mcp", "10.44.0.12")] {
+            enforcing(&state, name, address).await;
+            fake::announce_switchable(&state, name);
+        }
+        for name in ["over-http", "over-mcp"] {
+            snapshot::deliver(&state, name).await.unwrap();
+            let report = fake::report(&state, name);
+            assert!(state.node_states.record(report, chrono::Utc::now()));
+        }
+        let held = |name: &str| {
+            let agent = state.bus.agent().unwrap();
+            agent.firewall(name, |f| (f.applied().unwrap().revision, f.access()))
+        };
+        for (name, other) in [("over-http", "over-mcp"), ("over-mcp", "over-http")] {
+            let (before, aside) = (held(name).0, held(other));
+            let started = if name == "over-http" {
+                let path = format!("/api/v1/nodes/{name}/firewall-access");
+                let reply = app
+                    .request(Method::PUT, path)
+                    .json(json!({"access": "strict"}))
+                    .await;
+                assert_eq!(reply.status(), StatusCode::ACCEPTED, "{}", reply.json());
+                reply.json()["data"].clone()
+            } else {
+                let arguments = json!({"node": name, "access": "strict"});
+                let call = tool_request("node-firewall-access-set", arguments);
+                let reply = app.post("/mcp").json(call).await.json();
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                tool_body(&reply)["operation"].clone()
+            };
+            assert_eq!(started["kind"], "firewall.access");
+            let done = api::tests::finished(&state, started["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(done["result"]["access"], "strict");
+            let (revision, access) = held(name);
+            assert!(revision > before && access.as_str() == "strict");
+            assert_eq!(held(other), aside, "no other node changes");
+        }
     }
 }
