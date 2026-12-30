@@ -1298,3 +1298,28 @@ install_calls=$(
     runtime_install orbit-base
 )
 diff -u <(printf 'tooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh resume\nhub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")
+
+# 8. A checkout ahead of its runtime (a task copy starts at main, its fleet at its seed's commit): the runtime is stale
+# only when a runtime input changed since VERSION's commit.
+stale() ( # stale: runtime_stale_reason for $seeded against the checkout in $tmp/checkout
+    fn=$(sed -n '/^runtime_stale_reason() {/,/^}$/p' "$HERE/fanout-common.sh")
+    [ -n "$fn" ] || { echo "runtime_stale_reason not found" >&2; exit 1; }
+    eval "$(grep '^RUNTIME_SOURCES=' "$HERE/fanout-common.sh")"
+    WORKSPACE="$tmp/checkout"
+    runtime_commit() { echo "$seeded"; }
+    as_agent() { (cd "$2" && shift 2 && "$@"); }
+    eval "$fn"
+    runtime_stale_reason task-copy
+)
+repo() { git -C "$tmp/checkout" -c user.name=Test -c user.email=test@example.com "$@"; }
+mkdir -p "$tmp/checkout/crates" "$tmp/checkout/docs"
+git init -q "$tmp/checkout"
+echo one >"$tmp/checkout/crates/lib.rs"
+repo add . && repo commit -qm seed
+seeded=$(repo rev-parse HEAD)
+echo text >"$tmp/checkout/docs/page.md"
+repo add . && repo commit -qm docs
+[ -z "$(stale)" ]
+echo two >"$tmp/checkout/crates/lib.rs"
+repo add . && repo commit -qm code
+case "$(stale)" in "runtime built from ${seeded:0:12}, HEAD "*" changes crates "*) ;; *) echo "a changed runtime input was not seen" >&2; exit 1 ;; esac

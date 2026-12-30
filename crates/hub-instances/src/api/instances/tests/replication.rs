@@ -1587,6 +1587,7 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         remote_rep["id"]
     );
     assert_eq!(order.params["source"]["snapshot"], snapshot);
+    // This Project runs no nested fleet, so its task copies stay at the gated seed.
     assert_eq!(order.params.get("base_branch"), Some(&Value::Null));
     assert!(order.params["agent_home_files"].is_array());
 
@@ -1674,6 +1675,80 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         "dev",
         "skipped Conn-port-exhausted replica and placed on dev"
     );
+}
+
+/// While the default deploys behind a merge check, a new nested task copy starts at the default branch, from the local
+/// seed and from a replica; the seed it is made of is unchanged. A nested feature copy still starts at the seed.
+#[laravel::test(app = replica_app)]
+async fn nested_task_copies_of_a_gated_default_start_at_the_default_branch(app: Application) {
+    let s = state(&app).await;
+    let (default_id, settings, _) = nested_fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    let commit = "ab12".repeat(10);
+    let snapshot = format!("seed-{commit}");
+    idb::set_seed(default_id, &snapshot, &commit, Utc::now())
+        .await
+        .unwrap();
+    idb::set_merge_check(default_id, Some("Main deploy ready"), Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(default_id, true, 0, Utc::now())
+        .await
+        .unwrap();
+    let replica = set(&s, default_id, "remote", true).await;
+    assert_eq!(done(&s, &replica).await["status"], "succeeded");
+    db::node_settings::set_settings("dev", &settings)
+        .await
+        .unwrap();
+    let order = |id: i64| {
+        s.bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == id)
+            .expect("the copy's create order")
+    };
+
+    for (node, other) in [("dev", "remote"), ("remote", "dev")] {
+        set_task_settings(other, Some(false), None).await;
+        set_task_settings(node, Some(true), Some(2)).await;
+        for name in ["dev", "remote"] {
+            let applied = db::get_node(name).await.unwrap().unwrap().settings;
+            s.node_states
+                .record(applied_report(name, &applied, true), Utc::now());
+        }
+        let (id, op) =
+            super::super::clone_restricted(&s, restricted(project, &format!("task-{node}")))
+                .await
+                .unwrap();
+        assert_eq!(
+            done(&s, &json!({"id": op.id.to_string()})).await["status"],
+            "succeeded"
+        );
+        let order = order(id);
+        assert_eq!(order.node, node);
+        assert_eq!(order.params["base_branch"], "main", "{node}");
+        assert_eq!(order.params["source"]["snapshot"], snapshot);
+        assert_eq!(
+            order.params["source"]["replica"].is_object(),
+            node == "remote"
+        );
+        assert!(order.params["nested"].is_object());
+        assert!(order.params["agent_home_files"].is_array());
+    }
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
+    let order = order(body["data"]["input"]["instance_id"].as_i64().unwrap());
+    assert!(order.params["nested"].is_object());
+    assert_eq!(order.params["base_branch"], Value::Null);
+    assert_eq!(order.params["agent_home_files"], Value::Null);
 }
 
 #[laravel::test(app = replica_app)]
