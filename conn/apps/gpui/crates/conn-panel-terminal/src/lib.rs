@@ -12,6 +12,7 @@
 //! killed when its session is dropped.
 
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -36,16 +37,17 @@ use conn_client::Connection;
 use conn_contract::TerminalAttachStreamEvent;
 use conn_state::terminal_settings::{CursorStyle as TerminalCursorStyle, TerminalSettings};
 use conn_theme::Tokens;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    ShapedLine, StrikethroughStyle, Style, Styled, Task, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, font, outline, point, px, relative, size,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollDelta,
+    ScrollEvent, ShapedLine, StrikethroughStyle, Style, Styled, Task, TestSupportExt as _,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, font, outline, point,
+    px, relative, size,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -53,7 +55,6 @@ use self::palette::{KeyInput, TerminalKeyAction, TerminalPalette, dim_rgb8, enco
 use self::target::{DEFAULT_TERMINAL_ID, attach_input, write_chunks};
 pub use self::target::{SessionKey, TerminalFolder, TerminalStart, TerminalTarget};
 use conn_ui::color::{Rgb8, rgb8_to_hsla, to_hsla};
-use conn_ui::icons::superhero_icon;
 
 pub mod demo;
 pub mod folder;
@@ -64,17 +65,14 @@ pub mod target;
 const TERMINAL_PAD_START_PX: f32 = 16.0;
 /// Smallest top padding above the first terminal row (very tall cells).
 const TERMINAL_PAD_TOP_MIN_PX: f32 = 4.0;
-/// Offset of the floating toolbar from the panel's top edge.
-const TOOLBAR_TOP_PX: f32 = 8.0;
 const TERMINAL_PAD_END_PX: f32 = 12.0;
 const TERMINAL_PAD_BOTTOM_PX: f32 = 12.0;
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PAD_PX: f32 = 3.0;
-const TOOLBAR_BTN_SIZE_PX: f32 = 24.0;
+/// The centre line of the floating actions, from the panel's top edge.
+const ACTIONS_CENTRE_PX: f32 = chrome::BAR_INSET_PX + chrome::BAR_CONTROL_PX / 2.0;
 
-/// Top padding that centres the first terminal row on the floating toolbar's centre line.
+/// Top padding that centres the first terminal row on the floating actions' centre line.
 fn terminal_pad_top(cell_height: f32) -> f32 {
-    (TOOLBAR_TOP_PX + TOOLBAR_HEIGHT_PX / 2.0 - cell_height / 2.0).max(TERMINAL_PAD_TOP_MIN_PX)
+    (ACTIONS_CENTRE_PX - cell_height / 2.0).max(TERMINAL_PAD_TOP_MIN_PX)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +95,16 @@ impl Default for GridSize {
 }
 
 impl GridSize {
+    /// The whole cells that fit in `area`.
+    fn fitting(area: gpui_kit::Size<Pixels>, cell_width: f32, cell_height: f32) -> Self {
+        Self {
+            cols: ((f32::from(area.width) / cell_width).floor() as u16).max(2),
+            rows: ((f32::from(area.height) / cell_height).floor() as u16).max(1),
+            cell_width,
+            cell_height,
+        }
+    }
+
     fn window_size(self) -> WindowSize {
         WindowSize {
             num_lines: self.rows,
@@ -667,6 +675,22 @@ impl TerminalPanel {
     #[doc(hidden)]
     pub fn type_for_test(&mut self, text: &str, cx: &mut Context<'_, Self>) {
         self.send_text(text, cx);
+    }
+
+    /// Test helper: the grid as drawn last: its first cell, one cell's size, and how many columns
+    /// and rows the emulator and the shell have.
+    #[doc(hidden)]
+    pub fn grid_for_test(&self) -> Option<(Bounds<Pixels>, u16, u16)> {
+        let at = self.drawn_at?;
+        let grid = self.session()?.size;
+        let cell = Bounds::new(at.origin, size(at.cell_width, at.cell_height));
+        Some((cell, grid.cols, grid.rows))
+    }
+
+    /// Test helper: the selected text, as Copy takes it.
+    #[doc(hidden)]
+    pub fn selection_for_test(&self) -> Option<String> {
+        self.session()?.term.lock().selection_to_string()
     }
 
     /// The machine the shown terminal runs on, for the header (`Terminal · agent`).
@@ -1348,12 +1372,62 @@ impl EntityInputHandler for TerminalPanel {
     }
 }
 
+impl TerminalPanel {
+    /// Clear and Restart, in one container that floats over the first row. Either gives the
+    /// keyboard back to the terminal.
+    fn render_actions(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+        let button = |id: &'static str, ax_id: &'static str, label: &'static str, icon| {
+            chrome::bar_button(id, &self.tokens, BarButtonState::Idle)
+                .a11y_button(ax_id, label)
+                .test_support()
+                .conn_tooltip(label, &self.tokens)
+                .child(chrome::bar_icon(
+                    id,
+                    icon,
+                    &self.tokens,
+                    BarButtonState::Idle,
+                ))
+        };
+        chrome::bar_group(&self.tokens)
+            .id("terminal-actions")
+            .a11y(Role::Toolbar, "panel.terminal.toolbar", "Terminal toolbar")
+            .test_support()
+            // Output scrolls under it, so its fill is opaque. A press on it selects nothing there.
+            .bg(chrome::bar_fill(&self.tokens))
+            .block_mouse_except_scroll()
+            .absolute()
+            .top(px(chrome::BAR_INSET_PX))
+            .right(px(chrome::BAR_INSET_PX))
+            .child(
+                button(
+                    "terminal-clear-btn",
+                    "panel.terminal.clear",
+                    "Clear terminal",
+                    "superhero/clean.svg",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.clear_terminal(cx);
+                    this.focus(window, cx);
+                })),
+            )
+            .child(
+                button(
+                    "terminal-restart-btn",
+                    "panel.terminal.restart",
+                    "Restart terminal",
+                    "superhero/refresh.svg",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.restart_session(cx);
+                    this.focus(window, cx);
+                })),
+            )
+    }
+}
+
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let muted = to_hsla(self.tokens.muted_foreground);
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let control_border = to_hsla(self.tokens.shell_divider_header);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
         let focused = self.focus.is_focused(window);
         let entity = cx.entity();
 
@@ -1394,79 +1468,22 @@ impl Render for TerminalPanel {
             })
         };
 
-        // The first terminal row centres on the floating toolbar: its top padding is the toolbar's
-        // centre line minus half a cell, so it follows the font size and line height.
+        // The first terminal row centres on the floating actions: its top padding is their centre
+        // line minus half a cell, so it follows the font size and line height.
         let cell_height = measure_font(window, cx, &settings::current(cx)).cell_height;
         let pad_top = terminal_pad_top(cell_height);
-
-        // Floating top-right ToolbarGroup matching `ThreadTerminalDrawer.tsx` (`absolute right-2 top-2`).
-        let action_group = h_flex()
-            .absolute()
-            .top(px(TOOLBAR_TOP_PX))
-            .right(px(8.0))
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PAD_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(control_border)
-            .when_some(machine, |el, name| {
-                el.child(
-                    div()
-                        .id("terminal-machine-label")
-                        .a11y_group("panel.terminal.machine", format!("Terminal on {name}"))
-                        .px(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(muted)
-                        .child(name),
-                )
-            })
-            .child(
-                div()
-                    .id("terminal-clear-btn")
-                    .a11y_button("panel.terminal.clear", "Clear terminal")
-                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                    .rounded(px(9999.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_terminal(cx);
-                        }),
-                    )
-                    .child(superhero_icon("superhero/clean.svg", 14.0, muted)),
-            )
-            .child(
-                div()
-                    .id("terminal-restart-btn")
-                    .a11y_button("panel.terminal.restart", "Restart terminal")
-                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                    .rounded(px(9999.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.restart_session(cx);
-                        }),
-                    )
-                    .child(superhero_icon("superhero/refresh.svg", 14.0, muted)),
-            );
+        let actions = self.render_actions(cx);
+        // The machine is not drawn: only a screen reader hears it.
+        let name = match &machine {
+            Some(machine) => format!("Terminal on {machine}"),
+            None if remote => "Terminal".to_owned(),
+            None => "Terminal on this Mac".to_owned(),
+        };
 
         v_flex()
             .id("terminal-panel")
-            .a11y_group("panel.terminal", "Terminal")
+            .a11y_group("panel.terminal", name)
+            .test_support()
             .relative()
             .size_full()
             .track_focus(&self.focus)
@@ -1491,14 +1508,18 @@ impl Render for TerminalPanel {
                         focused,
                     }),
             )
-            .child(action_group)
+            .child(actions)
             .when_some(status_banner, |el, msg| {
                 el.child(
                     div()
+                        .id("terminal-note")
+                        .a11y(Role::Status, "panel.terminal.note", msg.clone())
+                        .test_support()
+                        .flex_none()
                         .px(px(16.0))
                         .py(px(8.0))
                         .border_t_1()
-                        .border_color(to_hsla(self.tokens.shell_divider))
+                        .border_color(chrome::bar_line(&self.tokens))
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(muted)
@@ -2010,14 +2031,7 @@ impl Element for TerminalElement {
         let settings = settings::current(cx);
         let m = measure_font(window, cx, &settings);
         let (cw, ch) = (m.cell_width, m.cell_height);
-        let cols = ((f32::from(bounds.size.width) / cw).floor() as u16).max(2);
-        let rows = ((f32::from(bounds.size.height) / ch).floor() as u16).max(1);
-        let grid = GridSize {
-            cols,
-            rows,
-            cell_width: cw,
-            cell_height: ch,
-        };
+        let grid = GridSize::fitting(bounds.size, cw, ch);
         let blink_active = settings.cursor_blink && self.focused;
         self.panel.update(cx, |p, cx| {
             p.apply_cursor_settings(&settings);
@@ -2059,7 +2073,7 @@ impl Element for TerminalElement {
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
         let cursor_visible = cursor.shape != CursorShape::Hidden
-            && (0..i32::from(rows)).contains(&cursor_row)
+            && (0..i32::from(grid.rows)).contains(&cursor_row)
             && (!blink_active || panel.blink_on);
         let solid_cursor = cursor_visible && self.focused && cursor.shape == CursorShape::Block;
         let overrides = content.colors;
@@ -2325,12 +2339,12 @@ mod tests {
 
     #[test]
     fn first_row_centres_on_the_toolbar_centre_line() {
-        // Toolbar centre line sits at 8 + 32 / 2 = 24px from the panel's top edge.
-        for cell_height in [14.0_f32, 18.0, 20.0, 23.0] {
+        // The actions are 28px high, 4px from the panel's top edge, so their centre is at 18px.
+        for cell_height in [14.0_f32, 18.0, 19.5, 20.0, 23.0, 28.0] {
             let pad = terminal_pad_top(cell_height);
-            assert_eq!(pad + cell_height / 2.0, 24.0, "cell height {cell_height}");
+            assert_eq!(pad + cell_height / 2.0, 18.0, "cell height {cell_height}");
         }
-        assert_eq!(terminal_pad_top(18.0), 15.0);
+        assert_eq!(terminal_pad_top(18.0), 9.0);
     }
 
     #[gpui_kit::test]
@@ -2366,6 +2380,8 @@ mod tests {
 
     #[test]
     fn first_row_padding_never_drops_below_the_minimum() {
+        assert_eq!(terminal_pad_top(28.0), TERMINAL_PAD_TOP_MIN_PX);
+        assert_eq!(terminal_pad_top(28.5), TERMINAL_PAD_TOP_MIN_PX);
         assert_eq!(terminal_pad_top(48.0), TERMINAL_PAD_TOP_MIN_PX);
         assert_eq!(terminal_pad_top(200.0), TERMINAL_PAD_TOP_MIN_PX);
     }
@@ -2413,6 +2429,47 @@ mod tests {
             map_point_to_cell(point(px(-50.0), px(-50.0)), drawn, grid, true),
             Some((0, 0, Side::Left))
         );
+
+        // The first and the last cell of every size and font, under the actions' padding.
+        for (width, height) in [(332.0, 180.0), (640.0, 675.0), (1003.0, 851.0)] {
+            for (cell_width, cell_height) in [(8.0, 18.0), (7.5, 14.0), (14.5, 34.0)] {
+                let top = terminal_pad_top(cell_height);
+                let area = size(
+                    px(width - TERMINAL_PAD_START_PX - TERMINAL_PAD_END_PX),
+                    px(height - top - TERMINAL_PAD_BOTTOM_PX),
+                );
+                let grid = GridSize::fitting(area, cell_width, cell_height);
+                let drawn = DrawnAt {
+                    origin: point(px(TERMINAL_PAD_START_PX), px(top)),
+                    cell_width: px(cell_width),
+                    cell_height: px(cell_height),
+                };
+                let (cols, rows) = (usize::from(grid.cols), usize::from(grid.rows));
+                let end = point(
+                    drawn.origin.x + px(cell_width * cols as f32),
+                    drawn.origin.y + px(cell_height * rows as f32),
+                );
+                let case = format!("{width}x{height}, cells {cell_width}x{cell_height}");
+                assert!(end.x <= px(width - TERMINAL_PAD_END_PX), "{case}");
+                assert!(end.y <= px(height - TERMINAL_PAD_BOTTOM_PX), "{case}");
+                let hit = |x: Pixels, y: Pixels, clamp| {
+                    map_point_to_cell(point(x, y), drawn, grid, clamp)
+                };
+                let near = px(0.5);
+                let (left, top) = (drawn.origin.x, drawn.origin.y);
+                assert_eq!(
+                    hit(left + near, top + near, false),
+                    Some((0, 0, Side::Left)),
+                    "{case}"
+                );
+                let last = Some((cols - 1, rows - 1, Side::Right));
+                assert_eq!(hit(end.x - near, end.y - near, false), last, "{case}");
+                // Past the last row or above the first there is no cell, only the end of a drag.
+                assert_eq!(hit(end.x - near, end.y + near, false), None, "{case}");
+                assert_eq!(hit(left + near, top - near, false), None, "{case}");
+                assert_eq!(hit(end.x + near, end.y + near, true), last, "{case}");
+            }
+        }
     }
 }
 
@@ -2498,6 +2555,15 @@ mod remote_tests {
         };
         state.set_size(next);
         assert_eq!(state.cols_rows(), (132, 43));
+        // The size a server hears is that of the whole cells drawn, whatever is left over.
+        for (width, height, cols_rows) in [
+            (612.0, 254.0, (76, 14)),
+            (639.9, 270.0, (79, 15)),
+            (5.0, 5.0, (2, 1)),
+        ] {
+            state.set_size(GridSize::fitting(size(px(width), px(height)), 8.0, 18.0));
+            assert_eq!(state.cols_rows(), cols_rows, "{width}x{height}");
+        }
     }
 
     #[test]

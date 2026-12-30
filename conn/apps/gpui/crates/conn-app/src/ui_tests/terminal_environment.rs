@@ -8,13 +8,18 @@ use std::time::Duration;
 use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
 use conn_theme::Tokens;
 use futures::StreamExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, Pixels, Point, TestAppContext,
+    point, px, size,
+};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    linked_mini_shell, make_thread_shell, mount_two_thread_app, render_frames, two_project_shell,
+    linked_mini_shell, make_thread_shell, mount_two_thread_app, press, release, render_frames,
+    two_project_shell,
 };
 use crate::live::RT;
 use crate::panels::terminal::TerminalPanel;
@@ -117,6 +122,22 @@ fn bound_target(
         folder: TerminalFolder::Bound,
         ..target(environment, thread, path, remote)
     }
+}
+
+/// Draws `panel` alone in a window.
+fn show_in_window(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) -> AnyWindowHandle {
+    let panel = panel.clone();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let bounds = Bounds::new(Point::default(), size(px(640.0), px(400.0)));
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let (window, _) = gpui_kit::open_window(options, cx, move |_, _| panel)
+            .expect("a headless test window opens");
+        window
+    })
 }
 
 fn show(
@@ -401,6 +422,375 @@ fn type_into(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>, text: &str)
     cx.update(|cx| panel.update(cx, |panel, cx| panel.type_for_test(text, cx)));
 }
 
+/// The first cell as drawn, and the columns and rows of the grid.
+fn drawn(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) -> (Bounds<Pixels>, u16, u16) {
+    cx.read(|cx| panel.read(cx).grid_for_test())
+        .expect("the terminal is drawn")
+}
+
+fn bounds_of(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> Bounds<Pixels> {
+    cx.update_window(window, |_, window, _| window.find(id).bounds())
+        .expect("the window is open")
+}
+
+/// Drags from `from` to `to` and returns what that selects.
+fn select(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<TerminalPanel>,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+) -> Option<String> {
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+    })
+    .expect("the window is open");
+    release(cx, window, to);
+    cx.read(|cx| panel.read(cx).selection_for_test())
+}
+
+/// Prints a mark in the first and the last cell of the terminal as it is drawn now, and finds both
+/// under the pointer. The actions float 4px from the top and right of `frame`, and the first row
+/// is centred on them.
+fn assert_grid_under_actions(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<TerminalPanel>,
+    server: &ScriptedServer,
+    frame: Bounds<Pixels>,
+    at: &str,
+) {
+    render_frames(cx, window);
+    let actions = bounds_of(cx, window, "terminal-actions");
+    assert_eq!(actions.top() - frame.top(), px(4.0), "{at}");
+    assert_eq!(frame.right() - actions.right(), px(4.0), "{at}");
+    assert_eq!(actions.size.height, px(28.0), "{at}");
+    let (cell, cols, rows) = drawn(cx, panel);
+    assert_eq!(cell.left() - frame.left(), px(16.0), "{at}");
+    assert_eq!(cell.center().y - frame.top(), px(18.0), "{at}");
+    let end = point(
+        cell.left() + cell.size.width * f32::from(cols),
+        cell.top() + cell.size.height * f32::from(rows),
+    );
+    for (free, cell) in [
+        (frame.right() - end.x, cell.size.width),
+        (frame.bottom() - end.y, cell.size.height),
+    ] {
+        assert!(
+            free >= px(12.0) && free < px(12.0) + cell,
+            "{at}: {free:?} after the last whole cell"
+        );
+    }
+
+    server.tell(Control::Output(format!(
+        "\x1b[2J\x1b[{rows};{cols}HZ\x1b[HA {at}"
+    )));
+    let first = format!("A {at}");
+    wait_until(cx, "the marks", |cx| first_row(cx, panel) == first);
+    render_frames(cx, window);
+    let inset = px(1.0);
+    let (left, right) = (cell.left() + inset, cell.right() - inset);
+    let y = cell.top() + inset;
+    let picked = select(cx, window, panel, point(left, y), point(right, y));
+    assert_eq!(picked.as_deref(), Some("A"), "{at}: the first cell");
+    let y = end.y - inset;
+    let from = point(end.x - cell.size.width + inset, y);
+    let picked = select(cx, window, panel, from, point(end.x - inset, y));
+    assert_eq!(picked.as_deref(), Some("Z"), "{at}: the last cell");
+    // A drag that leaves the terminal ends at its last cell.
+    let outside = point(frame.right() + px(40.0), frame.bottom() + px(40.0));
+    let picked = select(
+        cx,
+        window,
+        panel,
+        cell.center() - point(px(3.0), px(0.0)),
+        outside,
+    );
+    let picked = picked.expect("everything is selected");
+    assert!(
+        picked.starts_with(&first) && picked.trim_end().ends_with('Z'),
+        "{at}: {picked:?}"
+    );
+}
+
+/// The last size the server heard, in an attach or a resize.
+fn heard_size(server: &mut ScriptedServer) -> Option<(u64, u64)> {
+    let sizes = server.requests().iter().rev();
+    sizes
+        .filter(|(_, tag, _)| tag == "terminal.attach" || tag == "terminal.resize")
+        .find_map(|(.., sent)| Some((sent["cols"].as_u64()?, sent["rows"].as_u64()?)))
+}
+
+fn wait_for_size(
+    cx: &mut TestAppContext,
+    panel: &Entity<TerminalPanel>,
+    server: &mut ScriptedServer,
+) {
+    wait_until(cx, "the server to hear the size drawn", |cx| {
+        let (_, cols, rows) = drawn(cx, panel);
+        heard_size(server) == Some((cols.into(), rows.into()))
+    });
+}
+
+/// The app on the thread `thread-a` of `server`.
+fn mount_on_server(
+    cx: &mut TestAppContext,
+    server: &ScriptedServer,
+) -> (
+    AnyWindowHandle,
+    Entity<crate::app::ConnMacApp>,
+    Entity<TerminalPanel>,
+) {
+    let (window, app) = mount_with_orbit_sync(cx, crate::session_state::SessionState::default());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.await_orbit_launch_for_test(cx);
+            confirm_server(app, server, cx);
+        })
+    });
+    render_frames(cx, window);
+    let (terminal, root) = cx.read(|cx| {
+        let app = app.read(cx);
+        let panel = app.right_panel_for_test().read(cx);
+        (panel.terminal_entity(), app.root_focus_for_test())
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.focus(&root, cx);
+    })
+    .expect("the window is open");
+    (window, app, terminal)
+}
+
+/// The Hub confirms `server`, and its thread `thread-a` shows.
+fn confirm_server(
+    app: &mut crate::app::ConnMacApp,
+    server: &ScriptedServer,
+    cx: &mut gpui_kit::Context<'_, crate::app::ConnMacApp>,
+) {
+    app.connect_primary_for_test(server.url.clone(), "studio", cx);
+    let mut shell = two_project_shell();
+    shell.threads.push(make_thread_shell(super::ThreadSeedSpec {
+        id: "thread-a",
+        project_id: "proj-other",
+        title: "Terminal thread",
+        status: "completed",
+        activity_run_status: None,
+        pinned_at: None,
+        settled_at: None,
+        pending_kind: None,
+    }));
+    shell.synchronized = true;
+    app.set_shell(shell, cx);
+    app.select_thread("thread-a", cx);
+}
+
+/// Clear and Restart are one themed container over the first row. A press on either reaches
+/// nothing under it and gives the keyboard back to the terminal; only Restart starts over.
+#[gpui_kit::test]
+fn the_terminals_actions_float_over_its_first_row(cx: &mut TestAppContext) {
+    use crate::panels::chrome::{bar_control_border, bar_fill};
+
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let (window, app, terminal) = mount_on_server(cx, &server);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx)
+        })
+    });
+    render_frames(cx, window);
+    wait_until(cx, "the shell", |cx| first_row(cx, &terminal) == "agent$");
+
+    for theme_id in ["dark-ocean", "conn-light"] {
+        let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
+        let tokens = Tokens::derive(&theme);
+        cx.update(|cx| app.update(cx, |app, cx| app.set_tokens(tokens.clone(), cx)));
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let group = window.find("terminal-actions").bounds();
+            let (fill, line) = super::hover_card::painted_card(window, group);
+            assert_eq!(fill.background, bar_fill(&tokens).into(), "{theme_id}");
+            let corners = gpui_kit::Corners::all(px(10.0)).scale(window.scale_factor());
+            assert_eq!(fill.corner_radii, corners, "{theme_id}");
+            for piece in line {
+                assert_eq!(
+                    piece.border_color,
+                    bar_control_border(&tokens),
+                    "{theme_id}"
+                );
+            }
+            let panel = window.find("terminal-panel").bounds();
+            assert_eq!(window.find_by_label("Terminal on studio").bounds(), panel);
+            for label in ["Clear terminal", "Restart terminal"] {
+                let button = window.find_by_label(label).bounds();
+                assert_eq!(button.size, size(px(24.0), px(24.0)), "{label}");
+                assert_eq!(button.center().y, group.center().y, "{label}");
+            }
+        })
+        .expect("the window is open");
+    }
+
+    // A line of text runs under both buttons.
+    let (_, cols, _) = drawn(cx, &terminal);
+    server.tell(Control::Output(format!(
+        "\x1b[2J\x1b[H{}",
+        "x".repeat(cols.into())
+    )));
+    wait_until(cx, "the text", |cx| {
+        first_row(cx, &terminal).starts_with("xxx")
+    });
+    let root = cx.read(|cx| app.read(cx).root_focus_for_test());
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&root, cx);
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .expect("the window is open");
+        render_frames(cx, window);
+    };
+    let writes = |server: &mut ScriptedServer| -> Vec<String> {
+        let heard = server.requests().iter();
+        heard
+            .filter(|(_, tag, _)| tag == "terminal.write")
+            .map(|(.., sent)| sent["data"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    click(cx, "terminal-clear-btn");
+    wait_until(cx, "the clear", |_| server.count("terminal.clear") == 1);
+    assert_eq!(cx.read(|cx| terminal.read(cx).selection_for_test()), None);
+    press(cx, window, "enter");
+    wait_until(cx, "a key after Clear", |_| {
+        writes(&mut server) == ["\x0c", "\r"]
+    });
+    assert_eq!(server.count("terminal.close"), 0, "Clear keeps the shell");
+    assert_eq!(server.count("terminal.attach"), 1);
+
+    click(cx, "terminal-restart-btn");
+    wait_until(cx, "the new shell", |_| {
+        server.count("terminal.attach") == 2
+    });
+    assert_eq!(server.count("terminal.close"), 1);
+    assert_eq!(cx.read(|cx| terminal.read(cx).selection_for_test()), None);
+    press(cx, window, "enter");
+    wait_until(cx, "a key after Restart", |_| {
+        writes(&mut server).len() == 3
+    });
+    wait_for_size(cx, &terminal, &mut server);
+    assert_eq!(server.count("terminal.attach"), 2, "one press, one restart");
+    assert_eq!(sessions(cx, &terminal).len(), 1);
+}
+
+/// The terminal under the thread and the one in the right panel are one view of one shell. Every
+/// size it gets, by its height, its place, its window or its font, is the grid the pointer finds
+/// and the size the shell has.
+#[gpui_kit::test]
+fn the_terminal_under_the_thread_is_the_right_panels_own(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let (window, app, terminal) = mount_on_server(cx, &server);
+    press(cx, window, "cmd-j");
+    assert!(cx.read(|cx| app.read(cx).right_panel_state_for_test().1));
+    wait_until(cx, "the shell", |cx| first_row(cx, &terminal) == "agent$");
+    // What the 1px line over the terminal leaves.
+    let under_the_line = |cx: &mut TestAppContext| {
+        let drawer = bounds_of(cx, window, "terminal-drawer");
+        Bounds::from_corners(
+            point(drawer.left(), drawer.top() + px(1.0)),
+            point(drawer.right(), drawer.bottom()),
+        )
+    };
+    let height = |cx: &mut TestAppContext| bounds_of(cx, window, "terminal-drawer").size.height;
+    render_frames(cx, window);
+    assert_eq!(height(cx), px(280.0));
+    let frame = under_the_line(cx);
+    assert_grid_under_actions(cx, window, &terminal, &server, frame, "as it opens");
+
+    // The handle shows itself by the pointer's shape alone.
+    let handle = bounds_of(cx, window, "terminal-drawer-resize").center();
+    let quads = |cx: &mut TestAppContext, at: Point<Pixels>| {
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(at, None, cx);
+            window.render_frame(cx);
+            window.painted_quads().len()
+        })
+        .expect("the window is open")
+    };
+    assert_eq!(quads(cx, frame.center()), quads(cx, handle));
+
+    for (to, limit) in [(2_000.0, 180.0), (-2_000.0, 675.0)] {
+        let from = bounds_of(cx, window, "terminal-drawer-resize").center();
+        let to = point(from.x, from.y + px(to));
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+            window.render_frame(cx);
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+        })
+        .expect("the window is open");
+        release(cx, window, to);
+        render_frames(cx, window);
+        assert_eq!(height(cx), px(limit));
+        let frame = under_the_line(cx);
+        let at = format!("{limit}px high");
+        assert_grid_under_actions(cx, window, &terminal, &server, frame, &at);
+        wait_for_size(cx, &terminal, &mut server);
+    }
+
+    // Closed and opened again it has its height and its screen.
+    let screen = first_row(cx, &terminal);
+    press(cx, window, "cmd-j");
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("terminal-drawer").is_none());
+    })
+    .expect("the window is open");
+    press(cx, window, "cmd-j");
+    render_frames(cx, window);
+    assert_eq!(height(cx), px(675.0));
+    assert_eq!(first_row(cx, &terminal), screen);
+
+    // The right panel takes the same view over.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx)
+        })
+    });
+    render_frames(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("terminal-drawer").is_none());
+    })
+    .expect("the window is open");
+    // The taller grid shows scrollback above it, so the screen's mark is somewhere further down.
+    press(cx, window, "cmd-a");
+    let all = cx.read(|cx| terminal.read(cx).selection_for_test());
+    let all = all.expect("the terminal has the keyboard");
+    assert!(all.contains("A 675px high"), "{all:?}");
+    let frame = bounds_of(cx, window, "terminal-panel");
+    assert_grid_under_actions(cx, window, &terminal, &server, frame, "at the right");
+    wait_for_size(cx, &terminal, &mut server);
+
+    // A smaller window, then a larger font.
+    cx.simulate_window_resize(window, size(px(1_000.0), px(620.0)));
+    render_frames(cx, window);
+    let frame = bounds_of(cx, window, "terminal-panel");
+    assert_grid_under_actions(cx, window, &terminal, &server, frame, "small");
+    let (cell, ..) = drawn(cx, &terminal);
+    cx.update(|cx| {
+        crate::panels::terminal::settings::update(cx, |settings| settings.font_size = 17.0);
+    });
+    render_frames(cx, window);
+    assert!(drawn(cx, &terminal).0.size.height > cell.size.height);
+    assert_grid_under_actions(cx, window, &terminal, &server, frame, "large");
+    wait_for_size(cx, &terminal, &mut server);
+
+    assert_eq!(server.count("terminal.attach"), 1, "nothing is replayed");
+    assert_eq!(server.count("terminal.close"), 0);
+    assert_eq!(sessions(cx, &terminal).len(), 1, "one shell");
+}
+
 #[gpui_kit::test]
 fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
     cx: &mut TestAppContext,
@@ -408,6 +798,7 @@ fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
     cx.executor().allow_parking();
     let mut server = ScriptedServer::start();
     let panel = new_panel(cx);
+    let window = show_in_window(cx, &panel);
     show(
         cx,
         &panel,
@@ -417,6 +808,19 @@ fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
     wait_until(cx, "the first snapshot", |cx| {
         first_row(cx, &panel) == "agent$"
     });
+
+    render_frames(cx, window);
+    wait_for_size(cx, &panel, &mut server);
+    let (cell, cols, rows) = drawn(cx, &panel);
+    let note = |cx: &mut TestAppContext| {
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let note = window.try_find("terminal-note")?;
+            Some((note.label()?.to_owned(), note.bounds()))
+        })
+        .expect("the window is open")
+    };
+    assert_eq!(note(cx), None, "nothing to say while the shell runs");
 
     // Typing reaches the shell while the connection is up.
     type_into(cx, &panel, "ls");
@@ -435,6 +839,18 @@ fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
         first_row(cx, &panel),
         "agent$ ls",
         "the screen stays while it reconnects"
+    );
+
+    let (text, under) = note(cx).expect("the panel says so");
+    assert_eq!(
+        text,
+        "Reconnecting to agent… Typing is paused until the terminal is back."
+    );
+    let (kept, _, fewer) = drawn(cx, &panel);
+    assert_eq!(kept, cell, "the first row stays under the actions");
+    assert!(
+        kept.top() + kept.size.height * f32::from(fewer) + px(12.0) <= under.top(),
+        "whole rows stay clear of the note"
     );
 
     // Typing while disconnected is blocked, not queued: it never reaches the shell later.
@@ -465,6 +881,10 @@ fn a_dropped_connection_reattaches_the_same_terminal_and_never_restarts_it(
 
     // The server's replay replaces the screen: the scrollback is neither lost nor doubled.
     wait_until(cx, "the replay", |cx| first_row(cx, &panel) == "agent$ ls");
+
+    assert_eq!(note(cx), None);
+    assert_eq!(drawn(cx, &panel), (cell, cols, rows), "the size is back");
+    wait_for_size(cx, &panel, &mut server);
 
     // Output after the reconnect arrives, and typing works again.
     server.tell(Control::Output("x".to_owned()));
@@ -825,21 +1245,7 @@ fn awaiting_orbit_the_terminal_waits_then_attaches_to_the_confirmed_server(
     // The Hub confirms the server and the restored thread shows again with its Terminal.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.connect_primary_for_test(server.url.clone(), "studio", cx);
-            let mut shell = two_project_shell();
-            shell.threads.push(make_thread_shell(super::ThreadSeedSpec {
-                id: "thread-a",
-                project_id: "proj-other",
-                title: "Terminal thread",
-                status: "completed",
-                activity_run_status: None,
-                pinned_at: None,
-                settled_at: None,
-                pending_kind: None,
-            }));
-            shell.synchronized = true;
-            app.set_shell(shell, cx);
-            app.select_thread("thread-a", cx);
+            confirm_server(app, &server, cx);
             // The thread's saved panels come back with it: its Terminal tab.
             app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx);
         })
