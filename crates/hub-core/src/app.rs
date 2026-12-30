@@ -72,10 +72,19 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
 /// `ORBIT_DB` in WAL mode. One connection: the Hub's writes stay serial, as they were behind
 /// one rusqlite connection, and a transaction never waits on another writer.
 pub fn sqlite(path: &str) -> ConnectionConfig {
+    connection(path, true)
+}
+
+/// [`sqlite`] for the Hub that serves: it never makes a missing database.
+pub fn existing_sqlite(path: &str) -> ConnectionConfig {
+    connection(path, false)
+}
+
+fn connection(path: &str, create: bool) -> ConnectionConfig {
     ConnectionConfig::sqlite(
         SqliteOptions::new()
             .filename(database_file(path))
-            .create_if_missing(true)
+            .create_if_missing(create)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5)),

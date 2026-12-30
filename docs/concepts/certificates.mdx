@@ -51,7 +51,7 @@ Tools that read the system trust store (`curl`, PHP, Composer, Git) accept priva
 
 ## Generate or import the root
 
-The Hub makes a root the first time a node needs one. To choose the root yourself, run `orbit-hub fleet-ca` on the Hub host with the Hub's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`. On a new database it also makes the Hub's tables. It never upgrades one a Hub already serves from; the Hub does that when it starts:
+The Hub makes a root the first time a node needs one. To choose the root yourself, run `orbit-hub fleet-ca` on the Hub host with the Hub's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`. The Hub refuses to start without its database, which is always named `hub.db`. `generate` and `import` make one, with the Hub's tables, when there is none; `show` does not. On a new host, run one of the two before the Hub's first start. It never upgrades one a Hub already serves from; the Hub does that when it starts:
 
 ```sh
 # A new ECDSA P-256 root, valid for 10 years

@@ -8,15 +8,14 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 
-/// Prefixes the release folders and units, so a second Hub can share a host.
+/// Prefixes the release folder and unit, so a second Hub can share a host.
 pub(super) const PREFIX_ENV: &str = "ORBIT_NAME_PREFIX";
 
-/// Only these complete triples may be used for a release: the Hub's own `<prefix>-hub`, which is the default, then the
-/// `<prefix>-gateway` a host keeps until `scripts/migrate-hub-host.py` moves it, and for its retained releases after.
-pub(super) static LAYOUTS: std::sync::LazyLock<[Layout; 2]> = std::sync::LazyLock::new(|| {
+/// Where this Hub's releases live and what runs them.
+pub(super) static LAYOUT: std::sync::LazyLock<Layout> = std::sync::LazyLock::new(|| {
     let prefix =
         std::env::var(PREFIX_ENV).unwrap_or_else(|_| orbit_proto::DEFAULT_NAME_PREFIX.to_owned());
-    layouts(Path::new("/opt"), &prefix)
+    layout(Path::new("/opt"), &prefix)
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +27,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// The unit's name without `.service`: `<prefix>-gateway` or `<prefix>-hub`.
+    /// The unit's name without `.service`: `<prefix>-hub`.
     pub fn unit(&self) -> &str {
         self.service
             .strip_suffix(".service")
@@ -43,33 +42,12 @@ impl Layout {
 }
 
 /// The prefix names the folder and the unit. The binary keeps its published name, as the Agent's does.
-pub(super) fn layouts(base: &Path, prefix: &str) -> [Layout; 2] {
-    ["hub", "gateway"].map(|name| Layout {
-        root: base.join(format!("{prefix}-{name}")),
-        binary: format!("bin/orbit-{name}"),
-        service: format!("{prefix}-{name}.service"),
-    })
-}
-
-/// The `<prefix>-gateway` layout. A swap plan that names no layout was written for it.
-pub(super) fn legacy(layouts: &[Layout; 2]) -> &Layout {
-    &layouts[1]
-}
-
-/// The layout whose `<version>/<binary>` is the running `exe`. A Hub that runs outside both roots
-/// (a development runtime) gets the default, which [`super::Settings::current`] refuses to release from.
-pub(super) fn running<'a>(layouts: &'a [Layout; 2], exe: &Path) -> &'a Layout {
-    layouts
-        .iter()
-        .find(|layout| {
-            let root = layout.root.canonicalize();
-            let Ok(path) = exe.strip_prefix(root.as_ref().unwrap_or(&layout.root)) else {
-                return false;
-            };
-            let mut path = path.components();
-            path.next().is_some() && path.as_path() == Path::new(&layout.binary)
-        })
-        .unwrap_or(&layouts[0])
+pub(super) fn layout(base: &Path, prefix: &str) -> Layout {
+    Layout {
+        root: base.join(format!("{prefix}-hub")),
+        binary: "bin/orbit-hub".into(),
+        service: format!("{prefix}-hub.service"),
+    }
 }
 
 const MANIFEST: &str = "release.json";
@@ -176,17 +154,9 @@ fn local(layout: &Layout, commit: &str) -> io::Result<Option<Local>> {
         .then_some(Local::Retained))
 }
 
-/// A staged pair or retained version selects its own layout. A download still
-/// uses the serving layout. Never resolve two local copies by search order.
-pub(super) fn select<'a>(layouts: &'a [Layout], commit: &str) -> Result<Option<&'a Layout>> {
-    let mut selected = None;
-    for layout in layouts {
-        if local(layout, commit)?.is_some() {
-            ensure!(selected.is_none(), "conflicting Hub release layouts");
-            selected = Some(layout);
-        }
-    }
-    Ok(selected)
+/// Whether a staged pair or a retained version of `commit` is on this host. Anything else is downloaded.
+pub(super) fn is_local(layout: &Layout, commit: &str) -> io::Result<bool> {
+    Ok(local(layout, commit)?.is_some())
 }
 
 /// Use a manually staged artifact or an already installed version, when present.
@@ -320,13 +290,9 @@ mod tests {
     #[test]
     fn only_a_matching_sha256_installs_an_immutable_version() {
         let dir = tempfile::tempdir().unwrap();
-        let [layout, _] = layouts(dir.path(), "orbit");
+        let layout = layout(dir.path(), "orbit");
         let root = &layout.root;
-        let needs_download = |commit| {
-            select(std::slice::from_ref(&layout), commit)
-                .unwrap()
-                .is_none()
-        };
+        let needs_download = |commit| !is_local(&layout, commit).unwrap();
         let commit = "a".repeat(40);
         assert!(needs_download(&commit));
         artifact(root, &commit, b"wrong");
@@ -353,24 +319,34 @@ mod tests {
     }
 
     #[test]
-    fn the_running_binary_selects_its_prefixed_layout() {
+    fn hubs_with_their_own_prefix_share_a_host_without_sharing_releases() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        for prefix in ["orbit", "orbit-alt"] {
-            let layouts = layouts(&base, prefix);
-            for (layout, name) in layouts.iter().zip(["hub", "gateway"]) {
-                assert_eq!(layout.root, base.join(format!("{prefix}-{name}")));
-                assert_eq!(layout.service, format!("{prefix}-{name}.service"));
-                assert_eq!(layout.unit(), format!("{prefix}-{name}"));
-                assert_eq!(layout.prefix(), prefix);
-                let exe = binary(layout, &"a".repeat(40));
-                assert_eq!(exe.file_name().unwrap(), &*format!("orbit-{name}"));
-                assert_eq!(running(&layouts, &exe), layout);
-            }
-            assert_eq!(legacy(&layouts).unit(), format!("{prefix}-gateway"));
-            for other in ["runtime/current/bin/orbit-hub", "orbit-hub/bin/orbit-hub"] {
-                assert_eq!(running(&layouts, &base.join(other)), &layouts[0]);
-            }
+        let hubs = ["orbit", "orbit-alt"].map(|prefix| {
+            let layout = layout(dir.path(), prefix);
+            assert_eq!(layout.root, dir.path().join(format!("{prefix}-hub")));
+            assert_eq!(layout.binary, "bin/orbit-hub");
+            assert_eq!(layout.service, format!("{prefix}-hub.service"));
+            assert_eq!(layout.unit(), format!("{prefix}-hub"));
+            assert_eq!(layout.prefix(), prefix);
+            layout
+        });
+        let commits = ['a', 'b'].map(|c| c.to_string().repeat(40));
+        for (layout, commit) in hubs.iter().zip(&commits) {
+            artifact(&layout.root, commit, b"abc");
+            assert!(stage_local(layout, commit).unwrap());
+            flip(&layout.root, commit).unwrap();
+        }
+        for (layout, (own, other)) in hubs
+            .iter()
+            .zip([(&commits[0], &commits[1]), (&commits[1], &commits[0])])
+        {
+            assert_eq!(&current(layout).unwrap().commit, own);
+            assert!(is_local(layout, own).unwrap());
+            assert!(!is_local(layout, other).unwrap());
+            prune(layout, [own, own], &[], 2).unwrap();
+        }
+        for (layout, commit) in hubs.iter().zip(&commits) {
+            assert!(binary(layout, commit).is_file());
         }
     }
 
@@ -378,7 +354,7 @@ mod tests {
     #[test]
     fn the_current_release_names_the_selected_version_through_a_switch_and_its_restoration() {
         let dir = tempfile::tempdir().unwrap();
-        let [layout, _] = layouts(dir.path(), "orbit");
+        let layout = layout(dir.path(), "orbit");
         let root = &layout.root;
         fs::create_dir_all(root).unwrap();
         assert!(current(&layout).is_err(), "no release is selected yet");
@@ -399,7 +375,7 @@ mod tests {
     #[test]
     fn retention_protects_the_current_and_previous_releases_and_counts_only_kept_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let [layout, _] = layouts(dir.path(), "orbit");
+        let layout = layout(dir.path(), "orbit");
         let root = &layout.root;
         let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| c.to_string().repeat(40));
         for commit in [&a, &b, &c, &d] {

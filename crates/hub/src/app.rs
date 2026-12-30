@@ -216,7 +216,7 @@ pub fn serve(
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
     let listen = config.listen.clone();
-    let database = sqlite(&config.db_path);
+    let database = orbit_hub_core::app::existing_sqlite(&config.db_path);
     let candidate_listen = config.listen.clone();
     let serving = config.serving.clone();
     let migrating_as = config.serving.clone();
@@ -1264,10 +1264,10 @@ mod tests {
     fn a_command_takes_only_its_database_from_the_working_directory() {
         const CHILD: &str = "ORBIT_TEST_WORKING_DIRECTORY_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let app = tool("orbit.db", WireGuardNetwork::testing());
+            let app = tool("hub.db", WireGuardNetwork::testing());
             laravel::testing::__run(app.scope(async || migrate().await.unwrap()));
             drop(app);
-            offline_tool(std::path::Path::new("orbit.db"), true);
+            offline_tool(std::path::Path::new("hub.db"), true);
             return;
         }
         let project = tempfile::tempdir().unwrap();
@@ -1286,7 +1286,7 @@ mod tests {
         let output = String::from_utf8_lossy(&child.stdout);
         assert!(child.status.success(), "{output}");
         assert!(output.contains("1 passed"), "{output}");
-        assert!(project.path().join("orbit.db").is_file());
+        assert!(project.path().join("hub.db").is_file());
     }
 
     #[test]

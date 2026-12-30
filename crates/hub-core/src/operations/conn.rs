@@ -49,7 +49,7 @@ const HOST_BODY_LIMIT: usize = 1024 * 1024;
 /// The built-in labels of the admin session an Agent issues for the Hub: today's, and the one before the rename, which an
 /// Agent that has not updated yet still issues. A new registration ends the earlier sessions under either.
 const REGISTRATION_LABELS: [&str; 2] = ["Orbit Hub", "Orbit Gateway"];
-/// Names the label of a deployment that registers under its own, else `ORBIT_GATEWAY_LABEL` does.
+/// Names the label of a deployment that registers under its own.
 const HUB_LABEL_VAR: &str = "ORBIT_HUB_LABEL";
 /// The subject Conn Server gives a session its CLI issues without `--subject`, as an Orbit Agent issues the Hub's
 /// (`SUBJECT_CLI_SESSION` in Conn Server's `auth.rs`).
@@ -205,7 +205,7 @@ pub async fn verify_host_registration(
                 format!("invalid /api/auth/clients JSON from {url}: {e}"),
             )
         })?;
-    let configured = crate::state::hub_var(HUB_LABEL_VAR).ok();
+    let configured = hub_label();
     let prior_hub_session_ids = clients
         .iter()
         .filter(|entry| is_prior_registration(entry, configured.as_deref()))
@@ -216,6 +216,11 @@ pub async fn verify_host_registration(
         admin_session_expires_at,
         prior_hub_session_ids,
     })
+}
+
+/// The label this deployment registers under, when it has its own.
+pub(crate) fn hub_label() -> Option<String> {
+    std::env::var(HUB_LABEL_VAR).ok()
 }
 
 /// Whether a listed session is an earlier registration of the Hub, not the one that asks: a CLI session under the
@@ -1209,42 +1214,18 @@ mod tests {
 
     #[test]
     fn earlier_registrations_count_under_the_configured_and_built_in_labels() {
-        let configured = |set: &[(&str, &str)]| {
-            crate::state::hub_var_from(HUB_LABEL_VAR, |name| {
-                set.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-                    .ok_or(std::env::VarError::NotPresent)
-            })
-            .ok()
-        };
-        let hub = ("ORBIT_HUB_LABEL", "Fleet Hub");
-        let former = ("ORBIT_GATEWAY_LABEL", "Fleet Gateway");
-        for (set, label) in [
-            (&[][..], None),
-            (&[former][..], Some("Fleet Gateway")),
-            (&[former, hub][..], Some("Fleet Hub")),
-        ] {
-            let configured = configured(set);
-            assert_eq!(configured.as_deref(), label);
+        for configured in [None, Some("Fleet Hub")] {
             let counts = |label: &str, subject: &str, current: bool| {
                 let entry =
                     json!({"subject": subject, "current": current, "client": {"label": label}});
-                is_prior_registration(&entry, configured.as_deref())
+                is_prior_registration(&entry, configured)
             };
-            for other in [
-                "Orbit Gateway",
-                "Orbit Hub",
-                "Fleet Gateway",
-                "Fleet Hub",
-                "Phone",
-                "",
-            ] {
-                let expected = other.starts_with("Orbit ") || label == Some(other);
+            for other in ["Orbit Gateway", "Orbit Hub", "Fleet Hub", "Phone", ""] {
+                let expected = other.starts_with("Orbit ") || configured == Some(other);
                 assert_eq!(
                     counts(other, "cli-issued-session", false),
                     expected,
-                    "{other:?} under {label:?}"
+                    "{other:?} under {configured:?}"
                 );
                 assert!(
                     !counts(other, "cli-issued-session", true),

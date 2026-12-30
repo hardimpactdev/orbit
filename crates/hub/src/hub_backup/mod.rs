@@ -170,7 +170,7 @@ async fn run_once() -> Result<Outcome, BackupError> {
 
 /// The Hub database directory: the snapshot stays on its filesystem, never on a tmpfs.
 fn work_parent() -> PathBuf {
-    let database = PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let database = orbit_hub_core::state::database_setting();
     database
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

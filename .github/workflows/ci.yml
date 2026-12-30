@@ -298,7 +298,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
-      - run: python3 -m unittest discover -s scripts -p test_migrate_hub_host.py
 
   rust-clippy:
     name: Rust clippy and audit

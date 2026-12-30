@@ -968,12 +968,28 @@ pub(crate) mod fake {
         })
     }
 
+    /// Whether each address [`stand_in`] chose delivers connections. The first verdict stays: a test that runs keeps its
+    /// endpoints where they are, whatever the host's addresses do meanwhile.
+    static VERDICTS: Mutex<Option<HashMap<Ipv4Addr, bool>>> = Mutex::new(None);
+
+    /// Whether the endpoints on `addr` are on loopback instead. An address that delivers does not vouch for another:
+    /// when a VM stops, its bridge goes, and what is left may be an address the firewall withholds.
+    fn moved(addr: Ipv4Addr) -> bool {
+        let verdict = VERDICTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .get(&addr)
+            .copied();
+        addr.is_private() && verdict.map_or_else(withheld, |delivers| !delivers)
+    }
+
     /// Where the endpoint `at` is on this host: the one place that says so, for the route under test, its holders and its
-    /// clients alike. That is `at` itself, unless the host withholds connections on private addresses. Then every private
+    /// clients alike. That is `at` itself, unless the host withholds connections on its address ([`moved`]). Then the
     /// endpoint has a loopback port of its own, which a firewall leaves alone, and the tests prove the same.
     pub(crate) fn placed(at: SocketAddrV4) -> SocketAddrV4 {
         static PLACES: Mutex<Option<HashMap<SocketAddrV4, u16>>> = Mutex::new(None);
-        if at.port() == 0 || !at.ip().is_private() || !withheld() {
+        if at.port() == 0 || !moved(*at.ip()) {
             return at;
         }
         let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1001,7 +1017,7 @@ pub(crate) mod fake {
 
     /// `at` with a port the host picks now, when it is placed elsewhere and names none.
     fn numbered(at: SocketAddrV4) -> std::io::Result<SocketAddrV4> {
-        if at.port() != 0 || !at.ip().is_private() || !withheld() {
+        if at.port() != 0 || !moved(*at.ip()) {
             return Ok(at);
         }
         let port = TcpListener::bind(at)?.local_addr()?.port();
@@ -1263,15 +1279,32 @@ pub(crate) mod fake {
     /// The first [`usable`] private address is taken, whatever order the host lists its interfaces in. When there is
     /// none, any will do: [`placed`] keeps the tests' sockets off it.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
-        let private = private_addresses();
-        let usable = private.iter().find(|(_, addr)| usable(*addr));
-        let found = usable.or(private.first()).cloned();
+        let found = chosen(&private_addresses(), |addr| !withheld() && usable(addr));
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
             );
         }
         found
+    }
+
+    /// [`stand_in`] among this host's `private` addresses, of which `usable` says what each delivers now. When none does,
+    /// one that never did is taken before one that running tests use as it is.
+    pub(super) fn chosen(
+        private: &[(String, Ipv4Addr)],
+        usable: impl Fn(Ipv4Addr) -> bool,
+    ) -> Option<(String, Ipv4Addr)> {
+        let usable = private.iter().find(|(_, addr)| usable(*addr));
+        let mut verdicts = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let verdicts = verdicts.get_or_insert_default();
+        let found = usable
+            .or_else(|| {
+                let unproven = |addr| verdicts.get(addr) != Some(&true);
+                private.iter().find(|(_, addr)| unproven(addr))
+            })
+            .or(private.first())?;
+        verdicts.entry(found.1).or_insert(usable.is_some());
+        Some(found.clone())
     }
 
     fn private_addresses() -> Vec<(String, Ipv4Addr)> {
@@ -3316,6 +3349,36 @@ mod tests {
             failures[0].starts_with("bind from 192.0.2.1"),
             "{failures:?}"
         );
+    }
+
+    /// A Mac whose LAN address is firewalled runs these tests on a VM's bridge until the VM stops. The tests that start
+    /// then must not trust the LAN address because the bridge delivered before, and those that run keep their endpoints.
+    #[test]
+    fn a_stand_in_that_goes_away_leaves_no_test_on_an_address_that_never_delivered() {
+        isolated_test(&[], || {
+            // Neither address has to be this host's: an endpoint on the one is never bound, and on the other it is on
+            // loopback. So this proves the same on every host, also one with loopback alone.
+            let lan = ("en0".to_owned(), Ipv4Addr::new(10, 99, 0, 1));
+            let bridge = ("bridge100".to_owned(), Ipv4Addr::new(192, 168, 64, 1));
+            let on_loopback = |addr| placed(SocketAddrV4::new(addr, 4000)).ip().is_loopback();
+
+            let both = [lan.clone(), bridge.clone()];
+            assert_eq!(chosen(&both, |addr| addr == bridge.1), Some(bridge.clone()));
+            assert!(!on_loopback(bridge.1), "the bridge delivers");
+
+            // The VM stops.
+            assert_eq!(chosen(&both[..1], |_| false), Some(lan.clone()));
+            assert!(on_loopback(lan.1), "the LAN address delivers nothing");
+            let routes = routes_for(lan.1);
+            let (_guest, at) = open_claimed_guest(&routes, lan.1, 7, "env-1", &[TOKEN]);
+            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+            assert!(!on_loopback(bridge.1), "a running test keeps its place");
+
+            // Nor does an address change its place when it delivers later.
+            assert_eq!(chosen(&both, |_| true), Some(lan.clone()));
+            assert!(on_loopback(lan.1));
+            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+        });
     }
 
     /// A Mac whose firewall withholds its private addresses has every endpoint on loopback, which macOS reaches from no

@@ -710,8 +710,9 @@ hub_ca_trust() {
 # or all 40 migrations of the earlier chain. Anything else with a `nodes` table is refused: a rusqlite database (no or an
 # empty `migrations` table) and one an older laravel-rust runtime left part-way through the chain (a base built before
 # the schema baseline, seen with 28 of 40 on 2026-12-08). Stop orbit-hub, move hub.db, -wal and -shm aside
-# (/var/lib/orbit/pre-schema-<time>/), and start it again: it builds a fresh database, and fanout-fleet.py join adds the
-# inner nodes again. Run it after the runtime switch: an older runtime may still start on the old database.
+# (/var/lib/orbit/pre-schema-<time>/), and leave the Hub down: it does not start without a database. nats_auth_ensure,
+# which every caller runs next, makes a fresh one with the Fleet Root CA and starts the Hub, and fanout-fleet.py join adds
+# the inner nodes again. Run it after the runtime switch: an older runtime may still start on the old database.
 # Arguments: $1 the state folder (default /var/lib/orbit).
 # shellcheck disable=SC2016 # expanded in the inner guest
 HUB_DB_SH='set -e; d=${1:-/var/lib/orbit}; db=$d/hub.db
@@ -730,8 +731,7 @@ systemctl stop orbit-hub
 aside=$d/pre-schema-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 0700 "$aside"
 for f in "$db" "$db-wal" "$db-shm"; do [ ! -e "$f" ] || mv "$f" "$aside/"; done
 chown -R orbit-hub:orbit-hub "$aside"
-systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl start orbit-hub
-echo "hub.db the schema migration cannot adopt moved aside to $aside; the Hub starts on a fresh one"'
+echo "hub.db the schema migration cannot adopt moved aside to $aside; the Hub is down until it has a fresh one"'
 hub_db_ready() { ig "$1" "$INNER_HUB" sh -c "$HUB_DB_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
