@@ -101,7 +101,7 @@ impl ConnMacApp {
                     _ => return,
                 };
                 cx.stop_propagation();
-                app.move_seam_by(right_panel, by, viewport);
+                app.move_seam_by(right_panel, by, viewport, cx);
                 app.save_thread_panels(cx);
                 cx.notify();
             }))
@@ -1088,6 +1088,7 @@ impl Render for ConnMacApp {
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                             (viewport_w, viewport_h),
+                                            cx,
                                         );
                                     } else {
                                         app.seam_drag = None;

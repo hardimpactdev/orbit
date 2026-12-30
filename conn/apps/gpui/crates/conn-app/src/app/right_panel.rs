@@ -365,12 +365,17 @@ impl ConnMacApp {
         cx.notify();
     }
 
-    /// Starts dragging the terminal drawer's top edge from pointer height `y`.
-    pub(crate) fn begin_terminal_drawer_drag(&mut self, y: f32, cx: &mut Context<'_, Self>) {
-        self.seam_drag = Some(SeamDrag::TerminalDrawer {
-            from_y: y,
-            start: self.terminal_drawer_height,
-        });
+    /// Starts dragging the terminal drawer's top edge from pointer height `y`, in a window
+    /// `viewport_h` high. It moves from where it stands, which a short window puts lower than the
+    /// height kept for it.
+    pub(crate) fn begin_terminal_drawer_drag(
+        &mut self,
+        y: f32,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (_, start) = self.chat_and_drawer_heights(viewport_h, cx);
+        self.seam_drag = Some(SeamDrag::TerminalDrawer { from_y: y, start });
         cx.notify();
     }
 
@@ -1180,12 +1185,32 @@ impl ConnMacApp {
 
     /// Applies one pointer move of a seam drag: the width follows the pointer between its
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
-    pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
+    pub(super) fn apply_seam_drag(
+        &mut self,
+        drag: SeamDrag,
+        x: f32,
+        y: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let (viewport_w, viewport_h) = viewport;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
-                self.terminal_drawer_height =
-                    clamp_terminal_drawer_height(start + (from_y - y), viewport_h);
+                let wanted = start + (from_y - y);
+                let (kept, (_, shown)) = (
+                    self.terminal_drawer_height,
+                    self.chat_and_drawer_heights(viewport_h, cx),
+                );
+                // As for the thread list: what is shown at the wanted height is where it stops.
+                self.terminal_drawer_height = wanted;
+                let (_, height) = self.chat_and_drawer_heights(viewport_h, cx);
+                if height != wanted {
+                    self.seam_drag = Some(SeamDrag::TerminalDrawer {
+                        from_y: y,
+                        start: height,
+                    });
+                }
+                self.terminal_drawer_height = if height == shown { kept } else { height };
             }
             SeamDrag::Sidebar {
                 from_x,
@@ -1245,7 +1270,13 @@ impl ConnMacApp {
 
     /// Moves the gap beside the sidebar or the right panel `by` points to the right, within the
     /// same limits as a drag, and keeps the width.
-    pub(super) fn move_seam_by(&mut self, right_panel: bool, by: f32, viewport: (f32, f32)) {
+    pub(super) fn move_seam_by(
+        &mut self,
+        right_panel: bool,
+        by: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let drag = if right_panel {
             let width = self.right_panel_effective_width(viewport.0);
             SeamDrag::RightPanel {
@@ -1260,7 +1291,7 @@ impl ConnMacApp {
                 initial: self.layout.sidebar_width,
             }
         };
-        self.apply_seam_drag(drag, by, 0.0, viewport);
+        self.apply_seam_drag(drag, by, 0.0, viewport, cx);
         self.seam_drag = None;
         self.remember_seam_width(drag);
     }

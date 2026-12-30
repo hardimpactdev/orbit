@@ -505,6 +505,141 @@ fn the_terminal_drawer_gives_way_to_the_composer_and_the_latest_message(cx: &mut
     }
 }
 
+/// The terminal's top edge moves with the pointer from where it stands, also where a short window
+/// puts it lower than the height kept for it, and turns back at once past a stop. Only a drag that
+/// moves it changes the kept height.
+#[gpui_kit::test]
+fn the_terminal_drawer_is_dragged_from_where_it_stands(cx: &mut TestAppContext) {
+    // The drawer starts a shell, which is read on a thread of its own.
+    cx.executor().allow_parking();
+    for (with_file, window_px) in [
+        (true, crate::MIN_WINDOW_HEIGHT_PX),
+        (false, crate::MIN_WINDOW_HEIGHT_PX),
+        (true, TEST_WINDOW_HEIGHT),
+    ] {
+        let at = format!("a file: {with_file}, {window_px}px");
+        let dock = Dock::mount(cx, Asks::Nothing, &[], false);
+        dock.show(cx, settled_thread(Asks::Nothing, &[]));
+        dock.type_text(cx, "a short draft");
+        let composer = cx.read(|cx| dock.chat.read(cx).composer_for_test());
+        if with_file {
+            dock.act(cx, |window, cx| {
+                composer.update(cx, |composer, cx| {
+                    let bytes = b"synthetic".to_vec();
+                    composer.stage_image_for_test("notes.txt", "text/plain", bytes, window, cx);
+                });
+            });
+        }
+        let resize = |cx: &mut TestAppContext, height: f32| {
+            cx.simulate_window_resize(dock.window, size(px(1000.0), px(height)));
+            settle_timeline(cx, dock.window);
+        };
+        let height =
+            |cx: &mut TestAppContext| f32::from(dock.must(cx, "terminal-drawer").size.height);
+        // Drawn edges stand on half points.
+        let near = |a: f32, b: f32, what: &str| {
+            assert!((a - b).abs() <= 0.5, "{at}, {what}: {a}, not {b}");
+        };
+        // Presses the edge, moves the pointer through `path` (down is positive, from the press)
+        // and returns the height after each move.
+        let drag = |cx: &mut TestAppContext, path: &[f32]| {
+            let edge = dock.must(cx, "terminal-drawer-resize").center();
+            dock.act(cx, |window, cx| {
+                window.pointer_move(edge, None, cx);
+                window.pointer_down(edge, MouseButton::Left, cx);
+            });
+            let mut heights = Vec::new();
+            let mut last = edge;
+            for by in path {
+                last = edge + point(px(0.0), px(*by));
+                dock.act(cx, |window, cx| {
+                    window.pointer_move(last, Some(MouseButton::Left), cx);
+                });
+                heights.push(height(cx));
+            }
+            dock.act(cx, |window, cx| {
+                window.pointer_up(last, MouseButton::Left, cx)
+            });
+            heights
+        };
+        resize(cx, window_px);
+        dock.act(cx, |window, cx| window.press("cmd-j", cx));
+        let shown = height(cx);
+        let short = window_px < TEST_WINDOW_HEIGHT;
+        assert_eq!(shown < 280.0, short, "{at}: {shown}");
+        if with_file && short {
+            near(shown, 213.75, "over the draft with its file");
+        }
+
+        // Resizing the window, a press without a move and a pull up where there is no room each
+        // leave the kept height.
+        resize(cx, TEST_WINDOW_HEIGHT);
+        near(height(cx), 280.0, "a taller window");
+        resize(cx, window_px);
+        near(height(cx), shown, "and back");
+        drag(cx, &[]);
+        if short {
+            let heights = drag(cx, &[-40.0]);
+            near(heights[0], shown, "no room to go up");
+            resize(cx, TEST_WINDOW_HEIGHT);
+            near(height(cx), 280.0, "a pull that moved nothing");
+            resize(cx, window_px);
+        }
+
+        // The first 20px move it 20px, and the thread has them in the same frame.
+        let card = dock.must(cx, "chat-composer-card");
+        let top = dock.must(cx, "terminal-drawer").top();
+        let heights = drag(cx, &[1.0, 20.0]);
+        near(heights[0], shown - 1.0, "1px down");
+        near(heights[1], shown - 20.0, "20px down");
+        near(
+            f32::from(dock.must(cx, "terminal-drawer").top() - top),
+            20.0,
+            "the edge",
+        );
+        near(
+            f32::from(dock.must(cx, "chat-composer-card").bottom() - card.bottom()),
+            20.0,
+            "the composer follows",
+        );
+        // It is the kept height now.
+        resize(cx, TEST_WINDOW_HEIGHT);
+        near(height(cx), shown - 20.0, "kept in a taller window");
+        resize(cx, window_px);
+
+        // It stops at 180px, and past it the first move back moves it.
+        let heights = drag(cx, &[400.0, 390.0]);
+        near(heights[0], 180.0, "the least");
+        near(heights[1], 190.0, "back from under the least");
+        // The same past the most.
+        let heights = drag(cx, &[-700.0, -695.0]);
+        near(heights[1], heights[0] - 5.0, "back from over the most");
+        if short {
+            near(heights[0], shown, "the most in a short window");
+        }
+
+        // A double click sets the default back.
+        let edge = dock.must(cx, "terminal-drawer-resize").center();
+        cx.update_window(dock.window, |_, window, cx| {
+            use gpui_kit::InputEvent as _;
+            let press = gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position: edge,
+                modifiers: gpui_kit::Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+        })
+        .expect("mounted window");
+        settle_timeline(cx, dock.window);
+        near(height(cx), shown, "the default, as far as it fits");
+        resize(cx, TEST_WINDOW_HEIGHT);
+        near(height(cx), 280.0, "the default");
+        assert_eq!(dock.prompt(cx), "a short draft", "{at}");
+    }
+}
+
 /// [`thread`] with its turn over, so the paragraph is the latest message.
 fn settled_thread(asks: Asks, queued: &[&str]) -> ThreadState {
     let mut thread = thread(asks, queued);
