@@ -334,6 +334,7 @@ impl ConnMacApp {
     pub(super) fn render_right_panel_column(
         &self,
         viewport_w: f32,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         use crate::panels::header::{
@@ -349,6 +350,7 @@ impl ConnMacApp {
                 .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
         let browser_titles = self.browser_tab_titles(cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
+        let tab_bar = self.right_panel.read(cx).tab_bar.clone();
         let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
             .as_ref()
@@ -412,6 +414,8 @@ impl ConnMacApp {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
                 active_tab: self.right_panel_tabs.id_of(&active_surface),
+                tab_bar: &tab_bar,
+                room: Some((self.right_panel_drawn_width(viewport_w), window)),
                 maximized: self.right_panel_maximized,
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
@@ -899,7 +903,7 @@ impl Render for ConnMacApp {
             .size_full()
             .overflow_hidden()
             .bg(hsla(outer_shell_fill(&self.tokens)))
-            .font_family(".SystemUIFont")
+            .font_family(crate::shell::UI_FONT)
             .text_size(px(self.geometry.ui_font_size_px))
             .line_height(px(self.geometry.ui_line_height_px))
             .text_color(hsla(self.tokens.foreground));
@@ -958,7 +962,7 @@ impl Render for ConnMacApp {
                 let width = ChatWidth::of(self.right_panel_drawn_width(viewport_w));
                 agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
             }
-            let column = self.render_right_panel_column(viewport_w, cx);
+            let column = self.render_right_panel_column(viewport_w, window, cx);
             root = if narrow && !maximized {
                 let bounds = narrow_panel_bounds(viewport, &self.geometry);
                 covered_chat.push(bounds);

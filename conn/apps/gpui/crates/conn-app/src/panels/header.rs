@@ -3,6 +3,7 @@
 //! maximize and close/toggle controls. Bottom-dock is deferred (`docs/scope.md` #16), so its
 //! button is not drawn.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use conn_state::thread_tabs::TabId;
@@ -12,8 +13,9 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    Window, div, px,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, ParentElement, Pixels, ScrollHandle,
+    SharedString, Styled, TextRun, Window, canvas, div, px,
 };
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
@@ -29,9 +31,16 @@ pub(crate) const HEADER_HEIGHT_PX: f32 = 44.0;
 const HEADER_PAD_START_PX: f32 = 8.0;
 /// Right inset for the far-right layout controls (`--workspace-controls-right`, 11px).
 const HEADER_PAD_END_PX: f32 = 11.0;
+/// Between the header's parts.
+const HEADER_GAP_PX: f32 = 4.0;
+/// The route switcher's width: at most this, and at least its icon with its insets.
+const ROUTE_MAX_WIDTH_PX: f32 = 150.0;
+const ROUTE_MIN_WIDTH_PX: f32 = 26.0;
 /// Open-panel tab height (`h-7`, 28px) and max width (`max-w-40`, 160px).
 const TAB_HEIGHT_PX: f32 = 28.0;
 const TAB_MAX_WIDTH_PX: f32 = 160.0;
+/// Inset at both ends of a tab (`px-2`).
+const TAB_PAD_PX: f32 = 8.0;
 /// Tab pill corner radius (`rounded-lg`, 8px).
 const TAB_RADIUS_PX: f32 = 8.0;
 /// Right-panel control button corner radius (`--control-radius: 6px`).
@@ -287,12 +296,232 @@ pub(crate) struct PanelRouteSwitcher<'a> {
     pub(crate) on_reload: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+/// Where the tab bar is scrolled to. It is the one place that scrolls the bar to the open tab.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabBarScroll {
+    handle: ScrollHandle,
+    /// The bar as it was when it last settled on the open tab.
+    settled: Rc<RefCell<Option<TabBar>>>,
+}
+
+/// What the open tab's place in the bar depends on.
+#[derive(Clone, Debug, PartialEq)]
+struct TabBar {
+    open: Option<TabId>,
+    tabs: Vec<(TabId, SharedString)>,
+    width: Pixels,
+    /// The header's width. Its controls can take up a change of it, so that the bar keeps its own.
+    header: Option<f32>,
+}
+
+impl TabBarScroll {
+    /// Brings the open tab whole into view when it, the tabs or the bar's width changed since the
+    /// last time. Otherwise the bar stays where it was scrolled by hand. Call it before the bar is
+    /// placed in the same frame: `bounds` are the bar's, and `tab` the open tab's as laid out,
+    /// without the scrolling.
+    fn settle(&self, bar: TabBar, bounds: Bounds<Pixels>, tab: Option<Bounds<Pixels>>) {
+        let mut settled = self.settled.borrow_mut();
+        if settled.as_ref() == Some(&bar) {
+            return;
+        }
+        let place = bar
+            .tabs
+            .iter()
+            .position(|(id, _)| Some(id) == bar.open.as_ref());
+        // Pages retitle their tabs by themselves, which leaves a bar scrolled away alone.
+        let retitled = settled
+            .as_ref()
+            .is_some_and(|before| before.differs_only_in_titles(&bar));
+        let away = retitled && !place.is_some_and(|place| self.shows_whole(place));
+        if let Some(tab) = tab.filter(|_| !away) {
+            let mut offset = self.handle.offset();
+            let (start, end) = (bounds.left() - tab.left(), bounds.right() - tab.right());
+            // A tab wider than the bar shows its start.
+            offset.x = offset.x.min(end).max(start);
+            self.handle.set_offset(offset);
+        }
+        *settled = Some(bar);
+    }
+
+    /// Whether the tab at `place` was whole in view in the last frame.
+    fn shows_whole(&self, place: usize) -> bool {
+        let (bar, scrolled) = (self.handle.bounds(), self.handle.offset().x);
+        // Offsets are rounded to hundredths of a pixel.
+        let slack = px(0.02);
+        self.handle.bounds_for_item(place).is_some_and(|tab| {
+            tab.left() + scrolled >= bar.left() - slack
+                && tab.right() + scrolled <= bar.right() + slack
+        })
+    }
+}
+
+/// The open tab. It tells where it is laid out, for [`TabBarScroll::settle`].
+struct OpenTab {
+    tab: AnyElement,
+    layout: Rc<Cell<Option<LayoutId>>>,
+}
+
+impl IntoElement for OpenTab {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for OpenTab {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.tab.request_layout(window, cx);
+        self.layout.set(Some(layout));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.tab.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.tab.paint(window, cx);
+    }
+}
+
+impl TabBar {
+    /// The bar's own width follows the open tab's title in a narrow header.
+    fn differs_only_in_titles(&self, other: &Self) -> bool {
+        self.open == other.open
+            && self.header == other.header
+            && self.tabs != other.tabs
+            && self.tabs.len() == other.tabs.len()
+            && self.tabs.iter().zip(&other.tabs).all(|(a, b)| a.0 == b.0)
+    }
+}
+
+/// How the header's controls stand, so that the open tab always fits whole beside them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeaderFit {
+    pad_start: f32,
+    pad_end: f32,
+    gap: f32,
+    button: f32,
+    route: RouteFit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RouteFit {
+    /// The route in words, at most this wide.
+    Label(f32),
+    /// Only its icon, as wide as the other controls.
+    Icon,
+}
+
+impl HeaderFit {
+    /// As designed, with room for everything.
+    const ROOMY: Self = Self {
+        pad_start: HEADER_PAD_START_PX,
+        pad_end: HEADER_PAD_END_PX,
+        gap: HEADER_GAP_PX,
+        button: LAYOUT_BUTTON_SIZE_PX,
+        route: RouteFit::Label(ROUTE_MAX_WIDTH_PX),
+    };
+    /// Everything as close as it gets: 24px controls without gaps, 4px from the header's ends.
+    const TIGHT: Self = Self {
+        pad_start: 4.0,
+        pad_end: 4.0,
+        gap: 0.0,
+        button: ADD_BUTTON_SIZE_PX,
+        route: RouteFit::Icon,
+    };
+
+    /// The fit for a header `width` wide whose open tab is `tab` wide. The route gives way first,
+    /// then the gaps and the buttons.
+    fn for_width(width: f32, tab: f32, route: bool, leading_edge: bool) -> Self {
+        let roomy = Self::ROOMY;
+        let leading = if leading_edge {
+            crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX - roomy.pad_start
+                + 2.0 * (roomy.button + roomy.gap)
+        } else {
+            0.0
+        };
+        let taken = leading
+            + roomy.pad_start
+            + tab
+            + roomy.gap
+            + ADD_BUTTON_SIZE_PX
+            + roomy.gap
+            + 2.0 * roomy.button
+            + roomy.gap
+            + roomy.pad_end;
+        let left = width - taken;
+        if !route {
+            return if left >= 0.0 { roomy } else { Self::TIGHT };
+        }
+        let left = left - roomy.gap;
+        if left < ROUTE_MIN_WIDTH_PX {
+            return Self::TIGHT;
+        }
+        Self {
+            route: RouteFit::Label(left.min(ROUTE_MAX_WIDTH_PX)),
+            ..roomy
+        }
+    }
+}
+
+/// How wide the tab titled `title` is.
+fn tab_width(title: &str, window: &Window) -> f32 {
+    let run = TextRun {
+        font: gpui_kit::font(crate::shell::UI_FONT),
+        ..TextRun::default()
+    };
+    let title =
+        conn_ui::text::shape_single_line(window, title.to_owned(), px(TAB_FONT_SIZE_PX), run, None);
+    let title = f32::from(title.width).ceil();
+    (2.0 * TAB_PAD_PX + TAB_CLOSE_SLOT_PX + TAB_GAP_PX + title).min(TAB_MAX_WIDTH_PX)
+}
+
 /// State passed to [`render_panel_header`].
 pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) open_tabs: &'a [(TabId, PanelSurface)],
     /// Each open browser tab's title (`surfaceTitle`).
     pub(crate) browser_titles: &'a [(conn_state::BrowserTabId, String)],
     pub(crate) active_tab: Option<&'a TabId>,
+    pub(crate) tab_bar: &'a TabBarScroll,
+    /// The header's width, with the window that measures the open tab for it. Without one the
+    /// header has all the room it wants.
+    pub(crate) room: Option<(f32, &'a Window)>,
     pub(crate) maximized: bool,
     /// The panel is maximized while the sidebar is collapsed, so the header owns the window's
     /// top-left corner: it clears the macOS traffic lights (`90px`) and shows the `PanelLeft`
@@ -372,12 +601,16 @@ pub(crate) fn render_panel_header(
     let mut tab_strip = h_flex()
         .id("right-panel-tab-strip")
         .a11y(gpui_kit::Role::TabList, "panel.tabs", "Right panel tabs")
+        .test_support()
         .min_w_0()
         .flex_shrink(1.0)
         .h_full()
         .items_center()
         .gap(px(4.0))
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(&props.tab_bar.handle);
+    let mut titles = Vec::with_capacity(props.open_tabs.len());
+    let open_layout = Rc::new(Cell::new(None));
 
     for (idx, (id, tab)) in props.open_tabs.iter().enumerate() {
         let active = Some(id) == props.active_tab;
@@ -401,6 +634,8 @@ pub(crate) fn render_panel_header(
             }
             _ => base_label,
         };
+        let label = SharedString::from(label);
+        titles.push((id.clone(), label.clone()));
         let icon_path = surface_icon_path(tab, props.addons, props.tokens.appearance);
         let group = SharedString::from(format!("right-panel-tab-group-{idx}"));
         let on_select = callbacks.on_select_tab.clone();
@@ -466,8 +701,7 @@ pub(crate) fn render_panel_header(
             .h(px(TAB_HEIGHT_PX))
             .max_w(px(TAB_MAX_WIDTH_PX))
             .flex_shrink_0()
-            .pl(px(8.0))
-            .pr(px(8.0))
+            .px(px(TAB_PAD_PX))
             .gap(px(TAB_GAP_PX))
             .items_center()
             .rounded(px(TAB_RADIUS_PX))
@@ -497,7 +731,7 @@ pub(crate) fn render_panel_header(
             .on_drag(
                 TabDrag {
                     id: id.clone(),
-                    label: label.clone().into(),
+                    label: label.clone(),
                     text: fg,
                     fill: highlight,
                 },
@@ -513,8 +747,55 @@ pub(crate) fn render_panel_header(
             .child(close_slot)
             .child(div().min_w_0().truncate().child(label));
 
-        tab_strip = tab_strip.child(tab_el);
+        tab_strip = tab_strip.child(if active {
+            let (tab, layout) = (tab_el.into_any_element(), open_layout.clone());
+            OpenTab { tab, layout }.into_any_element()
+        } else {
+            tab_el.into_any_element()
+        });
     }
+
+    let open_title = titles
+        .iter()
+        .find(|(id, _)| Some(id) == props.active_tab)
+        .map(|(_, title)| title);
+    let fit = match (props.room, open_title) {
+        (Some((width, window)), Some(title)) => HeaderFit::for_width(
+            width,
+            tab_width(title, window),
+            props.route_switcher.is_some(),
+            props.owns_window_leading_edge,
+        ),
+        _ => HeaderFit::ROOMY,
+    };
+
+    // Placed before the strip and as wide, so the strip scrolls in the frame that changed it.
+    let settle = {
+        let (tab_bar, open) = (props.tab_bar.clone(), props.active_tab.cloned());
+        let header = props.room.map(|(width, _)| width);
+        canvas(
+            move |bounds, window, _| {
+                let bar = TabBar {
+                    open,
+                    tabs: titles,
+                    width: bounds.size.width,
+                    header,
+                };
+                let tab = open_layout.get().map(|id| window.layout_bounds(id));
+                tab_bar.settle(bar, bounds, tab);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    };
+    let tab_strip = h_flex()
+        .relative()
+        .min_w_0()
+        .flex_shrink(1.0)
+        .h_full()
+        .child(settle)
+        .child(tab_strip);
 
     // Trailing `+` trigger and anchored `dropdown-glass` add-panel menu.
     let on_toggle_add = callbacks.on_toggle_add_menu.clone();
@@ -559,7 +840,7 @@ pub(crate) fn render_panel_header(
         .min_w_0()
         .h_full()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
     if props.owns_window_leading_edge {
         // `AppSidebarLayout.tsx`: the `28x28` `PanelLeft` reopen button at `x = 90px`,
         // followed by `Settings` (`28x28`, `4px` gap -> `x = 122px`).
@@ -631,10 +912,11 @@ pub(crate) fn render_panel_header(
         .flex_shrink_0()
         .h_full()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
 
     if let Some(switcher) = props.route_switcher {
-        right_controls = right_controls.child(render_route_switcher(switcher, props.tokens));
+        right_controls =
+            right_controls.child(render_route_switcher(switcher, fit.route, props.tokens));
     }
 
     let right_controls = right_controls
@@ -647,6 +929,7 @@ pub(crate) fn render_panel_header(
                 "Maximize right panel"
             },
             max_icon,
+            fit.button,
             props.maximized,
             fg,
             muted,
@@ -658,6 +941,7 @@ pub(crate) fn render_panel_header(
             "panel.toggle",
             "Toggle right panel",
             "superhero/sidebar-right.svg",
+            fit.button,
             props.panel_open,
             fg,
             muted,
@@ -678,11 +962,11 @@ pub(crate) fn render_panel_header(
         .pl(px(if props.owns_window_leading_edge {
             crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX
         } else {
-            HEADER_PAD_START_PX
+            fit.pad_start
         }))
-        .pr(px(HEADER_PAD_END_PX))
+        .pr(px(fit.pad_end))
         .items_center()
-        .gap(px(4.0));
+        .gap(px(fit.gap));
     window_drag_area(bar)
         .child(left_strip)
         .child(right_controls)
@@ -719,7 +1003,11 @@ fn route_pill_label(switcher: &PanelRouteSwitcher<'_>) -> String {
     compact_route_host(switcher.active_url)
 }
 
-fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> impl IntoElement {
+fn render_route_switcher(
+    switcher: PanelRouteSwitcher<'_>,
+    fit: RouteFit,
+    tokens: &Tokens,
+) -> impl IntoElement {
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
     let highlight = to_hsla(tokens.shell_highlight);
@@ -752,9 +1040,10 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         )
         .aria_expanded(switcher.menu_open)
         .h(px(ADD_BUTTON_SIZE_PX))
-        .max_w(px(150.0))
-        .px(px(7.0))
-        .gap(px(5.0))
+        .map(|el| match fit {
+            RouteFit::Label(width) => el.max_w(px(width)).px(px(7.0)).gap(px(5.0)),
+            RouteFit::Icon => el.w(px(ADD_BUTTON_SIZE_PX)).justify_center(),
+        })
         .items_center()
         .rounded(px(TAB_RADIUS_PX))
         .cursor_pointer()
@@ -785,7 +1074,9 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         } else {
             superhero_icon("superhero/globe.svg", 12.0, trigger_muted).into_any_element()
         })
-        .child(div().min_w_0().truncate().child(pill_label));
+        .when(matches!(fit, RouteFit::Label(_)), |el| {
+            el.child(div().min_w_0().truncate().child(pill_label))
+        });
 
     let mut anchor = div().relative().flex_shrink_0().child(trigger);
     if !switcher.menu_open {
@@ -1060,6 +1351,7 @@ fn header_icon_toggle(
     ax_id: &'static str,
     ax_label: &'static str,
     icon_path: &'static str,
+    side: f32,
     pressed: bool,
     fg: Hsla,
     muted: Hsla,
@@ -1069,9 +1361,10 @@ fn header_icon_toggle(
     let icon_color = if pressed { fg } else { muted };
     div()
         .id(id)
+        .test_support()
         .a11y_button(ax_id, ax_label)
         .aria_selected(pressed)
-        .size(px(LAYOUT_BUTTON_SIZE_PX))
+        .size(px(side))
         .rounded(px(TAB_RADIUS_PX))
         .flex()
         .flex_shrink_0()
@@ -1312,6 +1605,44 @@ mod tests {
             bundled: false,
             placeholder: None,
         }
+    }
+
+    /// Whatever the header's width, its parts and the open tab add up to it at most.
+    #[test]
+    fn the_header_leaves_the_open_tab_its_width() {
+        // The narrowest panel: the smallest window with the thread list open.
+        for width in 264..=900 {
+            for tab in [60.0, 108.0, TAB_MAX_WIDTH_PX] {
+                for route in [false, true] {
+                    let width = width as f32;
+                    let fit = HeaderFit::for_width(width, tab, route, false);
+                    let switcher = match (route, fit.route) {
+                        (false, _) => 0.0,
+                        (true, RouteFit::Icon) => ADD_BUTTON_SIZE_PX + fit.gap,
+                        (true, RouteFit::Label(most)) => most + fit.gap,
+                    };
+                    let needed = fit.pad_start
+                        + tab
+                        + ADD_BUTTON_SIZE_PX
+                        + switcher
+                        + 2.0 * fit.button
+                        + 3.0 * fit.gap
+                        + fit.pad_end;
+                    assert!(
+                        needed <= width,
+                        "{width}, {tab}, {route}: {needed}, {fit:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            HeaderFit::for_width(480.0, TAB_MAX_WIDTH_PX, true, false),
+            HeaderFit::ROOMY
+        );
+        assert_eq!(
+            HeaderFit::for_width(360.0, TAB_MAX_WIDTH_PX, false, false),
+            HeaderFit::ROOMY
+        );
     }
 
     #[test]

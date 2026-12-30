@@ -109,7 +109,7 @@ pub(crate) use self::database::TOO_MANY_PENDING_QUERIES;
 use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
-use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
+use self::header::{PanelHeaderCallbacks, PanelHeaderProps, TabBarScroll, render_panel_header};
 use self::task_agent::TaskAgentCrumbs;
 pub(crate) use self::task_agent::{TaskAgentPresentation, TaskAgentPresentationPhase};
 use self::terminal::TerminalPanel;
@@ -765,6 +765,7 @@ pub struct RightPanel {
     /// The Orbit document the file tab shows instead of `file`.
     orbit_document: Option<conn_state::OrbitDocumentRef>,
     add_menu_open: bool,
+    pub(crate) tab_bar: TabBarScroll,
     maximized: bool,
     project_id: Option<String>,
     workspace_root: Option<String>,
@@ -1076,6 +1077,7 @@ impl RightPanel {
             file: None,
             orbit_document: None,
             add_menu_open: false,
+            tab_bar: TabBarScroll::default(),
             maximized: false,
             project_id: None,
             workspace_root: None,
@@ -4813,6 +4815,8 @@ impl RightPanel {
                 open_tabs: &tabs,
                 browser_titles: &browser_titles,
                 active_tab: self.tabs.id_of(&active),
+                tab_bar: &self.tab_bar,
+                room: None,
                 maximized: self.maximized,
                 owns_window_leading_edge: false,
                 panel_open: true,

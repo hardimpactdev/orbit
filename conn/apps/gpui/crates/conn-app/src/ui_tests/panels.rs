@@ -4078,7 +4078,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
 }
 
 /// Mission Control (the `orbit` panel) as the profile registers it.
-fn registered_mission_control_addon() -> crate::panels::addons::PanelAddon {
+pub(super) fn registered_mission_control_addon() -> crate::panels::addons::PanelAddon {
     crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
             id: crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
