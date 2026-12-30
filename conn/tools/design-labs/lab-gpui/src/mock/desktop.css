@@ -1748,6 +1748,11 @@ dt {
 .chat-card:has(> .terminal) .composer-wrap {
   padding-bottom: var(--control-inset);
 }
+/* The lab's own inspector tab makes way for the terminal's buttons in a narrow window. */
+.lab-shell:has(.terminal) .lab-inspector-tab {
+  top: auto;
+  bottom: 24px;
+}
 /* Over the panel under it and the composer above it. */
 .terminal-resize {
   position: absolute;
