@@ -1,0 +1,253 @@
+//! Which document the Orbit bar under the page belongs to, against a scripted CEF host: the real
+//! panel and its real page view, on both Browser paths, without Chromium.
+#![expect(
+    clippy::expect_used,
+    reason = "a failed step is an assertion of the test"
+)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use conn_web::host_runtime::testing::ScriptedHost;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, Bounds, TestAppContext, WindowOptions};
+
+use super::*;
+use crate::declarative_browser::{DeclarativeBrowserPanel, set_test_enabled};
+use crate::isolated_surface::TestViewOpener;
+
+const ORIGIN: &str = "http://bridged.test";
+const FIRST: &str = "http://bridged.test/first";
+const PLAIN: &str = "http://bridged.test/plain";
+/// `{"request_id":"doc","profiler":{}}`, as a page with the bridge answers.
+const HEADER: &str = "eyJyZXF1ZXN0X2lkIjoiZG9jIiwicHJvZmlsZXIiOnt9fQ==";
+
+/// When the host reports a document's commit, beside its load. Chromium was seen to end a fast
+/// load, such as one from its cache, before the renderer reports the commit (`live_cef`).
+#[derive(Clone, Copy, Debug)]
+enum Commit {
+    First,
+    AfterStart,
+    Last,
+}
+
+struct Tab {
+    window: AnyWindowHandle,
+    page: Entity<BrowserPanel>,
+    host: Rc<RefCell<ScriptedHost>>,
+}
+
+impl Tab {
+    /// A tab restored on `url`, as at launch, once its page's view is there.
+    fn restored(cx: &mut TestAppContext, declarative: bool, url: &str) -> Self {
+        // Without a child process: the panel draws its own toolbar and the page.
+        let _mode = set_test_enabled(Some(declarative));
+        cx.executor().allow_parking();
+        let host = Rc::new(RefCell::new(ScriptedHost::default()));
+        let opener = host.clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(TestViewOpener(Rc::new(move |_, _| {
+                Ok(opener.borrow_mut().open())
+            })));
+        });
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        cx.update(|cx| conn_ui::theme::apply_kit_theme(&tokens, cx));
+        let (window, page) = if declarative {
+            let (window, panel) = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        DeclarativeBrowserPanel::new(tokens, Default::default(), window, cx)
+                    })
+                })
+                .expect("a window")
+            });
+            let tab: conn_state::BrowserTabId = 1;
+            cx.update_window(window, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.set_visible(true, cx);
+                    panel.queue_tab_url(tab, url.to_owned(), Navigation::Restore, cx);
+                    panel.select_tab(tab, "", Some(window), cx);
+                });
+            })
+            .expect("a window");
+            let page = cx
+                .read(|cx| panel.read(cx).browser_handle_for_test(tab))
+                .and_then(|page| page.upgrade())
+                .expect("the tab's page");
+            (window, page)
+        } else {
+            let (window, page) = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+                })
+                .expect("a window")
+            });
+            cx.update(|cx| {
+                page.update(cx, |page, cx| {
+                    page.restore(url, cx);
+                    page.set_visible(true, cx);
+                });
+            });
+            (window, page)
+        };
+        let tab = Self { window, page, host };
+        tab.draw(cx);
+        assert!(
+            cx.read(|cx| tab.page.read(cx).view.borrow().is_some()),
+            "declarative {declarative}: the page has a view"
+        );
+        tab
+    }
+
+    fn draw(&self, cx: &mut TestAppContext) {
+        for _ in 0..3 {
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .expect("a window");
+            cx.run_until_parked();
+        }
+    }
+
+    /// The host loads `url`, whose page has the bridge or not, and reports its commit at
+    /// `commit_at`. The panel takes each report before the next one comes.
+    fn load(&self, cx: &mut TestAppContext, url: &str, bridged: bool, commit_at: Commit) {
+        type Step = fn(&mut ScriptedHost, &str);
+        let commit: Step = |host, url| host.commit(url, ORIGIN);
+        let start: Step = |host, url| host.start_load(url);
+        let end: Step = |host, url| host.end_load(url, 200);
+        self.host
+            .borrow_mut()
+            .respond(url, bridged.then_some(HEADER));
+        for step in match commit_at {
+            Commit::First => [commit, start, end],
+            Commit::AfterStart => [start, commit, end],
+            Commit::Last => [start, end, commit],
+        } {
+            step(&mut self.host.borrow_mut(), url);
+            cx.run_until_parked();
+        }
+    }
+
+    /// The page takes its scripts until its bridge is in, which reports once: it has no inline
+    /// data. Then nothing is on its way.
+    fn announce(&self, cx: &mut TestAppContext, url: &str) {
+        loop {
+            let mut host = self.host.borrow_mut();
+            let script = host.next_script();
+            host.answer(&script, None);
+            if script.source.contains("reportLaravelToolbarPage")
+                && script.document == host.document()
+            {
+                let told = format!("window.__CONN_DOCUMENT__ = {};", script.document.0);
+                assert!(
+                    script.source.starts_with(&told),
+                    "the bridge knows its document"
+                );
+                host.console(&report("ready", None, url, script.document));
+                break;
+            }
+        }
+        cx.run_until_parked();
+    }
+
+    fn visit(&self, cx: &mut TestAppContext, url: &str, bridged: bool, commit_at: Commit) {
+        self.load(cx, url, bridged, commit_at);
+        self.announce(cx, url);
+    }
+
+    /// The bar as drawn, and the page area.
+    fn shown(&self, cx: &mut TestAppContext) -> (bool, Bounds<Pixels>) {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            (
+                window.try_find("laravel-toolbar-bar").is_some(),
+                window.find("browser-page-viewport").bounds(),
+            )
+        })
+        .expect("a window")
+    }
+}
+
+/// What the bridge in `document` writes to the console.
+fn report(kind: &str, data: Option<serde_json::Value>, url: &str, document: DocumentId) -> String {
+    let message = serde_json::json!({
+        "type": "laravelToolbar", "kind": kind, "data": data, "url": url, "document": document,
+    });
+    format!("{OVERLAY_RPC_PREFIX}{message}")
+}
+
+const COMMITS: [Commit; 3] = [Commit::Last, Commit::AfterStart, Commit::First];
+
+/// However a page with the bridge is reached, and in whichever order the host reports it, it has
+/// its bar. A page without the bridge in between has none, and its whole area.
+#[gpui_kit::test]
+fn every_way_to_a_bridged_page_shows_its_bar(cx: &mut TestAppContext) {
+    for declarative in [false, true] {
+        for commit in COMMITS {
+            let case = format!("declarative {declarative}, commit {commit:?}");
+            // Launch: the tab comes back on the page, on a view that was blank until now.
+            let tab = Tab::restored(cx, declarative, FIRST);
+            let full = tab.shown(cx).1;
+            tab.visit(cx, FIRST, true, commit);
+            let (bar, docked) = tab.shown(cx);
+            assert!(bar, "{case}: restored");
+            assert_eq!(full.bottom() - docked.bottom(), px(chrome::BAR_HEIGHT_PX));
+
+            // A step in history and a link are the same to the host: a new document each.
+            for way in ["back", "forward", "link", "reload"] {
+                tab.visit(cx, PLAIN, false, commit);
+                assert_eq!(
+                    tab.shown(cx),
+                    (false, full),
+                    "{case}: no strip before {way}"
+                );
+                tab.visit(cx, FIRST, true, commit);
+                assert_eq!(tab.shown(cx), (true, docked), "{case}: {way}");
+            }
+
+            // Loaded while another thread shows: its bar is there once it is back.
+            tab.visit(cx, PLAIN, false, commit);
+            cx.update(|cx| tab.page.update(cx, |page, cx| page.set_visible(false, cx)));
+            tab.load(cx, FIRST, true, commit);
+            cx.update(|cx| tab.page.update(cx, |page, cx| page.set_visible(true, cx)));
+            tab.announce(cx, FIRST);
+            assert_eq!(tab.shown(cx), (true, docked), "{case}: thread switch");
+        }
+    }
+}
+
+/// What a document still says once the next one started is about a page that is gone, before the
+/// next one commits and after.
+#[gpui_kit::test]
+fn a_late_report_of_the_first_document_never_brings_its_bar_back(cx: &mut TestAppContext) {
+    let data = || Some(serde_json::json!({ "request_id": "doc", "profiler": {} }));
+    for declarative in [false, true] {
+        let tab = Tab::restored(cx, declarative, FIRST);
+        let full = tab.shown(cx).1;
+        tab.visit(cx, FIRST, true, Commit::Last);
+        assert!(tab.shown(cx).0);
+        let first = tab.host.borrow().document();
+        let late = |cx: &mut TestAppContext, when: &str| {
+            for kind in ["page", "update", "ready"] {
+                let line = report(kind, data(), FIRST, first);
+                tab.host.borrow_mut().console(&line);
+                cx.run_until_parked();
+                assert_eq!(tab.shown(cx), (false, full), "{declarative}: {kind} {when}");
+            }
+        };
+        // To another address, and a reload that comes back without the bridge.
+        for next in [PLAIN, FIRST] {
+            tab.host.borrow_mut().respond(next, None);
+            tab.host.borrow_mut().start_load(next);
+            late(cx, "after the next started");
+            tab.host.borrow_mut().end_load(next, 200);
+            tab.host.borrow_mut().commit(next, ORIGIN);
+            late(cx, "after it committed");
+            tab.announce(cx, next);
+            late(cx, "after it reported");
+        }
+        // The document that is there now still gets its own.
+        tab.visit(cx, FIRST, true, Commit::Last);
+        assert!(tab.shown(cx).0, "{declarative}");
+    }
+}

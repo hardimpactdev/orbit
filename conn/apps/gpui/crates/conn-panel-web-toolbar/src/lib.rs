@@ -521,6 +521,19 @@ impl WebToolbar {
         cx.notify();
     }
 
+    /// Gives the flyout all the height it can have, without saving it as the user's choice.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fill_page_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.resize.drag_to(self.resize.available);
+        cx.notify();
+    }
+
+    /// The panel a click keeps open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pinned_for_test(&self) -> Option<PanelId> {
+        self.pinned
+    }
+
     // ─── Flyout resize ──────────────────────────────────────────────────────
 
     /// The flyout's distance from the page's edges, and from the bar's own.
@@ -1049,7 +1062,7 @@ impl WebToolbar {
                 .h(px(height + inset + bar_inset))
                 .child(sheet),
         )
-        .with_priority(3)
+        .with_priority(chrome::SHEET_LAYER_PRIORITY)
         .into_any_element()
     }
 
@@ -1074,7 +1087,7 @@ impl WebToolbar {
                         cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_drag(cx)),
                     ),
             )
-            .with_priority(4)
+            .with_priority(chrome::SHEET_LAYER_PRIORITY + 1)
             .into_any_element(),
         )
     }

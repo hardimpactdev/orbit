@@ -371,7 +371,7 @@ pub(crate) fn render_completions<T: 'static>(
                 .right_0()
                 .child(list),
         )
-        .with_priority(6)
+        .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY)
         .into_any_element(),
     )
 }

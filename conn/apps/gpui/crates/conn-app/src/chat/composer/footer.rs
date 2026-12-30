@@ -239,7 +239,7 @@ pub(super) fn render_permissions_chip(
                         popover_surface("composer-permissions-popup", tokens).child(section),
                     ),
                 )
-                .with_priority(3),
+                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
             );
     }
     slot.into_any_element()

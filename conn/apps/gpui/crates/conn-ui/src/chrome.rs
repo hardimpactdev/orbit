@@ -39,6 +39,17 @@ pub trait FloatingSurfaceExt: InteractiveElement + Sized {
         self.occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
+
+    /// Calls `dismiss` for a press outside this menu. A left press does only that, as beside a
+    /// macOS menu: what lies under the pointer, a sheet or a page, does not act on it.
+    fn dismissed_by_press_outside(self, dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_mouse_down_out(move |event, window, cx| {
+            dismiss(window, cx);
+            if event.button == MouseButton::Left {
+                cx.stop_propagation();
+            }
+        })
+    }
 }
 
 impl<T: InteractiveElement + Sized> FloatingSurfaceExt for T {}
@@ -1131,6 +1142,14 @@ pub fn empty_state(tokens: &Tokens, text: impl Into<SharedString>) -> Div {
 pub fn alpha(color: conn_theme::Rgba, a: f32) -> Hsla {
     to_hsla(color.with_alpha(a))
 }
+
+/// Paint order of a sheet that stays open over a panel's content, such as the Orbit toolbar's.
+/// What the sheet itself puts over the window (its resize drag) is one above it.
+pub const SHEET_LAYER_PRIORITY: usize = 3;
+
+/// Paint order of the menus and pickers the window opens: above every sheet, wherever they reach.
+/// A menu that hangs from one of them is one above it.
+pub const MENU_LAYER_PRIORITY: usize = 6;
 
 /// Paint order of full-window modals (Settings, the command palette). Popovers, menus and cards
 /// use deferred priorities 1 to 7; a modal must draw above all of them (Nick, #321).

@@ -115,7 +115,7 @@ enum ViewOpen {
 }
 
 /// Whether Chromium can make views now (a test's stand-in counts).
-fn runtime_running(cx: &gpui_kit::App) -> bool {
+pub(crate) fn runtime_running(cx: &gpui_kit::App) -> bool {
     #[cfg(test)]
     if cx.has_global::<TestPageHost>() {
         return true;

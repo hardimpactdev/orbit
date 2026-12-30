@@ -1288,7 +1288,7 @@ impl Render for Composer {
                         }))
                         .child(popup),
                 )
-                .with_priority(2),
+                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
             );
         }
 

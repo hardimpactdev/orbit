@@ -465,13 +465,13 @@ fn the_lock_and_document_come_from_the_snapshot() {
 }
 
 #[test]
-fn a_new_document_commit_is_reported_with_a_rising_serial() {
+fn a_new_document_commit_is_reported_with_its_id() {
     let mut fx = fixture(1);
     let page = PageId(3);
     let view = create(&mut fx, page);
     let (tx, rx) = mpsc::channel();
-    view.on_document_commit(move |serial, url| {
-        let _ = tx.send((serial, url.to_owned()));
+    view.on_document_commit(move |document, url| {
+        let _ = tx.send((document, url.to_owned()));
     });
     view.resume_events();
     for (doc, url) in [(2, "https://a.test/"), (3, "http://b.test/")] {
@@ -485,11 +485,15 @@ fn a_new_document_commit_is_reported_with_a_rising_serial() {
             }),
         );
     }
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 2
-    });
-    assert_eq!(rx.recv().expect("one"), (1, "https://a.test/".to_owned()));
-    assert_eq!(rx.recv().expect("two"), (2, "http://b.test/".to_owned()));
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(3)));
+    let next = || rx.recv().expect("a commit");
+    assert_eq!(next(), (DocumentId(2), "https://a.test/".to_owned()));
+    assert_eq!(next(), (DocumentId(3), "http://b.test/".to_owned()));
+    // The snapshot that shows the commit comes after it.
+    assert_eq!(
+        view.document(),
+        Some((DocumentId(3), "http://b.test".to_owned()))
+    );
 }
 
 #[test]
@@ -1377,9 +1381,7 @@ fn a_script_for_an_origin_waits_for_its_document_and_failures_hide_its_text() {
     run("early()");
     push(&mut fx.host, &commit(page, 2, "https://other.test"));
     push(&mut fx.host, &commit(page, 3, ORIGIN));
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 2
-    });
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(3)));
     let value = || JsOutcome::Value {
         json: "null".into(),
     };
@@ -1412,9 +1414,7 @@ fn a_script_for_an_origin_waits_for_its_document_and_failures_hide_its_text() {
 
     // A page that closes answers a script it still holds.
     push(&mut fx.host, &commit(page, 4, "https://other.test"));
-    pump_until(&fx, || {
-        view.sink.document_serial.load(Ordering::Acquire) == 3
-    });
+    pump_until(&fx, || lock(&view.sink.document).id == Some(DocumentId(4)));
     run("never()");
     push(
         &mut fx.host,

@@ -223,7 +223,7 @@ impl Composer {
                         }))
                         .child(render_menu(picker, tokens, cx)),
                 )
-                .with_priority(3),
+                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
             );
         }
         Some(slot.into_any_element())

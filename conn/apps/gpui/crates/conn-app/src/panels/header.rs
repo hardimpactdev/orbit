@@ -551,6 +551,7 @@ pub(crate) fn render_panel_header(
             props.addons,
             props.has_project,
             callbacks.on_add_tab,
+            callbacks.on_toggle_add_menu,
         ));
     }
 
@@ -822,6 +823,10 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         .border_color(glass_border)
         .shadow(vec![shadow])
         .floating_surface()
+        .dismissed_by_press_outside({
+            let on_dismiss = switcher.on_toggle_menu.clone();
+            move |window, cx| on_dismiss(window, cx)
+        })
         .child(
             div()
                 .px(px(8.0))
@@ -975,7 +980,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
                         .snap_to_window_with_margin(px(8.0))
                         .child(list),
                 )
-                .with_priority(1),
+                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
             ),
     );
     anchor
@@ -1095,6 +1100,7 @@ pub(crate) fn render_add_panel_menu(
     addons: &[PanelAddon],
     has_project: bool,
     on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
+    on_dismiss: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> impl IntoElement {
     // GPUI cannot blur what lies behind a popup, so use `dropdown-glass`'s own fallback for
     // that case (`@supports not (backdrop-filter)`: `var(--popover)`), not the 94% overlay.
@@ -1119,7 +1125,8 @@ pub(crate) fn render_add_panel_menu(
         .border_1()
         .border_color(glass_border)
         .shadow(vec![shadow])
-        .floating_surface();
+        .floating_surface()
+        .dismissed_by_press_outside(move |window, cx| on_dismiss(window, cx));
 
     for item in panel_menu_items(available_tabs, addons, has_project) {
         let slug = item.slug();
@@ -1190,7 +1197,7 @@ pub(crate) fn render_add_panel_menu(
                     .snap_to_window_with_margin(px(8.0))
                     .child(list),
             )
-            .with_priority(1),
+            .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
         )
 }
 

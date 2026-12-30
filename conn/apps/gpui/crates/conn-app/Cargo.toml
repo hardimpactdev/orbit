@@ -80,6 +80,7 @@ conn-markdown = { workspace = true, features = ["test-support"] }
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-panel-browser = { workspace = true, features = ["test-support"] }
 conn-panel-proto.workspace = true
+conn-panel-web-toolbar = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }

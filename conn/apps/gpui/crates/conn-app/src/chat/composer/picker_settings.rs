@@ -824,7 +824,7 @@ fn render_select(
                         .snap_to_window_with_margin(px(WINDOW_MARGIN_PX))
                         .child(menu),
                 )
-                .with_priority(5),
+                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY + 1),
             ),
         );
     }

@@ -100,6 +100,7 @@ impl Render for Harness {
                         &[],
                         true,
                         on_add_tab,
+                        Rc::new(|_, _| {}),
                     ))
                     .into_any_element()
             }

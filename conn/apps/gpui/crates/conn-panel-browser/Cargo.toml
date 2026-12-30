@@ -51,6 +51,7 @@ conn-assets.workspace = true
 conn-browser-panel.workspace = true
 conn-desktop = { workspace = true, features = ["test-support"] }
 conn-panel-web-toolbar = { workspace = true, features = ["test-support"] }
+conn-web = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }

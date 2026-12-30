@@ -414,7 +414,7 @@ pub(crate) fn render_thread_action_menu(
             .snap_to_window_with_margin(px(8.0))
             .child(list),
     )
-    .with_priority(6)
+    .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY)
     .into_any_element()
 }
 
@@ -587,7 +587,8 @@ fn render_menu_list(
                     }
                 }))
                 .child(submenu);
-            row = row.child(placed_submenu(popup).with_priority(6));
+            row = row
+                .child(placed_submenu(popup).with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY));
         }
         list = list.child(row);
     }

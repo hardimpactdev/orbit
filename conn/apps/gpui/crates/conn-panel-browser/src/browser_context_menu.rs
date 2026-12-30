@@ -14,8 +14,9 @@ use gpui_kit::{
 
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
-    MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX, MENU_LINE_PX,
-    MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
+    FloatingSurfaceExt as _, MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX,
+    MENU_LAYER_PRIORITY, MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight,
+    menu_surface,
 };
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
@@ -139,8 +140,12 @@ pub(super) fn render_context_menu<T: 'static>(
     });
 
     let mut list = menu_surface(SharedString::from("browser-context-menu"), tokens)
+        .test_support()
         .a11y(gpui_kit::Role::Menu, "browser.context-menu", "Page menu")
-        .on_mouse_down_out(cx.listener(move |this, _, window, cx| dismiss(this, window, cx)));
+        .dismissed_by_press_outside({
+            let panel = cx.entity();
+            move |window, cx| panel.update(cx, |this, cx| dismiss(this, window, cx))
+        });
 
     for (index, entry) in menu.entries.iter().enumerate() {
         match entry {
@@ -239,7 +244,7 @@ pub(super) fn render_context_menu<T: 'static>(
             .snap_to_window_with_margin(px(8.0))
             .child(list),
     )
-    .with_priority(6)
+    .with_priority(MENU_LAYER_PRIORITY)
     .into_any_element()
 }
 

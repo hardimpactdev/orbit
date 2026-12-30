@@ -1138,7 +1138,7 @@ fn render_project_filter_menu(
                     .snap_to_window_with_margin(px(chrome::BAR_INSET_PX))
                     .child(menu),
             )
-            .with_priority(3),
+            .with_priority(chrome::MENU_LAYER_PRIORITY),
         )
         .into_any_element()
 }

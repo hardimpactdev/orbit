@@ -7,6 +7,9 @@
 
   if (window.__CONN_GPUI_OVERLAY_BRIDGE__) return;
 
+  // The document this bridge is in, for Conn to tell a late report of an earlier page.
+  const DOCUMENT = window.__CONN_DOCUMENT__;
+
   const plain = (value) => {
     try {
       return JSON.parse(JSON.stringify(value));
@@ -39,9 +42,9 @@
     window.__CONN_TOOLBAR_PAGE_REPORTED__ = true;
     const data = window.__LARAVEL_TOOLBAR_DATA__;
     if (data && typeof data === "object") {
-      emit({ type: "laravelToolbar", kind: "page", data: plain(data), url: location.href });
+      emit({ type: "laravelToolbar", kind: "page", data: plain(data), url: location.href, document: DOCUMENT });
     } else {
-      emit({ type: "laravelToolbar", kind: "ready", url: location.href });
+      emit({ type: "laravelToolbar", kind: "ready", url: location.href, document: DOCUMENT });
     }
   };
   if (document.readyState === "loading") {
@@ -54,7 +57,7 @@
     window.addEventListener("laravel-toolbar:update", (event) => {
       const data = event && event.detail && event.detail.data;
       if (data && typeof data === "object") {
-        emit({ type: "laravelToolbar", kind: "update", data: plain(data), url: location.href });
+        emit({ type: "laravelToolbar", kind: "update", data: plain(data), url: location.href, document: DOCUMENT });
       }
     });
   }
