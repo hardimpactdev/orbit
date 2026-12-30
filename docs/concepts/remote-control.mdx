@@ -56,17 +56,31 @@ VMs created before Remote Control had its own port keep working as they are. The
 
 ## Revocation
 
-A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. A Mac host's Remote Control route records each connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Orbit Agent action `remote_control.drop_peer` with `peer_ip`, and with `instance_id` to limit it to one Instance:
+<Note>Terminal is being built. No node can have it on yet.</Note>
 
-| Change | Peer address | Hosts |
+A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. Two kinds of host can hold them: a Mac host, for its screen, devices and VMs, and a node with Terminal on. Each host knows a connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Orbit Agent action `remote_control.drop_peer` with `peer_ip`, once to each host concerned. An `instance_id` would limit it to one Instance; a revocation covers them all. `scope` says which of the peer's connections end:
+
+| `scope` | What ends on the host |
+| --- | --- |
+| none, or `all` | Every connection of the peer |
+| `host` | Its connections to the screen, the devices and the VMs, but not Terminal |
+| `terminal` | Its Terminal connections alone |
+
+The change decides the hosts and the scope:
+
+| Change | Peer address | Hosts and scope |
 | --- | --- | --- |
-| [Grant removal](/api/node/access-remove) | The consumer's | The serving node, when it is a Mac host. Every Mac host when the serving node is the Hub node. |
-| Identity change (name, address or key) | The node's address before the change | Every other Mac host |
-| Node removal | The node's | Every other Mac host |
+| [Removal of a grant](/api/node/access-remove) to a Mac host | The consumer's | That Mac, no scope |
+| Removal of a grant to a Linux node with Terminal on | The consumer's | That node, `terminal` |
+| Removal of access to the Hub node | The consumer's | Every Mac host, `host`. The Hub node too when it has Terminal on, `terminal`. |
+| Identity change (address or key) | The node's address before the change | Every other Mac host and every other node with Terminal on, no scope |
+| Node removal | The node's | Every other Mac host and every other node with Terminal on, no scope |
 
-The host closes the peer's live Remote Control connections on the Instance, or on all its Instances, at once. For the next 70 seconds it refuses that peer's new Remote Control connections there: a token issued just before the revocation lives 60 seconds, and the guest accepts it 5 seconds past its expiry. Other peers and the Conn Server route are not affected. The guest takes no part.
+A Terminal session rests on a grant to its own node, so losing access to the Hub node ends none on other nodes. A host that has several of these features gets one order. If the Hub node is itself a Mac host with Terminal on, that order has no scope.
 
-When a host cannot drop the connections, the request answers `502 node_access.revoke_failed` with a `details.failures[]` entry of kind `remote_control` naming the host. Repeating the request sends the drop again, also when the grant is already gone.
+The host closes the connections at once. For the next 70 seconds it refuses that peer's new Remote Control connections there: a token issued just before the revocation lives 60 seconds, and the guest accepts it 5 seconds past its expiry. Other peers and the Conn Server route are not affected. The guest takes no part.
+
+When a host cannot drop the connections, the request answers `502 node_access.revoke_failed` with a `details.failures[]` entry of kind `remote_control` naming the host. The other hosts are still told. Repeating the request sends the drop again, also when the grant is already gone. An offline Linux node with Terminal on, or one that never connected, fails the request with code `unreachable` until it is back. The Hub leaves out only an online Linux node whose agent reports that it cannot run Terminal.
 
 ## Token format
 

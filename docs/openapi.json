@@ -2722,7 +2722,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Revokes `consumer_node_id`'s access to act on `serving_node_id` through the Hub and runs registered removal hooks.",
+        "description": "Revokes `consumer_node_id`'s access to act on `serving_node_id` through the Hub and runs registered removal hooks. One ends the consumer's live Remote Control connections: all of them on a serving Mac, and its Terminal sessions on a serving Linux node with Terminal on. For the Hub node it ends the screen, device and VM connections on every Mac host, and Terminal sessions on the Hub node alone.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ServingNodeId"
@@ -2757,7 +2757,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "502": {
-            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). `details` names the grant's `consumer_node` and `serving_node`, and `failures` each target that still holds credentials. Retry the removal to finish: it revokes only what is left.",
+            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). `details` names the grant's `consumer_node` and `serving_node`, and `failures` each target that still holds credentials. Retry the removal to finish: it revokes what is left, and tells every Remote Control host again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -34711,7 +34711,7 @@
                     "items": {
                       "$ref": "#/components/schemas/NodeAccessRevokeFailure"
                     },
-                    "description": "One entry per target that still holds credentials. Targets that were revoked are not listed, and a repeat of the request does not revoke them again."
+                    "description": "One entry per target that still holds credentials. Targets that were revoked are not listed. A repeat of the request does not revoke them again, except that every Remote Control host is told again."
                   }
                 },
                 "description": "A grant removal also names its `consumer_node` and `serving_node`."
@@ -34750,7 +34750,7 @@
               "bus",
               "remote_control"
             ],
-            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, the message bus's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
+            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, the message bus's connections, or the live Remote Control connections on a Mac host or a node with Terminal on (`serving_node` names the host)."
           },
           "serving_node": {
             "type": "string",

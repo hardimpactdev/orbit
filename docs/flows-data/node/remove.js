@@ -34,7 +34,7 @@
       "  %%> - starts a `node.remove` Operation with `input: {\"offline\", \"force\"}` and spawns the background job",
       "  Note over GW: Remove the node's grants & revoke its credentials<br/>before the job starts",
       "  %%> What it does:",
-      "  %%> - removes the node's grants, then revokes its Conn sessions, NATS and message bus connections and Remote Control",
+      "  %%> - removes the node's grants, then revokes its Conn sessions, NATS and message bus connections and Remote Control. Every other Mac host and every other node with Terminal on gets one remote_control.drop_peer without a scope, which ends all of the node's connections there",
       "  %%> - an Instance that is asleep, by the Hub's record or its node's answer `conn.environment_asleep`, does not hold up the removal: under the Instance's lock its sessions move to `conn_pending_instance_revocations`, which outlives the node. They are revoked before the Instance is recorded awake, or by its transfer, and go with the Instance",
       "  %%> - every other failure refuses the removal (`502 node_access.revoke_failed`): an awake Instance whose Conn Server refuses, a serving node that is offline, a timeout, or a host Conn Server",
       "  %%> - a refused revocation frees the claim and starts no Operation; the grants stay removed, and a repeat revokes what is left",

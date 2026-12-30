@@ -1091,6 +1091,135 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     assert_eq!(seen.revoked_identities, ["nick", "sabre", "nick", "nick"]);
 }
 
+/// Whether the agent of node `beast` refuses the orders of [`terminal_hub`].
+static BEAST_REFUSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const AGENT_SECRET: &str = "synthetic-terminal-secret";
+
+/// A Hub with its real hooks, whose agents answer every order, but `beast` only while it is told to.
+fn terminal_hub() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new_with_node(|node, _, _| {
+            if node == "beast" && BEAST_REFUSES.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(orbit_proto::ActionError::coded(
+                    "terminal.failed",
+                    AGENT_SECRET,
+                ));
+            }
+            Ok(json!({"dropped": 1}))
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A Terminal node that cannot be told fails the revocation. The grant stays deleted, an identity stays as it was, the
+/// other hosts are told, and the same request finishes the work once the node answers.
+#[laravel::test(app = terminal_hub)]
+async fn a_terminal_node_that_cannot_be_told_fails_the_removal_until_a_repeat(app: Application) {
+    use crate::api::remote_control_tests::{drops_since, linux_node, terminal_agent_online};
+    use std::sync::atomic::Ordering;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    for (name, ip) in [
+        ("beast", "10.44.0.2"),
+        ("shark", "10.44.0.3"),
+        ("new", "10.44.0.4"),
+    ] {
+        linux_node(name, ip, true).await;
+    }
+    terminal_agent_online("beast").await;
+    terminal_agent_online("shark").await;
+    let all = |host: &str, ip: &str| (host.to_owned(), json!({"peer_ip": ip}));
+    let terminal = |host: &str| {
+        [(
+            host.to_owned(),
+            json!({"peer_ip": "10.44.0.6", "scope": "terminal"}),
+        )]
+    };
+    let failure = |host: &str, code: RevokeFailureCode| {
+        json!(RevokeFailure::new(
+            RevokeTargetKind::RemoteControl,
+            host,
+            None,
+            code
+        ))
+    };
+    // Sends a request that must fail for exactly `failures`, and answers what the agents were told.
+    let refused = async |method: Method, uri: &str, body: Option<Value>, failures: Vec<Value>| {
+        let before = agent.runs().len();
+        let (status, reply) = call(&s, method, uri, body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+        assert_eq!(reply["error"]["code"], "node_access.revoke_failed");
+        assert_eq!(reply["error"]["details"]["failures"], json!(failures));
+        assert!(!reply.to_string().contains(AGENT_SECRET), "{reply}");
+        drops_since(agent, before)
+    };
+    let done = async |method: Method, uri: &str, body: Option<Value>, expected: StatusCode| {
+        let before = agent.runs().len();
+        let (status, reply) = call(&s, method, uri, body).await;
+        assert_eq!(status, expected, "{reply}");
+        (reply, drops_since(agent, before))
+    };
+
+    // An online node whose agent refuses, one that went offline, and one that never connected.
+    for (host, code, told) in [
+        ("beast", RevokeFailureCode::Rejected, true),
+        ("shark", RevokeFailureCode::Unreachable, false),
+        ("new", RevokeFailureCode::Unreachable, false),
+    ] {
+        grant(&app, host, "nick").await;
+        BEAST_REFUSES.store(host == "beast", Ordering::SeqCst);
+        if host == "shark" {
+            crate::presence::test_go_offline(&s, host, Utc::now()).await;
+        }
+        let uri = format!("/api/v1/nodes/{host}/access/nick");
+        let expected = if told {
+            terminal(host).to_vec()
+        } else {
+            vec![]
+        };
+        for _ in 0..2 {
+            let sent = refused(Method::DELETE, &uri, None, vec![failure(host, code)]).await;
+            assert_eq!(sent, expected, "{host}");
+            assert!(!db::access::has_grant("nick", host).await.unwrap());
+        }
+        BEAST_REFUSES.store(false, Ordering::SeqCst);
+        terminal_agent_online(host).await;
+        let (reply, sent) = done(Method::DELETE, &uri, None, StatusCode::OK).await;
+        assert_eq!(reply["data"]["already_absent"], true);
+        assert_eq!(sent, terminal(host));
+        assert!(!db::access::has_grant("nick", host).await.unwrap());
+    }
+
+    let address = async || {
+        let nick = db::get_node("nick").await.unwrap();
+        nick.expect("nick stays").wireguard_ip.unwrap()
+    };
+    let gone = || vec![failure("shark", RevokeFailureCode::Unreachable)];
+    let uri = "/api/v1/nodes/nick";
+
+    crate::presence::test_go_offline(&s, "shark", Utc::now()).await;
+    let moved = Some(json!({"wireguard_ip": "10.44.0.36"}));
+    let sent = refused(Method::PATCH, uri, moved.clone(), gone()).await;
+    assert_eq!(sent, ["beast", "new"].map(|host| all(host, "10.44.0.6")));
+    assert_eq!(address().await, "10.44.0.6");
+    terminal_agent_online("shark").await;
+    let (_, sent) = done(Method::PATCH, uri, moved, StatusCode::OK).await;
+    let hosts = ["beast", "new", "shark"];
+    assert_eq!(sent, hosts.map(|host| all(host, "10.44.0.6")));
+    assert_eq!(address().await, "10.44.0.36");
+
+    crate::presence::test_go_offline(&s, "shark", Utc::now()).await;
+    let forced = Some(json!({"offline": true, "force": true}));
+    let sent = refused(Method::DELETE, uri, forced.clone(), gone()).await;
+    assert_eq!(sent, ["beast", "new"].map(|host| all(host, "10.44.0.36")));
+    assert_eq!(address().await, "10.44.0.36");
+    terminal_agent_online("shark").await;
+    let (_, sent) = done(Method::DELETE, uri, forced, StatusCode::ACCEPTED).await;
+    assert_eq!(sent, hosts.map(|host| all(host, "10.44.0.36")));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn node_list_and_show_distinguish_operator_nodes_from_offline_agents(app: Application) {
     let s = state(&app).await;

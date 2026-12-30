@@ -1977,7 +1977,7 @@ fn own_result(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -2218,7 +2218,7 @@ mod tests {
 
     /// A writer the log test reads back.
     #[derive(Clone, Default)]
-    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct Captured(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Captured {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2236,7 +2236,7 @@ mod tests {
     /// subscriber, `conclude`'s log line can stay cached as wanted by nobody, and a thread-local subscriber never
     /// sees it. So a test that reads the log back runs again as the only test of a child process (`cargo test`
     /// shares one process across tests; nextest does not) and passes when that child does.
-    fn with_captured(
+    pub(crate) fn with_captured(
         test: &str,
         subscriber: impl tracing::Subscriber + Send + Sync + 'static,
         f: impl FnOnce(),

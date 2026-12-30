@@ -783,15 +783,15 @@ pub mod action {
     /// Params `{"instance_id", "subjects"}`. Revokes the sessions under the subjects on the Instance's Conn Server through its HTTP API, which
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
-    /// Params `{"instance_id"?, "peer_ip"}` on macOS. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app, the device relay and every Instance
-    /// when `instance_id` is absent, and refuses that peer's new connections there for
-    /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
-    /// `{"dropped"}`, the number of VM route connections closed.
+    /// Params `{"instance_id"?, "peer_ip", "scope"?}`. Closes every live Remote Control connection from WireGuard
+    /// address `peer_ip` to Instance `instance_id`, or to the host app, the device relay, every Instance and the node's
+    /// Terminal when `instance_id` is absent, and refuses that peer's new connections there for
+    /// [`crate::remote_control::DROP_REFUSAL_SECS`]. `scope` ([`crate::remote_control::DropPeerScope`]) limits it to
+    /// some of these; absent means all. A Mac agent that predates `scope` ignores it, and has no Terminal. Conn Server
+    /// routes and other peers are untouched. Answers `{"dropped"}`, the number of VM route connections closed.
     ///
-    /// Params `{"peer_ip", "scope"?}` on Linux ([`crate::remote_control::DropPeerScope`]), which serves only the Terminal
-    /// and refuses an `instance_id`. Ends the peer's Terminal streams and refuses it as above; the scope `host` drops
-    /// nothing. Answers the same `{"dropped"}`, which counts no Terminal stream and so is always 0.
+    /// A Linux node serves only the Terminal and refuses an `instance_id`. The scope `host` drops nothing there, and
+    /// `dropped` counts no Terminal stream, so it is always 0.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
     /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
     /// only. Applies the device relay's settings without touching Remote Control, and reports the order's digest as
