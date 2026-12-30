@@ -38,7 +38,7 @@ pub struct RouteChanges<'a> {
     members: BTreeMap<i64, Vec<&'a str>>,
     /// The active Router of each Cluster that has one.
     routers: Vec<(i64, String)>,
-    _claim: Claim,
+    claim: Claim,
 }
 
 impl<'a> RouteChanges<'a> {
@@ -95,7 +95,7 @@ impl<'a> RouteChanges<'a> {
             state,
             members,
             routers,
-            _claim: claim,
+            claim,
         })
     }
 
@@ -126,6 +126,12 @@ impl<'a> RouteChanges<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Keeps the Clusters for a change that nothing of them follows ([`Self::refresh`]).
+    #[must_use]
+    pub fn into_claim(self) -> Claim {
+        self.claim
     }
 
     /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they

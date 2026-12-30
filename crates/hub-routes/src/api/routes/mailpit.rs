@@ -81,6 +81,8 @@ impl Desired {
     pub async fn publish(self, state: &AppState, step: &str) -> Result<(), JobError> {
         // The Cluster before the node's send, as every Route change takes them.
         let cluster = RouteChanges::lock_managed(state, &self.node).await?;
+        // The inbox itself is on the node. Its visitors come through the Router.
+        cluster.open_members().await?;
         let send = claim_send(state, &self.node).await?;
         let conflict = || {
             JobError::coded(

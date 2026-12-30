@@ -37,6 +37,13 @@ sequenceDiagram
       %%> Result:
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
+      opt a private Route on a node with strict access, in a Cluster with an active Router
+        Note over GW: Hold the Cluster, check the Router's way<br/>firewall.path_not_open
+        %%> What it does:
+        %%> - the serving node has to admit the Router on its HTTPS port. A Router that missed its last configuration takes it first
+        %%> Failure:
+        %%> - `firewall.path_not_open` when it does not: Caddy gets nothing, and the previous target keeps serving
+      end
       opt a public Route
         Note over GW: Open the serving node's web ports<br/>firewall.path_not_open
         %%> What it does:

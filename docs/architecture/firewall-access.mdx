@@ -73,7 +73,7 @@ Before Caddy gets a new or changed Route, every connection the site needs has to
 
 - **To the upstream.** The Hub opens the port of the Node Process behind it to the serving node. A port that no Node Process publishes is never opened: a strict node needs an operator's allow or another exposure for it. An upstream on the serving node itself or outside the fleet needs nothing.
 - **Through a Router.** On the Router of a Cluster, a proxy to `https://<name>.prod` leads to the member that serves the name, so the firewall of that member counts, on its own HTTPS port. While the Cluster changes its Router or one of the two addresses, nobody can tell where Caddy dials, and a strict member refuses the Route until that is finished. A Router that missed its last configuration takes it first.
-- **From visitors.** A public Route opens the web ports of its serving node to everyone, HTTPS over UDP too. A private Route never does. In a Cluster it needs the Router to reach the serving node.
+- **From visitors.** A public Route opens the web ports of its serving node to everyone, HTTPS over UDP too. A private Route never does. In a Cluster it needs the Router to reach the serving node, also when only its upstream or Instance changes. The inbox that `mail-dev` publishes needs the same.
 - **After a restart.** A Hub restart ends a running change and its paths. Caddy may have the change by then, so the Hub converges the nodes of that Route, and they serve what is on record.
 
 ## An unfinished attachment

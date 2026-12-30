@@ -28,7 +28,7 @@ use chrono::Utc;
 use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
 use orbit_hub_core::firewall::paths;
-use orbit_proto::action;
+use orbit_proto::{action, firewall::exposure::Access};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1174,6 +1174,10 @@ impl Change {
                 } else {
                     None
                 };
+                let _member = match (&cluster, &self) {
+                    (None, Self::Update { .. }) => hold_member(&s, &route).await?,
+                    _ => None,
+                };
                 let published = self.publish(&s, route).await?;
                 let committed = db::transaction(async |_| {
                     let committed = published.try_commit().await?;
@@ -1460,9 +1464,11 @@ async fn target_set(
             move |s| async move {
                 let mut candidate = route;
                 candidate.instance_id = Some(target_id);
-                Change::Target.publish(&s, candidate).await
+                let member = hold_member(&s, &candidate).await?;
+                let published = Change::Target.publish(&s, candidate).await?;
+                Ok((published, member))
             },
-            PublishedRoute::commit,
+            |(published, _member)| async move { published.commit().await },
         );
     }
     Ok(accepted(op))
@@ -1906,6 +1912,25 @@ async fn hold_cluster<'a>(
         cluster.open_members().await?;
     }
     Ok(cluster)
+}
+
+/// Holds the Cluster of a private `route` for a change that its Router and DNS have nothing to follow in, such as another upstream or
+/// Instance. Visitors come through the Router all the same, so a node with strict access has to admit it. One with legacy access
+/// does, and holds nothing up.
+async fn hold_member(
+    state: &AppState,
+    route: &Route,
+) -> Result<Option<crate::locks::Claim>, JobError> {
+    let node = db::get_node(&route.node).await.map_err(db_err)?;
+    let strict = node.is_some_and(|node| node.firewall.access == Access::Strict);
+    if route.publication != "private" || !strict {
+        return Ok(None);
+    }
+    // No admission check keeps every such change apart from those of the Cluster.
+    let cluster =
+        operations::cluster_routes::RouteChanges::lock_managed(state, &route.node).await?;
+    cluster.open_members().await?;
+    Ok(Some(cluster.into_claim()))
 }
 
 pub async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {

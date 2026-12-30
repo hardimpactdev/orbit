@@ -43,7 +43,7 @@ sequenceDiagram
       %%> What it does:
       %%> - checks that the sites the Router serves work without its earlier configuration, has the `dns` node confirm the current zone, waits for earlier answers to expire, then sends the Router its current configuration
       %%> - does the same for the serving node if it is a former Router that kept its configuration
-      %%> - for a Route that is or becomes private, checks that the serving node admits the Router on its HTTPS port
+      %%> - for a Route that is or becomes private, checks that the serving node admits the Router on its HTTPS port. When only the upstream changes, a serving node with strict access gets this step, and any other one skips it
       %%> Failure:
       %%> - `firewall.path_not_open` when a strict node would drop the new connection, or the error of the `dns` node or the Router: the serving node gets nothing and the Route stays as it was
     end
