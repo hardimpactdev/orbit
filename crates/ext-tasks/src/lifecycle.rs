@@ -182,7 +182,7 @@ enum Trigger {
     /// The task entered `todo`, the Project's default finished refreshing, or the Hub started, while the start
     /// waited.
     Resumed,
-    /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
+    /// The Linux FIFO start worker (`queue::drain_linux`).
     LinuxDrain,
 }
 
@@ -2850,6 +2850,8 @@ async fn run(
                 TaskResult::Completed,
             ),
         };
+        // A wake that waited for slots reserved its node: the end reopens it.
+        crate::wake::retire(worker, id).await?;
         let first = store::end(id, status, Utc::now()).await?;
         worker.task_ended(id, ended).await?;
         workflow::stop(id).await?;

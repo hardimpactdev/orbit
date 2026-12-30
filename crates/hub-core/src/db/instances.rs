@@ -1179,10 +1179,11 @@ pub async fn set_environment(
 
 pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        let freed_linux_slot = if next_power != power::AWAKE {
-            is_counted_linux_task_copy(id).await?
+        // A task copy that someone else woke needs no wake of its own any more: a deferred one is looked at again.
+        let changed_linux_slots = if next_power == power::AWAKE {
+            is_sleeping_linux_task_copy(id).await?
         } else {
-            false
+            is_counted_linux_task_copy(id).await?
         };
         sql("UPDATE instances SET power = ?2, updated_at = ?3 WHERE id = ?1")?
             .bind(id)
@@ -1190,7 +1191,7 @@ pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<
             .bind(ts(now))
             .update()
             .await?;
-        if freed_linux_slot {
+        if changed_linux_slots {
             crate::extensions::linux_task_capacity_changed().await?;
         }
         realtime::updated(Record::Instance(id)).await

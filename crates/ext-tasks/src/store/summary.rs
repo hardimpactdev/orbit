@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     Project, Result, Row, TaskInstance, card, id_list, opt_time, parse_time, project_row, sql,
-    start_row, subtasks_of,
+    start_row, subtasks_of, waiting,
 };
 use crate::{
     brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
@@ -216,7 +216,8 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
          )
          SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since,
                 s.start_requested_at IS NOT NULL, COALESCE((SELECT name FROM node_names WHERE id = s.host), s.host), s.slot_taken_at IS NOT NULL, s.start_requested_at,
-                s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id
+                s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id,
+                i.wake_waiting_code, i.wake_waiting_message, i.wake_waiting_since
          FROM task_starts s LEFT JOIN positions p ON p.task_id = s.task_id
          LEFT JOIN task_instances i ON i.task_id = s.task_id
          WHERE s.task_id IN (SELECT value FROM json_each(?1)) ORDER BY s.reserved",
@@ -233,6 +234,7 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         summary.wake = crate::wake::WakeRecord {
             requested: row.try_get(12)?,
             operation: row.try_get(13)?,
+            waiting: waiting(&row, 14)?,
         };
     }
 

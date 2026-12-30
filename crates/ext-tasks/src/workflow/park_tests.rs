@@ -223,7 +223,7 @@ async fn an_approved_draft_parks_while_hosted_ci_runs_and_turns_ready_asleep(_ap
 
     ci_ends(&fake, group.id, None).await;
     ready(group.id, &commit(HEAD)).await.unwrap();
-    crate::wake::settled().await;
+    crate::wake::settled_claims().await;
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(
         tasks::status_of(&task).unwrap(),
@@ -243,7 +243,7 @@ async fn a_parked_draft_wakes_for_the_repair_of_red_ci(_app: Application) {
 
     ci_ends(&fake, group.id, Some("lint failed on this head")).await;
     woken(&fake).await;
-    crate::wake::settled().await;
+    crate::wake::settled_claims().await;
     let turn = fake
         .calls()
         .iter()

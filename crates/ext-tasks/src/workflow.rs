@@ -6406,11 +6406,9 @@ async fn save_progress(
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     // A wake a restart interrupted starts again in the background; its end resumes the steps that waited for it.
     let waking = tasks_store::requested_wakes().await?;
-    for &(task, mac) in &waking {
-        // The shared Mac drain reclaims pinned slots before admitting queued starts.
-        if !mac {
-            wake::start(task).await;
-        }
+    // The shared Mac drain reclaims pinned slots before admitting queued starts.
+    if waking.iter().any(|&(_, mac)| !mac) {
+        crate::queue::wake_linux(host).await;
     }
     // Each open task that only waits parks once the loop let go of its lock; the Hub's start does not wait for it.
     let mut settled = Vec::new();
