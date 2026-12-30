@@ -187,6 +187,18 @@ fn task_cells(project: &str) -> [Cell<'_>; 2] {
     TaskResult::ALL.map(|result| (TASKS, project, result.as_str(), "", 0))
 }
 
+/// The highest ID of a Project that has series, 0 without any. They outlive the Project, so no other one may take its ID.
+pub(super) async fn newest_project() -> Result<i64> {
+    Ok(sql(
+        "SELECT COALESCE(max(CAST(label_1 AS INTEGER)), 0) FROM counters WHERE series IN (?1, ?2)",
+    )?
+    .bind(TASKS)
+    .bind(DEPLOYS)
+    .scalar()
+    .await?
+    .unwrap_or(0))
+}
+
 /// Records the series of a new Project.
 pub(super) async fn expect_project(project: i64) -> Result<()> {
     let project = project.to_string();

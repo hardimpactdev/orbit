@@ -47,6 +47,8 @@ The four token types add up to every token. Input includes cached input, output 
 
 `node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. Later ones share `other`.
 
+The series of a Project stay when it is destroyed, and no later Project gets its ID.
+
 Counting goes on while the `metrics` or `tasks` extension is off. The switches only hide series: `metrics` all of them, and `tasks` those of tasks and tokens.
 
 ### Read increases across gaps

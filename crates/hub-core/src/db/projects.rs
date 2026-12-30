@@ -325,12 +325,16 @@ pub async fn project_codes() -> Result<Vec<String>> {
         .collect()
 }
 
+/// Records a Project under an ID that none had before: the event counters keep the series of a destroyed one, and SQLite
+/// alone would give the ID of the newest again.
 pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
+    let counted = super::counters::newest_project().await?;
     sql(
-        "INSERT INTO projects (name, slug, code, type, repository_url, repository_identity,
+        "INSERT INTO projects (id, name, slug, code, type, repository_url, repository_identity,
              source_access, default_branch, root, node, created_at, updated_at, instructions, mail,
              php_version, bun_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT id FROM nodes WHERE name = ?10), ?10), ?11, ?11, ?12, ?13, ?14, ?15)",
+         VALUES (1 + max(?16, (SELECT COALESCE(max(id), 0) FROM projects)),
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT id FROM nodes WHERE name = ?10), ?10), ?11, ?11, ?12, ?13, ?14, ?15)",
     )?
     .bind(&f.name)
     .bind(&f.slug)
@@ -347,6 +351,7 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     .bind(f.mail.as_str())
     .bind(&f.php_version)
     .bind(&f.bun_version)
+    .bind(counted)
     .update()
     .await?;
     let project = get_project(&f.slug).await?.expect("inserted project");

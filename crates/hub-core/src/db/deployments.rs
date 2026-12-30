@@ -163,11 +163,12 @@ pub async fn rollback_blocks(instance_id: i64) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Sets the commit a running deploy resolved (the branch head when the caller named none).
+/// Sets the commit a running deploy resolved (the branch head when the caller named none). A run that ended keeps its row.
 pub async fn set_commit(operation: &str, commit: &str) -> Result<()> {
-    sql("UPDATE deployments SET target_commit = ?2 WHERE operation = ?1")?
+    sql("UPDATE deployments SET target_commit = ?2 WHERE operation = ?1 AND status = ?3")?
         .bind(operation)
         .bind(commit)
+        .bind(status::RUNNING)
         .statement()
         .await?;
     Ok(())
@@ -500,25 +501,41 @@ mod tests {
         assert_eq!(get(id).await.unwrap().unwrap(), d);
         assert_eq!(counted(&project).await, [0, 1]);
 
+        // Nor does a replay give the row the commit it finds: this run ended before it knew one. While it runs, it can.
+        let unresolved = open(&start(i, "op-unresolved"), Utc::now()).await.unwrap();
+        let failed = Finish {
+            error_code: Some("deployment_config.unavailable".into()),
+            ..Finish::default()
+        };
+        finish("op-unresolved", &failed, Utc::now()).await.unwrap();
+        let ended = get(unresolved).await.unwrap().unwrap();
+        assert_eq!(ended.commit, None);
+        set_commit("op-unresolved", &"c".repeat(40)).await.unwrap();
+        finish("op-unresolved", &succeeded, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(get(unresolved).await.unwrap().unwrap(), ended);
+        assert_eq!(counted(&project).await, [0, 2]);
+
         // The count goes with the transaction that ends the run.
         open(&start(i, "op-2"), Utc::now()).await.unwrap();
         let rolled_back = crate::db::transaction(async |_| {
             finish("op-2", &succeeded, Utc::now()).await?;
-            assert_eq!(counted(&project).await, [1, 1]);
+            assert_eq!(counted(&project).await, [1, 2]);
             Err::<(), _>(laravel::Error::msg("roll back"))
         })
         .await;
         assert!(rolled_back.is_err());
-        assert_eq!(counted(&project).await, [0, 1]);
+        assert_eq!(counted(&project).await, [0, 2]);
         finish("op-2", &succeeded, Utc::now()).await.unwrap();
-        assert_eq!(counted(&project).await, [1, 1]);
+        assert_eq!(counted(&project).await, [1, 2]);
 
         // Neither a rollback nor a deploy of a development default is a production deploy.
         let commit = "b".repeat(40);
         run(i, "back", kind::ROLLBACK, true, &commit, None).await;
         let default = sibling(i, "default").await;
         run(default, "development", kind::DEPLOY, true, &commit, None).await;
-        assert_eq!(counted(&project).await, [1, 1]);
+        assert_eq!(counted(&project).await, [1, 2]);
     }
 
     /// The counted production deploys of a Project: succeeded and failed.

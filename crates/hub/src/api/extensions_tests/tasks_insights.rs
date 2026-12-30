@@ -1773,6 +1773,92 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     );
 }
 
+/// A Project that is created after the newest one was destroyed starts at zero, and neither ever counts for the other.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_new_project_never_takes_over_the_counts_of_a_destroyed_one(app: Application) {
+    use db::deployments::{self as ddb, Finish, Start, kind, origin};
+
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let now = Utc::now();
+    db::insert_node("n", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    // One cancelled task, and one failed or succeeded production deploy of an Instance that goes again.
+    let outcomes = async |project: i64, succeeded: bool| {
+        let running = task(project, None, "running", Some(now), None, None, None).await;
+        end_task(&app, &s, running, "cancel").await;
+        instance(project, "production", "production", 0).await;
+        let instance: i64 = db::sql("SELECT id FROM instances WHERE project_id = ?1")
+            .unwrap()
+            .bind(project)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = format!("deploy-{project}-{succeeded}");
+        let start = Start {
+            instance_id: instance,
+            operation: &operation,
+            kind: kind::DEPLOY,
+            origin: origin::MANUAL,
+            branch: None,
+            commit: None,
+            from_commit: None,
+        };
+        ddb::open(&start, now).await.unwrap();
+        let finish = Finish {
+            succeeded,
+            ..Finish::default()
+        };
+        ddb::finish(&operation, &finish, now).await.unwrap();
+        db::sql("DELETE FROM instances WHERE id = ?1")
+            .unwrap()
+            .bind(instance)
+            .statement()
+            .await
+            .unwrap();
+    };
+    // The series of a Project: completed and cancelled tasks, failed and succeeded deploys, and whether all began at zero.
+    let series = async |project: i64| {
+        let all = db::counters::read().await.unwrap();
+        let project = project.to_string();
+        let mut own: Vec<_> = all.tasks.into_iter().chain(all.deploys).collect();
+        own.retain(|one| one.labels[0] == project);
+        own.sort_by(|a, b| a.labels.cmp(&b.labels));
+        let zero = own.iter().all(|one| one.baseline.zero);
+        let values: Vec<_> = own
+            .into_iter()
+            .map(|one| (one.labels[1].clone(), one.value))
+            .collect();
+        (all.epoch, zero, values)
+    };
+    let values = |cancelled, completed, failed, succeeded| {
+        vec![
+            ("cancelled".to_owned(), cancelled),
+            ("completed".to_owned(), completed),
+            ("failed".to_owned(), failed),
+            ("succeeded".to_owned(), succeeded),
+        ]
+    };
+
+    project(&s, "older").await;
+    let old = project(&s, "old").await;
+    outcomes(old, false).await;
+    let before = series(old).await;
+    assert_eq!(before.2, values(1, 0, 1, 0));
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/old", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new = project(&s, "new").await;
+    let fresh = (before.0.clone(), true, values(0, 0, 0, 0));
+    assert_eq!(series(new).await, fresh, "the new Project starts at zero");
+    assert_eq!(series(old).await, before);
+    outcomes(new, true).await;
+    assert_eq!(series(new).await.2, values(1, 0, 0, 1));
+    assert_eq!(series(old).await, before);
+}
+
 /// Over several agents and conversations, task insights counts complete usage only. The task read also shows what a
 /// conversation with a missing turn reported, so known tokens never disappear while a turn starts.
 #[laravel::test(app = crate::app::testing_mcp)]
