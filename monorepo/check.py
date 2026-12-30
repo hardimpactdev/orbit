@@ -634,6 +634,57 @@ def run_swift_tests(s: Step, argv: list[str], replay: list[str]) -> int:
     return rc
 
 
+RUST_TEST_LINE = re.compile(r"test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b")
+RUST_RESULT_LINE = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+
+def suite_problem(suite: str, required: tuple[str, ...], lines: list[str]) -> tuple[str, str]:
+    """What libtest's output says of the module `suite`: its counts, and why it proves nothing ("" when it does). Cargo
+    exits 0 when a filter matches no test, so the exit status alone is no proof."""
+    results = [m.groups() for line in lines if (m := RUST_RESULT_LINE.match(line))]
+    tests = [m.groups() for line in lines if (m := RUST_TEST_LINE.match(line))]
+    passed = {name for name, result in tests if result == "ok"}
+    if len(results) != 1:
+        return "no result", f"{len(results)} test results instead of one"
+    verdict, *numbers = results[0]
+    ok, failed, ignored = map(int, numbers)
+    counts = f"{ok} passed, {failed} failed, {ignored} ignored"
+    if verdict != "ok" or failed:
+        return counts, "a test failed"
+    if not ok:
+        return counts, "no test ran"
+    if len(passed) != ok or any(not name.startswith(f"{suite}::tests::") for name, _ in tests):
+        return counts, "the tests that ran are not the suite's"
+    if missing := [name for name in required if f"{suite}::tests::{name}" not in passed]:
+        return counts, f"did not pass: {', '.join(missing)}"
+    return counts, ""
+
+
+def run_agent_bus_suite(s: Step, argv: list[str], replay: list[str]) -> tuple[int, list[dict]]:
+    """Run one suite of the agent bus proof. Its report entry and its line in Hub's log tail name the commit and the
+    counts, read from the run itself."""
+    suite = s.label.removeprefix(AGENT_BUS_PROOF_LABEL).strip()
+    head = (report_head() or "no commit")[:12]
+    if git("status", "--porcelain").strip():
+        head += "+changes"
+    lines = []
+    with subprocess.Popen(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            lines.append(line)
+        rc = process.wait()
+    counts, problem = suite_problem(suite, AGENT_BUS_PROOF_SUITES[suite], lines)
+    if rc == 0 and problem:
+        rc = EXIT_CHECK
+    if rc:
+        print(f"FAIL  {s.label}: {problem or 'the program failed'}", flush=True)
+    label = f"{s.label} at {head}: {counts}"
+    replay.append(f"{label} (exit {rc})")
+    return rc, [{"group": s.group, "step": label, "result": "failed" if rc else "passed",
+                 "failure": step_failure_class(argv, rc, s.cwd) if rc else None, "exit_code": rc}]
+
+
 def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
     env = {**os.environ, **s.env}
     if timings and s.group == "conn-server" and argv in (
@@ -728,7 +779,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         results.append(setup_failure("task-check", "selection", message="the selection has no check step"))
         return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
-    swift_replay = []
+    replay = []
 
     def run_step(s: Step) -> dict:
         name = f"[{s.group}] {s.label}"
@@ -754,7 +805,9 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         start = time.monotonic()
         try:
             if s.group == "remote-control" and argv[:3] == ["swift", "test", "--package-path"]:
-                rc, substeps = run_swift_tests(s, argv, swift_replay), []
+                rc, substeps = run_swift_tests(s, argv, replay), []
+            elif s.group == "orbit" and s.label.startswith(AGENT_BUS_PROOF_LABEL):
+                rc, substeps = run_agent_bus_suite(s, argv, replay)
             else:
                 rc, substeps = run_program(s, argv, bool(report))
         except OSError as error:
@@ -776,6 +829,8 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         result = {**base, "result": "passed" if rc == 0 else "failed", "failure": failure,
                   "seconds": secs, "exit_code": rc}
         if substeps:
+            if len(substeps) == 1:
+                substeps[0].setdefault("seconds", secs)
             result["substeps"] = substeps
         return result
 
@@ -832,7 +887,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             print(f"  [{result['group']}] {result['step']}{suffix}")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
-    for line in swift_replay:
+    for line in replay:
         print(line)
     # Planning is timing evidence only. It must never satisfy the executed-check guard.
     if plan_seconds is not None:
@@ -1261,6 +1316,45 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
                                    "--", "--test-threads=4"], step.env))
         at = steps.index(step)
         steps[at:at] = added
+
+
+# The proof of the agent's message bus: five suites of orbit-agent's library, each a step of its own. A change of the bus
+# modules runs them whatever else it touches, since the modules' own dependencies reach the root lockfile, and then
+# add_direct_tests leaves every Rust test to hosted CI. It adds to that rule and changes nothing of it.
+AGENT_BUS_PROOF_LABEL = "agent bus proof"
+AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
+                          ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "test_bus")}
+# Each suite with the tests it must hold: those that need a real orbit_bus::Bus and prove what no other one does.
+AGENT_BUS_PROOF_SUITES = {
+    "bus": ("the_connection_follows_the_bus_without_a_restart",
+            "the_certificate_is_renewed_before_it_ends_and_the_connection_stays",
+            "a_missing_malformed_or_changed_pin_connects_to_nothing",
+            "no_secret_of_the_node_reaches_a_log_an_error_or_the_hub",
+            "the_shipped_agent_opens_no_bus_connection"),
+    "bus_orders": ("a_running_order_is_joined_on_the_bus_that_the_connection_moved_to",
+                   "a_running_order_is_joined_and_outlives_its_call_and_its_connection",
+                   "an_order_first_seen_over_nats_does_not_run_again_over_the_bus",
+                   "a_lost_reply_to_node_remove_tears_nothing_down",
+                   "node_remove_ends_the_agent_only_after_its_receipt_is_stored",
+                   "no_parameter_reaches_a_log_an_error_or_the_journal"),
+    "journal": (),
+    "orders": (),
+    "lane": (),
+}
+
+
+def add_agent_bus_proof(paths: list[str], steps: list[Step]) -> None:
+    """Run the agent bus proof when a bus module changed, before the deferred `test` step."""
+    if AGENT_BUS_PROOF_INPUTS.isdisjoint(paths):
+        return
+    at = next((i for i, s in enumerate(steps) if (s.group, s.label) == ("orbit", "test")), len(steps))
+    # libtest matches parts of names: `orders::tests::` is in `bus_orders::tests::` too.
+    steps[at:at] = [
+        Step("orbit", f"{AGENT_BUS_PROOF_LABEL} {suite}", ".",
+             [*orbit_cargo(), "test", "--locked", "-p", "orbit-agent", "--lib", f"{suite}::tests::", "--",
+              "--test-threads=4", *(("--skip", "bus_orders::tests::") if suite == "orders" else ())],
+             {"CARGO_INCREMENTAL": "0"})
+        for suite in AGENT_BUS_PROOF_SUITES]
 
 
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
@@ -1908,6 +2002,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
             if IS_LINUX:
                 steps = linux_task_check_steps(paths, steps, info)
                 add_direct_tests(paths, steps, info)
+                add_agent_bus_proof(paths, steps)
             steps = task_check_profile(steps)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
         steps = always_steps() + steps

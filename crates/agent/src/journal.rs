@@ -1,7 +1,8 @@
 //! The agent's order journal (Orbit's ADR 0271): records when an order starts and then stores its result.
 //! A resent order with a result is answered from here. A started order without a result recovers if resent, unless its
 //! kind runs at most once ([`at_most_once`]): then it fails as interrupted and never runs twice.
-//! An order whose id names another kind is refused. The Linux and macOS agents share it. One file per order, written to a
+//! An order whose id names another kind is refused. The Linux and macOS agents share it, for the orders from NATS
+//! ([`crate::orders`]) and those from the message bus ([`crate::bus_orders`]) alike. One file per order, written to a
 //! temporary name, synced and renamed, so a crash leaves the old state or the new one. Results may
 //! hold secrets, so the folder is root only.
 
@@ -136,22 +137,40 @@ where
             ));
         }
     };
-    if recall == Recall::New
-        && let Err(err) = journal.start(&order.id, &order.kind)
-    {
-        tracing::error!(%err, id = %order.id, "could not journal order start");
+    let resuming = recall == Recall::Resume;
+    perform(journal, &order.id, &order.kind, resuming, params, run).await
+}
+
+/// Runs the order `id` with `run`. The journal records the start before it, unless the order is `resuming`, and the result
+/// after it. Answers `None` when the journal could not record either: the order has no answer yet and comes back.
+///
+/// The caller holds the order's claim, recalled it under that, and checked the order.
+pub async fn perform<T, F, Fut>(
+    journal: &Journal,
+    id: &str,
+    kind: &str,
+    resuming: bool,
+    params: serde_json::Value,
+    run: F,
+) -> Option<Answered<T>>
+where
+    F: FnOnce(ActionRequest) -> Fut,
+    Fut: Future<Output = (ActionResult, Option<T>)>,
+{
+    if !resuming && let Err(err) = journal.start(id, kind) {
+        tracing::error!(%err, %id, "could not journal order start");
         return None;
     }
-    tracing::info!(id = %order.id, kind = %order.kind, "order");
+    tracing::info!(%id, %kind, "order");
     let request = ActionRequest {
         id: uuid::Uuid::new_v4(),
-        kind: order.kind.clone(),
+        kind: kind.to_owned(),
         params,
     };
     let (result, after) = run(request).await;
-    if let Err(err) = journal.put(&order.id, &order.kind, &result) {
-        // Without the journal a resend would run the action again; leave the order unacknowledged.
-        tracing::error!(%err, id = %order.id, "journal write failed");
+    if let Err(err) = journal.put(id, kind, &result) {
+        // Without the journal a resend would run the action again; leave the order unanswered.
+        tracing::error!(%err, %id, "journal write failed");
         return None;
     }
     Some(Answered {

@@ -129,6 +129,91 @@ class DirectTestReportTests(unittest.TestCase):
         self.assertFalse([argv for argv in ran if argv[0] == "dev/cargo.sh" and argv[1] != "clippy"])
 
 
+class AgentBusProofTests(unittest.TestCase):
+    """The agent bus proof's verdict on what a real process prints and answers, with one program for each suite."""
+
+    def output(self, suite, *names, ignored=(), failed=(), counts=None):
+        lines = [f"test {suite}::tests::{name} ... ok" for name in names]
+        lines += [f"test {suite}::tests::{name} ... ignored, needs a server" for name in ignored]
+        lines += [f"test {suite}::tests::{name} ... FAILED" for name in failed]
+        passed = len(names) if counts is None else counts
+        verdict = "FAILED" if failed else "ok"
+        return "\n".join(["running tests", *lines, "", f"test result: {verdict}. {passed} passed; {len(failed)} failed; "
+                          f"{len(ignored)} ignored; 0 measured; 9 filtered out; finished in 0.01s", ""])
+
+    def good(self, suite):
+        return self.output(suite, *(check.AGENT_BUS_PROOF_SUITES[suite] or ("one", "two")))
+
+    def run_suites(self, **outcomes):
+        """The exit code, the report and the log, where each suite prints and exits as `outcomes` says, or well."""
+        steps = []
+        for suite in check.AGENT_BUS_PROOF_SUITES:
+            text, rc = outcomes.get(suite, (self.good(suite), 0))
+            program = f"import sys; sys.stdout.write({text!r}); sys.exit({rc})"
+            steps.append(check.Step("orbit", f"{check.AGENT_BUS_PROOF_LABEL} {suite}", ".",
+                                    [sys.executable, "-c", program]))
+        log = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(log), \
+                patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False), \
+                patch.object(check, "report_head", return_value="a" * 40), \
+                patch.object(check, "git", return_value=""):
+            report = Path(folder) / "report.json"
+            code = check.run_steps(steps, str(report), strict=True, task_check=True)
+            return code, json.loads(report.read_text()), log.getvalue()
+
+    def test_every_suite_is_reported_with_its_commit_and_counts(self):
+        code, report, log = self.run_suites(orders=(self.output("orders", "one", ignored=["live"]), 0))
+        self.assertEqual((code, report["status"]), (0, "passed"))
+        steps = [s["step"] for s in report["steps"]]
+        counts = {suite: f"{len(required) or 2} passed, 0 failed, 0 ignored"
+                  for suite, required in check.AGENT_BUS_PROOF_SUITES.items()} | {"orders": "1 passed, 0 failed, 1 ignored"}
+        self.assertEqual(steps, [f"agent bus proof {suite} at {'a' * 12}: {text}" for suite, text in counts.items()])
+        for step in report["steps"]:
+            self.assertEqual((step["result"], step["failure"], step["exit_code"]), ("passed", None, 0))
+            self.assertIn("seconds", step)
+            # What the Hub keeps of a label: 96 characters of a plain set.
+            self.assertRegex(step["step"], r"\A[A-Za-z0-9 _.:/()\[\]+,#-]{1,96}\Z")
+            self.assertIn(step["step"], log[log.index("5 passed"):])
+
+    def test_a_missing_empty_or_failing_suite_fails_the_check(self):
+        for suite, required in check.AGENT_BUS_PROOF_SUITES.items():
+            other = "bus" if suite != "bus" else "lane"
+            cases = {
+                "no test matched": (self.output(suite), 0),
+                "all of them ignored": (self.output(suite, ignored=["live"]), 0),
+                "no result": ("nothing ran", 0),
+                "two results": (self.good(suite) * 2, 0),
+                "another suite's tests": (self.good(other), 0),
+                "more counted than named": (self.output(suite, *required, counts=len(required) + 1), 0),
+                "a failed test": (self.output(suite, *required, failed=["broken"]), 101),
+                "a failed test and a good exit": (self.output(suite, *required, failed=["broken"]), 0),
+                "a crash after a good result": (self.good(suite), 101),
+                "no build": ("error: could not compile", 101),
+            }
+            if required:
+                cases["a named test is gone"] = (self.output(suite, *required[1:]), 0)
+                cases["a named test is ignored"] = (self.output(suite, *required[1:], ignored=required[:1]), 0)
+            for what, outcome in cases.items():
+                with self.subTest(suite=suite, what=what):
+                    code, report, log = self.run_suites(**{suite: outcome})
+                    self.assertEqual((code, report["status"]), (1, "check_failure"))
+                    self.assertEqual(report["failures"], {"check": 1, "setup": 0})
+                    failed, = [s for s in report["steps"] if s["result"] == "failed"]
+                    self.assertTrue(failed["step"].startswith(f"agent bus proof {suite} at "))
+                    self.assertEqual(report["steps"][-1], failed, "nothing after it passes for run")
+                    self.assertIn(f"FAIL  agent bus proof {suite}: ", log)
+
+    def test_a_missing_environment_is_a_setup_failure_and_local_changes_are_named(self):
+        code, report, _ = self.run_suites(bus=("no disk", 124))
+        self.assertEqual((code, report["steps"][-1]["failure"]), (2, "setup"))
+        step = check.Step("orbit", f"{check.AGENT_BUS_PROOF_LABEL} lane", ".",
+                          [sys.executable, "-c", f"print({self.good('lane')!r})"])
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(check, "git", return_value=" M a.rs\n"), \
+                patch.object(check, "report_head", return_value="b" * 40):
+            rc, (entry,) = check.run_agent_bus_suite(step, step.argv, [])
+        self.assertEqual((rc, entry["step"]), (0, f"agent bus proof lane at {'b' * 12}+changes: 2 passed, 0 failed, 0 ignored"))
+
+
 def conn_server_steps(packages):
     orbit = check.ci_plan.Plan([], [], [], False, False)
     sel = check.surfaces.Selection(server=True, server_packages=packages)

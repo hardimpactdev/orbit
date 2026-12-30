@@ -2619,6 +2619,56 @@ esac
                     if reason:
                         self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
 
+    def bus_proof(self, *paths, **kwargs):
+        """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
+        steps, _ = self.cli_steps(*paths, **kwargs)
+        label = check.AGENT_BUS_PROOF_LABEL
+        self.assertFalse([s for s in steps if s.label.startswith(label) and (s.deferred or s.needs)])
+        return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
+                {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
+
+    def test_a_changed_agent_bus_module_runs_its_five_suites_also_in_a_wide_change(self):
+        cargo = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--lib"]
+        expected = {suite: [*cargo, f"{suite}::tests::", "--", "--test-threads=4"]
+                    for suite in ("bus", "bus_orders", "journal", "orders", "lane")}
+        # `orders::tests::` alone would also match the tests of bus_orders.
+        expected["orders"] += ["--skip", "bus_orders::tests::"]
+        wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
+        bus = "crates/agent/src/bus.rs"
+        for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], wide),
+                              (["Cargo.lock", "crates/agent/Cargo.toml", "contracts/bus-client/src/client.rs",
+                                "monorepo/check.py", bus], None)):
+            with self.subTest(paths=paths):
+                suites, reasons = self.bus_proof(*paths)
+                self.assertEqual(suites, expected)
+                self.assertEqual(list(suites), list(expected))
+                # Beside the rule for every other test, which stays as it was.
+                self.assertTrue(reasons["orbit"].startswith(check.DEFERRED_REASON))
+                if reason:
+                    self.assertEqual(reasons["orbit"], reason)
+        for path in check.AGENT_BUS_PROOF_INPUTS:
+            self.assertTrue((check.ROOT / path).is_file(), path)
+            self.assertEqual(self.bus_proof(path)[0], expected)
+
+    def test_other_changes_and_profiles_run_no_agent_bus_proof(self):
+        for paths in (["crates/agent/src/lib.rs"], ["crates/agent/src/executor/bus.rs"], ["crates/orbit-bus/src/lib.rs"],
+                      ["contracts/bus-client/src/client.rs"], ["Cargo.lock", "crates/redact/src/lib.rs"],
+                      ["monorepo/check.py"], ["docs/flows/node/bus-certificate.mmd"]):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.bus_proof(*paths)[0], {})
+        bus = "crates/agent/src/bus.rs"
+        self.assertEqual(self.bus_proof(bus, task_check=False)[0], {})
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            self.assertEqual(self.bus_proof(bus)[0], {})
+
+    def test_the_agent_bus_proof_names_tests_that_exist(self):
+        for suite, required in check.AGENT_BUS_PROOF_SUITES.items():
+            tests = check.ROOT / f"crates/agent/src/{suite}_tests.rs"
+            source = tests if required else check.ROOT / f"crates/agent/src/{suite}.rs"
+            for name in required:
+                self.assertIn(f"fn {name}(", source.read_text())
+            self.assertIn("mod tests", (check.ROOT / f"crates/agent/src/{suite}.rs").read_text())
+
     HUB = "crates/hub/src"
 
     def hub_filters(self, *paths):

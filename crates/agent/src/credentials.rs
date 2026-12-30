@@ -14,6 +14,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use orbit_proto::seal::SealKey;
 
+/// The most bytes in the file of one key.
+const KEY_BYTES: u64 = 4096;
+
 /// The seal key's file in the agent's state folder.
 pub fn seal_key_path(state: &str) -> PathBuf {
     Path::new(state).join("seal.key")
@@ -24,9 +27,9 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// A small secret file's text: a regular file (not a link) of the agent's own user, with no group
+/// The first `limit` bytes of a small secret file's text: a regular file (not a link) of the agent's own user, with no group
 /// or other access.
-fn read_private(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn read_private(path: &Path, limit: u64) -> anyhow::Result<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -43,7 +46,7 @@ fn read_private(path: &Path) -> anyhow::Result<String> {
         );
     }
     let mut text = String::new();
-    file.take(4096)
+    file.take(limit)
         .read_to_string(&mut text)
         .with_context(|| format!("read {}", path.display()))?;
     Ok(text.trim().to_owned())
@@ -51,7 +54,7 @@ fn read_private(path: &Path) -> anyhow::Result<String> {
 
 /// The NATS nkey seed in `path`.
 pub fn nats_seed(path: &Path) -> anyhow::Result<String> {
-    let seed = read_private(path)?;
+    let seed = read_private(path, KEY_BYTES)?;
     match nkeys::KeyPair::from_seed(&seed) {
         Ok(key) if key.key_pair_type() == nkeys::KeyPairType::User => Ok(seed),
         _ => bail!("{} holds no NATS user nkey seed", path.display()),
@@ -62,7 +65,7 @@ pub fn nats_seed(path: &Path) -> anyhow::Result<String> {
 pub fn seal_key(path: &Path) -> anyhow::Result<SealKey> {
     if path.exists() || path.is_symlink() {
         let bytes: [u8; 32] = STANDARD
-            .decode(read_private(path)?)
+            .decode(read_private(path, KEY_BYTES)?)
             .ok()
             .and_then(|b| b.try_into().ok())
             .with_context(|| format!("{} holds no seal key", path.display()))?;
