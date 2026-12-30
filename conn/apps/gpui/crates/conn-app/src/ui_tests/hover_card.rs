@@ -162,25 +162,41 @@ fn thread_hover_card_of_the_last_row_stays_in_bounds_and_out_of_the_way(cx: &mut
         .expect("mounted window");
         render_frames(cx, window);
     };
-    scroll(cx, -5_000.0);
-    rest_on_row(cx, window, &title);
-    let (row, card, composer) = cx
-        .update_window(window, |_, window, _| {
-            (
-                window.find_by_label(&title).bounds(),
-                window.find_by_label(&card_label).bounds(),
-                window.find("chat-composer-card").bounds(),
-            )
-        })
-        .expect("mounted window");
-    assert_eq!(card.left(), row.right() + px(4.0), "4px beside its row");
-    assert_eq!(card.size.width, px(320.0), "as wide as it may be");
-    assert_eq!(
-        card.bottom(),
-        px(SHORT_PX - 5.0),
-        "it moves up only to stay 5px inside the window"
-    );
-    assert!(card.top() < row.top(), "{card:?} beside {row:?}");
+    let away = point(px(TEST_WINDOW_WIDTH - 200.0), px(200.0));
+    let leave = |cx: &mut TestAppContext| {
+        let _ = cx.update_window(window, |_, window, cx| window.pointer_move(away, None, cx));
+        render_frames(cx, window);
+    };
+    // The card's place does not depend on the row's: half a pixel up or down, it is the same.
+    let mut row_tops = Vec::new();
+    let mut place = |cx: &mut TestAppContext, up: f32| {
+        leave(cx);
+        scroll(cx, -5_000.0);
+        scroll(cx, up);
+        rest_on_row(cx, window, &title);
+        let (row, card, composer) = cx
+            .update_window(window, |_, window, _| {
+                (
+                    window.find_by_label(&title).bounds(),
+                    window.find_by_label(&card_label).bounds(),
+                    window.find("chat-composer-card").bounds(),
+                )
+            })
+            .expect("mounted window");
+        assert_eq!(card.left(), row.right() + px(4.0), "4px beside its row");
+        assert_eq!(card.size.width, px(320.0), "as wide as it may be");
+        assert_eq!(
+            card.bottom(),
+            px(SHORT_PX - 5.0),
+            "it moves up only to stay 5px inside the window"
+        );
+        assert!(card.top() < row.top(), "{card:?} beside {row:?}");
+        row_tops.push(row.top());
+        (card, composer)
+    };
+    place(cx, 0.5);
+    let (card, composer) = place(cx, 0.0);
+    assert_eq!(row_tops[0] - row_tops[1], px(0.5), "the list moved the row");
 
     // A scroll takes it down at once.
     scroll(cx, 40.0);
@@ -188,11 +204,6 @@ fn thread_hover_card_of_the_last_row_stays_in_bounds_and_out_of_the_way(cx: &mut
 
     // The row's menu too.
     scroll(cx, -5_000.0);
-    let away = point(px(TEST_WINDOW_WIDTH - 200.0), px(200.0));
-    let leave = |cx: &mut TestAppContext| {
-        let _ = cx.update_window(window, |_, window, cx| window.pointer_move(away, None, cx));
-        render_frames(cx, window);
-    };
     leave(cx);
     rest_on_row(cx, window, &title);
     assert!(labelled(cx, window, &card_label), "it opens again");

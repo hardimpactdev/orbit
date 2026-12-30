@@ -238,7 +238,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app, its focus ring in the row's new shape.
 
-**Unlike the app:** its search is a 32px pill beside a 32px round group, 8px from the edges; its rows are fully round and 8px from the edges, with the mark 10px inside. What the lab does not draw stays: drafts, the Settled shelf, "show more", a match's excerpt, renaming, the settle button on hover, the jump numbers, picking and dragging rows, the update button, the thread's menu. As far as they are rows they get this shape, these edges and these columns; what stands at a row's end is centred where the pin is.
+**Unlike the app:** what the lab does not draw stays there: drafts, the Settled shelf, "show more", a match's excerpt, renaming, the settle button on hover, the jump numbers, picking and dragging rows, the update button, the thread's menu. As far as they are rows they have this shape, these edges and these columns; what stands at a row's end is centred where the pin is. In a pinned row the settle button stands before the pin, and the title gives way to it. Escape empties the app's search and keeps the keyboard there.
 
 ### Composer
 
