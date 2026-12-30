@@ -722,16 +722,18 @@ async fn retained_routers(id: i64, router: Option<&str>) -> Result<Vec<Node>, Jo
     Ok(retained)
 }
 
-/// What a member without a Router gets: nothing, which opens its private sites to direct visitors. One that is there for visitors
-/// from the internet keeps its private production sites to WireGuard and to `routers` instead ([`closed_sites`]).
-async fn open_sites(node: &str, routers: &[String]) -> Result<Option<Config>, JobError> {
+/// What `node` gets from Cluster `id` without a Router: nothing, which opens its private sites to direct visitors. One that is there
+/// for visitors from the internet, or was the Router, keeps its private production sites to WireGuard and to `routers` instead
+/// ([`closed_sites`]).
+async fn open_sites(id: i64, node: &str, routers: &[String]) -> Result<Option<Config>, JobError> {
     let record = db::get_node(node).await.map_err(db_error)?;
     let ingress = record.is_some_and(|node| node.roles.iter().any(|held| held.role == "ingress"));
     let routes = db::routes::on_node(node).await.map_err(db_error)?;
     let public = |route: &db::routes::Route| {
         route.publication == "public" && !["pending", "failed"].contains(&route.status.as_str())
     };
-    if ingress || routes.iter().any(public) {
+    let was_router = clusters::was_router(id, node).await.map_err(db_error)?;
+    if ingress || was_router || routes.iter().any(public) {
         closed_to(node, routers).await
     } else {
         Ok(None)
@@ -784,7 +786,7 @@ async fn due_rule(id: i64, node: &str) -> Result<(Option<Config>, Term), JobErro
     let config = if member.is_some() || is_pending(id, node).await? {
         closed_to(node, &routers).await?
     } else {
-        open_sites(node, &routers).await?
+        open_sites(id, node, &routers).await?
     };
     let term = term_of(&config, &routers);
     Ok((config, term))
@@ -1392,7 +1394,7 @@ async fn open_members(
         let config = if closed {
             closed_to(owner, &sources).await?
         } else {
-            open_sites(owner, &sources).await?
+            open_sites(plan.cluster.id, owner, &sources).await?
         };
         // Without a Router to come this is what the member has from now on.
         let term = if routers.is_empty() {
@@ -1501,6 +1503,8 @@ async fn restore(
     } else {
         send_config(state, id, &candidate.name, config).await
     };
+    // A candidate that keeps its proxies still dials the members by them, so they keep admitting it until a retry.
+    restored?;
     let members = match old {
         Some(old) => {
             let excluded = [old.name.as_str(), &candidate.name];
@@ -1511,7 +1515,6 @@ async fn restore(
         }
         None => open_members(state, plan, &[&candidate.name], &[], true).await,
     };
-    restored?;
     members?;
     if !had_earlier {
         clusters::rule_confirmed(id, &candidate.name)
@@ -1846,7 +1849,7 @@ async fn release(
     let plan = plan.with_retained(None).await?;
     for owner in owners_but(&plan, routers) {
         let sources = plan.admitted(owner, []);
-        let config = open_sites(owner, &sources).await?;
+        let config = open_sites(plan.cluster.id, owner, &sources).await?;
         let term = term_of(&config, &sources);
         give_rule(state, c.id, owner, config, term).await?;
     }
@@ -2100,13 +2103,9 @@ async fn finish_pending(state: &AppState, id: i64, node: &str, mail: bool) -> Re
 /// converge or Route change, and for a Hub restart.
 async fn drop_departed(state: &AppState, id: i64, node: &str) -> Result<(), JobError> {
     let routers = dialling_routers(id, node).await?;
-    let config = open_sites(node, &routers).await?;
-    if term_of(&config, &routers) == Term::Transition {
-        clusters::rule_owed(id, node, Utc::now())
-            .await
-            .map_err(db_error)?;
-    }
-    send_config(state, id, node, config).await?;
+    let config = open_sites(id, node, &routers).await?;
+    let term = term_of(&config, &routers);
+    give_rule(state, id, node, config, term).await?;
     clusters::finish_departure(id, node)
         .await
         .map_err(db_error)?;
@@ -2316,13 +2315,21 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
     }
     let holds_mailpit = candidate.mailpit_holder() == Some(&member);
     let staged = async {
+        // The Router's own sites dial the member as soon as it has the proxies, and its clients come with the DNS answer. An
+        // earlier change can have closed the member to WireGuard, so it lets the Router in first. Whoever has the member's own
+        // address still gets in until that expired.
+        let routers = candidate.member_sources(&member, router_node);
+        let mut both = closed_to(&member, &routers).await?;
         if holds_mailpit {
-            let routers = candidate.member_sources(&member, router_node);
-            let both = candidate.both_paths(&member, &routers, Config::default());
+            both = Some(candidate.both_paths(&member, &routers, both.unwrap_or_default()));
             clusters::record_departure(id, &member, Utc::now())
                 .await
                 .map_err(db_error)?;
-            send_config(&state, id, &member, Some(both)).await?;
+        }
+        if both.is_some() {
+            give_rule(&state, id, &member, both, Term::Transition).await?;
+        }
+        if holds_mailpit {
             candidate.admit_routers(&state, &router, None).await?;
         }
         clusters::router_pending(id, &router, Utc::now())
@@ -2347,16 +2354,22 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
                     // Its sites may need what it had before, which this configuration still has.
                     return settle(&state, id, &router).await;
                 }
+                if !is_pending(id, &router).await? {
+                    // It was not given another configuration yet.
+                    return Ok(());
+                }
                 send_config(&state, id, &router, Some(original)).await?;
                 clusters::router_settled(id, &router)
                     .await
                     .map_err(db_error)
             };
             let error = restored(error, recovery.await.map(|()| Value::Null));
-            if !holds_mailpit {
-                return Err(error);
-            }
-            let cleared = drop_departed(&state, id, &member).await;
+            // The member goes back to the rule it has outside the Cluster, once no proxy of the Router dials it.
+            let cleared = if holds_mailpit {
+                drop_departed(&state, id, &member).await
+            } else {
+                close_left(&state, id, &member).await
+            };
             return Err(restored(error, cleared.map(|()| Value::Null)));
         }
         if dns.is_some() {
@@ -2436,7 +2449,7 @@ pub async fn node_remove_job(
     // The Router keeps sending the inbox's visitors to its leaving holder until cached answers expired.
     let holds_mailpit = after.mailpit_holder() == Some(&member);
     let routers = after.member_sources(&member, after.node(&router)?);
-    let mut opened = open_sites(&member, &routers).await?;
+    let mut opened = open_sites(id, &member, &routers).await?;
     // An ingress member lets the Router in until that dropped its proxies, and gets its last rule after it.
     let closes = opened.is_some();
     if holds_mailpit {
@@ -2655,7 +2668,8 @@ fn member_config(
     }))
 }
 
-/// Configures every member that serves private names (and the Router) with [`member_config`].
+/// Configures every member that serves private names, and then the Router, with [`member_config`]. A Router that is yet to serve gets
+/// nothing while an owner did not take its rule: that may not let it in.
 async fn configure_owners(
     state: &AppState,
     plan: &Plan,
@@ -2663,19 +2677,25 @@ async fn configure_owners(
     direct: Option<&[String]>,
     term: Term,
 ) -> Result<(), JobError> {
+    let id = plan.cluster.id;
     let mut result = Ok(());
-    for node in plan.nodes.keys() {
-        let is_router = router.is_some_and(|r| &r.name == node);
-        if !is_router && !plan.routes_on(node) {
-            continue;
-        }
-        let config = member_config(plan, node, router, direct)?;
-        let changed = if is_router {
-            send_config(state, plan.cluster.id, node, config).await
-        } else {
-            give_rule(state, plan.cluster.id, node, config, term).await
-        };
-        result = result.and(changed.map(|_| ()));
+    for owner in owners_but(
+        plan,
+        &router.map_or_else(Vec::new, |router| vec![&*router.name]),
+    ) {
+        let config = member_config(plan, owner, router, direct)?;
+        let given = give_rule(state, id, owner, config, term).await;
+        result = result.and(given.map(|_| ()));
+    }
+    // Its own sites dial the owners by its proxies as soon as it has them.
+    if term == Term::Transition {
+        result?;
+        result = Ok(());
+    }
+    if let Some(router) = router {
+        let config = member_config(plan, &router.name, Some(router), direct)?;
+        let given = send_config(state, id, &router.name, config).await;
+        result = result.and(given.map(|_| ()));
     }
     result
 }
@@ -2912,7 +2932,13 @@ async fn restored_dns(
 
 /// Puts back Router-only access and the Router selection after a rejected `router -> direct` cutover.
 async fn restore_router_mode(state: &AppState, plan: &Plan, router: &Node) -> Result<(), JobError> {
-    configure_owners(state, plan, Some(router), None, Term::Final).await?;
+    let given = configure_owners(state, plan, Some(router), None, Term::Final).await;
+    if given.is_err() {
+        // The Router's record stands for all of them, so the Cluster does not stay in between.
+        clusters::router_pending(plan.cluster.id, &router.name, Utc::now())
+            .await
+            .map_err(db_error)?;
+    }
     record_routing(
         &plan.cluster,
         Mode::Router,
@@ -2920,7 +2946,8 @@ async fn restore_router_mode(state: &AppState, plan: &Plan, router: &Node) -> Re
         Some("active"),
         None,
     )
-    .await
+    .await?;
+    given
 }
 
 /// After publication: waits out cached Router answers, removes Router trust from every member and withdraws the
@@ -3049,26 +3076,25 @@ async fn restore_direct_mode(
     clients: &[String],
 ) -> Result<(), JobError> {
     let c = &plan.cluster;
+    let after = After {
+        router: None,
+        state: c.state,
+    };
+    // The candidate's own sites dial the owners by its proxies until it dropped those.
+    let config = member_config(plan, &router.name, None, Some(clients))?;
+    withdraw_router(state, c.id, &router.name, config, after).await?;
+    let plan = &plan.with_retained(None).await?;
     let mut result = Ok(());
-    for owner in plan.owners() {
+    for owner in owners_but(plan, &[&router.name]) {
         let config = member_config(plan, owner, None, Some(clients))?;
-        result = result.and(
-            give_rule(state, c.id, owner, config, Term::Final)
-                .await
-                .map(|_| ()),
-        );
+        let given = give_rule(state, c.id, owner, config, Term::Final).await;
+        result = result.and(given.map(|_| ()));
     }
-    if !plan.routes_on(&router.name) {
-        let after = After {
-            router: None,
-            state: c.state,
-        };
-        withdraw_router(state, c.id, &router.name, None, after).await?;
-    }
-    result?;
+    // An owner that did not take its rule owes it, and does not hold the Cluster in between.
     record_routing(c, Mode::Direct, None, None, None).await?;
+    settle_left(state, c.id).await?;
     close_lan(state, plan).await;
-    Ok(())
+    result
 }
 
 async fn finish_router(state: &AppState, plan: &Plan, router: &Node, dns: Value) -> JobResult {

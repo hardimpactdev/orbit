@@ -92,6 +92,8 @@
       "      GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates",
       "      Note over GW: Record staging<br/>direct mode and DNS stay selected",
       "      GW->>M: Allow the Router beside direct clients<br/>cluster.caddy_configure · member_sources",
+      "      %%> What it does:",
+      "      %%> - every member that serves private names takes this before the Router gets its proxies: the Router's own sites dial the members by them at once",
       "      GW->>R: Load Cluster sites<br/>cluster.caddy_configure on admin.sock",
       "      GW->>R: cluster.router_probe<br/>WireGuard listener on 443 · member upstreams",
       "      alt a probe fails",

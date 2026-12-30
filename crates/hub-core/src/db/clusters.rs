@@ -547,6 +547,21 @@ pub async fn router_busy(id: i64) -> Result<bool> {
         .bind(id).scalar::<i64>().await?.is_some())
 }
 
+/// Whether `node` ever was, or was about to be, the Router of Cluster `id`. Operations stay on record for good.
+pub async fn was_router(id: i64, node: &str) -> Result<bool> {
+    Ok(sql(
+        "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?2)
+         AND (kind IN ('cluster.router_set', 'cluster.activate')
+              OR kind = 'cluster.mode_set' AND json_extract(params, '$.mode') = 'router')
+         AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1",
+    )?
+    .bind(id)
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
 /// Whether `node` owns a private Route that is being published or is published.
 pub async fn owns_private_routes(node: &str) -> Result<bool> {
     Ok(sql(

@@ -53,11 +53,11 @@ Orbit tries again when the Hub starts, at the node's next [`node:converge`](/api
 
 Some nodes keep their private `.prod` sites to the WireGuard network when no router fronts them:
 
-- A former router, until the site is gone.
+- A former router, until the site is gone. That includes a node whose change to router failed.
 - Every member of an inactive Cluster whose activation started and failed.
 - A member that holds `ingress` or serves a public Route, when its Cluster is deactivated or it leaves.
 
-A router that has yet to drop its proxies still gets in over the LAN. Orbit removes that exception once the router has confirmed its new configuration.
+A router that has yet to drop its proxies still gets in over the LAN. Orbit removes that exception once the router has confirmed its new configuration. The other way round, a node that gets a router lets it in before the router has a proxy for its sites.
 
 ## Endpoints
 
