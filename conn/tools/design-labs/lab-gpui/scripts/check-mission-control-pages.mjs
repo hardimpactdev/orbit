@@ -23,9 +23,9 @@ const PAGES = [
   ["routes", "routesState", []],
   ["firewall", "firewallState", ["item=rule-10"]],
   ["runners", "runnersState", []],
-  ["projects", "projectsState", ["item=orbit", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
-  ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-production&section=dependencies"]],
-  ["processes", "processesState", ["item=node-1-caddy&section=details", "item=harbor-production-queue"]],
+  ["projects", "projectsState", ["item=orbit", "item=lumen", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
+  ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies"]],
+  ["processes", "processesState", ["item=node-1-caddy&section=details", "item=harbor-production-queue", "item=orbit-production-horizon"]],
   ["schedules", "schedulesState", ["item=node-1-dump-databases&section=details"]],
   ["databases", "databasesState", ["item=ledger"]],
   ["operations", "operationsState", ["item=8838"]],
@@ -65,8 +65,8 @@ const look = () => {
   for (const bar of document.querySelectorAll(".mc-bar, .mc-page .mc-crumbs, .mc-page .mcx > .panel-bar")) {
     if (!visible(bar)) continue;
     const box = bar.getBoundingClientRect();
-    // A bar has a line under it, but for the one that is one surface with its table's headings.
-    const want = bar.matches('.mcx[aria-label="Routes"] > .panel-bar') ? 36 : 37;
+    // A bar has a line under it, but for one that is one surface with its table's headings.
+    const want = bar.matches(".mcx > .panel-bar:not([data-line])") ? 36 : 37;
     if (Math.abs(box.height - want) > 0.5) fail("bar", `${box.height}px high, not ${want}`, bar);
     const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections")]
       .filter((element) => visible(element) && !element.parentElement.closest(".panel-bar-group, .panel-bar-field"))
@@ -116,8 +116,9 @@ const look = () => {
   // A roomy table's words, and what is said under it, stand under the search's drawn icon instead, and so do the
   // Dashboard's, as the Tasks page's statistics.
   const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
-  starts(".mcx-card, .mcx-group-head", "own", 8);
-  starts(".statistic-cell, .mcx-dashboard-verdict", "page", 16);
+  // A card with a roomy table has its words on that line too, and so has its title.
+  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-group")?.querySelector(":scope > .mcx-card > .mcx-table[data-roomy]") ? 12 : 8));
+  starts(".mcx-recording-what, .mcx-dashboard-verdict", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);
@@ -227,60 +228,81 @@ const dashboard = async () => {
   return problems;
 };
 
+/** What a list opens with, how it is searched, what it can be shown with at most, and its first name's row. */
+const OPENS = {
+  nodes: { rows: ["cpu", "memory", "disk"], search: "node-3", state: "15 machines" },
+};
 /**
- * Runs in the page. The rows that Nodes opens with are the Dashboard's: the same numbers in every state and period.
- * They stand still while the list is searched, and a name in them and its line in the list point at each other.
+ * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
+ * They stand still while the list is searched, and a name in them and its line in the list point at each other. What
+ * is inside a thing comes to its number, and says the same on its own page.
  */
-const nodes = async () => {
+const opened = async (OPENS) => {
   const problems = [];
   const fail = (rule, what, where = "") => problems.push({ rule, what, where });
   const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
   const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
-  const rows = () =>
-    ["cpu", "memory", "disk"].map((id) => all(`[data-track="${id}"] :is(strong, .mcx-recording-words, .mcx-recording-entry)`).map((part) => part.textContent).join(" ")).join(" | ");
-  for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all safe", "7d"], ["gap", "7d"], ["new", "24h"], ["15 machines", "7d"]]) {
-    const read = [];
-    for (const view of ["dashboard", "nodes"]) {
-      await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}`);
-      // A page is loaded on demand.
-      for (let i = 0; i < 100 && !all(".mcx-recording-entry").length; i++) await settle();
-      read.push(rows());
-    }
-    if (!/\d/.test(read[0]) || read[0] !== read[1]) fail("agree", `the Dashboard says "${read[0]}", Nodes "${read[1]}"`, `${state}, ${period}`);
-  }
-
-  await go("panel=mission-control&view=nodes&state.mission-control.dashboardState=15%20machines");
-  await settle();
-  const body = document.querySelector(".mc-page .mcx-body").getBoundingClientRect().bottom;
-  const shown = all(".mcx-table tbody tr").filter((row) => row.getBoundingClientRect().bottom <= body).length;
-  if (shown < 6) fail("list", `${shown} nodes in view under the rows, not 6`);
-  const places = () => all(":is(.mcx-recording-track, .mcx-list-bar)").map((part) => Math.round(part.getBoundingClientRect().top)).join();
-  const before = places();
-  const field = document.querySelector(".mc-page .mcx-list-bar input");
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "node-3");
-  field.dispatchEvent(new Event("input", { bubbles: true }));
-  await settle();
-  if (all(".mcx-table tbody tr").length !== 1) fail("list", "the search does not narrow the list");
-  if (places() !== before) fail("list", "the rows move while the list is searched");
-
-  const enter = async (element) => {
-    element.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, relatedTarget: document.body }));
-    element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+  const show = async (address, state = "ready", period = "7d") => {
+    await go(`panel=mission-control&${address}&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}`);
+    // A page is loaded on demand.
+    for (let i = 0; i < 100 && !all(".mcx-recording-chart").length; i++) await settle();
     await settle();
   };
-  await enter(document.querySelector('.mc-page [data-track="cpu"] .mcx-recording-entry'));
-  if (all(".mcx-table tr[data-marked]").length !== 1) fail("list", "a name in the rows does not mark its node in the list");
-  document.querySelector(".mc-page .mcx-recording-entry").dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
-  await enter(document.querySelector(".mc-page .mcx-table tbody tr"));
-  if (all(".mcx-recording-entry[data-pointed]").length !== 3) fail("list", "a node in the list does not mark its name in every row");
+  const row = (id) => all(`[data-track="${id}"] :is(strong, .mcx-recording-words, .mcx-recording-entry)`).map((part) => part.textContent).join(" ");
+  const number = (id) => parseInt(document.querySelector(`.mc-page [data-track="${id}"] strong`).textContent.replace(",", ""));
+  for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all safe", "7d"], ["gap", "7d"], ["new", "24h"], ["15 machines", "7d"]]) {
+    await show("view=dashboard", state, period);
+    const said = Object.fromEntries(Object.values(OPENS).flatMap(({ rows }) => rows).map((id) => [id, row(id)]));
+    const vulnerable = state === "new" ? undefined : number("vulnerabilities");
+    for (const [view, { rows }] of Object.entries(OPENS)) {
+      await show(`view=${view}`, state, period);
+      for (const id of rows) if (row(id) !== said[id]) fail("agree", `${id}: the Dashboard says "${said[id]}", this page "${row(id)}"`, `${view}, ${state}, ${period}`);
+      if (view !== "projects" || vulnerable === undefined) continue;
+      const elsewhere = parseInt(all('[data-track="vulnerabilities"] .mcx-recording-entry').at(-1)?.textContent.match(/^On machines([\d,]+)$/)?.[1] ?? "0");
+      if (number("vulnerabilities") + elsewhere !== vulnerable) fail("agree", `${number("vulnerabilities")} vulnerabilities in projects and ${elsewhere} on machines, but ${vulnerable} on the Dashboard`, state);
+    }
+  }
 
-  // What runs on a node comes to what the node does.
-  await go("panel=mission-control&view=nodes&item=node-1");
-  await settle();
-  for (const row of all('.mcx-recording-track[data-form="lines"]')) {
-    const parts = [...row.querySelectorAll(".mcx-recording-value")].map((value) => parseInt(value.textContent));
-    const whole = parseInt(row.querySelector("strong").textContent);
-    if (parts.reduce((sum, part) => sum + part, 0) !== whole) fail("one count", `${parts.join(" + ")} is not ${whole}`, row.getAttribute("aria-label"));
+  const over = (element, type = "pointerover") => {
+    element.dispatchEvent(new PointerEvent(type, { bubbles: true, relatedTarget: document.body }));
+    if (type === "pointerover") element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    return settle();
+  };
+  for (const [view, { search, state, least = 6 }] of Object.entries(OPENS)) {
+    await show(`view=${view}`, state);
+    const body = document.querySelector(".mc-page .mcx-body").getBoundingClientRect().bottom;
+    const lines = () => all(".mcx-table tbody tr");
+    const shown = lines().filter((line) => line.getBoundingClientRect().bottom <= body).length;
+    if (shown < least) fail("list", `${shown} lines in view under the rows, not ${least}`, view);
+    // Each points at the other
+    const name = all('.mcx-recording-entry').find((entry) => entry.matches("a, button"));
+    await over(name);
+    const marked = all(".mcx-table tr[data-marked]");
+    if (!marked.length) fail("list", `"${name.textContent}" in the rows marks no line of the list`, view);
+    await over(name, "pointerout");
+    if (marked[0]) {
+      await over(marked[0]);
+      if (!all(".mcx-recording-entry[data-pointed]").length) fail("list", "a line of the list does not mark its name in the rows", view);
+      await over(marked[0], "pointerout");
+    }
+    const places = () => all(":is(.mcx-recording-track, .mcx-list-bar)").map((part) => Math.round(part.getBoundingClientRect().top)).join();
+    const [before, many] = [places(), lines().length];
+    const field = document.querySelector(".mc-page .mcx-list-bar input");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, search);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    if (lines().length >= many) fail("list", "the search does not narrow the list", view);
+    if (places() !== before) fail("list", "the rows move while the list is searched", view);
+  }
+
+  // What is inside a thing comes to its number.
+  for (const address of ["view=nodes&item=node-1", "view=nodes&item=node-3", "view=nodes&item=node-2&state.mission-control.eachInstance=not%20measured"]) {
+    await show(address, "ready", "24h");
+    for (const track of all('.mcx-recording-track[data-form="lines"]')) {
+      const values = [...track.querySelectorAll(".mcx-recording-value")].map((value) => parseInt(value.textContent) || 0);
+      const whole = parseInt(track.querySelector("strong").textContent);
+      if (values.reduce((sum, part) => sum + part, 0) !== whole) fail("one count", `${values.join(" + ")} is not ${whole}`, `${address}, ${track.getAttribute("aria-label")}`);
+    }
   }
   return problems;
 };
@@ -320,36 +342,41 @@ export function pageJobs({ results, crashes }) {
     results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
-  /** What only one page promises: see `dashboard` and `nodes` above. */
-  const promised = async (page, name, promise) => {
+  /** What only some pages promise: see `dashboard` and `opened` above. */
+  const promised = async (page, name, promise, given = "") => {
     await page.size(1500);
-    const problems = JSON.parse(await page.evaluate(`(${promise})().then(JSON.stringify)`));
+    const problems = JSON.parse(await page.evaluate(`(${promise})(${given}).then(JSON.stringify)`));
     results.push({ kind: "page", name, width: 1500, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
-  return Object.fromEntries(
-    PAGES.map(([view, state, more, states = LIST_STATES]) => [
-      `page ${view}`,
-      async (page) => {
-        for (const [width, theme] of [[1500, ""], [700, "&theme=light"], [360, ""]]) {
-          await page.size(width);
-          await visit(page, view, width, `view=${view}${theme}`, width === 1500 ? view : "");
-          // The detail that a click on the first row opens.
-          const opened = await page.evaluate(`(async () => {
-            const row = document.querySelector(".mc-page .mcx-open");
-            row?.click();
-            await settle();
-            return row ? location.search.slice(1) : "";
-          })()`);
-          if (opened) await visit(page, `${view}, first detail`, width, opened.replace("panel=mission-control&", "") + theme);
-          for (const rest of more) await visit(page, `${view} ${rest}`, width, `view=${view}&${rest}${theme}`);
-        }
-        await page.size(700);
-        for (const value of state ? states : [])
-          await visit(page, `${view}, ${value}`, 700, `view=${view}&state.mission-control.${state}=${encodeURIComponent(value)}`);
-        if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
-        if (view === "nodes") await promised(page, "nodes, rows and list", nodes);
-      },
-    ]),
-  );
+  return {
+    "page rows": (page) => promised(page, "rows, list and thing", opened, JSON.stringify(OPENS)),
+    ...Object.fromEntries(
+      PAGES.map(([view, state, more, states = LIST_STATES]) => [
+        `page ${view}`,
+        async (page) => {
+          for (const [width, theme] of [[1500, ""], [700, "&theme=light"], [360, ""]]) {
+            await page.size(width);
+            await visit(page, view, width, `view=${view}${theme}`, width === 1500 ? view : "");
+            // The detail that a click on the first row opens.
+            const opened = await page.evaluate(`(async () => {
+              const row = document.querySelector(".mc-page .mcx-open");
+              row?.click();
+              await settle();
+              return row ? location.search.slice(1) : "";
+            })()`);
+            if (opened) await visit(page, `${view}, first detail`, width, opened.replace("panel=mission-control&", "") + theme);
+            for (const rest of more) await visit(page, `${view} ${rest}`, width, `view=${view}&${rest}${theme}`);
+          }
+          await page.size(700);
+          for (const value of state ? states : [])
+            await visit(page, `${view}, ${value}`, 700, `view=${view}&state.mission-control.${state}=${encodeURIComponent(value)}`);
+          // The state of the whole fleet, on the pages that open with its rows
+          for (const value of OPENS[view] && state !== "dashboardState" ? ["all safe", "new", "one part failed", "loading", "error"] : [])
+            await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
+          if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
+        },
+      ]),
+    ),
+  };
 }

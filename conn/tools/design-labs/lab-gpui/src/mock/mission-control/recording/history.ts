@@ -11,8 +11,8 @@ import { bucketsOf, hash, HOURS, MINUTES, spanOf, startOf, THIS_HOUR, type Perio
 import { behindAt, safetyOf, standingOf, UPDATE_KINDS, type Safety, type SafetyScene, type UpdateKind, type Vulnerability } from "./safety";
 
 const HOUR = 3_600_000;
-const hourOfDay = (back: number) => new Date(startOf(back)).getUTCHours();
-const wave = (hour: number, top: number) => (1 + Math.cos(((hour - top) / 12) * Math.PI)) / 2;
+export const hourOfDay = (back: number) => new Date(startOf(back)).getUTCHours();
+export const wave = (hour: number, top: number) => (1 + Math.cos(((hour - top) / 12) * Math.PI)) / 2;
 const bell = (back: number, middle: number, wide: number) => Math.exp(-(((back - middle) / wide) ** 2));
 
 /** The busy moments that the charts tell of: a release over the whole fleet on Saturday morning, a larger one two
@@ -67,9 +67,10 @@ const MERGED = countOut(parts(4, 4, 27, 30, 117, 129), (back) => agents(back) * 
 /** Whose tasks they were. The past day's are those in the board's lane Done. */
 const OF_LATE = ["orbit", "lumen", "orbit", "atlas"];
 const TASK_PROJECTS = [["orbit", 0.52], ["ledger", 0.16], ["atlas", 0.12], ["lumen", 0.1], ["quill", 0.1]] as const;
-const FINISHED = [...MERGED].flatMap((count, back) => Array.from({ length: count }, (_, index) => ({ back, index }))).map(({ back, index }, at) => {
+/** The finished tasks, the newest first. */
+export const FINISHED = [...MERGED].flatMap((count, back) => Array.from({ length: count }, (_, index) => ({ back, index }))).map(({ back, index }, at) => {
   let pick = hash(back, index, 51);
-  return { back, project: OF_LATE[at] ?? (TASK_PROJECTS.find(([, share]) => (pick -= share) < 0) ?? TASK_PROJECTS[0])[0] };
+  return { back, at, project: OF_LATE[at] ?? (TASK_PROJECTS.find(([, share]) => (pick -= share) < 0) ?? TASK_PROJECTS[0])[0] };
 });
 const TOKENS = shareOut(parts(6.77e6, 7.44e6, 45.7e6, 55.7e6, 198e6, 238.6e6), agents);
 /** Each model's part of an hour's tokens. The first one takes over from the second in the past week. */
@@ -92,7 +93,7 @@ interface Deploy {
   readonly took: number;
 }
 const hoursBack = (minutesAgo: number) => Math.max(0, Math.ceil((minutesAgo - MINUTES) / 60));
-const DEPLOYS: readonly Deploy[] = RECORDS.filter((record) => record.kind === "production" && record.deployments.length > 0).flatMap(
+export const DEPLOYS: readonly Deploy[] = RECORDS.filter((record) => record.kind === "production" && record.deployments.length > 0).flatMap(
   (record, site) => {
     const listed = record.deployments;
     const deploy = (index: number, minutesAgo: number, took: number, failed: boolean, running = false): Deploy => {
@@ -296,6 +297,8 @@ export interface History {
   readonly starts: readonly number[];
   /** The bucket in which Orbit began to measure, where that is in the period. */
   readonly from: number;
+  /** How many hours are known, back from now. */
+  readonly hours: number;
   readonly tasks: Measure;
   readonly taskProjects: readonly Measure[];
   readonly live: Measure;
@@ -306,7 +309,7 @@ export interface History {
   readonly operations: Measure;
   readonly failed: Measure;
   /** Seconds of each kind. */
-  readonly kinds: readonly (Measure & { readonly failures: Measure })[];
+  readonly kinds: readonly (Measure & { readonly failures: Measure; /** How many there were. */ readonly ran: Measure })[];
   readonly tokens: Measure;
   /** What a task took, as the Tasks page has it: tokens that led to nothing are not in it. */
   readonly perTask?: { readonly value: string; readonly change: string } | undefined;
@@ -342,11 +345,29 @@ export interface History {
 export type Load = "cpu" | "memory" | "disk";
 export type Hourly = (back: number) => number | undefined;
 type Fold = (values: readonly number[]) => number | undefined;
-const sum: Fold = (values) => values.reduce((total, value) => total + value, 0);
-const highest: Fold = (values) => (values.length ? Math.max(...values) : undefined);
+export const sum: Fold = (values) => values.reduce((total, value) => total + value, 0);
+export const highest: Fold = (values) => (values.length ? Math.max(...values) : undefined);
 /** Hours run back in time, so the first is the newest. */
 const newest: Fold = (values) => values[0];
 
+/** Makes measures of what is known hour by hour, for the last `hours`. */
+export function measuring(period: Period, hours: number) {
+  const { end, before } = spanOf(period);
+  const over = (hourly: Hourly, fold: Fold, from: number, to: number) => {
+    const values: number[] = [];
+    for (let back = from; back < Math.min(to, hours); back++) {
+      const value = hourly(back);
+      if (value !== undefined) values.push(value);
+    }
+    return from >= hours ? undefined : fold(values);
+  };
+  return (id: string, hourly: Hourly, fold: Fold): Measure => ({
+    id,
+    values: bucketsOf(period).map(([first, last]) => over(hourly, fold, first, last + 1)),
+    total: over(hourly, fold, 0, end),
+    before: hours < HOURS ? undefined : over(hourly, fold, ...before),
+  });
+}
 /** How many there are at a moment: a bucket has the number at its end, and none after the last lookup. */
 const levels =
   (period: Period, fresh: boolean) =>
@@ -371,20 +392,7 @@ export function historyOf(period: Period, scene: Scene = {}): History {
   const buckets = bucketsOf(period);
   const { end, before } = spanOf(period);
   const history = fresh ? 2 : HOURS;
-  const over = (hourly: Hourly, fold: Fold, from: number, to: number) => {
-    const values: number[] = [];
-    for (let back = from; back < Math.min(to, history); back++) {
-      const value = hourly(back);
-      if (value !== undefined) values.push(value);
-    }
-    return from >= history ? undefined : fold(values);
-  };
-  const measure = (id: string, hourly: Hourly, fold: Fold): Measure => ({
-    id,
-    values: buckets.map(([first, last]) => over(hourly, fold, first, last + 1)),
-    total: over(hourly, fold, 0, end),
-    before: fresh ? undefined : over(hourly, fold, ...before),
-  });
+  const measure = measuring(period, history);
   const counted = <Item extends { readonly back: number }>(id: string, items: readonly Item[], value: (item: Item) => number = () => 1) => {
     const hours = new Float64Array(HOURS);
     for (const item of items) if (item.back < HOURS) hours[item.back]! += value(item);
@@ -447,6 +455,7 @@ export function historyOf(period: Period, scene: Scene = {}): History {
     period,
     starts: buckets.map(([, oldest]) => startOf(oldest)),
     from: fresh ? buckets.findIndex(([, oldest]) => oldest < history) + (buckets.at(-1)![1] >= history ? buckets.length : 0) : 0,
+    hours: history,
     tasks: measure("tasks", (back) => MERGED[back], sum),
     taskProjects: largest(TASK_PROJECTS.map(([project]) => counted(project, FINISHED.filter((task) => task.project === project)))),
     live: counted("live", deploys),
@@ -463,7 +472,7 @@ export function historyOf(period: Period, scene: Scene = {}): History {
     kinds: largest(
       [...new Set(orders.map(({ kind }) => kind))].map((kind) => {
         const same = orders.filter((order) => order.kind === kind);
-        return { ...counted(kind, same, ({ took }) => took), failures: counted(kind, same.filter(({ failed }) => failed)) };
+        return { ...counted(kind, same, ({ took }) => took), failures: counted(kind, same.filter(({ failed }) => failed)), ran: counted(kind, same) };
       }),
     ),
     tokens: measure("tokens", (back) => TOKENS[back], sum),

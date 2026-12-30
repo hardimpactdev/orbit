@@ -21,6 +21,7 @@ export function DetailPage({
   actions,
   notices,
   properties,
+  rows,
   tabs,
   children,
   ...place
@@ -30,6 +31,8 @@ export function DetailPage({
   actions?: ReactNode;
   notices?: ReactNode;
   properties?: ReactNode;
+  /** What stands between the properties and the tabs. */
+  rows?: ReactNode;
   tabs?: ReactNode;
   children: ReactNode;
 }) {
@@ -48,6 +51,7 @@ export function DetailPage({
         {notices}
       </div>
       {properties}
+      {rows}
       {tabs}
       <div className="mc-detail-content">{children}</div>
     </article>

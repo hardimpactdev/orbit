@@ -299,10 +299,10 @@ export interface Safety {
   readonly lateNodes: readonly string[];
   readonly lateTools: Readonly<Record<string, number>>;
 }
-/** The known vulnerabilities on a machine: all, those that need a person, and those being fixed. */
-export function onNode({ vulnerabilities, lookedUp }: Safety, node: string) {
+/** The known vulnerabilities of a machine or a project: all, those that need a person, and those being fixed. */
+export function knownAt({ vulnerabilities, lookedUp }: Safety, place: string) {
   const standings = vulnerabilities
-    .filter(({ places }) => places.some(({ name }) => name === node))
+    .filter(({ places }) => places.some(({ name }) => name === place))
     .map((item) => standingOf(item, lookedUp))
     .filter((standing) => standing && standing !== "fixed");
   const count = (which: Standing) => standings.filter((standing) => standing === which).length;

@@ -70,7 +70,8 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 `from` is the table's width below which a column is left out: keep two or three without it. Give a
 column of long text `flex: true`, or it pushes the others out of a narrow panel.
 `detail={(r, out) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow; `out` has
-the keys of those columns, and a row for which it is `null` has no such line.
+the keys of those columns, and a row for which it is `null` has no such line. In a roomy table it runs on under all
+columns; `across={false}` where another cell has two lines itself.
 Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
@@ -78,7 +79,9 @@ its name in the bar from 720px; one with filters but no search can put it there 
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
 and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
 own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
-line between the two, as Routes does. Nodes and Routes have `roomy`. A main
+line between the two, as Routes does. Every list
+has both, and so has a table that stands on a detail's page by itself. In a card (`Processes`, by node) a roomy table's
+words stand on the same line. A table in a card of a detail stays as it is. A main
 action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
@@ -229,27 +232,40 @@ not add a list or a bare count to it.
 ## Rows on a resource's page
 
 A page of a resource opens with those of the Dashboard's rows that are about it, one to three, and its list stands under
-them. Nodes is the first, with CPU, memory and disk.
+them. A page for which nothing is measured has none.
+
+| | the list opens with | a thing's own page opens with |
+| --- | --- | --- |
+| Nodes | CPU, memory, disk | the same, and its vulnerabilities |
 
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period
-  (`PeriodFilter`) is one choice for all pages.
+  (`PeriodFilter`) is one choice for all pages. Projects count only what is vulnerable in projects, so the last line
+  there says how many more are on machines.
 - **What is a row and what is a column:** a trend is a row. What only is so now, for each thing by itself, is a column:
-  what is behind on a node, what is vulnerable, how much of its disk is free. The list never says a row's words again,
+  what is behind on a node, what is vulnerable, when a project last went live. The list never says a row's words again,
   and its "now" is where the row's line ends.
 - **Two bars:** `<Page rows period>` gives the page's name and the period a bar on top, and puts the search, the filters
   and the actions right over the list they are for. That bar stays on top while the list scrolls. The search does not
   change the rows, and nothing moves while one types: a row's height is the window's, 93 to 144px, never what the list
   leaves. In a window of 1500 by 900 at least six lines of the list are in view.
-- **Together:** a name or a line that is pointed at marks its line in the list, and a line in the list its names and
-  its lines in the charts (`onPoint` and `marked`, on `Recording` and on `Table`). A name, a line and a row's number lead
-  to the thing itself. Nothing leads to the page one is on.
-- **A thing's own page** opens with its own rows (`recording/node.ts`). There the names are what is inside it, for a
-  node its instances and the node itself, and they come to the row's number. They are drawn while they are pointed
-  at, and mark their line in the page's own list. One line alone has no colour. Vulnerabilities are a row there where
-  there are any, since that page has no list to put them in. A node that nothing measures has no rows.
-- **States:** the Dashboard's `dashboardState` is that of the whole fleet, and holds on these pages too. A row that did
-  not load says so in its place while the list stays; a list that did not load leaves its rows.
+- **Together:** `useLinks(keyOf)` says what a line of the list is in the rows. A name or a line that is pointed at marks
+  its lines in the list, and a line in the list its names and its part of the charts. A name can stand for more
+  (`of`): a model for its provider, an advisory for its projects. A name, a line and a row's number lead to the thing
+  itself, and nothing leads to the page one is on. Where a name is no thing of its own it does something here (`run`):
+  a kind of operation narrows the list, and stays drawn as long as it does.
+- **A thing's own page:** the names are what its number is made of, and come to it (`parts.ts`): a node's or an
+  instance's load, what a deployment waited for. They are drawn while they are pointed at, and mark their line in the
+  page's own list. One line alone has no colour, and rows without names give the charts their room. They stand first
+  in the tab they are about, or, where they are about all tabs, over them (`<Detail rows>`).
+- **Per instance:** only some machines measure what each instance takes. `useEachMeasured()` is that choice. Without it
+  a machine says what it knows of itself, programs, system and waiting for the disk, and that it is not measured per
+  instance; an instance and a process say it in one line in place of their rows. What fills a disk is known by volume
+  only.
+- **Words that do not fit:** a note is there as a whole or not at all (`fits`), and the name has its room first.
+- **States:** the Dashboard's `dashboardState` is that of the whole fleet, and holds on these pages and their lists too
+  (`nodesIn`, `recordsIn`, `operationsIn`). `useRowState` gives a row that did not load its words while the list
+  stays; a list that did not load leaves its rows. `state.mission-control.eachInstance` is `measured` or `not measured`.
 
 ## State colours
 

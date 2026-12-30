@@ -1,12 +1,13 @@
 // What every page with rows shares: the state the fleet is shown in, the period, and the rows made of both. A choice
 // made on one page holds on the next, so that a number is the same wherever it stands.
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useLabChoice, writeChoice, type LabChoice } from "../../labState";
 import { Menu, PanelBarFilter } from "../shared";
 import { PERIODS, type Period } from "./clock";
 import { historyOf, type History, type Scene } from "./history";
 import { unmeasured } from "./outlook";
-import { tracksOf, type Track } from "./tracks";
+import { NotLoaded } from "./Rows";
+import { tracksOf, type Pointed, type Track } from "./tracks";
 
 const STATES = ["ready", "one warning", "all clear", "all safe", "gap", "new", "15 machines", "real amounts", "lookup failed", "one part failed", "loading", "error"] as const;
 export type FleetState = (typeof STATES)[number];
@@ -50,6 +51,33 @@ function usePeriod() {
   const chosen = useLabChoice(PERIOD.section, PERIOD.key, PERIOD.label, PERIOD.options, PERIOD.fallback);
   return (Object.hasOwn(PERIODS, chosen) ? chosen : PERIOD.fallback) as Period;
 }
+
+/** The rows and the list of a page point at each other. `keyOf` is what a line of the list is in the rows. */
+export function useLinks<Row>(keyOf: (row: Row) => string | undefined) {
+  const [named, setNamed] = useState<Pointed>([]);
+  const [listed, setListed] = useState<string>();
+  return {
+    /** All that is pointed at, wherever. */
+    pointed: listed ? [listed] : named,
+    rows: { ...(listed && { marked: [listed] }), onPoint: setNamed },
+    list: {
+      marked: (row: Row) => named.includes(keyOf(row) ?? "-"),
+      onPoint: (row: Row | undefined) => setListed(row && keyOf(row)),
+    },
+  };
+}
+
+/** What the state of the fleet does to a page's rows: none is there yet, or the one with this id did not load. */
+export function useRowState({ state }: Fleet, id: string, what: string) {
+  const [retried, setRetried] = useState(false);
+  return {
+    waiting: state === "loading",
+    notes: state === "one part failed" && !retried ? { [id]: <NotLoaded what={what} retry={() => setRetried(true)} /> } : {},
+  };
+}
+
+/** Whether the machines measure each instance by itself. Some only know their load as a whole. */
+export const useEachMeasured = () => useLabChoice("Mission Control", "eachInstance", "Load of each instance", ["measured", "not measured"]) === "measured";
 
 /** The period of all rows, at the end of the page's bar. */
 export function PeriodFilter() {

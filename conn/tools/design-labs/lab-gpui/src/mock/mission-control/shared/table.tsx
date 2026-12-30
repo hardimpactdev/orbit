@@ -39,6 +39,7 @@ export function Table<Row>({
   onOrder,
   empty = "Nothing here yet.",
   roomy = false,
+  across = roomy,
   marked,
   onPoint,
 }: {
@@ -62,10 +63,12 @@ export function Table<Row>({
   /** As much room over and under a row's words as beside them, which start under the search's icon, and the headings
    *  in capitals. */
   roomy?: boolean;
-  /** The `rowId` of the row that is pointed at elsewhere on the page. */
-  marked?: string | undefined;
-  /** The `rowId` of the row that the pointer or the focus is on. */
-  onPoint?: (id: string | undefined) => void;
+  /** The second line runs on under all columns. Not where another cell has two lines itself. */
+  across?: boolean;
+  /** Whether a row is pointed at elsewhere on the page. */
+  marked?: (row: Row) => boolean;
+  /** The row that the pointer or the focus is on. */
+  onPoint?: (row: Row | undefined) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(10_000);
@@ -90,7 +93,7 @@ export function Table<Row>({
       })
     : rows;
   return (
-    <div ref={box} className="mcx-table" data-roomy={roomy || undefined}>
+    <div ref={box} className="mcx-table" data-roomy={roomy || undefined} data-across={across || undefined}>
       <table aria-label={label}>
         <thead>
           <tr>
@@ -128,11 +131,11 @@ export function Table<Row>({
                 key={rowId(row)}
                 data-opens={onOpen ? true : undefined}
                 aria-selected={selected === rowId(row) || undefined}
-                data-marked={marked === rowId(row) || undefined}
+                data-marked={marked?.(row) || undefined}
                 {...(onPoint && {
-                  onPointerEnter: () => onPoint(rowId(row)),
+                  onPointerEnter: () => onPoint(row),
                   onPointerLeave: () => onPoint(undefined),
-                  onFocus: () => onPoint(rowId(row)),
+                  onFocus: () => onPoint(row),
                   onBlur: () => onPoint(undefined),
                 })}
                 onClick={(event) => {

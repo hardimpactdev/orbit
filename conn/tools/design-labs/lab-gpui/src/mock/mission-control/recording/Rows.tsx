@@ -15,14 +15,15 @@ interface Own {
 export const rowsOn = ({ tracks }: Fleet, own: Own, ids: readonly string[]): readonly Track[] =>
   ids.map((id) => onPage(tracks.find((track) => track.id === id)!, own));
 
-function onPage(track: Track, { view, itemOf }: Own): Track {
+/** A row on a page: what leads to that page leads nowhere. */
+export function onPage(track: Track, { view, itemOf }: Own): Track {
   const whose = itemOf && track.whose?.();
   const leads = (to: Place | undefined) => !!to && (to.view !== view || !!to.item || !!to.section);
   return {
     ...track,
     to: whose ? { view, item: itemOf(whose) } : leads(track.to) ? track.to : undefined,
     page: whose ?? track.page,
-    entries: (at, pointed) => track.entries(at, pointed).map(({ to, ...entry }) => ({ ...entry, ...(to && leads(to) && { to }) })),
+    entries: (at, pointed) => track.entries!(at, pointed).map(({ to, ...entry }) => ({ ...entry, ...(to && leads(to) && { to }) })),
   };
 }
 

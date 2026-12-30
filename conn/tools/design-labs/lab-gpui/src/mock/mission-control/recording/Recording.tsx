@@ -7,7 +7,7 @@ import { Status, type PageProps, type Place } from "../shared";
 import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
 import { PERIODS } from "./clock";
 import type { History } from "./history";
-import { momentOf, spokenOf, type Entry, type Second, type Track, type Words } from "./tracks";
+import { momentOf, spokenOf, type Entry, type Pointed, type Second, type Track, type Words } from "./tracks";
 import { clock, count as number, monthDay, percent, shortDay, weekday } from "./words";
 import "./recording.css";
 
@@ -68,6 +68,10 @@ const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
   </span>
 );
 
+const NOTHING: Pointed = [];
+/** What a name stands for: itself, and what it belongs to. */
+export const keysOf = (entry: Entry | undefined): Pointed | undefined => entry && [entry.key, ...(entry.of ?? [])];
+
 export function Names({
   entries,
   hues = {},
@@ -78,23 +82,28 @@ export function Names({
 }: {
   entries: readonly Entry[];
   hues?: Readonly<Record<string, number>>;
-  pointed?: string | undefined;
-  onPoint?: (key: string | undefined) => void;
+  pointed?: Pointed | undefined;
+  onPoint?: (entry: Entry | undefined) => void;
   open: Open;
   label: string;
 }) {
   return (
     <ul className="mcx-recording-which" aria-label={label}>
       {entries.map((entry) => {
-        const words = (
+        const name = (
           <>
-            {entry.drawn && <i className="mcx-recording-key" data-hue={hues[entry.key]} />}
             <span className="mcx-recording-name">{entry.name}</span>
             {entry.note && (
               <span className="mcx-recording-note" data-tone={entry.tone}>
                 {entry.note}
               </span>
             )}
+          </>
+        );
+        const words = (
+          <>
+            {entry.drawn && <i className="mcx-recording-key" data-hue={hues[entry.key]} />}
+            {entry.fits ? <span className="mcx-recording-fits">{name}</span> : name}
             <span className="mcx-recording-value" data-standing={entry.standing}>
               {entry.value}
             </span>
@@ -103,11 +112,11 @@ export function Names({
         const shared = {
           className: "mcx-recording-entry",
           "data-tip": entry.tip,
-          "data-pointed": entry.key === pointed || undefined,
+          "data-pointed": pointed?.some((key) => key === entry.key || entry.of?.includes(key)) || undefined,
           ...(onPoint && {
-            onPointerEnter: () => onPoint(entry.key),
+            onPointerEnter: () => onPoint(entry),
             onPointerLeave: () => onPoint(undefined),
-            onFocus: () => onPoint(entry.key),
+            onFocus: () => onPoint(entry),
             onBlur: () => onPoint(undefined),
           }),
         };
@@ -117,6 +126,10 @@ export function Names({
               <a {...shared} {...linkTo(entry.to, open)}>
                 {words}
               </a>
+            ) : entry.run ? (
+              <button type="button" {...shared} onClick={entry.run}>
+                {words}
+              </button>
             ) : (
               <span {...shared}>{words}</span>
             )}
@@ -133,7 +146,7 @@ export function Recording({
   open,
   waiting,
   notes = {},
-  marked,
+  marked = NOTHING,
   onPoint,
   lineTo,
 }: {
@@ -144,27 +157,29 @@ export function Recording({
   waiting?: boolean;
   /** What stands in a row in place of its chart: why it has none. */
   notes?: Readonly<Record<string, ReactNode>>;
-  /** The key of a name that is pointed at elsewhere on the page, and what is pointed at here. */
-  marked?: string | undefined;
-  onPoint?: (key: string | undefined) => void;
+  /** What is pointed at elsewhere on the page, and what is here. */
+  marked?: Pointed;
+  onPoint?: (keys: Pointed) => void;
   /** Where a line leads that is pointed at, on the page of what it stands for. */
   lineTo?: (key: string) => Place;
 }) {
   const [axis, { width }] = useSize<HTMLDivElement>();
   const [moment, setAt] = useState<number>();
   /** The name that is pointed at, and the machine whose line is. */
-  const [named, setNamed] = useState<string>();
+  const [named, setNamed] = useState<Entry>();
   const [line, setLine] = useState<string>();
-  const pointed = named ?? line ?? marked;
+  const here = keysOf(named) ?? (line ? [line] : NOTHING);
+  const pointed = here.length ? here : marked;
   // Tells the page what is pointed at. A name and a line are left and entered in one move, so neither can tell alone
-  useEffect(() => onPoint?.(named ?? line), [named, line]);
+  useEffect(() => onPoint?.(here), [named, line]);
   const buckets = history.starts.length;
   const at = moment === undefined || waiting ? undefined : Math.min(moment, buckets - 1);
   const measured = buckets - history.from;
   /** The machines that lead a row have a colour, the same one in all rows. There are two, and a third is the text's. */
   const lines = tracks.filter(({ form }) => form === "lines");
-  /** On the page of one machine the names are of what runs on it, and its line needs no colour. */
-  const inside = lines.flatMap(({ parts }) => parts).some(({ quiet }) => quiet);
+  /** On the page of one thing the names are of what is in it, and its line needs no colour. */
+  const names = tracks.some(({ entries }) => entries);
+  const inside = !names || lines.flatMap(({ parts }) => parts).some(({ quiet }) => quiet);
   const leaders = new Set(inside ? [] : lines.flatMap(({ parts }) => (parts[0] ? [parts[0].key] : [])));
   const hues = Object.fromEntries([...leaders].sort().map((key, index) => [key, index + 1]));
   /** What the keys go through. */
@@ -220,6 +235,7 @@ export function Recording({
   return (
     <div
       className="mcx-recording"
+      data-bare={!names || undefined}
       onPointerMove={follow}
       onPointerDown={follow}
       // A finger that is lifted leaves its moment to be read, until it touches something else
@@ -301,7 +317,7 @@ export function Recording({
                 {chart}
               </div>
             )}
-            <Names entries={quiet ? [] : track.entries(at, pointed)} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />
+            {names && <Names entries={quiet ? [] : (track.entries?.(at, pointed) ?? [])} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />}
           </section>
         );
       })}

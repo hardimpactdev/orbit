@@ -327,10 +327,19 @@
   text-decoration: none;
   white-space: nowrap;
 }
-a.mcx-recording-entry:is(:hover, :focus-visible) {
+/* A name that does something here is a button, and looks like the others. */
+button.mcx-recording-entry {
+  width: calc(100% + 16px);
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+:is(a, button).mcx-recording-entry:is(:hover, :focus-visible) {
   background: var(--hover);
 }
-a.mcx-recording-entry:focus-visible {
+:is(a, button).mcx-recording-entry:focus-visible {
   outline: 1px solid var(--native-focus);
   outline-offset: -1px;
 }
@@ -361,6 +370,23 @@ a.mcx-recording-entry:focus-visible {
   color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+/* A note that would not fit goes to a second line, which is not seen: whole or not at all. */
+.mcx-recording-fits {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+  height: 20px;
+  overflow: hidden;
+}
+.mcx-recording-fits > .mcx-recording-name {
+  max-width: 100%;
+}
+.mcx-recording-fits > .mcx-recording-note {
+  flex: none;
 }
 .mcx-recording-note[data-tone="warning"] {
   color: var(--state-warning);
@@ -457,6 +483,24 @@ a.mcx-recording-entry:focus-visible {
   table-layout: fixed;
 }
 
+/* In a list what a thing asks for, then quietly the rest of it. */
+.mcx-recording-asks {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+}
+.mcx-recording-asks > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcx-recording-asks > .mcx-status {
+  flex: none;
+}
+.mcx-recording-none {
+  color: var(--muted);
+}
 /* Over a list a row's height is the window's, not what the list leaves: the rows stand still while it is searched. */
 .mcx .mcx-body-rows > .mcx-recording {
   flex: none;
@@ -464,6 +508,47 @@ a.mcx-recording-entry:focus-visible {
 .mcx-body-rows .mcx-recording-track {
   flex: none;
   min-height: clamp(93px, 10vh, 144px);
+}
+/* The week ahead is as high as it has lines, and has the line of a row under it here. */
+.mcx .mcx-body-rows > .mcx-recording-ahead,
+.mc-detail .mcx-recording-ahead {
+  min-height: 0;
+  border-bottom: 1px solid var(--list-line);
+}
+.mc-detail .mcx-recording-ahead {
+  --recording-start: var(--page-pad);
+  font-size: 13px;
+}
+/* A provider that is pointed at: the others' lines stand back. */
+.mcx-recording-lanes[data-part] > li:not([data-own]) {
+  opacity: 0.35;
+}
+.mcx-recording-lanes > [data-own] > i {
+  background: var(--ink);
+}
+/* A page without tabs has its rows under its properties, between two lines. */
+.mc-detail > .mcx-rows {
+  flex: none;
+  margin-top: 16px;
+  border-top: 1px solid var(--list-line);
+}
+/* A machine that only knows its load as a whole has no rows for what runs on it. */
+.panel .mcx-recording-whole {
+  margin: 0;
+  padding: 8px var(--page-pad);
+  border-bottom: 1px solid var(--list-line);
+  color: var(--muted);
+  font-size: 13px;
+}
+/* Of what does not fit the change goes, not the last letters of the words. */
+@container mc-page (min-width: 620px) {
+  .mcx-body-rows .mcx-recording-words:has(> small) {
+    height: 20px;
+    white-space: normal;
+  }
+  .mcx-body-rows .mcx-recording-words > small {
+    display: inline-block;
+  }
 }
 /* On the page of one thing the words start under its title. */
 .mc-detail .mcx-recording {
@@ -474,6 +559,18 @@ a.mcx-recording-entry:focus-visible {
 .mc-detail .mcx-recording-track {
   flex: none;
   min-height: 93px;
+}
+/* What is inside a thing has longer names than the things of a list. */
+@container mc-page (min-width: 1000px) {
+  .mc-detail :is(.mcx-recording, .mcx-recording-ahead) {
+    --which: 296px;
+  }
+}
+/* Without names the charts have their room. */
+@container mc-page (min-width: 620px) {
+  .mcx-recording[data-bare] :is(.mcx-recording-axis, .mcx-recording-track) {
+    grid-template-columns: var(--what) minmax(0, 1fr);
+  }
 }
 
 /* With less room the names keep only their number: what changed most is in the words. */
@@ -507,6 +604,9 @@ a.mcx-recording-entry:focus-visible {
   .mcx-recording-track {
     grid-template-columns: minmax(0, 173fr) minmax(0, 179fr);
     grid-template-rows: auto minmax(64px, 1fr);
+  }
+  .mcx-recording[data-bare] .mcx-recording-track {
+    grid-template-columns: minmax(0, 1fr);
   }
   .mcx-recording-words {
     white-space: normal;

@@ -30,36 +30,6 @@
 .mcx[aria-label="Nodes"] .mcx-nodes-free .mcx-meter > span:last-child {
   min-width: 62px;
 }
-/* The second line of a row runs on under all of its columns. */
-.mcx[aria-label="Nodes"] .mcx-body > .mcx-table tr:has(.mcx-row-detail) > td {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
-  vertical-align: top;
-}
-.mcx[aria-label="Nodes"] .mcx-body > .mcx-table tr:has(.mcx-row-detail) .mcx-meter {
-  line-height: 20px;
-}
-.mcx[aria-label="Nodes"] .mcx-body > .mcx-table td:has(> .mcx-row-detail) {
-  overflow: visible;
-}
-.mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-row-detail {
-  width: calc(100cqw - 2 * var(--mcx-edge));
-  max-width: none;
-}
-/* What a node asks for, then quietly the rest of it. */
-.mcx-nodes-asks {
-  display: flex;
-  gap: 8px;
-  min-width: 0;
-  color: var(--muted);
-}
-.mcx-nodes-asks > :last-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mcx-nodes-asks > .mcx-status {
-  flex: none;
-}
 /* Without room for their tracks the figures stand alone. */
 @container mc-page (max-width: 639.98px) {
   .mcx[aria-label="Nodes"] .mcx-body > .mcx-table .mcx-meter > i {
@@ -83,10 +53,6 @@
   .mcx[aria-label="Nodes"] .mcx-body > .mcx-table th[style*="%"]:last-child {
     width: 88px !important;
   }
-}
-/* The chosen one's count, on its lighter ground. */
-.mcx .mcx-nodes-filter[aria-pressed="true"] > small {
-  color: color-mix(in srgb, var(--ink) 72%, var(--side));
 }
 @container mc-page (max-width: 419.98px) {
   .mcx .mcx-nodes-filter > small {

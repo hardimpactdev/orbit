@@ -16,6 +16,7 @@ export function Detail({
   actions,
   notices,
   properties,
+  rows,
   tabs,
   section,
   onSection,
@@ -28,6 +29,8 @@ export function Detail({
   notices?: ReactNode;
   /** A `PropertyList`. */
   properties?: ReactNode;
+  /** Rows of the recording that are about all of its tabs. */
+  rows?: ReactNode;
   tabs?: readonly DetailTab[];
   /** The open tab; the first one when empty. */
   section?: string;
@@ -44,6 +47,7 @@ export function Detail({
         actions={actions}
         notices={notices}
         properties={properties}
+        rows={rows && <div className="mcx-rows">{rows}</div>}
         tabs={
           tabs && (
             <DetailTabs

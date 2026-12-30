@@ -63,14 +63,21 @@ function limitOf(accounts: readonly Account[], label: string): Limit {
 }
 
 /** The providers that report a limit, the fullest first. `calm` is a week in which none of them runs out. */
-export function outlooks(calm = false): readonly Outlook[] {
-  return PROVIDERS.flatMap(({ id, name, accounts }): Outlook[] => {
-    const on = accounts
-      .filter((account) => !account.disabled && account.windows.length > 0)
-      .map((account) => (calm ? { ...account, windows: account.windows.map((window) => ({ ...window, remaining: Math.max(window.remaining, 62 + (window.remaining % 20)) })) } : account));
-    const labels = [...new Set(on.flatMap((account) => account.windows.map((window) => window.label)))];
-    return labels.length ? [{ id, name, limits: labels.map((label) => limitOf(on, label)) }] : [];
-  }).sort((a, b) => b.limits.at(-1)!.used - a.limits.at(-1)!.used);
+export const outlooks = (calm = false): readonly Outlook[] => inOrder(PROVIDERS.map(({ id, name, accounts }) => ({ id, name, accounts: accountsIn(accounts, calm) })));
+/** The same of each account by itself. */
+export const accountOutlooks = (accounts: readonly Account[], calm = false): readonly Outlook[] =>
+  inOrder(accountsIn(accounts, calm).map((account) => ({ id: account.id, name: account.id, accounts: [account] })));
+
+export const accountsIn = (accounts: readonly Account[], calm: boolean): readonly Account[] =>
+  calm ? accounts.map((account) => ({ ...account, windows: account.windows.map((window) => ({ ...window, remaining: Math.max(window.remaining, 62 + (window.remaining % 20)) })) })) : accounts;
+function inOrder(all: readonly { readonly id: string; readonly name: string; readonly accounts: readonly Account[] }[]): readonly Outlook[] {
+  return all
+    .flatMap(({ id, name, accounts }): Outlook[] => {
+      const on = accounts.filter((account) => !account.disabled && account.windows.length > 0);
+      const labels = [...new Set(on.flatMap((account) => account.windows.map((window) => window.label)))];
+      return labels.length ? [{ id, name, limits: labels.map((label) => limitOf(on, label)) }] : [];
+    })
+    .sort((a, b) => b.limits.at(-1)!.used - a.limits.at(-1)!.used);
 }
 /** The limit that leaves a provider out for longest. */
 export const worstLimit = ({ limits }: Outlook) =>

@@ -1,5 +1,4 @@
 // A node's Overview tab: how busy and how safe it was, what Doctor found, its properties and load, and what is on it.
-import { useState } from "react";
 import {
   Card,
   Cards,
@@ -23,10 +22,9 @@ import { OPERATIONS } from "../operations/fixture";
 import { PROCESSES, processState } from "../processes/fixture";
 import { ago, now } from "../processes/workload";
 import { SCHEDULES } from "../schedules/fixture";
-import type { Fleet } from "../recording/fleet";
+import { useEachMeasured, useLinks, useRowState, type Fleet } from "../recording/fleet";
 import { tracksOfNode } from "../recording/node";
 import { Recording } from "../recording/Recording";
-import { NotLoaded } from "../recording/Rows";
 import { DOCTOR_ISSUES, FULL, type Check, type NodeRecord } from "./fixture";
 import { share } from "./NodesList";
 
@@ -58,8 +56,6 @@ function verdict(node: NodeRecord) {
   return node.reason ?? (unknown ? `${some(unknown, "check")} could not be verified.` : `${node.name} has no drift.`);
 }
 
-const INSTANCE = "instance:";
-
 export function NodeOverview({
   node,
   fleet,
@@ -83,12 +79,10 @@ export function NodeOverview({
   const doctor = useLabChoice("Mission Control", "nodeDoctor", "Doctor", ["checks", "issue counts"]);
   const metrics = useLabChoice("Mission Control", "nodeMetrics", "Metrics", ["ready", "loading", "none", "not available"]);
   const load = metrics === "ready" ? node.metrics : undefined;
-  const { history, state } = fleet;
-  const tracks = tracksOfNode(history, node);
-  const [retried, setRetried] = useState(false);
-  /** The instance that is pointed at in the rows, and in its table. */
-  const [named, setNamed] = useState<string>();
-  const [listed, setListed] = useState<string>();
+  const { history } = fleet;
+  const tracks = tracksOfNode(history, node, useEachMeasured());
+  const rows = useRowState(fleet, "disk", "Disk");
+  const links = useLinks(({ id }: { readonly id: string }) => `instance:${id}`);
   const differences = node.health === "Drifted" ? node.checks.filter((check) => check.status === "drift") : [];
   const instances = INSTANCES.filter((instance) => instance.nodeId === node.id).map((instance) => ({
     ...instance,
@@ -126,10 +120,9 @@ export function NodeOverview({
         <Recording
           history={history}
           tracks={tracks}
-          waiting={state === "loading" || metrics === "loading"}
-          notes={state === "one part failed" && !retried ? { disk: <NotLoaded what="Disk" retry={() => setRetried(true)} /> } : {}}
-          marked={listed && INSTANCE + listed}
-          onPoint={(key) => setNamed(key?.startsWith(INSTANCE) ? key.slice(INSTANCE.length) : undefined)}
+          notes={rows.notes}
+          waiting={rows.waiting || metrics === "loading"}
+          {...links.rows}
           open={open}
         />
       )}
@@ -265,8 +258,7 @@ export function NodeOverview({
             rows={instances}
             rowId={(instance) => instance.id}
             onOpen={(instance) => open({ view: "instances", item: instance.id })}
-            marked={named}
-            onPoint={setListed}
+            {...links.list}
             detail={(instance) => `${instance.kind} · ${instance.domain}`}
             empty="None."
             columns={[

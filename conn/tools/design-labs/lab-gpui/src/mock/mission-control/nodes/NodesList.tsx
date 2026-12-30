@@ -1,11 +1,12 @@
 // Every node: how busy they were, as the Dashboard has it, then each as it is now.
 import { useState } from "react";
-import { PeriodFilter, useFleet } from "../recording/fleet";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
 import type { History } from "../recording/history";
+import { KnownCell, knownOf, knownOrder, type Known } from "../recording/Known";
 import { fillingOf } from "../recording/outlook";
 import { Recording } from "../recording/Recording";
-import { NotLoaded, rowsOn } from "../recording/Rows";
-import { onNode } from "../recording/safety";
+import { rowsOn } from "../recording/Rows";
+
 import { plural, start } from "../recording/words";
 import {
   EmptyState,
@@ -29,21 +30,20 @@ interface NodeRow extends NodeRecord {
   readonly restart?: boolean | undefined;
   readonly packages?: boolean | undefined;
   readonly tools?: number | undefined;
-  readonly vulnerabilities?: ReturnType<typeof onNode> | undefined;
+  readonly vulnerabilities?: Known | undefined;
   /** Its disk is full before long, as its row over the list says. */
   readonly filling: boolean;
 }
 const rowOf = (node: NodeRecord, { safety, machines }: History, known: boolean): NodeRow => ({
   ...node,
   filling: machines.some(({ id, now, size, daily }) => id === node.id && fillingOf(now.disk, size, daily).soon),
-  ...(known && {
-    vulnerabilities: onNode(safety, node.id),
-    ...(node.connection !== "Offline" && {
+  vulnerabilities: knownOf(safety, known, node.id),
+  ...(known &&
+    node.connection !== "Offline" && {
       restart: safety.restarts.includes(node.id),
       packages: safety.lateNodes.includes(node.id),
       tools: safety.lateTools[node.id] ?? 0,
     }),
-  }),
 });
 const FILTERS: readonly { readonly name: string; readonly has: (node: NodeRow) => boolean }[] = [
   { name: "All", has: () => true },
@@ -83,7 +83,7 @@ const Updates = (node: NodeRow) => {
   if (node.tools === undefined) return none;
   const late = behind(node);
   return (
-    <span className="mcx-nodes-asks">
+    <span className="mcx-recording-asks">
       {node.restart && <Status state="attention">Restart</Status>}
       <span>{late ? `${start(late)} behind` : !node.restart && "None behind"}</span>
     </span>
@@ -100,19 +100,6 @@ const asksOf = (node: NodeRow) => {
   ]
     .filter(Boolean)
     .join(" · ");
-};
-const Vulnerabilities = ({ vulnerabilities: known }: NodeRow) => {
-  if (!known) return none;
-  return (
-    <span className="mcx-nodes-asks">
-      {known.urgent > 0 && (
-        <Status state="failed">
-          {known.urgent} {known.urgent === 1 ? "needs" : "need"} you
-        </Status>
-      )}
-      <span>{known.urgent ? known.known > known.urgent && `of ${known.known}` : !known.known ? "None known" : `${known.known} known${known.fixing ? `, ${known.fixing} being fixed` : ""}`}</span>
-    </span>
-  );
 };
 const free = ([used, total]: readonly [number, number]) => {
   const left = total - used;
@@ -150,8 +137,8 @@ const COLUMNS: readonly Column<NodeRow>[] = [
     label: "Vulnerabilities",
     from: 980,
     width: "184px",
-    cell: Vulnerabilities,
-    sort: ({ vulnerabilities: known }) => (known ? known.urgent * 1000 + known.known : -1),
+    cell: ({ vulnerabilities: known }) => <KnownCell known={known} />,
+    sort: ({ vulnerabilities: known }) => knownOrder(known),
   },
   { key: "wireguard", label: "WireGuard IP", from: 1200, width: "116px", muted: true, cell: (node) => node.wireguard, sort: (node) => node.wireguard },
   { key: "uptime", label: "Uptime", from: 1200, width: "84px", align: "end", muted: true, cell: (node) => node.metrics?.uptime ?? "—" },
@@ -169,11 +156,9 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
   const [filter, setFilter] = useState("All");
   const list = useLabChoice("Mission Control", "nodesState", "Nodes", ["ready", "loading", "error", "empty"]);
   const measured = useLabChoice("Mission Control", "nodesMetrics", "Node metrics", ["ready", "unavailable"]) === "ready";
-  const [retried, setRetried] = useState(false);
-  /** The node that is pointed at in the rows, and in the list. */
-  const [named, setNamed] = useState<string>();
-  const [listed, setListed] = useState<string>();
-  const loading = state === "loading" || list === "loading";
+  const { waiting, notes: missing } = useRowState(fleet, "disk", "Disks");
+  const links = useLinks((node: NodeRow) => KEY + node.id);
+  const loading = waiting || list === "loading";
   const known = history.open.total !== undefined;
   const nodes = nodesIn(all, scene, history).map((node) => rowOf(measured ? node : (({ metrics: _, ...rest }) => rest)(node), history, known));
   const words = search.trim().toLowerCase();
@@ -187,7 +172,7 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
   );
   const notes = {
     ...(!measured && Object.fromEntries(ROWS.map((id) => [id, "Nothing is measured. Prometheus does not answer."]))),
-    ...(state === "one part failed" && !retried && { disk: <NotLoaded what="Disks" retry={() => setRetried(true)} /> }),
+    ...missing,
   };
   const create = () => open({ item: "new" });
   const add = <PanelBarButton icon="add" label="Create node" onClick={create} />;
@@ -213,8 +198,7 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
           tracks={rowsOn(fleet, { view: "nodes", itemOf: (name) => name }, ROWS)}
           waiting={loading}
           notes={notes}
-          marked={listed && KEY + listed}
-          onPoint={(key) => setNamed(key?.startsWith(KEY) ? key.slice(KEY.length) : undefined)}
+          {...links.rows}
           lineTo={(key) => ({ view: "nodes", item: key.slice(KEY.length) })}
           open={open}
         />
@@ -257,8 +241,7 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
           rows={shown}
           rowId={(node) => node.id}
           onOpen={(node) => open({ item: node.id })}
-          marked={named}
-          onPoint={setListed}
+          {...links.list}
           // Without their columns, what is behind and what is vulnerable stand under all of the row
           detail={(node, out) => (out.includes("updates") && asksOf(node)) || null}
           empty={words || filter !== "All" ? "No node matches." : "None."}

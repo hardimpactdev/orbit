@@ -51,6 +51,10 @@
   padding-left: var(--mcx-text);
   color: var(--ink);
 }
+/* The count of what is chosen, on its lighter ground. */
+.mcx .panel-bar-button:is([aria-pressed="true"], [aria-selected="true"]) > small {
+  color: color-mix(in srgb, var(--ink) 72%, var(--side));
+}
 /* No scrollbar: it would take the content off the bar's edges. */
 .mcx-body {
   display: flex;
@@ -130,23 +134,51 @@
   letter-spacing: inherit;
   text-transform: inherit;
 }
+/* In a card its words stand on the same line as those of a list that stands on the page, the card's title too. */
+.mcx .mcx-card > .mcx-table[data-roomy] {
+  --mcx-edge: calc(var(--field-pad) + 1px);
+}
+.mcx-group:has(> .mcx-card > .mcx-table[data-roomy]) > .mcx-group-head {
+  padding-inline-start: calc(var(--field-pad) + 2px);
+}
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table[data-roomy] td:has(> .mcx-row-detail) {
   padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+}
+/* That line runs on under all of the columns, whose own words stand beside the first line. */
+.mcx .mcx-table[data-across] {
+  container-type: inline-size;
+}
+.mcx .mcx-table[data-across] tr:has(.mcx-row-detail) > td {
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+  vertical-align: top;
+}
+.mcx .mcx-table[data-across] td:has(> .mcx-row-detail) {
+  overflow: visible;
+}
+.mcx .mcx-table[data-across] .mcx-row-detail {
+  width: calc(100cqw - 2 * var(--mcx-edge));
+  max-width: none;
+  /* It makes no column wider. */
+  margin-inline-end: -100cqw;
+}
+.mcx .mcx-table[data-across] tr:has(.mcx-row-detail) .mcx-meter {
+  line-height: 20px;
 }
 .mcx .mcx-table[data-roomy] > .mcx-nothing {
   padding-block: calc(var(--mcx-space) - 5px);
 }
 /* A page's own roomy table starts at the bar's line, so that its headings are as far under it as over their own,
    and they stay there while the rows scroll. What stands before the table keeps its space under the bar. */
-.mcx .mcx-body:has(> .mcx-table[data-roomy]) {
+/* `.mcx-list` is a page's own box around its table. */
+.mcx .mcx-body:has(> .mcx-table[data-roomy], > .mcx-list) {
   padding-top: 0;
   scroll-padding-top: var(--mcx-head);
 }
-.mcx .mcx-body:has(> .mcx-table[data-roomy]) > :first-child:not(.mcx-table) {
+.mcx .mcx-body:has(> .mcx-table[data-roomy], > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
   margin-top: var(--control-inset);
 }
-.mcx .mcx-body > .mcx-table[data-roomy] th {
+.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table[data-roomy] th {
   position: sticky;
   z-index: 1;
   top: 0;
@@ -165,7 +197,7 @@
   top: 0;
   background: var(--side);
 }
-.mcx .mcx-body-rows > .mcx-table[data-roomy] th {
+.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table[data-roomy] th {
   top: var(--mcx-list-bar);
   z-index: 3;
 }

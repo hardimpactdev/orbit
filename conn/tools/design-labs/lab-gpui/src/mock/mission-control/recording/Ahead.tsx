@@ -2,10 +2,11 @@
 // lasts at the rate of now, and what is missing until it starts again.
 import type { CSSProperties } from "react";
 import { StatisticText } from "../../Statistic";
-import { Status, type PageProps } from "../shared";
+import { Status, type PageProps, type Place } from "../shared";
 import { AHEAD_DAYS, NOW, worstLimit, type Limit, type Outlook } from "./outlook";
 import { useSize } from "./Chart";
-import { linkTo, Names } from "./Recording";
+import { keysOf, linkTo, Names } from "./Recording";
+import type { Entry, Pointed } from "./tracks";
 import { ahead, percent, seconds, shortDay, weekday } from "./words";
 
 const DAY = 86_400_000;
@@ -17,8 +18,28 @@ const left = (time: number) => {
   return all >= 86_400 ? `${Math.floor(all / 86_400)}d ${Math.round((all % 86_400) / 3600)}h` : seconds(all);
 };
 
-/** `providers` has at least one. */
-export function Ahead({ providers, open }: { providers: readonly Outlook[]; open: PageProps["open"] }) {
+/** `providers` has at least one. On the page of one of them they are its accounts, and nothing leads on. */
+export function Ahead({
+  providers,
+  open,
+  label = "Fullest AI limit",
+  kind = "provider",
+  to = { view: "ai-router" },
+  pointed,
+  onPoint,
+}: {
+  providers: readonly Outlook[];
+  open: PageProps["open"];
+  label?: string;
+  /** What each is: `provider:claude` is its key. */
+  kind?: "provider" | "account";
+  /** Where the number leads. */
+  to?: Place | null;
+  pointed?: Pointed;
+  onPoint?: (keys: Pointed) => void;
+}) {
+  const point = onPoint && ((entry: Entry | undefined) => onPoint(keysOf(entry) ?? []));
+  const own = (id: string) => pointed?.includes(`${kind}:${id}`) || undefined;
   const [week, { width }] = useSize<HTMLDivElement>();
   const first = providers[0]!;
   const fullest = first.limits.at(-1)!;
@@ -32,23 +53,32 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
       .slice(0, -1)
       .map(({ label, resets, out }) => [`${label} limit`, out && `used up in ${left(out)}`, resets && `starts again in ${left(resets)}`].filter(Boolean).join(", "))
       .join(". ");
+  const what = (
+    <>
+      <StatisticText label={label} value={percent(fullest.used)}>
+        <span>{first.name}</span>
+      </StatisticText>
+      <span className="mcx-recording-words">
+        {worst ? (
+          <Status state="attention">
+            {worst.provider === first ? "Runs" : `${worst.provider.name} runs`} out {ahead(worst.limit!.out!, NOW)}
+          </Status>
+        ) : (
+          "Lasts until it resets"
+        )}
+      </span>
+    </>
+  );
   return (
     <section className="mcx-recording-track mcx-recording-ahead" aria-label="AI limits">
-      <a className="statistic-cell mcx-recording-what" {...linkTo({ view: "ai-router" }, open)}>
-        <StatisticText label="Fullest AI limit" value={percent(fullest.used)}>
-          <span>{first.name}</span>
-        </StatisticText>
-        <span className="mcx-recording-words">
-          {worst ? (
-            <Status state="attention">
-              {worst.provider === first ? "Runs" : `${worst.provider.name} runs`} out {ahead(worst.limit!.out!, NOW)}
-            </Status>
-          ) : (
-            "Lasts until it resets"
-          )}
-        </span>
-        <span className="mcx-sr">Opens AI router</span>
-      </a>
+      {to ? (
+        <a className="statistic-cell mcx-recording-what" {...linkTo(to, open)}>
+          {what}
+          <span className="mcx-sr">Opens AI router</span>
+        </a>
+      ) : (
+        <div className="mcx-recording-what">{what}</div>
+      )}
       <div className="mcx-recording-when" ref={week}>
         <div className="mcx-recording-days" aria-hidden="true">
           <span style={{ left: "var(--control-inset)" }}>Now</span>
@@ -59,12 +89,12 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
             </span>
           ))}
         </div>
-        <ul className="mcx-recording-lanes" aria-label="When each limit starts again">
+        <ul className="mcx-recording-lanes" aria-label="When each limit starts again" data-part={providers.some(({ id }) => own(id)) || undefined}>
           {providers.map((provider) => {
             const limit = worstLimit(provider) ?? provider.limits.at(-1)!;
             if (!limit.resets) return <li key={provider.id} />;
             return (
-              <li key={provider.id} data-tip={against(limit)} data-full={(1 - (limit.resets - NOW) / SPAN) * width < 104 || undefined} style={{ "--resets": along(limit.resets), "--out": along(limit.out ?? limit.resets) } as CSSProperties}>
+              <li key={provider.id} data-own={own(provider.id)} data-tip={against(limit)} data-full={(1 - (limit.resets - NOW) / SPAN) * width < 104 || undefined} style={{ "--resets": along(limit.resets), "--out": along(limit.out ?? limit.resets) } as CSSProperties}>
                 <i />
                 {limit.out && <b />}
                 <span>
@@ -79,16 +109,18 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
         </ul>
       </div>
       <Names
-        label="Limits used, by provider"
+        label={`Limits used, by ${kind}`}
         open={open}
+        pointed={pointed}
+        {...(point && { onPoint: point })}
         entries={providers.map((provider) => {
           const [long, ...short] = [...provider.limits].reverse();
           return {
-            key: `provider:${provider.id}`,
+            key: `${kind}:${provider.id}`,
             name: provider.name,
             ...(short.length > 0 && { note: short.map(({ label, used }) => `${label} ${percent(used)}`).join(" · ") }),
             value: `${long!.label === "Daily" ? "1d" : long!.label} ${percent(long!.used)}`,
-            to: { view: "ai-router", item: provider.id },
+            ...(kind === "provider" && { to: { view: "ai-router", item: provider.id } }),
             ...(short.length > 0 && { tip: shorter(provider) }),
           };
         })}

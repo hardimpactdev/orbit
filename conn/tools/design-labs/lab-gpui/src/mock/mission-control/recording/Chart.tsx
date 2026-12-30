@@ -1,7 +1,7 @@
 // One track of the recording: columns for what happened, a level for how many there are, a line per machine for how
 // full. All share the same time, so that one moment is the same number of pixels from the left in each.
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import type { Track, Values } from "./tracks";
+import type { Pointed, Track, Values } from "./tracks";
 
 /** From the cell's left, right and lower line to what is drawn. */
 const INSET = 4;
@@ -70,8 +70,8 @@ export function Chart({
 }: {
   track: Track;
   at: number | undefined;
-  /** The key of the name that is pointed at. */
-  pointed: string | undefined;
+  /** The keys of what is pointed at. */
+  pointed: Pointed;
   /** The machines with a colour of their own. */
   hues: Readonly<Record<string, number>>;
   /** Nothing is measured yet: only the place. */
@@ -84,14 +84,14 @@ export function Chart({
   const ground = height - INSET;
   const known = values.filter((value) => value !== undefined);
   const highest = Math.max(...known, 0);
-  const top = track.top ?? (highest || 1);
+  const top = track.top ?? (Math.max(highest, track.least ?? 0) || 1);
   // A scale of its own starts at the ground and ends under the figure; a full machine reaches the cell's upper line
   const head = track.top ? INSET : HEAD;
   const y = (value: number) => ground - (value / top) * (ground - head);
   const x = (index: number) => middleOf(index, buckets, width);
   const slot = (width - 2 * INSET) / buckets;
   const thick = Math.max(1, Math.min(24, slot - GAP));
-  const part = parts.find(({ key }) => key === pointed);
+  const part = parts.find(({ key }) => pointed.includes(key));
   const drawn = parts.filter((item) => !item.quiet || item === part);
   const peakAt = values.lastIndexOf(highest);
   const side = x(peakAt) < 24 ? "start" : x(peakAt) > width - 24 ? "end" : undefined;
@@ -171,24 +171,24 @@ export function Chart({
           )}
           {form === "lines" &&
             [...drawn].reverse().map((item, index, all) => (
-              <g key={item.key} className="mcx-recording-line" data-hue={hues[item.key]} data-first={index === all.length - 1 || undefined} data-own={item.key === pointed || undefined}>
+              <g key={item.key} className="mcx-recording-line" data-hue={hues[item.key]} data-first={index === all.length - 1 || undefined} data-own={item === part || undefined}>
                 {draw(item.values, item.key)}
               </g>
             ))}
           {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-recording-dot" data-alone data-hue={hues[parts[0]!.key]} />}
           {at !== undefined &&
             form !== "columns" &&
-            (form === "level" ? [{ key: "all", values }] : drawn).map((item) => {
+            (form === "level" ? [{ key: "all", name: "all", values }] : drawn).map((item) => {
               const value = item.values[at];
               // Among many machines only those that can be told apart have a dot
-              const plain = drawn.length > MANY && !hues[item.key] && item.key !== pointed;
+              const plain = drawn.length > MANY && !hues[item.key] && item !== part;
               return value === undefined || plain ? null : (
-                <circle key={item.key} cx={x(at)} cy={y(value)} r="3.5" className="mcx-recording-dot" data-hue={hues[item.key]} data-own={item.key === pointed || undefined} />
+                <circle key={item.key} cx={x(at)} cy={y(value)} r="3.5" className="mcx-recording-dot" data-hue={hues[item.key]} data-own={item === part || undefined} />
               );
             })}
         </svg>
       )}
-      {width > 0 && !still && form !== "lines" && highest > 0 && (
+      {width > 0 && !still && (form !== "lines" || !track.top) && highest > 0 && (
         <span className="mcx-recording-peak" aria-hidden="true" hidden={at !== undefined || !!part} data-side={side} style={{ left: x(peakAt), top: y(highest) }}>
           {track.peak(highest)}
         </span>

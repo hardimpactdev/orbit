@@ -19,14 +19,22 @@ export interface Entry {
   /** It has a line of its own in the chart. */
   readonly drawn?: boolean;
   readonly note?: string;
+  /** The note is there as a whole or not at all: the name has its room first. */
+  readonly fits?: boolean;
   /** What the note says is wrong. */
   readonly tone?: "warning";
   readonly value: string;
   /** The value is a state in words, that needs a person or not, or how long the note's is. */
   readonly standing?: "urgent" | "quiet" | "age";
   readonly to?: Place;
+  /** What it does here, where it leads to no other place. */
+  readonly run?: () => void;
   readonly tip?: string;
+  /** What else it stands for: a model for its provider. Pointing at one points at these too. */
+  readonly of?: readonly string[];
 }
+/** The keys of what is pointed at. */
+export type Pointed = readonly string[];
 /** What a name's part of the chart is. */
 export interface Part {
   readonly key: string;
@@ -71,16 +79,19 @@ export interface Track {
   readonly parts: readonly Part[];
   /** The top of the scale. Without it the highest value is. */
   readonly top?: number;
+  /** The scale goes up to this at least, so that one of two does not fill half of it. */
+  readonly least?: number;
   /** Its highest point has a dot: `words` says when that was. */
   readonly marked?: boolean;
   /** A value in words: the highest is written at its place. */
   readonly peak: (value: number) => string;
-  readonly entries: (at?: number, pointed?: string) => readonly Entry[];
+  /** Without it the row has no names, and with no names in any row the charts have their room. */
+  readonly entries?: (at?: number, pointed?: Pointed) => readonly Entry[];
   /** What it says to who does not see it. */
   readonly summary: string;
 }
 
-const sumOf = (values: readonly (number | undefined)[]) => values.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+export const sumOf = (values: readonly (number | undefined)[]) => values.reduce<number>((sum, value) => sum + (value ?? 0), 0);
 const of = (measure: Measure, at?: number) => (at === undefined ? measure.total : measure.values[at]);
 const say = (value: number | undefined, words: (value: number) => string) => (value === undefined ? "–" : words(value));
 
@@ -88,14 +99,14 @@ const say = (value: number | undefined, words: (value: number) => string) => (va
 export function listed<Item extends Measure>(
   items: readonly Item[],
   lines: number,
-  pointed: string | undefined,
+  pointed: Pointed | undefined,
   entry: (item: Item) => Entry,
   others: (rest: readonly Item[]) => Omit<Entry, "key" | "name">,
   many: string,
 ): readonly Entry[] {
   if (items.length <= lines) return items.map(entry);
   const rest = items.slice(lines - 1);
-  const own = rest.map(entry).find(({ key }) => key === pointed);
+  const own = rest.map(entry).find(({ key }) => pointed?.includes(key));
   if (own) return [...items.slice(0, lines - 1).map(entry), own];
   return [...items.slice(0, lines - 1).map(entry), { key: "others", name: `${rest.length} others`, tip: `${rest.length} other ${many}`, ...others(rest) }];
 }
@@ -127,7 +138,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
       measures,
       fullest,
       values: history.starts.map((_, at) => fullest(at)?.values[at]),
-      entries: (at: number | undefined, pointed: string | undefined, note: (item: Measure) => Partial<Entry>): readonly Entry[] => [
+      entries: (at: number | undefined, pointed: Pointed | undefined, note: (item: Measure) => Partial<Entry>): readonly Entry[] => [
         ...listed(
           measures,
           MORE_LINES,
@@ -474,7 +485,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
     },
   ];
 }
-function tonedChange(measure: Measure, better: "more" | "less") {
+export function tonedChange(measure: Measure, better: "more" | "less") {
   const change = changed(measure.total, measure.before);
   return { change, tone: toneOf(change, better) };
 }
