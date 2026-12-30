@@ -2,8 +2,7 @@
 //! (`orbit_firewall::policy`): SSH first, for the `admin` set alone; then the operator rules in their order; then the
 //! exposures. The rules know no zone, the exposures do.
 //!
-//! What a legacy table opens is the node's own to say, and comes after the operator rules too. So of such a table the Hub judges
-//! the rules alone ([`undenied`]).
+//! What a legacy table opens by itself comes after the operator rules too ([`legacy_admits`]).
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -160,29 +159,44 @@ fn families(opening: &Opening) -> &'static [&'static str] {
     }
 }
 
-/// Whether the operator `rules` of a legacy node keep nobody out of `opening`: each of `sources`, or with none everyone in its zone.
-/// `any_source` is for one caller whose address nobody knows, as in [`admits_any_source`]. No deny covers a port that such a node
-/// opens before its rules, as that of SSH.
+/// Whether the table of a legacy node with these operator `rules` lets a connection through `opening`: from each of `sources`, or with
+/// none from everyone in its zone. What the rules say nothing about, `opens` answers: whether the table opens it to that source, or to
+/// everyone, by itself. `any_source` is for one caller whose address nobody knows, as in [`admits_any_source`]. No rule covers a port
+/// that such a node opens before its rules, as that of SSH.
 ///
 /// # Errors
 ///
-/// The deny, for the caller's error text.
-pub(super) fn undenied(
+/// What stops it, for the caller's error text.
+pub(super) fn legacy_admits(
     rules: &[FirewallRule],
     opening: &Opening,
     sources: &[IpAddr],
     any_source: bool,
+    opens: impl Fn(Option<IpAddr>) -> bool,
 ) -> Result<(), String> {
     let rules = ordered(rules.to_vec());
+    let closed = |who: &str| {
+        let (protocol, zone) = (named(opening.protocol), opening.zone.as_str());
+        let port = opening.port;
+        Err(format!(
+            "nothing opens {port}/{protocol} on {zone} to {who}; an operator's allow can"
+        ))
+    };
     if any_source {
-        let mut families = families(opening).iter();
-        return families.try_for_each(|family| let_all_in(&rules, opening, family).map(drop));
+        for family in families(opening) {
+            if !let_all_in(&rules, opening, family)? && !opens(None) {
+                return closed(&format!("all of {family}"));
+            }
+        }
+        return Ok(());
     }
-    if sources.is_empty() {
-        return let_in(&rules, opening, None).map(drop);
+    let everyone = sources.is_empty().then_some(None);
+    for source in sources.iter().copied().map(Some).chain(everyone) {
+        if !let_in(&rules, opening, source)? && !opens(source) {
+            return closed(&source.map_or("everyone".to_owned(), |ip| ip.to_string()));
+        }
     }
-    let mut sources = sources.iter();
-    sources.try_for_each(|ip| let_in(&rules, opening, Some(*ip)).map(drop))
+    Ok(())
 }
 
 /// Whether an exposure of `snapshot` lets a connection from `source`, or from everyone, through `opening` at the address `at`.

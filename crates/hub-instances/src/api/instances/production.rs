@@ -285,6 +285,19 @@ async fn update(
                 validate_production_node("worker_node", worker).await?;
                 crate::api::refuse_app_prod_relocation(worker).await?;
             }
+            // The record alone makes the worker a consumer of everything that the Instance attaches, and nothing here can wait.
+            if let Some(worker) = normalized.as_deref().filter(|_| normalized != i.worker_node) {
+                for node in operations::attach::serving_nodes(&i, worker, &state.domain_suffix).await? {
+                    if crate::db::firewall::becomes_strict(&node).await? {
+                        return Err(ApiError::conflict(
+                            "operation.target_busy",
+                            format!(
+                                "node {node}, which the Instance uses, is being switched to strict firewall access; retry after that ends"
+                            ),
+                        ));
+                    }
+                }
+            }
             idb::set_worker_node(i.id, normalized.as_deref(), Utc::now()).await?;
         }
         if let Some(value) = never_sleep {

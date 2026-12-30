@@ -1750,6 +1750,11 @@ async fn settles(s: &TestState, order: &str, look: impl AsyncFn()) -> u64 {
                 (switch.order.as_str(), switch.former_access),
                 (order, Access::Legacy)
             );
+            // The node's own word as well, when it put the switch back: it never let go of that snapshot.
+            let table = held(s).unwrap();
+            if table.access != Some(Access::Strict) {
+                assert_eq!(table.revision, switch.former.revision);
+            }
             return switch.former.revision;
         }
     }
@@ -1767,6 +1772,10 @@ async fn switchable(s: &TestState) {
 /// `data` has what the Hub wants, and reports it.
 async fn settled(s: &TestState) {
     snapshot::deliver(s, "data").await.unwrap();
+    settled_report(s).await;
+}
+
+async fn settled_report(s: &TestState) {
     let report = fake::report(s, "data");
     let reported = crate::presence::test_report(s, report, Utc::now()).await;
     reported.unwrap();
@@ -1829,6 +1838,163 @@ async fn an_attachment_goes_by_the_denies_of_the_table_that_a_failed_switch_leav
     let (status, res) = node_service(&s, id, process, 8080).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(written(&s).len(), orders + 2);
+}
+
+/// The service answers on the LAN alone. No legacy table opens a container's port there by itself, so after a failed switch only an
+/// operator's allow lets the attachment write, whether anything of the Instance runs or not.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_failed_switch_leaves_a_service_on_the_lan_closed(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.firewall("data", |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    let running = instance_on("web", "shop", "laravel-app", "active").await;
+    let waiting = waiting_instance().await;
+    let process = service("192.168.6.10:8080:80").await;
+    let attach = async |id: i64| {
+        settled(&s).await;
+        let turn = Key::new(ResourceKind::FirewallSend, "data");
+        let busy = s.locks.claim([turn], None).await.unwrap();
+        let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+        let switch = switch.unwrap().unwrap();
+        let opens = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(nsdb::list(id).await.unwrap(), []);
+            drop(busy);
+        };
+        let (answer, ()) = tokio::join!(node_service(&s, id, process, 8080), opens);
+        let ended = db::get_operation(switch.id).await.unwrap().unwrap();
+        assert_eq!(ended.error_code.as_deref(), Some("firewall.unconfirmed"));
+        answer
+    };
+    for id in [running, waiting] {
+        let (status, res) = attach(id).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{id}: {res}");
+        assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+        assert_eq!(
+            (written(&s), nsdb::list(id).await.unwrap()),
+            (vec![], vec![])
+        );
+        assert_eq!(held_paths::list().await.unwrap(), []);
+    }
+    let allow = db::firewall::NewRule {
+        node: "data",
+        action: "allow",
+        port: "8080",
+        protocol: "tcp",
+        source: "192.168.6.11",
+        label: None,
+    };
+    db::firewall::insert(&allow, Utc::now()).await.unwrap();
+    let hold = db::sql("UPDATE firewall_rules SET status = 'active', held = 1").unwrap();
+    hold.statement().await.unwrap();
+    for id in [running, waiting] {
+        let (status, res) = attach(id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {res}");
+        assert_eq!(nsdb::list(id).await.unwrap().len(), 1);
+    }
+    assert_eq!(written(&s).len(), 1, "the running one alone");
+}
+
+/// The attachment was let through, and reads what the live worker exposes before it writes. Somebody asks for strict access in between.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_switch_recorded_after_the_admission_still_comes_before_the_first_write(
+    app: Application,
+) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let release = idb::Release {
+        container: Some("instance-1-222222222222"),
+        address: Some("10.253.0.30"),
+        live: Some(COMMIT),
+        old: None,
+        artifact: None,
+    };
+    idb::set_release(id, &release, Utc::now()).await.unwrap();
+    let process = service("10.44.0.10:8080:80").await;
+    agent.hold_kind(action::INSTANCE_RELEASE_READ);
+    let watches = async {
+        agent.wait_for_held_receipt().await;
+        let row = db::get_node("data").await.unwrap().unwrap().firewall;
+        assert_eq!((row.access, row.switch), (Access::Legacy, None));
+        let turn = Key::new(ResourceKind::FirewallSend, "data");
+        let busy = s.locks.claim([turn], None).await.unwrap();
+        settled_report(&s).await;
+        let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+        let switch = switch.unwrap().unwrap();
+        let order = format!("firewall-switch-{}", switch.id);
+        agent.hold_kind(action::FIREWALL_APPLY);
+        release_but(&s, "none");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(written(&s).len(), 0, "it wrote while the switch was queued");
+        drop(busy);
+        settles(&s, &order, async || {
+            assert_eq!(written(&s).len(), 0, "it wrote during the switch");
+        })
+        .await;
+        agent.hold(false);
+        order
+    };
+    let ((status, res), order) = tokio::join!(node_service(&s, id, process, 8080), watches);
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let switched = runs(&s).iter().position(|run| run.order == order).unwrap();
+    assert!(written(&s).iter().all(|write| *write > switched));
+    assert_eq!(written(&s).len(), 2);
+    assert_eq!(
+        on_data(&s).await.map(|(access, _)| access),
+        [Access::Strict; 2]
+    );
+    assert_eq!(admitted(&s), BOTH);
+}
+
+/// Another worker node before the first release makes a new consumer of every service that the Instance attaches already, and the
+/// record alone declares its paths. No Operation can wait here, so the change is refused until the switch is over.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_worker_node_is_no_new_consumer_while_a_switch_is_on_its_way(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    for node in ["web", "worker"] {
+        db::set_role(node, "app-prod", "active", Utc::now())
+            .await
+            .unwrap();
+    }
+    let attached = production("shop", None).await;
+    attach_service(attached, "10.44.0.10", 8080).await;
+    let bare = production("blog", None).await;
+    settled(&s).await;
+    let change = async |id: i64, worker: Value| {
+        let path = format!("/api/v1/instances/{id}");
+        let body = Some(json!({"worker_node": worker}));
+        call(&s, Method::PATCH, &path, body).await
+    };
+    let turn = Key::new(ResourceKind::FirewallSend, "data");
+    let busy = s.locks.claim([turn], None).await.unwrap();
+    let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+    let switch = switch.unwrap().unwrap();
+    let (status, res) = change(attached, json!("worker")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    let worker = async |id: i64| idb::get(id).await.unwrap().unwrap().worker_node;
+    assert_eq!(worker(attached).await, None);
+    // It attaches nothing there, or takes a consumer away.
+    let (status, res) = change(bare, json!("worker")).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let (status, res) = change(attached, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    drop(busy);
+    let limit = Duration::from_secs(10);
+    let ended = operations::wait_settled(&s, switch.id, limit).await;
+    assert!(ended.is_ok_and(|ended| ended.status == db::Status::Succeeded));
+    let (status, res) = change(attached, json!("worker")).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(worker(attached).await.as_deref(), Some("worker"));
 }
 
 /// Nothing of the Instance runs, so attaching is one write of the Hub's records, which declares the path to its first release. While a

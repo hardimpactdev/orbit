@@ -1474,6 +1474,38 @@ impl Records {
         address(self.node(&opening.node)?, opening.zone)
     }
 
+    /// Whether the table of a legacy node opens `opening` to `source`, or to everyone, by itself, as the node renders it
+    /// (`orbit_firewall::policy`): WireGuard whole, the broker's and the Caddy's ports from anywhere, and a managed database to the /24
+    /// of its LAN address. Everything else needs an operator's allow, also a container's port on the LAN.
+    pub(super) fn legacy_opens(&self, opening: &Opening, source: Option<IpAddr>) -> bool {
+        if matches!(opening.zone, Zone::Wireguard | Zone::Incus) {
+            return true;
+        }
+        let Some(node) = self.node(&opening.node) else {
+            return false;
+        };
+        let port = (opening.port, opening.protocol);
+        if opening.path == Path::Host {
+            let serves_web = || WEB_ROLES.iter().any(|role| self.holds(node, role));
+            let broker_port = || {
+                let mut entries = broker(self, node).into_iter();
+                port.1 == Protocol::Tcp
+                    && entries.any(|(open, _)| (open.port, open.protocol) == port)
+            };
+            // A role that is about to come brings its web ports.
+            return opening.service == WEB
+                || serves_web() && web_ports(self, node).contains(&port)
+                || broker_port();
+        }
+        let own = opening.at.or_else(|| self.own_address(opening));
+        opening.zone == Zone::ClusterLan
+            && opening.service == DATABASE
+            && matches!(
+                (source, own),
+                (Some(IpAddr::V4(source)), Some(IpAddr::V4(own))) if source.octets()[..3] == own.octets()[..3]
+            )
+    }
+
     /// The way of `sender` to the fleet's Mailpit at `mail`.
     pub(super) fn mail_opening(&self, sender: &str, mail: MailTarget) -> Option<Opening> {
         let at = Some(IpAddr::V4(mail.address));

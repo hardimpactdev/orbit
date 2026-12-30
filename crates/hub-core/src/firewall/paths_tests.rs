@@ -467,6 +467,176 @@ async fn a_path_that_waited_goes_by_the_rules_of_the_legacy_table_that_stays(app
     }
 }
 
+/// Runs an Operation that opens `steps` one after the other while a switch of `legacy` waits behind another sender. The node puts the
+/// switch back then.
+async fn rolls_back_under(state: &AppState, steps: Vec<Vec<Opening>>) -> Operation {
+    let agent = state.bus.agent().unwrap();
+    agent.firewall("legacy", |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    snapshot::deliver(state, "legacy").await.unwrap();
+    let report = fake::report(state, "legacy");
+    let reported = crate::presence::test_report(state, report, chrono::Utc::now()).await;
+    reported.unwrap();
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    let busy = state.locks.claim([key], None).await.unwrap();
+    let switch = asks(state, Access::Strict).await;
+    let op = operations::record("dev", "proof.path", json!({})).await;
+    let op = op.unwrap();
+    operations::run(state, op.clone(), |state| async move {
+        for step in steps {
+            open(&state, step).await?;
+        }
+        Ok(json!({}))
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(is_open(&op).await, "it waits for the switch");
+    drop(busy);
+    let switch = over(state, &switch).await;
+    assert_eq!(switch.error_code.as_deref(), Some("firewall.unconfirmed"));
+    over(state, &op).await
+}
+
+/// A legacy table opens WireGuard whole, the node's own web ports, and a managed database to its LAN. A container's port on the LAN
+/// is closed there without an operator's allow, so whoever waited for the switch may not count on it.
+#[laravel::test(app = app)]
+async fn a_path_that_waited_needs_the_legacy_table_to_open_it(app: Application) {
+    let state = switchable(&app).await;
+    for (name, last) in [("legacy", 11), ("dev", 12)] {
+        lan(name, last).await;
+    }
+    cluster_of("office", &["legacy", "dev"]).await;
+    db::set_role("legacy", "app-prod", "active", chrono::Utc::now())
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let on_lan = |port, path| Opening {
+        zone: Zone::ClusterLan,
+        path,
+        ..way("legacy", "dev", port)
+    };
+    let database = Opening {
+        service: "database".into(),
+        ..on_lan(5432, Path::Docker)
+    };
+    let public = Opening {
+        consumer: None,
+        service: "web".into(),
+        zone: Zone::Wan,
+        path: Path::Host,
+        ..way("legacy", "dev", 443)
+    };
+    let host = Opening {
+        path: Path::Host,
+        ..way("legacy", "dev", 9000)
+    };
+    let open = [
+        ("a container over WireGuard", way("legacy", "dev", 3000)),
+        ("the node itself over WireGuard", host),
+        ("the node's web port on the LAN", on_lan(443, Path::Host)),
+        ("a managed database on the LAN", database.clone()),
+        ("a public site", public),
+    ];
+    for (what, opening) in open {
+        let op = rolls_back_under(&state, vec![vec![opening]]).await;
+        assert_eq!(op.status, Status::Succeeded, "{what}: {op:?}");
+    }
+    let closed = [
+        ("a container on the LAN", on_lan(3000, Path::Docker)),
+        (
+            "another port of the node on the LAN",
+            on_lan(9000, Path::Host),
+        ),
+    ];
+    for (what, opening) in &closed {
+        let op = rolls_back_under(&state, vec![vec![opening.clone()]]).await;
+        assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{what}: {op:?}");
+        let error = op.error.unwrap();
+        assert!(error.contains("nothing opens"), "{error}");
+        assert_eq!(paths().await, []);
+    }
+    // An operator's allow opens the one, and a deny closes the database.
+    rule("legacy", "allow", "3000", "192.168.6.12").await;
+    let op = rolls_back_under(&state, vec![vec![closed[0].1.clone()]]).await;
+    assert_eq!(op.status, Status::Succeeded, "{op:?}");
+    rule("legacy", "deny", "5432", "192.168.6.0/24").await;
+    let op = rolls_back_under(&state, vec![vec![database]]).await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+}
+
+/// An Operation can open its paths one by one. The switch that held up the first is over by the second.
+#[laravel::test(app = app)]
+async fn every_later_path_of_an_operation_that_waited_goes_by_that_table_too(app: Application) {
+    let state = switchable(&app).await;
+    rule("legacy", "deny", "3001", "10.44.0.12").await;
+    let steps = [3000, 3001].map(|port| vec![way("legacy", "dev", port)]);
+    let op = rolls_back_under(&state, steps.into()).await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    assert!(op.error.unwrap().contains("denies 3001/tcp"));
+    assert_eq!(paths().await, []);
+}
+
+/// Lets the resumed Operation of the test below look for its path.
+static SWITCH_IS_OVER: Notify = Notify::const_new();
+/// Has the job of the stopped Hub never go on.
+static HUB_STOPS: Notify = Notify::const_new();
+
+fn resumes_a_path(state: &AppState, op: &Operation) -> Option<Resumed> {
+    let (state, op) = (state.clone(), op.clone());
+    let job: operations::Job = match op.kind.as_str() {
+        kind::NODE_CONVERGE => Box::pin(async move {
+            SWITCH_IS_OVER.notified().await;
+            open(&state, vec![way("legacy", "dev", 3000)]).await?;
+            Ok(json!({}))
+        }),
+        "firewall.access" => Box::pin(snapshot::switch::resume(state, op)),
+        _ => return None,
+    };
+    Some(job.into())
+}
+
+/// The Hub stops while a durable Operation waits. That ends the switch, which has no number yet, and the Operation goes on after it.
+#[laravel::test(app = app)]
+async fn an_operation_that_waited_goes_by_that_table_after_a_restart_too(app: Application) {
+    let state = switchable(&app).await;
+    rule("legacy", "deny", "3000", "10.44.0.12").await;
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    reports(&state, "legacy").await;
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    // Nobody of the stopped Hub goes on.
+    let _stopped = state.locks.try_claim([key]).unwrap();
+    let switch = asks(&state, Access::Strict).await;
+    let op = operations::record("dev", kind::NODE_CONVERGE, json!({})).await;
+    let op = op.unwrap();
+    operations::run(&state, op.clone(), |state| async move {
+        tokio::select! {
+            opened = open(&state, vec![way("legacy", "dev", 3000)]) => opened?,
+            () = HUB_STOPS.notified() => std::future::pending().await,
+        }
+        Ok(json!({}))
+    });
+    while paths().await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    HUB_STOPS.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let hub = AppState {
+        locks: crate::locks::Locks::default(),
+        operation_runs: Default::default(),
+        ..AppState::clone(&state)
+    };
+    operations::resume(&hub, resumes_a_path).await.unwrap();
+    let switch = over(&hub, &switch).await;
+    assert_eq!(
+        switch.error_code.as_deref(),
+        Some(operations::interrupt::CODE)
+    );
+    SWITCH_IS_OVER.notify_one();
+    let op = over(&hub, &op).await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+}
+
 /// The Operation was let through by the legacy table, and still uses the path when somebody asks for strict access.
 #[laravel::test(app = app)]
 async fn a_switch_takes_along_the_path_of_an_operation_that_was_first(app: Application) {

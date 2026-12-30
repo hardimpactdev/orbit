@@ -318,6 +318,50 @@ fn strict_ssh_only_from_admin_on_wireguard() {
     }
 }
 
+/// What the Hub counts on when a switch to strict access came to nothing (`orbit_hub_core::firewall::paths`): beside the operator rules a
+/// legacy table opens `WireGuard` whole, the role ports everywhere, and a managed database to its LAN. A container's port on the LAN
+/// stays closed, and a deny comes before all of these.
+#[test]
+fn a_legacy_table_opens_wireguard_the_role_ports_and_managed_databases_alone() {
+    let verdict =
+        |rules: Vec<crate::rules::FirewallRule>, packet: &Packet<'static>, chain: &str| {
+            let firewall = Firewall {
+                netfilter: (),
+                table: "test".into(),
+                rules,
+                policy: legacy(),
+                emergency: None,
+                grants: Vec::new(),
+            };
+            packet.verdict(&firewall.plan().unwrap().0.unwrap(), chain)
+        };
+    let rule = |action, source: &str| crate::rules::FirewallRule {
+        id: 1,
+        action,
+        port: "1:65535".into(),
+        protocol: crate::rules::Transport::Tcp,
+        source: source.into(),
+    };
+    let (wireguard, neighbour) = (CALLER[0], "192.168.6.77");
+    for (packet, chain, expected) in [
+        (published("wg0", wireguard, 8080), "forward", V::Accept),
+        (packet("wg0", wireguard, 9000), "input", V::Accept),
+        (packet("eth1", neighbour, 443), "input", V::Accept),
+        (packet("eth0", "203.0.113.7", 443), "input", V::Accept),
+        (published("eth1", neighbour, 5432), "forward", V::Accept),
+        (published("eth1", neighbour, 8080), "forward", V::Drop),
+        (packet("eth1", neighbour, 9000), "input", V::Drop),
+    ] {
+        let case = format!("{} {} {}", packet.ingress, packet.source, packet.dport);
+        assert_eq!(verdict(Vec::new(), &packet, chain), expected, "{case}");
+        let source = packet.source.to_string();
+        let allow = vec![rule(crate::rules::Verdict::Allow, &source)];
+        assert_eq!(verdict(allow, &packet, chain), V::Accept, "{case}");
+        let deny = vec![rule(crate::rules::Verdict::Deny, &source)];
+        assert_eq!(verdict(deny, &packet, chain), V::Drop, "{case}");
+    }
+}
+
 /// What the rollout guide has an operator check from the outside, in both directions: a public address opens no new SSH connection to
 /// a strict node, also on a port of its own, and does to a legacy one. Only something beside this table keeps it closed there.
 #[test]

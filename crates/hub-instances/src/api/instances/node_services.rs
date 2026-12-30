@@ -311,10 +311,20 @@ async fn add(
             })
             .await?;
         } else {
-            attach::open_added(&state, &change).await?;
-            selected = targets::insert(&selected)
-                .await
-                .map_err(operations::db_err)?;
+            loop {
+                attach::open_added(&state, &change).await?;
+                // Another switch can have been recorded since. The look and the write are one transaction.
+                let recorded = db::transaction(async |_| {
+                    if db::firewall::becomes_strict(&selected.node).await? {
+                        return Ok(None);
+                    }
+                    targets::insert(&selected).await.map(Some)
+                });
+                if let Some(target) = recorded.await.map_err(operations::db_err)? {
+                    selected = target;
+                    break;
+                }
+            }
         }
         Ok(added(&selected, true))
     })

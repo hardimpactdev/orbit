@@ -1632,6 +1632,19 @@ where
     Box::pin(run_step(state, change, summary, &step, record)).await
 }
 
+/// The other nodes whose services a container of `i` on `consumer` uses, by what the Instance attaches now.
+pub async fn serving_nodes(
+    i: &Instance,
+    consumer: &str,
+    suffix: &str,
+) -> crate::db::Result<BTreeSet<String>> {
+    let access = current_access_for_node(i, consumer, suffix).await?;
+    let listener = listener_node(consumer, &access).await?;
+    let nodes = endpoint_nodes(i, consumer).await?.into_iter();
+    let nodes = nodes.chain(listener).map(|endpoint| endpoint.node);
+    Ok(nodes.filter(|node| node != consumer).collect())
+}
+
 /// Opens the ways that `change` adds to an Instance of which nothing runs yet, before they are recorded: the record alone declares
 /// them to the nodes. Sends the Instance's nodes nothing.
 ///
@@ -1756,6 +1769,8 @@ where
             web_access_with_split_services(&state, &current, worker_node, access, &read_step)
                 .await?;
     }
+    // The worker can have taken its time to answer. From the first order on the change has begun.
+    paths::open_since(&state, &openings).await?;
     let unfinished = match begun {
         Some(_) => begun,
         None => change.begin(&orders, &openings, &began).await?,

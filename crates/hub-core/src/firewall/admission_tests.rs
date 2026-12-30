@@ -246,15 +246,16 @@ fn every_ssh_port_is_the_admin_sets_alone() {
     assert!(unsaid.unwrap_err().contains("agent"));
 }
 
-/// A legacy table opens by itself what no rule speaks of. Its rules are judged as those of a strict one, the narrower source first.
+/// The rules of a legacy table come before what it opens by itself, the narrower source first, as in a strict one.
 #[test]
-fn a_legacy_table_keeps_out_only_whom_a_rule_denies() {
+fn a_legacy_table_is_judged_by_its_rules_and_then_by_what_it_opens() {
     let deny = |id, port, source| rule(id, Verdict::Deny, port, source);
     let allow = |id, port, source| rule(id, Verdict::Allow, port, source);
-    let from = |rules: &[FirewallRule], sources: &[[u8; 4]]| {
+    let judged = |rules: &[FirewallRule], sources: &[[u8; 4]], opens: bool| {
         let sources: Vec<IpAddr> = sources.iter().map(|ip| (*ip).into()).collect();
-        undenied(rules, &opening(), &sources, false)
+        legacy_admits(rules, &opening(), &sources, false, |_| opens)
     };
+    let from = |rules: &[FirewallRule], sources: &[[u8; 4]]| judged(rules, sources, true);
     assert_eq!(from(&[], &[EDGE, OTHER]), Ok(()));
     assert_eq!(from(&[], &[]), Ok(()));
     let edge = [deny(1, "3000", "10.44.0.11")];
@@ -269,9 +270,26 @@ fn a_legacy_table_keeps_out_only_whom_a_rule_denies() {
     assert!(from(&excepted, &[EDGE, OTHER]).is_err());
     assert_eq!(from(&[deny(1, "3001", "any")], &[EDGE]), Ok(()));
 
+    // What the table does not open by itself needs an allow for each of them.
+    let one = [allow(1, "3000", "10.44.0.11")];
+    assert!(
+        judged(&[], &[EDGE], false)
+            .unwrap_err()
+            .contains("nothing opens 3000/tcp")
+    );
+    assert_eq!(judged(&one, &[EDGE], false), Ok(()));
+    assert!(judged(&one, &[EDGE, OTHER], false).is_err());
+    assert!(judged(&one, &[], false).is_err());
+    assert_eq!(judged(&[allow(1, "3000", "any")], &[], false), Ok(()));
+
     // Nobody knows where this caller comes from, so a deny for anyone can meet it.
-    let any = |rules: &[FirewallRule]| undenied(rules, &opening(), &[], true);
-    assert_eq!(any(&[]), Ok(()));
-    assert!(any(&edge).unwrap_err().contains("10.44.0.11"));
-    assert_eq!(any(&[deny(1, "3001", "any")]), Ok(()));
+    let any = |rules: &[FirewallRule], opens: bool| {
+        legacy_admits(rules, &opening(), &[], true, |_| opens)
+    };
+    assert_eq!(any(&[], true), Ok(()));
+    assert!(any(&edge, true).unwrap_err().contains("10.44.0.11"));
+    assert_eq!(any(&[deny(1, "3001", "any")], true), Ok(()));
+    assert!(any(&one, false).is_err());
+    let all = [allow(1, "3000", "any")];
+    assert_eq!(any(&all, false), Ok(()));
 }

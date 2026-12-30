@@ -58,6 +58,6 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `409` | `instance.worker_node_locked` | `worker_node` can't change once a release serves. |
-| `409` | `operation.target_busy` | The Instance has a WebSocket app, and the `websocket` role is moving. Change `worker_node` once that Operation ends. |
+| `409` | `operation.target_busy` | The Instance has a WebSocket app, and the `websocket` role is moving. Change `worker_node` once that Operation ends. Or a node whose service the Instance uses is being [switched to strict firewall access](/architecture/firewall-access#while-a-switch-to-strict-access-is-on-its-way), so the Instance can't get another `worker_node` until that ends. |
 | `422` | `validation.failed` | `"The request data is invalid."` — no update field was provided, a field is unknown, `branch` is not a valid Git branch name, `shared_paths` breaks a path rule, or `never_sleep` or `metrics` has the wrong type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
