@@ -49,6 +49,8 @@
   --status-info: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
   --status-warning: color-mix(in oklab, var(--warning-foreground) 85%, var(--foreground));
   --status-error: color-mix(in oklab, var(--destructive-foreground) 85%, var(--foreground));
+  /* A notice's words, on a tint of the same amber. */
+  --notice: var(--warning);
 
   /* JSON, XML and HTML */
   --syntax-name: light-dark(#395c95, #81a9dc);
@@ -62,6 +64,7 @@
   --line: rgb(0 0 0 / 13%);
   --list-line: color-mix(in oklab, var(--background) 92.5%, var(--foreground));
   --hover: rgb(0 0 0 / 6%);
+  --notice: var(--status-warning);
 }
 
 @theme inline {
@@ -102,6 +105,7 @@
   --color-status-info: var(--status-info);
   --color-status-warning: var(--status-warning);
   --color-status-error: var(--status-error);
+  --color-notice: var(--notice);
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);

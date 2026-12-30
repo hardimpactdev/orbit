@@ -241,7 +241,7 @@ export function WarningNotice({ children }: { children: ReactNode }) {
   return (
     <div
       role="alert"
-      className="mx-1 mt-1 flex shrink-0 items-center gap-2 rounded-[8px] bg-warning/12 p-2 text-warning"
+      className="mx-1 mt-1 flex shrink-0 items-center gap-2 rounded-[8px] bg-warning/12 p-2 text-notice"
     >
       <Icon name="error-circle" size={14} />
       <div className="min-w-0 break-words">{children}</div>
