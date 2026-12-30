@@ -1,0 +1,475 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ed25519_dalek::{Signer as _, SigningKey};
+use orbit_bus::Bus;
+use orbit_proto::seal::SealKey;
+use orbit_proto::{ActionRequest, action};
+use serde_json::json;
+
+use super::*;
+use crate::orders::{FakeDelivery, FakeReceipts, OrderConsumer, sealed_payload};
+use crate::test_bus::{Fleet, NODE, OTHER, SOON, eventually, logs, now, public};
+
+const SECRET: &str = "synthetic-hunter2";
+const LARGE: &str = "test.large";
+
+/// The platform's part. Copies share it, as the handlers for both transports do.
+#[derive(Clone)]
+struct Platform {
+    running: Arc<Mutex<HashSet<String>>>,
+    draining: Arc<AtomicBool>,
+    /// An action ends once it gets a permit.
+    gate: Arc<Semaphore>,
+    /// The id and parameters of each action that began.
+    ran: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The id of each settled order, whether it ran for it, and whether its caller heard.
+    settled: Arc<Mutex<Vec<(String, bool, bool)>>>,
+}
+
+struct Claim {
+    running: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Platform {
+    fn new(gate: usize) -> Self {
+        Self {
+            running: Arc::default(),
+            draining: Arc::default(),
+            gate: Arc::new(Semaphore::new(gate)),
+            ran: Arc::default(),
+            settled: Arc::default(),
+        }
+    }
+
+    fn ran(&self) -> usize {
+        self.ran.lock().unwrap().len()
+    }
+}
+
+impl OrderHandler for Platform {
+    type Claim = Claim;
+    type After = ();
+
+    fn claim(&self, id: &str) -> Result<Claim, ClaimBusy> {
+        let mut running = self.running.lock().unwrap();
+        if running.contains(id) {
+            return Err(ClaimBusy::Running);
+        }
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(ClaimBusy::Draining);
+        }
+        running.insert(id.to_owned());
+        Ok(Claim {
+            running: Arc::clone(&self.running),
+            id: id.to_owned(),
+        })
+    }
+
+    async fn execute<D: OrderDelivery>(
+        &self,
+        _: &D,
+        claim: &Claim,
+        _: bool,
+        _: DateTime<Utc>,
+        request: ActionRequest,
+        _: Duration,
+    ) -> (ActionResult, Option<()>) {
+        let began = (claim.id.clone(), request.params);
+        self.ran.lock().unwrap().push(began);
+        self.gate.acquire().await.unwrap().forget();
+        let output = if request.kind == LARGE {
+            json!("x".repeat(MAX_PAYLOAD))
+        } else {
+            json!({"done": claim.id})
+        };
+        (ActionResult::success(request.id, output), None)
+    }
+
+    async fn on_settled(
+        &self,
+        order: &Order,
+        _: &ActionResult,
+        fresh: bool,
+        acked: bool,
+        _: Option<()>,
+    ) {
+        let settled = (order.id.clone(), fresh, acked);
+        self.settled.lock().unwrap().push(settled);
+    }
+}
+
+/// A node on a real bus, with the Hub at the other end.
+struct World {
+    fleet: Arc<Fleet>,
+    bus: Bus,
+    hub: Client,
+    node: Client,
+    _serving: Serving,
+    seal: Arc<SealKey>,
+    journal: tempfile::TempDir,
+}
+
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+impl World {
+    async fn new(platform: &Platform) -> Self {
+        let fleet = Fleet::new();
+        let bus = fleet.any_bus("one").await;
+        let hub = fleet.hub(&bus).await;
+        let journal = tempfile::tempdir().unwrap();
+        let node = fleet.node(&bus).await;
+        let serving = orders(&fleet, journal.path(), platform).serve(&node).await;
+        Self {
+            _serving: serving.unwrap(),
+            seal: Arc::new(SealKey::generate()),
+            fleet,
+            bus,
+            hub,
+            node,
+            journal,
+        }
+    }
+
+    /// The agent starts again, as `platform`: only its disk is left of the run before.
+    async fn restart(self, platform: &Platform) -> Self {
+        self.node.close().await;
+        let node = self.fleet.node(&self.bus).await;
+        let orders = orders(&self.fleet, self.journal.path(), platform);
+        let serving = orders.serve(&node).await.unwrap();
+        Self {
+            node,
+            _serving: serving,
+            ..self
+        }
+    }
+
+    fn sign(&self, order: &order::Order) -> Vec<u8> {
+        order.sign(&self.fleet.hub_key).unwrap()
+    }
+
+    async fn call(&self, signed: Vec<u8>) -> Result<ActionResult, Error> {
+        let subject = fleet::to_node(NODE, fleet::ORDER);
+        let answer = self.hub.call(&subject, signed.into(), SOON).await?;
+        Ok(serde_json::from_slice(&answer).unwrap())
+    }
+
+    async fn refused(&self, signed: Vec<u8>) -> String {
+        let error = self.call(signed).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains(SECRET));
+        error.code().unwrap().to_owned()
+    }
+
+    /// The agent's way for the orders from NATS, where it still has a name.
+    fn nats(&self, platform: &Platform) -> OrderConsumer<Platform, FakeReceipts> {
+        OrderConsumer {
+            node: "n1".into(),
+            journal: Journal::open(self.journal.path()).unwrap(),
+            seal: Arc::clone(&self.seal),
+            receipts: FakeReceipts::new(true),
+            handler: platform.clone(),
+        }
+    }
+}
+
+fn orders(fleet: &Fleet, journal: &Path, platform: &Platform) -> Arc<BusOrders<Platform>> {
+    BusOrders::new(
+        NODE,
+        HubKey::new(Some(public(&fleet.hub_key))),
+        Journal::open(journal).unwrap(),
+        platform.clone(),
+    )
+}
+
+fn an_order(id: &str, kind: &str) -> order::Order {
+    order::Order {
+        order_id: id.into(),
+        kind: kind.into(),
+        node: NODE.into(),
+        expires_at: now() + 600,
+        params: serde_json::to_vec(&json!({"password": SECRET})).unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_that_does_not_count_is_refused_and_leaves_no_journal_entry() {
+    let platform = Platform::new(100);
+    let world = World::new(&platform).await;
+    let good = an_order("op.ping.0", action::PING);
+    let signed = world.sign(&good);
+    let secret = signed
+        .windows(SECRET.len())
+        .position(|part| part == SECRET.as_bytes());
+    // The signature, the start and the end of the order, and a parameter.
+    for at in [0, 63, 64, 70, secret.unwrap(), signed.len() - 1] {
+        let mut altered = signed.clone();
+        altered[at] ^= 1;
+        assert_eq!(world.refused(altered).await, code::ORDER_INVALID, "{at}");
+    }
+    let body = &signed[64..];
+    let as_another = |context: &[u8], key: &SigningKey| {
+        let signature = key.sign(&[context, body].concat()).to_bytes();
+        [&signature[..], body].concat()
+    };
+    let hub = &world.fleet.hub_key;
+    for (what, forged) in [
+        (
+            "a stranger",
+            good.sign(&SigningKey::from_bytes(&[8; 32])).unwrap(),
+        ),
+        (
+            "a ticket",
+            as_another(orbit_bus_client::proto::ticket::CONTEXT, hub),
+        ),
+        ("no context", as_another(b"", hub)),
+        ("no signature", body.to_vec()),
+        ("nothing", Vec::new()),
+    ] {
+        assert_eq!(world.refused(forged).await, code::ORDER_INVALID, "{what}");
+    }
+    let changed = |change: fn(&mut order::Order)| {
+        let mut order = good.clone();
+        change(&mut order);
+        world.sign(&order)
+    };
+    for (order, refusal) in [
+        (changed(|o| o.expires_at = now()), code::ORDER_EXPIRED),
+        (changed(|o| o.node = OTHER.into()), code::ORDER_WRONG_NODE),
+        (changed(|o| o.node = "mini".into()), code::ORDER_WRONG_NODE),
+        (
+            changed(|o| o.expires_at += 2 * order::LONGEST),
+            code::ORDER_INVALID,
+        ),
+        (
+            changed(|o| o.order_id = "../op".into()),
+            code::ORDER_INVALID,
+        ),
+        (
+            changed(|o| o.params = format!("\"{SECRET}").into()),
+            code::ORDER_INVALID,
+        ),
+    ] {
+        assert_eq!(world.refused(order).await, refusal);
+    }
+    let unpinned = BusOrders::new(
+        NODE,
+        HubKey::default(),
+        Journal::open(world.journal.path()).unwrap(),
+        platform.clone(),
+    );
+    let refusal = unpinned.answer(&signed).await.unwrap_err();
+    assert_eq!(refusal.code, ORDER_UNAVAILABLE);
+    assert_eq!((entries(world.journal.path()), platform.ran()), (0, 0));
+
+    // The same order as the Hub signed it does run.
+    assert!(world.call(signed).await.unwrap().ok);
+    let ran = platform.ran.lock().unwrap().clone();
+    assert_eq!(ran, [("op.ping.0".into(), json!({"password": SECRET}))]);
+    assert_eq!(entries(world.journal.path()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_order_is_answered_from_the_journal_also_after_a_restart() {
+    let platform = Platform::new(100);
+    let world = World::new(&platform).await;
+    let signed = world.sign(&an_order("op.write.0", action::DATABASE_WRITE));
+    let first = world.call(signed.clone()).await.unwrap();
+    assert_eq!(first.output, json!({"done": "op.write.0"}));
+    assert_eq!(world.call(signed.clone()).await.unwrap(), first);
+    eventually("both are settled", || {
+        platform.settled.lock().unwrap().len() == 2
+    })
+    .await;
+    let settled = platform.settled.lock().unwrap().clone();
+    let id = || "op.write.0".to_owned();
+    assert_eq!(settled, [(id(), true, true), (id(), false, true)]);
+
+    let again = Platform::new(100);
+    let world = world.restart(&again).await;
+    assert_eq!(world.call(signed).await.unwrap(), first);
+    let other = world.sign(&an_order("op.write.0", action::PING));
+    let other = world.call(other).await.unwrap();
+    assert!(!other.ok, "the id names another action");
+
+    // The agent stopped in the middle of a write.
+    let journal = Journal::open(world.journal.path()).unwrap();
+    journal.start("op.write.1", action::DATABASE_WRITE).unwrap();
+    let cut = world.sign(&an_order("op.write.1", action::DATABASE_WRITE));
+    let cut = world.call(cut).await.unwrap();
+    assert_eq!(
+        cut.error_code.as_deref(),
+        Some("database.write_outcome_unknown")
+    );
+    assert_eq!((platform.ran(), again.ran()), (1, 0));
+}
+
+/// The first caller leaves, then the connection goes, and the action runs on. Whoever calls again waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_order_is_joined_and_outlives_its_call_and_its_connection() {
+    let platform = Platform::new(0);
+    let world = World::new(&platform).await;
+    let signed = world.sign(&an_order("op.build.0", action::INSTANCE_SETUP));
+    let left = tokio::time::timeout(Duration::from_millis(300), world.call(signed.clone()));
+    assert!(left.await.is_err());
+    assert_eq!(platform.ran(), 1);
+    // The connection is replaced, as nothing of the agent but its client ends.
+    let world = world.restart(&platform).await;
+
+    let calls = async { tokio::join!(world.call(signed.clone()), world.call(signed.clone())) };
+    let release = async {
+        tokio::time::sleep(JOIN_POLL * 2).await;
+        assert_eq!(platform.ran(), 1, "both joined");
+        platform.gate.add_permits(1);
+    };
+    let ((one, two), ()) = tokio::join!(calls, release);
+    let one = one.unwrap();
+    assert!(one.ok);
+    assert_eq!(one, two.unwrap());
+    assert_eq!(platform.ran(), 1);
+    // Only the run settled it. Its own caller had left.
+    let settled = platform.settled.lock().unwrap().clone();
+    assert_eq!(settled, [("op.build.0".into(), true, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_first_seen_over_nats_does_not_run_again_over_the_bus() {
+    let wait = Duration::from_secs(30);
+    let platform = Platform::new(0);
+    let world = World::new(&platform).await;
+    let nats = Arc::new(world.nats(&platform));
+    let kind = action::INSTANCE_SETUP;
+
+    // While it runs, over the one way and the other.
+    let (delivery, _) = FakeDelivery::new(sealed_payload("op.nats.0", kind, &world.seal));
+    let consumer = Arc::clone(&nats);
+    let running = tokio::spawn(async move { consumer.handle(delivery, wait).await });
+    eventually("it runs", || platform.ran() == 1).await;
+    let signed = world.sign(&an_order("op.nats.0", kind));
+    let release = async {
+        tokio::time::sleep(JOIN_POLL * 2).await;
+        assert_eq!(platform.ran(), 1);
+        platform.gate.add_permits(1);
+    };
+    let (joined, ()) = tokio::join!(world.call(signed.clone()), release);
+    let joined = joined.unwrap();
+    running.await.unwrap();
+    assert_eq!(nats.receipts.published.lock().unwrap()[0].result, joined);
+
+    // And the other way round: the run on the bus answers, and the copy from NATS comes back later.
+    let other = world.sign(&an_order("op.bus.0", kind));
+    let copy = async {
+        eventually("it runs", || platform.ran() == 2).await;
+        let (delivery, acks) = FakeDelivery::new(sealed_payload("op.bus.0", kind, &world.seal));
+        nats.handle(delivery, wait).await;
+        assert!(acks.sent().is_empty());
+        platform.gate.add_permits(1);
+    };
+    let (on_bus, ()) = tokio::join!(world.call(other), copy);
+    let (delivery, _) = FakeDelivery::new(sealed_payload("op.bus.0", kind, &world.seal));
+    nats.handle(delivery, wait).await;
+    assert_eq!(
+        nats.receipts.published.lock().unwrap()[1].result,
+        on_bus.unwrap()
+    );
+
+    // After it ran, before and after a restart.
+    assert_eq!(world.call(signed.clone()).await.unwrap(), joined);
+    let again = Platform::new(100);
+    let world = world.restart(&again).await;
+    assert_eq!(world.call(signed).await.unwrap(), joined);
+    assert_eq!((platform.ran(), again.ran()), (2, 0));
+}
+
+/// What the node cannot do now is `order.unavailable`, and the Hub asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_waits_for_a_slot_and_is_unavailable_while_the_agent_cannot_take_it() {
+    let platform = Platform::new(0);
+    let world = World::new(&platform).await;
+    let ping = |id: &str| world.sign(&an_order(id, action::PING));
+    platform.draining.store(true, Ordering::SeqCst);
+    assert_eq!(world.refused(ping("op.ping.0")).await, ORDER_UNAVAILABLE);
+    platform.draining.store(false, Ordering::SeqCst);
+
+    // As many as may run at once, and one more, whose time is over before its turn.
+    let busy = (0..ORDER_SLOTS).map(|n| world.call(ping(&format!("op.busy.{n}"))));
+    let busy = futures::future::join_all(busy);
+    let late = async {
+        eventually("all of them run", || platform.ran() == ORDER_SLOTS).await;
+        let mut order = an_order("op.late.0", action::PING);
+        order.expires_at = now() + 2;
+        let refused = world.refused(world.sign(&order));
+        let release = async {
+            eventually("its time is over", || now() >= order.expires_at).await;
+            platform.gate.add_permits(ORDER_SLOTS);
+        };
+        tokio::join!(refused, release).0
+    };
+    let (busy, late) = tokio::join!(busy, late);
+    assert!(busy.into_iter().all(|result| result.unwrap().ok));
+    assert_eq!(late, code::ORDER_EXPIRED);
+    assert_eq!(platform.ran(), ORDER_SLOTS);
+    assert_eq!(entries(world.journal.path()), ORDER_SLOTS);
+
+    platform.gate.add_permits(1);
+    let large = world.sign(&an_order("op.large.0", LARGE));
+    assert_eq!(world.refused(large).await, ANSWER_TOO_LARGE);
+
+    let broken = world.journal.path().join("op.broken.0.json");
+    std::fs::write(broken, format!("{{\"kind\": 1, \"{SECRET}")).unwrap();
+    assert_eq!(world.refused(ping("op.broken.0")).await, ORDER_UNAVAILABLE);
+    std::fs::remove_dir_all(world.journal.path()).unwrap();
+    assert_eq!(world.refused(ping("op.ping.1")).await, ORDER_UNAVAILABLE);
+    assert_eq!(platform.ran(), ORDER_SLOTS + 1);
+    std::fs::create_dir(world.journal.path()).unwrap();
+}
+
+/// On one thread, so that the log has all of it.
+#[tokio::test]
+async fn no_parameter_reaches_a_log_an_error_or_the_journal() {
+    let (log, _logging) = logs();
+    let platform = Platform::new(100);
+    let world = World::new(&platform).await;
+    let good = an_order("op.ping.0", action::PING);
+    assert!(world.call(world.sign(&good)).await.unwrap().ok);
+    assert!(world.call(world.sign(&good)).await.unwrap().ok);
+    let mut order = an_order("op.ping.1", action::PING);
+    order.params = format!("{{\"password\": {SECRET}}}").into();
+    // `refused` looks for the secret in each error.
+    assert_eq!(world.refused(world.sign(&order)).await, code::ORDER_INVALID);
+    order.expires_at = now() - 1;
+    assert_eq!(world.refused(world.sign(&order)).await, code::ORDER_EXPIRED);
+    order.node = OTHER.into();
+    assert_eq!(
+        world.refused(world.sign(&order)).await,
+        code::ORDER_WRONG_NODE
+    );
+    let mut altered = world.sign(&good);
+    altered[0] ^= 1;
+    assert_eq!(world.refused(altered).await, code::ORDER_INVALID);
+
+    let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    for said in [
+        "op.ping.0",
+        "order.expired",
+        "order.wrong_node",
+        "order.invalid",
+    ] {
+        assert!(logged.contains(said), "{said}");
+    }
+    assert!(!logged.contains(SECRET));
+    for entry in std::fs::read_dir(world.journal.path()).unwrap() {
+        let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!kept.contains(SECRET));
+    }
+}

@@ -15,8 +15,6 @@
 mod ai_forwarder;
 mod cli;
 #[cfg(unix)]
-mod credentials;
-#[cfg(unix)]
 mod egress_policy;
 #[cfg(target_os = "linux")]
 mod executor;
@@ -26,8 +24,6 @@ mod github_credentials;
 mod host_maintenance;
 #[cfg(target_os = "linux")]
 mod hub_switch;
-#[cfg(unix)]
-mod journal;
 #[cfg(target_os = "linux")]
 mod lan_peers;
 #[cfg(target_os = "macos")]
@@ -37,8 +33,6 @@ mod proxy_checks;
 // The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
 #[cfg(target_os = "linux")]
 mod observer;
-#[cfg(unix)]
-mod orders;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]
@@ -85,6 +79,9 @@ mod mac_scaleset;
 mod vmpal;
 #[cfg(target_os = "linux")]
 mod wake;
+
+#[cfg(unix)]
+use orbit_agent::{credentials, journal, orders};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;

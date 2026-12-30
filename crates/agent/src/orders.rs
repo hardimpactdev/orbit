@@ -39,7 +39,7 @@ pub const RETRY_WAIT: Duration = Duration::from_secs(1);
 /// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]; a failure's details travel as its receipt's `output`) with [`orbit_redact::redact_credentials`] before they
 /// enter the journal or receipts stream. Data results stay intact and keep their own redaction
 /// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
-pub(crate) fn finalize(
+pub fn finalize(
     id: uuid::Uuid,
     kind: &str,
     result: Result<serde_json::Value, ActionError>,
@@ -380,6 +380,9 @@ async fn retry<F: Future<Output = bool>>(
 }
 
 #[cfg(test)]
+pub(crate) use tests::{FakeDelivery, FakeReceipts, sealed_payload};
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -458,13 +461,13 @@ mod tests {
         assert!(!failed.error.unwrap().contains("synthetic"));
     }
 
-    struct FakeDelivery {
+    pub(crate) struct FakeDelivery {
         payload: Vec<u8>,
         acks: Recorder,
     }
 
     impl FakeDelivery {
-        fn new(payload: Vec<u8>) -> (Self, Recorder) {
+        pub(crate) fn new(payload: Vec<u8>) -> (Self, Recorder) {
             let acks = Recorder::default();
             (
                 Self {
@@ -493,13 +496,13 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct FakeReceipts {
+    pub(crate) struct FakeReceipts {
         succeed: Arc<AtomicBool>,
-        published: Arc<Mutex<Vec<Receipt>>>,
+        pub(crate) published: Arc<Mutex<Vec<Receipt>>>,
     }
 
     impl FakeReceipts {
-        fn new(succeed: bool) -> Self {
+        pub(crate) fn new(succeed: bool) -> Self {
             Self {
                 succeed: Arc::new(AtomicBool::new(succeed)),
                 published: Arc::default(),
@@ -592,7 +595,7 @@ mod tests {
         }
     }
 
-    fn sealed_payload(id: &str, kind: &str, key: &SealKey) -> Vec<u8> {
+    pub(crate) fn sealed_payload(id: &str, kind: &str, key: &SealKey) -> Vec<u8> {
         let order = Order::sealed(
             id.into(),
             kind.into(),
