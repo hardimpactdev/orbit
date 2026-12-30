@@ -4281,13 +4281,15 @@ async fn an_unfinished_environment_moves_with_its_instance(app: Application) {
     let openings = way(&s, "a").await;
     let stored = host();
     let mut beside = host();
-    beside[0].values = json!({"CACHE_HOST": "10.44.0.10"})
+    beside[0].values = json!({"CACHE_HOST": "10.44.0.10", "CACHE_PORT": "5432"})
         .as_object()
         .unwrap()
         .clone();
-    for written in [stored, beside] {
+    let shop = db::databases::get_database("shop").await.unwrap().unwrap();
+    let shop = db::held_paths::Attached::Database(shop.id);
+    for (attached, written) in [(None, stored), (Some(shop), beside)] {
         let attach = uuid::Uuid::new_v4();
-        db::held_paths::begin(attach, 1, None, &written, &openings)
+        db::held_paths::begin(attach, 1, attached, &written, &openings)
             .await
             .unwrap();
     }
@@ -4305,8 +4307,8 @@ async fn an_unfinished_environment_moves_with_its_instance(app: Application) {
 
 /// Whether the next `instance.connection_environment` of [`late_failing_app`] `N` fails after it may have written. Tests run side by
 /// side, so each has its own.
-static LATE_FAILURE: [std::sync::atomic::AtomicBool; 3] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+static LATE_FAILURE: [std::sync::atomic::AtomicBool; 6] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 6];
 
 /// [`transfer_agent_app`], where an attachment can fail late.
 fn late_failing_app<const N: usize>() -> Application {
@@ -4348,7 +4350,7 @@ fn admitted_to(s: &TestState, node: &str, port: u16) -> Vec<String> {
 async fn attach_cache<const N: usize>(s: &TestState, late: bool) {
     LATE_FAILURE[N].store(late, std::sync::atomic::Ordering::SeqCst);
     let uri = "/api/v1/instances/1/database-connections/cache";
-    let body = Some(json!({"prefix": "CACHE"}));
+    let body = Some(json!({"prefix": "CACHE", "replace": true}));
     let (status, res) = call(s, Method::PUT, uri, body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
@@ -4483,6 +4485,170 @@ async fn a_moved_file_reaches_what_was_local_to_the_source(app: Application) {
     assert_eq!(left[0].written[0].values["CACHE_HOST"], FROM);
     refresh(&s).await;
     assert_eq!(admitted_to(&s, "a", 5433), [TO]);
+}
+
+/// Stores `values` of the Instance's own beside those of its attachments.
+async fn store(values: Value) {
+    let mut env = idb::get(1).await.unwrap().unwrap().environment;
+    env.extend(values.as_object().unwrap().clone());
+    idb::set_environment(1, &env, Utc::now()).await.unwrap();
+}
+
+/// The snapshots among `runs` that let the destination in to `port` of `node`.
+fn lets_in(runs: &[crate::bus::fake::Run], node: &str, port: u16) -> usize {
+    let applied = runs
+        .iter()
+        .filter(|run| run.node == node && run.kind == action::FIREWALL_APPLY);
+    let snapshots = applied.map(|run| {
+        let snapshot = run.params["snapshot"].clone();
+        serde_json::from_value::<orbit_proto::firewall::Snapshot>(snapshot).unwrap()
+    });
+    let lets_in = snapshots.filter(|snapshot| {
+        let mut on_port = snapshot.exposures.iter().filter(|e| e.port.get() == port);
+        on_port.any(|e| match &e.source {
+            orbit_proto::firewall::exposure::Source::Set(set) => {
+                snapshot.source_sets[set].contains(&TO.parse().unwrap())
+            }
+            orbit_proto::firewall::exposure::Source::Any => true,
+        })
+    });
+    lets_in.count()
+}
+
+/// The environment order among `runs`: its access, the keys it sets with their values, and those it takes out.
+fn environment_order(
+    runs: &[crate::bus::fake::Run],
+) -> (Value, serde_json::Map<String, Value>, Value) {
+    let mut runs = runs.iter();
+    let order = runs.find(|run| run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let params = &order.unwrap().params;
+    let set = params["environment"]["set"].as_array().unwrap().iter();
+    let set = set.map(|line| (line["key"].as_str().unwrap().into(), line["value"].clone()));
+    (
+        params["access"]["endpoints"].clone(),
+        set.collect(),
+        params["environment"]["remove"].clone(),
+    )
+}
+
+/// The Instance stored a port of its own before the attachment failed late. The host and port of that one stay together in the file, so
+/// the destination needs, asks for and gets its server, and never whatever is on the stored port.
+#[laravel::test(app = late_failing_app::<3>)]
+async fn a_stored_port_does_not_part_an_unfinished_endpoint(app: Application) {
+    use super::strict_path_tests::{database, deny_on};
+    use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    database("cache", "data", 5433, "10.44.0.10", None).await;
+    database("stranger", "data", 5434, "10.44.0.10", None).await;
+    store(json!({"CACHE_PORT": "5434"})).await;
+    attach_cache::<3>(&s, true).await;
+    let deny = deny_on(&s, "data", "5433", TO).await;
+    let before = db::held_paths::list().await.unwrap();
+    let (op, runs) = transferred(&s, "half-0").await;
+    assert_eq!(op.error_code.as_deref(), Some(paths::NOT_OPEN), "{op:?}");
+    assert!(!kinds(&runs).contains(&("a", action::INSTANCE_TRANSFER_EXPORT)));
+    assert_eq!(db::held_paths::list().await.unwrap(), before);
+    db::firewall::delete(deny).await.unwrap();
+    snapshot::deliver(&s, "data").await.unwrap();
+
+    let (op, runs) = transferred(&s, "half-1").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let (endpoints, set, removed) = environment_order(&runs);
+    let expected = [5432, 5433].map(|port| json!({"address": "10.44.0.10", "port": port}));
+    assert_eq!(endpoints, json!(expected));
+    assert!(!set.keys().any(|key| key.starts_with("CACHE_")), "{set:?}");
+    assert_eq!(removed, json!([]));
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    assert_eq!(left[0].written[0].values["CACHE_PORT"], "5433");
+    let stored = idb::get(1).await.unwrap().unwrap().environment;
+    assert_eq!(stored["CACHE_PORT"], "5434");
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [TO]);
+    let all = s.bus.agent().unwrap().runs();
+    assert_eq!(lets_in(&all, "data", 5434), 0);
+}
+
+/// The same with both servers on the source, on one bridge: the line leads to the one that was attached, at its private address, and
+/// nothing ever opens the other one.
+#[laravel::test(app = late_failing_app::<4>)]
+async fn a_translated_line_never_leads_to_another_server_on_the_bridge(app: Application) {
+    use super::strict_path_tests::database;
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.keep_firewall("a", fake::Node::default());
+    fake::announce_strict(&s, "a").await;
+    for (slug, port) in [("stranger", 5432), ("cache", 5433)] {
+        database(slug, "a", port, FROM, None).await;
+        let server = db::databases::get_server(slug).await.unwrap().unwrap();
+        let bridge = Some("10.253.0.1");
+        db::databases::set_server_bindings(server.id, FROM, bridge, None, Utc::now())
+            .await
+            .unwrap();
+    }
+    store(json!({"CACHE_PORT": "5432"})).await;
+    attach_cache::<4>(&s, true).await;
+    let (op, runs) = transferred(&s, "bridge-0").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let (endpoints, set, _) = environment_order(&runs);
+    let endpoints = endpoints.as_array().unwrap();
+    assert!(endpoints.contains(&json!({"address": FROM, "port": 5433})));
+    assert!(!endpoints.contains(&json!({"address": FROM, "port": 5432})));
+    assert_eq!(set["CACHE_HOST"], FROM);
+    assert!(!set.contains_key("CACHE_PORT"));
+    let held = db::held_paths::list().await.unwrap();
+    let held: Vec<_> = held.iter().map(|held| held.opening.port).collect();
+    assert_eq!(held, [5433]);
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "a", 5433), [TO]);
+    assert!(lets_in(&agent.runs(), "a", 5433) > 0);
+    assert_eq!(lets_in(&agent.runs(), "a", 5432), 0);
+}
+
+/// The stored host and port are written again and lead elsewhere, so the file no longer leads to the server of the failed attachment. A
+/// deny there is no reason to stop, and nothing asks for that path. The lines beside them stay on record for the detach.
+#[laravel::test(app = late_failing_app::<5>)]
+async fn a_restored_endpoint_needs_no_path_to_the_one_it_replaces(app: Application) {
+    use super::strict_path_tests::{database, deny_on};
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    database("cache", "data", 5433, "10.44.0.10", None).await;
+    store(json!({"CACHE_HOST": "192.0.2.10", "CACHE_PORT": "6000"})).await;
+    attach_cache::<5>(&s, true).await;
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [FROM]);
+    deny_on(&s, "data", "5433", TO).await;
+
+    let (op, runs) = transferred(&s, "restored-0").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let (endpoints, set, removed) = environment_order(&runs);
+    assert_eq!(endpoints, json!([{"address": "10.44.0.10", "port": 5432}]));
+    assert_eq!(set["CACHE_HOST"], "192.0.2.10");
+    assert_eq!(set["CACHE_PORT"], "6000");
+    assert_eq!(removed, json!([]));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    let keys: Vec<_> = left[0].written[0].values.keys().cloned().collect();
+    let beside = ["CONNECTION", "DATABASE", "USERNAME", "PASSWORD"];
+    assert_eq!(keys, beside.map(|key| format!("CACHE_{key}")));
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), Vec::<String>::new());
+    let all = s.bus.agent().unwrap().runs();
+    assert_eq!(lets_in(&all, "data", 5433), 0);
+    // The detach still finds them.
+    let uri = "/api/v1/instances/1/database-connections/cache";
+    let body = Some(json!({"prefix": "CACHE"}));
+    let (status, res) = call(&s, Method::DELETE, uri, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(db::held_paths::unfinished(1).await.unwrap().is_empty());
 }
 
 /// A WebSocket app of which the first attachment failed late moves along too. The destination's container reaches Reverb at the listener

@@ -53,7 +53,7 @@
       "    Note over GW: Open the way from the destination<br/>firewall.path_not_open",
       "    %%> What it does:",
       "    %%> - opens the way from the destination to each database server, WebSocket listener and Node service that the Instance attaches on another node, before anything stops. One with strict access has to admit the destination by then, also when its path is on record already. Otherwise the transfer fails with `firewall.path_not_open` and the source keeps serving",
-      "    %%> - development: does the same for what a failed attachment may have left in the `.env`, which moves with the container. Production: the import writes the whole `.env`, so on the web side nothing unfinished is left, and those paths close at cutover. A split Instance's worker keeps its own",
+      "    %%> - development: does the same for the service of a failed attachment that the `.env`, which moves with the container, can still lead to. When stored values replace both its host and its port, nothing opens for it. Production: the import writes the whole `.env`, so on the web side nothing unfinished is left, and those paths close at cutover. A split Instance's worker keeps its own",
       "    %%> - when the source itself serves an `active` public Route of the Instance, opens the destination's web ports to everyone, under the same condition. A public Route that failed opens nothing",
       "    %%> - keeps the source's own ways and web ports until the transfer ends. Then only what the records and unfinished environments give stays open",
       "    alt development Instance",

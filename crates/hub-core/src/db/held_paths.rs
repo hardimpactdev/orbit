@@ -40,24 +40,12 @@ fn named<T: DeserializeOwned>(row: &Row, column: usize) -> Result<T> {
 
 /// Every held path, in the order they were opened.
 pub async fn list() -> Result<Vec<Held>> {
-    select(None).await
-}
-
-/// The paths that `environment` keeps open.
-pub async fn needed_by(environment: &Unfinished) -> Result<Vec<Opening>> {
-    let held = select(Some(environment.id)).await?.into_iter();
-    Ok(held.map(|held| held.opening).collect())
-}
-
-/// Every held path, or only those of the environment `unfinished`.
-async fn select(unfinished: Option<i64>) -> Result<Vec<Held>> {
     sql(
         "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
          FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
          LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
-         WHERE ?1 IS NULL OR p.unfinished_id = ?1 ORDER BY p.id",
+         ORDER BY p.id",
     )?
-    .bind(unfinished)
     .select()
     .await?
     .iter()

@@ -449,7 +449,7 @@ async fn before_cutover<'a>(
         let to = plan.destination.as_str();
         Box::pin(attach::take_along(state, &i, to, &dest_env, dest_access)).await?
     };
-    Box::pin(open_leftovers(state, &leftovers)).await?;
+    Box::pin(open_leftovers(state, &dest_access, &leftovers)).await?;
     // A split transfer's retained worker and the destination web node: they reach each other.
     let split = match (plan.worker_node(), &plan.production) {
         (Some(worker), Some(release)) => {
@@ -607,8 +607,10 @@ async fn before_cutover<'a>(
     }
     // Re-render `.env` and network access for the destination node before waking and cutting over traffic.
     if load_step(STEP_ENVIRONMENT).await?.is_none() {
-        let mut set: Vec<Value> = dest_env
+        let written = dest_env
             .iter()
+            .filter(|(k, _)| !leftovers.kept.contains(*k));
+        let mut set: Vec<Value> = written
             .map(|(k, v)| json!({"key": k, "value": instances::render_value(v)}))
             .collect();
         set.extend(leftovers.set.iter().cloned());
@@ -699,12 +701,17 @@ async fn open_paths(
 }
 
 /// [`open_paths`] for what an unfinished change left in the file that moves along.
-async fn open_leftovers(state: &AppState, leftovers: &attach::Leftovers) -> Result<(), JobError> {
-    if leftovers.openings.is_empty() || load_step(STEP_LEFTOVERS_OPEN).await?.is_some() {
+async fn open_leftovers(
+    state: &AppState,
+    access: &Value,
+    leftovers: &attach::Leftovers,
+) -> Result<(), JobError> {
+    let opened = load_step(STEP_LEFTOVERS_OPEN).await?;
+    if leftovers.openings.is_empty() || opened.as_ref() == Some(access) {
         return Ok(());
     }
     paths::open(state, leftovers.openings.clone()).await?;
-    Ok(record_step(STEP_LEFTOVERS_OPEN, &json!({})).await?)
+    Ok(record_step(STEP_LEFTOVERS_OPEN, access).await?)
 }
 
 /// What a split transfer's destination web release reaches on the retained worker.

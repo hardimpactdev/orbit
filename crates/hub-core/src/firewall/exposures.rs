@@ -1336,7 +1336,7 @@ pub struct EndpointNode {
 const WEB: &str = "web";
 const DATABASE: &str = "database";
 const PROCESS: &str = "process";
-pub(crate) const REVERB: &str = "reverb";
+const REVERB: &str = "reverb";
 const BROKER: &str = "broker";
 
 /// The address and port of `[host_ip:]host_port:container_port[/tcp]`. Without an address it is loopback's.
