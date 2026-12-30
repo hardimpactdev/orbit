@@ -1499,8 +1499,24 @@ async fn realtime_owner_lifetime_after_an_unconfirmed_stop() {
             f.sends("before", &[answers(new), started("rt2")]);
             f.sends("after", &[]);
             f.sends("stopped", &[closed()]);
+            let before = all_frames(&f).len();
             let mut call = f.call().await;
             assert_eq!(next(&mut call).await, new_answer);
+            // The thread's old life ended before the new call began.
+            let methods: Vec<Value> = all_frames(&f)
+                .split_off(before)
+                .into_iter()
+                .map(|frame| frame["method"].clone())
+                .filter(|m| m != "config/read" && m != "thread/settings/update")
+                .collect();
+            assert_eq!(
+                methods,
+                [
+                    "thread/unsubscribe",
+                    "thread/resume",
+                    "thread/realtime/start"
+                ]
+            );
             assert!(call.events.try_recv().is_err());
             call.hang_up.notify_one();
             assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
