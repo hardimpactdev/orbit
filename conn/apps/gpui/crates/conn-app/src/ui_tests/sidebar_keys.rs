@@ -543,6 +543,56 @@ fn the_search_box_works_its_results_with_the_arrow_keys(cx: &mut TestAppContext)
         "",
         "and the search ends"
     );
+
+    // At both ends of the list's width: Filter hangs 4px under its group and stays in the window,
+    // New thread is reachable, and Escape empties a search without results and keeps the keyboard.
+    for width in [conn_state::SIDEBAR_MIN_WIDTH, conn_state::SIDEBAR_MAX_WIDTH] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| app.set_sidebar_width_for_test(width, cx));
+        });
+        render_twice(cx, window);
+        click_row(cx, window, "Filter by project", MouseButton::Left);
+        cx.update_window(window, |_, window, _| {
+            let menu = window.find("sidebar-project-filter-menu").bounds();
+            let tools = window.find("sidebar-tools").bounds();
+            assert_eq!(menu.top() - tools.bottom(), gpui_kit::px(4.0), "{width}");
+            assert!(menu.left() >= gpui_kit::px(0.0), "{width}: {menu:?}");
+        })
+        .expect("the window is open");
+        click_row(cx, window, "Filter by project", MouseButton::Left);
+
+        search_for(cx, window, &app, "no thread has this");
+        assert!(labelled(cx, window, "Clear thread search"));
+        press(cx, window, "escape");
+        assert_eq!(cx.read(|cx| app.read(cx).search_text_for_test(cx)), "");
+        assert!(!labelled(cx, window, "Clear thread search"));
+        cx.update_window(window, |_, window, cx| {
+            window.input("card", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        assert_eq!(
+            cx.read(|cx| app.read(cx).search_text_for_test(cx)),
+            "card",
+            "the search still has the keyboard"
+        );
+        click_row(cx, window, "Clear thread search", MouseButton::Left);
+        assert_eq!(cx.read(|cx| app.read(cx).search_text_for_test(cx)), "");
+
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_scratch_project_for_test(Some("proj-parity"));
+                app.select_thread("thread-selected", cx);
+            });
+        });
+        render_twice(cx, window);
+        click_row(cx, window, "New thread", MouseButton::Left);
+        cx.run_until_parked();
+        assert!(
+            cx.read(|cx| app.read(cx).open_draft_for_test().is_some()),
+            "New thread opens a draft"
+        );
+    }
 }
 
 #[gpui_kit::test]

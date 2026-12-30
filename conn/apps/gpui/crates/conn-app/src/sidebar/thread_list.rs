@@ -4,10 +4,10 @@
 //! - `44px` transparent header with the sidebar toggle at `x = 90px` from the
 //!   window edge (`36px` inside the sidebar column, right of macOS traffic lights).
 //! - Inset panel card:
-//!   - Fixed top `SidebarGroup` (`p-2` = `8px`): a fully rounded `"Search"` field (`h-8`,
-//!     `text-sm font-medium`) + a fully rounded group of `24x24` icon buttons (`ListFilter`,
-//!     `SquarePen`), boxed like the browser toolbar (Nick, 2026-11-30).
-//!   - Pinned and active thread groups with one level of working or waiting agents.
+//!   - A bar without a line (`chrome::bar_row`) that stays while the list scrolls under it: the
+//!     `"Search"` field, and a group with Filter and New thread.
+//!   - Pinned and active thread groups with one level of working or waiting agents. Marks stand
+//!     under the search's icon, titles under its text, pins under New thread.
 //!   - `Settled` collapsible section pushed to the bottom (`mt-auto`) with `36px` slim rows; a
 //!     collapsed shelf still shows the open settled thread (`routeThreadOnly`).
 //! - Right-click on any row opens the Thread Actions menu (`thread_menu.rs`); double-click
@@ -42,12 +42,12 @@ use gpui_kit::{
 use crate::a11y::ConnA11yExt as _;
 use crate::app::{ConnMacApp, PressMode};
 use crate::icons;
-use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
+use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{
     Beside, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow, muted_on_outer_shell,
     window_drag_area,
 };
-use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
+use crate::sidebar::drafts::{DraftSidebar, render_draft_rows, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
 pub(crate) use crate::sidebar::row_status::{
@@ -58,43 +58,49 @@ use crate::sidebar::{ThreadProject, render_project_favicon};
 use crate::theme::{hsla, hsla_alpha};
 use crate::turning::TurningSlots;
 
-/// `--sidebar-content-inset: 0.5rem` (`8px`).
-const SIDEBAR_CONTENT_INSET_PX: f32 = 8.0;
-/// `--sidebar-row-content-inset: 0.625rem` (`10px`).
-const ROW_HORIZONTAL_INSET_PX: f32 = 10.0;
-const LIST_GAP_PX: f32 = 1.0;
-const THREAD_GROUP_MARGIN_PX: f32 = 5.0;
-const DIVIDER_ROW_GAP_PX: f32 = 16.0;
+/// From a row's shape, as wide as the bar's containers, to its mark: the mark has its centre under
+/// that of the search's icon.
+pub(super) const ROW_PAD_PX: f32 =
+    chrome::BAR_FIELD_PAD_PX + (chrome::BAR_FIELD_ICON_PX - ROW_FAVICON_PX) / 2.0;
+/// From a row's shape to its title, which starts under the search's text.
+pub(super) const ROW_TITLE_PX: f32 =
+    chrome::BAR_FIELD_PAD_PX + chrome::BAR_FIELD_ICON_PX + chrome::BAR_FIELD_GAP_PX;
+/// From the mark to the title.
+pub(super) const ROW_MARK_GAP_PX: f32 = ROW_TITLE_PX - ROW_PAD_PX - ROW_FAVICON_PX;
+/// What stands at a row's end has its centre this far from it, under that of New thread.
+const ROW_END_CENTER_PX: f32 = chrome::BAR_CONTROL_PX / 2.0;
+/// The slot at a row's end, as wide as the pin, and from there to the row's end.
+const ROW_END_SLOT_PX: f32 = 12.0;
+pub(super) const ROW_END_PAD_PX: f32 = ROW_END_CENTER_PX - ROW_END_SLOT_PX / 2.0;
+/// A 20px badge at a row's end is centred as the pin is; a wider one ends where that one does.
+const ROW_END_BADGE_OUTDENT_PX: f32 = -(ROW_END_PAD_PX - (ROW_END_CENTER_PX - 20.0 / 2.0));
+/// From a title to what follows it.
+pub(super) const ROW_END_GAP_PX: f32 = 6.0;
+/// From one thread, with its agents, to the next.
+const THREAD_GAP_PX: f32 = 6.0;
+/// From a thread to its agent, and from one agent to the next.
+const AGENT_GAP_PX: f32 = 2.0;
+/// From the bar's containers to the first row, and from a row to the line between two groups.
+const LIST_SPACE_PX: f32 = 16.0;
 /// Corner radius for sidebar icon controls.
 const ROW_RADIUS_PX: f32 = 8.0;
-/// `rounded-md` (`6px`) on the card settle button.
-const CARD_RADIUS_PX: f32 = 6.0;
 /// `h-9` (`36px`) slim settled rows.
 const SLIM_ROW_HEIGHT_PX: f32 = 36.0;
-/// Distance from the sidebar's bottom edge to the bottom of its last slim row's text
-/// (`8px` content inset + the `8px` below a `20px` line in a `36px` row). The composer card
-/// uses it as its bottom gap so both bottoms line up.
-pub(crate) const SIDEBAR_LAST_LINE_BOTTOM_INSET_PX: f32 =
-    SIDEBAR_CONTENT_INSET_PX + (SLIM_ROW_HEIGHT_PX - 20.0) / 2.0;
-/// `rounded-md` (`6px`) on the search field and collapsible section header.
-const SEARCH_RADIUS_PX: f32 = 6.0;
+/// The composer card's bottom gap. It keeps its own value: the list's padding does not move it.
+pub(crate) const SIDEBAR_LAST_LINE_BOTTOM_INSET_PX: f32 = 16.0;
 /// `size-7` (`28px`) for `SidebarHeaderIconButton` and `SidebarTrigger`.
 const HEADER_ICON_BTN_PX: f32 = 28.0;
 /// `gap-1` (`4px`) between the refresh button and Settings at the right of the sidebar header.
 const HEADER_TRAILING_GAP_PX: f32 = 4.0;
-/// A button inside the top row's rounded group, sized like the browser's nav buttons.
-const HEADER_GROUP_BTN_PX: f32 = 24.0;
-/// Inner padding of the top row's rounded button group (`TOOLBAR_INNER_PADDING_PX`).
-const HEADER_GROUP_PADDING_PX: f32 = 3.0;
 /// `size-4` (`16px`) for `ProjectFavicon` / `ProjectMonogram` in thread rows.
 const ROW_FAVICON_PX: f32 = 16.0;
 const BADGE_RADIUS_PX: f32 = 6.5;
 /// The side of a status badge's glyph.
 const BADGE_GLYPH_PX: f32 = 10.0;
 const BADGE_CORNER_INSET_PX: f32 = 1.0;
-/// Gap between the favicon and the title. Conn web uses `gap-1.5` (`6px`); we add `2px` (#278).
-const CARD_ICON_TITLE_GAP_PX: f32 = 8.0;
-/// `text-sm` (`14px` / `20px`) for search field and thread row titles.
+/// From an agent's mark to its title.
+const AGENT_MARK_GAP_PX: f32 = 8.0;
+/// `text-sm` (`14px` / `20px`) for thread row titles.
 const TITLE_FONT_SIZE_PX: f32 = 14.0;
 const TITLE_LINE_HEIGHT_PX: f32 = 20.0;
 /// `text-xs` (`12px` / `16px`) for search details and the Settled section header.
@@ -105,6 +111,9 @@ const META_LINE_HEIGHT_PX: f32 = 16.0;
 const SIDEBAR_TOGGLE_LEFT_OFFSET_PX: f32 = MACOS_TRAFFIC_LIGHTS_INSET_PX;
 /// Right inset for the Settings button inside the expanded sidebar header (`padding-right: 10px`).
 const SIDEBAR_HEADER_RIGHT_INSET_PX: f32 = 10.0;
+
+const FILTER_ID: &str = "sidebar-filter-projects";
+const NEW_THREAD_ID: &str = "sidebar-new-thread";
 
 /// Ties the lifetime of the thread a row is built for to the row, which a closure cannot say.
 fn row_builder<'a, F>(build: F) -> F
@@ -236,7 +245,6 @@ pub(crate) fn render_thread_sidebar(
     crate::render_stats::rendered(|c| &mut c.sidebar);
     let fg = hsla(tokens.sidebar_foreground);
     let muted = hsla(tokens.sidebar_muted_foreground);
-    let search_icon_color = hsla_alpha(tokens.sidebar_muted_foreground, 0.85);
     let hover_bg = hsla(tokens.sidebar_row_hover);
     let has_projects = !shell.projects.is_empty();
     let search_query = search_input.read(cx).value().to_string();
@@ -314,159 +322,115 @@ pub(crate) fn render_thread_sidebar(
                 ),
         );
 
-    // Top row, boxed like the browser toolbar: the search is its own rounded field and the
-    // filter and new-thread buttons share one fully rounded group (`render_nav_toolbar_group`).
-    let field_bg = hsla(tokens.shell_field);
-    let control_bg = hsla(tokens.shell_control);
-    let control_border = hsla(tokens.shell_divider_header);
-    let mut header_actions = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .h(px(geometry.toolbar_height_px))
-        .px(px(HEADER_GROUP_PADDING_PX))
-        .gap(px(2.0))
-        .rounded_full()
-        .bg(control_bg)
-        .border_1()
-        .border_color(control_border);
     // The button shows the project it filters to (`ProjectFavicon`, `size-4`), else the filter
     // glyph.
+    let filter_state = if filter_menu_open {
+        chrome::BarButtonState::Open
+    } else if active_workspace.is_some() {
+        chrome::BarButtonState::On
+    } else {
+        chrome::BarButtonState::Idle
+    };
     let filter_icon = active_workspace
         .and_then(|id| shell.project(id))
         .map_or_else(
-            || header_icon(IconName::ListFilter, tokens),
+            || {
+                chrome::bar_icon(FILTER_ID, "superhero/filter.svg", tokens, filter_state)
+                    .into_any_element()
+            },
             |project| render_project_favicon(project, ROW_FAVICON_PX, tokens).into_any_element(),
         );
-    if has_projects {
-        let mut filter_slot = div().relative().child(
-            sidebar_header_icon_btn(
-                "sidebar-filter-projects",
-                filter_icon,
-                tokens,
-                cx.listener(|app, _event, _window, cx| {
-                    cx.stop_propagation();
-                    app.toggle_sidebar_filter_menu(cx);
-                }),
+    let filter = has_projects.then(|| {
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                chrome::bar_button(FILTER_ID, tokens, filter_state)
+                    .test_support()
+                    .a11y_button("sidebar.filter-projects", "Filter by project")
+                    .aria_expanded(filter_menu_open)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|app, _event, _window, cx| {
+                        cx.stop_propagation();
+                        app.toggle_sidebar_filter_menu(cx);
+                    }))
+                    .conn_tooltip(
+                        if active_workspace.is_some() {
+                            "Filter by project (active)"
+                        } else {
+                            "Filter by project"
+                        },
+                        tokens,
+                    )
+                    .child(filter_icon),
             )
-            .test_support()
-            .a11y_button("sidebar.filter-projects", "Filter by project")
-            .aria_expanded(filter_menu_open)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .conn_tooltip(
-                if active_workspace.is_some() {
-                    "Filter by project (active)"
-                } else {
-                    "Filter by project"
-                },
-                tokens,
-            ),
-        );
-        if filter_menu_open {
-            filter_slot = filter_slot.child(render_project_filter_menu(
-                shell,
-                active_workspace,
-                tokens,
-                geometry,
-                cx,
-            ));
-        }
-        header_actions = header_actions.child(filter_slot);
-    }
-    header_actions = header_actions.child(
-        sidebar_header_icon_btn(
-            "sidebar-new-thread",
-            header_icon(IconName::SquarePen, tokens),
-            tokens,
-            cx.listener(|app, _event, window, cx| {
-                app.start_general_draft(Some(window), cx).detach()
-            }),
-        )
+            .when(filter_menu_open, |slot| {
+                slot.child(render_project_filter_menu(
+                    shell,
+                    active_workspace,
+                    tokens,
+                    geometry,
+                    cx,
+                ))
+            })
+    });
+    let new_thread = chrome::bar_button(NEW_THREAD_ID, tokens, chrome::BarButtonState::Idle)
         .test_support()
         .a11y_button("sidebar.new-thread", "New thread")
         .aria_keyshortcuts("Meta+N")
-        .conn_tooltip("New thread (⌘N)", tokens),
+        .on_click(cx.listener(|app, _event, window, cx| {
+            app.start_general_draft(Some(window), cx).detach();
+        }))
+        .conn_tooltip("New thread (⌘N)", tokens)
+        .child(chrome::bar_icon(
+            NEW_THREAD_ID,
+            "superhero/compose.svg",
+            tokens,
+            chrome::BarButtonState::Idle,
+        ));
+
+    let clear = has_query.then(|| {
+        chrome::bar_button("sidebar-search-clear", tokens, chrome::BarButtonState::Idle)
+            .test_support()
+            .a11y_button("sidebar.search.clear", "Clear thread search")
+            .on_click(cx.listener(|app, _, window, cx| {
+                // Conn gives the keyboard back to the search box (`onClearSearch`, `focus()`).
+                app.clear_sidebar_search(true, window, cx);
+            }))
+            .child(icons::concept("superhero/close.svg", 12.0, muted))
+            .into_any_element()
+    });
+    let search_box = chrome::bar_field(
+        tokens,
+        search_focused,
+        "superhero/search.svg",
+        chrome::bar_input(search_input),
+        clear,
+    )
+    .id("sidebar-search")
+    .test_support()
+    .a11y(gpui_kit::Role::Search, "sidebar.search", "Search threads")
+    .cursor_text()
+    .text_color(fg)
+    // A press beside the text lands in it too.
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|app, _, window, cx| {
+            window.prevent_default();
+            app.focus_sidebar_search(window, cx);
+        }),
     );
 
-    let mut search_box = div()
-        .id("sidebar-search")
-        .test_support()
-        .a11y(gpui_kit::Role::Search, "sidebar.search", "Search threads")
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .flex_1()
-        .min_w_0()
-        .h(px(geometry.toolbar_height_px))
-        // The icon sits over the row favicons and the placeholder starts where thread titles
-        // do: inset + border + this padding = `ROW_HORIZONTAL_INSET_PX`.
-        .pl(px(ROW_HORIZONTAL_INSET_PX - 1.0))
-        .pr(px(10.0))
-        .rounded_full()
-        .bg(field_bg)
-        .border_1()
-        .border_color(control_border)
-        .cursor_text()
-        .text_size(px(TITLE_FONT_SIZE_PX))
-        .line_height(px(TITLE_LINE_HEIGHT_PX))
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(fg)
-        .hover(move |s| s.bg(hover_bg))
-        // `focus-within:bg-sidebar-row-hover focus-within:ring-1 focus-within:ring-inset
-        // focus-within:ring-ring/70`.
-        .when(search_focused, |el| {
-            el.bg(hover_bg).shadow(vec![gpui_kit::BoxShadow {
-                color: hsla_alpha(tokens.ring, 0.70),
-                offset: gpui_kit::point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(1.0),
-                inset: true,
-            }])
-        })
-        .child(icons::chrome(IconName::Search, search_icon_color))
-        .child(
-            div().flex_1().min_w_0().child(
-                Input::new(search_input)
-                    .appearance(false)
-                    .px_0()
-                    .text_size(px(TITLE_FONT_SIZE_PX)),
-            ),
-        );
-    if has_query {
-        search_box = search_box.child(
-            div()
-                .id("sidebar-search-clear")
-                .test_support()
-                .a11y_button("sidebar.search.clear", "Clear thread search")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(18.0))
-                .flex_shrink_0()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    // Conn gives the keyboard back to the search box (`onClearSearch`, `focus()`).
-                    app.clear_sidebar_search(true, window, cx);
-                }))
-                .child(icons::concept("superhero/close.svg", 12.0, muted)),
-        );
-    }
-
-    let top_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .w_full()
-        .flex_shrink_0()
-        .p(px(SIDEBAR_CONTENT_INSET_PX))
+    let top_row = chrome::bar_row(tokens)
         .relative()
         .child(search_box)
-        .child(header_actions)
+        .child(
+            chrome::bar_group(tokens)
+                .id("sidebar-tools")
+                .test_support()
+                .children(filter)
+                .child(new_thread),
+        )
         .when_some(icon_editor, |row, editor| {
             row.child(
                 crate::sidebar::project_icon_editor::render_project_icon_editor(
@@ -591,8 +555,7 @@ pub(crate) fn render_thread_sidebar(
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .mb(px(THREAD_GROUP_MARGIN_PX))
+            .gap(px(AGENT_GAP_PX))
             .child(card);
         for (index, (agent, status)) in agents.children(&thread.id).iter().enumerate() {
             let focus = tree.row(TreeRow::child(agent.id().to_owned(), &thread.id), cx);
@@ -672,7 +635,10 @@ pub(crate) fn render_thread_sidebar(
             thread_rows.push(render_search_result_row(&result, cx));
         }
     } else {
-        thread_rows.extend(render_draft_block(&drafts.rows, tree, tokens, cx));
+        thread_rows.extend(render_draft_rows(&drafts.rows, tree, tokens, cx));
+        if !drafts.rows.is_empty() && !(pinned.is_empty() && active.is_empty()) {
+            thread_rows.push(render_group_line("drafts-divider", tokens));
+        }
         let dragging = marks.drag.as_ref();
         let held_from = dragging.map(|drag| drag.from);
         let target = dragging.and_then(|drag| drag.target);
@@ -704,21 +670,7 @@ pub(crate) fn render_thread_sidebar(
                 ));
             }
         } else if !pinned.is_empty() && !active.is_empty() {
-            // `pinned-divider`: a hairline between the Pinned and Active groups.
-            thread_rows.push(
-                div()
-                    .id("pinned-divider")
-                    .test_support()
-                    .w_full()
-                    .px(px(ROW_HORIZONTAL_INSET_PX))
-                    .flex_none()
-                    .pt(px(DIVIDER_ROW_GAP_PX
-                        - THREAD_GROUP_MARGIN_PX
-                        - LIST_GAP_PX))
-                    .pb(px(DIVIDER_ROW_GAP_PX - LIST_GAP_PX))
-                    .child(div().h(px(1.0)).bg(hsla_alpha(tokens.sidebar_border, 0.20)))
-                    .into_any_element(),
-            );
+            thread_rows.push(render_group_line("pinned-divider", tokens));
         }
         for (idx, thread) in active.iter().enumerate() {
             let focus = tree.row(TreeRow::leaf(thread.id.clone()), cx);
@@ -764,15 +716,19 @@ pub(crate) fn render_thread_sidebar(
         .overflow_y_scroll()
         // `TooltipScrollDismissArea`: scrolling the list closes the hover card.
         .on_scroll(cx.listener(|app, _, _, cx| app.dismiss_thread_hover(cx)))
-        .p(px(SIDEBAR_CONTENT_INSET_PX))
-        .gap(px(LIST_GAP_PX))
+        // The space over the first row scrolls with the list; the bar has its own part of it.
+        .pt(px(LIST_SPACE_PX - chrome::BAR_INSET_PX))
+        .px(px(chrome::BAR_INSET_PX))
+        // Rows end inside the card's round corners.
+        .mb(px(chrome::CARD_LIST_CLEAR_PX))
+        .gap(px(THREAD_GAP_PX))
         .children(thread_rows);
 
     if no_matches {
         list_scroll = list_scroll.child(
             div()
-                .px(px(ROW_HORIZONTAL_INSET_PX))
-                .py(px(12.0))
+                .px(px(ROW_PAD_PX))
+                .py(px(8.0))
                 .text_size(px(geometry.ui_font_size_px))
                 .line_height(px(geometry.ui_line_height_px))
                 .text_color(muted)
@@ -789,6 +745,7 @@ pub(crate) fn render_thread_sidebar(
     if !has_query {
         let header_focus = tree.row(TreeRow::group(SETTLED_SHELF_ROW, settled_expanded), cx);
         let header_ring = focus_ring(tokens);
+        let header_hover = chrome::hover_fill(tokens);
         // `tone`: `accent` over the drop target, `emphasized` while a row is held.
         let held_row = marks.drag.is_some();
         let header_target =
@@ -819,18 +776,19 @@ pub(crate) fn render_thread_sidebar(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(ROW_END_GAP_PX))
             .w_full()
-            .h(px(geometry.toolbar_height_px))
+            .h(px(SLIM_ROW_HEIGHT_PX))
             .mt_auto()
-            .px(px(8.0))
+            .pl(px(ROW_PAD_PX))
+            .pr(px(ROW_END_PAD_PX))
             .flex_shrink_0()
-            .rounded(px(SEARCH_RADIUS_PX))
+            .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
             .cursor_pointer()
             .text_size(px(META_FONT_SIZE_PX))
             .line_height(px(META_LINE_HEIGHT_PX))
             .text_color(muted)
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(header_hover))
             .on_click(cx.listener(|app, _event, _window, cx| {
                 app.toggle_settled_shelf(cx);
             }))
@@ -1000,33 +958,6 @@ fn render_update_button(
         .into_any_element()
 }
 
-fn sidebar_header_icon_btn(
-    id: impl Into<gpui_kit::ElementId>,
-    icon: gpui_kit::AnyElement,
-    tokens: &Tokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let hover_bg = hsla(tokens.shell_highlight);
-
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(HEADER_GROUP_BTN_PX))
-        .flex_shrink_0()
-        .rounded_full()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_click(on_click)
-        .child(icon)
-}
-
-/// The glyph of a sidebar header button.
-fn header_icon(name: IconName, tokens: &Tokens) -> gpui_kit::AnyElement {
-    icons::chrome(name, hsla_alpha(tokens.sidebar_muted_foreground, 0.80)).into_any_element()
-}
-
 /// Popover menu listing "All projects" plus every registered project for scoping the sidebar.
 fn render_project_filter_menu(
     shell: &ShellState,
@@ -1041,10 +972,7 @@ fn render_project_filter_menu(
 
     let mut menu = div()
         .id("sidebar-project-filter-menu")
-        .absolute()
-        .top_full()
-        .right_0()
-        .mt(px(4.0))
+        .test_support()
         .w(px(210.0))
         .max_h(px(280.0))
         .overflow_y_scroll()
@@ -1189,8 +1117,22 @@ fn render_project_filter_menu(
         );
     }
 
-    conn_ui::overlay::deferred(menu)
-        .with_priority(3)
+    // 4px under the group, whose edge is 2px outside the button's, from the button's right edge.
+    // The list may be narrower than the menu, which then moves to stay in the window.
+    div()
+        .absolute()
+        .top(px(chrome::BAR_BUTTON_PX + 2.0 + 4.0))
+        .right_0()
+        .size_0()
+        .child(
+            conn_ui::overlay::deferred(
+                gpui_kit::anchored()
+                    .anchor(gpui_kit::Anchor::TopRight)
+                    .snap_to_window_with_margin(px(chrome::BAR_INSET_PX))
+                    .child(menu),
+            )
+            .with_priority(3),
+        )
         .into_any_element()
 }
 
@@ -1326,6 +1268,7 @@ fn render_rename_field(
         .child(
             Input::new(rename_input)
                 .appearance(false)
+                .px_0()
                 .text_size(px(TITLE_FONT_SIZE_PX)),
         )
         .into_any_element()
@@ -1343,7 +1286,7 @@ impl DropLook {
     fn new(tokens: &Tokens, has_fill: bool) -> Self {
         Self {
             ring: hsla_alpha(tokens.primary, 0.70),
-            fill: (!has_fill).then(|| hsla(tokens.sidebar_row_hover)),
+            fill: (!has_fill).then(|| chrome::hover_fill(tokens)),
         }
     }
 
@@ -1437,6 +1380,19 @@ fn attach_row_interactions(
     )
 }
 
+/// The line between two groups of the list, as wide as what is in the rows.
+fn render_group_line(id: &'static str, tokens: &Tokens) -> gpui_kit::AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .w_full()
+        .flex_none()
+        .px(px(ROW_PAD_PX))
+        .py(px(LIST_SPACE_PX - THREAD_GAP_PX))
+        .child(div().h(px(1.0)).bg(chrome::bar_line(tokens)))
+        .into_any_element()
+}
+
 /// Records where a row is painted, for a menu opened below it and for scrolling it into view.
 fn measure_row(focus: &RowFocus) -> gpui_kit::AnyElement {
     let bounds = std::rc::Rc::clone(&focus.bounds);
@@ -1513,7 +1469,7 @@ fn render_drag_boundary(
         .gap(px(8.0))
         .w_full()
         .h(px(conn_state::sidebar_drag::BOUNDARY_LABEL_HEIGHT_PX))
-        .px(px(8.0))
+        .px(px(ROW_PAD_PX))
         .flex_shrink_0()
         .child(
             div()
@@ -1559,9 +1515,8 @@ fn render_section_placeholder(
         .justify_center()
         .w_full()
         .h(px(SLIM_ROW_HEIGHT_PX))
-        .mx(px(2.0))
         .flex_shrink_0()
-        .rounded(px(CARD_RADIUS_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .border_1()
         .border_dashed()
         .border_color(border)
@@ -1595,6 +1550,7 @@ fn render_drop_badge(verb: DropVerb, tokens: &Tokens) -> gpui_kit::AnyElement {
         .items_center()
         .gap(px(4.0))
         .ml_auto()
+        .mr(px(ROW_END_BADGE_OUTDENT_PX))
         .h(px(20.0))
         .px(px(6.0))
         .flex_shrink_0()
@@ -1623,7 +1579,7 @@ fn render_show_more(
     let label = more_label(state, shelf.hidden);
     let muted = hsla(tokens.sidebar_muted_foreground);
     let fg = hsla(tokens.sidebar_foreground);
-    let hover_bg = hsla(tokens.sidebar_row_hover);
+    let hover_bg = chrome::hover_fill(tokens);
     let ring = focus_ring(tokens);
     let loading = state == MoreState::Loading;
     div()
@@ -1639,12 +1595,12 @@ fn render_show_more(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(ROW_MARK_GAP_PX))
         .w_full()
         .h(px(SLIM_ROW_HEIGHT_PX))
-        .px(px(ROW_HORIZONTAL_INSET_PX))
+        .px(px(ROW_PAD_PX))
         .flex_shrink_0()
-        .rounded(px(ROW_RADIUS_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .text_size(px(TITLE_FONT_SIZE_PX))
         .line_height(px(TITLE_LINE_HEIGHT_PX))
         .text_color(muted)
@@ -1698,24 +1654,52 @@ fn render_excerpt(excerpt: &Excerpt, query: &str, tokens: &Tokens) -> gpui_kit::
         .into_any_element()
 }
 
+/// A control in the slot at a row's end: it reacts in the 24px around its icon, as a bar's button
+/// does, and takes the slot's width.
+pub(super) fn row_end_button(
+    id: impl Into<gpui_kit::ElementId>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .size(px(chrome::BAR_BUTTON_PX))
+        .mx(px((ROW_END_SLOT_PX - chrome::BAR_BUTTON_PX) / 2.0))
+        .rounded(px(chrome::BAR_BUTTON_RADIUS_PX))
+        .cursor_pointer()
+}
+
+/// What stands between a row's mark and its end: the title and what follows it.
+fn row_body() -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(ROW_END_GAP_PX))
+        .flex_1()
+        .min_w_0()
+        .h(px(TITLE_LINE_HEIGHT_PX))
+}
+
 /// `pinIndicator`: a `12px` pin that turns into the `PinOff` "Unpin thread" button on hover.
 fn render_pin_indicator(
     row: &RowCtx<'_>,
     cx: &mut Context<'_, ConnMacApp>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> gpui_kit::AnyElement {
     let tokens = row.tokens;
     let rest = hsla_alpha(tokens.muted_foreground, 0.65);
     let hover = hsla(tokens.foreground);
     let thread_id = row.thread.id.clone();
     let group = SharedString::from(format!("sidebar-unpin-{}", row.row_key));
-    div()
-        .id(("thread-unpin-btn", row.row_key))
+    row_end_button(("thread-unpin-btn", row.row_key))
+        .a11y_button(
+            SharedString::from(format!("sidebar.thread.{}.unpin", row.thread.id)),
+            "Unpin thread",
+        )
         .group(group.clone())
-        .relative()
-        .flex_shrink_0()
-        .size(px(12.0))
-        .rounded(px(2.0))
-        .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
@@ -1724,19 +1708,19 @@ fn render_pin_indicator(
         .conn_tooltip("Unpin thread", tokens)
         .child(
             div()
-                .absolute()
-                .inset_0()
                 .group_hover(group.clone(), |s| s.invisible())
                 .child(icons::concept("superhero/pin.svg", 12.0, rest)),
         )
         .child(
             div()
                 .absolute()
-                .inset_0()
+                .inset(px((chrome::BAR_BUTTON_PX - 12.0) / 2.0))
                 .invisible()
                 .group_hover(group, |s| s.visible())
                 .child(icons::concept("superhero/unpin.svg", 12.0, hover)),
         )
+        .test_support()
+        .into_any_element()
 }
 
 /// The agent's own connection, request or goal wins over its current work.
@@ -2041,7 +2025,7 @@ impl RowCtx<'_> {
     fn surfaces(&self) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
         let tokens = self.tokens;
         if self.lit() || matches!(self.drag, RowDrag::Held(_)) {
-            let active = hsla(tokens.sidebar_row_active);
+            let active = chrome::selected_fill(tokens);
             (active, active)
         } else if self.picked_look() {
             let picked = hsla(tokens.sidebar_row_selected);
@@ -2049,10 +2033,7 @@ impl RowCtx<'_> {
         } else if self.unsent_draft {
             (unsent_surface(tokens), unsent_surface_hover(tokens.warning))
         } else {
-            (
-                gpui_kit::transparent_black(),
-                hsla(tokens.sidebar_row_hover),
-            )
+            (gpui_kit::transparent_black(), chrome::hover_fill(tokens))
         }
     }
 }
@@ -2215,6 +2196,30 @@ pub(crate) fn badged_mark<E: gpui_kit::IntoElement>(
         )
         .into_any_element()
 }
+
+/// The line from the middle of the thread's mark to 6px before an agent's. Each elbow ends at its
+/// row's middle; one after another agent starts above that agent's elbow, so the line is unbroken.
+fn render_agent_guide(first: bool, tokens: &Tokens) -> gpui_kit::Div {
+    const TO_MARK_PX: f32 = 6.0;
+    const RADIUS_PX: f32 = 6.0;
+    const HALF_LINE_PX: f32 = 0.5;
+    let left = ROW_PAD_PX + ROW_FAVICON_PX / 2.0 - HALF_LINE_PX;
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(if first { -5.0 } else { -26.0 }))
+        .w(px(ROW_TITLE_PX - TO_MARK_PX - left))
+        .h(px(if first { 23.0 } else { 44.0 }))
+        .border_l_1()
+        .border_b_1()
+        .rounded_bl(px(RADIUS_PX))
+        .border_color(hsla(conn_theme::color_mix_srgb(
+            tokens.sidebar_muted_foreground,
+            0.35,
+            tokens.sidebar,
+        )))
+}
+
 fn render_subagent(
     row: &RowCtx<'_>,
     first: bool,
@@ -2245,11 +2250,6 @@ fn render_subagent(
             .child(t.title.clone())
             .into_any_element()
     };
-    let guide = hsla(conn_theme::color_mix_srgb(
-        row.tokens.sidebar_muted_foreground,
-        0.35,
-        row.tokens.sidebar,
-    ));
     let el = div()
         .id(("subagent-row", row.row_key))
         .a11y(
@@ -2262,11 +2262,15 @@ fn render_subagent(
         .flex()
         .items_center()
         .w_full()
-        .h(px(36.0))
-        .pl(px(34.0))
-        .pr(px(10.0))
-        .gap(px(8.0))
-        .rounded_full()
+        .h(px(SLIM_ROW_HEIGHT_PX))
+        .pl(px(ROW_TITLE_PX))
+        .pr(px(if row.jump_hint.is_some() {
+            ROW_END_PAD_PX
+        } else {
+            ROW_END_CENTER_PX
+        }))
+        .gap(px(AGENT_MARK_GAP_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .text_size(px(TITLE_FONT_SIZE_PX))
         .line_height(px(TITLE_LINE_HEIGHT_PX))
@@ -2275,18 +2279,7 @@ fn render_subagent(
             s.text_color(hsla(row.tokens.foreground))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
         })
-        .child(
-            div()
-                .absolute()
-                .left(px(18.0))
-                .top(px(if first { -5.0 } else { -26.0 }))
-                .w(px(10.0))
-                .h(px(if first { 23.0 } else { 44.0 }))
-                .border_l_1()
-                .border_b_1()
-                .rounded_bl(px(6.0))
-                .border_color(guide),
-        )
+        .child(render_agent_guide(first, row.tokens))
         .child(mark)
         .child(title)
         .children(
@@ -2353,19 +2346,11 @@ fn render_subagent_record(
         row.scale_factor,
         tokens,
     );
-    let guide = hsla(conn_theme::color_mix_srgb(
-        tokens.sidebar_muted_foreground,
-        0.35,
-        tokens.sidebar,
-    ));
     let (rest, hover) = if row.selected {
-        let active = hsla(tokens.sidebar_row_active);
+        let active = chrome::selected_fill(tokens);
         (active, active)
     } else {
-        (
-            gpui_kit::transparent_black(),
-            hsla(tokens.sidebar_row_hover),
-        )
+        (gpui_kit::transparent_black(), chrome::hover_fill(tokens))
     };
     let ring = focus_ring(tokens);
     let openable = record.remote_child.is_some() || record.child_thread_id.is_some();
@@ -2381,11 +2366,11 @@ fn render_subagent_record(
         .flex()
         .items_center()
         .w_full()
-        .h(px(36.0))
-        .pl(px(34.0))
-        .pr(px(10.0))
-        .gap(px(8.0))
-        .rounded_full()
+        .h(px(SLIM_ROW_HEIGHT_PX))
+        .pl(px(ROW_TITLE_PX))
+        .pr(px(ROW_END_CENTER_PX))
+        .gap(px(AGENT_MARK_GAP_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .bg(rest)
         .hover(move |s| s.bg(hover))
         .when(openable, |s| s.cursor_pointer())
@@ -2398,18 +2383,7 @@ fn render_subagent_record(
         })
         .track_focus(&row.focus.handle)
         .focus_visible(move |s| s.shadow(vec![ring]))
-        .child(
-            div()
-                .absolute()
-                .left(px(18.0))
-                .top(px(if row.first { -5.0 } else { -26.0 }))
-                .w(px(10.0))
-                .h(px(if row.first { 23.0 } else { 44.0 }))
-                .border_l_1()
-                .border_b_1()
-                .rounded_bl(px(6.0))
-                .border_color(guide),
-        )
+        .child(render_agent_guide(row.first, tokens))
         .child(mark)
         .child(
             div()
@@ -2466,22 +2440,8 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .is_some_and(Option::is_some);
     let group = SharedString::from(format!("sidebar-row-{}", row.row_key));
 
-    let mut content = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(CARD_ICON_TITLE_GAP_PX))
-        .w_full()
-        .h(px(TITLE_LINE_HEIGHT_PX))
-        .min_w_0();
-
-    content = content.child(row_mark(row, || {
-        row.project.favicon(ROW_FAVICON_PX, tokens)
-    }));
-
-    let title_el = if row.is_renaming {
-        render_rename_field(row.rename_input, cx)
-    } else {
+    let mark = row_mark(row, || row.project.favicon(ROW_FAVICON_PX, tokens));
+    let title = || {
         div()
             .flex_1()
             .min_w_0()
@@ -2498,44 +2458,19 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
             })
             .when(regenerating, |s| s.opacity(0.55))
             .child(thread.title.clone())
-            .into_any_element()
     };
-    content = content.child(title_el);
 
-    if row.unsent_draft {
-        content = content.child(render_unsent_indicator(row));
-    }
-
-    if is_pinned {
-        content = content.child(render_pin_indicator(row, cx));
-    }
-
-    // Hover-only icon-only settle control (`CircleCheckIcon`, `size-3.5`). While `⌘` is held the
-    // jump number takes the slot, and the controls in it are hidden (`JUMP_HINT_SLOT_CLASS_NAME`).
-    if row.unsent_draft && row.jump_hint.is_none() {
-        content = content.child(render_discard_thread_draft_button(row, &group, cx));
-    }
+    // Hover-only icon-only settle control (`CircleCheckIcon`, `size-3.5`).
     let settle_id = thread.id.clone();
     let press_id = thread.id.clone();
     let settle_group = SharedString::from(format!("thread-settle-icon-{}", row.row_key));
-    let settle_btn = div()
-        .id(("thread-settle-btn", row.row_key))
+    let settle_btn = row_end_button(("thread-settle-btn", row.row_key))
         .a11y_button(
             SharedString::from(format!("sidebar.thread.{}.settle", thread.id)),
             "Settle thread",
         )
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(TITLE_LINE_HEIGHT_PX))
-        .pl(px(2.0))
-        .pr(px(4.0))
-        .mr(px(-4.0))
-        .rounded(px(CARD_RADIUS_PX))
-        .flex_shrink_0()
         .invisible()
         .group_hover(group.clone(), |s| s.visible())
-        .cursor_pointer()
         .group(settle_group.clone())
         .on_mouse_down(
             MouseButton::Left,
@@ -2564,12 +2499,67 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
             icons::concept("superhero/check-circle.svg", 14.0, muted)
                 .group_hover(settle_group, move |s| s.text_color(fg)),
         );
-    content = match (&row.jump_hint, row.drop_verb()) {
-        (_, Some(verb)) => content.child(render_drop_badge(verb, tokens)),
-        (Some(label), None) => content.child(render_jump_hint(row, label)),
-        (None, None) if matches!(row.drag, RowDrag::Held(_)) => content,
-        (None, None) => content.child(settle_btn),
+    // While `⌘` is held the jump number takes the row's end, and the controls there are hidden
+    // (`JUMP_HINT_SLOT_CLASS_NAME`); so does what a drop would do.
+    let badge = match (&row.jump_hint, row.drop_verb()) {
+        (_, Some(verb)) => Some(render_drop_badge(verb, tokens)),
+        (Some(label), None) => Some(render_jump_hint(row, label)),
+        (None, None) => None,
     };
+    let settles = badge.is_none() && !matches!(row.drag, RowDrag::Held(_));
+    let discard = (row.unsent_draft && row.jump_hint.is_none())
+        .then(|| render_discard_thread_draft_button(row, &group, cx));
+    // The pin is always at the row's end, so in a pinned row Settle stands before it.
+    let (settle_before_pin, end) = match badge {
+        Some(badge) => (None, Some(badge)),
+        None if is_pinned => (
+            settles.then_some(settle_btn),
+            Some(render_pin_indicator(row, cx)),
+        ),
+        None => (None, settles.then(|| settle_btn.into_any_element())),
+    };
+    let body = match settle_before_pin {
+        // The title runs up to the pin at rest and gives way to Settle under the pointer. GPUI lays
+        // nothing out again on hover, so both are laid out and one of them is painted.
+        Some(settle_btn) if !row.is_renaming && !row.unsent_draft => row_body()
+            .relative()
+            .child(
+                row_body()
+                    .absolute()
+                    .inset_0()
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .child(title()),
+            )
+            .child(
+                row_body()
+                    .absolute()
+                    .inset_0()
+                    .pr(px((chrome::BAR_BUTTON_PX - ROW_END_SLOT_PX) / 2.0))
+                    .invisible()
+                    .group_hover(group.clone(), |s| s.visible())
+                    .child(title())
+                    .child(settle_btn),
+            ),
+        settle_btn => row_body()
+            .child(if row.is_renaming {
+                render_rename_field(row.rename_input, cx)
+            } else {
+                title().into_any_element()
+            })
+            .children(row.unsent_draft.then(|| render_unsent_indicator(row)))
+            .children(discard)
+            .children(settle_btn),
+    };
+
+    let body = body.ml(px(ROW_MARK_GAP_PX));
+    #[cfg(test)]
+    let body = body
+        .id(("sidebar-title", row.row_key))
+        .test_support()
+        .a11y_group(
+            format!("test.sidebar.title.{}", thread.id),
+            format!("Thread title: {}", thread.id),
+        );
 
     let mut card = div()
         .id(("thread-row", row.row_key))
@@ -2581,14 +2571,17 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .aria_selected(row.aria_selected())
         .group(group)
         .flex()
-        .flex_col()
+        .flex_row()
+        .items_center()
         .w_full()
-        .px(px(ROW_HORIZONTAL_INSET_PX))
         .h(px(SLIM_ROW_HEIGHT_PX))
-        .justify_center()
-        .rounded_full()
+        .pl(px(ROW_PAD_PX))
+        .pr(px(ROW_END_PAD_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .cursor_pointer()
-        .child(content);
+        .child(mark)
+        .child(body)
+        .children(end.map(|end| div().flex_none().ml(px(ROW_END_GAP_PX)).child(end)));
 
     card = attach_row_keyboard(attach_row_interactions(card, row, cx), row, cx);
 
@@ -2596,7 +2589,7 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
     div().w_full().child(card.test_support())
 }
 
-/// Settled row (`SidebarThreadRow.tsx` slim variant, `h-9 gap-2.5 px-2.5`): grayscale `opacity-40`
+/// Settled row (`SidebarThreadRow.tsx` slim variant): grayscale `opacity-40`
 /// favicon that regains color on hover, single-line muted title and hover-only Un-settle button.
 fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpui_kit::Div {
     let tokens = row.tokens;
@@ -2641,58 +2634,34 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .then(|| render_discard_thread_draft_button(row, &group, cx));
     let unsettle_id = thread.id.clone();
     let press_id = thread.id.clone();
-    let action_slot = div()
-        .relative()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .h(px(24.0))
-        .min_w(px(32.0))
-        .ml_auto()
-        .flex_shrink_0()
-        .text_size(px(META_FONT_SIZE_PX))
-        .line_height(px(META_LINE_HEIGHT_PX))
-        .child(
-            div()
-                .id(("thread-unsettle-btn", row.row_key))
-                .a11y_button(
-                    SharedString::from(format!("sidebar.thread.{}.unsettle", thread.id)),
-                    "Un-settle thread",
-                )
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(-4.0))
-                .flex()
-                .items_center()
-                .px(px(6.0))
-                .rounded(px(CARD_RADIUS_PX))
-                .invisible()
-                .group_hover(group.clone(), |s| s.visible())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        app.row_pressed(
-                            &press_id,
-                            event.position,
-                            PressMode::Sweep(SweepAction::Unsettle),
-                            true,
-                            cx,
-                        );
-                    }),
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    if !app.click_suppressed() {
-                        app.settle_thread(unsettle_id.clone(), false, cx);
-                    }
-                }))
-                .conn_tooltip("Un-settle thread", tokens)
-                .child(icons::concept("superhero/undo.svg", 14.0, muted)),
-        );
+    let unsettle_btn = row_end_button(("thread-unsettle-btn", row.row_key))
+        .a11y_button(
+            SharedString::from(format!("sidebar.thread.{}.unsettle", thread.id)),
+            "Un-settle thread",
+        )
+        .invisible()
+        .group_hover(group.clone(), |s| s.visible())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                app.row_pressed(
+                    &press_id,
+                    event.position,
+                    PressMode::Sweep(SweepAction::Unsettle),
+                    true,
+                    cx,
+                );
+            }),
+        )
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            if !app.click_suppressed() {
+                app.settle_thread(unsettle_id.clone(), false, cx);
+            }
+        }))
+        .conn_tooltip("Un-settle thread", tokens)
+        .child(icons::concept("superhero/undo.svg", 14.0, muted));
 
     let mut slim = div()
         .id(("thread-row", row.row_key))
@@ -2706,21 +2675,26 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(CARD_ICON_TITLE_GAP_PX))
+        .gap(px(ROW_END_GAP_PX))
         .w_full()
         .h(px(SLIM_ROW_HEIGHT_PX))
-        .px(px(ROW_HORIZONTAL_INSET_PX))
-        .rounded_full()
+        .pl(px(ROW_PAD_PX))
+        .pr(px(ROW_END_PAD_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .cursor_pointer()
-        .child(favicon_slot)
+        .child(
+            row_body()
+                .gap(px(ROW_MARK_GAP_PX))
+                .child(favicon_slot)
+                .child(title_el),
+        )
         .children(row.unsent_draft.then(|| render_unsent_indicator(row)))
-        .child(title_el)
         .children(unsent_discard);
     slim = match (&row.jump_hint, row.drop_verb()) {
         (_, Some(verb)) => slim.child(render_drop_badge(verb, tokens)),
-        (Some(label), None) => slim.child(div().ml_auto().child(render_jump_hint(row, label))),
+        (Some(label), None) => slim.child(render_jump_hint(row, label)),
         (None, None) if matches!(row.drag, RowDrag::Held(_)) => slim,
-        (None, None) => slim.child(action_slot),
+        (None, None) => slim.child(unsettle_btn),
     };
     slim = attach_row_keyboard(attach_row_interactions(slim, row, cx), row, cx);
     div().w_full().child(row_surface(slim, row))
@@ -2737,6 +2711,7 @@ fn render_jump_hint(row: &RowCtx<'_>, label: &str) -> gpui_kit::AnyElement {
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .mr(px(ROW_END_BADGE_OUTDENT_PX))
         .h(px(20.0))
         .min_w(px(20.0))
         .px(px(4.0))
@@ -2782,9 +2757,9 @@ struct SearchResultRow<'a> {
     tokens: &'a Tokens,
 }
 
-/// The slim result row Conn lists while searching (`SidebarSearchResultRow`): `min-h-9
-/// rounded-lg px-2.5 py-1 gap-2.5 text-sm`, a `size-4` favicon, the title (`font-medium`,
-/// `font-normal` when settled), and the age (`w-8 text-right text-xs text-muted-foreground/55`).
+/// The slim result row Conn lists while searching (`SidebarSearchResultRow`), in the shape and
+/// columns of a thread's row: a `size-4` favicon, the title (`font-medium`, `font-normal` when
+/// settled), and the age (`text-xs text-muted-foreground/55`).
 /// The highlighted and open results wear the active row's fill. The row is a listbox option and
 /// not a tab stop (`tabIndex={-1}`): a press keeps the keyboard in the search box, as `Enter` does
 /// (`onPointerDown` `preventDefault`), and the pointer moves the highlight (`onMouseMove`).
@@ -2797,8 +2772,8 @@ fn render_search_result_row(
     let fg = hsla(tokens.foreground);
     let sidebar_fg = hsla(tokens.sidebar_foreground);
     let secondary = hsla(tokens.sidebar_muted_foreground);
-    let hover_bg = hsla(tokens.sidebar_row_hover);
-    let active_bg = hsla(tokens.sidebar_row_active);
+    let hover_bg = chrome::hover_fill(tokens);
+    let active_bg = chrome::selected_fill(tokens);
     let lit = row.highlighted || row.open;
     let quiet = row.settled && !lit;
     let group = SharedString::from(format!("sidebar-result-{}", row.row_key));
@@ -2843,9 +2818,9 @@ fn render_search_result_row(
         .child(thread.title.clone());
 
     let age = div()
-        .w(px(32.0))
+        .min_w(px(ROW_END_SLOT_PX))
         .flex_shrink_0()
-        .text_right()
+        .text_center()
         .text_size(px(META_FONT_SIZE_PX))
         .line_height(px(META_LINE_HEIGHT_PX))
         .text_color(hsla_alpha(tokens.muted_foreground, 0.55))
@@ -2882,12 +2857,13 @@ fn render_search_result_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(ROW_MARK_GAP_PX))
         .w_full()
         .min_h(px(SLIM_ROW_HEIGHT_PX))
-        .px(px(ROW_HORIZONTAL_INSET_PX))
+        .pl(px(ROW_PAD_PX))
+        .pr(px(ROW_END_PAD_PX))
         .py(px(4.0))
-        .rounded(px(ROW_RADIUS_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .text_color(if lit { sidebar_fg } else { secondary })
         .on_mouse_move(cx.listener(move |app, _, _, cx| {
@@ -2925,7 +2901,7 @@ fn render_search_result_row(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(ROW_END_GAP_PX))
                         .min_w_0()
                         .child(title)
                         .child(age),
@@ -3010,21 +2986,12 @@ fn render_discard_thread_draft_button(
     let muted = hsla(tokens.muted_foreground);
     let thread_id = row.thread.id.clone();
     let key_thread_id = row.thread.id.clone();
-    div()
-        .id(("thread-discard-draft-btn", row.row_key))
+    row_end_button(("thread-discard-draft-btn", row.row_key))
         .test_support()
         .a11y_button(
             SharedString::from(format!("sidebar.thread.{}.discard-draft", row.thread.id)),
             "Discard draft",
         )
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(TITLE_LINE_HEIGHT_PX))
-        .px(px(6.0))
-        .rounded(px(CARD_RADIUS_PX))
-        .flex_shrink_0()
-        .cursor_pointer()
         // Not `invisible()`: a hidden element cannot take keyboard focus.
         .opacity(0.0)
         .group_hover(group.clone(), |s| s.opacity(1.0))

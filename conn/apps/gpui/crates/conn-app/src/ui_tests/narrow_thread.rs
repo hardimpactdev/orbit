@@ -461,7 +461,7 @@ fn drawn_over(window: &gpui_kit::Window, over: Bounds<Pixels>, under: Bounds<Pix
 #[gpui_kit::test]
 fn a_narrow_window_puts_the_threads_minimap_under_the_open_sidebar(cx: &mut TestAppContext) {
     let (window, app) = mount_thread(cx);
-    // Rows down the whole sidebar, so one lies over every tick.
+    // Rows down the whole sidebar, so one lies over the ticks.
     let mut shell = linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE);
     let row = shell.threads[0].clone();
     for n in 0..30 {
@@ -507,7 +507,9 @@ fn a_narrow_window_puts_the_threads_minimap_under_the_open_sidebar(cx: &mut Test
     })
     .expect("mounted window");
     let anchored = anchored_turn(cx, &app);
-    click_at(cx, window, tick.center());
+    // Above its middle, which is in the space between two rows.
+    let on_tick = gpui_kit::point(tick.center().x, tick.top() + gpui_kit::px(2.0));
+    click_at(cx, window, on_tick);
     assert_eq!(
         anchored_turn(cx, &app),
         anchored,

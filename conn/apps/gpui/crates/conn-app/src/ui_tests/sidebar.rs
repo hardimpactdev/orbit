@@ -14,6 +14,23 @@ use super::{
     press, release, render_twice, row_center, search_for, sidebar_rows, two_project_shell,
 };
 
+/// The space of a card's fill around its content, which the bar and the rows both stand in.
+const EDGE_PX: f32 = crate::shell::CARD_EDGE_PX;
+
+/// Whether the last frame painted a row's shape at `bounds` in `fill`.
+fn row_shape(
+    window: &gpui_kit::Window,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    fill: gpui_kit::Hsla,
+) -> bool {
+    let scale = window.scale_factor();
+    window.painted_quads().into_iter().any(|quad| {
+        quad.bounds == bounds.scale(scale)
+            && quad.background == fill.into()
+            && quad.corner_radii == gpui_kit::Corners::all(px(10.0)).scale(scale)
+    })
+}
+
 #[gpui_kit::test]
 fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) {
     use gpui_kit::size;
@@ -22,50 +39,131 @@ fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) 
     let (window, app) = mount_app(cx);
     let mut shell = agent_sidebar_shell();
     shell.projects = two_project_shell().projects;
-    shell
-        .threads
-        .retain(|t| matches!(t.id.as_str(), "cache" | "schema" | "active-cache"));
-    shell
-        .threads
-        .iter_mut()
-        .find(|t| t.id == "active-cache")
-        .unwrap()
-        .project_id = "proj-other".into();
+    shell.threads.retain(|t| {
+        matches!(
+            t.id.as_str(),
+            "ios-cache" | "cache" | "schema" | "review" | "grandchild" | "active-cache" | "idle"
+        )
+    });
+    for t in &mut shell.threads {
+        if matches!(t.id.as_str(), "active-cache" | "idle") {
+            t.project_id = "proj-other".into();
+        }
+    }
     cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let search = window.find("sidebar-search").bounds();
-        let first = window
-            .find_by_label("Build Conn Server thread cache")
-            .bounds();
-        assert_eq!(first.top() - search.bottom(), px(16.0));
+    for width in [conn_state::SIDEBAR_MIN_WIDTH, conn_state::SIDEBAR_MAX_WIDTH] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_thread("schema", cx);
+                app.set_sidebar_width_for_test(width, cx);
+            })
+        });
+        render_twice(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let tokens = app.read(cx).tokens_for_test().clone();
+            let by_label =
+                |window: &gpui_kit::Window, label: &str| window.find_by_label(label).bounds();
+            let search = window.find("sidebar-search").bounds();
+            let tools = window.find("sidebar-tools").bounds();
+            let new_thread = window.find("sidebar-new-thread").bounds();
+            let list = window.find("sidebar-thread-scroll").bounds();
 
-        let last_pinned = window
-            .find_by_label("Write the cache schema migration")
-            .bounds();
-        let first_active = window
-            .find_by_label("GPUI offline cache production pass")
-            .bounds();
-        let scale = window.scale_factor();
-        let color = crate::theme::hsla_alpha(app.read(cx).tokens_for_test().sidebar_border, 0.20);
-        let line_size = size(first.size.width - px(20.0), px(1.0)).scale(scale);
-        let line = window
-            .painted_quads()
-            .into_iter()
-            .find(|q| q.bounds.size == line_size && q.background == color.into())
-            .expect("a solid 1px divider at 20% alpha")
-            .bounds;
-        assert_eq!(line.left(), (first.left() + px(10.0)).scale(scale));
-        assert_eq!(
-            line.top() - last_pinned.bottom().scale(scale),
-            px(16.0).scale(scale)
-        );
-        assert_eq!(
-            first_active.top().scale(scale) - line.bottom(),
-            px(16.0).scale(scale)
-        );
-    })
-    .expect("the window is open");
+            // The bar: 28px containers, 4px from the card's edges and from each other.
+            assert_eq!(search.left(), px(4.0 + EDGE_PX + 4.0));
+            assert_eq!(tools.right(), px(width - EDGE_PX - 4.0));
+            assert_eq!(tools.left() - search.right(), px(4.0));
+            assert_eq!(
+                (search.size.height, tools.size.height),
+                (px(28.0), px(28.0))
+            );
+            assert_eq!(new_thread.size, size(px(24.0), px(24.0)));
+            assert_eq!(new_thread.center().y, tools.center().y);
+            assert_eq!(list.top() - search.bottom(), px(4.0));
+
+            // Every row is 36px and as wide as the containers.
+            let first = by_label(window, "Build Conn Server thread cache");
+            let child = by_label(window, "Write the cache schema migration");
+            let last_child = by_label(window, "Review cache invalidation");
+            let last_pinned = by_label(window, "iOS offline cache, foreground sync");
+            let first_active = by_label(window, "GPUI offline cache production pass");
+            let unpinned = by_label(window, "Idle thread");
+            for row in [
+                first,
+                child,
+                last_child,
+                last_pinned,
+                first_active,
+                unpinned,
+            ] {
+                assert_eq!(row.size.height, px(36.0));
+                assert_eq!((row.left(), row.right()), (search.left(), tools.right()));
+            }
+            assert_eq!(first.top() - search.bottom(), px(16.0));
+            assert_eq!(child.top() - first.bottom(), px(2.0));
+            assert_eq!(last_child.top() - child.bottom(), px(2.0));
+            assert_eq!(last_pinned.top() - last_child.bottom(), px(6.0));
+            assert_eq!(unpinned.top() - first_active.bottom(), px(6.0));
+
+            // Marks under the search's icon, titles under its text, pins under New thread.
+            let (icon_center, text) = (search.left() + px(17.5), search.left() + px(31.0));
+            for id in ["cache", "ios-cache", "active-cache", "idle"] {
+                let mark = by_label(window, &format!("Thread mark: {id}"));
+                let title = by_label(window, &format!("Thread title: {id}"));
+                assert_eq!(mark.center().x, icon_center, "{id}");
+                assert_eq!(title.left(), text, "{id}");
+            }
+            for id in ["schema", "review"] {
+                let mark = by_label(window, &format!("Thread mark: {id}"));
+                assert_eq!(mark.left(), text, "{id} stands under its thread's title");
+            }
+            let pins = window.find_all_by_label("Unpin thread");
+            assert_eq!(pins.len(), 2, "only pinned rows have a pin");
+            for pin in pins {
+                assert_eq!(pin.bounds().center().x, new_thread.center().x);
+            }
+
+            // The selected agent and the hovered thread have the row's shape.
+            window.pointer_move(unpinned.center(), None, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                by_label(window, "Idle thread"),
+                unpinned,
+                "hover moves nothing"
+            );
+            assert!(row_shape(
+                window,
+                child,
+                conn_ui::chrome::selected_fill(&tokens)
+            ));
+            assert!(row_shape(
+                window,
+                unpinned,
+                conn_ui::chrome::hover_fill(&tokens)
+            ));
+
+            let scale = window.scale_factor();
+            let line_size = size(first.size.width - px(19.0), px(1.0)).scale(scale);
+            let line = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.bounds.size == line_size
+                        && q.background == conn_ui::chrome::bar_line(&tokens).into()
+                })
+                .expect("a solid 1px divider as wide as what is in the rows")
+                .bounds;
+            assert_eq!(line.left(), (first.left() + px(9.5)).scale(scale));
+            assert_eq!(
+                line.top() - last_pinned.bottom().scale(scale),
+                px(16.0).scale(scale)
+            );
+            assert_eq!(
+                first_active.top().scale(scale) - line.bottom(),
+                px(16.0).scale(scale)
+            );
+        })
+        .expect("the window is open");
+    }
 
     for (project, visible_row) in [
         ("proj-parity", "Write the cache schema migration"),
@@ -816,6 +914,95 @@ fn dragging_a_row_over_pinned_pins_it_and_over_another_active_row_reorders(
         ),
         "the drop reorders the active rows"
     );
+}
+
+/// In a long list, scrolled: the bar stays, a pin lands, and a click then opens the row under the
+/// pointer.
+#[gpui_kit::test]
+fn dragging_a_row_over_pinned_in_a_long_scrolled_list_keeps_the_row_targets(
+    cx: &mut TestAppContext,
+) {
+    use conn_state::sidebar_drag::{DropPlan, Section};
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_app(cx);
+    let title = |n: usize| format!("Background thread number {n}");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(super::render_redraws::busy_shell(120), cx);
+            app.allow_gestures_offline_for_test();
+        })
+    });
+    render_twice(cx, window);
+    let bar = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            ["sidebar-search", "sidebar-tools"].map(|id| window.find(id).bounds())
+        })
+        .expect("the window is open")
+    };
+    let resting = bar(cx);
+    let first = row_center(cx, window, "Pinned active thread");
+    cx.update_window(window, |_, window, cx| {
+        let by = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-60.0)));
+        window.scroll("sidebar-thread-scroll", by, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    let pinned = row_center(cx, window, "Pinned active thread");
+    assert_eq!(first.y - pinned.y, px(60.0), "the rows scroll");
+    assert_eq!(bar(cx), resting, "the bar stays");
+
+    // Back up, as the pinned row is partly under the bar now.
+    cx.update_window(window, |_, window, cx| {
+        let by = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(40.0)));
+        window.scroll("sidebar-thread-scroll", by, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    let pinned = row_center(cx, window, "Pinned active thread");
+    let shown: Vec<usize> = cx
+        .update_window(window, |_, window, _| {
+            let list = window.find("sidebar-thread-scroll").bounds();
+            (0..120)
+                .filter(|n| {
+                    window
+                        .try_find_by_label(&title(*n))
+                        .is_some_and(|row| list.contains(&row.bounds().center()))
+                })
+                .collect()
+        })
+        .expect("the window is open");
+    let (held, next) = (title(shown[2]), title(shown[5]));
+    let from = row_center(cx, window, &held);
+    // To just inside the list, clear of the edge where a held row scrolls it.
+    let to = Point {
+        x: pinned.x,
+        y: pinned.y + px(20.0),
+    };
+    drag_row(cx, window, from, to);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).held_row_for_test())
+            .and_then(|(_, section)| section),
+        Some(Section::Pinned)
+    );
+    release(cx, window, to);
+    assert!(matches!(
+        cx.read(|cx| app.read(cx).last_drop_for_test()),
+        Some(DropPlan::Pin { .. })
+    ));
+    assert_eq!(bar(cx), resting, "a drag does not move the bar either");
+
+    click_row(cx, window, &next, MouseButton::Left);
+    assert_eq!(
+        open_thread(cx, &app),
+        Some(format!("thread-extra-{}", shown[5]))
+    );
+    press(cx, window, "cmd-shift-]");
+    let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
+    let at = order
+        .iter()
+        .position(|id| *id == format!("thread-extra-{}", shown[5]))
+        .expect("the row is listed");
+    assert_eq!(open_thread(cx, &app).as_ref(), order.get(at + 1));
 }
 
 #[gpui_kit::test]
