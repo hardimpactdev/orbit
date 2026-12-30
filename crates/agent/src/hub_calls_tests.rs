@@ -241,27 +241,38 @@ fn rows(count: usize) -> rpc::QueryRows {
     }
 }
 
-/// A call that the node understands.
-struct Valid {
+/// A call and all that comes of it.
+struct Case {
     kind: &'static str,
     params: Value,
-    /// What the handler answers to it.
+    /// The whole answer.
     answer: Result<Value, String>,
-    /// Whether a handler decides it. The protocol itself acknowledges the one that does not.
+    /// Whether a handler hears of it.
     handled: bool,
 }
 
-fn valid<C: Call>(call: &C, answer: Result<C::Reply, String>) -> Valid {
-    Valid {
+impl Case {
+    fn handlers(&self) -> &[&'static str] {
+        if self.handled {
+            std::slice::from_ref(&self.kind)
+        } else {
+            &[]
+        }
+    }
+}
+
+fn valid<C: Call>(call: &C, answer: Result<C::Reply, String>) -> Case {
+    Case {
         kind: C::KIND,
         params: serde_json::to_value(call).unwrap(),
         answer: answer.map(|reply| serde_json::to_value(reply).unwrap()),
+        // The protocol itself acknowledges that one.
         handled: C::KIND != kind::TASK_REVIEW_READY,
     }
 }
 
 /// A request that its node can read for every kind of call.
-fn valid_calls() -> Vec<Valid> {
+fn valid_calls() -> Vec<Case> {
     let login = || rpc::DatabaseLogin {
         driver: rpc::SqlDriver::Pgsql,
         address: "10.44.0.9".into(),
@@ -448,7 +459,7 @@ fn process_logs(name: &str) -> rpc::ProcessLogs {
 
 /// Every kind that the node answers has exactly one valid call here. The two whose names stand apart from [`kind::ALL`] are calls
 /// too.
-fn assert_complete(calls: &[Valid]) {
+fn assert_complete(calls: &[Case]) {
     let mut own: Vec<_> = calls.iter().map(|call| call.kind).collect();
     let mut all = [
         kind::ALL,
@@ -460,31 +471,50 @@ fn assert_complete(calls: &[Valid]) {
     assert_eq!(own, all);
 }
 
-/// What is no call of the node: its kind, its params and how the refusal begins. No handler hears of these.
-fn refused_calls() -> [(&'static str, Value, &'static str); 4] {
+/// The calls that fail, each with every word of its answer. No handler hears of what is no call of the node, or what it cannot
+/// read.
+fn failing_calls() -> [Case; 5] {
+    let refused = |kind, params, why: &str| Case {
+        kind,
+        params,
+        answer: Err(why.to_owned()),
+        handled: false,
+    };
     [
-        (
+        // The handler panics.
+        Case {
+            handled: true,
+            ..refused(
+                kind::PROCESS_LOGS,
+                serde_json::to_value(process_logs("panics")).unwrap(),
+                "rpc.failed: the call panicked",
+            )
+        },
+        refused(
             "instance.destroy",
             json!({"id": 7}),
             "rpc.unknown: no call instance.destroy",
         ),
-        (
+        refused(
             kind::PROCESS_LOGS,
             json!({"name": "worker"}),
-            "validation.failed: the process.logs call is unreadable: ",
+            "validation.failed: the process.logs call is unreadable: missing field `process_id`",
         ),
-        (
+        refused(
             kind::TASK_WORK,
             json!({}),
-            "validation.failed: the task.work call is unreadable: ",
+            "validation.failed: the task.work call is unreadable: missing field `instance_id`",
         ),
-        (
+        refused(
             kind::MODEL_CATALOG_DELIVER,
             json!({"catalog": SECRET}),
             "validation.failed: invalid model catalog delivery",
         ),
     ]
 }
+
+/// The answer to what is no request at all.
+const NO_CALL: &str = "rpc.request_invalid: the request is not a call";
 
 async fn over_bus(line: &Line, kind: &str, params: &Value) -> Vec<u8> {
     let request = rpc::Request {
@@ -515,39 +545,32 @@ async fn every_valid_call_reaches_its_handler_over_the_bus() {
     for call in calls {
         let answer = said(&over_bus(&line, call.kind, &call.params).await);
         assert_eq!(answer, call.answer, "{}", call.kind);
-        let handled: &[_] = if call.handled { &[call.kind] } else { &[] };
-        assert_eq!(desk.handled(), handled, "{}", call.kind);
+        assert_eq!(desk.handled(), call.handlers(), "{}", call.kind);
     }
 }
 
-/// What is no call, or none that the node can read, is refused before any handler, and the refusal says nothing of a secret.
+/// What is no call, or none that the node can read, is refused before any handler, and a handler that panics is a failed call. No
+/// answer says more than its reason.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_or_unreadable_call_is_refused_before_any_handler() {
+async fn an_unknown_unreadable_or_panicking_call_fails_with_its_reason_alone() {
     let line = Line::start().await;
     let desk = Arc::new(Desk::default());
     let _calls = serve_calls(&line.node, NODE, Arc::clone(&desk))
         .await
         .unwrap();
-    for (kind, params, reason) in refused_calls() {
-        let refused = said(&over_bus(&line, kind, &params).await).unwrap_err();
-        assert!(refused.starts_with(reason), "{refused}");
-        assert!(!refused.contains(SECRET), "{refused}");
+    for call in failing_calls() {
+        let answer = said(&over_bus(&line, call.kind, &call.params).await);
+        assert_eq!(answer, call.answer, "{}", call.kind);
+        assert_eq!(desk.handled(), call.handlers(), "{}", call.kind);
     }
     let subject = fleet::to_node(NODE, fleet::RPC);
     let malformed = line.hub.call(&subject, SECRET.into(), SOON).await.unwrap();
-    assert_eq!(
-        said(&malformed),
-        Err("rpc.request_invalid: the request is not a call".into())
-    );
+    assert_eq!(said(&malformed), Err(NO_CALL.into()));
     assert_eq!(desk.handled(), [""; 0]);
-    // A handler that panics is told as a failed call.
-    let panics = serde_json::to_value(process_logs("panics")).unwrap();
-    let failed = said(&over_bus(&line, kind::PROCESS_LOGS, &panics).await);
-    assert_eq!(failed, Err("rpc.failed: the call panicked".into()));
 }
 
-/// The same bytes come back over the bus and over a real `nats-server`: for a valid call of every kind, which reaches its handler
-/// once each way, and for what is no call, which reaches none.
+/// The same bytes come back over the bus and over a real `nats-server`: for a valid call of every kind, for one whose
+/// handler panics, and for what is no call. Each is the whole answer that is due, and each handler hears of its call once each way.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_every_call_gets_the_same_answer_over_both() {
@@ -562,21 +585,16 @@ async fn live_nats_every_call_gets_the_same_answer_over_both() {
     let recipient = seal.public();
     let subject = orbit_proto::subject::rpc("orbit", NODE);
     tokio::spawn(rpc::serve(agent, "orbit", NODE, seal, Arc::clone(&desk)));
-    let over_nats = async |kind: &str, params: &Value| {
-        let expires = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
-        let id = "rpc-synthetic".to_owned();
-        let order =
-            orbit_proto::Order::sealed(id, kind.into(), NODE, params, expires, &recipient).unwrap();
-        let order = Bytes::from(serde_json::to_vec(&order).unwrap());
+    let raw_over_nats = async |what: &str, payload: Bytes| {
         let answered = async {
             loop {
-                match hub.request(subject.clone(), order.clone()).await {
+                match hub.request(subject.clone(), payload.clone()).await {
                     Ok(answer) => return answer.payload.to_vec(),
                     // The node does not listen yet, so nobody got it.
                     Err(error) => assert_eq!(
                         error.kind(),
                         async_nats::RequestErrorKind::NoResponders,
-                        "{kind}"
+                        "{what}"
                     ),
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -584,22 +602,33 @@ async fn live_nats_every_call_gets_the_same_answer_over_both() {
         };
         tokio::time::timeout(SOON, answered).await.unwrap()
     };
+    let over_nats = async |kind: &str, params: &Value| {
+        let expires = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
+        let id = "rpc-synthetic".to_owned();
+        let order =
+            orbit_proto::Order::sealed(id, kind.into(), NODE, params, expires, &recipient).unwrap();
+        raw_over_nats(kind, serde_json::to_vec(&order).unwrap().into()).await
+    };
     let calls = valid_calls();
     assert_complete(&calls);
-    for call in calls {
-        let handled: &[_] = if call.handled { &[call.kind] } else { &[] };
+    for call in calls.into_iter().chain(failing_calls()) {
         let nats = over_nats(call.kind, &call.params).await;
         assert_eq!(said(&nats), call.answer, "{} over NATS", call.kind);
-        assert_eq!(desk.handled(), handled, "{} over NATS", call.kind);
+        assert_eq!(desk.handled(), call.handlers(), "{} over NATS", call.kind);
         let bus = over_bus(&line, call.kind, &call.params).await;
         assert_eq!(bus, nats, "{}", call.kind);
-        assert_eq!(desk.handled(), handled, "{} over the bus", call.kind);
+        assert_eq!(
+            desk.handled(),
+            call.handlers(),
+            "{} over the bus",
+            call.kind
+        );
     }
-    for (kind, params, reason) in refused_calls() {
-        let nats = over_nats(kind, &params).await;
-        assert!(said(&nats).unwrap_err().starts_with(reason), "{kind}");
-        assert_eq!(over_bus(&line, kind, &params).await, nats, "{kind}");
-    }
+    let nats = raw_over_nats("no call", SECRET.into()).await;
+    assert_eq!(said(&nats), Err(NO_CALL.into()));
+    let to_node = fleet::to_node(NODE, fleet::RPC);
+    let bus = line.hub.call(&to_node, SECRET.into(), SOON).await.unwrap();
+    assert_eq!(bus, nats);
     assert_eq!(desk.handled(), [""; 0]);
 }
 
@@ -832,11 +861,13 @@ async fn no_log_shows_what_a_call_or_a_live_log_holds() {
     let _logs = serve_logs(&line.node, NODE, Arc::new(Written::default()))
         .await
         .unwrap();
-    for call in valid_calls() {
-        over_bus(&line, call.kind, &call.params).await;
+    for call in valid_calls().into_iter().chain(failing_calls()) {
+        let answer = said(&over_bus(&line, call.kind, &call.params).await);
+        assert_eq!(answer, call.answer, "{}", call.kind);
     }
     let wrong = json!({"login": SECRET});
-    over_bus(&line, kind::DATABASE_QUERY, &wrong).await;
+    let refused = said(&over_bus(&line, kind::DATABASE_QUERY, &wrong).await);
+    assert!(refused.unwrap_err().starts_with("validation.failed: "));
     let subject = fleet::to_node(NODE, fleet::LOG);
     let mut refused = line.hub.open_log(&subject, SECRET.into()).await.unwrap();
     assert!(refused.next().await.is_err());

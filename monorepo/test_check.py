@@ -2621,9 +2621,10 @@ esac
 
     def bus_proof(self, *paths, **kwargs):
         """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
-        steps, _ = self.cli_steps(*paths, **kwargs)
+        with patch.dict(check.os.environ, {"ORBIT_TEST_NATS_SERVER": "/tools/nats-server"}):
+            steps, _ = self.cli_steps(*paths, **kwargs)
         label = check.AGENT_BUS_PROOF_LABEL
-        self.assertFalse([s for s in steps if s.label.startswith(label) and s.deferred])
+        self.assertFalse([s for s in steps if s.label.startswith(label) and (s.deferred or s.needs)])
         return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
                 {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
 
@@ -2691,6 +2692,8 @@ esac
         crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub-core": "hub-core"}
         for name, suite in check.AGENT_BUS_PROOF_SUITES.items():
             src = check.ROOT / "crates" / crates[suite.package] / "src"
+            for module in (m.removesuffix("::tests::") for m in suite.modules if m.endswith("::tests::")):
+                self.assertIn("mod tests", (src / f"{module}.rs").read_text())
             for test in suite.required:
                 with self.subTest(suite=name, test=test):
                     self.assertTrue(test.startswith(suite.modules))

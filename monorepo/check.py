@@ -1364,7 +1364,7 @@ AGENT_BUS_PROOF_SUITES = {
         "no_parameter_reaches_a_log_an_error_or_the_journal"),
     "hub_calls": bus_suite(
         "hub_calls", "every_valid_call_reaches_its_handler_over_the_bus",
-        "an_unknown_or_unreadable_call_is_refused_before_any_handler",
+        "an_unknown_unreadable_or_panicking_call_fails_with_its_reason_alone",
         "a_stalled_log_reader_delays_neither_another_reader_nor_a_call",
         "a_closed_log_and_a_lost_connection_end_the_source",
         "no_log_shows_what_a_call_or_a_live_log_holds"),
