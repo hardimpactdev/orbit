@@ -1028,11 +1028,12 @@ const ANSWER: &str = "v=0\r\na=ice-pwd:synthetic-answer-secret\r\n";
 
 /// Answers calls at once and text turns with `pong` (a text with `hang` waits). The frames a
 /// test writes to `emit` go out as if Codex sent them, also as late answers. While `stall`
-/// exists, loads of a thread get no answer. `stderr` is what the process says as it exits.
+/// exists, loads of a thread get no answer. `die` ends the process, which says `stderr` then.
 const APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 (while test -e "$0"; do
   if mv "$0.emit" "$0.sent" 2>/dev/null; then cat "$0.sent"; fi
+  if mv "$0.die" "$0.died" 2>/dev/null; then cat "$0.stderr" >&2; kill -9 $$; fi
   sleep 0.02
 done) &
 trap "kill $!" EXIT
@@ -1087,8 +1088,8 @@ impl Voice {
         Self::open_within(name, Duration::from_secs(20)).await
     }
 
-    /// A call that has no answer within `setup` times out.
-    async fn open_within(name: &str, setup: Duration) -> Self {
+    /// A call that has no answer within `limit` times out, and so does work a call left.
+    async fn open_within(name: &str, limit: Duration) -> Self {
         let db = TempDb::new(&format!("voice-{name}"));
         let binary = db.0.join("codex");
         conn_support::test_util::executable(&binary, APP_SERVER).unwrap();
@@ -1113,7 +1114,8 @@ impl Voice {
         config.clock = clock.clone();
         config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
         config.idle_max_hold = Duration::from_secs(60);
-        config.voice_setup_timeout = setup;
+        config.voice_setup_timeout = limit;
+        config.voice_work_timeout = limit;
         let engine = SqliteEngine::open(config).unwrap();
         std::fs::create_dir_all(ROOT).unwrap();
         let mut thread = create("t1", "create");
@@ -1387,9 +1389,7 @@ async fn realtime_owner_lifetime() {
     assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
 
     // An idle session is let go again after the call.
-    v.clock.advance(Duration::from_secs(3600));
-    v.engine.release_idle_sessions().await;
-    assert_eq!(v.engine.inner().live_count(), 0);
+    evict(&v).await;
 
     // No signaling in what is stored or streamed to clients.
     let stored = format!(
@@ -1787,6 +1787,19 @@ async fn realtime_direct_tail_once() {
     v.finish().await;
 }
 
+/// The idle session is let go, once the call's last moment has passed.
+async fn evict(v: &Voice) {
+    timeout(Duration::from_secs(5), async {
+        while v.engine.inner().live_count() > 0 {
+            v.clock.advance(Duration::from_secs(3600));
+            v.engine.release_idle_sessions().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an idle session is let go after a call");
+}
+
 /// Until the call's thread is free again.
 async fn freed(v: &Voice, thread: &str) {
     timeout(Duration::from_secs(5), async {
@@ -1840,9 +1853,7 @@ async fn realtime_signaling_is_never_stored() {
         for needle in [id.as_str(), unique, "ice-pwd"] {
             assert!(!holds(&durable, needle), "{round}: {needle} is stored");
         }
-        v.clock.advance(Duration::from_secs(3600));
-        v.engine.release_idle_sessions().await;
-        assert_eq!(v.engine.inner().live_count(), 0);
+        evict(&v).await;
     }
     assert_eq!(v.wire("thread/resume").len(), 1);
     v.finish().await;
@@ -2160,8 +2171,17 @@ async fn realtime_handoff_failure_keeps_the_providers_words_out() {
     retry["params"]["error"]["message"] = json!(format!("{marker} 2/5"));
     let mut failed = voice_turn("v1", Some("failed"));
     failed["params"]["turn"]["error"] = error.clone();
+    let mut tool = project_show("v1", "failed");
+    tool["method"] = json!("item/completed");
+    tool["params"]["item"]["error"] = json!({"message": marker});
     v.emit(&[
+        frame(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "helper", "status": "failed",
+            "error": marker}),
+        ),
         voice_turn("v1", None),
+        tool,
         retry,
         frame(
             "error",
@@ -2175,31 +2195,309 @@ async fn realtime_handoff_failure_keeps_the_providers_words_out() {
     let failure = &items_of(&view, "error").last().unwrap()["failure"];
     assert_eq!(failure["code"], "responseStreamDisconnected", "{failure}");
 
-    // The app-server dies while an adopted voice turn works.
-    v.emit(&[voice_turn("die", None)]).await;
-    v.until("the second request runs", |view| {
-        view["runs"][1]["status"] == "running" && view["providerTurns"][1]["status"] == "running"
-    })
-    .await;
-    dispatch(
-        &v.engine,
-        json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1",
-            "runId": "run:t1:2"}),
-    )
-    .await;
-    run_to_end(&v.engine, "t1", "run:t1:2").await;
     drop(items);
     freed(&v, "t1").await;
+    // The app-server dies while a voice turn works, and as one starts.
+    for (run, adopted) in [(2, true), (3, false)] {
+        let (items, _) = v.call(1).await;
+        v.emit(&[voice_turn(&format!("v{run}"), None)]).await;
+        if adopted {
+            v.until("the request runs", |view| {
+                view["runs"][run - 1]["status"] == "running"
+                    && view["providerTurns"][run - 1]["status"] == "running"
+            })
+            .await;
+        } else {
+            v.until("the request is noticed", |view| {
+                view["runs"][run - 1].is_object()
+            })
+            .await;
+        }
+        std::fs::write(v.db.0.join("codex.die"), "").unwrap();
+        let view = run_to_end(&v.engine, "t1", &format!("run:t1:{run}")).await;
+        assert_eq!(view["runs"][run - 1]["status"], "failed");
+        drop(items);
+        freed(&v, "t1").await;
+    }
 
     // A text turn on a process that carried a call: its last words are not shown either.
     let (items, _) = v.call(1).await;
     drop(items);
     freed(&v, "t1").await;
-    let view = v.text("dies", "die", "run:t1:3").await;
-    assert_eq!(view["runs"][2]["status"], "failed");
+    let view = v.text("dies", "die", "run:t1:4").await;
+    assert_eq!(view["runs"][3]["status"], "failed");
     let durable = durable(&v).await;
     for needle in ["synthetic-diagnostic", "ice-pwd"] {
         assert!(!holds(&durable, needle), "{needle} is stored");
     }
+    v.finish().await;
+}
+
+/// `turnInputAccepted` of the call's words for `turn`.
+fn accepts(turn: &str, words: &str) -> Value {
+    frame(
+        "thread/realtime/item/completed",
+        json!({"item": {"type": "turnInputAccepted", "id": format!("accept-{turn}"),
+            "realtimeSessionId": "rt1", "handoff_id": "h", "mode": "start", "input": "x",
+            "input_item_id": "in", "source_event_ids": [words], "turn_id": turn}}),
+    )
+}
+
+async fn closes(v: &Voice) {
+    timeout(Duration::from_secs(5), async {
+        while v.engine.inner().live_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the settled thread's session closes");
+}
+
+async fn settle(v: &Voice, command: &str) {
+    dispatch(
+        &v.engine,
+        json!({"type": "thread.settle", "commandId": command, "threadId": "t1"}),
+    )
+    .await;
+}
+
+/// Codex accepted a request, the caller hangs up, and only then Codex starts on it. The thread
+/// is at work all along: the request gets its one run, on a settled thread too, and everything
+/// else waits for it.
+#[tokio::test]
+async fn realtime_handoff_once_accepted_before_the_hang_up() {
+    let v = Voice::open("accepted").await;
+    v.text("first", "hello", "run:t1:1").await;
+    for (round, settled) in [(0, true), (1, false)] {
+        if settled {
+            settle(&v, "settle").await;
+            closes(&v).await;
+        } else {
+            dispatch(
+                &v.engine,
+                json!({"type": "thread.unsettle", "commandId": "unsettle", "threadId": "t1",
+                    "reason": "user"}),
+            )
+            .await;
+        }
+        let turn = format!("v{round}");
+        let (mut items, id) = v.call(1).await;
+        v.emit(&[
+            speech(&format!("e{round}"), "user", &format!("request {round}")),
+            accepts(&turn, &format!("e{round}")),
+        ])
+        .await;
+        v.until("the words", |view| {
+            texts(view, "user").contains(&format!("request {round}"))
+        })
+        .await;
+        v.engine.stop_voice_call(1, "t1", &id).unwrap();
+        assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            v.engine.inner().live_count(),
+            1,
+            "the session stays for the request"
+        );
+        assert!(v.wire("turn/interrupt").is_empty());
+        let before = v.wire("turn/start").len();
+        let next_run = |view: &Value| view["runs"].as_array().unwrap().len();
+        let runs = next_run(&projection(&v.engine, "t1").await);
+        if !settled {
+            // Neither another call nor new text overtakes it.
+            assert_eq!(v.start(1).await.unwrap_err()["reason"], "busy");
+            dispatch(&v.engine, message("t1", "typed", "typed after the call")).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(v.wire("turn/start").len(), before);
+        }
+        v.emit(&[
+            voice_turn(&turn, None),
+            project_show(&turn, "completed"),
+            voice_turn(&turn, Some("completed")),
+        ])
+        .await;
+        let expected = runs + if settled { 1 } else { 2 };
+        let view = v
+            .until("all runs end", |view| {
+                let runs = view["runs"].as_array().unwrap();
+                runs.len() == expected && runs.iter().all(|r| r["status"] == "completed")
+            })
+            .await;
+        let shown = items_of(&view, "dynamic_tool")
+            .iter()
+            .filter(|i| i["nativeItemRef"]["nativeId"] == format!("tool-{turn}"))
+            .count();
+        assert_eq!(shown, 1);
+        let linked: Vec<&Value> = items_of(&view, "user_message")
+            .into_iter()
+            .filter(|i| i["text"] == format!("request {round}"))
+            .collect();
+        assert_eq!(linked.len(), 1);
+        assert!(linked[0]["runId"].is_string());
+        // Only the typed text was ever sent as a turn.
+        assert_eq!(v.wire("turn/start").len(), before + usize::from(!settled));
+        if settled {
+            closes(&v).await;
+        }
+    }
+    v.finish().await;
+}
+
+/// The wait for accepted work ends: with a Stop, with the provider, with a settle, and in time. What
+/// Codex starts after a Stop is stopped and shows no run.
+#[tokio::test]
+async fn realtime_handoff_once_accepted_work_that_never_runs() {
+    for way in ["stop", "loss", "settle", "expiry"] {
+        let limit = Duration::from_secs(if way == "expiry" { 3 } else { 20 });
+        let v = Voice::open_within(&format!("never-{way}"), limit).await;
+        v.text("first", "hello", "run:t1:1").await;
+        let (mut items, id) = v.call(1).await;
+        v.emit(&[speech("e1", "user", "a request"), accepts("v1", "e1")])
+            .await;
+        v.until("the words", |view| texts(view, "user").len() == 2)
+            .await;
+        v.engine.stop_voice_call(1, "t1", &id).unwrap();
+        assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+        assert_eq!(v.start(1).await.unwrap_err()["reason"], "busy");
+        match way {
+            "stop" => {
+                dispatch(
+                    &v.engine,
+                    json!({"type": "thread.stop", "commandId": "stop", "threadId": "t1"}),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                v.emit(&[voice_turn("v1", None)]).await;
+                timeout(Duration::from_secs(5), async {
+                    while v.wire("turn/interrupt").is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the late turn is stopped");
+                v.emit(&[voice_turn("v1", Some("interrupted"))]).await;
+            }
+            "loss" => {
+                std::fs::write(v.db.0.join("codex.stderr"), "").unwrap();
+                std::fs::write(v.db.0.join("codex.die"), "").unwrap();
+            }
+            "settle" => {
+                settle(&v, "settle").await;
+                closes(&v).await;
+            }
+            // The text below waits behind it, and not for ever.
+            _ => {}
+        }
+        let view = v.text("after", "and in text?", "run:t1:2").await;
+        assert_eq!(view["runs"].as_array().unwrap().len(), 2, "{way}");
+        assert_eq!(view["runs"][1]["status"], "completed", "{way}");
+        v.finish().await;
+    }
+}
+
+/// The last words of a call on a settled thread are committed after its close: they are stored
+/// before the thread's session goes.
+#[tokio::test]
+async fn realtime_direct_tail_once_on_a_settled_thread() {
+    let v = Voice::open("settled-tail").await;
+    v.text("first", "hello", "run:t1:1").await;
+    settle(&v, "settle").await;
+    closes(&v).await;
+    let (mut items, id) = v.call(1).await;
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    v.emit(&[speech("e1", "assistant", "goodbye")]).await;
+    v.until("the last words", |view| {
+        texts(view, "assistant").contains(&"goodbye".to_owned())
+    })
+    .await;
+    closes(&v).await;
+    v.finish().await;
+}
+
+/// A provider that answers other work but no new thread: given-up loads are remembered, so that
+/// a thread one still makes is unloaded. Their number is bounded: past it a call is refused.
+#[tokio::test]
+async fn realtime_owner_lifetime_bounds_given_up_loads() {
+    let v = Voice::open_within("bounded", Duration::from_secs(2)).await;
+    let mut other = create("t2", "create-2");
+    other["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-6-luna"});
+    dispatch(&v.engine, other).await;
+    dispatch(&v.engine, message("t2", "work", "hang")).await;
+    timeout(Duration::from_secs(5), async {
+        while projection(&v.engine, "t2").await["providerTurns"][0]["status"] != "running" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the other thread works");
+    std::fs::write(v.db.0.join("codex.stall"), "").unwrap();
+    let mut accepted = 0;
+    let refused = loop {
+        let mut items = match v.start(1).await {
+            Ok(items) => items,
+            Err(refused) => break refused,
+        };
+        accepted += 1;
+        assert!(accepted <= 32, "given-up loads grow without a bound");
+        let id = item(&mut items).await["callId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        timeout(Duration::from_secs(5), async {
+            while v.wire("thread/start").len() < accepted + 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the load is under way");
+        match accepted {
+            1 | 2 => assert_eq!(item(&mut items).await, ended(&id, "timed_out")),
+            n if n % 2 == 0 => drop(items),
+            _ => {
+                v.engine.stop_voice_call(1, "t1", &id).unwrap();
+            }
+        }
+        freed(&v, "t1").await;
+    };
+    let given_up = || {
+        let provider = v.engine.inner().providers.resolve("codex").unwrap();
+        provider.abandoned_loads()
+    };
+    assert_eq!((accepted, given_up()), (32, 32));
+    assert_eq!(
+        (&refused["reason"], &refused["retryable"]),
+        (&json!("busy"), &json!(true))
+    );
+    let starts = v.wire("thread/start");
+    assert_eq!(starts.len(), accepted + 1, "a refused call sends nothing");
+    assert_eq!(
+        projection(&v.engine, "t2").await["providerTurns"][0]["status"],
+        "running"
+    );
+
+    // The answers come after all: every thread they made is unloaded, and a call works again.
+    std::fs::remove_file(v.db.0.join("codex.stall")).unwrap();
+    let late: Vec<Value> = starts[1..]
+        .iter()
+        .enumerate()
+        .map(|(n, start)| {
+            json!({"id": start["id"], "result": {"thread": {"id": format!("late{n}"),
+                "createdAt": 1, "updatedAt": 2}}})
+        })
+        .collect();
+    v.emit(&late).await;
+    timeout(Duration::from_secs(10), async {
+        while v.wire("thread/unsubscribe").len() < accepted {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every late thread is unloaded");
+    assert_eq!(given_up(), 0);
+    let (mut items, id) = v.call(1).await;
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    assert_eq!(v.wire("initialize").len(), 1, "one app-server all along");
     v.finish().await;
 }

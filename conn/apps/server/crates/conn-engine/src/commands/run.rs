@@ -235,7 +235,8 @@ pub(super) fn start_next_queued_as(
     }
     let mut only = only;
     // A turn a voice call started already runs in the provider, so its run starts first,
-    // whatever holds the queue. Everything else waits for the end of the call.
+    // whatever holds the queue. Everything else waits for the end of the call
+    // and of what the call left.
     let queued = queued_runs_in_delivery_order(tx, thread_id)?;
     let mut voice = None;
     for run in &queued {
@@ -249,7 +250,7 @@ pub(super) fn start_next_queued_as(
             only = None;
             Some(id)
         }
-        None if tx.voice_call(thread_id) => return Ok(None),
+        None if tx.voice_call(thread_id) || tx.voice_work(thread_id) => return Ok(None),
         None => None,
     };
     let mut run = loop {

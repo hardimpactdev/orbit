@@ -56,7 +56,7 @@ impl Inbound {
             (None, Some(method)) => Inbound::Notification { method, params },
             (Some(id), None) => {
                 let Some(id) = id.as_u64() else {
-                    return Inbound::Invalid(format!("response id {id} is not ours"));
+                    return Inbound::Invalid("a response id is not ours".into());
                 };
                 let result = match object.remove("error") {
                     Some(error) => Err(RpcError {

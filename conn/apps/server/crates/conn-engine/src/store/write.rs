@@ -202,6 +202,17 @@ impl Tx<'_> {
         self.voice.holds(thread_id)
     }
 
+    /// Whether the provider still has to start on words that a finished call left with it. The
+    /// thread is at work then, though it has no run yet.
+    pub(crate) fn voice_work(&self, thread_id: &str) -> bool {
+        self.voice.works(thread_id)
+    }
+
+    /// Whether the session of a finished call still stays for what the provider commits last.
+    pub(crate) fn voice_lingers(&self, thread_id: &str) -> bool {
+        self.voice.lingers(thread_id)
+    }
+
     /// The driver of a provider instance, found as a turn start finds the instance.
     pub(crate) fn driver(&self, instance: &str) -> Option<String> {
         self.providers

@@ -28,7 +28,7 @@ mod set;
 pub mod tool_output;
 pub mod voice;
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::Duration};
 
 /// The option of a model selection whose `model` was not chosen: the thread runs whatever model
 /// its provider session has. Its value repeats that model name, so the option says nothing of
@@ -111,6 +111,12 @@ pub trait Provider: Send + Sync {
     /// session closes; the engine is its only reader.
     fn open_session(&self, input: OpenSessionInput)
     -> BoxFuture<'_, ProviderResult<OpenedSession>>;
+
+    /// Thread loads that voice calls gave up on and the provider has not answered yet. Each is
+    /// kept until then, so the engine admits no call that could take them past its bound.
+    fn abandoned_loads(&self) -> usize {
+        0
+    }
 
     /// Notifies the provider when Conn client presence transitions (`0 <-> >0` connected clients)
     /// so providers with expensive startup (e.g. `sdk-host`) can pre-warm at most one standby
@@ -531,6 +537,18 @@ pub trait Session: Send + Sync {
         _input: voice::StartVoiceInput,
     ) -> BoxFuture<'_, Result<voice::VoiceCall, voice::VoiceRefusal>> {
         Box::pin(async { Err(voice::VoiceRefusal::Unsupported) })
+    }
+
+    /// Whether the provider accepted an input of a voice call whose turn it has not started. The
+    /// thread is at work then, though no turn runs.
+    fn voice_work_waits(&self) -> bool {
+        false
+    }
+
+    /// After a voice call ended: returns once at least `linger` passed and no accepted input
+    /// waits for its turn. After `within`, or when the session ends, it waits no longer.
+    fn settle_voice_work(&self, _linger: Duration, _within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor

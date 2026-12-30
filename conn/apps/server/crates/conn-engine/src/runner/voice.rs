@@ -10,6 +10,10 @@
 //! - a turn the call itself starts runs as an ordinary run
 //!   ([`conn_provider::voice::VOICE_DELIVERY`]).
 //!
+//! A call can end with work the provider accepted and has not started. The thread is not idle
+//! then: that work comes first, and everything else waits for its run ([`VoiceCalls::works`]).
+//! The session also stays a moment for the last words ([`VoiceCalls::lingers`]).
+//!
 //! The signaling and the call's id go to the caller's stream and nowhere else.
 //!
 //! One clock and one hang-up cover the call from its acceptance on. Whatever is still being
@@ -25,8 +29,8 @@ use std::sync::{
 
 use conn_contract::{ProviderThread, from_json, to_json};
 use conn_provider::voice::{
-    MAX_SEED_ITEMS, MAX_SEED_TOKENS, Sdp, SeedItem, Speaker, StartVoiceInput, VoiceCall, VoiceEnd,
-    VoiceEvent, VoiceRefusal, estimated_tokens,
+    LINGER, MAX_SEED_ITEMS, MAX_SEED_TOKENS, Sdp, SeedItem, Speaker, StartVoiceInput, VoiceCall,
+    VoiceEnd, VoiceEvent, VoiceRefusal, estimated_tokens,
 };
 use conn_provider::{EnsureThreadInput, ResumeThreadInput, RuntimePolicy};
 use serde_json::{Value, json};
@@ -53,9 +57,15 @@ struct Call {
     hang_up: Arc<Notify>,
 }
 
-/// The calls that hold a thread, by thread.
+/// What a finished call left, by the call's id.
+struct Left {
+    call_id: String,
+    works: bool,
+}
+
+/// The calls that hold a thread, by thread, and what finished ones left.
 #[derive(Default)]
-pub(crate) struct VoiceCalls(Mutex<HashMap<String, Call>>);
+pub(crate) struct VoiceCalls(Mutex<HashMap<String, Call>>, Mutex<HashMap<String, Left>>);
 
 impl VoiceCalls {
     pub(crate) fn holds(&self, thread_id: &str) -> bool {
@@ -72,6 +82,30 @@ impl VoiceCalls {
         }
         call.hang_up.notify_one();
         Some(true)
+    }
+
+    pub(crate) fn works(&self, thread_id: &str) -> bool {
+        lock(&self.1).get(thread_id).is_some_and(|left| left.works)
+    }
+
+    pub(crate) fn lingers(&self, thread_id: &str) -> bool {
+        lock(&self.1).contains_key(thread_id)
+    }
+
+    fn leave(&self, thread_id: &str, call_id: &str, works: bool) {
+        let left = Left {
+            call_id: call_id.to_owned(),
+            works,
+        };
+        lock(&self.1).insert(thread_id.to_owned(), left);
+    }
+
+    /// What `call_id` left is dealt with. A later call's stays.
+    fn clear(&self, thread_id: &str, call_id: &str) {
+        let mut left = lock(&self.1);
+        if left.get(thread_id).is_some_and(|l| l.call_id == call_id) {
+            left.remove(thread_id);
+        }
     }
 
     pub(crate) fn hang_up_owner(&self, owner: u64) {
@@ -97,22 +131,7 @@ impl Drop for Reservation {
         lock(&inner.voice.0).remove(&self.thread_id);
         let thread_id = std::mem::take(&mut self.thread_id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let started = inner
-                    .write(move |tx| {
-                        // As a run's end: a settled thread keeps no session, then the queue.
-                        let mut effects: Vec<crate::commands::Effect> =
-                            crate::families::close_settled(tx, &thread_id)?
-                                .into_iter()
-                                .collect();
-                        effects.extend(start_next_queued(tx, &thread_id, None)?);
-                        tx.enqueue(None, &effects)
-                    })
-                    .await;
-                if let Err(e) = started {
-                    eprintln!("conn-engine: could not start queued work after a call: {e}");
-                }
-            });
+            runtime.spawn(async move { inner.release_called_thread(thread_id).await });
         }
     }
 }
@@ -180,9 +199,13 @@ pub(crate) fn admit_command(tx: &Tx<'_>, command: &Value) -> Result<(), CommandE
     } else {
         "threadId"
     };
-    let Some(thread_id) = command[field].as_str().filter(|id| tx.voice_call(id)) else {
+    let Some(thread_id) = command[field].as_str() else {
         return Ok(());
     };
+    let calling = tx.voice_call(thread_id);
+    if !calling && !tx.voice_work(thread_id) {
+        return Ok(());
+    }
     let switches = |selection: &Value| -> StoreResult<bool> {
         let instance = &crate::commands::normalize_model_selection(selection)["instanceId"];
         Ok(instance.is_string()
@@ -214,7 +237,16 @@ pub(crate) fn admit_command(tx: &Tx<'_>, command: &Value) -> Result<(), CommandE
         "runtime-request.respond" => crate::engine::answers_with_message(tx, command)?,
         _ => false,
     };
-    if busy {
+    // Without a call, text and queued messages wait in the queue instead.
+    let queues = matches!(
+        kind,
+        "message.dispatch"
+            | "queue.resume"
+            | "queued-run.start"
+            | "queued-message.promote-to-steer"
+            | "runtime-request.respond"
+    );
+    if busy && (calling || !queues) {
         return Err(CommandError::Busy(BUSY.to_owned()));
     }
     Ok(())
@@ -426,6 +458,23 @@ impl Inner {
                 "This agent is working. Call when it is done.",
             ));
         }
+        if tx.voice_work(thread_id) {
+            return Err(refused(
+                Reason::Busy,
+                "The agent still starts on what you said last. Call when it is done.",
+            ));
+        }
+        // Every call can leave a load the provider never answers, so both count to one bound.
+        let abandoned = self
+            .providers
+            .resolve(instance)
+            .map_or(0, |provider| provider.abandoned_loads());
+        if abandoned > 0 && lock(&self.voice.0).len() + abandoned >= MAX_CALLS {
+            return Err(refused(
+                Reason::Busy,
+                "Codex does not answer new calls right now. Try again later.",
+            ));
+        }
         if tx.closing_session(thread_id)? {
             return Err(refused(
                 Reason::Busy,
@@ -515,8 +564,8 @@ impl Inner {
                 }
             }
         };
-        let end = match opened {
-            Err(end) => end,
+        let (end, session) = match opened {
+            Err(end) => (end, None),
             Ok((session, mut call)) => {
                 let mut hung_up = false;
                 let end = loop {
@@ -542,12 +591,16 @@ impl Inner {
                     }
                 };
                 session.0.touch(self.clock.now_millis());
-                end
+                (end, Some(session))
             }
         };
         if self.live_thread(&thread_id).is_some() {
             // What was said is stored before the thread is free.
             self.events_stored(&thread_id).await;
+        }
+        if let Some(session) = &session {
+            let works = session.0.session.voice_work_waits();
+            self.voice.leave(&thread_id, &call_id, works);
         }
         drop(admitted);
         let reason = match end {
@@ -559,6 +612,41 @@ impl Inner {
             VoiceEnd::Failed => "failed",
         };
         let _ = events.try_send(item(json!({"type": "ended", "reason": reason})));
+        let Some(session) = session else {
+            return;
+        };
+        drop(events);
+        let provider = &session.0.session;
+        provider
+            .settle_voice_work(LINGER, self.voice_work_timeout)
+            .await;
+        // A turn that came asked for its run by now, so the thread stays at work without a gap.
+        if self.live_thread(&thread_id).is_some() {
+            self.events_stored(&thread_id).await;
+        }
+        self.voice.clear(&thread_id, &call_id);
+        self.release_called_thread(thread_id).await;
+    }
+
+    /// The thread is free of a call, or of what one left. As at a run's end: a settled thread
+    /// keeps no session, then the queue goes on.
+    async fn release_called_thread(self: &Arc<Self>, thread_id: String) {
+        if self.shutting_down() {
+            return;
+        }
+        let released = self
+            .write(move |tx| {
+                let mut effects: Vec<crate::commands::Effect> =
+                    crate::families::close_settled(tx, &thread_id)?
+                        .into_iter()
+                        .collect();
+                effects.extend(start_next_queued(tx, &thread_id, None)?);
+                tx.enqueue(None, &effects)
+            })
+            .await;
+        if let Err(e) = released {
+            eprintln!("conn-engine: could not start queued work after a call: {e}");
+        }
     }
 
     /// The thread's session with its native thread loaded, as a turn start prepares it, and the
@@ -809,14 +897,15 @@ struct CallHold(Arc<LiveThread>);
 
 impl CallHold {
     fn new(live: Arc<LiveThread>) -> Self {
-        lock(&live.state).voice = true;
+        lock(&live.state).voice += 1;
         Self(live)
     }
 }
 
 impl Drop for CallHold {
     fn drop(&mut self) {
-        lock(&self.0.state).voice = false;
+        let mut state = lock(&self.0.state);
+        state.voice = state.voice.saturating_sub(1);
     }
 }
 

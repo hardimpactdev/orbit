@@ -179,8 +179,17 @@ Conn's own, not upstream's. Checked against the schema Codex 0.180.0 prints
 - **Handoffs:** `turn/started` comes with no `turn/start` of ours. `turnInputAccepted`
   (`turn_id`, `source_event_ids`; its `input` wraps the words in instructions) links the segments to
   the turn. Item ids start again in each realtime session, so they match within one only.
-- **Failures:** a voice turn's `error`, a failed `turn/completed` and the exit of an app-server that
-  carried a call keep their code, HTTP status and retry count. Texts and stderr are left out.
+- **Accepted work:** a `turnInputAccepted` whose `turn/started` has not come is work, also after
+  `closed`. The session stays for it, at most 30 seconds, and at least one second after every call
+  for the last segments. A Stop interrupts the turn when it starts after all.
+- **Failures:** one filter (`Mapper::without_provider_text`) rewrites every frame of a voice turn,
+  its goal continuations and its subagents before anything reads it. An `error` and a failed
+  `turn/completed` keep a known `codexErrorInfo` code (others become `other`), the HTTP status and
+  the retry count. An item's `error` and the message of a failed subagent get a fixed text. The exit
+  of an app-server that carried a call is reported without stderr.
+- **Loads given up:** a `thread/start` that a call no longer waits for stays known until its answer,
+  whose thread is unloaded, or until the process ends. With 32 of them and running calls together,
+  a new call is refused as busy. The shared process and its other sessions go on.
 - **Hang-up:** Codex saves the words no turn took (`sessionInputSaved`, `reason: "sessionEnd"`) for
   the thread's next turn by itself. Conn sends nothing for it.
 

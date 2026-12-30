@@ -13,13 +13,18 @@
 //! `turnInputAccepted` names the segments a turn answers, by item id within its own realtime
 //! session. Their messages then join its run; all other speech has none, whatever runs.
 //!
-//! What Codex says about a failed voice turn can quote the signaling. Only its classification
-//! passes ([`shown_error`]).
+//! What Codex says about a failed voice turn can quote the signaling. One filter takes it out of
+//! every frame of such a turn before anything reads it ([`Mapper::without_provider_text`]).
+//!
+//! An accepted input is work, also while its turn has not started and after the call ended
+//! ([`Mapper::voice_work_waits`]).
 
-use std::{borrow::Cow, collections::VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use conn_provider::voice::VOICE_DELIVERY;
 use serde_json::{Value, json};
+
+use crate::client::named_children;
 
 use super::{
     AbandonedStart, DRIVER, Env, Inbound, Mapper, Out, TurnInput, failure_json, ids, ms_time,
@@ -40,6 +45,7 @@ const MAX_SPOKEN_BYTES: usize = 1024 * 1024;
 const NOTICE: &str = "Voice request";
 /// What a voice turn's failure says instead of the provider's words.
 const FAILED: &str = "Codex could not finish the voice request.";
+const TOOL_FAILED: &str = "The tool call failed.";
 pub(super) const LOST: &str = "Codex stopped before it finished the voice request.";
 const OVERFLOW: &str =
     "Codex reported more of this voice request than Conn could hold before its run started.";
@@ -50,13 +56,22 @@ pub(super) struct Voice {
     native: Option<String>,
     /// A call is being set up, runs or is being torn down.
     live: bool,
-    /// Turn id and the keys ([`speech_key`]) of the source segments of each
-    /// `turnInputAccepted`, oldest first.
-    accepted: VecDeque<(String, Vec<String>)>,
+    /// Each `turnInputAccepted`, oldest first.
+    accepted: VecDeque<Accepted>,
+    /// Accepted turns that Stop cancelled before they started.
+    cancelled: VecDeque<String>,
     /// Voice turns that got a run: native turn id, run id.
     runs: VecDeque<(String, String)>,
     spoken: VecDeque<Spoken>,
     parked: VecDeque<Parked>,
+}
+
+struct Accepted {
+    turn: String,
+    /// The keys ([`speech_key`]) of its source segments.
+    sources: Vec<String>,
+    /// Its turn has not started.
+    waits: bool,
 }
 
 /// A segment already shown, kept so a later `turnInputAccepted` can link it to a run.
@@ -75,6 +90,8 @@ struct Parked {
     turn: String,
     started_at: String,
     frames: Vec<Inbound>,
+    /// Subagents its frames name. Their frames wait with it.
+    children: HashSet<String>,
     bytes: usize,
     overflow: bool,
     /// `turn/completed` came.
@@ -95,14 +112,18 @@ impl Voice {
     fn run_for(&self, key: &str) -> Option<String> {
         self.accepted
             .iter()
-            .filter(|(_, sources)| sources.iter().any(|s| s == key))
-            .find_map(|(turn, _)| self.run_of(turn))
+            .filter(|a| a.sources.iter().any(|s| s == key))
+            .find_map(|a| self.run_of(&a.turn))
             .map(str::to_owned)
     }
 
     #[cfg(test)]
     pub(super) fn sizes(&self) -> usize {
-        self.accepted.len() + self.runs.len() + self.spoken.len() + self.parked.len()
+        self.accepted.len()
+            + self.cancelled.len()
+            + self.runs.len()
+            + self.spoken.len()
+            + self.parked.len()
     }
 }
 
@@ -114,33 +135,76 @@ fn speech_key(thread: &str, session: &str, item: &str) -> String {
     )
 }
 
-/// A Codex error as a turn may show it: unchanged, or for a voice turn only what classifies it,
-/// which is Codex's own code, its HTTP status, the retry count and the account codes Conn knows.
-pub(super) fn shown_error(voice: bool, error: &Value) -> Cow<'_, Value> {
-    if !voice || error.is_null() {
-        return Cow::Borrowed(error);
-    }
+/// Codex 0.180.0's error codes (`CodexErrorInfo`). A code Conn does not know is only text.
+const ERROR_CODES: &[&str] = &[
+    "contextWindowExceeded",
+    "sessionBudgetExceeded",
+    "usageLimitExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "gatewaySpendLimitExceeded",
+    "rateLimitExceeded",
+    "flexUnavailable",
+    "serverOverloaded",
+    "modelNotFound",
+    "policyCapacityUnavailable",
+    "cyberPolicy",
+    "bioPolicy",
+    "misalignmentPolicyViolation",
+    "tooManyDenials",
+    "internalServerError",
+    "unauthorized",
+    "badRequest",
+    "threadRollbackFailed",
+    "sandboxError",
+    "inferenceHookDenied",
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+    "activeTurnNotSteerable",
+];
+/// More attempts than any client makes: a larger pair of numbers is part of a text.
+const MAX_ATTEMPTS: i64 = 100;
+
+fn known_code(code: &str) -> &'static str {
+    ERROR_CODES
+        .iter()
+        .find(|known| **known == code)
+        .copied()
+        .unwrap_or("other")
+}
+
+/// What classifies a Codex error, in the same shape and in Conn's own words: a known code, its
+/// HTTP status, the retry count and the account codes Conn knows.
+fn classified(error: &Value) -> Value {
     let texts = ["additionalDetails", "message"].map(|key| error[key].as_str().unwrap_or(""));
-    let known = texts
+    let account = texts
         .iter()
         .map(|text| failure_json("", text, None, None))
         .find_map(|known| known["code"].as_str().map(str::to_owned));
-    let message = known.unwrap_or_else(|| match retries::progress(texts[1]) {
-        Some((attempt, max)) => format!("{FAILED} Attempt {attempt}/{max}."),
-        None => FAILED.to_owned(),
-    });
-    let plain = |code: &str| code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric());
+    let attempts =
+        retries::progress(texts[1]).filter(|(attempt, max)| attempt <= max && *max <= MAX_ATTEMPTS);
+    let message = match (account, attempts) {
+        (Some(account), _) => account,
+        (None, Some((attempt, max))) => format!("{FAILED} Attempt {attempt}/{max}."),
+        (None, None) => FAILED.to_owned(),
+    };
     let info = match &error["codexErrorInfo"] {
-        Value::String(code) if plain(code) => json!(code),
+        Value::String(code) => json!(known_code(code)),
         Value::Object(info) => match info.iter().next() {
-            Some((code, detail)) if plain(code) => {
-                json!({code: {"httpStatusCode": detail["httpStatusCode"].as_u64()}})
+            Some((code, detail)) => {
+                let status = detail["httpStatusCode"]
+                    .as_u64()
+                    .filter(|status| (100..600).contains(status));
+                json!({known_code(code): {"httpStatusCode": status}})
             }
-            _ => Value::Null,
+            None => Value::Null,
         },
         _ => Value::Null,
     };
-    Cow::Owned(json!({"message": message, "codexErrorInfo": info}))
+    json!({"message": message, "codexErrorInfo": info})
 }
 
 fn keep<T>(list: &mut VecDeque<T>, entry: T, max: usize) {
@@ -177,16 +241,86 @@ impl<E: Env> Mapper<E> {
         self.voice.live = false;
     }
 
-    /// Whether the running turn behind a provider turn id came from a voice call.
-    pub fn is_voice_turn(&self, provider_turn_id: &str) -> bool {
-        self.native_turn(provider_turn_id)
-            .and_then(|native| self.turns.get(&native))
-            .is_some_and(|turn| turn.voice)
+    /// Whether a turn, by its native or provider id, came from a voice call: running, ended, or
+    /// kept for its commands.
+    pub fn is_voice_turn(&self, id: &str) -> bool {
+        let named = |turn: &super::Turn| turn.native_turn_id == id || turn.provider_turn_id == id;
+        self.turns
+            .values()
+            .chain(self.settled.iter().map(|settled| &settled.turn))
+            .any(|turn| turn.voice && (named(turn) || turn.continues.iter().any(|c| c == id)))
+            || self
+                .voice
+                .runs
+                .iter()
+                .any(|(turn, _)| turn == id || ids::provider_turn_id(DRIVER, turn) == id)
     }
 
-    /// Whether a voice turn still waits for its run, or an earlier one is being stopped.
+    /// Whether a voice turn still waits for its run.
     pub fn voice_turn_waits(&self) -> bool {
         !self.voice.parked.is_empty()
+    }
+
+    /// Whether Codex accepted words of a call and has not started on them.
+    pub fn voice_work_waits(&self) -> bool {
+        self.voice.accepted.iter().any(|a| a.waits)
+    }
+
+    /// Nothing waits for accepted words any more. A turn that comes after all still shows.
+    pub fn forget_voice_work(&mut self) {
+        for accepted in &mut self.voice.accepted {
+            accepted.waits = false;
+        }
+    }
+
+    /// Stop: the turns Codex still starts for accepted words are stopped and show nothing.
+    pub fn cancel_voice_work(&mut self) {
+        for accepted in self.voice.accepted.iter_mut().filter(|a| a.waits) {
+            accepted.waits = false;
+            keep(
+                &mut self.voice.cancelled,
+                accepted.turn.clone(),
+                MAX_ACCEPTED,
+            );
+        }
+    }
+
+    /// The frame with Codex's own words about a failure replaced, when it is of a voice turn or
+    /// of a subagent at work for one. Every reader comes after this.
+    pub(super) fn without_provider_text(&self, mut inbound: Inbound) -> Inbound {
+        let Inbound::Notification { params, .. } = &mut inbound else {
+            return inbound;
+        };
+        let turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if !turn
+            .and_then(|turn| self.turns.get(turn))
+            .is_some_and(|turn| turn.voice)
+        {
+            return inbound;
+        }
+        for path in ["/error", "/turn/error"] {
+            if let Some(error) = params.pointer_mut(path).filter(|e| !e.is_null()) {
+                *error = classified(error);
+            }
+        }
+        // Codex's own failure to make the call. What the tool answered is its `result`.
+        if let Some(error) = params.pointer_mut("/item/error").filter(|e| !e.is_null()) {
+            *error = json!({"message": TOOL_FAILED});
+        }
+        if let Some(states) = params
+            .pointer_mut("/item/agentsStates")
+            .and_then(Value::as_object_mut)
+        {
+            for state in states.values_mut() {
+                let answered = matches!(state["status"].as_str(), Some("running" | "completed"));
+                if !answered && state["message"].is_string() {
+                    state["message"] = Value::Null;
+                }
+            }
+        }
+        inbound
     }
 
     /// Handles the frames of a call and of its parked turns. False: the frame is ordinary.
@@ -205,7 +339,19 @@ impl<E: Env> Mapper<E> {
             return true;
         }
         if self.voice.native.as_deref() != Some(thread) {
-            return false;
+            // A subagent of a waiting turn waits with it: nobody knows it before the turn shows.
+            let parent = self
+                .voice
+                .parked
+                .iter()
+                .position(|p| p.children.contains(thread));
+            return match parent {
+                Some(at) => {
+                    self.park_child_frame(at, method, params, inbound, out);
+                    true
+                }
+                None => false,
+            };
         }
         let Some(turn) = params["turnId"]
             .as_str()
@@ -224,7 +370,16 @@ impl<E: Env> Mapper<E> {
             // Repeated after the turn ended: never a new turn.
             return self.voice.run_of(turn).is_some();
         }
-        let accepted = self.voice.accepted.iter().any(|(t, _)| t == turn);
+        if let Some(at) = self.voice.cancelled.iter().position(|t| t == turn) {
+            self.voice.cancelled.remove(at);
+            self.stop_unseen_turn(thread, turn, out);
+            return true;
+        }
+        let mut accepted = false;
+        for entry in self.voice.accepted.iter_mut().filter(|a| a.turn == turn) {
+            entry.waits = false;
+            accepted = true;
+        }
         // A held goal run continues with the next turn, whoever's words start it.
         let ours = accepted || (self.voice.live && !self.pending_turns.contains_key(thread));
         if !ours || self.goal_run_held(thread) {
@@ -260,6 +415,7 @@ impl<E: Env> Mapper<E> {
             turn,
             started_at,
             frames: Vec::new(),
+            children: HashSet::new(),
             bytes: 0,
             overflow: false,
             ended: false,
@@ -285,18 +441,54 @@ impl<E: Env> Mapper<E> {
             return;
         }
         parked.ended = method == "turn/completed";
-        if parked.overflow && !parked.ended {
-            return;
+        let ends = parked.ended;
+        self.hold_frame(at, ends, params, frame, out);
+    }
+
+    /// A subagent may work on after the waiting turn ended.
+    fn park_child_frame(
+        &mut self,
+        at: usize,
+        method: &str,
+        params: &Value,
+        frame: &Inbound,
+        out: &mut Vec<Out>,
+    ) {
+        if !is_delta(method) {
+            self.hold_frame(at, method == "turn/completed", params, frame, out);
         }
+    }
+
+    /// `ends`: the end of a turn is held whatever the bounds, one per turn.
+    fn hold_frame(
+        &mut self,
+        at: usize,
+        ends: bool,
+        params: &Value,
+        frame: &Inbound,
+        out: &mut Vec<Out>,
+    ) {
+        let native = self.voice.native.clone().unwrap_or_default();
+        let Some(parked) = self.voice.parked.get_mut(at) else {
+            return;
+        };
         let bytes = parked.bytes + weight(params);
-        if !parked.ended && (parked.frames.len() >= MAX_PARKED_FRAMES || bytes > MAX_PARKED_BYTES) {
-            parked.overflow = true;
-            out.push(Out::InterruptAbandoned {
-                thread: params["threadId"].as_str().unwrap_or_default().to_owned(),
-                turn: parked.turn.clone(),
-            });
-            return;
+        let full = parked.frames.len() >= MAX_PARKED_FRAMES || bytes > MAX_PARKED_BYTES;
+        if parked.overflow || full {
+            if !parked.overflow {
+                parked.overflow = true;
+                if !parked.ended {
+                    out.push(Out::InterruptAbandoned {
+                        thread: native,
+                        turn: parked.turn.clone(),
+                    });
+                }
+            }
+            if !ends || parked.frames.len() >= 2 * MAX_PARKED_FRAMES {
+                return;
+            }
         }
+        parked.children.extend(named_children(params));
         parked.bytes = bytes;
         parked.frames.push(frame.clone());
     }
@@ -342,21 +534,27 @@ impl<E: Env> Mapper<E> {
             if parked.ended || parked.gone.is_some() {
                 continue;
             }
-            // The next start waits for its end, as for a start that Stop abandoned.
-            self.abandoned_seq = self.abandoned_seq.wrapping_add(1);
-            self.abandoned = Some(AbandonedStart {
-                id: self.abandoned_seq,
-                native_thread_id: native.clone(),
-                native_turn_id: Some(parked.turn.clone()),
-            });
-            self.stop_abandoned_turn(&native, &parked.turn, &mut out);
+            self.stop_unseen_turn(&native, &parked.turn, &mut out);
         }
         out
+    }
+
+    /// Stops a turn no run shows. The next start waits for its end, as for a start that Stop
+    /// abandoned.
+    fn stop_unseen_turn(&mut self, native: &str, turn: &str, out: &mut Vec<Out>) {
+        self.abandoned_seq = self.abandoned_seq.wrapping_add(1);
+        self.abandoned = Some(AbandonedStart {
+            id: self.abandoned_seq,
+            native_thread_id: native.to_owned(),
+            native_turn_id: Some(turn.to_owned()),
+        });
+        self.stop_abandoned_turn(native, turn, out);
     }
 
     /// The app-server or the session is gone: a parked turn ends once its run shows it.
     pub(super) fn lose_voice_turns(&mut self, expected: bool, detail: &str) {
         self.voice.live = false;
+        self.forget_voice_work();
         for parked in self.voice.parked.iter_mut().filter(|p| !p.ended) {
             parked
                 .gone
@@ -394,9 +592,18 @@ impl<E: Env> Mapper<E> {
                     .filter_map(|id| Some(speech_key(thread, session, id.as_str()?)))
                     .take(MAX_SPOKEN)
                     .collect();
+                let started = self.turns.contains_key(turn)
+                    || self.ended.iter().any(|t| t == turn)
+                    || self.voice.run_of(turn).is_some()
+                    || self.voice.cancelled.iter().any(|t| t == turn)
+                    || self.voice.parked.iter().any(|p| p.turn == turn);
                 keep(
                     &mut self.voice.accepted,
-                    (turn.to_owned(), sources),
+                    Accepted {
+                        turn: turn.to_owned(),
+                        sources,
+                        waits: !started,
+                    },
                     MAX_ACCEPTED,
                 );
                 // Accepted into a turn that already has its run (`mode: steer`).

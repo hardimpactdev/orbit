@@ -33,7 +33,7 @@ The device gets no key.
    | --- | --- |
    | `{"type":"accepted","callId":"voice-call:…"}` | The thread is held for this call. Always first. |
    | `{"type":"answer","callId":"…","answerSdp":"v=0…"}` | Set it as the remote description. At most once. |
-   | `{"type":"ended","callId":"…","reason":"…"}` | Always last. The thread is free again. |
+   | `{"type":"ended","callId":"…","reason":"…"}` | Always last. The call no longer holds the thread. |
 
 4. Hang up with `orchestration.stopVoiceCall`, which works from `accepted` on:
 
@@ -77,7 +77,7 @@ A refused start fails the stream before `accepted`. The thread is unchanged.
 
 | `reason` | When |
 | --- | --- |
-| `busy` | A turn or an active goal runs, the thread is a subagent at work, its last session is still closing, or it is in a call. The only retryable one. |
+| `busy` | A turn or an active goal runs, the thread is a subagent at work, its last session is still closing, it is in a call, or a finished call [left work](#after-a-hang-up). Also when Codex leaves too many new calls unanswered. The only retryable one. |
 | `unsupported` | The thread is not Codex's, or is a task review. |
 | `unavailable` | The thread is archived, its provider is off, or its conversation has to be rebuilt by a text message first (after a provider switch or a fork). |
 | `not_found` | No such thread. |
@@ -110,12 +110,23 @@ answers with the defect `ConnServerNotSupported`.
   of the same item.
 - **Work the voice starts** is an ordinary run with its tools, approvals and results. It opens
   with a `notification` item whose `source.kind` is `voice`. A hang-up does not stop it. Stop does.
-  When it fails, its error has a status and a class but not the provider's words.
+  When it fails, its error has a status and a class but not the provider's words. The same goes
+  for a tool call that Codex could not make. What a tool itself answers is shown.
 - **A settled thread** stays settled, and the call stays open from request to request. Settling the
   thread during a call ends the call.
 
 The next text message continues the same Codex conversation, spoken words included. A hang-up
 makes no model call.
+
+### After a hang-up
+
+Codex may have accepted a spoken request and not started on it when the call ends. That request
+is kept. Its run appears after `ended`, once, also on a settled thread. Until then, for at most
+30 seconds:
+
+- a text message is taken and queued behind it;
+- a new call, a rollback, a merge back and a change of provider or mode are refused as busy;
+- Stop cancels the request.
 
 ## What the call knows
 

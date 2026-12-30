@@ -90,7 +90,8 @@ fn delivery(
     }
     let Some(active) = active else {
         // What nobody typed waits for the end of a voice call; what a person typed was refused.
-        let delivery = if tx.voice_call(&c.thread_id) {
+        // Everything waits for a turn that a finished call still owes.
+        let delivery = if tx.voice_call(&c.thread_id) || tx.voice_work(&c.thread_id) {
             Delivery::Queue {
                 first: c.steer_follow_up_of_run_id.is_some(),
             }

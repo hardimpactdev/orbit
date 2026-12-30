@@ -114,8 +114,9 @@ struct LiveState {
     /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
-    /// A voice call runs on the session, for as long as it takes.
-    voice: bool,
+    /// Voice calls that run on the session or still leave something behind, for as long as it
+    /// takes.
+    voice: usize,
 }
 
 /// At most this many provider turns are tracked as having background work; a provider that
@@ -233,7 +234,7 @@ impl LiveThread {
         let elapsed = |since: u64| Duration::from_millis(now.saturating_sub(since));
         let state = lock(&self.state);
         let has_sign_in = state.mcp_sign_ins.values().any(|(_, until)| *until > now);
-        let active = state.active.is_some() || state.voice;
+        let active = state.active.is_some() || state.voice > 0;
         drop(state);
         if active || has_sign_in || elapsed(*lock(&self.last_used)) < idle {
             return false;
@@ -264,7 +265,7 @@ impl LiveThread {
     pub(crate) fn is_busy(&self) -> bool {
         let state = lock(&self.state);
         state.active.is_some()
-            || state.voice
+            || state.voice > 0
             || !state.background_turns.is_empty()
             || !state.mcp_sign_ins.is_empty()
             || self.session.has_pending_background_work()
@@ -1655,7 +1656,7 @@ impl Inner {
                 }
                 // A voice call has its native thread loaded, and may run a turn on it.
                 if lock(&live.loaded_key).as_deref() == Some(key.as_str())
-                    || lock(&live.state).voice
+                    || lock(&live.state).voice > 0
                 {
                     stored
                 } else {

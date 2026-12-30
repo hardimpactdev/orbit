@@ -3127,8 +3127,9 @@ impl Session for CodexSession {
                     Some(native) => state.mapper.cancel_goal_wait(&native),
                     None => Vec::new(),
                 };
-                // Its run waited for a turn that already runs in Codex.
+                // Its run waited for a turn that already runs in Codex, or that Codex accepted.
                 outs.extend(state.mapper.drop_voice_turns());
+                state.mapper.cancel_voice_work();
                 outs
             };
             self.inner.abandon.notify_waiters();
@@ -3142,6 +3143,14 @@ impl Session for CodexSession {
     ) -> BoxFuture<'_, Result<conn_provider::voice::VoiceCall, conn_provider::voice::VoiceRefusal>>
     {
         Box::pin(std::future::ready(self.start_voice(input)))
+    }
+
+    fn voice_work_waits(&self) -> bool {
+        self.inner.lock().mapper.voice_work_waits()
+    }
+
+    fn settle_voice_work(&self, linger: Duration, within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(voice::settle_work(&self.inner, linger, within))
     }
 
     fn set_goal_stop_check(&self, check: conn_provider::GoalStopCheck) {
@@ -3407,6 +3416,12 @@ impl Session for CodexSession {
                             "stop_background_work",
                             "Codex did not confirm termination",
                         )),
+                        Err(CallError::Rpc(_)) if self.inner.lock().mapper.is_voice_turn(&turn) => {
+                            Err(failed(
+                                "stop_background_work",
+                                "Codex did not take the stop.",
+                            ))
+                        }
                         Err(e) => Err(call_failed("stop_background_work")(e)),
                     }
                 };

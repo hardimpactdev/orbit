@@ -165,11 +165,21 @@ pub(crate) fn stop_thread_work(
         Some(run) => stop_run(tx, thread_id, run, reason, mark)?,
         None => vec![],
     };
+    // Words a finished voice call left with the provider have no run to stop yet.
+    let voice = tx.voice_work(thread_id).then(|| Effect::AbandonStart {
+        thread_id: thread_id.to_owned(),
+        run_id: String::new(),
+    });
     let background = settled.map(|run_id| Effect::StopBackgroundWork {
         thread_id: thread_id.to_owned(),
         run_id,
     });
-    Ok(children.into_iter().chain(own).chain(background).collect())
+    Ok(children
+        .into_iter()
+        .chain(own)
+        .chain(voice)
+        .chain(background)
+        .collect())
 }
 
 /// Stop for one active run (`dispatchRunInterrupt`). Before the provider accepted the run's

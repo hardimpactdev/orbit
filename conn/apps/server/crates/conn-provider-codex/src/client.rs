@@ -61,7 +61,7 @@ const UNROUTED_KEPT: usize = 32;
 
 /// The child threads a frame names (`withCodexReplayChildMetadata` reads the same fields): a
 /// `subAgentActivity` item's agent thread, a `collabAgentToolCall` item's receivers.
-fn named_children(params: &Value) -> Vec<String> {
+pub(crate) fn named_children(params: &Value) -> Vec<String> {
     let item = &params["item"];
     match item["type"].as_str() {
         Some("subAgentActivity") => item["agentThreadId"]
@@ -176,7 +176,9 @@ struct State {
     pending: HashMap<(u64, u64), oneshot::Sender<Result<Value, RpcError>>>,
     // A successful resume transfers the route before the reader processes the next line.
     resumes: HashMap<(u64, u64), (String, mpsc::Sender<SessionMsg>)>,
-    /// `thread/start` requests whose caller gave up. A thread one still makes is unloaded.
+    /// `thread/start` requests whose caller gave up. A thread one still makes is unloaded. Only
+    /// voice calls give a load up, and the engine admits none past its bound
+    /// (`Provider::abandoned_loads`).
     abandoned_starts: HashSet<(u64, u64)>,
     /// The process that carried a voice call. Its last words on stderr may quote the signaling.
     voice_generation: Option<u64>,
@@ -655,6 +657,10 @@ impl AppServer {
         (id, rx)
     }
 
+    pub(crate) fn abandoned_starts(&self) -> usize {
+        self.lock().abandoned_starts.len()
+    }
+
     /// The process of `generation` carries a voice call from now on.
     pub(crate) fn carries_voice(&self, generation: u64) {
         self.lock().voice_generation = Some(generation);
@@ -684,11 +690,11 @@ impl AppServer {
         let until = deadline(method);
         // A caller that gives up (a Stop abandons a start) takes its pending slot with it; a
         // late answer then finds none and is dropped.
-        let _slot = PendingSlot {
+        let mut slot = PendingSlot {
             server: self,
             generation,
             id,
-            makes_thread: method == "thread/start",
+            makes_thread: false,
         };
         self.write_until(
             generation,
@@ -697,6 +703,7 @@ impl AppServer {
             critical_request(method),
         )
         .await?;
+        slot.makes_thread = method == "thread/start";
         match tokio::time::timeout_at(until, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(e))) => Err(CallError::Rpc(e)),
@@ -1223,6 +1230,7 @@ struct PendingSlot<'a> {
     server: &'a AppServer,
     generation: u64,
     id: u64,
+    /// A `thread/start` that went out: it may be answered also when nobody waits.
     makes_thread: bool,
 }
 

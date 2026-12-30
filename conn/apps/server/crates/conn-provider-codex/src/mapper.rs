@@ -193,7 +193,7 @@ struct Turn {
     runtime_mode: String,
     has_policy_override: bool,
     /// A voice call started it, or a turn it continues or belongs to: what the provider says
-    /// about its failure can quote the signaling ([`voice::safe_error`]).
+    /// about its failure can quote the signaling ([`Mapper::without_provider_text`]).
     voice: bool,
     /// The child native thread when this is a subagent's turn (a key of `subagents`).
     subagent: Option<String>,
@@ -1122,6 +1122,7 @@ impl<E: Env> Mapper<E> {
         if self.abandoned_frame(&inbound, &mut out) || self.voice_frame(&inbound, &mut out) {
             return out;
         }
+        let inbound = self.without_provider_text(inbound);
         match inbound {
             Inbound::Notification { method, params } => {
                 // Thread-level frames do not adopt: a resumed thread reports the previous
@@ -2027,6 +2028,12 @@ impl<E: Env> Mapper<E> {
             return;
         };
         for (name, message, sign_in) in failures {
+            // It may have come before the turn, so no frame of the turn carried it.
+            let message = if turn.voice {
+                format!("MCP server {name} failed to start.")
+            } else {
+                message
+            };
             let item = format!("mcp-startup-failed:{}:{name}", turn.provider_turn_id);
             let now = self.env.now();
             let (ordinal, started_at) = turn.position(&item, now);
@@ -2196,8 +2203,7 @@ impl<E: Env> Mapper<E> {
         let Some(turn) = self.turns.get_mut(turn_id) else {
             return;
         };
-        let error = voice::shown_error(turn.voice, &p["error"]);
-        let error = error.as_ref();
+        let error = &p["error"];
         if p["willRetry"] == true {
             let at = self.env.now();
             self.retries
@@ -2315,9 +2321,7 @@ impl<E: Env> Mapper<E> {
             status = "interrupted";
         }
         let completed_at = codex_time(&mut self.env, &p["turn"]["completedAt"]);
-        let voice = self.turns.get(&native).is_some_and(|turn| turn.voice);
-        let error = voice::shown_error(voice, &p["turn"]["error"]);
-        let error = error.as_ref();
+        let error = &p["turn"]["error"];
         let message = error["message"].as_str();
         let info = (!error["codexErrorInfo"].is_null()).then(|| error["codexErrorInfo"].clone());
         let fails_with = (status != "failed")

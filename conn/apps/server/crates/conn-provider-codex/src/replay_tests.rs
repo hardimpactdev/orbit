@@ -3127,3 +3127,109 @@ fn realtime_handoff_once_failure_keeps_only_its_class() {
             .contains("synthetic-diagnostic")
     );
 }
+
+/// Whatever field of a voice turn's frames Codex puts its words in, they stop at the mapper:
+/// codes, counters, tool and MCP errors, and what it says of a failed subagent.
+#[test]
+fn realtime_handoff_once_failure_lets_no_field_through() {
+    let quoted = "synthetic0quoted0password";
+    for parked in [true, false] {
+        let (mut mapper, input) = calling();
+        let error = |info: Value| {
+            json!({"message": "a=rtpmap:111 opus/48000/2 synthetic-line",
+            "additionalDetails": "synthetic-line", "codexErrorInfo": info,
+            "misalignment": {"explanation": "synthetic-line"}})
+        };
+        let tool = json!({"item": {"type": "mcpToolCall", "id": "t", "server": "orbit",
+            "tool": "project-show", "arguments": {}, "status": "failed", "result": null,
+            "error": {"message": "synthetic-line"}}});
+        let collab = |method: &str, states: Value| {
+            on(
+                "v1",
+                method,
+                json!({"item": {
+            "type": "collabAgentToolCall", "id": "c", "tool": "spawnAgent", "status": "completed",
+            "senderThreadId": "th", "receiverThreadIds": ["child"], "prompt": "help",
+            "agentsStates": states}}),
+            )
+        };
+        let mut failed = turn_end("v1", "failed");
+        failed["params"]["turn"]["error"] = error(json!({quoted: {"httpStatusCode": 7777}}));
+        let frames = [
+            on("v1", "item/completed", tool),
+            collab("item/started", json!({})),
+            collab(
+                "item/completed",
+                json!({"child": {"status": "errored", "message": "synthetic-line"}}),
+            ),
+            on(
+                "v1",
+                "error",
+                json!({"willRetry": true, "error": error(json!(quoted))}),
+            ),
+            on(
+                "v1",
+                "error",
+                json!({"willRetry": false, "error": error(json!(quoted))}),
+            ),
+            failed,
+        ];
+        let mut shown = events(&feed(
+            &mut mapper,
+            &[
+                json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "th",
+                "name": "helper", "status": "failed", "error": "synthetic-line"}}),
+                turn_begin("v1"),
+            ],
+        ));
+        if parked {
+            shown.extend(events(&feed(&mut mapper, &frames)));
+        }
+        shown.extend(events(&mapper.adopt_voice_turn("th", &input).unwrap()));
+        if !parked {
+            shown.extend(events(&feed(&mut mapper, &frames)));
+        }
+        let all = json!(shown).to_string();
+        for needle in ["synthetic", "48000", "7777"] {
+            assert!(!all.contains(needle), "parked {parked}: {needle}: {all}");
+        }
+        assert_eq!(of_type(&shown, "turn.terminal")[0]["status"], "failed");
+        assert_eq!(rows(&shown, "dynamic_tool")[0]["status"], "failed");
+        assert!(all.contains("helper"), "the failed server is still named");
+    }
+}
+
+/// A subagent of a voice turn may finish before the turn has its run.
+#[test]
+fn realtime_handoff_once_keeps_a_waiting_turns_subagent() {
+    let (mut mapper, input) = calling();
+    let child = |method: &str, status: &str| {
+        json!({"method": method, "params": {"threadId": "child",
+        "turn": {"id": "c1", "status": status, "startedAt": 1, "completedAt": 2}}})
+    };
+    let before = events(&feed(
+        &mut mapper,
+        &[
+            turn_begin("v1"),
+            on(
+                "v1",
+                "item/started",
+                json!({"item": {"type": "subAgentActivity", "id": "a1",
+            "kind": "started", "agentThreadId": "child", "agentPath": "/root/helper"}}),
+            ),
+            child("turn/started", "inProgress"),
+            turn_end("v1", "completed"),
+            json!({"method": "item/completed", "params": {"threadId": "child", "turnId": "c1",
+            "item": {"type": "agentMessage", "id": "cm", "text": "done", "phase": "final_answer"}}}),
+            child("turn/completed", "completed"),
+        ],
+    ));
+    assert_eq!(of_type(&before, "continuation.requested").len(), 1);
+    let shown = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    let last = of_type(&shown, "subagent.updated").last().unwrap()["subagent"].clone();
+    assert_eq!(
+        (&last["status"], &last["result"]),
+        (&json!("completed"), &json!("done"))
+    );
+    assert!(mapper.open_child_threads().is_empty());
+}

@@ -10,9 +10,12 @@
 //! first unloads the native thread: its `thread/closed` comes after everything the old call can
 //! still say, so whatever comes later is the new call's.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use conn_provider::voice::{MAX_SEED_ITEMS, MAX_SEED_TOKENS};
@@ -134,6 +137,33 @@ pub(super) async fn close(inner: &Inner) {
     let _ = timeout(inner.voice_close_timeout * 3, ended).await;
 }
 
+/// See [`conn_provider::Session::settle_voice_work`].
+pub(super) async fn settle_work(inner: &Inner, linger: Duration, within: Duration) {
+    let lingers = Instant::now() + linger;
+    let gives_up = Instant::now() + within.max(linger);
+    loop {
+        let progressed = inner.progressed.notified();
+        tokio::pin!(progressed);
+        progressed.as_mut().enable();
+        let now = Instant::now();
+        let waits = {
+            let mut state = inner.lock();
+            if state.closed {
+                return;
+            }
+            if now >= gives_up {
+                state.mapper.forget_voice_work();
+            }
+            state.mapper.voice_work_waits()
+        };
+        if now >= lingers && !waits {
+            return;
+        }
+        let next = if waits { gives_up } else { lingers };
+        let _ = timeout_at(next, progressed).await;
+    }
+}
+
 impl CodexSession {
     pub(super) fn start_voice(&self, input: StartVoiceInput) -> Result<VoiceCall, VoiceRefusal> {
         let inner = &self.inner;
@@ -158,6 +188,7 @@ impl CodexSession {
             if state.voice.active()
                 || mapper.thread_busy(&native)
                 || mapper.voice_turn_waits()
+                || mapper.voice_work_waits()
                 || mapper.abandoned_start_open()
                 || state.orphan_turns.contains_key(&native)
                 || state.restart_loads.contains_key(&native)

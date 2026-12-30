@@ -36,6 +36,12 @@ pub const MAX_SEED_TOKENS: usize = 8_192;
 /// settings, the start and the negotiation. One clock for all of it.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// How long a finished call's session stays at least, for what the provider still commits.
+pub const LINGER: Duration = Duration::from_secs(1);
+
+/// How long an input the provider accepted may take to become a turn after the call ended.
+pub const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Codex's estimate of a text's tokens: four bytes each, rounded up.
 pub fn estimated_tokens(text: &str) -> usize {
     text.len().div_ceil(4)

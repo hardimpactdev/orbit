@@ -201,6 +201,10 @@ impl Provider for CodexProvider {
         })
     }
 
+    fn abandoned_loads(&self) -> usize {
+        self.server.abandoned_starts()
+    }
+
     fn open_session(
         &self,
         input: OpenSessionInput,
