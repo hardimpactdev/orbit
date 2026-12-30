@@ -292,6 +292,13 @@ impl ScriptedServer {
         input.clone_into(&mut self.script.input.lock().expect("input"));
     }
 
+    fn remembers(&self, text: &str) -> bool {
+        let history = self.history.lock().expect("history");
+        history
+            .as_ref()
+            .is_some_and(|history| history.contains(text))
+    }
+
     /// The shell prints `text` while nobody is connected.
     fn print_unseen(&self, text: &str) {
         let mut history = self.history.lock().expect("history");
@@ -1153,48 +1160,134 @@ fn a_lost_form_feed_takes_no_new_output(cx: &mut TestAppContext) {
     assert_eq!(server.count("terminal.clear"), 1);
 }
 
-/// The link goes for good between Clear and its form feed, and another connection takes over. It
-/// asks for the prompt with what is typed on it, unless the shell drew it already, and clears
-/// nothing again.
 #[gpui_kit::test]
 fn a_renewed_link_brings_the_prompt_back_once(cx: &mut TestAppContext) {
+    assert_the_prompt_comes_back_once(cx, true);
+}
+
+#[gpui_kit::test]
+fn a_link_that_returns_brings_the_prompt_back_once(cx: &mut TestAppContext) {
+    assert_the_prompt_comes_back_once(cx, false);
+}
+
+/// The link goes between Clear and its form feed. The same link, or a new one in its place
+/// (`renewed`), brings the prompt back with what is typed on it, once, whatever was printed
+/// meanwhile, and clears nothing again.
+fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
+    struct Case {
+        /// What stands before the prompt on its row.
+        beside: &'static str,
+        input: &'static str,
+        /// The form feed reached the shell, and only its answer was lost.
+        reached: bool,
+        /// Printed while the link is away.
+        unseen: &'static str,
+        expected: &'static [&'static str],
+    }
+    let prompt = |unseen, expected| Case {
+        beside: "",
+        input: "echo half",
+        reached: false,
+        unseen,
+        expected,
+    };
+    let cases = [
+        prompt("", &["agent$ echo half"]),
+        prompt(
+            "new-1\r\nnew-2\r\n",
+            &["new-1", "new-2", "agent$ echo half"],
+        ),
+        // A program in the background clears the screen itself. That is not the shell's answer.
+        prompt(
+            "new-1\r\n\x1b[H\x1b[2Jnew-2\r\n",
+            &["new-1", "new-2", "agent$ echo half"],
+        ),
+        prompt("\x1b[H\x1b[2J", &["agent$ echo half"]),
+        prompt(
+            "\x1b[2J\x1b[H$HOME is half\r\n",
+            &["$HOME is half", "agent$ echo half"],
+        ),
+        Case {
+            input: "",
+            ..prompt("\x1b[H\x1b[2J$HOME\r\n", &["$HOME", "agent$"])
+        },
+        // The shell did answer, alone or with more after it. Its prompt is there.
+        Case {
+            reached: true,
+            ..prompt("", &["agent$ echo half"])
+        },
+        Case {
+            reached: true,
+            ..prompt("\r\nnew-1\r\n", &["agent$ echo half", "new-1"])
+        },
+        Case {
+            reached: true,
+            beside: "unfinished old-",
+            ..prompt("", &["agent$ echo half"])
+        },
+        Case {
+            reached: true,
+            beside: "unfinished old-",
+            input: "",
+            ..prompt("", &["agent$"])
+        },
+    ];
     cx.executor().allow_parking();
     let once = std::sync::atomic::Ordering::SeqCst;
-    for reached_the_shell in [false, true] {
-        let case = format!("the form feed reached the shell: {reached_the_shell}");
+    for case in &cases {
+        let name = format!(
+            "renewed: {renewed}, reached: {}, {:?} beside {:?}, unseen {:?}",
+            case.reached, case.input, case.beside, case.unseen
+        );
         let mut server = ScriptedServer::start();
         let (window, panel) = panel_with_old_lines(cx, &server);
-        server.type_ahead("echo half");
-        server.tell(Control::Output("echo half".to_owned()));
+        server.type_ahead(case.input);
+        let row = format!("{}{PROMPT}{}", case.beside, case.input);
+        server.tell(Control::Output(format!("\r\n{}{PROMPT}", case.beside)));
+        type_into(cx, &panel, case.input);
+        server.tell(Control::Output(case.input.to_owned()));
         wait_until(cx, "typing", |cx| {
-            terminal_lines(cx, &panel).last().map(String::as_str) == Some("agent$ echo half")
+            terminal_lines(cx, &panel).last().map(String::as_str) == Some(row.trim_end())
         });
-        if reached_the_shell {
+        let typed = usize::from(!case.input.is_empty());
+        wait_until(cx, "the keys", |_| server.count("terminal.write") == typed);
+        if case.reached {
             server.script.drops_form_feed_answer.store(true, once);
         } else {
             server.script.drops_form_feed.store(true, once);
         }
         press_clear(cx, window);
-        wait_until(cx, "the form feed", |_| server.count("terminal.write") == 1);
-        // The link stays away.
-        RT.block_on(server.connection.pause())
-            .expect("the connection stops");
-        let mut expected = vec!["agent$ echo half"];
-        if !reached_the_shell {
-            server.print_unseen("new-1\r\nnew-2\r\n");
-            expected = vec!["new-1", "new-2", "agent$ echo half"];
-        }
-        wait_until(cx, "the drop", |cx| reconnecting(cx, &panel));
-        assert_eq!(server.count("terminal.write"), 1, "{case}");
-
-        let (connection, _events) = server.connect_again();
-        let thread = target(Some("studio"), "thread-a", "/srv/a", true);
-        show(cx, &panel, thread, Some(connection));
-        wait_until(cx, "the prompt", |cx| {
-            let lines = terminal_lines(cx, &panel);
-            assert_eq!(cleared_lines(&lines), Vec::<String>::new(), "{case}");
-            lines == expected
+        wait_until(cx, "the form feed", |_| {
+            server.count("terminal.write") == typed + 1
         });
+        if renewed {
+            // The old link stays away for good.
+            RT.block_on(server.connection.pause())
+                .expect("the connection stops");
+        }
+        while case.reached && !server.remembers("\x1b[2J") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.print_unseen(case.unseen);
+        let mut _events = None;
+        if renewed {
+            wait_until(cx, "the drop", |cx| reconnecting(cx, &panel));
+            let (connection, events) = server.connect_again();
+            _events = Some(events);
+            let thread = target(Some("studio"), "thread-a", "/srv/a", true);
+            show(cx, &panel, thread, Some(connection));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            seen = terminal_lines(cx, &panel);
+            if seen == case.expected && server.count("terminal.attach") == 2 {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen, case.expected, "{name}");
         // Nothing follows, and a replay shows the same.
         for replay in [false, true] {
             if replay {
@@ -1207,16 +1300,16 @@ fn a_renewed_link_brings_the_prompt_back_once(cx: &mut TestAppContext) {
             for height in [200.0, 700.0, 400.0] {
                 cx.simulate_window_resize(window, size(px(640.0), px(height)));
                 render_frames(cx, window);
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(15));
                 cx.run_until_parked();
                 let lines = terminal_lines(cx, &panel);
-                assert_eq!(lines, expected, "{case}, replay: {replay}, {height}px");
+                assert_eq!(lines, case.expected, "{name}, replay: {replay}, {height}px");
             }
         }
-        let writes = if reached_the_shell { 1 } else { 2 };
-        assert_eq!(server.count("terminal.write"), writes, "{case}");
-        assert_eq!(server.count("terminal.clear"), 1, "{case}");
-        assert_eq!(server.count("terminal.close"), 0, "{case}");
+        let feeds = if case.reached { 1 } else { 2 };
+        assert_eq!(server.count("terminal.write"), typed + feeds, "{name}");
+        assert_eq!(server.count("terminal.clear"), 1, "{name}");
+        assert_eq!(server.count("terminal.close"), 0, "{name}");
     }
 }
 

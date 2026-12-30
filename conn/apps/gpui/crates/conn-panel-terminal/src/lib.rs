@@ -301,8 +301,8 @@ struct RemoteLink {
 }
 
 impl RemoteLink {
-    fn clear(&self, shared: &SharedState, row: String) {
-        shared.owed().ask(row);
+    fn clear(&self, shared: &SharedState, kept: KeptRow) {
+        shared.owed().ask(kept);
         let _ = self.ops.send(RemoteOp::Clear);
     }
 }
@@ -905,10 +905,10 @@ impl TerminalPanel {
         };
         let mut term = session.term.lock();
         clear_screen(&mut term, &session.shared);
-        let row = kept_row(&term);
+        let kept = kept_row(&term, &session.shared);
         drop(term);
         if let Some(link) = &session.remote {
-            link.clear(&session.shared, row);
+            link.clear(&session.shared, kept);
         } else {
             self.write_bytes(FORM_FEED.as_bytes().to_vec());
         }
@@ -1012,12 +1012,15 @@ impl TerminalPanel {
         let state = Arc::new(RemoteState::new(session.size));
         // A restart deletes the history itself. This comes before the reader hears a snapshot.
         match owed.filter(|_| !fresh) {
-            Some(Owed::Clear { row }) => {
-                session.shared.owed().ask(row);
+            Some(Owed::Clear(kept)) => {
+                session.shared.owed().ask(kept);
                 let _ = ops_tx.send(RemoteOp::Clear);
             }
-            Some(Owed::Redraw) => {
-                session.shared.owed().redraw = true;
+            Some(Owed::Redraw(kept)) => {
+                let mut owed = session.shared.owed();
+                owed.kept = kept;
+                owed.redraw = true;
+                drop(owed);
                 let _ = ops_tx.send(RemoteOp::Redraw);
             }
             None => {}
@@ -1971,20 +1974,72 @@ struct OwedClears {
     /// Clears the stream has not told of yet (`cleared`). A server that drops a slow viewer's
     /// events for a new snapshot never tells.
     unheard: usize,
-    /// The text of the row the last Clear kept.
-    row: String,
+    /// The row the last Clear kept.
+    kept: KeptRow,
     /// The server's history is empty, but the form feed that has the shell draw its prompt into it
     /// may not have reached the shell.
     redraw: bool,
 }
 
-/// What is left of a Clear when its session goes, for the terminal's next session.
+/// What is left of a Clear when its session goes, for the terminal's next session. Each with the
+/// row it kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Owed {
-    /// All of it. `row` is the text of the row it kept.
-    Clear { row: String },
+    /// All of it.
+    Clear(KeptRow),
     /// Its form feed.
-    Redraw,
+    Redraw(KeptRow),
+}
+
+/// The row Clear kept: the prompt with what is typed on it, or the line a program is at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeptRow {
+    text: String,
+    /// The text before the cursor. It can start with output that shares the prompt's row.
+    prompt: String,
+    /// How `prompt` ends: what is typed, with the last character before it.
+    end: String,
+    /// Something is typed.
+    typed: bool,
+}
+
+impl KeptRow {
+    /// `typed` can hold more than the row shows, when its echo is late.
+    fn new(text: &str, prompt: &str, typed: &str) -> Self {
+        let (text, prompt) = (text.trim_end(), prompt.trim_end());
+        let shown = typed
+            .char_indices()
+            .map(|(at, c)| typed[..at + c.len_utf8()].trim_end())
+            .rfind(|typed| prompt.ends_with(typed))
+            .unwrap_or_default();
+        let before = prompt[..prompt.len() - shown.len()].trim_end();
+        let end = before
+            .char_indices()
+            .next_back()
+            .map_or(0, |(last, _)| last);
+        Self {
+            text: text.to_owned(),
+            prompt: prompt.to_owned(),
+            end: prompt[end..].to_owned(),
+            typed: !shown.is_empty(),
+        }
+    }
+
+    /// Whether `row` of a replay shows the prompt again. `cleared` says that something cleared the
+    /// screen since: a shell does before it draws its prompt, without what shared its row.
+    fn shows_in(&self, row: &str, cleared: bool) -> bool {
+        if self.prompt.is_empty() {
+            return false;
+        }
+        row.match_indices(&self.end).any(|(at, end)| {
+            let (prompt, after) = row.split_at(at + end.len());
+            let whole = prompt == self.prompt;
+            // More typed text or output can follow what was typed. Behind a bare prompt it must
+            // stand apart, or the row only starts alike.
+            let apart = self.typed || after.is_empty() || (cleared && after.starts_with(' '));
+            self.prompt.ends_with(prompt) && apart && (whole || cleared)
+        })
+    }
 }
 
 /// What a snapshot holds, by the Clears that are owed when it arrives.
@@ -1999,10 +2054,10 @@ enum Remembered {
 }
 
 impl OwedClears {
-    fn ask(&mut self, row: String) {
+    fn ask(&mut self, kept: KeptRow) {
         self.unsent += 1;
         self.unheard += 1;
-        self.row = row;
+        self.kept = kept;
     }
 
     fn send(&mut self) {
@@ -2028,10 +2083,9 @@ impl OwedClears {
             self.settle(false);
         }
         if self.any() {
-            let row = std::mem::take(&mut self.row);
-            Some(Owed::Clear { row })
+            Some(Owed::Clear(self.kept.clone()))
         } else {
-            self.redraw.then_some(Owed::Redraw)
+            self.redraw.then(|| Owed::Redraw(self.kept.clone()))
         }
     }
 
@@ -2091,13 +2145,16 @@ fn wipe_kept_row(grid: &mut Grid<Cell>) {
     grid.cursor.input_needs_wrap = false;
 }
 
-/// The row with the cursor, as Clear leaves it.
-fn kept_row(term: &Term<Listener>) -> String {
+/// The row with the cursor, as Clear leaves it. A full-screen program has none.
+fn kept_row(term: &Term<Listener>, shared: &SharedState) -> KeptRow {
     if term.mode().contains(TermMode::ALT_SCREEN) {
-        return String::new();
+        return KeptRow::default();
     }
-    let row = row_text(term.grid(), term.grid().cursor.point.line);
-    row.trim_end().to_owned()
+    let cursor = term.grid().cursor.point;
+    let row = row_text(term.grid(), cursor.line);
+    let prompt: String = row.chars().take(cursor.column.0).collect();
+    let answer = shared.answer();
+    KeptRow::new(&row, &prompt, &String::from_utf8_lossy(&answer.typed))
 }
 
 /// Clears `grid` but for the row with the cursor.
@@ -2166,13 +2223,25 @@ fn replace_screen(
     if owed.snapshot() == Remembered::Stale {
         clear_screen(&mut term, shared);
         // The row with the cursor stays only as it showed already.
-        if !term.mode().contains(TermMode::ALT_SCREEN) && kept_row(&term) != owed.row {
+        if !term.mode().contains(TermMode::ALT_SCREEN)
+            && kept_row(&term, shared).text != owed.kept.text
+        {
             wipe_kept_row(term.grid_mut());
         }
-    } else if history.contains("\x1b[2J") {
-        // The screen was drawn again since Clear, so the form feed did reach the shell. Another
-        // one would leave a second prompt.
-        owed.redraw = false;
+    } else if owed.redraw {
+        // The form feed may have reached the shell and only its answer got lost. Another one would
+        // leave a second prompt, and none would leave the prompt out for good.
+        let cleared = history.contains("\x1b[2J");
+        let grid = term.grid();
+        let drawn = if owed.kept.prompt.is_empty() {
+            cleared
+        } else {
+            (grid.topmost_line().0..=grid.bottommost_line().0).any(|line| {
+                let row = row_text(grid, GridLine(line));
+                owed.kept.shows_in(row.trim_end(), cleared)
+            })
+        };
+        owed.redraw = !drawn;
     }
 }
 
@@ -3137,6 +3206,11 @@ mod remote_tests {
         (term, shared)
     }
 
+    /// A prompt that starts with one sign, and what is typed after it.
+    fn kept(row: &str) -> KeptRow {
+        KeptRow::new(row, row, row.split_once(' ').map_or("", |(_, typed)| typed))
+    }
+
     fn event(value: serde_json::Value) -> TerminalAttachStreamEvent {
         from_json(value).expect("a terminal stream event")
     }
@@ -3243,7 +3317,7 @@ mod remote_tests {
         let new = ["new-1", "new-2", "%"];
 
         // What a program left open, and what it was started from, do not come later either.
-        shared.owed().ask("% half".to_owned());
+        shared.owed().ask(kept("% half"));
         let held_back = snapshot(&format!("{old}\x1b[?2026hold-41\r\nold-42"), "running");
         assert_eq!(hear(held_back), shows(&[]));
         let output = |data: &str| json!({ "type": "output", "threadId": "t", "terminalId": "term-1", "data": data });
@@ -3259,8 +3333,8 @@ mod remote_tests {
         *shared.owed() = OwedClears::default();
 
         // Two Clears, neither sent: the snapshot is from before both.
-        shared.owed().ask("% half".to_owned());
-        shared.owed().ask("% half".to_owned());
+        shared.owed().ask(kept("% half"));
+        shared.owed().ask(kept("% half"));
         shared.owed().attach();
         assert_eq!(hear(before()), shows(&["% half"]));
         // Its last row can be output this viewer never showed.
@@ -3283,43 +3357,39 @@ mod remote_tests {
         assert_eq!(hear(after()), shows(&new), "and again on the same stream");
 
         // In order: sent, told, answered.
-        shared.owed().ask(String::new());
+        shared.owed().ask(KeptRow::default());
         shared.owed().send();
         assert_eq!(hear(cleared()), shows(&["%"]));
         shared.owed().settle(true);
         assert_eq!(hear(after()), shows(&new));
         // Its connection went: it is owed again.
-        shared.owed().ask("%".to_owned());
+        shared.owed().ask(kept("%"));
         shared.owed().send();
         shared.owed().settle(false);
         shared.owed().attach();
         assert_eq!(hear(before()), shows(&[]), "only `%` showed");
-        shared.owed().ask("% half".to_owned());
+        shared.owed().ask(kept("% half"));
         assert_eq!(hear(before()), shows(&["% half"]));
     }
 
     /// What the next session of a terminal does about a Clear, at every point the last one can go.
     #[test]
     fn a_session_that_goes_leaves_what_is_left_of_its_clear() {
-        let whole = || {
-            Some(Owed::Clear {
-                row: "% half".to_owned(),
-            })
-        };
+        let whole = || Some(Owed::Clear(kept("% half")));
+        let redraw = || Some(Owed::Redraw(kept("% half")));
         let mut owed = OwedClears::default();
         assert_eq!(owed.rest(), None);
-        owed.ask("% half".to_owned());
+        owed.ask(kept("% half"));
         assert_eq!(owed.rest(), whole());
-        owed.row = "% half".to_owned();
         owed.send();
         assert_eq!(owed.rest(), whole(), "it may not have arrived");
         owed.send();
         owed.heard();
-        assert_eq!(owed.rest(), Some(Owed::Redraw), "the stream told of it");
-        owed.ask("% half".to_owned());
+        assert_eq!(owed.rest(), redraw(), "the stream told of it");
+        owed.ask(kept("% half"));
         owed.send();
         owed.settle(true);
-        assert_eq!(owed.rest(), Some(Owed::Redraw), "the history is empty");
+        assert_eq!(owed.rest(), redraw(), "the history is empty");
 
         let (term, shared) = test_term();
         *shared.owed() = owed;
@@ -3330,8 +3400,46 @@ mod remote_tests {
             assert!(!apply_remote_event(&term, &shared, &mut processor, event).again);
             shared.owed().rest()
         };
-        assert_eq!(hear("new-1\r\n"), Some(Owed::Redraw), "no prompt yet");
+        assert_eq!(hear("new-1\r\n"), redraw(), "no prompt yet");
+        let programs = "new-1\r\n\x1b[H\x1b[2Jnew-2\r\n";
+        assert_eq!(hear(programs), redraw(), "a program cleared the screen");
         assert_eq!(hear("new-1\r\n\x1b[H\x1b[2J% half"), None, "drawn");
+    }
+
+    #[test]
+    fn a_replay_shows_the_prompt_only_where_it_is() {
+        // The row before the cursor, what was typed, a row of the replay, and whether that is the
+        // prompt without and with a screen clear before it.
+        for (prompt, typed, row, shown) in [
+            ("$ echo half", "echo half", "$ echo half", [true, true]),
+            ("$ echo half", "echo half", "$ echo halfway", [true, true]),
+            ("$ echo hal", "echo half", "$ echo half", [true, true]),
+            ("$ echo half", "echo half", "$ echo", [false, false]),
+            ("$ echo half", "echo half", "echo half", [false, false]),
+            (
+                "$ echo half",
+                "echo half",
+                "run $ echo half",
+                [false, false],
+            ),
+            // Output shared the row, and the shell drew its prompt without it.
+            ("old$ echo half", "echo half", "$ echo half", [false, true]),
+            ("old$ echo hal", "echo half", "$ echo half", [false, true]),
+            ("old$", "", "$", [false, true]),
+            // A bare prompt, and output that only starts alike.
+            ("$ ", "", "$", [true, true]),
+            ("$ ", "", "$HOME", [false, false]),
+            ("$ ", "", "$      12:00", [false, true]),
+            ("é> ü", "ü", "é> ü", [true, true]),
+            ("", "", "$", [false, false]),
+        ] {
+            let kept = KeptRow::new(prompt, prompt, typed);
+            let found = [false, true].map(|cleared| kept.shows_in(row, cleared));
+            assert_eq!(found, shown, "{prompt:?}, {typed:?} typed, {row:?}");
+        }
+        // The right prompt is no part of it: its clock goes on.
+        let kept = KeptRow::new("$ half     12:00", "$ half", "half");
+        assert!(kept.shows_in("$ half     12:01", true));
     }
 
     #[test]
