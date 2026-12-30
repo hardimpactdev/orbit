@@ -840,6 +840,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("instance-clone", &["instance", "node", "name", "domain"]),
         ("firewall-rule-list", &[]),
         ("firewall-audit", &["node"]),
+        ("node-firewall-access-show", &["node"]),
         ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
@@ -929,6 +930,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("instance-clone", "node", "string"),
         ("firewall-rule-list", "node", "string"),
         ("firewall-audit", "node", "string"),
+        ("node-firewall-access-show", "node", "string"),
         ("firewall-rule-list", "managed", "boolean"),
         ("firewall-rule-list", "live", "boolean"),
         ("node-add", "wireguard_ip", "string"),
@@ -2217,7 +2219,7 @@ mod project_sync {
 mod firewall_audit {
     use orbit_proto::firewall::PolicyMode;
     use orbit_proto::firewall::audit::{
-        Audit, Flow, FlowPath, Flows, Listener, MAX_REPLY_BYTES, Protocol, PublishedPort,
+        Audit, Flow, FlowPath, Flows, Grant, Listener, MAX_REPLY_BYTES, Protocol, PublishedPort,
         RuleCounter, Section,
     };
 
@@ -2276,6 +2278,14 @@ mod firewall_audit {
                     40_000 + n
                 )
             }),
+            grants: Some(numbered(64, |n| Grant {
+                interface: "orbit".into(),
+                source: [10, 44, 0, 6].into(),
+                destination: [10, 44, 0, 5].into(),
+                port: 50_000 + n,
+                until: Some("2026-12-28T10:00:00Z".parse().unwrap()),
+            })),
+            wireguard_ports: Some(vec![51820, 41641]),
         }
     }
 
@@ -2283,6 +2293,13 @@ mod firewall_audit {
     fn escaped() -> Audit {
         let long = "\"\\".repeat(128);
         let mut audit = ordinary();
+        audit.grants = Some(numbered(4096, |_| Grant {
+            interface: "wireguard-iface".into(),
+            source: [255; 4].into(),
+            destination: [255; 4].into(),
+            port: u16::MAX,
+            until: Some("2026-12-28T10:00:00Z".parse().unwrap()),
+        }));
         audit.rules = numbered(4096, |_| RuleCounter {
             chain: long.clone(),
             comment: long.clone(),
@@ -2385,6 +2402,8 @@ mod firewall_audit {
         assert_eq!(kept(&sent.listeners, &had.listeners), 512);
         assert!(kept(&sent.docker_ports, &had.docker_ports) > 200);
         assert!(kept(&sent.ufw_rules, &had.ufw_rules) > 400);
+        let grants = [&sent.grants, &had.grants].map(|grants| grants.as_ref().unwrap());
+        assert_eq!(kept(grants[0], grants[1]), 64);
     }
 
     #[laravel::test(app = escaped_node)]
@@ -2396,6 +2415,7 @@ mod firewall_audit {
             kept(&sent.listeners, &had.listeners),
             kept(&sent.docker_ports, &had.docker_ports),
             kept(&sent.ufw_rules, &had.ufw_rules),
+            kept(sent.grants.as_ref().unwrap(), had.grants.as_ref().unwrap()),
         ] {
             assert!(kept > 0);
         }

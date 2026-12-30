@@ -995,8 +995,8 @@ async fn strict_node(state: &TestState, name: &str, address: &str) {
 type Answers = fn(i64, &str, &str) -> Option<Result<Value, orbit_proto::ActionError>>;
 
 /// The answers in the test `N`.
-static ANSWERS: [std::sync::Mutex<Answers>; 5] =
-    [const { std::sync::Mutex::new(|_, _, _| None) }; 5];
+static ANSWERS: [std::sync::Mutex<Answers>; 6] =
+    [const { std::sync::Mutex::new(|_, _, _| None) }; 6];
 
 fn answers<const N: usize>(answers: Answers) {
     *ANSWERS[N].lock().unwrap() = answers;
@@ -1014,6 +1014,9 @@ fn moving_app<const N: usize>() -> Application {
             let instance = params["instance_id"].as_i64().unwrap_or_default();
             let side = params["role"].as_str().unwrap_or("web");
             let address = params["access"]["hosts"][0]["address"].as_str();
+            if kind == orbit_proto::action::INSTANCE_DEPLOY {
+                return Ok(json!({"commit": params["commit"]}));
+            }
             rebinds
                 .then(|| answers(instance, side, address.unwrap_or_default()))
                 .flatten()
@@ -1148,13 +1151,23 @@ async fn move_reverb(state: &TestState) -> Value {
     done
 }
 
-/// The sides that are named as unresolved on each node that names any.
+/// The sides that are named as unresolved on each node that names any. `node:firewall-access:show` says the same of every node,
+/// though nobody can read the flows there.
 async fn named(state: &TestState) -> Vec<(String, Vec<(i64, String)>)> {
     let records = orbit_hub_core::firewall::exposures::Records::load(state, None).await;
     let records = records.unwrap();
     let mut named = Vec::new();
     for name in ["apps", "other", "source", "target", "worker"] {
         let unresolved = records.derive(records.node(name).unwrap()).unresolved;
+        let uri = format!("/api/v1/nodes/{name}/firewall-access");
+        let (status, shown) = call(state, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["closed_flows"]["status"], "unknown");
+        let sides = unresolved.iter().map(|u| {
+            json!({"instance_id": u.instance_id, "side": u.side, "node": u.consumer, "running": u.running})
+        });
+        let sides: Value = sides.collect();
+        assert_eq!(shown["data"]["unresolved_listeners"], sides, "{name}");
         let sides = unresolved.into_iter().map(|u| (u.instance_id, u.side));
         let sides: Vec<_> = sides.collect();
         if !sides.is_empty() {
@@ -1382,6 +1395,25 @@ async fn an_unanswered_worker_keeps_both_listeners_until_it_is_settled(app: Appl
     assert_eq!(listeners(&state), sides(&[APPS, WORKER], &[]));
     assert_eq!(change(Method::DELETE, news).await, "succeeded");
     assert_eq!(listeners(&state), sides(&[APPS], &[]));
+}
+
+/// After an upgrade no record tells the listener of `blog`. Each node that may have it says so until a deploy gives it one for sure.
+#[laravel::test(app = moving_app::<5>)]
+async fn a_deploy_settles_the_side_that_the_preview_names(app: Application) {
+    use db::websockets::{Binding, Side, bind};
+
+    let state = state(&app).await;
+    let [blog, ..] = reverb_fleet(&state).await;
+    bind(blog, Side::Web, &Binding::Unresolved).await.unwrap();
+    let blog_on = |node: &str| (node.to_owned(), vec![(blog, "web".to_owned())]);
+    assert_eq!(named(&state).await, [blog_on("source")]);
+    let uri = format!("/api/v1/instances/{blog}/deploy");
+    let body = json!({"commit": "a".repeat(40)});
+    let (status, reply) = call(&state, Method::POST, &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(named(&state).await, []);
 }
 
 /// Before the first release of a production Instance its worker can go to another node. The former one lost the answer about its

@@ -356,7 +356,8 @@
               "api/firewall-rule/list",
               "api/firewall-rule/create",
               "api/firewall-rule/destroy",
-              "api/firewall/audit"
+              "api/firewall/audit",
+              "api/node/firewall-access-show"
             ]
           },
           {

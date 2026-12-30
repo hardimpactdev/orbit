@@ -1,0 +1,122 @@
+---
+title: "node:firewall-access:show"
+sidebarTitle: "node:firewall-access:show"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/firewall-access"
+description: "See what strict access would open on a node, which traffic it would close, and what is still unknown."
+---
+
+Check a Linux node before it gets [strict access](/architecture/firewall-access). The Hub derives every port the node has to offer from its own records, compares them with your firewall rules, and names the WireGuard traffic seen on the node that nothing would admit any more. The preview only reports this evidence. It changes nothing and recommends no rule.
+
+```bash
+curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+```json
+{
+  "data": {
+    "node": "node-a",
+    "agent": { "state": "online", "since": null },
+    "access": {
+      "current": "legacy", "mode": "enforce", "wanted_revision": 14, "applied_revision": 14, "in_sync": true
+    },
+    "admin": [{ "node": "hub", "address": "10.44.0.1" }],
+    "ssh_ports": [22],
+    "exposures": [{
+      "name": "database-5432-tcp-wireguard-docker", "zone": "wireguard", "port": 5432, "protocol": "tcp",
+      "path": "docker", "destination": "10.44.0.5",
+      "consumers": [{ "node": "node-b", "address": "10.44.0.6" }],
+      "reasons": [{ "kind": "record", "name": "database server main" }],
+      "unfinished": false
+    }],
+    "rules": [{
+      "id": 12, "action": "allow", "port": "5432", "protocol": "tcp", "source": "any", "label": null,
+      "effects": [{ "exposure": "database-5432-tcp-wireguard-docker", "effect": "widens" }]
+    }],
+    "unfinished_rules": [],
+    "unresolved_listeners": [{ "instance_id": 12, "side": "worker", "node": "node-b", "running": false }],
+    "closed_flows": {
+      "status": "ok", "error_code": null, "complete": true, "observed_since": "2026-12-01T08:00:00Z",
+      "items": [{
+        "source": "10.44.0.9", "source_node": "node-c", "destination": "10.44.0.5", "port": 9000,
+        "protocol": "tcp", "interface": "orbit", "path": "host", "new_state_packets": 3,
+        "last_seen": "2026-12-28T10:00:00Z", "uncertain": false
+      }]
+    }
+  }
+}
+```
+
+## Before you switch a node
+
+A firewall rule is the last answer to a flow that would close, not the first. Work through the list in this order:
+
+1. **Ask whether the listener or published port is needed.** Remove a publication that nobody uses. Keep local traffic on loopback, a Unix socket or a private container network where that works, so it needs no open port at all.
+2. **Settle every unresolved listener.** While `unresolved_listeners` names a side, the node must not get strict access. [Deploy](/api/instance/deploy) that Instance, or change its attachments.
+3. **Find the missing relationship.** When the caller is something Orbit manages, such as an Instance that uses a database server on this node, the port should be in `exposures`. Correct the attachment, Route, role or grant that is missing. When the record is right and the exposure is still missing, the Hub's derivation is wrong: have that fixed before you switch. A rule would only hide it.
+4. **Add a rule only for a service outside Orbit.** Name the exact source and port in a [firewall rule](/api/firewall-rule/create), and write down why the service needs it.
+
+Then read the preview again. An allow you added shows in `rules` with what it does. It never becomes a consumer or a reason of an exposure.
+
+## Who gets in
+
+`admin` lists the nodes that could reach SSH, over WireGuard only. No rule and no exposure opens SSH to another node. `ssh_ports` has the ports the node keeps for SSH, or is null when its agent does not say.
+
+`exposures` lists every other port, as the node's next firewall revision carries it. `consumers` names the nodes that may use the port, or is null for everyone in the `zone`. [What the Hub declares](/architecture/firewall-access#what-the-hub-declares) lists the services and who gets in to each.
+
+`reasons` says what each port is for:
+
+| `kind` | Meaning |
+| --- | --- |
+| `record` | A role, Route, attachment, grant or extension on record needs the port. `name` says which. |
+| `operation` | The running Operation `operation_id` uses the path or is about to, and gives it back when it ends. |
+| `unfinished` | A change of Instance `instance_id` failed on its way, and the running app may use the path. This is [an unfinished attachment](/architecture/firewall-access#an-unfinished-attachment) or [a listener in doubt](/architecture/firewall-access#a-listener-in-doubt). |
+
+An exposure with an `unfinished` reason has `unfinished: true`. Attach again with success, or detach, to end it. For a listener in doubt, a deploy ends it too.
+
+## Listeners nobody can tell
+
+`unresolved_listeners` names each side of an Instance whose websocket listener no record tells for certain. `side` is `web` or `worker`, `node` is the node that side runs on, and `running` is true while the Operation that raised the doubt still runs and can settle it.
+
+- **Where it shows.** On every node that may hold the listener: one with a listener on record, or with a `websocket` role in any state. It does not depend on the audit, so it shows also when the node is offline or no flow was seen.
+- **What the exposures say.** After a failed move of Reverb, both possible listeners keep a path to that side. After an upgrade that could not work out the listener there is no exposure for it at all. Both mean that strict access could cut the side off.
+- **How it ends.** With the next deploy or attachment change that surely gives this side a listener.
+
+## Your firewall rules
+
+`rules` holds the rules the node has, in the order it checks them, and `effects` what each one does to the exposures. A rule counts only for the part of its source that no earlier rule decides about.
+
+| `effect` | Meaning |
+| --- | --- |
+| `widens` | The rule lets others reach the port too. Rules name no interface, so an allow for a public network opens a private web port to the internet. |
+| `blocks` | The rule keeps some or all consumers out. A deny comes before every exposure. |
+
+A rule without effects changes no exposure, because it is about another port or its whole source is decided already. An allow for another port still opens that port.
+
+`unfinished_rules` holds the rules that failed or are still being changed. `on_node` says whether the node holds them now, or is null when the node has not said so yet.
+
+## Traffic that would close
+
+`closed_flows` judges the flows of [`firewall:audit`](/api/firewall/audit#observed-flows). Each item is a flow that nothing would admit under strict access.
+
+- **What it does not cover.** Only WireGuard over IPv4 is recorded. Check traffic from the LAN and the internet yourself. A path that nobody used since `observed_since` is not there either.
+- **`complete`** is false when flows can be missing: they are unknown, the reply was cut, or the node had no room for another one.
+- **`uncertain`** is true when the end of the flow depends on something the node did not report: a [temporary grant](/architecture/node-firewall#temporary-grants), its own WireGuard port or its SSH ports. Its agent is too old, the read failed, or the list was cut.
+- **Temporary openings.** A flow that a grant admits is not listed, as in a transfer between two nodes. [`firewall:audit`](/api/firewall/audit) lists the grants with the time each one ends.
+
+When the node's flows cannot be read, `status` is `unknown`, `error_code` says why and `items` is null. An empty list means something else: strict access closes none of the recorded flows. The rest of the answer comes from the Hub's records and does not need the node.
+
+On a shared host (`mode: "coexist"`), an active `ufw` decides who gets in, so access has no effect there. The answer then shows what Orbit's own table would do.
+
+## Flow
+
+<div className="flow-at" data-chart="node/firewall-access-show"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No node has this name. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `node.agent_required` | The node runs no agent, so Orbit keeps no firewall there. |
+| `500` | `internal` | The Hub could not read its records. |

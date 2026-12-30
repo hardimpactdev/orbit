@@ -560,6 +560,15 @@ impl Records {
         self.fleet.nodes.iter().find(|node| node.name == name)
     }
 
+    /// The node at each WireGuard address.
+    #[must_use]
+    pub fn names(&self) -> BTreeMap<IpAddr, String> {
+        let nodes = self.fleet.nodes.iter();
+        nodes
+            .filter_map(|node| Some((address(node, Zone::Wireguard)?, node.name.clone())))
+            .collect()
+    }
+
     /// What `node` offers now.
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {

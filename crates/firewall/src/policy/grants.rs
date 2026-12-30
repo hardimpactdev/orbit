@@ -36,6 +36,44 @@ pub struct Grant {
     pub end: Option<End>,
 }
 
+/// A grant that the kernel holds open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    /// The interface it is on.
+    pub interface: String,
+    /// The peer.
+    pub source: Ipv4Addr,
+    /// The node's own address.
+    pub destination: Ipv4Addr,
+    /// The TCP port.
+    pub port: u16,
+    /// The milliseconds it has left. None for one that stays.
+    pub left_ms: Option<u64>,
+}
+
+/// The grants among the `elements` of a live table. One whose time is over is none. None when an element does not read as a
+/// grant: then nobody can say what the kernel holds open.
+#[must_use]
+pub fn open(elements: &[(String, Element)]) -> Option<Vec<Open>> {
+    elements
+        .iter()
+        .filter(|(set, element)| set == SET && element.expires_ms != Some(0))
+        .map(|(_, element)| {
+            let (interface, rest) = element.key.split_at_checked(INTERFACE_LEN)?;
+            let (source, rest) = rest.split_first_chunk::<4>()?;
+            let (destination, rest) = rest.split_first_chunk::<4>()?;
+            let (port, _) = rest.split_first_chunk::<2>()?;
+            Some(Open {
+                interface: super::interface_text(interface),
+                source: (*source).into(),
+                destination: (*destination).into(),
+                port: u16::from_be_bytes(*port),
+                left_ms: element.expires_ms,
+            })
+        })
+        .collect()
+}
+
 /// The end of a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct End {
@@ -161,6 +199,21 @@ mod tests {
         key.extend([10, 44, 0, 2, 10, 44, 0, 1, 0x11, 0x6c, 0, 0]);
         assert_eq!((&element.key, element.expires_ms), (&key, Some(9000)));
         assert_eq!(element.comment.as_deref(), Some("until 7"));
+        let table = |element: Element| vec![(SET.to_owned(), element)];
+        let live = open(&table(element.clone())).unwrap();
+        let tuple = (live[0].source, live[0].destination, live[0].port);
+        assert_eq!(tuple, (grant.source, grant.destination, 4460));
+        assert_eq!((&*live[0].interface, live[0].left_ms), ("wg0", Some(9000)));
+        let over = Element {
+            expires_ms: Some(0),
+            ..element.clone()
+        };
+        assert_eq!(open(&table(over)), Some(Vec::new()));
+        let cut = Element {
+            key: element.key[..20].to_vec(),
+            ..element.clone()
+        };
+        assert_eq!(open(&table(cut)), None, "never an empty list");
         let other = |change: fn(&mut Grant)| {
             let mut other = grant.clone();
             change(&mut other);

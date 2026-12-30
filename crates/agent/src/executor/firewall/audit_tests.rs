@@ -4,13 +4,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use orbit_firewall::nft::Element;
 use orbit_proto::firewall::audit::{FlowPath, MAX_REPLY_BYTES, Protocol};
 
-use super::super::tests::{TestKernel, settings};
+use super::super::tests::{TestKernel, settings, test_ports};
 use super::*;
 
 /// Readers that all answer at once with nothing to report.
 fn quiet() -> Readers {
     Readers {
-        rules: Box::new(|| (Some(PolicyMode::Enforce), Section::ok(Vec::new(), false))),
+        rules: Box::new(|| Rules {
+            mode: Some(PolicyMode::Enforce),
+            counters: Section::ok(Vec::new(), false),
+            grants: Section::ok(Vec::new(), false),
+            wireguard_ports: Some(Vec::new()),
+        }),
         flows: Box::new(|| Flows {
             section: Section::ok(Vec::new(), false),
             observed_since: None,
@@ -31,6 +36,75 @@ fn code<T>(section: &Section<T>) -> Option<&str> {
     section.error_code.as_deref()
 }
 
+/// The grants are what the kernel holds open, not what the agent once wrote down, and only a hub admits its `WireGuard`
+/// port.
+#[test]
+fn audit_tells_the_live_grants_and_the_admitted_wireguard_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+    let now = Utc::now();
+    let read = || rules(&kernel.host(&roles), now);
+    assert_eq!(read().grants.items, Some(Vec::new()));
+    assert_eq!(
+        read().wireguard_ports,
+        Some(Vec::new()),
+        "a member admits none"
+    );
+
+    let element = |source: u8, expires_ms: Option<u64>| {
+        let mut key = b"orbit".to_vec();
+        key.resize(16, 0);
+        key.extend([10, 44, 0, source, 10, 44, 0, 10]);
+        key.extend(4460u16.to_be_bytes());
+        key.resize(28, 0);
+        let element = Element {
+            key,
+            packets: None,
+            expires_ms,
+            comment: None,
+        };
+        (grants::SET.to_owned(), element)
+    };
+    let mut table = kernel.ruleset();
+    let elements = [
+        element(11, Some(60_000)),
+        element(12, None),
+        element(13, Some(0)),
+    ];
+    table.elements.extend(elements);
+    kernel.table.replace(Some(table));
+    let grant = |source: u8, until| Grant {
+        interface: "orbit".into(),
+        source: [10, 44, 0, source].into(),
+        destination: [10, 44, 0, 10].into(),
+        port: 4460,
+        until,
+    };
+    let end = (now + TimeDelta::seconds(60)).trunc_subsecs(0);
+    let open = vec![grant(11, Some(end)), grant(12, None)];
+    assert_eq!(read().grants, Section::ok(open, false));
+
+    // Neither an entry that does not read nor a failed read looks like a node without grants.
+    let mut table = kernel.ruleset();
+    let mut odd = element(14, None);
+    odd.1.key.truncate(20);
+    table.elements.push(odd);
+    kernel.table.replace(Some(table));
+    let unreadable = read();
+    assert_eq!(code(&unreadable.grants), Some(READ_FAILED));
+    assert_eq!(code(&unreadable.counters), None);
+    kernel.fail_read.set(true);
+    assert_eq!(code(&read().grants), Some(READ_FAILED));
+    kernel.fail_read.set(false);
+
+    TestKernel::install_vpn(&roles);
+    kernel.configure(&roles, Some(test_ports())).unwrap();
+    let hub = Some(vec![test_ports().wireguard.unwrap().get()]);
+    assert_eq!(read().wireguard_ports, hub);
+}
+
 #[test]
 fn audit_reports_floor_counters_by_chain_and_comment() {
     let dir = tempfile::tempdir().unwrap();
@@ -49,7 +123,8 @@ fn audit_reports_floor_counters_by_chain_and_comment() {
             .sum::<u64>()
     };
 
-    let (mode, section) = rules(&kernel.host(&roles));
+    let read = rules(&kernel.host(&roles), Utc::now());
+    let (mode, section) = (read.mode, read.counters);
     assert_eq!((mode, code(&section)), (Some(PolicyMode::Enforce), None));
     let items = section.items.unwrap();
     for (chain, comment) in [
@@ -78,24 +153,30 @@ fn audit_separates_an_absent_coexist_table_from_a_failed_read() {
     let dir = tempfile::tempdir().unwrap();
     let roles = settings(&dir);
     let kernel = TestKernel::default();
-    let read = || rules(&kernel.host(&roles));
-    let (mode, section) = read();
+    let read = || rules(&kernel.host(&roles), Utc::now());
+    let found = read();
+    let (mode, section) = (found.mode, found.counters);
     assert_eq!(mode, None);
     assert_eq!(code(&section), Some("firewall_audit.not_restored"));
+    assert_eq!(code(&found.grants), Some("firewall_audit.not_restored"));
+    assert_eq!(found.wireguard_ports, None);
 
     kernel.restore(&roles, || Ok(PolicyMode::Coexist)).unwrap();
     let coexist = Some(PolicyMode::Coexist);
-    assert_eq!(read(), (coexist, Section::without(Status::Absent)));
+    let absent = Section::without(Status::Absent);
+    let shared = read();
+    assert_eq!((shared.mode, shared.counters), (coexist, absent));
     kernel.fail_read.set(true);
-    let (mode, section) = read();
+    let found = read();
+    let (mode, section) = (found.mode, found.counters);
     assert_eq!((mode, code(&section)), (coexist, Some(READ_FAILED)));
     kernel.fail_read.set(false);
 
     // A rule needs the table, in this mode too.
     kernel.save_deny(&roles);
-    assert_eq!(code(&read().1), None);
+    assert_eq!(code(&read().counters), None);
     kernel.reboot();
-    assert_eq!(code(&read().1), Some("firewall_audit.table_missing"));
+    assert_eq!(code(&read().counters), Some("firewall_audit.table_missing"));
 }
 
 #[test]
@@ -105,7 +186,8 @@ fn audit_reports_a_missing_enforce_table_as_an_error() {
     let kernel = TestKernel::default();
     kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
     kernel.reboot();
-    let (mode, section) = rules(&kernel.host(&roles));
+    let read = rules(&kernel.host(&roles), Utc::now());
+    let (mode, section) = (read.mode, read.counters);
     assert_eq!(mode, Some(PolicyMode::Enforce));
     assert_eq!(code(&section), Some("firewall_audit.table_missing"));
 }
@@ -583,10 +665,19 @@ fn audit_caps_every_list_and_stays_under_the_reply_limit() {
         protocol: Protocol::Tcp,
     };
     let full = 4096;
+    let grant = Grant {
+        interface: "i".repeat(15),
+        source: [255; 4].into(),
+        destination: [255; 4].into(),
+        port: u16::MAX,
+        until: Some("2026-12-28T10:00:00Z".parse().unwrap()),
+    };
     let readers = Readers {
-        rules: Box::new(move || {
-            let section = Section::ok(vec![rule; full], false);
-            (Some(PolicyMode::Enforce), section)
+        rules: Box::new(move || Rules {
+            mode: Some(PolicyMode::Enforce),
+            counters: Section::ok(vec![rule; full], false),
+            grants: Section::ok(vec![grant; full], false),
+            wireguard_ports: Some(vec![u16::MAX; 2]),
         }),
         flows: Box::new(move || Flows {
             section: Section::ok(vec![flow; full], false),
@@ -607,7 +698,10 @@ fn audit_caps_every_list_and_stays_under_the_reply_limit() {
     );
     assert!(audit.flows.full);
     assert!(audit.flows.section.items.as_ref().unwrap().len() > 1024);
+    let grants = audit.grants.unwrap();
+    assert!(grants.items.unwrap().len() > 64);
     for truncated in [
+        grants.truncated,
         audit.rules.truncated,
         audit.flows.section.truncated,
         audit.listeners.truncated,
