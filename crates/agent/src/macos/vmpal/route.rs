@@ -1039,12 +1039,25 @@ pub(crate) mod fake {
     /// The handshake can finish before macOS delivers the connection to the listener.
     /// Require the new client's peer address, even if an earlier probe is queued.
     pub(crate) fn assert_holder_accepts(holder: &TcpListener, at: SocketAddrV4) {
+        holder.set_nonblocking(true).unwrap();
         let client = connect(at).unwrap();
         if let Err(missed) = accepts_client(holder, &client, Duration::from_secs(3)) {
-            // Whether the host delivers to this address now, whatever became of the one connection.
+            // The test has failed. What comes now says whether that was this connection, this listener or this address.
+            let again = connect(at)
+                .map_err(|e| e.to_string())
+                .and_then(|second| accepts_client(holder, &second, FREE_WAIT));
             let delivers = accepts(*placed(at).ip());
-            panic!("{missed}; a new listener on its address gets a connection: {delivers}");
+            panic!(
+                "{missed}; endpoint {at} placed at {}; a second client of the holder: {again:?}; a new listener on its \
+                 address gets a connection: {delivers}",
+                placed(at)
+            );
         }
+    }
+
+    /// A socket's address, or why it has none.
+    fn named(address: std::io::Result<SocketAddr>) -> String {
+        address.map_or_else(|e| e.to_string(), |address| address.to_string())
     }
 
     /// Waits up to `limit` until `holder` accepts `client`. Otherwise it answers what came instead: a connection that is
@@ -1077,8 +1090,11 @@ pub(crate) mod fake {
                     format!("it accepted {others:?} instead")
                 };
                 return Err(format!(
-                    "holder did not accept {expected}: {came}, {aborted} aborted, client error {:?}",
-                    client.take_error()
+                    "holder did not accept {expected}: {came}, {aborted} aborted, client error {:?}, holder {}, client \
+                     connected to {}",
+                    client.take_error(),
+                    named(holder.local_addr()),
+                    named(client.peer_addr())
                 ));
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -2973,6 +2989,11 @@ mod tests {
             "{nobody}"
         );
         assert!(nobody.contains("nobody else came"), "{nobody}");
+        // Both sockets as they are, which here shows that the client went to another listener.
+        for (who, listener) in [("holder", &holder), ("client connected to", &elsewhere)] {
+            let named = format!("{who} {}", listener.local_addr().unwrap());
+            assert!(nobody.contains(&named), "{named}: {nobody}");
+        }
 
         let other = to(&holder);
         let somebody = accepts_client(&holder, &lost, limit).unwrap_err();
