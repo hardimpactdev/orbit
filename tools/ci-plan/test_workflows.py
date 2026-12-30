@@ -39,7 +39,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 # GitHub-hosted runner labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
 # Custom self-hosted labels such as orbit-mini-vm and orbit-nick are never added here.
-HOSTED_RUNNER_RE = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+HOSTED_RUNNER_RE = re.compile(r"(ubuntu-\d+(\.\d+)?(-arm)?|macos-\d+(\.\d+)?|xcode-27)$")
 RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}"
 # Shared reviewed trust predicate for the reviewed self-hosted macOS CI opt-in jobs.
 SELF_HOSTED_TRUST_CONDITION = (
@@ -558,7 +558,8 @@ class WorkflowTests(unittest.TestCase):
                "apple_sign_agent": True}
         needs = simulate_ci(out)
         self.assertEqual({job: needs[job]["result"] for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS)},
-                         {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
+                         {"release-binaries": "success", "release-agent-linux-aarch64": "skipped",
+                          "release-agent-darwin": "skipped", "publish": "success",
                           "apple-signing-inputs": "skipped"})
         self.assertEqual(required(needs, out), [])
         # orbit-bus alone goes the same way.
@@ -3899,6 +3900,10 @@ class WorkflowTests(unittest.TestCase):
             s for s in self.jobs["release-binaries"]["steps"]
             if str(s.get("uses", "")).startswith("actions/upload-artifact@")
         )
+        arm64_upload = next(
+            s for s in self.jobs["release-agent-linux-aarch64"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
         darwin_upload = next(
             s for s in self.jobs["release-agent-darwin"]["steps"]
             if str(s.get("uses", "")).startswith("actions/upload-artifact@")
@@ -3909,6 +3914,8 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(bin_upload["with"]["name"], "release-linux-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", bin_upload["with"])
+        self.assertEqual(arm64_upload["with"]["name"], "release-orbit-agent-linux-aarch64-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", arm64_upload["with"])
         self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
         self.assertNotIn("overwrite", darwin_upload["with"])
         self.assertEqual(pub_download["with"]["pattern"], "release-*-attempt-${{ github.run_attempt }}")
@@ -3943,16 +3950,17 @@ class WorkflowTests(unittest.TestCase):
             base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
             # Full rerun attempt 2 passes (hub-only and agent).
             for env_extra in (
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
             ):
                 p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, (env_extra, p.stdout, p.stderr))
             # Partial rerun fails closed with actionable message.
             for env_extra in (
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
-                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "LINUX_ARM64_ATTEMPT": "", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "1", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "LINUX_ARM64_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
             ):
                 summary.write_text("")
                 p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
@@ -4011,8 +4019,10 @@ class WorkflowTests(unittest.TestCase):
             assets_dir = Path(tmp) / "assets"
             # Attempt 2 download pattern `release-*-attempt-2` yields only attempt-2 folders.
             linux_dir = assets_dir / "release-orbit-agent-attempt-2"
+            arm64_dir = assets_dir / "release-orbit-agent-linux-aarch64-attempt-2"
             darwin_dir = assets_dir / "release-orbit-agent-darwin-arm64-attempt-2"
             linux_dir.mkdir(parents=True)
+            arm64_dir.mkdir(parents=True)
             darwin_dir.mkdir(parents=True)
 
             def make_ustar_gz(payload):
@@ -4024,8 +4034,10 @@ class WorkflowTests(unittest.TestCase):
                 return buf.getvalue()
 
             linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+            arm64_name = f"orbit-agent-{sha}-linux-aarch64.tar.gz"
             darwin_name = f"orbit-agent-{sha}-darwin-arm64.zip"
             linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
+            arm64_bytes_a2 = make_ustar_gz(b"linux-arm64-attempt-2")
             darwin_buf = io.BytesIO()
             with zipfile.ZipFile(darwin_buf, "w") as zf:
                 zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"darwin-attempt-2")
@@ -4034,12 +4046,16 @@ class WorkflowTests(unittest.TestCase):
             (linux_dir / f"{linux_name}.sha256").write_text(
                 f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
             )
+            (arm64_dir / arm64_name).write_bytes(arm64_bytes_a2)
+            (arm64_dir / f"{arm64_name}.sha256").write_text(
+                f"{hashlib.sha256(arm64_bytes_a2).hexdigest()}  {arm64_name}\n"
+            )
             (darwin_dir / darwin_name).write_bytes(darwin_bytes_a2)
             (darwin_dir / f"{darwin_name}.sha256").write_text(
                 f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
             )
 
-            # First publish validates both Linux and Darwin attempt artifacts, but uploads only Linux publicly.
+            # First publish validates all three attempt artifacts, and uploads both Linux architectures publicly.
             first_uploaded = []
             with (
                 mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
@@ -4048,16 +4064,23 @@ class WorkflowTests(unittest.TestCase):
                 mock.patch.object(github, "upload", side_effect=lambda *a, **k: first_uploaded.append(a[1].name)),
             ):
                 github.publish(assets_dir, sha, ["orbit-agent"])
-            self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
+            self.assertCountEqual(
+                first_uploaded,
+                [linux_name, f"{linux_name}.sha256", arm64_name, f"{arm64_name}.sha256"],
+            )
 
             # Simulate Attempt 1 already having published immutable Linux assets (and also with legacy Darwin).
             linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
+            arm64_a1_sha = hashlib.sha256(b"linux-arm64-attempt-1").hexdigest()
             darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
             linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
+            arm64_a1_csum = f"{arm64_a1_sha}  {arm64_name}\n".encode()
             darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
             linux_existing = [
                 {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
                 {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 5, "name": arm64_name, "state": "uploaded", "digest": f"sha256:{arm64_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 6, "name": f"{arm64_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(arm64_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
             ]
             legacy_existing = linux_existing + [
                 {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
@@ -4067,6 +4090,9 @@ class WorkflowTests(unittest.TestCase):
                 uploaded = []
                 (linux_dir / f"{linux_name}.sha256").write_text(
                     f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+                )
+                (arm64_dir / f"{arm64_name}.sha256").write_text(
+                    f"{hashlib.sha256(arm64_bytes_a2).hexdigest()}  {arm64_name}\n"
                 )
                 with (
                     mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
@@ -5384,7 +5410,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
                 if "uses" in job:
                     self.assertEqual(job["uses"], "./.github/workflows/conn-server-linux-build.yml")
                     continue
-                self.assertEqual(job["runs-on"], "ubuntu-24.04", (name, job_name))
+                self.assertEqual(job["runs-on"], "ubuntu-24.04-arm" if job_name.endswith("-aarch64") else "ubuntu-24.04", (name, job_name))
                 self.assertIsNone(runner_policy_problem(name, job_name, job["runs-on"]))
                 for step in job["steps"]:
                     if "uses" in step:
@@ -5431,7 +5457,10 @@ class ConnServerWorkflowTests(unittest.TestCase):
     def test_conn_server_build_runs_once_on_main_and_uploads_verified_pair(self):
         from test_publishing import evaluate
         build = self.build()
-        self.assertEqual(set(build["jobs"]), {"archive"})
+        self.assertEqual(set(build["jobs"]), {"archive","archive-aarch64"})
+        arm = self.steps(build["jobs"]["archive-aarch64"])["Upload verified pair for publication"]
+        self.assertEqual(arm["with"]["name"], "conn-server-linux-aarch64-attempt-${{ github.run_attempt }}")
+        self.assertEqual(arm["if"], self.steps(build["jobs"]["archive"])["Upload verified pair for publication"]["if"])
         archive_job = build["jobs"]["archive"]
         upload = self.steps(archive_job)["Upload verified pair for publication"]
         self.assertEqual(upload["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
@@ -5523,16 +5552,17 @@ class ConnServerWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["checks"]["needs"], "plan")
         self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
         self.assertEqual(jobs["verify"]["needs"], ["plan", "build", "publish"])
-        self.assertEqual(jobs["prune"]["needs"], ["plan", "publish", "verify"])
+        self.assertEqual(jobs["verify-aarch64"]["needs"], ["plan", "build", "publish"])
+        self.assertEqual(jobs["prune"]["needs"], ["plan", "publish", "verify", "verify-aarch64"])
 
         def runs(job, **values):
             context = {"needs.plan.outputs.selected": "true", "needs.plan.outputs.publish": "true",
                        "needs.checks.result": "success", "needs.build.result": "success", "needs.publish.result": "success",
-                       "needs.verify.result": "success"}
+                       "needs.verify.result": "success", "needs.verify-aarch64.result": "success"}
             context.update({k.replace("__", "."): v for k, v in values.items()})
             return evaluate(jobs[job]["if"], context)
 
-        for job in ("checks", "build", "publish", "verify", "prune"):
+        for job in ("checks", "build", "publish", "verify", "verify-aarch64", "prune"):
             self.assertTrue(runs(job), job)
             # An unrelated Orbit change gives no Conn Server result; a disabled switch publishes nothing.
             self.assertFalse(runs(job, **{"needs__plan__outputs__selected": "false"}), job)
@@ -5544,6 +5574,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
             self.assertFalse(runs("publish", **{"needs__checks__result": state}))
             self.assertFalse(runs("verify", **{"needs__publish__result": state}))
             self.assertFalse(runs("prune", **{"needs__verify__result": state}))
+            self.assertFalse(runs("prune", **{"needs__verify-aarch64__result": state}))
         self.assertEqual(jobs["verify"]["name"], "Verify Linux Conn Server archive")
         for name, job in jobs.items():
             self.assertNotIn("continue-on-error", job, name)
@@ -5584,6 +5615,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
                              (("2", "", "2"), False)):
             plan_attempt, build_attempt, current = attempts
             status, out, summary, _ = run_step(publish, {"PLAN_ATTEMPT": plan_attempt, "CHECKS_ATTEMPT": plan_attempt,
+                                                         "VERSION": "1", "VERSION_AARCH64": "1", "BUILD_AARCH64_ATTEMPT": build_attempt,
                                                          "BUILD_ATTEMPT": build_attempt, "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
             if not ok:
@@ -5592,9 +5624,11 @@ class ConnServerWorkflowTests(unittest.TestCase):
                                            "GITHUB_RUN_ATTEMPT": current})
             self.assertEqual(status == 0, ok, attempts)
         # Protected checks from an earlier attempt never stand in for this one.
-        status, *_ = run_step(publish, {"PLAN_ATTEMPT": "2", "CHECKS_ATTEMPT": "1", "BUILD_ATTEMPT": "2",
-                                        "GITHUB_RUN_ATTEMPT": "2"})
-        self.assertNotEqual(status, 0)
+        env = {"PLAN_ATTEMPT": "2", "CHECKS_ATTEMPT": "2", "BUILD_ATTEMPT": "2", "GITHUB_RUN_ATTEMPT": "2",
+               "BUILD_AARCH64_ATTEMPT": "2", "VERSION": "1", "VERSION_AARCH64": "1"}
+        for key in ("CHECKS_ATTEMPT", "BUILD_AARCH64_ATTEMPT", "VERSION_AARCH64"):
+            status, *_ = run_step(publish, env | {key:"0"})
+            self.assertNotEqual(status, 0)
         # Only this attempt's artifact is downloaded and published.
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], "conn-server-linux-x86_64-attempt-${{ github.run_attempt }}")
@@ -5746,6 +5780,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         self.assertEqual(outputs, expected)
 
     def test_producer_gates_read_the_release_outputs(self):
+        self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-linux-aarch64"]["if"])
         self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
         self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
         signing = self.jobs["apple-signing-inputs"]["with"]
@@ -5758,7 +5793,8 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         guard = next(step for step in self.jobs["publish"]["steps"]
                      if step.get("name") == "Require same run attempt for release artifacts")
         self.assertIn("Partial workflow rerun refused in Publish main builds", guard["run"])
-        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
+        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "LINUX_ARM64_ATTEMPT": "1",
+                                            "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
                                             "GITHUB_RUN_ATTEMPT": "2"})
         self.assertEqual(status, 1)
 

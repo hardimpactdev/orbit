@@ -289,30 +289,32 @@ pub fn environment(bind: &Bind, smtp: MailTarget) -> String {
 
 /// `mail-dev`: Caddy for the UI's Route, and Mailpit. The role is installed only once both listeners answer.
 pub fn install(s: &Settings) -> Vec<Step> {
-    let names = fleet(s);
+    let effective = s.effective();
+    let arch = effective.linux_arch();
+    let names = fleet(&effective);
     let user = names.user();
     let file = names.environment();
-    let binary = binary(s);
+    let binary = binary(&effective);
     let bind = Bind {
-        interface: s.wireguard_interface().to_owned(),
-        prefix: s.prefix.clone(),
+        interface: effective.wireguard_interface().to_owned(),
+        prefix: effective.prefix.clone(),
         database: names.data(),
         file: Owned::new(file.clone(), "root", &user, 0o640),
     };
-    let mut steps = caddy::install(s);
+    let mut steps = caddy::install(&effective);
     steps.extend([
         Step::User {
             name: user.clone(),
             home: names.data(),
         },
-        Step::Dir(Owned::root(s.etc(), 0o755)),
-        Step::Dir(Owned::root(s.lib(), 0o755)),
+        Step::Dir(Owned::root(effective.etc(), 0o755)),
+        Step::Dir(Owned::root(effective.lib(), 0o755)),
         Step::Dir(Owned::new(names.data(), &user, &user, 0o750)),
         Step::Release {
-            prefix: s.prefix.clone(),
+            prefix: effective.prefix.clone(),
             package: PACKAGE.into(),
             version: pins::MAILPIT_VERSION.into(),
-            artifact: pins::MAILPIT_TARBALL,
+            artifact: pins::mailpit_tarball(arch),
             source: "mailpit".into(),
         },
         Step::MailpitBind(bind.clone()),
@@ -321,7 +323,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
             content: render(
                 UNIT,
                 &[
-                    ("prefix", &s.prefix),
+                    ("prefix", &effective.prefix),
                     ("user", &user),
                     ("environment", &file),
                     ("mailpit", &binary),
@@ -443,6 +445,22 @@ pub(in crate::executor) mod tests {
         assert!(at(&service) < at(&Step::MailpitAnswers(bind)));
         assert!(steps.iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-alt-caddy.service")));
+    }
+
+    #[test]
+    fn arm64_install_selects_verified_arm64_mailpit_tarball() {
+        let s = settings("orbit-alt").with_role_settings(&orbit_proto::RoleSettings {
+            linux_architecture: Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64),
+            ..Default::default()
+        });
+        let steps = install(&s);
+        assert!(steps.contains(&Step::Release {
+            prefix: "orbit-alt".into(),
+            package: "mailpit".into(),
+            version: pins::MAILPIT_VERSION.into(),
+            artifact: pins::MAILPIT_TARBALL_LINUX_ARM64,
+            source: "mailpit".into(),
+        }));
     }
 
     #[test]

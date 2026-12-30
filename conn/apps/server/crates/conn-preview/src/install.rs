@@ -474,13 +474,11 @@ mod tests {
         path
     }
     fn version_fixture(path: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(
+        conn_support::test_util::executable(
             path,
-            format!("#!/bin/sh\nprintf '%s\\n' 'Google Chrome for Testing {version}'\n"),
+            &format!("#!/bin/sh\nprintf '%s\\n' 'Google Chrome for Testing {version}'\n"),
         )
         .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     #[tokio::test]
     async fn configured_browser_precedes_the_development_cache() {

@@ -155,6 +155,58 @@ async fn a_page_runs_the_same_queries_for_0_1_and_100_rows(_app: Application) {
 }
 
 #[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn linux_capacity_prioritizes_nested_fleets_then_fifo_in_both_views(_app: Application) {
+    projects().await;
+    let host = fake("asleep").await;
+    store::sql("INSERT INTO project_nested_fleets (project_id) VALUES (2)")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    for (n, project) in (0_i64..).zip([1, 2, 1, 2]) {
+        let task = seed(project, "todo", None, TaskMode::Automated).await;
+        let at = now + chrono::Duration::seconds(n);
+        store::reserve_instance(task, &format!("queued-{n}"))
+            .await
+            .unwrap();
+        store::request_start(task, at).await.unwrap();
+        store::wait_linux_capacity(
+            task,
+            orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+            "Queued",
+            at,
+        )
+        .await
+        .unwrap();
+        ids.push(task);
+    }
+    let expected = [ids[1], ids[3], ids[0], ids[2]];
+    assert_eq!(store::linux_queued_starts().await.unwrap(), expected);
+    let caller = orbit_extension::testing::caller("operator");
+    let reader = Reader {
+        host: &*host,
+        caller: &caller,
+    };
+    for rows in [
+        page(reader, json!({})).await,
+        page(reader, json!({"view":"summary"})).await,
+    ] {
+        for (position, id) in (1_i64..).zip(&expected) {
+            let item = rows["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == *id)
+                .unwrap();
+            assert_eq!(item["start_waiting"]["position"], position, "{item}");
+            assert_eq!(store::position(*id).await.unwrap(), Some(position));
+        }
+    }
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     projects().await;
     let host = fake("asleep").await;

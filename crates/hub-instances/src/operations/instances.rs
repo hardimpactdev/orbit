@@ -471,7 +471,7 @@ fn process_plan_target(
     for_create: bool,
     staged: bool,
 ) -> jobs::InstanceTarget {
-    let role = if i.is_default() || staged {
+    let role = if i.has_own_seed() || staged {
         jobs::InstanceRole::Default
     } else {
         jobs::InstanceRole::Copy
@@ -591,7 +591,18 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-                    let base_branch = linux_copy_base_branch(&p, &d, nested_task);
+                    let policy = if d.is_arm_default() {
+                        Some(
+                            idb::by_name(i.project_id, idb::DEFAULT)
+                                .await
+                                .map_err(db_err)?
+                                .ok_or("the primary default was removed")?,
+                        )
+                    } else {
+                        None
+                    };
+                    let base_branch =
+                        linux_copy_base_branch(&p, policy.as_ref().unwrap_or(&d), nested_task);
                     let mut source = json!({"instance_id": d.id});
                     if d.node != i.node {
                         source["replica"] = json!(
@@ -609,6 +620,22 @@ async fn create_phases(
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
             let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+            let build_commit = if i.is_arm_default() {
+                let primary = idb::by_name(i.project_id, idb::DEFAULT)
+                    .await
+                    .map_err(db_err)?
+                    .filter(|primary| {
+                        primary.branch == i.branch && primary.status == status::ACTIVE
+                    })
+                    .ok_or("ARM64 build needs an active default on the same branch")?;
+                let commit = primary
+                    .seed_commit
+                    .filter(|sha| crate::api::instances::valid_commit(sha))
+                    .ok_or("The default has no committed seed")?;
+                Some(commit)
+            } else {
+                None
+            };
             // The host fetch uses a read grant. The workspace requests its own credentials when needed.
             let source_token =
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
@@ -658,6 +685,7 @@ async fn create_phases(
                 "source_token": source_token,
                 "branch": i.branch,
                 "base_branch": base_branch,
+                "build_commit": build_commit,
                 "source": source,
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
@@ -668,7 +696,7 @@ async fn create_phases(
                 "processes": jobs::instance_params(&plan.records),
                 "dev_env": {"domain": domain},
                 // A staged default takes its seed as the default does.
-                "seed": i.is_default() || candidate,
+                "seed": i.has_own_seed() || candidate,
                 "php_index": php_index_policy(&i, &p),
                 "seed_archive": seed_order,
                 "agent_home_files": files,
@@ -716,6 +744,11 @@ async fn create_phases(
                 field("branch")?,
                 field("commit")?,
             );
+            if let Some(expected) = build_commit
+                && (expected != commit || made["seed"]["snapshot"] != format!("seed-{expected}"))
+            {
+                return Err("The native build did not return the requested seed".into());
+            }
             idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
                 .await
                 .map_err(db_err)?;
@@ -954,10 +987,7 @@ async fn vm_create_params(
         .await?
         .is_some_and(|node| node.settings.task_instances == Some(true));
     let approval = crate::db::provider_approval::load().await.map_err(db_err)?;
-    let verified_clis = approval
-        .templates()
-        .filter(|_| pooled)
-        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+    let verified_clis = approval.template_digest().filter(|_| pooled);
     Ok(json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -1328,7 +1358,7 @@ const DEFAULT_AUTOMATIC_ORIGIN: &str = "auto";
 
 /// The Operation input identifies automatic development deploys as `auto`.
 pub(super) fn automatic_deploy_origin(i: &Instance) -> &'static str {
-    if i.is_default() {
+    if i.has_own_seed() {
         DEFAULT_AUTOMATIC_ORIGIN
     } else {
         crate::db::deployments::origin::AUTOMATIC
@@ -1359,7 +1389,7 @@ pub(crate) async fn record_seed_waiting_deploy(
     commit: Option<&str>,
     origin: &str,
 ) -> crate::db::Result<crate::db::Operation> {
-    debug_assert!(i.is_default());
+    debug_assert!(i.has_own_seed());
     let mut input =
         json!({"instance_id": i.id, "commit": commit, "origin": origin, WAITS_FOR_SEED: true});
     if let Some(worker) = &i.worker_node {
@@ -1481,7 +1511,7 @@ async fn deploy_default(
                 crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
                 let plan =
                     jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
-                let boot_autostart = if i.is_default() {
+                let boot_autostart = if i.has_own_seed() {
                     Some(if i.never_sleep { "default" } else { "disable" })
                 } else {
                     None
@@ -1515,6 +1545,12 @@ async fn deploy_default(
                 }
                 let answer = async {
                     let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+                    if i.is_arm_default() && out["commit"].as_str() != commit.as_deref() {
+                        return Err(JobError::coded(
+                            "instance.default_seed_missing",
+                            "Native deploy returned another commit",
+                        ));
+                    }
                     let commit = out["commit"]
                         .as_str()
                         .ok_or("deploy: the answer has no commit")?

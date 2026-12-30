@@ -31,8 +31,8 @@ class OtherRuntimeTests(unittest.TestCase):
 
     def test_only_runtimes_the_hub_does_not_deploy_count(self):
         self.assertEqual(self.found([]), [])
-        # Both of the Agent's platforms follow the Agent.
-        hub_deploys = [rs.HUB, rs.AGENT_LINUX, rs.AGENT_DARWIN, rs.DNS_LINUX, rs.BUS_LINUX]
+        # All three Agent platforms follow the Agent.
+        hub_deploys = [rs.HUB, rs.AGENT_LINUX, rs.AGENT_LINUX_AARCH64, rs.AGENT_DARWIN, rs.DNS_LINUX, rs.BUS_LINUX]
         self.assertEqual(self.found(hub_deploys), [])
         for artifact in set(rs.COMPONENTS) - set(hub_deploys):
             with self.subTest(artifact):

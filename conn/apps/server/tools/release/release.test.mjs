@@ -225,12 +225,12 @@ test("gate CLI: prints outputs, exits 1 on refusal, reads the workspace version"
  * Packs the release folder in `stage` into `out` with GNU tar and release-tarball.mjs's flags. macOS has only
  * bsdtar, without --sort, --mtime and --mode: there it writes the same GNU format, owner and modes.
  */
-function packTar(stage, out) {
+function packTar(stage, out, folder = N.linuxFolder) {
   const gnu = /GNU tar/.test(NodeChildProcess.spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout ?? "");
   const script = gnu
     ? 'tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"'
     : 'chmod -R u+rwX,go+rX,go-w "$1/$2" && COPYFILE_DISABLE=1 tar --format gnutar --uid 0 --gid 0 --numeric-owner -C "$1" -cf - "$2" | gzip -n -9 > "$3"';
-  const tar = NodeChildProcess.spawnSync("sh", ["-c", script, "sh", stage, N.linuxFolder, out], { encoding: "utf8" });
+  const tar = NodeChildProcess.spawnSync("sh", ["-c", script, "sh", stage, folder, out], { encoding: "utf8" });
   NodeAssert.equal(tar.status, 0, tar.stderr);
 }
 
@@ -655,8 +655,8 @@ function elf({ version = V, dynamic = false, machine = 62 } = {}) {
 }
 
 /** The release folder's members, with a runnable static conn-server and a working SDK host. */
-function connServerMembers({ exe = elf(), drop = [], extra = [] } = {}) {
-  const t = N.linuxFolder;
+function connServerMembers({ exe = elf(), folder = N.linuxFolder, drop = [], extra = [] } = {}) {
+  const t = folder;
   const sdk = `${t}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk`;
   return [
     { path: t, type: "dir", mode: 0o755 },
@@ -675,21 +675,26 @@ function connServerMembers({ exe = elf(), drop = [], extra = [] } = {}) {
 }
 
 /** A folder with the archive and its sidecar. */
-function connServerPair(options = {}, { sidecar } = {}) {
+function connServerPair(options = {}, { sidecar, platform = R.CONN_SERVER_PLATFORM } = {}) {
   const dir = tmp();
   const stage = NodePath.join(dir, "stage");
-  for (const m of connServerMembers(options)) {
+  const pairNames = R.connServerNames(CONN_SERVER_SHA, platform);
+  const folder = platform === "linux-aarch64" ? N.linuxArm64Folder : N.linuxFolder;
+  const defaultExe = platform === "linux-aarch64" ? elf({ machine: 183 }) : elf();
+  const members = connServerMembers({ folder, exe: defaultExe, ...options });
+  const topFolder = options.folder ?? folder;
+  for (const m of members) {
     const path = NodePath.join(stage, m.path);
     if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
     else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
   }
   const out = NodePath.join(dir, "out");
   NodeFS.mkdirSync(out);
-  const archive = NodePath.join(out, SN.archive);
-  packTar(stage, archive);
+  const archive = NodePath.join(out, pairNames.archive);
+  packTar(stage, archive, topFolder);
   const digest = R.sha256(NodeFS.readFileSync(archive));
-  NodeFS.writeFileSync(NodePath.join(out, SN.sidecar), sidecar ?? R.connServerSidecar(digest, SN.archive));
-  return { out, archive, digest };
+  NodeFS.writeFileSync(NodePath.join(out, pairNames.sidecar), sidecar ?? R.connServerSidecar(digest, pairNames.archive));
+  return { out, archive, digest, pairNames };
 }
 
 const checkConnServer = (out, extra = []) => cli(["check-conn-server", out, "--sha", CONN_SERVER_SHA, "--version", V, ...extra]);
@@ -700,16 +705,29 @@ const verify = (out, extra = []) => NodeChildProcess.spawnSync("bash", [VERIFY, 
   env: { PATH: process.env.PATH, HOME: tmp() },
 });
 
-test("conn-server: names are commit-keyed and refuse anything but a full lowercase commit", () => {
+test("conn-server: names are commit-keyed and refuse anything but a full lowercase commit or supported platform", () => {
   NodeAssert.deepEqual(SN, { archive: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz`, sidecar: `conn-server-${CONN_SERVER_SHA}-linux-x86_64.tar.gz.sha256` });
+  NodeAssert.deepEqual(R.connServerNames(CONN_SERVER_SHA, "linux-aarch64"), {
+    archive: `conn-server-${CONN_SERVER_SHA}-linux-aarch64.tar.gz`,
+    sidecar: `conn-server-${CONN_SERVER_SHA}-linux-aarch64.tar.gz.sha256`,
+  });
   for (const bad of ["C".repeat(40), "c".repeat(39), "", undefined, `${"c".repeat(40)}/..`]) NodeAssert.throws(() => R.connServerNames(bad), R.ReleaseError);
+  for (const badPlatform of ["darwin-arm64", "linux-arm64", "windows-x86_64", ""]) {
+    NodeAssert.throws(() => R.connServerNames(CONN_SERVER_SHA, badPlatform), R.ReleaseError);
+  }
 });
 
-test("conn-server: static ELF check accepts a static x86-64 executable and refuses the rest", () => {
+test("conn-server: static ELF check accepts matching static x86-64 and aarch64 executables and refuses cross-arch or dynamic", () => {
   NodeAssert.deepEqual(R.staticElfProblems(elf()), []);
+  NodeAssert.deepEqual(R.staticElfProblems(elf(), "linux-x86_64"), []);
+  NodeAssert.deepEqual(R.staticElfProblems(elf({ machine: 183 }), "linux-aarch64"), []);
+  NodeAssert.deepEqual(R.staticElfProblems(elf({ machine: 183 }), "linux-arm64"), []);
   NodeAssert.match(R.staticElfProblems(elf({ dynamic: true })).join(), /program interpreter/);
+  NodeAssert.match(R.staticElfProblems(elf({ machine: 183, dynamic: true }), "linux-aarch64").join(), /program interpreter/);
   NodeAssert.match(R.staticElfProblems(elf({ machine: 183 })).join(), /not x86-64/);
+  NodeAssert.match(R.staticElfProblems(elf(), "linux-aarch64").join(), /not aarch64/);
   NodeAssert.match(R.staticElfProblems(MACHO).join(), /not an ELF/);
+  NodeAssert.match(R.staticElfProblems(MACHO, "linux-aarch64").join(), /not an ELF/);
   NodeAssert.match(R.staticElfProblems(Buffer.from("\x7fELF")).join(), /not an ELF/);
 });
 
@@ -721,13 +739,19 @@ function executable(bytes, name = "conn-server") {
   return path;
 }
 
-test("release-tarball: the linux-x64 binary check refuses dynamic and non-ELF files; macos-arm64 skips it", () => {
+test("release-tarball: Linux binary checks enforce static matching-arch ELF; macos-arm64 skips it", () => {
   NodeAssert.deepEqual(R.releaseBinaryProblems("linux-x64", executable(elf())), []);
+  NodeAssert.deepEqual(R.releaseBinaryProblems("linux-arm64", executable(elf({ machine: 183 }))), []);
   const dynamic = executable(elf({ dynamic: true }));
   NodeAssert.deepEqual(R.releaseBinaryProblems("linux-x64", dynamic), [`${dynamic}: dynamically linked: it names a program interpreter`]);
+  const dynamicArm = executable(elf({ machine: 183, dynamic: true }));
+  NodeAssert.deepEqual(R.releaseBinaryProblems("linux-arm64", dynamicArm), [`${dynamicArm}: dynamically linked: it names a program interpreter`]);
   NodeAssert.match(R.releaseBinaryProblems("linux-x64", executable(elf({ machine: 183 }))).join(), /not x86-64/);
+  NodeAssert.match(R.releaseBinaryProblems("linux-arm64", executable(elf())).join(), /not aarch64/);
   NodeAssert.match(R.releaseBinaryProblems("linux-x64", executable(MACHO)).join(), /not an ELF/);
+  NodeAssert.match(R.releaseBinaryProblems("linux-arm64", executable(MACHO)).join(), /not an ELF/);
   NodeAssert.match(R.releaseBinaryProblems("linux-x64", NodePath.join(tmp(), "missing")).join(), /unreadable/);
+  NodeAssert.match(R.releaseBinaryProblems("linux-arm64", NodePath.join(tmp(), "missing")).join(), /unreadable/);
   // The Mac build is a Mach-O; the Linux check never reads it, nor a path that is not there.
   NodeAssert.deepEqual(R.releaseBinaryProblems("macos-arm64", executable(MACHO)), []);
   NodeAssert.deepEqual(R.releaseBinaryProblems("macos-arm64", NodePath.join(tmp(), "missing")), []);
@@ -886,10 +910,41 @@ test("conn-server-verify.sh: runs the extracted executable and SDK host after th
   NodeAssert.equal(verify(host.out).status, 1);
 });
 
-test("conn-server-verify.sh: refuses to run downloads while a GitHub token is set", () => {
+test("conn-server: check-conn-server passes linux-aarch64 layout and rejects cross-arch x86-64 binaries", () => {
+  const arm = connServerPair({}, { platform: "linux-aarch64" });
+  const ok = checkConnServer(arm.out, ["--platform", "linux-aarch64", "--sha256", arm.digest]);
+  NodeAssert.equal(ok.status, 0, ok.stderr);
+  NodeAssert.match(ok.stdout, new RegExp(`ok ${arm.pairNames.archive}: sha256 ${arm.digest}`));
+
+  // check-archive accepts linux-arm64 without --commit.
+  const archiveCheck = cli(["check-archive", arm.archive, "--kind", "linux-arm64", "--version", V]);
+  NodeAssert.equal(archiveCheck.status, 0, archiveCheck.stderr);
+
+  // An x86-64 executable packaged under linux-aarch64 is rejected.
+  const wrongBinary = connServerPair({ exe: elf() }, { platform: "linux-aarch64" });
+  const badBinary = checkConnServer(wrongBinary.out, ["--platform", "linux-aarch64"]);
+  NodeAssert.equal(badBinary.status, 1);
+  NodeAssert.match(badBinary.stderr, /not aarch64/);
+
+  // A linux-x64 folder inside a linux-aarch64 archive is rejected.
+  const wrongFolder = connServerPair({ folder: N.linuxFolder, exe: elf({ machine: 183 }) }, { platform: "linux-aarch64" });
+  const badFolder = checkConnServer(wrongFolder.out, ["--platform", "linux-aarch64"]);
+  NodeAssert.equal(badFolder.status, 1);
+  NodeAssert.match(badFolder.stderr, new RegExp(`outside ${N.linuxArm64Folder}`));
+
+  // An aarch64 pair cannot pass under linux-x86_64.
+  const wrongPlatform = checkConnServer(arm.out);
+  NodeAssert.equal(wrongPlatform.status, 1);
+  NodeAssert.match(wrongPlatform.stderr, /must hold exactly/);
+});
+
+test("conn-server-verify.sh: refuses to run downloads while a GitHub token is set or on unsupported platform", () => {
   const { out } = connServerPair();
   const result = NodeChildProcess.spawnSync("bash", [VERIFY, out, CONN_SERVER_SHA, V], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmp(), GITHUB_TOKEN: "x" } });
   NodeAssert.equal(result.status, 1);
   NodeAssert.match(result.stderr, /token set/);
   NodeAssert.equal(NodeChildProcess.spawnSync("bash", [VERIFY, out], { encoding: "utf8" }).status, 2);
+  const badPlatform = NodeChildProcess.spawnSync("bash", [VERIFY, "--platform", "darwin-arm64", out, CONN_SERVER_SHA, V], { encoding: "utf8" });
+  NodeAssert.equal(badPlatform.status, 2);
+  NodeAssert.match(badPlatform.stderr, /unsupported platform/);
 });

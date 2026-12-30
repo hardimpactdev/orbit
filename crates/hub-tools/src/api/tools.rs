@@ -426,9 +426,12 @@ fn check_pin(
     }
 }
 
-/// Enforces that a macOS core `orbit-agent` Tool pin passes verified retained signed Darwin
-/// Orbit Agent validation ([`jobs::verify_darwin_pin`]).
-async fn check_darwin_agent_pin(
+/// Enforces platform and architecture rules for core `orbit-agent` Tool pins:
+/// - on Linux, Hub agent-asset pins and manifest platforms must match the node's architecture
+///   ([`jobs::verify_linux_agent_pin`]);
+/// - on macOS, pins must pass verified retained signed Darwin Agent validation
+///   ([`jobs::verify_darwin_pin`]).
+async fn check_agent_pin(
     state: &AppState,
     node: &db::Node,
     manager: &str,
@@ -436,11 +439,17 @@ async fn check_darwin_agent_pin(
     desired_version: Option<&str>,
     release: Option<&Release>,
 ) -> ApiResult<()> {
-    if node.platform != "macos" || !tdb::is_core_tool(manager, package) {
+    if !tdb::is_core_tool(manager, package) {
         return Ok(());
     }
-    jobs::verify_darwin_pin(state, desired_version, release).await?;
-    Ok(())
+    match node.platform.as_str() {
+        "linux" => jobs::verify_linux_agent_pin(node, release),
+        "macos" => {
+            jobs::verify_darwin_pin(state, desired_version, release).await?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Checks a Tool's constraint (Orbit's `ToolDefinitionResolver::validate`): apt only, a valid range, and an exact version
@@ -1110,7 +1119,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         b.desired_version.as_deref(),
         b.release.as_ref(),
     )?;
-    check_darwin_agent_pin(
+    check_agent_pin(
         &state,
         &node,
         &manager,
@@ -1341,7 +1350,7 @@ async fn start_update(
         desired.as_deref(),
         release.as_ref(),
     )?;
-    check_darwin_agent_pin(
+    check_agent_pin(
         state,
         node,
         &tool.manager,
@@ -1574,7 +1583,7 @@ async fn converge(
     };
     for tool in &chosen {
         check_manager(&record, &tool.manager)?;
-        check_darwin_agent_pin(
+        check_agent_pin(
             &state,
             &record,
             &tool.manager,

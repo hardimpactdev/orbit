@@ -18,7 +18,7 @@ Usage:
 
 Options:
   --self-test              Run isolated offline fixtures and mutation checks.
-  --platform TARGET        linux-x64 (default) or darwin-arm64 (layout only).
+  --platform TARGET        linux-x64 (default), linux-arm64 or darwin-arm64 (layout only).
   --cache-dir DIR          Read-only local cache of pinned packages named
                            claude-code-<ver>.tgz, codex-<ver>.tar.gz, agy-<ver>.tar.gz, grok-<ver>.
   --claude-archive FILE    Local Claude Code tarball.
@@ -58,7 +58,7 @@ while (( $# > 0 )); do
   esac
 done
 case $platform in
-  linux-x64|darwin-arm64) ;;
+  linux-x64|linux-arm64|darwin-arm64) ;;
   *) echo "Unsupported platform" >&2; exit 2 ;;
 esac
 
@@ -134,8 +134,16 @@ setup='
   /usr/bin/cp -L /usr/bin/python3 usr/bin/python3
   /usr/bin/ln -s dash bin/sh
   /usr/bin/ln -s /bin/env usr/bin/env
-  /usr/bin/cp -L /lib64/ld-linux-x86-64.so.2 lib64/
-  for src in /usr/lib/x86_64-linux-gnu /usr/lib/python3 /usr/lib/python3.*; do
+  case $(/usr/bin/uname -m) in
+    x86_64)
+      /usr/bin/cp -L /lib64/ld-linux-x86-64.so.2 lib64/
+      libs=/usr/lib/x86_64-linux-gnu ;;
+    aarch64)
+      /usr/bin/cp -L /lib/ld-linux-aarch64.so.1 usr/lib/
+      libs=/usr/lib/aarch64-linux-gnu ;;
+    *) exit 2 ;;
+  esac
+  for src in "$libs" /usr/lib/python3 /usr/lib/python3.*; do
     [ -d "$src" ] || continue
     d="${src#/usr/lib/}"
     /usr/bin/mkdir -p "usr/lib/$d"

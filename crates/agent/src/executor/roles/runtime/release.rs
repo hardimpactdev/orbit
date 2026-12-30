@@ -3,8 +3,9 @@
 //! - PHP is the whole static build (`bin/php`, `bin/frankenphp`, `modules/`, its manifests) from a `.tar.gz` that may
 //!   hold no links. Before it is published, and again on every converge that finds it, [`super::verify_php`] checks its
 //!   executables and modules against the static PHP definition of its minor, and PHP must report the pinned patch.
-//! - Bun is the official release `.zip`, whose one folder (`bun-linux-x64` or `bun-linux-x64-baseline`) holds `bun`.
-//!   Only that file is taken, as `bin/bun`, with `bin/bunx` a relative link to it; it must report the pinned patch.
+//! - Bun is the official release `.zip`, whose one folder (`bun-linux-x64`, `bun-linux-x64-baseline`, or
+//!   `bun-linux-aarch64` matching the node's Linux architecture) holds `bun`. Only that file is taken, as `bin/bun`,
+//!   with `bin/bunx` a relative link to it; it must report the pinned patch.
 //!
 //! A folder that exists is complete. A new one unpacks under a sibling staging name, is checked, owned by root (when
 //! the agent runs as root) and sealed, and is renamed into place last ([`super::stage`]), so a failure or an
@@ -19,6 +20,7 @@ use orbit_agent_tools::tarball::{self, Symlinks};
 use orbit_agent_tools::zip;
 use orbit_command::BoundedCommand;
 use orbit_host::System;
+use orbit_proto::role_settings::LinuxArchitecture;
 
 use super::stage::{self, Existing, Staged};
 
@@ -60,15 +62,16 @@ impl Language {
 ///
 /// # Errors
 ///
-/// Fails, leaving every published folder as it was, when the version is no folder name, the archive does not unpack
-/// safely or lacks a required file, the release does not run, reports another version or (PHP) lacks a required
-/// module, or the folder cannot be published.
+/// Fails, leaving every published folder as it was, when no verified artifact is pinned for `arch`, the version is no
+/// folder name, the archive does not unpack safely or lacks a required file, the release does not run, reports another
+/// version or (PHP) lacks a required module, or the folder cannot be published.
 pub(in crate::executor::roles) fn install(
     language: Language,
     root: &Path,
     minor: &str,
     version: &str,
-    archive: &super::Download,
+    arch: LinuxArchitecture,
+    archive: Option<&super::Download>,
     system: &impl System,
 ) -> Result<bool, String> {
     let label = language.label();
@@ -93,6 +96,7 @@ pub(in crate::executor::roles) fn install(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io("read", error)),
     }
+    let archive = archive.ok_or_else(|| missing_pin_error(language, minor, version, arch))?;
     let archive = archive.obtain()?;
     let stage = Staged::new(&dir).map_err(|e| io("stage", e))?;
     match language {
@@ -103,9 +107,17 @@ pub(in crate::executor::roles) fn install(
         Language::Bun => {
             let bin = stage.path().join("bin");
             fs::create_dir(&bin).map_err(|e| io("stage", e))?;
-            zip::extract_one(archive, is_bun, &bin.join("bun"), MAX_BUN_BYTES).map_err(|e| {
-                format!("the {label} {version} archive has no single bun-linux-x64*/bun: {e}")
-            })?;
+            let expected = match arch {
+                LinuxArchitecture::X86_64 => "bun-linux-x64*/bun",
+                LinuxArchitecture::Aarch64 => "bun-linux-aarch64/bun",
+            };
+            zip::extract_one(
+                archive,
+                |name| is_bun(name, arch),
+                &bin.join("bun"),
+                MAX_BUN_BYTES,
+            )
+            .map_err(|e| format!("the {label} {version} archive has no single {expected}: {e}"))?;
             std::os::unix::fs::symlink("bun", bin.join("bunx")).map_err(|e| io("link bunx", e))?;
         }
     }
@@ -120,10 +132,29 @@ pub(in crate::executor::roles) fn install(
     Ok(true)
 }
 
-/// Whether `name` is the Bun binary in a release zip's one folder.
-fn is_bun(name: &str) -> bool {
-    name.split_once('/')
-        .is_some_and(|(top, rest)| top.starts_with("bun-linux-x64") && rest == "bun")
+/// Clear error returned when Core YAML has no verified artifact for `arch` yet.
+pub(in crate::executor::roles) fn missing_pin_error(
+    language: Language,
+    minor: &str,
+    version: &str,
+    arch: LinuxArchitecture,
+) -> String {
+    format!(
+        "{} {minor} ({version}) has no verified linux-{} artifact pinned in core.yaml yet",
+        language.label(),
+        arch.machine()
+    )
+}
+
+/// Whether `name` is the Bun binary in a release zip's one folder for `arch`.
+fn is_bun(name: &str, arch: LinuxArchitecture) -> bool {
+    name.split_once('/').is_some_and(|(top, rest)| {
+        let folder_ok = match arch {
+            LinuxArchitecture::X86_64 => top.starts_with("bun-linux-x64"),
+            LinuxArchitecture::Aarch64 => top == "bun-linux-aarch64",
+        };
+        folder_ok && rest == "bun"
+    })
 }
 
 /// The build's modules and FrankenPHP, then the patch PHP itself reports.

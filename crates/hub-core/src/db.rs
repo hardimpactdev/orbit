@@ -196,6 +196,11 @@ pub struct Role {
 }
 
 impl Node {
+    pub fn is_linux_arm64(&self) -> bool {
+        self.platform == "linux"
+            && self.settings.linux_arch() == orbit_proto::role_settings::LinuxArchitecture::Aarch64
+    }
+
     /// Whether this node's agent has ever checked in: a presence put recorded its seal key and version. New
     /// credentials clear the seal key; the version stays.
     pub fn has_checked_in(&self) -> bool {
@@ -1395,6 +1400,11 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     // even if a later deployment step failed.
     let refresh_source = match op.kind.as_str() {
         crate::operations::kinds::instances::DEPLOY => seeded,
+        crate::operations::kinds::instances::CREATE
+            if op.status == Status::Succeeded && op.input["name"] == instances::ARM_DEFAULT =>
+        {
+            seeded
+        }
         orbit_proto::action::INSTANCE_REPLICA if op.input["enabled"] == true => {
             op.input["source_instance_id"].as_i64()
         }

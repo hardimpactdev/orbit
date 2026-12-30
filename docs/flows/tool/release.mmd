@@ -15,8 +15,8 @@ sequenceDiagram
   %%> Request:
   %%> - `manager` is `release` or `agent`
   %%> - `release` runs on Linux nodes; `agent` runs on Linux (systemd) and macOS (launchd) nodes (`422 tool.manager_unsupported`)
-  %%> - an agent pin from `hub:agent-asset:pin` names its build: Linux by default (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Agent archive only, returning `409 hub.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
-  %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only); on macOS `agent` requires a 40-char commit SHA, `source: "orbit-agent"`, no `unit`, and the Hub's verified retained signed `darwin-arm64` pin URL and archive SHA-256
+  %%> - an agent pin from `hub:agent-asset:pin` names its build: `linux-x86_64` by default or `platform=linux-aarch64` for ARM64 Linux (GitHub `builds-main` checksum), `platform=darwin-arm64` for macOS (verified retained signed Darwin Agent archive only, returning `409 hub.agent_asset_not_ready` when missing, in progress, not retained, or corrupt, with no unsigned fallback)
+  %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only); on Linux, a Hub agent-asset pin or `release.manifest.platform` must match the node's architecture (`linux-x86_64` or `linux-aarch64`, else `422 tool.release_invalid`); on macOS `agent` requires a 40-char commit SHA, `source: "orbit-agent"`, no `unit`, and the Hub's verified retained signed `darwin-arm64` pin URL and archive SHA-256
   Note over GW: Validate pin and hold node<br/>Tool: installing or updating
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and node (`404 not_found`)
@@ -64,7 +64,7 @@ sequenceDiagram
       %%> - on any activation, agent, or managed proxy failure, restores `previous` in its prior layout (`live` with signature and digest check, or `current -> previous`), restarts the previous agent (and any restarted managed proxy) with readiness checks, and reports `rolled_back` (`tool.agent_signature_invalid`, `tool.agent_replace_failed`, `tool.agent_health_check_failed`) or `rollback_failed` (`tool.agent_rollback_failed`)
       N-->>GW: Presence put on $KV.orbit_presence.{node}<br/>install.id · outcome · runtime_version
       %%> What it does:
-      %%> - on macOS, `hub:agent-asset:download` serves the retained signed archive only to the bound managed macOS peer whose stored `orbit-agent` pin matches `(commit, sha256)` (`403 hub.agent_asset_forbidden`, `409 hub.agent_asset_not_ready`, `503 hub.agent_assets_disabled`)
+      %%> - on Linux, `hub:agent-asset:download` serves `linux-x86_64` and `linux-aarch64` builds only to a Linux WireGuard peer of the matching architecture (`403 hub.agent_asset_forbidden`); on macOS, it serves the retained signed archive only to the bound managed macOS peer whose stored `orbit-agent` pin matches `(commit, sha256)` (`403 hub.agent_asset_forbidden`, `409 hub.agent_asset_not_ready`, `503 hub.agent_assets_disabled`)
       %%> - the Hub waits up to 120 s for the matching `install.id` outcome and on macOS confirms the reported `binary_sha256` matches the verified signed executable digest distinct from the tarball digest (`tool.agent_runtime_drift` on mismatch)
     end
     Note over GW: Record outcome<br/>installed · restored intent · failed

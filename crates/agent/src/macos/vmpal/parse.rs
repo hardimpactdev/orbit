@@ -18,9 +18,18 @@ pub(crate) struct VmEntry {
     pub(crate) id: Option<String>,
     #[serde(default)]
     pub(crate) state: Option<String>,
+    #[serde(default)]
+    guest: Option<String>,
 }
 
 impl VmEntry {
+    /// Only an explicit Linux guest can share the host during a Mac template refresh.
+    pub(crate) fn is_linux(&self) -> bool {
+        self.guest
+            .as_deref()
+            .is_some_and(|guest| guest.eq_ignore_ascii_case("linux"))
+    }
+
     /// Whether `vmpal list --json` reported this VM as stopped.
     pub(crate) fn is_stopped(&self) -> bool {
         self.state
@@ -177,7 +186,7 @@ pub(crate) fn is_vm_limit_error(stdout: &str, stderr: &str) -> bool {
 /// A name is a usable VMPal address only when both the name and VM identity are unique.
 pub(super) fn stopped_identity(listed: &[VmEntry], name: &str) -> Option<uuid::Uuid> {
     let (vm, id) = unique_identity(listed, name)?;
-    vm.is_stopped().then_some(id)
+    (vm.is_stopped() && !vm.is_linux()).then_some(id)
 }
 
 pub(super) fn unique_identity<'a>(
@@ -228,7 +237,7 @@ pub(super) fn orphans(listed: &[VmEntry], inventory: &HashSet<u64>) -> Vec<(u64,
 pub(crate) fn templates(listed: &[VmEntry]) -> Vec<String> {
     listed
         .iter()
-        .filter(|vm| vm.is_stopped() && !is_ephemeral_clone(&vm.name))
+        .filter(|vm| !vm.is_linux() && vm.is_stopped() && !is_ephemeral_clone(&vm.name))
         .map(|vm| vm.name.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -241,13 +250,16 @@ pub(crate) fn templates(listed: &[VmEntry]) -> Vec<String> {
 pub(crate) fn running_templates(listed: &[VmEntry]) -> Vec<String> {
     let stopped: HashSet<&str> = listed
         .iter()
-        .filter(|vm| vm.is_stopped() && !is_ephemeral_clone(&vm.name))
+        .filter(|vm| !vm.is_linux() && vm.is_stopped() && !is_ephemeral_clone(&vm.name))
         .map(|vm| vm.name.as_str())
         .collect();
     listed
         .iter()
         .filter(|vm| {
-            vm.is_active() && !is_ephemeral_clone(&vm.name) && !stopped.contains(vm.name.as_str())
+            !vm.is_linux()
+                && vm.is_active()
+                && !is_ephemeral_clone(&vm.name)
+                && !stopped.contains(vm.name.as_str())
         })
         .map(|vm| vm.name.clone())
         .collect::<BTreeSet<_>>()
@@ -265,6 +277,20 @@ mod tests {
          "internetAddress":"192.168.64.5","name":"nick-vm","state":"running","system":"macOS 27.2.1 (26B131)"},
         {"activity":null,"cpuCount":6,"id":"09A14BE1-90C9-4FD7-ACB3-09D8CBB099AA","internetAddress":null,
          "name":"mac-base","state":"stopped"}]}"#;
+
+    #[test]
+    fn linux_guests_are_never_mac_templates_and_keep_their_identity() {
+        let vms = parse_list(r#"{"vms":[
+            {"name":"builder","guest":"Linux","state":"running"},
+            {"name":"offline","guest":"linux","state":"stopped","id":"7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11"},
+            {"name":"gold","guest":"macOS","state":"stopped"}
+        ]}"#).unwrap();
+        assert_eq!(vms.len(), 3);
+        assert!(running_templates(&vms).is_empty());
+        assert_eq!(templates(&vms), ["gold"]);
+        assert!(stopped_identity(&vms, "offline").is_none());
+        assert!(unique_identity(&vms, "offline").is_some());
+    }
 
     #[test]
     fn lists_read_the_vms_array_of_the_real_cli() {
@@ -344,6 +370,7 @@ mod tests {
     fn templates_are_stopped_vms_that_are_not_ephemeral_clones() {
         let vm = |name: &str, state: &str| VmEntry {
             name: name.into(),
+            guest: None,
             id: None,
             state: Some(state.into()),
         };
@@ -358,6 +385,7 @@ mod tests {
             vm("mac-base", "stopped"),
             VmEntry {
                 name: "unknown".into(),
+                guest: None,
                 id: None,
                 state: None,
             },
@@ -370,6 +398,7 @@ mod tests {
     fn running_templates_are_active_non_ephemeral_vms_excluded_from_stopped_templates() {
         let vm = |name: &str, state: &str| VmEntry {
             name: name.into(),
+            guest: None,
             id: None,
             state: Some(state.into()),
         };
@@ -386,6 +415,7 @@ mod tests {
             vm("orbit-converge-verify-1", "starting"),
             VmEntry {
                 name: "unknown".into(),
+                guest: None,
                 id: None,
                 state: None,
             },

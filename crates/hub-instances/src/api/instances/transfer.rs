@@ -92,8 +92,14 @@ async fn start(
         let i = settled(&id, "instance.lifecycle_conflict").await?;
         distinct(&i, &body.node)?;
         guard_private_routes(&i, &body.node).await?;
-        app_dev(&state, &i.node, "source").await?;
+        let source = app_dev(&state, &i.node, "source").await?;
         let destination = app_dev(&state, &body.node, "destination").await?;
+        if source.settings.linux_arch() != destination.settings.linux_arch() {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "A development container needs a destination with the same CPU architecture.",
+            ));
+        }
         crate::api::refuse_app_dev_relocation(&destination.name).await?;
         // Also a default a promotion replaced: its copies still start from its seed.
         if !i.is_production() && idb::copies(i.id).await? > 0 {
@@ -123,7 +129,7 @@ async fn start(
 /// Whether `i` is a restricted Linux task copy: awake, it takes its Project's
 /// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs.
 pub async fn is_task_copy(i: &idb::Instance) -> ApiResult<bool> {
-    Ok(!i.is_default()
+    Ok(!i.has_own_seed()
         && idb::restricted_guest(i.id).await?
         && idb::vm_template(i.id).await?.is_none())
 }

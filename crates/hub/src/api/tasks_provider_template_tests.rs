@@ -387,7 +387,7 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
             json!({"template_id":TEMPLATE_ID, "request":{
                 "operation_id":op, "target":{"node":MAC, "name":name,
                     "recipe_revision":VERSION,
-                    "provider_clis":orbit_proto::provider_cli::ApprovedSet::core(),
+                    "provider_clis":orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64(),
                     "max_concurrent_vms":1}
             }})
         );
@@ -628,7 +628,9 @@ async fn rolled_out() {
 }
 
 fn approved() -> String {
-    orbit_proto::provider_cli::ApprovedSet::core().digest()
+    orbit_proto::provider_cli::ApprovedSet::core()
+        .without_linux_arm64()
+        .digest()
 }
 
 /// One pass of the Hub's worker, `seconds` from now: the refreshes it requested, once they ended.
@@ -820,7 +822,7 @@ async fn provider_template_takes_no_turn_during_a_hub_release(app: Application) 
 #[test]
 fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
     use laravel::crypt::{Cipher, Encrypter};
-    let mut withdrawn = orbit_proto::provider_cli::ApprovedSet::core();
+    let mut withdrawn = orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64();
     withdrawn.codex.version = "0.0.1".into();
     for (member, recorded) in [
         ("provider_clis", json!(withdrawn)),
@@ -906,7 +908,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
                 .collect();
             assert_eq!(refreshes.len(), 1);
             let target = &refreshes[0].params["request"]["target"];
-            let approved = orbit_proto::provider_cli::ApprovedSet::core();
+            let approved = orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64();
             assert_eq!(target["provider_clis"], json!(approved));
             assert!(target.get("recipe_sha256").is_none());
             assert_eq!(target["recipe_revision"], VERSION);
@@ -1043,7 +1045,7 @@ fn provider_template_that_is_not_verified_holds_back_the_model_release() {
         .await
         .unwrap();
         crate::presence::test_seen("alpha", "0.1.0", Utc::now()).await.unwrap();
-        let set = orbit_proto::provider_cli::ApprovedSet::core();
+        let set = orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64();
         let state = serde_json::from_value(json!({
             "node": "alpha", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "s",
             "provider_clis": {"approved": set.digest(), "active": set.versions(), "host": "managed"},

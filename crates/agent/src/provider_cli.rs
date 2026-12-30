@@ -58,6 +58,7 @@ impl AgentCli {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     LinuxX64,
+    LinuxArm64,
     DarwinArm64,
 }
 
@@ -65,26 +66,60 @@ impl Target {
     pub fn native() -> Option<Self> {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Some(Self::LinuxX64),
+            ("linux", "aarch64") => Some(Self::LinuxArm64),
             ("macos", "aarch64") => Some(Self::DarwinArm64),
             _ => None,
         }
     }
 
-    /// This platform's release of each CLI in the Hub's approved `set`. Never the recipe this Agent was built with.
-    pub fn pins(self, set: &ApprovedSet) -> [Pin; 4] {
-        AgentCli::ALL.map(|cli| {
+    /// Whether this target is a Linux node (`x86_64` or `aarch64`).
+    #[must_use]
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Self::LinuxX64 | Self::LinuxArm64)
+    }
+
+    /// The provider CLI target matching a Linux node architecture.
+    #[must_use]
+    pub const fn from_linux_arch(arch: orbit_proto::role_settings::LinuxArchitecture) -> Self {
+        match arch {
+            orbit_proto::role_settings::LinuxArchitecture::X86_64 => Self::LinuxX64,
+            orbit_proto::role_settings::LinuxArchitecture::Aarch64 => Self::LinuxArm64,
+        }
+    }
+
+    /// This platform's release of each CLI in the Hub's approved `set`, failing cleanly if a
+    /// legacy persisted set lacks `linux_arm64` artifacts for a Linux ARM64 node.
+    pub fn try_pins(self, set: &ApprovedSet) -> Result<[Pin; 4], String> {
+        let mut out = Vec::with_capacity(AgentCli::ALL.len());
+        for cli in AgentCli::ALL {
             let release = set
                 .release(cli.folder())
                 .expect("an approved set holds every known CLI");
-            Pin {
+            let artifact = match self {
+                Self::LinuxX64 => release.linux_x64.clone(),
+                Self::LinuxArm64 => release.linux_arm64.clone().ok_or_else(|| {
+                    format!(
+                        "{}: approved set has no linux-aarch64 artifact",
+                        cli.folder()
+                    )
+                })?,
+                Self::DarwinArm64 => release.darwin_arm64.clone(),
+            };
+            out.push(Pin {
                 cli,
                 version: release.version.clone(),
-                artifact: match self {
-                    Self::LinuxX64 => release.linux_x64.clone(),
-                    Self::DarwinArm64 => release.darwin_arm64.clone(),
-                },
-            }
-        })
+                artifact,
+            });
+        }
+        Ok(out
+            .try_into()
+            .expect("AgentCli::ALL has four provider CLIs"))
+    }
+
+    /// This platform's release of each CLI in the Hub's approved `set`. Never the recipe this Agent was built with.
+    pub fn pins(self, set: &ApprovedSet) -> [Pin; 4] {
+        self.try_pins(set)
+            .expect("approved set holds artifacts for this platform")
     }
 }
 
@@ -240,10 +275,10 @@ pub fn save_approved(state: &Path, set: &ApprovedSet) -> Result<(), String> {
         .map_err(|e| format!("save the provider CLIs: {e}"))
 }
 
-/// This platform's pins of the approved set, if the Hub sent one.
+/// This platform's pins of the approved set, if the Hub sent one with artifacts for this platform.
 pub fn approved_pins(state: &Path) -> Option<[Pin; 4]> {
     let target = Target::native()?;
-    load_approved(state).map(|set| target.pins(&set))
+    load_approved(state).and_then(|set| target.try_pins(&set).ok())
 }
 
 /// Records the outcome of activating the held set: `failed` names the error code, `None` clears an earlier failure.
@@ -317,6 +352,11 @@ fn executable(root: &Path, rel: &str, target: Target) -> Result<(), String> {
                 header.starts_with(b"\x7fELF\x02\x01\x01")
                     && matches!(header[16..18], [2 | 3, 0])
                     && header[18..20] == [62, 0]
+            }
+            Target::LinuxArm64 => {
+                header.starts_with(b"\x7fELF\x02\x01\x01")
+                    && matches!(header[16..18], [2 | 3, 0])
+                    && header[18..20] == [183, 0]
             }
             Target::DarwinArm64 => {
                 header.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1])
@@ -394,6 +434,7 @@ pub fn install(
             if cli == AgentCli::Claude {
                 let (os, cpu) = match target {
                     Target::LinuxX64 => ("linux", "x64"),
+                    Target::LinuxArm64 => ("linux", "arm64"),
                     Target::DarwinArm64 => ("darwin", "arm64"),
                 };
                 manifest(
@@ -414,11 +455,12 @@ pub fn install(
             ] {
                 executable(dest, rel, target)?;
             }
-            if target == Target::LinuxX64 {
+            if target.is_linux() {
                 executable(dest, "codex-resources/bwrap", target)?;
             }
             let triple = match target {
                 Target::LinuxX64 => "x86_64-unknown-linux-musl",
+                Target::LinuxArm64 => "aarch64-unknown-linux-musl",
                 Target::DarwinArm64 => "aarch64-apple-darwin",
             };
             manifest(
@@ -586,10 +628,40 @@ mod tests {
         );
         assert_eq!(claude.artifact, set.claude.linux_x64);
         assert_eq!(grok.artifact, set.grok.linux_x64);
+        let [claude_arm64, _, _, grok_arm64] = Target::LinuxArm64.pins(&set);
+        assert_eq!(
+            claude_arm64.artifact,
+            *set.claude.linux_arm64.as_ref().unwrap()
+        );
+        assert_eq!(grok_arm64.artifact, *set.grok.linux_arm64.as_ref().unwrap());
         assert_eq!(
             Target::DarwinArm64.pins(&set)[3].artifact,
             set.grok.darwin_arm64
         );
+
+        let mut legacy = set.clone();
+        legacy.claude.linux_arm64 = None;
+        assert!(Target::LinuxArm64.try_pins(&legacy).is_err());
+    }
+
+    #[test]
+    fn executable_validates_linux_arm64_elf_and_rejects_cross_arch() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, machine: u16| {
+            let mut header = [0u8; 64];
+            header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            header[16..18].copy_from_slice(&3u16.to_le_bytes());
+            header[18..20].copy_from_slice(&machine.to_le_bytes());
+            let path = dir.path().join(name);
+            fs::write(&path, header).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make("x64", 62);
+        make("arm64", 183);
+        executable(dir.path(), "x64", Target::LinuxX64).unwrap();
+        executable(dir.path(), "arm64", Target::LinuxArm64).unwrap();
+        assert!(executable(dir.path(), "x64", Target::LinuxArm64).is_err());
+        assert!(executable(dir.path(), "arm64", Target::LinuxX64).is_err());
     }
 
     #[test]

@@ -25,6 +25,7 @@ sequenceDiagram
   participant A as app-dev agent<br/>orbit-agent · Incus
   participant H as macOS host<br/>orbit-agent · VMPal
   C->>G: Create an Instance<br/>POST /api/v1/instances
+    %%> - For a Laravel app, create `default-aarch64` on an ARM64 Linux app-dev node beside its x86_64 default. It takes the default's branch and exact seed commit and builds from the local image with the Project's ordered setup steps. Later refreshes run the same dev deploy steps as the primary. An ARM copy takes this seed or a verified ARM replica only while the branch and commit agree with the primary. Nested fleets cannot opt in.
   %%> Request:
   %%> - `POST /api/v1/instances` and optional `Idempotency-Key` header
   %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, `seed_archive` (default only), and `databases` (up to 16 active database slugs defaulting to prefix `DB`, or `{slug, prefix}` objects)

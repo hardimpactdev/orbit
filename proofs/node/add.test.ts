@@ -30,20 +30,29 @@ test(
       await until("the removed Agent to go", 20, () => script(w, name, "test ! -e /etc/orbit/nats.nkey && echo gone || true") === "gone");
 
       const since = exec(w, name, ["date", "+%s"]);
-      const body = enrollment(w, name, { ssh_user: "orbit", roles: ["app-dev"] });
+      const machine = exec(w, name, ["uname", "-m"]);
+      expect(["x86_64", "aarch64"]).toContain(machine);
+      const body = enrollment(w, name, { ssh_user: "orbit", roles: ["app-dev"], settings: { linux_architecture: machine } });
       const joined = await section(observations, "join", () => run("POST", "/nodes", body, { kind: "node.add", node: name, seconds: 900 }));
       facts.push({ agent: steps(w, since) });
       expect(joined.result.roles_added).toEqual(["app-dev"]);
       expect(node(name)).toMatchObject({ online: true, roles: [{ role: "app-dev", status: "active" }] });
 
       // A fresh container host runs the pinned daemon without the VM package.
-      const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: { incus: { version: string } } };
+      const { packages } = Bun.YAML.parse(readFileSync("crates/core-yaml/core.yaml", "utf8")) as { packages: { incus: { version: string }; caddy: { version: string } } };
       const server = JSON.parse(exec(w, name, ["incus", "query", "/1.0"])).environment.server_version;
       expect(server.split(".").length === 2 ? server + ".0" : server).toBe(packages.incus.version);
       const installed = exec(w, name, ["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\\n", "incus*"]).split("\n");
       expect(installed).toContain("incus-base installed");
       expect(installed).toContain("incus-client installed");
+      const debArch = machine === "aarch64" ? "arm64" : "amd64";
+      for (const pkg of ["incus-base", "incus-client"]) {
+        expect(exec(w, name, ["dpkg-query", "-W", "-f=${Architecture}", pkg])).toBe(debArch);
+      }
       expect(installed).not.toContain("incus installed");
+      // Orbit extracts its own Caddy. Check the ELF machine field on that executable.
+      const caddy = `/opt/orbit/caddy/${packages.caddy.version}/caddy`;
+      expect(exec(w, name, ["od", "-An", "-j18", "-N2", "-tu2", caddy]).trim()).toBe(machine === "aarch64" ? "183" : "62");
       // The packages Incus and Caddy were installed from are gone.
       expect(exec(w, name, ["find", "/var/cache/orbit", "-name", "*.deb"])).toBe("");
 

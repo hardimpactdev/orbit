@@ -3984,3 +3984,98 @@ async fn pruner_protects_desired_installed_and_previous_versions_from_orbit_app_
     })
     .await;
 }
+
+#[tokio::test]
+async fn linux_conn_server_artifact_keys_stay_isolated_per_architecture() {
+    use orbit_proto::role_settings::LinuxArchitecture;
+
+    let x64 = ArtifactKey::linux_conn_server_for_arch(LinuxArchitecture::X86_64);
+    let arm = ArtifactKey::linux_conn_server_for_arch(LinuxArchitecture::Aarch64);
+    assert_eq!(x64.as_str(), "linux/conn-server");
+    assert_eq!(arm.as_str(), "linux/conn-server-aarch64");
+    assert_eq!(
+        ArtifactKey::parse("linux/conn-server-aarch64").unwrap(),
+        arm
+    );
+    assert!(x64.holds_linux_conn_server());
+    assert!(arm.holds_linux_conn_server());
+    assert!(!ArtifactKey::macos_conn_server().holds_linux_conn_server());
+
+    let app = test_app_in_memory();
+    app.scope(async || {
+        let now = Utc::now();
+        let x64_sha = commit_sha(0x61);
+        let arm_sha = commit_sha(0x62);
+        let x64_digest = sha256_hex(b"x64-conn-server");
+        let arm_digest = sha256_hex(b"arm64-conn-server");
+        let x64_paths = x64
+            .object_paths(
+                &x64_sha,
+                &format!("conn-server-{x64_sha}-linux-x86_64.tar.gz"),
+            )
+            .unwrap();
+        let arm_paths = arm
+            .object_paths(
+                &arm_sha,
+                &format!("conn-server-{arm_sha}-linux-aarch64.tar.gz"),
+            )
+            .unwrap();
+
+        config::record_publication(&config::NewPublication {
+            artifact_key: &x64.as_str(),
+            revision: &x64_sha,
+            s3_prefix: &x64_paths.prefix,
+            archive_filename: &format!("conn-server-{x64_sha}-linux-x86_64.tar.gz"),
+            archive_sha256: &x64_digest,
+            archive_bytes: 15,
+            signing_operation_id: None,
+            published_at: now,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            config::latest_active_linux_conn_server_for_arch(LinuxArchitecture::X86_64)
+                .await
+                .unwrap()
+                .map(|r| r.revision),
+            Some(x64_sha.clone())
+        );
+        // No cross-arch fallback: ARM64 returns None when only x86_64 is published.
+        assert_eq!(
+            config::latest_active_linux_conn_server_for_arch(LinuxArchitecture::Aarch64)
+                .await
+                .unwrap(),
+            None
+        );
+
+        config::record_publication(&config::NewPublication {
+            artifact_key: &arm.as_str(),
+            revision: &arm_sha,
+            s3_prefix: &arm_paths.prefix,
+            archive_filename: &format!("conn-server-{arm_sha}-linux-aarch64.tar.gz"),
+            archive_sha256: &arm_digest,
+            archive_bytes: 17,
+            signing_operation_id: None,
+            published_at: now + TimeDelta::seconds(1),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            config::latest_active_linux_conn_server_for_arch(LinuxArchitecture::X86_64)
+                .await
+                .unwrap()
+                .map(|r| r.revision),
+            Some(x64_sha)
+        );
+        assert_eq!(
+            config::latest_active_linux_conn_server_for_arch(LinuxArchitecture::Aarch64)
+                .await
+                .unwrap()
+                .map(|r| r.revision),
+            Some(arm_sha)
+        );
+    })
+    .await;
+}

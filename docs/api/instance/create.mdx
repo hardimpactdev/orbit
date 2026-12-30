@@ -5,6 +5,12 @@ openapi: "/openapi.json POST /api/v1/instances"
 description: "Create and start a development Instance in an Incus container on an app-dev node."
 ---
 
+## Native Linux ARM64 default
+
+For a Laravel app with an active x86-64 default, send `{"project":"shop","node":"arm-dev","name":"default-aarch64"}` to an ARM64 `app-dev` node. The Hub checks out the primary seed commit on a fresh native image and runs the project's setup steps in order. The build inherits the branch, web root and runtime overrides. Use the same database attachment options as the app needs on a new development node.
+
+Each subsequent deployment of the primary refreshes the ARM64 default with the project's dev deploy steps. Opt the node in to tasks with `task_instances` and `task_slots`. A ready native default or its verified ARM64 replica gets first choice for web tasks. When the ARM build is stale, unavailable or full, an eligible x86-64 node can still take the task. Nested fleets use x86-64.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).

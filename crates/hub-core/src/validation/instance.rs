@@ -59,7 +59,7 @@ pub fn instance_serves_web(i: &Instance, p: &Project) -> bool {
 
 /// Uses the Project types from `project.detect`. A monorepo's Composer manifest is checked in its checkout.
 pub fn php_index_policy(i: &Instance, p: &Project) -> &'static str {
-    if !i.is_default() {
+    if !i.has_own_seed() {
         return "skip";
     }
     match p.kind.parse::<ProjectType>() {

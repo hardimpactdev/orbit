@@ -231,14 +231,24 @@ async fn bootstrap_node(
         crate::vpn::bootstrap_peer_input(&target.name).await?
     };
     let resolved_agent = match state.hooks.resolve_bootstrap_agent {
-        Some(resolve) => resolve(state).await.map_err(|error| {
-            JobError::coded(
-                "node.bootstrap_failed",
-                format!("resolve agent release: {error}"),
-            )
-        })?,
+        Some(resolve) => resolve(state, target.settings.linux_arch())
+            .await
+            .map_err(|error| {
+                JobError::coded(
+                    "node.bootstrap_failed",
+                    format!("resolve agent release: {error}"),
+                )
+            })?,
         None => None,
     };
+    if resolved_agent.is_none()
+        && target.settings.linux_arch() == orbit_proto::role_settings::LinuxArchitecture::Aarch64
+    {
+        return Err(JobError::coded(
+            "node.bootstrap_failed",
+            "No verified Linux ARM64 agent release is available.",
+        ));
+    }
     let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
     let mut output = state
         .bootstrap

@@ -36,6 +36,7 @@ def _make_tgz(path: Path, entries: list[tuple[str, bytes | str, int]]) -> None:
 CORE = REPO_ROOT / 'crates/core-yaml/core.yaml'
 HEADERS = {
     'linux-x64': bytes.fromhex('7f454c4602010100000000000000000003003e0001000000').ljust(64, b'\0'),
+    'linux-arm64': bytes.fromhex('7f454c460201010000000000000000000300b70001000000').ljust(64, b'\0'),
     'darwin-arm64': bytes.fromhex('cffaedfe0c0000010000000002000000').ljust(32, b'\0'),
 }
 
@@ -52,7 +53,8 @@ def _fixtures(root, platform):
                                         ('package/package.json', json.dumps(npm).encode(), 0o644)])
     _make_tgz(archives['agy'], [('antigravity', binary, 0o755)])
     archives['grok'].write_bytes(binary)
-    target = 'x86_64-unknown-linux-musl' if system == 'linux' else 'aarch64-apple-darwin'
+    target = {'linux-x64': 'x86_64-unknown-linux-musl', 'linux-arm64': 'aarch64-unknown-linux-musl',
+              'darwin-arm64': 'aarch64-apple-darwin'}[platform]
     version = pins['codex'].version
     package = {'version': version, 'target': target, 'entrypoint': 'bin/codex',
                'execServer': 'bin/codex-exec-server', 'pathDir': 'codex-path', 'resourcesDir': 'codex-resources'}
@@ -71,12 +73,15 @@ def _fixtures(root, platform):
 class ManagedCliCheckTests(unittest.TestCase):
     def test_loads_pins_from_core_yaml_without_hardcoding(self):
         linux = mc.load_pins(CORE)
+        arm = mc.load_pins(CORE, mc.LINUX_ARM64)
         mac = mc.load_pins(CORE, mc.DARWIN)
         self.assertEqual(set(linux), {'claude-code', 'codex', 'agy', 'grok'})
         for name, pin in linux.items():
             self.assertEqual(pin.version, mac[name].version)
             self.assertNotEqual(pin.sha256, mac[name].sha256)
-            for artifact in (pin, mac[name]):
+            self.assertEqual(pin.version, arm[name].version)
+            self.assertEqual(len({pin.sha256, arm[name].sha256, mac[name].sha256}), 3)
+            for artifact in (pin, arm[name], mac[name]):
                 self.assertRegex(artifact.version, mc.VERSION_RE)
                 self.assertRegex(artifact.sha256, mc.SHA256_RE)
                 self.assertIn(pin.version, artifact.url)
@@ -88,7 +93,7 @@ class ManagedCliCheckTests(unittest.TestCase):
             artifacts = recipe['packages']['agy']['artifacts']
             mac = artifacts.pop('AGY_DARWIN_ARM64')
             core.write_text(yaml.safe_dump(recipe))
-            with self.assertRaisesRegex(mc.CheckError, 'agy: expected Linux x64 and Darwin arm64 pair'):
+            with self.assertRaisesRegex(mc.CheckError, 'agy: expected Linux x64, Linux arm64 and Darwin arm64 artifacts'):
                 mc.load_pins(core)
             artifacts['AGY_DARWIN_ARM64'] = mac
             mac['url'] = artifacts['AGY']['url'] + '?key=synthetic-secret'
@@ -166,8 +171,8 @@ class ManagedCliCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(mc.ProofFailure, 'cannot be safely unpacked'):
                 mc.validate_tarball_members(corrupt, allow_in_root_symlinks=True)
 
-    def test_both_vendor_layouts_reject_wrong_platform_stale_manifest_and_missing_helper(self):
-        for platform, wrong in ((mc.LINUX, mc.DARWIN), (mc.DARWIN, mc.LINUX)):
+    def test_vendor_layouts_reject_wrong_platform_stale_manifest_and_missing_helper(self):
+        for platform, wrong in ((mc.LINUX, mc.DARWIN), (mc.DARWIN, mc.LINUX), (mc.LINUX_ARM64, mc.LINUX)):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 rt = root / 'orbit-runtime'

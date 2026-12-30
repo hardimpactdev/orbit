@@ -932,6 +932,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     // Invalid fields are refused with 422.
     for bad in [
         json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"linux_architecture": "aarch64"}}),
         json!({"settings": {"mailpit_smtp_port": 1125}}),
         json!({"settings": {"mailpit_ui_port": null}}),
         json!({"settings": {"caddy_http_port": 8444}}),
@@ -1415,7 +1416,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         apt_repositories: Default::default(),
         firewall: None,
     };
-    let approved = orbit_proto::provider_cli::ApprovedSet::core();
+    let approved = orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64();
     let app_state = app.resolve::<crate::AppState>().await;
     let mut report = observed;
     let mut active = approved.versions();

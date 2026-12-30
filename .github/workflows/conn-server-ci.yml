@@ -1,6 +1,7 @@
 name: Conn Server CI
 
-# The production x86_64-unknown-linux-musl binary that Orbit runs, on a GitHub-hosted runner.
+# The production x86_64-unknown-linux-musl and aarch64-unknown-linux-musl binaries that Orbit runs,
+# on GitHub-hosted runners.
 # Format, Clippy, tests, cargo-deny and the canary run once in conn-server-checks.yml.
 # This builds and keeps the binary for a day as a workflow artifact; it publishes nothing.
 # Releases are .github/workflows/conn-server-release.yml's (publishing stays off until approved).
@@ -89,5 +90,68 @@ jobs:
         with:
           name: conn-server-x86_64-unknown-linux-musl
           path: conn/apps/server/target/x86_64-unknown-linux-musl/release/conn-server
+          if-no-files-found: error
+          retention-days: 1
+
+  musl-aarch64:
+    name: Linux ARM64 musl release build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          clean: true
+          persist-credentials: false
+          # A full checkout: a sparse one is blob-less, and its promisor fetch has no retry.
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-unknown-linux-musl
+
+      # musl-gcc compiles the bundled SQLite.
+      - name: Install musl tools
+        # Drop the hosted image's third-party Microsoft repo first: when packages.microsoft.com
+        # answers 403, apt-get update fails even though musl-tools comes from Ubuntu's mirrors
+        # in the DEB822 ubuntu.sources file.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools
+
+      - name: Rust cache
+        if: ${{ !inputs.cold }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: conn/apps/server -> target
+          shared-key: conn-server-musl-aarch64-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo build-musl-aarch64-release
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+
+      - name: Binary size
+        run: |
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          binary="$target_dir/aarch64-unknown-linux-musl/release/conn-server"
+          bytes="$(stat -c %s "$binary")"
+          file "$binary"
+          printf 'conn-server (aarch64-unknown-linux-musl): %s bytes\n' "$bytes"
+          printf '**conn-server** aarch64-unknown-linux-musl: %s bytes (%s MiB)\n' "$bytes" \
+            "$(awk "BEGIN { printf \"%.2f\", $bytes / 1048576 }")" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$target_dir" != "target" ]]; then
+            mkdir -p target/aarch64-unknown-linux-musl/release
+            cp "$binary" target/aarch64-unknown-linux-musl/release/conn-server
+          fi
+
+      - name: Upload binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conn-server-aarch64-unknown-linux-musl
+          path: conn/apps/server/target/aarch64-unknown-linux-musl/release/conn-server
           if-no-files-found: error
           retention-days: 1

@@ -110,9 +110,11 @@ class GateTests(unittest.TestCase):
         selected = ["rust", "rust-clippy"]
         linux = needs(selected, releases=("release-binaries", "publish"))
         self.assertEqual(check(linux, selected, event="push", dns=True), [])
-        # orbit-dns has no Darwin build: a macOS agent build that ran anyway fails the push.
+        # orbit-dns has no ARM64 or Darwin build: either agent-only build running anyway fails the push.
         self.assertEqual(check(needs(selected, releases=RELEASE_JOBS), selected, event="push", dns=True),
-                         ["release-agent-darwin: runs only for a main push that changed it while publishing is on, "
+                         ["release-agent-linux-aarch64: runs only for a main push that changed it while publishing "
+                          "is on, but it is success",
+                          "release-agent-darwin: runs only for a main push that changed it while publishing is on, "
                           "but it is success"])
         # A DNS change must build and publish, and it publishes nothing with publishing off.
         self.assertTrue(check(needs(selected), selected, event="push", dns=True))
@@ -228,7 +230,7 @@ class GateTests(unittest.TestCase):
         jobs = workflow["jobs"]
         self.assertEqual(set(jobs[VERDICT_JOB]["needs"]), {"plan", *CHECK_JOBS})
         self.assertIn("gate.py --checks", jobs[VERDICT_JOB]["steps"][-1]["run"])
-        parallel_builds = {"release-binaries", "release-agent-darwin"}
+        parallel_builds = {"release-binaries", "release-agent-linux-aarch64", "release-agent-darwin"}
         for job in RELEASE_JOBS:
             with self.subTest(job):
                 if job in parallel_builds:

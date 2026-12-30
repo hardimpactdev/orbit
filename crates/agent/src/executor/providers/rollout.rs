@@ -48,7 +48,7 @@ impl Host<'_> {
     }
 
     fn standalone(&self) -> Result<Option<ConnServer>, &'static str> {
-        if Target::native() != Some(Target::LinuxX64) {
+        if !Target::native().is_some_and(Target::is_linux) {
             return Ok(None);
         }
         let expected = self.opt.join("conn-server/current/conn-server");

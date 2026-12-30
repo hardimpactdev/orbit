@@ -844,7 +844,10 @@ pub type ServerPin = for<'a> fn(
     &'a str,
 ) -> BoxFuture<'a, Option<orbit_proto::server_binary::BinaryPin>>;
 pub type ResolveBootstrapAgent =
-    fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
+    fn(
+        &AppState,
+        orbit_proto::role_settings::LinuxArchitecture,
+    ) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type VerifyDarwinAgentPin =
     for<'a> fn(
         &'a AppState,

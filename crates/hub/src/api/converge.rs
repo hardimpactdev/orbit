@@ -141,7 +141,7 @@ pub(crate) struct Admitted {
     pub operation: db::Operation,
     targets: Vec<Target>,
     full: bool,
-    deferred_agent_pin: Option<DeferredAgentPin>,
+    deferred_agent_pin: Option<Box<DeferredAgentPin>>,
 }
 
 impl Admitted {
@@ -152,7 +152,7 @@ impl Admitted {
                 s,
                 self.targets,
                 self.full,
-                self.deferred_agent_pin,
+                self.deferred_agent_pin.map(|pin| *pin),
                 origin,
             )
         });
@@ -194,11 +194,22 @@ pub(crate) async fn admit_fleet(
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();
             for tool in repin {
+                let Some(node) = db::get_node(&tool.node).await? else {
+                    continue;
+                };
+                let Some(platform) = orbit_hub_core::release_assets::Platform::for_node(&node)
+                    .filter(|p| p.is_linux())
+                else {
+                    continue;
+                };
+                let Some(release) = pin.release_for(platform) else {
+                    continue;
+                };
                 db::tools::set_intent(
                     tool.id,
                     Some(&pin.sha),
                     tool.apt_repository_id,
-                    Some(&pin.release),
+                    Some(release),
                     &tool.status,
                     now,
                 )
@@ -213,7 +224,7 @@ pub(crate) async fn admit_fleet(
                 .update()
                 .await?;
             admitted.operation.input["deferred_agent_pin"] = json!(pin);
-            admitted.deferred_agent_pin = Some(pin);
+            admitted.deferred_agent_pin = Some(Box::new(pin));
         }
     }
     Ok(admitted)
@@ -278,7 +289,7 @@ async fn admit_operation(
         operation,
         targets,
         full,
-        deferred_agent_pin,
+        deferred_agent_pin: deferred_agent_pin.map(Box::new),
     })
 }
 
@@ -399,12 +410,15 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let approved = db::provider_approval::load().await?.clis.ok_or_else(|| {
-        ApiError::conflict(
-            "node.busy",
-            "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
-        )
-    })?;
+    let approved = db::provider_approval::load()
+        .await?
+        .mac_clis()
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "node.busy",
+                "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
+            )
+        })?;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.converge' AND status IN ('queued', 'running')
@@ -2021,7 +2035,7 @@ mod tests {
         assert!(orders[3].params.get("host_identity").is_none());
         assert_eq!(
             orders[3].params["provider_clis"],
-            json!(orbit_proto::provider_cli::ApprovedSet::core())
+            json!(orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64())
         );
     }
 

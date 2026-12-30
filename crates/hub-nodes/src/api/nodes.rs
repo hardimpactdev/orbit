@@ -96,7 +96,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.hub_destination);
-    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca, ctx.approval.of(&n.name));
+    let mut desired = converge::desired(
+        &n,
+        ctx.tools,
+        ctx.fleet_root_ca,
+        ctx.approval.of(&n).as_ref(),
+    );
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
@@ -483,6 +488,12 @@ async fn add(
                 format!("Set {field} on a registered macOS node."),
             ));
         }
+    }
+    if !body.agent && body.settings.linux_architecture.is_some() {
+        return Err(ApiError::validation(
+            "settings.linux_architecture",
+            "Only managed Linux enrollment selects a CPU architecture.",
+        ));
     }
     if !body.agent {
         return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
@@ -1925,6 +1936,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::bus::{Bus, fake::Agent};
+
+    #[test]
+    fn enrollment_accepts_the_linux_architecture_and_rejects_misspelled_settings() {
+        let mut body =
+            json!({"name":"web", "settings":{"linux_architecture":"aarch64","task_slots":2}});
+        let request: super::AddBody = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            request.settings.linux_arch(),
+            orbit_proto::role_settings::LinuxArchitecture::Aarch64
+        );
+        body["settings"]["linux_arch"] = json!("aarch64");
+        assert!(serde_json::from_value::<super::AddBody>(body).is_err());
+    }
 
     #[test]
     fn vpn_and_dns_are_enrolled_together() {

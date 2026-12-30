@@ -163,6 +163,18 @@ fn replica_app() -> Application {
                     }
                     _ => json!({}),
                 },
+                action::INSTANCE_CREATE if p["instance_name"] == idb::ARM_DEFAULT => {
+                    let commit = p["build_commit"].as_str().unwrap();
+                    assert!(p["source"].is_null());
+                    assert_eq!(p["seed"], true);
+                    json!({"container":format!("instance-{}",p["instance_id"]),"address":"10.253.0.36",
+                        "branch":p["branch"],"commit":commit,"seed":{"snapshot":format!("seed-{commit}")},
+                        "conn":{"environment_id":format!("env-{}",p["instance_id"])},"started":[]})
+                }
+                action::INSTANCE_DEPLOY if p["instance_name"] == idb::ARM_DEFAULT => {
+                    let commit = p["commit"].as_str().unwrap();
+                    json!({"deployed":true,"commit":commit,"seed":format!("seed-{commit}"),"started":[]})
+                }
                 action::INSTANCE_CREATE if p["instance_name"] == "damaged" => {
                     return Err(orbit_proto::ActionError::coded(
                         "instance.replica_invalid",
@@ -285,6 +297,201 @@ fn assert_replica_timings(result: &Value, nested: bool) {
         assert!(phases[name]["seconds"].is_number(), "{name}");
         assert!(phases[name]["ms"].is_u64(), "{name}");
     }
+}
+
+async fn native_fixture(s: &TestState, node: &str) -> (i64, i64, i64) {
+    let (primary, _) = fixture(s).await;
+    let commit = "a".repeat(40);
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(primary).await.unwrap().unwrap().project_id;
+    let mut settings = db::get_node(node).await.unwrap().unwrap().settings;
+    settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+    db::node_settings::set_settings(node, &settings)
+        .await
+        .unwrap();
+    set_task_settings("dev", Some(true), Some(8)).await;
+    set_task_settings(node, Some(true), Some(2)).await;
+    let (st, body) = create(
+        s,
+        json!({"project":"shop","node":node,"name":idb::ARM_DEFAULT}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let made = done(s, &body["data"]).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+    let arm = idb::by_name(project, idb::ARM_DEFAULT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(arm.seed_commit, Some(commit));
+    assert_eq!(arm.source_instance_id, None);
+    (project, primary, arm.id)
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_publishes_to_another_arm_node(app: Application) {
+    let s = state(&app).await;
+    let (_, _, arm) = native_fixture(&s, "broken").await;
+    let mut settings = db::get_node("remote").await.unwrap().unwrap().settings;
+    settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+    db::node_settings::set_settings("remote", &settings)
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("broken", Some("192.168.42.12".parse().unwrap()))
+        .await
+        .unwrap();
+    let op = set(&s, arm, "remote", true).await;
+    let result = done(&s, &op).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(list(&s, arm).await[0]["readiness"], "ready");
+    let (st, body) = create(&s, feature("remote")).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let made = done(&s, &body["data"]).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_is_preferred_only_with_room_and_the_same_revision(app: Application) {
+    let s = state(&app).await;
+    let (project, primary, arm) = native_fixture(&s, "remote").await;
+    idb::set_merge_check(primary, Some("Required checks"), Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(primary, true, 0, Utc::now())
+        .await
+        .unwrap();
+    let p = db::projects::get_project_by_id(project)
+        .await
+        .unwrap()
+        .unwrap();
+    let select = || {
+        super::super::linux_task_node(
+            &s,
+            &p,
+            crate::validation::instance::ProjectType::LaravelApp,
+            None,
+        )
+    };
+    let (node, seed, _) = select().await.unwrap();
+    assert_eq!((node.name.as_str(), seed.id), ("remote", arm));
+    let (task, op) = super::super::clone_restricted(&s, restricted(project, "native-task"))
+        .await
+        .unwrap();
+    let made = finished(&s, &op.id.to_string()).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+    assert_eq!(
+        idb::get(task).await.unwrap().unwrap().source_instance_id,
+        Some(arm)
+    );
+    let order = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == task)
+        .unwrap();
+    assert_eq!(order.params["source"]["instance_id"], arm);
+    assert!(order.params["source"]["replica"].is_null());
+    assert!(order.params["base_branch"].is_null());
+    assert_eq!(select().await.unwrap().1.id, arm);
+    set_task_settings("remote", Some(true), Some(1)).await;
+    assert_eq!(select().await.unwrap().1.id, primary);
+    set_task_settings("remote", Some(false), Some(2)).await;
+    assert_eq!(select().await.unwrap().1.id, primary);
+    set_task_settings("remote", Some(true), Some(2)).await;
+    s.presence.forget("remote");
+    assert_eq!(select().await.unwrap().1.id, primary);
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let commit = shared(4);
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(select().await.unwrap().1.id, primary);
+    assert_eq!(
+        code(&create(&s, feature("remote")).await.1),
+        "instance.default_seed_in_flight"
+    );
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_refresh_is_pinned_and_recovers_on_node_return(app: Application) {
+    let s = state(&app).await;
+    let (_, primary, arm) = native_fixture(&s, "remote").await;
+    let commit = shared(4);
+    s.presence.forget("remote");
+    idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
+        .await
+        .unwrap();
+    refresh_enabled(&s, primary).await.unwrap();
+    assert_ne!(
+        idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref(),
+        Some(&commit)
+    );
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    super::super::replicas::retry(&s, Some("remote"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref() == Some(&commit) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        idb::get(arm).await.unwrap().unwrap().seed_commit.as_ref(),
+        Some(&commit)
+    );
+    refresh_enabled(&s, arm).await.unwrap();
+    let runs = s.bus.agent().unwrap().runs();
+    let deploys: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_DEPLOY)
+        .collect();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].params["commit"], commit);
+    let (_, response) = call(
+        &s,
+        Method::POST,
+        &format!("{I}/{arm}/deploy"),
+        Some(json!({"commit":shared(5)})),
+    )
+    .await;
+    assert_eq!(code(&response), "instance.placement_conflict");
+}
+
+#[laravel::test(app=replica_app)]
+async fn native_web_default_blocks_cross_arch_replication_and_transfers(app: Application) {
+    let s = state(&app).await;
+    let (_, primary, _) = native_fixture(&s, "remote").await;
+    for (path, body, expected) in [
+        (
+            "replicas",
+            json!({"destination":"remote","enabled":true}),
+            "instance.replica_ineligible",
+        ),
+        (
+            "transfer",
+            json!({"node":"remote"}),
+            "instance.placement_conflict",
+        ),
+    ] {
+        let (_, response) = call(
+            &s,
+            Method::POST,
+            &format!("{I}/{primary}/{path}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(code(&response), expected, "{response}");
+    }
+    assert_eq!(transfers(&s), 0);
 }
 
 fn feature(node: &str) -> Value {

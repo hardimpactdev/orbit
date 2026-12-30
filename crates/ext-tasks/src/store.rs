@@ -2004,17 +2004,23 @@ pub(crate) async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Resu
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL
            AND b.instance_id IS NULL AND t.status = 'todo'
-           AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
+           AND (CASE WHEN ?1 = ?4 THEN NOT EXISTS (
+                 SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id
+               ) ELSE 0 END, b.queued_at, b.task_id)
+             < (CASE WHEN ?1 = ?4 THEN NOT EXISTS (
+                 SELECT 1 FROM project_nested_fleets f JOIN tasks x ON x.project_id = f.project_id WHERE x.id = ?3
+               ) ELSE 0 END, ?2, ?3)",
     )?
     .bind(code)
     .bind(queued_at)
     .bind(task)
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .scalar::<i64>()
     .await?
     .unwrap_or(0))
 }
 
-/// Waiting Linux task starts in strict FIFO order (`queued_at ASC, task_id ASC`).
+/// Nested fleets need x86 nodes. Give them first use of shared capacity, FIFO within each group.
 pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
     sql(
         "SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
@@ -2023,7 +2029,8 @@ pub(crate) async fn linux_queued_starts() -> Result<Vec<i64>> {
            AND b.instance_id IS NULL AND t.status = 'todo'
            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
                 WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
-         ORDER BY b.queued_at ASC, b.task_id ASC",
+         ORDER BY EXISTS (SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id) DESC,
+                  b.queued_at ASC, b.task_id ASC",
     )?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()

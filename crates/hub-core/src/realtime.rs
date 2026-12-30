@@ -780,7 +780,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             };
             let newest = state.node_states.newest(&n.name);
             let items = converge::items(
-                &converge::desired(&db_node, &[], None, n.approval.of(&n.name)),
+                &converge::desired(&db_node, &[], None, n.approval.of(&db_node).as_ref()),
                 newest.as_ref().map(|(s, _)| s),
                 None,
             );

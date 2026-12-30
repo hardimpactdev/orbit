@@ -41,8 +41,7 @@ pub(crate) async fn node_facts(
     let templates = db::provider_approval::load()
         .await
         .map_err(db_error)?
-        .templates()
-        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+        .template_digest();
     Ok(nodes
         .into_iter()
         .map(|node| {

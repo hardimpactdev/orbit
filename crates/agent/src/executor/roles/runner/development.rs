@@ -34,9 +34,10 @@ fn independent(runtime: &[Step]) -> bool {
         })
         .collect();
     runtime.iter().all(|step| match step {
-        Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
-            !tools.contains(&archive.dest)
-        }
+        Step::RuntimeAgentCli { archive, .. } => !tools.contains(&archive.dest),
+        Step::RuntimeRelease { archive, .. } => archive
+            .as_ref()
+            .is_none_or(|archive| !tools.contains(&archive.dest)),
         _ => true,
     })
 }

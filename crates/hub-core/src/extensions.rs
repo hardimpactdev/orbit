@@ -224,7 +224,7 @@ pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
 pub async fn spawn_copy_admission_signal(instance: i64) {
     spawn_admission_signal(async move {
         match crate::db::instances::get(instance).await {
-            Ok(Some(i)) if i.is_default() => copy_admission_may_have_reopened(i.project_id).await,
+            Ok(Some(i)) if i.has_own_seed() => copy_admission_may_have_reopened(i.project_id).await,
             Ok(_) => {}
             Err(_) => tracing::warn!(
                 instance,

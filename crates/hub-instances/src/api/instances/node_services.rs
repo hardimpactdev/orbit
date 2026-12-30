@@ -328,7 +328,7 @@ async fn access_change(
         return Ok(None);
     }
     let access = attach::current_access_with_services(i, &state.domain_suffix, targets).await?;
-    let restore_autostart = i.is_default()
+    let restore_autostart = i.has_own_seed()
         && !targets.is_empty()
         && db::instances::never_sleep_override(i.id).await? != Some(false);
     Ok(Some(Change {

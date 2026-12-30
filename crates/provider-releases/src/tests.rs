@@ -27,6 +27,18 @@ fn fixture(vendor: Vendor, patch: u64) -> Release {
         Antigravity => format!("sha512:{}", "a".repeat(128)),
         Codex | Grok | AiRouter => format!("sha256:{}", "b".repeat(64)),
     };
+    let linux_arm64 = CLIS.contains(&vendor).then(|| Download {
+        url: url
+            .replace("linux-x64/cli_linux_x64", "linux-arm/cli_linux_arm64")
+            .replace("linux-x64", "linux-arm64")
+            .replace("linux-x86_64", "linux-aarch64")
+            .replace("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"),
+        integrity: match vendor {
+            ClaudeCode => format!("sha512-{}", BASE64_STANDARD.encode([2; 64])),
+            Antigravity => format!("sha512:{}", "c".repeat(128)),
+            _ => format!("sha256:{}", "f".repeat(64)),
+        },
+    });
     let darwin_arm64 = CLIS.contains(&vendor).then(|| Download {
         url: url
             .replace("linux-x64/cli_linux_x64", "darwin-arm/cli_mac_arm64")
@@ -43,6 +55,7 @@ fn fixture(vendor: Vendor, patch: u64) -> Release {
         version,
         url,
         integrity,
+        linux_arm64,
         darwin_arm64,
     }
 }
@@ -52,6 +65,7 @@ fn pin(vendor: Vendor, patch: u64) -> Release {
     let mut release = fixture(vendor, patch);
     if matches!(vendor, ClaudeCode | Antigravity) {
         release.integrity = format!("sha256:{}", "b".repeat(64));
+        release.linux_arm64.as_mut().unwrap().integrity = format!("sha256:{}", "f".repeat(64));
         release.darwin_arm64.as_mut().unwrap().integrity = format!("sha256:{}", "e".repeat(64));
     }
     release
@@ -62,11 +76,18 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
     use serde_json::json;
     let github = |vendor: Vendor, tag: &str, names: &[&str]| {
         let release = fixture(vendor, 1);
+        let arm64 = release
+            .linux_arm64
+            .clone()
+            .map(|arm64| (arm64.url, arm64.integrity));
         let mac = release
             .darwin_arm64
             .clone()
             .map(|mac| (mac.url, mac.integrity));
-        let files = [(release.url, release.integrity)].into_iter().chain(mac);
+        let files = [(release.url, release.integrity)]
+            .into_iter()
+            .chain(arm64)
+            .chain(mac);
         let assets: Vec<_> = names
             .iter()
             .zip(files)
@@ -78,9 +99,11 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
                "assets": assets})
     };
     let body = match url {
-        "https://api.github.com/repos/openai/codex/releases/latest" => {
-            github(Codex, "rust-v1.0.1", &[CODEX_LINUX, CODEX_DARWIN])
-        }
+        "https://api.github.com/repos/openai/codex/releases/latest" => github(
+            Codex,
+            "rust-v1.0.1",
+            &[CODEX_LINUX, CODEX_LINUX_ARM64, CODEX_DARWIN],
+        ),
         "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest" => github(
             AiRouter,
             "v1.0.1",
@@ -90,6 +113,12 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
             "name":"@anthropic-ai/claude-code-linux-x64", "version":"1.0.1",
             "os":["linux"], "cpu":["x64"], "libc":["glibc"],
             "dist":{"tarball":fixture(ClaudeCode,1).url,"integrity":fixture(ClaudeCode,1).integrity}
+        }),
+        "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/latest" => json!({
+            "name":"@anthropic-ai/claude-code-linux-arm64", "version":"1.0.1",
+            "os":["linux"], "cpu":["arm64"], "libc":["glibc"],
+            "dist":{"tarball":fixture(ClaudeCode,1).linux_arm64.unwrap().url,
+                "integrity":fixture(ClaudeCode,1).linux_arm64.unwrap().integrity}
         }),
         "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/latest" => json!({
             "name":"@anthropic-ai/claude-code-darwin-arm64", "version":"1.0.1",
@@ -105,11 +134,19 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
         "https://x.ai/cli/unified/agent-host-1.0.1-linux-x86_64.sha256" => {
             return Ok(format!("{}  agent-host-1.0.1-linux-x86_64\n", "b".repeat(64)).into_bytes());
         }
+        "https://x.ai/cli/unified/agent-host-1.0.1-linux-aarch64.sha256" => {
+            return Ok(
+                format!("{}  agent-host-1.0.1-linux-aarch64\n", "f".repeat(64)).into_bytes(),
+            );
+        }
         "https://x.ai/cli/unified/agent-host-1.0.1-macos-aarch64.sha256" => {
             return Ok(
                 format!("{}  agent-host-1.0.1-macos-aarch64\n", "e".repeat(64)).into_bytes(),
             );
         }
+        ARM64_MANIFEST => json!({
+            "version":"1.0.1","url":fixture(Antigravity,1).linux_arm64.unwrap().url,"sha512":"c".repeat(128)
+        }),
         DARWIN_MANIFEST => json!({
             "version":"1.0.1","url":fixture(Antigravity,1).darwin_arm64.unwrap().url,"sha512":"d".repeat(128)
         }),
@@ -247,6 +284,17 @@ async fn refuses_a_prerelease_another_target_and_a_half_published_release() {
         });
         refused(redirected.await, "redirect");
     }
+    let linux_arm64 = "claude-code-linux-arm64";
+    let cpu = changed(ClaudeCode, linux_arm64, |v| {
+        v["cpu"] = serde_json::json!(["x64"]);
+    });
+    assert!(refused(cpu.await, "linux arm64 cpu").contains("Linux arm64"));
+    let lagging = changed(ClaudeCode, linux_arm64, |v| v["version"] = "1.0.0".into());
+    refused(lagging.await, "lagging npm linux arm64");
+    let lagging = changed(Antigravity, "linux_arm64", |v| {
+        v["version"] = "1.0.0".into();
+    });
+    refused(lagging.await, "lagging linux arm64 manifest");
     let darwin = "claude-code-darwin";
     let cpu = changed(ClaudeCode, darwin, |v| {
         v["cpu"] = serde_json::json!(["x64"]);
@@ -258,6 +306,15 @@ async fn refuses_a_prerelease_another_target_and_a_half_published_release() {
         v["version"] = "1.0.0".into();
     });
     refused(lagging.await, "lagging manifest");
+    let other_arm64_file = Grok
+        .latest(async |url: String| {
+            if url.ends_with("linux-aarch64.sha256") {
+                return metadata("https://x.ai/cli/unified/agent-host-1.0.1-linux-x86_64.sha256");
+            }
+            metadata(&url)
+        })
+        .await;
+    assert!(refused(other_arm64_file, "arm64 checksum of another file").contains("Linux arm64"));
     let other_file = Grok
         .latest(async |url: String| {
             if url.ends_with("macos-aarch64.sha256") {

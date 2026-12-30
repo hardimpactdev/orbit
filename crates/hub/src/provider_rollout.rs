@@ -158,7 +158,7 @@ async fn machines(
         if !node.agent || !state.presence.is_online(&node.name) {
             continue;
         }
-        let Some(approved) = approval.of(&node.name) else {
+        let Some(approved) = approval.of(&node) else {
             continue;
         };
         let digest = approved.digest();
@@ -169,7 +169,7 @@ async fn machines(
             .and_then(|report| report.provider_clis)
             .is_some_and(|report| {
                 report.approved.as_deref() != Some(digest.as_str())
-                    || (!mac && report.rollout(approved) != Compared::Current)
+                    || (!mac && report.rollout(&approved) != Compared::Current)
             });
         let key = (node.name.clone(), None);
         if !needed {
@@ -223,7 +223,7 @@ struct Template {
 /// The templates a rollout keeps on the approved set. None before a rollout first reached the fleet: nothing says what
 /// they hold, and nothing withdrew it.
 async fn cloned_templates(state: &AppState, approval: &Approval) -> api::ApiResult<Vec<Template>> {
-    let Some(digest) = approval.templates().map(ApprovedSet::digest) else {
+    let Some(digest) = approval.template_digest() else {
         return Ok(Vec::new());
     };
     let Some(tasks) = crate::extensions::registry().find("tasks") else {
@@ -302,7 +302,7 @@ pub(crate) async fn templates(
     now: DateTime<Utc>,
 ) -> api::ApiResult<Vec<Uuid>> {
     let approval = approval::load().await?;
-    let Some(digest) = approval.templates().map(ApprovedSet::digest) else {
+    let Some(digest) = approval.template_digest() else {
         return Ok(Vec::new());
     };
     let mut started = Vec::new();
@@ -391,11 +391,21 @@ pub(crate) async fn schedule(state: AppState) {
 /// Hub's set instead would replace them without a rollout, and with nothing to go back to. So the Hub then waits and
 /// asks a person once.
 async fn baseline(state: &AppState) -> db::Result<bool> {
+    // A previous Hub may still resume during deployment. Its approval schema is strict.
+    if db::has_running_hub_release().await? {
+        return Ok(false);
+    }
     let mut approval = approval::load().await?;
-    if approval.clis.is_some() {
+    let core = ApprovedSet::core();
+    if let Some(recorded) = &approval.clis {
+        // Add the new platform only to the exact approved release. Never move a
+        // pending or restored fleet to a different version or digest here.
+        if *recorded == core.clone().without_linux_arm64() {
+            approval.clis = Some(core);
+            approval::store(&approval).await?;
+        }
         return Ok(true);
     }
-    let core = ApprovedSet::core();
     let mut votes: BTreeMap<String, (usize, ApprovedSet)> = BTreeMap::new();
     let (mut unread, mut asleep, mut seen) = (0, Vec::new(), false);
     let mut unknown = Vec::new();
@@ -494,9 +504,12 @@ enum Held {
 
 fn held(report: &Report, core: &ApprovedSet) -> Held {
     let set = match (&report.approved, &report.held) {
+        (Some(_), Some(set)) if **set == core.clone().without_linux_arm64() => Some(core.clone()),
         (Some(_), Some(set)) => Some((**set).clone()),
         // An Agent from before `held` names only the digest.
-        (Some(digest), None) => (*digest == core.digest()).then(|| core.clone()),
+        (Some(digest), None) => (*digest == core.digest()
+            || *digest == core.clone().without_linux_arm64().digest())
+        .then(|| core.clone()),
         (None, _) if report.active.is_empty() => return Held::Nothing,
         (None, _) => {
             let versions = core.versions();
@@ -1077,7 +1090,11 @@ impl Rollout {
                 });
             }
             let before = previous.as_ref().and_then(|p| p.clis.release(cli));
-            if before != self.target.clis.release(cli)
+            let changed = match (before, self.target.clis.release(cli)) {
+                (Some(old), Some(new)) => new.changes_existing_release(old),
+                (old, new) => old != new,
+            };
+            if changed
                 && !messages.iter().any(|probe| probe.cli == cli)
                 && let Some(model) = self
                     .target
@@ -1373,7 +1390,10 @@ impl Rollout {
     /// Compares what `node` reports with its approved set. A converge that finished proves nothing, and neither does a
     /// report while an Operation may still change the machine.
     async fn machine(&self, node: &str, approval: &Approval) -> Result<Machine, JobError> {
-        let Some(set) = approval.of(node) else {
+        let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+            return Ok(Machine::Pending);
+        };
+        let Some(set) = approval.of(&record) else {
             return Ok(Machine::Pending);
         };
         let Some(state): Option<NodeState> = self.state.node_states.latest(node) else {
@@ -1386,7 +1406,7 @@ impl Rollout {
         if approval::changing(node).await.map_err(db_err)? {
             return Ok(Machine::Pending);
         }
-        let compared = report.rollout(set);
+        let compared = report.rollout(&set);
         if compared == Compared::Current {
             return Ok(Machine::Current);
         }
@@ -1408,10 +1428,7 @@ impl Rollout {
             .await
             .map_err(db_err)?;
             // A Mac that holds the set tries again by itself and gets no more orders.
-            let mac = db::get_node(node)
-                .await
-                .map_err(db_err)?
-                .is_some_and(|n| n.platform == "macos");
+            let mac = record.platform == "macos";
             if mac || orders >= ATTEMPTS {
                 return Ok(Machine::Failed(
                     report

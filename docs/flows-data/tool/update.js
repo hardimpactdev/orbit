@@ -23,7 +23,7 @@
       "  Note over GW: Validate and record<br/>Tool: updating · tool.update",
       "  %%> Requirements:",
       "  %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)",
-      "  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Hub's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)",
+      "  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on Linux, an `agent` Hub pin or manifest platform must match the node's architecture (`linux-x86_64` or `linux-aarch64`); on macOS `agent` requires a 40-char commit SHA and the Hub's verified retained signed `darwin-arm64` pin (`409 hub.agent_asset_not_ready`, `502 hub.agent_asset_unavailable`, `503 hub.agent_assets_disabled`)",
       "  %%> - Orbit owns an installed package (`409 tool.state_invalid`), no synchronous node claim or node lifecycle (`node.add`/`node.remove`) holds the node, and no open Tool Operation already targets this Tool (`409 node.busy`)",
       "  %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)",
       "  %%> Result:",

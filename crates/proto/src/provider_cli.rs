@@ -30,13 +30,27 @@ pub struct Artifact {
     pub sha256: String,
 }
 
-/// One CLI release for both platforms Orbit runs CLIs on.
+/// One CLI release for the platforms Orbit runs CLIs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Release {
     pub version: String,
     pub linux_x64: Artifact,
+    /// Present in the full catalog and Linux ARM64 orders. Other machines keep their existing wire format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_arm64: Option<Artifact>,
     pub darwin_arm64: Artifact,
+}
+
+impl Release {
+    /// Adding the first Linux ARM64 download leaves every previously approved binary intact.
+    #[must_use]
+    pub fn changes_existing_release(&self, previous: &Self) -> bool {
+        self.version != previous.version
+            || self.linux_x64 != previous.linux_x64
+            || self.darwin_arm64 != previous.darwin_arm64
+            || (previous.linux_arm64.is_some() && self.linux_arm64 != previous.linux_arm64)
+    }
 }
 
 /// The provider CLI releases every machine runs. Exactly the four known CLIs: an order naming any other is refused
@@ -128,6 +142,17 @@ impl ApprovedSet {
             .collect()
     }
 
+    /// The wire format shared by Linux x86-64, macOS and Mac templates. Older
+    /// Agents reject extra fields, and the digest also covers the serialized field order.
+    #[must_use]
+    pub fn without_linux_arm64(mut self) -> Self {
+        self.claude.linux_arm64 = None;
+        self.codex.linux_arm64 = None;
+        self.agy.linux_arm64 = None;
+        self.grok.linux_arm64 = None;
+        self
+    }
+
     /// The set `recipe` pins.
     ///
     /// # Errors
@@ -158,6 +183,7 @@ impl ApprovedSet {
                     .clone()
                     .ok_or_else(|| format!("Core YAML pins no {name} version"))?,
                 linux_x64: artifact(key.to_owned())?,
+                linux_arm64: Some(artifact(format!("{key}_LINUX_ARM64"))?),
                 darwin_arm64: artifact(format!("{key}_DARWIN_ARM64"))?,
             })
         };
@@ -192,7 +218,10 @@ impl ApprovedSet {
             if !crate::tool_pins::valid_exact_version(&release.version) {
                 return Err(format!("{cli}: invalid version"));
             }
-            for artifact in [&release.linux_x64, &release.darwin_arm64] {
+            for artifact in [&release.linux_x64, &release.darwin_arm64]
+                .into_iter()
+                .chain(release.linux_arm64.as_ref())
+            {
                 if !valid_sha256(&artifact.sha256) {
                     return Err(format!("{cli}: sha256 must be 64 lowercase hex characters"));
                 }
@@ -200,7 +229,12 @@ impl ApprovedSet {
                     return Err(format!("{cli}: download must come from the vendor host"));
                 }
             }
-            if release.linux_x64.sha256 == release.darwin_arm64.sha256 {
+            if release.linux_x64.sha256 == release.darwin_arm64.sha256
+                || release.linux_arm64.as_ref().is_some_and(|arm64| {
+                    arm64.sha256 == release.linux_x64.sha256
+                        || arm64.sha256 == release.darwin_arm64.sha256
+                })
+            {
                 return Err(format!("{cli}: each platform needs its own download"));
             }
         }
@@ -291,6 +325,22 @@ impl Report {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_first_arm_download_leaves_the_existing_release_unchanged() {
+        let current = synthetic().claude;
+        let mut previous = current.clone();
+        previous.linux_arm64 = None;
+        assert!(!current.changes_existing_release(&previous));
+        previous.linux_x64.sha256 = "11".repeat(32);
+        assert!(current.changes_existing_release(&previous));
+        previous = current.clone();
+        previous.linux_arm64.as_mut().unwrap().sha256 = "22".repeat(32);
+        assert!(current.changes_existing_release(&previous));
+        previous = current.clone();
+        previous.version = "0.9.0".into();
+        assert!(current.changes_existing_release(&previous));
+    }
+
     fn artifact(url: &str, n: u8) -> Artifact {
         Artifact {
             url: url.into(),
@@ -299,37 +349,53 @@ mod tests {
     }
 
     pub(crate) fn synthetic() -> ApprovedSet {
-        let release = |version: &str, linux: &str, darwin: &str, n| Release {
+        let release = |version: &str, linux: &str, linux_arm64: &str, darwin: &str, n| Release {
             version: version.into(),
             linux_x64: artifact(linux, n),
-            darwin_arm64: artifact(darwin, n + 1),
+            linux_arm64: Some(artifact(linux_arm64, n + 1)),
+            darwin_arm64: artifact(darwin, n + 2),
         };
         ApprovedSet {
             claude: release(
                 "1.0.0",
                 "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-1.0.0.tgz",
+                "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-1.0.0.tgz",
                 "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-1.0.0.tgz",
                 1,
             ),
             codex: release(
                 "0.1.0",
                 "https://github.com/openai/codex/releases/download/rust-v0.1.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+                "https://github.com/openai/codex/releases/download/rust-v0.1.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
                 "https://github.com/openai/codex/releases/download/rust-v0.1.0/codex-package-aarch64-apple-darwin.tar.gz",
-                3,
+                4,
             ),
             agy: release(
                 "1.0.0",
                 "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.0.0-1/linux-x64/cli_linux_x64.tar.gz",
+                "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.0.0-1/linux-arm/cli_linux_arm64.tar.gz",
                 "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.0.0-1/darwin-arm/cli_mac_arm64.tar.gz",
-                5,
+                7,
             ),
             grok: release(
                 "1.0.0",
                 "https://x.ai/cli/unified/agent-host-1.0.0-linux-x86_64",
+                "https://x.ai/cli/unified/agent-host-1.0.0-linux-aarch64",
                 "https://x.ai/cli/unified/agent-host-1.0.0-macos-aarch64",
-                7,
+                10,
             ),
         }
+    }
+
+    #[test]
+    fn legacy_two_platform_json_still_deserializes_and_validates() {
+        let mut legacy = serde_json::to_value(synthetic()).unwrap();
+        for cli in CLIS {
+            legacy[cli].as_object_mut().unwrap().remove("linux_arm64");
+        }
+        let parsed: ApprovedSet = serde_json::from_value(legacy).unwrap();
+        parsed.validate().unwrap();
+        assert!(parsed.claude.linux_arm64.is_none());
     }
 
     #[test]
@@ -345,6 +411,10 @@ mod tests {
             set.grok.darwin_arm64.sha256,
             recipe.packages["grok"].artifacts["GROK_DARWIN_ARM64"].sha256
         );
+        assert_eq!(
+            set.grok.linux_arm64.as_ref().unwrap().sha256,
+            recipe.packages["grok"].artifacts["GROK_LINUX_ARM64"].sha256
+        );
         assert_eq!(set.digest(), ApprovedSet::core().digest());
         // Approving a model, its price or an AI Router release moves no machine to another set.
         let mut audited = recipe.clone();
@@ -354,6 +424,33 @@ mod tests {
         // Neither does a build that changed other packages only.
         audited.packages.get_mut("caddy").unwrap().version = Some("99.0.0".into());
         assert_eq!(ApprovedSet::from_recipe(&audited), Ok(set));
+    }
+
+    #[test]
+    fn existing_agents_keep_the_same_strict_release_shape_and_digest() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExistingRelease {
+            version: String,
+            linux_x64: Artifact,
+            darwin_arm64: Artifact,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExistingSet {
+            claude: ExistingRelease,
+            codex: ExistingRelease,
+            agy: ExistingRelease,
+            grok: ExistingRelease,
+        }
+        let full = ApprovedSet::core();
+        let wire = full.clone().without_linux_arm64();
+        let old: ExistingSet =
+            serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(wire.digest(), format!("{:x}", Sha256::digest(bytes)));
+        assert_ne!(wire.digest(), full.digest());
+        assert_eq!(wire.versions(), full.versions());
     }
 
     #[test]
@@ -403,6 +500,10 @@ mod tests {
         let mut shared = synthetic();
         shared.grok.darwin_arm64.sha256 = shared.grok.linux_x64.sha256.clone();
         assert!(shared.validate().is_err());
+        let mut shared_arm64 = synthetic();
+        shared_arm64.grok.linux_arm64.as_mut().unwrap().sha256 =
+            shared_arm64.grok.linux_x64.sha256.clone();
+        assert!(shared_arm64.validate().is_err());
     }
 
     #[test]

@@ -25,14 +25,17 @@ pub const STAND_IN: &str = "ORBIT_PROVIDER_FEEDS_URL";
 const CODEX_REPO: &str = "openai/codex";
 const CODEX_TAG: &str = "rust-v";
 const CODEX_LINUX: &str = "codex-package-x86_64-unknown-linux-musl.tar.gz";
+const CODEX_LINUX_ARM64: &str = "codex-package-aarch64-unknown-linux-musl.tar.gz";
 const CODEX_DARWIN: &str = "codex-package-aarch64-apple-darwin.tar.gz";
 
 const CLI: &str = "claude-code-linux-x64";
+const CLI_ARM64: &str = "claude-code-linux-arm64";
 const DARWIN_CLI: &str = "claude-code-darwin-arm64";
 const SDK: &str = "claude-agent-sdk";
 const REGISTRY: &str = "https://registry.npmjs.org/@anthropic-ai";
 const GROK: &str = "https://x.ai/cli/unified";
 const MANIFEST: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json";
+const ARM64_MANIFEST: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json";
 const DARWIN_MANIFEST: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json";
 
 /// A vendor release that Orbit approves by version.
@@ -62,6 +65,8 @@ pub struct Release {
     pub url: String,
     /// The digest its source publishes: `sha256:<hex>`, `sha512:<hex>` or npm's `sha512-<base64>`.
     pub integrity: String,
+    /// The Linux arm64 download. Only the CLIs have one.
+    pub linux_arm64: Option<Download>,
     /// The macOS arm64 download. Only the CLIs have one.
     pub darwin_arm64: Option<Download>,
 }
@@ -92,11 +97,19 @@ enum Source {
 }
 
 impl Release {
-    fn pair(mut self, darwin: Self) -> Result<Self> {
+    fn with_platforms(mut self, linux_arm64: Self, darwin: Self) -> Result<Self> {
+        ensure!(
+            self.version == linux_arm64.version,
+            "Linux x64 and Linux arm64 versions differ"
+        );
         ensure!(
             self.version == darwin.version,
             "Linux and Darwin versions differ"
         );
+        self.linux_arm64 = Some(Download {
+            url: linux_arm64.url,
+            integrity: linux_arm64.integrity,
+        });
         self.darwin_arm64 = Some(Download {
             url: darwin.url,
             integrity: darwin.integrity,
@@ -163,6 +176,7 @@ impl Vendor {
                     version: approved.version.parse().context("invalid pin version")?,
                     url: approved.url.clone(),
                     integrity: format!("sha256:{}", approved.sha256),
+                    linux_arm64: None,
                     darwin_arm64: None,
                 }
             }
@@ -187,10 +201,16 @@ impl Vendor {
                     .await
                     .context("Linux npm request failed")?;
                 let linux = npm(CLI, &bytes).context("invalid Linux npm metadata")?;
+                let bytes = fetch(format!("{REGISTRY}/{CLI_ARM64}/latest"))
+                    .await
+                    .context("Linux arm64 npm request failed")?;
+                let linux_arm64 =
+                    npm(CLI_ARM64, &bytes).context("invalid Linux arm64 npm metadata")?;
                 let bytes = fetch(format!("{REGISTRY}/{DARWIN_CLI}/latest"))
                     .await
                     .context("Darwin npm request failed")?;
-                linux.pair(npm(DARWIN_CLI, &bytes).context("invalid Darwin npm metadata")?)
+                let darwin = npm(DARWIN_CLI, &bytes).context("invalid Darwin npm metadata")?;
+                linux.with_platforms(linux_arm64, darwin)
             }
             Self::ClaudeAgentSdk => npm(SDK, &fetch(format!("{REGISTRY}/{SDK}/latest")).await?),
             Self::Grok => {
@@ -209,21 +229,28 @@ impl Vendor {
                 let linux = checksum("linux-x86_64")
                     .await
                     .context("invalid Linux Grok checksum")?;
-                linux.pair(
-                    checksum("macos-aarch64")
-                        .await
-                        .context("invalid Darwin Grok checksum")?,
-                )
+                let linux_arm64 = checksum("linux-aarch64")
+                    .await
+                    .context("invalid Linux arm64 Grok checksum")?;
+                let darwin = checksum("macos-aarch64")
+                    .await
+                    .context("invalid Darwin Grok checksum")?;
+                linux.with_platforms(linux_arm64, darwin)
             }
             Self::Antigravity => {
                 let bytes = fetch(MANIFEST.to_owned())
                     .await
                     .context("Linux manifest request failed")?;
                 let linux = antigravity(&bytes).context("invalid Linux manifest")?;
+                let bytes = fetch(ARM64_MANIFEST.to_owned())
+                    .await
+                    .context("Linux arm64 manifest request failed")?;
+                let linux_arm64 = antigravity(&bytes).context("invalid Linux arm64 manifest")?;
                 let bytes = fetch(DARWIN_MANIFEST.to_owned())
                     .await
                     .context("Darwin manifest request failed")?;
-                linux.pair(antigravity(&bytes).context("invalid Darwin manifest")?)
+                let darwin = antigravity(&bytes).context("invalid Darwin manifest")?;
+                linux.with_platforms(linux_arm64, darwin)
             }
         }?;
         self.validate(&release, Source::Vendor)?;
@@ -238,27 +265,41 @@ impl Vendor {
             Self::ClaudeAgentSdk => format!("{REGISTRY}/{SDK}/-/{SDK}-{version}.tgz"),
             Self::AiRouter => ai_router_url(&version.to_string()),
             Self::ClaudeCode | Self::Codex | Self::Antigravity | Self::Grok => {
-                let expected =
-                    provider::darwin_url(self.name(), &version.to_string(), &release.url)?;
+                let (expected_arm64, expected_darwin) =
+                    provider::platform_urls(self.name(), &version.to_string(), &release.url)?;
+                let arm64 = release
+                    .linux_arm64
+                    .as_ref()
+                    .context("missing Linux arm64 artifact")?;
                 let mac = release
                     .darwin_arm64
                     .as_ref()
                     .context("missing Darwin artifact")?;
                 ensure!(
-                    mac.url == expected,
+                    arm64.url == expected_arm64,
+                    "unexpected Linux arm64 artifact URL or target"
+                );
+                ensure!(
+                    mac.url == expected_darwin,
                     "unexpected Darwin artifact URL or target"
                 );
                 ensure!(
-                    mac.integrity != release.integrity,
+                    arm64.integrity != release.integrity
+                        && mac.integrity != release.integrity
+                        && arm64.integrity != mac.integrity,
                     "identical platform digests"
                 );
+                self.validate_digest(&arm64.integrity, source)
+                    .context("invalid Linux arm64 integrity")?;
                 return self
                     .validate_digest(&mac.integrity, source)
                     .context("invalid Darwin integrity");
             }
         };
         ensure!(
-            release.darwin_arm64.is_none() && release.url == expected,
+            release.linux_arm64.is_none()
+                && release.darwin_arm64.is_none()
+                && release.url == expected,
             "unexpected artifact"
         );
         Ok(())
@@ -297,7 +338,11 @@ impl Vendor {
             }));
         }
         ensure!(
-            latest.url == pin.url,
+            latest.url == pin.url
+                && latest.linux_arm64.as_ref().map(|d| d.url.as_str())
+                    == pin.linux_arm64.as_ref().map(|d| d.url.as_str())
+                && latest.darwin_arm64.as_ref().map(|d| d.url.as_str())
+                    == pin.darwin_arm64.as_ref().map(|d| d.url.as_str()),
             "the download of the approved version changed"
         );
         // Core YAML holds SHA-256 where these two vendors publish SHA-512 of the same file.
@@ -408,6 +453,7 @@ fn sdk_pin() -> Result<Release> {
         version: sdk.version,
         url: sdk.resolved,
         integrity: sdk.integrity,
+        linux_arm64: None,
         darwin_arm64: None,
     })
 }
@@ -416,6 +462,10 @@ fn recipe_pin(name: &str) -> Result<Release> {
     let key = provider::linux_key(name).context("unknown CLI provider")?;
     let package = recipe().packages.get(name).context("missing package")?;
     let artifact = package.artifacts.get(key).context("missing artifact")?;
+    let arm64 = package
+        .artifacts
+        .get(&format!("{key}_LINUX_ARM64"))
+        .context("missing Linux arm64 artifact")?;
     let mac = package
         .artifacts
         .get(&format!("{key}_DARWIN_ARM64"))
@@ -429,6 +479,10 @@ fn recipe_pin(name: &str) -> Result<Release> {
             .context("invalid pin version")?,
         url: artifact.url.clone(),
         integrity: format!("sha256:{}", artifact.sha256),
+        linux_arm64: Some(Download {
+            url: arm64.url.clone(),
+            integrity: format!("sha256:{}", arm64.sha256),
+        }),
         darwin_arm64: Some(Download {
             url: mac.url.clone(),
             integrity: format!("sha256:{}", mac.sha256),
@@ -471,6 +525,7 @@ fn github_asset(
         version: version.clone(),
         url,
         integrity: format!("sha256:{digest}"),
+        linux_arm64: None,
         darwin_arm64: None,
     })
 }
@@ -481,7 +536,10 @@ fn codex(bytes: &[u8]) -> Result<Release> {
     let asset = |name| github_asset(&release, CODEX_REPO, &version, name);
     asset(CODEX_LINUX)
         .context("invalid Codex Linux asset or digest")?
-        .pair(asset(CODEX_DARWIN).context("invalid Codex Darwin asset or digest")?)
+        .with_platforms(
+            asset(CODEX_LINUX_ARM64).context("invalid Codex Linux arm64 asset or digest")?,
+            asset(CODEX_DARWIN).context("invalid Codex Darwin asset or digest")?,
+        )
 }
 
 fn ai_router(bytes: &[u8]) -> Result<Release> {
@@ -514,6 +572,7 @@ fn npm(name: &str, bytes: &[u8]) -> Result<Release> {
     );
     let platform = match name {
         CLI => (Some("linux"), Some("x64"), Some("glibc")),
+        CLI_ARM64 => (Some("linux"), Some("arm64"), Some("glibc")),
         DARWIN_CLI => (Some("darwin"), Some("arm64"), None),
         _ => (None, None, None),
     };
@@ -535,6 +594,7 @@ fn npm(name: &str, bytes: &[u8]) -> Result<Release> {
         version: package.version,
         url: package.dist.tarball,
         integrity: package.dist.integrity,
+        linux_arm64: None,
         darwin_arm64: None,
     })
 }
@@ -552,6 +612,7 @@ fn grok(version: Version, file: &str, bytes: &[u8]) -> Result<Release> {
         version,
         url: format!("{GROK}/{file}"),
         integrity: format!("sha256:{sha256}"),
+        linux_arm64: None,
         darwin_arm64: None,
     })
 }
@@ -572,6 +633,7 @@ fn antigravity(bytes: &[u8]) -> Result<Release> {
         version,
         url,
         integrity: format!("sha512:{sha512}"),
+        linux_arm64: None,
         darwin_arm64: None,
     })
 }

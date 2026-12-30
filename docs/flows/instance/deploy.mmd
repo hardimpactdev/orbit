@@ -21,6 +21,7 @@ sequenceDiagram
   participant N as NATS JetStream<br/>orders · receipts · progress
   participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Deploy a Project's default<br/>POST /api/v1/instances/{instance}/deploy
+    %%> - A new default commit also refreshes the project's configured ARM64 build with the same dev deploy steps, pinned to that commit. While that build is stale, busy or failed, only a current seed can serve copies. A later successful deployment can catch up a build that was offline.
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/deploy`, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - when `commit` is omitted, deploys the head of the default's branch

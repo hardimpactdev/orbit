@@ -1004,7 +1004,12 @@ mod tests {
     #[test]
     fn a_pair_is_found_only_whole_and_under_the_builds_own_name() {
         let sha = "a".repeat(40);
-        for binary in [Binary::ConnServer(Platform::LinuxX86_64), Binary::Hub] {
+        for binary in [
+            Binary::ConnServer(Platform::LinuxX86_64),
+            Binary::Hub,
+            Binary::Agent(Platform::LinuxX86_64),
+            Binary::Agent(Platform::LinuxAarch64),
+        ] {
             let own = binary.asset(&sha);
             let other = format!("other-{own}");
             let (own_sum, other_sum) = (format!("{own}.sha256"), format!("{other}.sha256"));
@@ -1034,11 +1039,48 @@ mod tests {
             assert_eq!(found(&[(&*own_sum, 9), other_pair[0]]), None);
             assert_eq!(found(&[(&*own, 0), (&*own_sum, 9)]), None);
         }
+        // An x86_64 Linux agent asset never satisfies a linux-aarch64 lookup and vice versa.
+        let x86_name = Binary::Agent(Platform::LinuxX86_64).asset(&sha);
+        let x86_sum = format!("{x86_name}.sha256");
+        let arm_name = Binary::Agent(Platform::LinuxAarch64).asset(&sha);
+        let arm_sum = format!("{arm_name}.sha256");
+        let mut x86_only = unopened("");
+        for name in [&x86_name, &x86_sum] {
+            x86_only.assets.insert(
+                name.clone(),
+                Asset {
+                    id: 1,
+                    name: name.clone(),
+                    state: "uploaded".into(),
+                    size: 9,
+                },
+            );
+        }
+        assert!(x86_only.contains(Binary::Agent(Platform::LinuxX86_64), &sha));
+        assert!(!x86_only.contains(Binary::Agent(Platform::LinuxAarch64), &sha));
+        let mut arm_only = unopened("");
+        for name in [&arm_name, &arm_sum] {
+            arm_only.assets.insert(
+                name.clone(),
+                Asset {
+                    id: 1,
+                    name: name.clone(),
+                    state: "uploaded".into(),
+                    size: 9,
+                },
+            );
+        }
+        assert!(arm_only.contains(Binary::Agent(Platform::LinuxAarch64), &sha));
+        assert!(!arm_only.contains(Binary::Agent(Platform::LinuxX86_64), &sha));
     }
 
     #[test]
     fn platform_names_round_trip() {
-        for platform in [Platform::LinuxX86_64, Platform::DarwinArm64] {
+        for platform in [
+            Platform::LinuxX86_64,
+            Platform::LinuxAarch64,
+            Platform::DarwinArm64,
+        ] {
             assert_eq!(Platform::parse(platform.as_str()), Some(platform));
         }
         assert_eq!(Platform::parse("darwin-x86_64"), None);

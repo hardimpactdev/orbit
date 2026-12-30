@@ -1,7 +1,8 @@
 name: Linux Conn Server
 
 # Publishes the Linux Conn Server for each main push that changes it, as
-# conn-server-<sha>-linux-x86_64.tar.gz and its .sha256 on Orbit's rolling builds-main release
+# conn-server-<sha>-linux-x86_64.tar.gz and conn-server-<sha>-linux-aarch64.tar.gz (each with its
+# .sha256) on Orbit's rolling builds-main release
 # (the cross-product verification guide, "Linux Conn Server on builds-main"). No version bump,
 # tag or second release channel.
 #
@@ -140,6 +141,7 @@ jobs:
       contents: write
     outputs:
       sha256: ${{ steps.upload.outputs.sha256 }}
+      sha256_aarch64: ${{ steps.upload-aarch64.outputs.sha256 }}
       run_attempt: ${{ steps.attempt.outputs.run_attempt }}
     steps:
       - name: Require this run attempt's build
@@ -148,13 +150,20 @@ jobs:
           PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
           CHECKS_ATTEMPT: ${{ needs.checks.outputs.run_attempt }}
           BUILD_ATTEMPT: ${{ needs.build.outputs.run_attempt }}
+          BUILD_AARCH64_ATTEMPT: ${{ needs.build.outputs.run_attempt_aarch64 }}
+          VERSION: ${{ needs.build.outputs.version }}
+          VERSION_AARCH64: ${{ needs.build.outputs.version_aarch64 }}
         run: |
           set -euo pipefail
-          if [[ "$PLAN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$CHECKS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused (plan attempt '${PLAN_ATTEMPT:-missing}', checks attempt '${CHECKS_ATTEMPT:-missing}', build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run 'Re-run all jobs' to rebuild and publish in one attempt."
+          if [[ "$PLAN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$CHECKS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$BUILD_AARCH64_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused (plan attempt '${PLAN_ATTEMPT:-missing}', checks attempt '${CHECKS_ATTEMPT:-missing}', build attempt '${BUILD_ATTEMPT:-missing}', build aarch64 attempt '${BUILD_AARCH64_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run 'Re-run all jobs' to rebuild and publish in one attempt."
             echo "::error::$msg"
             echo "### Partial Workflow Rerun Refused" >> "$GITHUB_STEP_SUMMARY"
             echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ -z "$VERSION" || "$VERSION" != "$VERSION_AARCH64" ]]; then
+            echo "::error::Linux x86_64 version '${VERSION:-missing}' does not match Linux aarch64 version '${VERSION_AARCH64:-missing}'"
             exit 1
           fi
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -165,6 +174,10 @@ jobs:
         with:
           name: conn-server-linux-x86_64-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/conn-server/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-linux-aarch64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/conn-server-aarch64/
       - name: Upload the Linux Conn Server pair to builds-main
         id: upload
         env:
@@ -173,6 +186,14 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ci-plan/github.py conn-server-publish "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
+      - name: Upload the Linux ARM64 Conn Server pair to builds-main
+        id: upload-aarch64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: ${{ needs.build.outputs.sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/github.py conn-server-publish "$RUNNER_TEMP/conn-server-aarch64" "$GITHUB_SHA" --platform linux-aarch64 --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
       - name: Report the failed stage
         if: failure()
         run: |
@@ -246,10 +267,77 @@ jobs:
           echo "::error::Linux Conn Server for $GITHUB_SHA failed at stage: verification"
           echo "### Linux Conn Server failed for \`$GITHUB_SHA\` at stage: verification" >> "$GITHUB_STEP_SUMMARY"
 
+  verify-aarch64:
+    name: Verify Linux ARM64 Conn Server archive
+    needs: [plan, build, publish]
+    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    # No write permission and no token in any step: the download runs here, never where a
+    # publication credential is.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: conn/apps/server
+    steps:
+      - name: Require this run attempt's publication
+        env:
+          BUILD_ATTEMPT: ${{ needs.build.outputs.run_attempt_aarch64 }}
+          PUBLISH_ATTEMPT: ${{ needs.publish.outputs.run_attempt }}
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$PUBLISH_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Partial workflow rerun refused (build aarch64 attempt '${BUILD_ATTEMPT:-missing}', publish attempt '${PUBLISH_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT')"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "26.12.1"
+      - name: Download the published pair anonymously
+        run: |
+          set -euo pipefail
+          archive="conn-server-$GITHUB_SHA-linux-aarch64.tar.gz"
+          mkdir "$RUNNER_TEMP/download"
+          for name in "$archive" "$archive.sha256"; do
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' \
+              -o "$RUNNER_TEMP/download/$name" \
+              "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/$name"
+          done
+      - name: Verify the downloaded pair
+        env:
+          VERSION: ${{ needs.build.outputs.version_aarch64 }}
+          SHA256: ${{ needs.publish.outputs.sha256_aarch64 }}
+          BUILD_SHA256: ${{ needs.build.outputs.sha256_aarch64 }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ && "$SHA256" == "$BUILD_SHA256" ]] \
+            || { echo "::error::published aarch64 sha256 '$SHA256' is not the verified build's '$BUILD_SHA256'"; exit 1; }
+          tools/release/conn-server-verify.sh --platform linux-aarch64 "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"
+          {
+            echo "### Linux ARM64 Conn Server verified for \`$GITHUB_SHA\`"
+            echo "https://github.com/$CONN_SERVER_REPOSITORY/releases/download/builds-main/conn-server-$GITHUB_SHA-linux-aarch64.tar.gz"
+            echo "conn-server $VERSION, sha256 $SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the failed stage
+        if: failure()
+        working-directory: .
+        run: |
+          echo "::error::Linux ARM64 Conn Server for $GITHUB_SHA failed at stage: verification"
+          echo "### Linux ARM64 Conn Server failed for \`$GITHUB_SHA\` at stage: verification" >> "$GITHUB_STEP_SUMMARY"
+
   prune:
     name: Prune Linux Conn Server builds
-    needs: [plan, publish, verify]
-    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.verify.result == 'success'
+    needs: [plan, publish, verify, verify-aarch64]
+    if: >-
+      needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
+      && needs.verify.result == 'success' && needs.verify-aarch64.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

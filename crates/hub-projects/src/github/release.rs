@@ -95,24 +95,41 @@ impl Settings {
             .await
     }
 
-    /// The newest first-parent commit on main with a verified check result and an agent build.
+    /// The newest first-parent commit on main with a verified check result and a Linux `x86_64` agent build.
     pub async fn latest_green_agent(&self, api: &str) -> Result<Option<String>> {
-        self.newer_green_agent(api, None).await
+        self.latest_green_agent_for(api, Platform::LinuxX86_64)
+            .await
     }
 
-    /// Finds the newest green agent build that advances the last rolled-out commit.
+    /// The newest first-parent commit on main with a verified check result and an agent build for `platform`.
+    pub async fn latest_green_agent_for(
+        &self,
+        api: &str,
+        platform: Platform,
+    ) -> Result<Option<String>> {
+        self.newer_green_agent_for(api, platform, None).await
+    }
+
+    /// Finds the newest green Linux `x86_64` agent build that advances the last rolled-out commit.
     pub async fn newer_green_agent(
         &self,
         api: &str,
         previous: Option<&str>,
     ) -> Result<Option<String>> {
+        self.newer_green_agent_for(api, Platform::LinuxX86_64, previous)
+            .await
+    }
+
+    /// Finds the newest green agent build for `platform` that advances the last rolled-out commit.
+    pub async fn newer_green_agent_for(
+        &self,
+        api: &str,
+        platform: Platform,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(Source::open(self, api)
             .await?
-            .inspect(
-                Binary::Agent(Platform::LinuxX86_64),
-                previous,
-                &HashSet::new(),
-            )
+            .inspect(Binary::Agent(platform), previous, &HashSet::new())
             .await?
             .green)
     }
@@ -138,13 +155,19 @@ impl Settings {
         api: &str,
         previous: Option<&str>,
     ) -> Result<Option<String>> {
+        self.newer_green_conn_server_for(api, Platform::LinuxX86_64, previous)
+            .await
+    }
+
+    pub async fn newer_green_conn_server_for(
+        &self,
+        api: &str,
+        platform: Platform,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(Source::open(self, api)
             .await?
-            .inspect(
-                Binary::ConnServer(Platform::LinuxX86_64),
-                previous,
-                &HashSet::new(),
-            )
+            .inspect(Binary::ConnServer(platform), previous, &HashSet::new())
             .await?
             .green)
     }
@@ -1241,6 +1264,19 @@ mod tests {
         assert_eq!(
             parse_compare_descends_from(&diverged, BASE, UnknownBase::NotAncestor),
             Ok(false)
+        );
+    }
+
+    #[test]
+    fn linux_aarch64_agent_asset_name_stays_distinct_from_x86_64() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            Binary::Agent(Platform::LinuxX86_64).asset(&sha),
+            format!("orbit-agent-{sha}-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            Binary::Agent(Platform::LinuxAarch64).asset(&sha),
+            format!("orbit-agent-{sha}-linux-aarch64.tar.gz")
         );
     }
 }

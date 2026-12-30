@@ -597,9 +597,10 @@ fn not_schedulable() -> api::ApiError {
 
 fn with_access_hooks(mut state: AppState) -> AppState {
     state.hooks = orbit_hub_core::state::Hooks {
-        resolve_bootstrap_agent: Some(|state| {
+        resolve_bootstrap_agent: Some(|state, architecture| {
             Box::pin(crate::hub_release::agent_assets::ensure_bootstrap_agent(
                 state,
+                architecture,
             ))
         }),
         verify_darwin_agent_pin: Some(|state, desired_version, release| {
