@@ -952,6 +952,11 @@ pub trait Handler: Send + Sync + 'static {
         std::future::ready(Err("rpc.unknown: no task.history handler".into()))
     }
 
+    /// What became of the order `id` until now. It looks once: whoever answers the call waits ([`OrderOutcome::wait_seconds`]).
+    fn order_outcome(&self, _id: &str) -> Result<OrderOutcomeReply, String> {
+        Err("rpc.unknown: no order.outcome handler".into())
+    }
+
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
         Err("rpc.unknown: no process.docker_state handler".into())
     }
@@ -1068,6 +1073,42 @@ pub async fn answer_request<H: Handler>(handler: Arc<H>, payload: &[u8]) -> Vec<
     }
 }
 
+/// Whether `payload` asks what became of an order ([`OrderOutcome`]). Such a call runs nothing and may wait for long.
+#[must_use]
+pub fn asks_outcome(payload: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Asked {
+        kind: String,
+    }
+    serde_json::from_slice::<Asked>(payload).is_ok_and(|asked| asked.kind == OrderOutcome::KIND)
+}
+
+/// How often a call looks whether the order it asks about ended.
+const OUTCOME_POLL: Duration = Duration::from_millis(250);
+/// The longest that a node waits for an order to end, whatever the call says.
+const OUTCOME_LONGEST: Duration = Duration::from_secs(60);
+
+/// What became of an order, once it ended or the call's time is over.
+async fn order_outcome<H: Handler>(
+    handler: Arc<H>,
+    call: OrderOutcome,
+) -> Result<OrderOutcomeReply, String> {
+    let wait = Duration::from_secs(call.wait_seconds).min(OUTCOME_LONGEST);
+    let until = tokio::time::Instant::now() + wait;
+    let id: Arc<str> = call.id.into();
+    loop {
+        let (looks, id) = (Arc::clone(&handler), Arc::clone(&id));
+        let outcome = tokio::task::spawn_blocking(move || looks.order_outcome(&id))
+            .await
+            .unwrap_or_else(|_| Err("rpc.failed: the call panicked".to_owned()))?;
+        let now = tokio::time::Instant::now();
+        if outcome != OrderOutcomeReply::Running || now >= until {
+            return Ok(outcome);
+        }
+        tokio::time::sleep_until(until.min(now + OUTCOME_POLL)).await;
+    }
+}
+
 /// The encoded answer to the call `kind` with `params`, whatever brought it.
 async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<H>) -> Vec<u8> {
     macro_rules! run {
@@ -1129,6 +1170,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             encode(&Answer::from(handler.caddy_metrics_discovery(call).await))
         }
 
+        OrderOutcome::KIND => {
+            let call = decode!(OrderOutcome);
+            encode(&Answer::from(order_outcome(handler, call).await))
+        }
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),
         kind::DOCKER_AVAILABLE => run!(DockerAvailable, docker_available),

@@ -9,6 +9,21 @@ pub(crate) const VMPAL_CLI: &str =
 
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! {
+    /// What the runs that this thread starts take for [`VMPAL_CLI`].
+    pub(crate) static STAND_IN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn vmpal_cli() -> String {
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.with_borrow(Clone::clone) {
+        return stand_in;
+    }
+    VMPAL_CLI.into()
+}
+
 /// The guest port Conn Server listens on; the host forwards one of its own ports to it.
 pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 
@@ -228,7 +243,7 @@ pub(crate) fn argv(run_as: Option<u32>, command: &VmpalCommand) -> Vec<String> {
             .map(str::to_owned),
         );
     }
-    argv.push(VMPAL_CLI.into());
+    argv.push(vmpal_cli());
     argv.push("--cli".into());
     argv.extend(command.args());
     argv

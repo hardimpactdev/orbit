@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use orbit_agent::Uplink;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -31,13 +32,6 @@ const SUBSCRIPTION_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 /// Keep command stderr small in the Activity history included in every status snapshot.
 const ACTIVITY_DETAIL_BYTES: usize = 1024;
 
-#[derive(Clone)]
-pub struct NatsHandle {
-    pub client: async_nats::Client,
-    pub prefix: String,
-    pub node: String,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivityEntry {
     pub id: String,
@@ -54,7 +48,8 @@ pub struct IpcState {
     pub started_at: DateTime<Utc>,
     pub saved: Mutex<SavedConfig>,
     pub nats_connected: Arc<AtomicBool>,
-    pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
+    /// The agent's way to the Hub, once it has one.
+    pub hub: Arc<RwLock<Option<Uplink>>>,
     pub changed: Arc<Notify>,
     pub sync: Arc<MacSync>,
     // IPC starts before enrollment supplies the supervisor's node identity.
@@ -102,8 +97,8 @@ impl IpcState {
         saved.node_id = Some(id.to_owned());
     }
 
-    fn nats_clone(&self) -> Option<NatsHandle> {
-        self.nats_handle.read().ok().and_then(|g| g.clone())
+    fn uplink(&self) -> Option<Uplink> {
+        self.hub.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -510,8 +505,8 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, Ip
                     "updates_checked_at": snap.updates_checked_at,
                 }));
             }
-            if let Some(handle) = state.nats_clone()
-                && let Err(err) = state.sync.sync_policy_from_hub(&handle).await
+            if let Some(hub) = state.uplink()
+                && let Err(err) = state.sync.sync_policy_from_hub(&hub).await
             {
                 tracing::debug!(%err, "policy refresh skipped; using cached policy");
             }
@@ -685,7 +680,7 @@ async fn name_identity(state: &IpcState, req: &mut IpcRequest) -> Result<(), Str
     let Some(node) = req.params["node"].as_str().filter(|_| asks) else {
         return Ok(());
     };
-    let address = super::nats::wireguard_ip(&state.wireguard).map(std::net::IpAddr::V4);
+    let address = super::context::wireguard_ip(&state.wireguard).map(std::net::IpAddr::V4);
     let hub = orbit_agent::conn_guest::register::HUB_URL;
     if let Some(id) = orbit_agent::identity::whoami(hub, address, node).await? {
         req.params["node_id"] = json!(id);
@@ -837,7 +832,7 @@ mod tests {
             started_at: Utc::now(),
             saved: Mutex::new(SavedConfig::default()),
             nats_connected: Arc::new(AtomicBool::new(false)),
-            nats_handle: Arc::new(RwLock::new(None)),
+            hub: Arc::new(RwLock::new(None)),
             changed: Arc::new(Notify::new()),
             sync,
             remote_control: Default::default(),

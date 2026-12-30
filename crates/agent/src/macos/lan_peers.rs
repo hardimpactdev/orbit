@@ -17,12 +17,11 @@ use orbit_proto::lan_route::{
     WireGuardLanPeers, decide_lan_peer,
 };
 use orbit_proto::state::{
-    NodeState, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
+    NodeState, Sequence, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
     WireGuardPeerPath,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 /// Persistent keepalive interval (seconds) set on Cluster LAN peers, matching Linux.
 pub const LAN_PERSISTENT_KEEPALIVE: u16 = 25;
@@ -612,7 +611,7 @@ pub fn parse_rtm_get_reply(buf: &[u8], expected_pid: i32, expected_seq: i32) -> 
 /// full observation completes, `refresh_network` runs again right before publishing so stale
 /// addresses captured before a roam can never overwrite newer network state.
 pub struct StatePublisher<FO, RN, FB, P> {
-    pub boot_id: Uuid,
+    pub sequence: Sequence,
     pub full_observe: FO,
     pub refresh_network: RN,
     pub fast_baseline: FB,
@@ -636,7 +635,7 @@ where
         shutdown: CancellationToken,
     ) {
         let StatePublisher {
-            boot_id,
+            sequence,
             mut full_observe,
             mut refresh_network,
             mut fast_baseline,
@@ -670,7 +669,6 @@ where
         };
 
         let publisher = async {
-            let mut seq: u64 = 0;
             let mut cached: Option<NodeState> = None;
             loop {
                 enum Event {
@@ -710,9 +708,7 @@ where
                         refreshed
                     }
                 };
-                seq += 1;
-                report.boot_id = Some(boot_id);
-                report.seq = seq;
+                sequence.stamp(&mut report);
                 publish(report).await;
             }
         };
@@ -2729,7 +2725,7 @@ mod tests {
             let shutdown = shutdown.clone();
             async move {
                 StatePublisher {
-                    boot_id: Uuid::new_v4(),
+                    sequence: Sequence::default(),
                     full_observe: move || {
                         let n = scan_count.fetch_add(1, Ordering::SeqCst);
                         let lan_snapshot = current_lan_scan.lock().unwrap().clone();

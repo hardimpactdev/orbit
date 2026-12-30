@@ -50,6 +50,13 @@ impl Kind {
             Self::IosDelivery => 256 << 20,
         }
     }
+
+    /// Whether a log may name an artifact of this kind and its size. A signing or delivery order gives its own words for both, and
+    /// no parameter of such an order reaches a log.
+    #[must_use]
+    pub const fn is_named_in_logs(self) -> bool {
+        !matches!(self, Self::MacosSigning | Self::IosDelivery)
+    }
 }
 
 /// Who moves the bytes where. The bytes always go from `source` to `dest`.

@@ -69,6 +69,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
+use futures::TryStreamExt as _;
+use orbit_agent::Uplink;
 use orbit_agent::lane::Lane;
 use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
@@ -338,9 +340,10 @@ impl tokio::io::AsyncRead for SyncFileReader {
     }
 }
 
-/// Real JetStream object channel bridging the blocking order thread to NATS in/out buckets.
+/// The node's in- and out-bucket for the blocking order thread. The Hub's object relay reads the first over either transport, and
+/// only NATS takes what goes into the second.
 pub(crate) struct JetStreamObjectChannel {
-    pub(crate) client: async_nats::Client,
+    pub(crate) uplink: Uplink,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) prefix: String,
     pub(crate) node: String,
@@ -367,13 +370,13 @@ impl ObjectChannel for JetStreamObjectChannel {
     ) -> Result<(u64, String), String> {
         let limit = expected.bytes;
         let mut out = create_input(dest)?;
-        let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
+        let mut chunks = std::pin::pin!(self.uplink.object(name));
         let mut hasher = Sha256::new();
         let mut total = 0u64;
         self.runtime.block_on(async {
             tokio::time::timeout(TRANSFER_TIMEOUT, async {
-                while let Some(chunk) = reader
-                    .next()
+                while let Some(chunk) = chunks
+                    .try_next()
                     .await
                     .map_err(|_| "failed to read input archive from object relay".to_owned())?
                 {
@@ -399,7 +402,11 @@ impl ObjectChannel for JetStreamObjectChannel {
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
         let mut reader = SyncFileReader(open_output(src, limit)?);
-        let js = async_nats::jetstream::new(self.client.clone());
+        let client = self
+            .uplink
+            .nats()
+            .ok_or("signed archive upload failed (the order names NATS as its carrier, and the agent is not there)")?;
+        let js = async_nats::jetstream::new(client.clone());
         let bucket = self.out_bucket();
         let written = self.runtime.block_on(async {
             tokio::time::timeout(
@@ -5274,15 +5281,12 @@ fn run_with_controls_inner(
         "security find-identity",
     )?;
     let identity = resolve_signing_identity(&id_out.stdout, team_id)?;
+    // Nothing of the order, not even what it signs: the receipt says that, and the log names the order.
+    tracing::info!("resolved Developer ID signing identity");
 
     match order {
         SignOrder::App(app_order) => {
             if let Some(bundle_policy) = policy.bundle(app_order.bundle.as_str()) {
-                tracing::info!(
-                    bundle = %app_order.bundle,
-                    team_id = %team_id,
-                    "resolved Developer ID signing identity (policy-driven)"
-                );
                 generic::run_policy_app_sign_body(
                     app_order,
                     bundle_policy,
@@ -5295,11 +5299,6 @@ fn run_with_controls_inner(
                     controls,
                 )
             } else if let Some(builtin_bundle) = app_order.bundle.as_builtin() {
-                tracing::info!(
-                    bundle = ?builtin_bundle,
-                    team_id = %team_id,
-                    "resolved Developer ID signing identity (legacy fallback)"
-                );
                 run_app_sign_body(
                     app_order,
                     builtin_bundle,
@@ -5322,11 +5321,6 @@ fn run_with_controls_inner(
         }
         SignOrder::Binary(binary_order) => {
             if let Some(binary_policy) = policy.binary(binary_order.binary.as_str()) {
-                tracing::info!(
-                    binary = %binary_order.binary,
-                    team_id = %team_id,
-                    "resolved Developer ID signing identity (policy-driven)"
-                );
                 generic::run_policy_binary_sign_body(
                     binary_order,
                     binary_policy,
@@ -5338,11 +5332,6 @@ fn run_with_controls_inner(
                     controls,
                 )
             } else if let Some(builtin_binary) = binary_order.binary.as_builtin() {
-                tracing::info!(
-                    binary = ?builtin_binary,
-                    team_id = %team_id,
-                    "resolved Developer ID signing identity (legacy fallback)"
-                );
                 run_binary_sign_body(
                     binary_order,
                     builtin_binary,
@@ -5363,24 +5352,15 @@ fn run_with_controls_inner(
                 ))
             }
         }
-        SignOrder::Chromium(chromium_order) => {
-            tracing::info!(
-                chromium = ?chromium_order.chromium,
-                cef_version = %chromium_order.cef_version,
-                platform = %chromium_order.platform,
-                team_id = %team_id,
-                "resolved Developer ID signing identity"
-            );
-            chromium::run_chromium_sign_body(
-                chromium_order,
-                objects,
-                &scratch,
-                tools,
-                team_id,
-                controls,
-                chromium::UpstreamPin::PRODUCTION,
-            )
-        }
+        SignOrder::Chromium(chromium_order) => chromium::run_chromium_sign_body(
+            chromium_order,
+            objects,
+            &scratch,
+            tools,
+            team_id,
+            controls,
+            chromium::UpstreamPin::PRODUCTION,
+        ),
     }
 }
 
@@ -6308,6 +6288,9 @@ pub(crate) fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
+/// For the tests of what brings a signing order.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use tests::{logged_value, policy_signables};
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -12171,6 +12154,173 @@ identifiers = ["com.example.acme.cli"]
         )
         .expect_err("unknown binary target must fail closed");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    /// A value of `order` that `log` holds: any of its strings, or one of its numbers as a word of its own. How the archive travels is
+    /// a word of the protocol.
+    pub(in super::super) fn logged_value(log: &str, order: &Value) -> Option<String> {
+        let words = |text: &str| -> BTreeSet<String> {
+            let words = text.split(|c: char| !c.is_ascii_alphanumeric());
+            words.map(str::to_owned).collect()
+        };
+        match order {
+            Value::String(text) => log.contains(text.as_str()).then(|| text.clone()),
+            Value::Number(number) => {
+                let number = number.to_string();
+                words(log).contains(&number).then_some(number)
+            }
+            Value::Array(items) => items.iter().find_map(|item| logged_value(log, item)),
+            Value::Object(members) => members
+                .iter()
+                .filter(|(name, _)| *name != Carrier::PARAM)
+                .find_map(|(_, item)| logged_value(log, item)),
+            Value::Null | Value::Bool(_) => None,
+        }
+    }
+
+    /// An order that a simulated host signs, and what the Hub keeps for it.
+    pub(in super::super) struct Signable {
+        host: HostState,
+        pub(in super::super) order: Value,
+        pub(in super::super) input: Vec<u8>,
+    }
+
+    impl Signable {
+        /// Signs it with the simulated tools.
+        pub(in super::super) fn sign(
+            &self,
+            objects: &dyn ObjectChannel,
+        ) -> Result<Value, ActionError> {
+            run(&self.host, objects, &FakeRunner::new(), &self.order)
+        }
+    }
+
+    /// Runs the order and gives its result, once none of its values is in any log. That the signing got as far as its identity is
+    /// there, and which team's that is stays with the policy.
+    fn signs_quietly(signable: &Signable) -> Value {
+        let objects = FakeObjects::with_input("sign-in-00000001", signable.input.clone());
+        let (log, logging) = crate::test_bus::logs();
+        let result = signable.sign(&objects);
+        drop(logging);
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("resolved Developer ID signing identity"),
+            "{logged}"
+        );
+        assert_eq!(logged_value(&logged, &signable.order), None, "{logged}");
+        assert!(!logged.contains(TEST_TEAM_ID), "{logged}");
+        result.expect("the artifact is signed")
+    }
+
+    /// An app and a program that only the Mac's policy names.
+    pub(in super::super) fn policy_signables() -> [Signable; 2] {
+        let policy = parse_signing_policy_fixture(&format!(
+            r#"
+schema = 1
+[identity]
+team_id = "{TEST_TEAM_ID}"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-main"
+
+[[binaries]]
+id = "acme-cli"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#
+        ));
+        let host = generic_signing_host(policy, None);
+        let input = |bytes: &[u8]| {
+            serde_json::json!({
+                "object": "sign-in-00000001", "sha256": sha256_bytes(bytes), "bytes": bytes.len(),
+            })
+        };
+
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme-main</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>AcmeSourceCommit</key><string>{SAMPLE_COMMIT}</string>
+</dict></plist>"#
+        );
+        let main = fake_macho(b"acme-main-bin");
+        let folder = |path| ZipFixtureEntry {
+            path,
+            unix_mode: 0o040_755,
+            data: &[],
+        };
+        let file = |path, unix_mode, data| ZipFixtureEntry {
+            path,
+            unix_mode,
+            data,
+        };
+        let app = build_zip(&[
+            folder("Acme.app/"),
+            folder("Acme.app/Contents/"),
+            folder("Acme.app/Contents/MacOS/"),
+            folder("Acme.app/Contents/Resources/"),
+            file("Acme.app/Contents/Info.plist", 0o100_644, plist.as_bytes()),
+            file("Acme.app/Contents/MacOS/acme-main", 0o100_755, &main),
+            file(
+                "Acme.app/Contents/Resources/AcmeIcon.icns",
+                0o100_644,
+                b"icns",
+            ),
+        ]);
+        let order = serde_json::json!({
+            "bundle": "acme-app", "helpers": [], "expected_bundle_id": "com.example.acme",
+            "release_version": SAMPLE_VERSION, "source_commit": SAMPLE_COMMIT, "input": input(&app),
+            "output_object": "sign-out-0000001",
+        });
+        let app = Signable {
+            host: host.clone(),
+            order,
+            input: app,
+        };
+
+        let cli = build_ustar_gz("acme-cli", &fake_macho(b"acme-cli-bin"), 0o755);
+        let order = serde_json::json!({
+            "binary": "acme-cli", "expected_identifier": "com.example.acme.cli", "source_commit": SAMPLE_COMMIT,
+            "input": input(&cli), "output_object": "sign-out-0000001",
+        });
+        let cli = Signable {
+            host,
+            order,
+            input: cli,
+        };
+        [app, cli]
+    }
+
+    #[test]
+    fn no_value_of_a_signing_order_is_logged() {
+        let [app, cli] = policy_signables();
+        let signed: AppSignReceipt = serde_json::from_value(signs_quietly(&app)).unwrap();
+        assert_eq!(signed.bundle.as_str(), "acme-app");
+        assert_eq!(signed.team_id, TEST_TEAM_ID);
+        let signed: BinarySignReceipt = serde_json::from_value(signs_quietly(&cli)).unwrap();
+        assert_eq!(signed.identifier, "com.example.acme.cli");
+
+        // A bundle that no policy names, known to the agent itself.
+        let input = conn_server_zip();
+        let server = Signable {
+            host: mini_root_host(),
+            order: order_json(ApprovedBundle::ConnServer, vec![], &input),
+            input,
+        };
+        let signed: AppSignReceipt = serde_json::from_value(signs_quietly(&server)).unwrap();
+        assert_eq!(signed.bundle, ApprovedBundle::ConnServer);
     }
 
     #[test]
