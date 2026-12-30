@@ -1616,12 +1616,18 @@ async fn realtime_handoff_once() {
     wake["creationSource"] = json!("mcp");
     wake["dispatchMode"] = json!({"type": "queue_after_active"});
     dispatch(&v.engine, wake).await;
+    v.emit(&[voice_turn("v2", None)]);
+    let view = v
+        .until("the second voice run waits", |view| {
+            view["runs"][3]["status"] == "queued"
+        })
+        .await;
+    assert_eq!(view["runs"][2]["status"], "queued");
     v.emit(&[
         project_show("v1", "completed"),
         project_show("v1", "completed"),
         voice_turn("v1", Some("completed")),
         voice_turn("v1", Some("completed")),
-        voice_turn("v2", None),
         speech("e2", "assistant", "It is a synthetic project."),
     ]);
     v.until("the second voice run", |view| {

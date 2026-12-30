@@ -80,10 +80,10 @@ fn delivery(
     goal: Option<&GoalCommand>,
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
-    // The provider already works on it: ahead of everything that only waits.
+    // The provider already works on it, so `start_next_queued` takes it before anything else.
     if c.voice_turn {
         let delivery = match active {
-            Some(_) => Delivery::Queue { first: true },
+            Some(_) => Delivery::Queue { first: false },
             None => Delivery::Start,
         };
         return Ok((delivery, None));
@@ -637,17 +637,6 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
                 let mut count = 0;
                 for run in &existing {
                     if is_declined_steer_run(tx, &c.thread_id, run)? {
-                        count += 1;
-                    } else {
-                        break;
-                    }
-                }
-                count
-            } else if c.voice_turn {
-                // Voice turns stay in the order they were spoken.
-                let mut count = 0;
-                for run in &existing {
-                    if crate::runner::voice::is_voice_run(tx, &c.thread_id, run)? {
                         count += 1;
                     } else {
                         break;
