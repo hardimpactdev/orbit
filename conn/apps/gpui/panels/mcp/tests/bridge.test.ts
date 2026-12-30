@@ -965,7 +965,7 @@ describe("re-review 4251 regressions", () => {
     expect(live.calls).toEqual([]);
   });
 
-  test("a delayed call_tool from an earlier root shows its result but leaves the session unusable here", async () => {
+  test("a delayed call_tool from an earlier root says that it moved the session, and shows no result here", async () => {
     const live = liveHost(["agentCall"]);
     using _fetch = withFetch(live.fake.impl);
     const store = await openPanel(live, "/one");
@@ -980,7 +980,8 @@ describe("re-review 4251 regressions", () => {
     expect(live.sessions.get("b")).toBe("/one");
     let state = store.getState();
     expect(state.connection.status).toBe("disconnected");
-    expect(state.invocation.status === "done" && state.invocation.byAgent).toBe(true);
+    expect(state.invocation.status).toBe("idle");
+    expect(state.agentNote).toContain("in an earlier workspace; connect it again");
     store.getState().selectTool("deploy");
     await store.getState().invoke();
     expect(live.calls.map((c) => c.root)).toEqual(["/one"]);
@@ -2077,7 +2078,7 @@ describe("review 4322 and session generations", () => {
     expect(state.selectedTool).toBeNull();
   });
 
-  test("a manual call that completes during a same-server agent reconnect settles once", async () => {
+  test("a manual call that completes during a same-server agent reconnect settles once, and goes with its session", async () => {
     const live = liveHost(["call", "agentConnect"]);
     using _fetch = withFetch(live.fake.impl);
     const store = await openPanel(live, "/one");
@@ -2090,9 +2091,10 @@ describe("review 4322 and session generations", () => {
     const connectRequest = await live.fake.next("agentConnect");
     callRequest.reply(live.handlers.call!(callRequest.body));
     await calling;
+    expect(store.getState().invocation.status).toBe("done");
     connectRequest.reply(live.handlers.agentConnect!(connectRequest.body));
     await reconnect;
-    expect(store.getState().invocation.status).toBe("done");
+    expect(store.getState().invocation.status).toBe("idle");
     store.getState().setFormValue("port", "2");
     const again = store.getState().invoke();
     (await live.fake.next("call")).reply(
@@ -4862,6 +4864,160 @@ test("binds the protocol log and clear to the owner's log generation after disco
       generation: 8,
     })),
   );
+});
+
+describe("a call belongs to its session", () => {
+  const contents = (state: McpPanelState) =>
+    state.invocation.status === "done" ? state.invocation.arguments : state.invocation.status;
+
+  /** An agent's call is under way on the first session, and has an answer that did not arrive yet. */
+  async function slowAgentCall() {
+    const live = liveHost(["agentCall"], { generations: true });
+    const fetching = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    const answered = handleToolCall("call_tool", { tool: "deploy", arguments: { port: 1 } }, store);
+    const request = await live.fake.next("agentCall");
+    const answer = live.handlers.agentCall!(request.body);
+    async function call(port: string) {
+      store.getState().setFormValue("port", port);
+      await store.getState().invoke();
+    }
+    return { live, store, request, answer, answered, call, [Symbol.dispose]: () => fetching[Symbol.dispose]() };
+  }
+
+  test("a late answer from an ended session reaches the agent, and changes nothing here", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await store.getState().disconnect();
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    await slow.call("2");
+    store.getState().setFormValue("port", "3");
+    const before = store.getState();
+    expect(contents(before)).toEqual({ port: 2, limit: 3 });
+
+    slow.request.reply(slow.answer);
+    expect(await slow.answered).toEqual({ content: [{ type: "text", text: "deploy ran" }] });
+    await store.getState().loadServers();
+    const after = store.getState();
+    expect(after.invocation).toBe(before.invocation);
+    expect(after.formValues).toEqual(before.formValues);
+    expect([after.agentNote, after.agentError, after.connection.status]).toEqual([
+      null,
+      null,
+      "connected",
+    ]);
+  });
+
+  test("a late refusal from an ended session does not end the new one", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await store.getState().disconnect();
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    await slow.call("2");
+    const before = store.getState();
+    const refusal = { error: "b was replaced or closed. Nothing ran.", result: null, durationMs: 0 };
+    slow.request.reply({ body: refusal });
+    await expect(slow.answered).rejects.toThrow("was replaced or closed");
+    await store.getState().loadServers();
+    const after = store.getState();
+    expect(after.invocation).toBe(before.invocation);
+    expect([after.agentError, after.connectionNote, after.connection.status]).toEqual([
+      null,
+      null,
+      "connected",
+    ]);
+  });
+
+  test("a late answer does not connect again what was disconnected", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    const leaving = store.getState().disconnect();
+    slow.request.reply(slow.answer);
+    await Promise.all([leaving, slow.answered]);
+    await store.getState().loadServers();
+    const { connection, invocation, agentNote } = store.getState();
+    expect([connection.status, invocation.status, agentNote]).toEqual(["disconnected", "idle", null]);
+  });
+
+  test("on one session, an older call never replaces a newer one", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await slow.call("2");
+    // Also not once the newer result is gone again
+    store.getState().selectTool("deploy");
+    store.getState().setFormValue("port", "3");
+    slow.request.reply(slow.answer);
+    await slow.answered;
+    const { invocation, formValues, agentNote } = store.getState();
+    expect([invocation.status, formValues.port, agentNote]).toEqual(["idle", "3", null]);
+  });
+
+  test("connecting the same server again ends its calls and clears its result, not the draft", async () => {
+    const live = liveHost(["call"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    store.getState().selectTool("deploy");
+    store.getState().setFormValue("port", "1");
+    const first = store.getState().invoke();
+    const finished = await live.fake.next("call");
+    finished.reply(live.handlers.call!(finished.body));
+    await first;
+    expect(contents(store.getState())).toEqual({ port: 1, limit: 3 });
+
+    store.getState().setFormValue("port", "2");
+    await handleToolCall("connect_server", {}, store);
+    expect([contents(store.getState()), store.getState().formValues.port]).toEqual(["idle", "2"]);
+
+    const second = store.getState().invoke();
+    const running = await live.fake.next("call");
+    const answer = live.handlers.call!(running.body);
+    await handleToolCall("connect_server", {}, store);
+    expect(contents(store.getState())).toBe("idle");
+    running.reply(answer);
+    await second;
+    const { formValues, connection } = store.getState();
+    expect([contents(store.getState()), formValues.port, connection.status]).toEqual([
+      "idle",
+      "2",
+      "connected",
+    ]);
+  });
+
+  test.each([
+    ["refusal", { error: "b was replaced or closed. Nothing ran.", result: null, durationMs: 0 }],
+    ["list", { error: null, result: { tools: [{ name: "old" }] }, durationMs: 1, generation: 1 }],
+  ])("a late %s of tools from an ended session does not reach the new one", async (_name, body) => {
+    const live = liveHost(["tools"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    const reload = store.getState().loadTools();
+    const request = await live.fake.next("tools");
+    await store.getState().disconnect();
+    await store.getState().connect();
+    request.reply({ body });
+    await reload;
+    const { connection, tools, connectionNote } = store.getState();
+    expect([connection.status, connectionNote]).toEqual(["connected", null]);
+    expect(tools.status === "ready" && tools.value.map((tool) => tool.name)).toEqual(["deploy"]);
+  });
+
+  test("a new session of one server leaves another server's call alone", async () => {
+    using slow = await slowAgentCall();
+    const { store } = slow;
+    await handleToolCall("connect_server", { serverId: "a" }, store);
+    expect(store.getState().selectedServerId).toBe("a");
+    slow.request.reply(slow.answer);
+    await slow.answered;
+    const { selectedServerId, agentNote } = store.getState();
+    expect([selectedServerId, contents(store.getState())]).toEqual(["b", { port: 1 }]);
+    expect(agentNote).toBe("An agent called deploy on b.");
+  });
 });
 
 describe("the panel's page", () => {
