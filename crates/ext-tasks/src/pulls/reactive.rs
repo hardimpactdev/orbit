@@ -1438,11 +1438,9 @@ async fn reconcile_task(
     let conflict = reviews
         .conflict_event(Arc::clone(host), task, number, mergeable)
         .await;
-    // Neither a draft nor a head in a conflict round gets as far as the CI read below. A confirmed conflict is handled
-    // without CI: GitHub starts no pull request runs on that head.
-    if !ci_read
-        && pull.mergeable != Some(false)
-        && (pull.draft || !matches!(conflict, Ok(ConflictCheck::None)))
+    // Neither a draft nor a head in a conflict round gets as far as the CI read below, whether or not it conflicts again.
+    // A managed draft either had its checks read as a candidate or hands its confirmed conflict off without CI.
+    if !ci_read && managed.is_none() && (pull.draft || !matches!(conflict, Ok(ConflictCheck::None)))
     {
         undecided_ci(repository, number, &pull.base.name, &head).await?;
     }

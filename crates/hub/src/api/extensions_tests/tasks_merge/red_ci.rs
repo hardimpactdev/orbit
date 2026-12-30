@@ -2085,26 +2085,48 @@ async fn green_ci_rerun_completes_an_approved_conflict_round_and_enqueues() {
         };
         let at_work = step().await;
         let idle = json!({"Checking": {"handoff": 1, "commit": HEAD, "operation": null}}).to_string();
-        for (case, step) in [("idle", &idle), ("at work", &at_work)] {
-            put(&at_work).await;
-            github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        // So it is while the base advanced into another conflict: the open round goes on, and CI still reports.
+        for (case, step, mergeable) in [
+            ("idle", &idle, true),
+            ("at work", &at_work, true),
+            ("at work in conflict", &at_work, false),
+            ("idle in conflict", &idle, false),
+        ] {
+            let unchanged = async || {
+                assert_eq!(evidence().await, first, "{case}");
+                assert_eq!(open_round().await, 1, "{case}");
+                assert_eq!(repairs(&s, task).await.len(), 1, "{case}");
+                let github = github.lock().unwrap();
+                assert_eq!(github.ready_calls, 0, "{case}");
+                assert_eq!(github.pulls[&61]["draft"], true, "{case}");
+                assert!(!github.enqueues.contains(&61), "{case}");
+            };
+            // An idle turn on a mergeable head would recover, so that case turns green while the turn is at work.
+            put(if mergeable { &at_work } else { step }).await;
+            {
+                let mut github = github.lock().unwrap();
+                github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(mergeable);
+                github.actions = vec![("lint", "completed", Some("success"))];
+            }
             tick().await;
             assert_eq!(shown_checks(&s, task).await, passed, "{case}");
+            unchanged().await;
             put(step).await;
             github.lock().unwrap().actions = vec![failure("lint")];
             for _ in 0..2 {
                 tick().await;
                 assert_eq!(shown_checks(&s, task).await, failed, "{case}");
             }
-            assert_eq!(evidence().await, first, "{case}");
-            assert_eq!(open_round().await, 1, "{case}");
-            assert_eq!(github.lock().unwrap().ready_calls, 0, "{case}");
-            assert_eq!(github.lock().unwrap().pulls[&61]["draft"], true, "{case}");
+            unchanged().await;
         }
 
-        // The next green read still recovers the idle task.
+        // The next green read of the mergeable head still recovers the idle task.
         put(&idle).await;
-        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            github.actions = vec![("lint", "completed", Some("success"))];
+        }
         tick().await;
         let (_, data) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(data["data"]["status"], "waiting_for_review", "{data}");
@@ -2136,14 +2158,13 @@ async fn a_ready_head_in_a_conflict_round_shows_its_current_checks() {
         let failed = (json!("failed"), json!("lint"));
         let passed = (json!("passed"), Value::Null);
         assert_eq!(shown_checks(&s, task).await, failed);
-        for (conclusion, expected) in [
-            ("success", &passed),
-            ("failure", &failed),
-            ("success", &passed),
-        ] {
-            github.lock().unwrap().actions = vec![("lint", "completed", Some(conclusion))];
-            tick().await;
-            assert_eq!(&shown_checks(&s, task).await, expected);
+        for mergeable in [json!(true), json!(false), Value::Null] {
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = mergeable.clone();
+            for (conclusion, expected) in [("success", &passed), ("failure", &failed)] {
+                github.lock().unwrap().actions = vec![("lint", "completed", Some(conclusion))];
+                tick().await;
+                assert_eq!(&shown_checks(&s, task).await, expected, "{mergeable}");
+            }
         }
         assert!(github.lock().unwrap().queued.is_empty());
     })
