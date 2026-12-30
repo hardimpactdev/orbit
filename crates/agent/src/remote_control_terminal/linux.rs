@@ -10,7 +10,7 @@
 use std::{
     fs, io,
     net::Ipv4Addr,
-    os::unix::fs::{FileTypeExt as _, MetadataExt as _},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -18,33 +18,17 @@ use std::{
 
 use orbit_atomic_file::Publish;
 use orbit_command::BoundedCommand;
-use orbit_proto::{
-    ActionError,
-    remote_control::{DropPeerScope, RemoteControlTerminalOrder},
-    state::NodeRemoteControlTerminalStatus as Status,
-};
-use serde::{Deserialize, de::DeserializeOwned};
+use orbit_proto::{ActionError, remote_control::DropPeerScope};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{
-    net::{TcpListener, UnixStream},
-    sync::Notify,
-    time::{Instant, sleep, timeout_at},
-};
 
-use super::{Relay, Report, RexService, StartError, lock};
+use super::{Relay, RexService, StartError, connect, dial, read, reason, wait_for_socket};
 
 /// The only unit this module touches. The Rex package brings units of its own, which are its user's.
 pub const UNIT: &str = "orbit-rex.service";
 
 /// How long one `systemctl` command may take. A stop waits up to systemd's 90 seconds for the unit's processes.
 const COMMAND_LIMIT: Duration = Duration::from_secs(120);
-
-/// How long Rex may take from its start until it answers on its socket.
-const PROBE_LIMIT: Duration = Duration::from_secs(10);
-const PROBE_RETRY: Duration = Duration::from_millis(100);
-
-/// The longest reason of a failed command that an error keeps, in characters.
-const REASON: usize = 300;
 
 /// Where the unit's file is on this host.
 #[must_use]
@@ -89,8 +73,6 @@ pub struct LinuxRex {
     host: Arc<Host>,
     /// The account of the last start.
     account: Mutex<Option<Account>>,
-    /// Held by the order that [`converge`] applies.
-    turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -106,7 +88,6 @@ impl LinuxRex {
         Self {
             host: Arc::new(host),
             account: Mutex::new(None),
-            turn: tokio::sync::Mutex::default(),
         }
     }
 
@@ -134,17 +115,6 @@ impl LinuxRex {
         let account = self.account.lock().unwrap_or_else(PoisonError::into_inner);
         account.clone()
     }
-
-    /// Whether Rex still runs and answers as it was last started. When systemd cannot say, its socket decides: a command
-    /// that failed once must end no session.
-    async fn is_healthy(&self) -> bool {
-        let Some(Account { login_user, .. }) = self.account() else {
-            return false;
-        };
-        let unit = render(&login_user);
-        let runs = self.on_host(move |host| host.runs(&unit)).await;
-        runs.unwrap_or(true) && self.probe().await.is_ok()
-    }
 }
 
 impl RexService for LinuxRex {
@@ -167,7 +137,7 @@ impl RexService for LinuxRex {
             .on_host(move |host| host.runs(&wanted))
             .await
             .map_err(StartError::Failed)?;
-        if current && self.host.connect(uid).await.is_ok() {
+        if current && connect(&self.host.socket(), uid, dial).await.is_ok() {
             tracing::debug!(unit = UNIT, "Rex already runs as ordered");
             return Ok(());
         }
@@ -181,19 +151,18 @@ impl RexService for LinuxRex {
     async fn probe(&self) -> io::Result<PathBuf> {
         let account = self.account();
         let Account { uid, .. } = account.ok_or_else(|| io::Error::other("Rex was not started"))?;
-        let deadline = Instant::now() + PROBE_LIMIT;
-        loop {
-            // systemd counts Rex as started before it listens.
-            let refused = match timeout_at(deadline, self.host.connect(uid)).await {
-                Ok(Ok(())) => return Ok(self.host.socket()),
-                Ok(Err(refused)) => refused,
-                Err(late) => late.into(),
-            };
-            if Instant::now() + PROBE_RETRY >= deadline {
-                return Err(refused);
-            }
-            sleep(PROBE_RETRY).await;
-        }
+        let socket = self.host.socket();
+        wait_for_socket(&socket, uid, dial).await?;
+        Ok(socket)
+    }
+
+    async fn is_healthy(&self) -> bool {
+        let Some(Account { login_user, .. }) = self.account() else {
+            return false;
+        };
+        let unit = render(&login_user);
+        let runs = self.on_host(move |host| host.runs(&unit)).await;
+        runs.unwrap_or(true) && self.probe().await.is_ok()
     }
 
     async fn stop(&self) -> io::Result<()> {
@@ -306,94 +275,8 @@ impl Host {
     }
 
     fn systemctl(&self, args: &[&str]) -> io::Result<String> {
-        (self.systemctl)(args).map_err(|why| {
-            let why = orbit_redact::redact_credentials(&why);
-            let words: Vec<_> = why.split_whitespace().collect();
-            let why: String = words.join(" ").chars().take(REASON).collect();
-            io::Error::other(format!("systemctl {}: {why}", args[0]))
-        })
-    }
-
-    /// Connects to Rex once. Only a socket that `owner` alone may open counts.
-    async fn connect(&self, owner: u32) -> io::Result<()> {
-        let socket = self.socket();
-        let meta = fs::symlink_metadata(&socket)?;
-        if !meta.file_type().is_socket() || meta.uid() != owner || meta.mode() & 0o777 != 0o600 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Rex's socket is not private to its account",
-            ));
-        }
-        UnixStream::connect(&socket).await.map(drop)
-    }
-}
-
-/// The relay on a listener of the caller's, for the tests of the agent's binary, which is another crate: no address that
-/// an order may name is sure to be on the host they run on.
-#[doc(hidden)]
-pub fn relay_on(
-    rex: LinuxRex,
-    report_wanted: Arc<Notify>,
-    bind: impl Fn(Ipv4Addr) -> io::Result<TcpListener> + Send + Sync + 'static,
-) -> Relay<LinuxRex> {
-    Relay::with_bind(rex, report_wanted, Box::new(bind))
-}
-
-/// Reads an action's params, which are an object: serde would take the fields of a struct from a list too. The error
-/// leaves out serde's reason, which quotes the params.
-fn read<T: DeserializeOwned>(params: &Value, wanted: &str) -> Result<T, ActionError> {
-    let read = params.is_object().then(|| T::deserialize(params).ok());
-    read.flatten()
-        .ok_or_else(|| ActionError::coded("remote_control.params_invalid", wanted))
-}
-
-/// The order in the params of [`orbit_proto::action::REMOTE_CONTROL_TERMINAL_CONVERGE`].
-///
-/// # Errors
-/// `remote_control.params_invalid`.
-pub fn read_order(params: &Value) -> Result<RemoteControlTerminalOrder, ActionError> {
-    let wanted = "a Terminal order takes enabled, login_user, listen_ip and allowed_peers";
-    read(params, wanted)
-}
-
-/// Applies `order` as [`Relay::apply`] does. The relay takes an order for the account and address it serves as already
-/// done, and only changes its peers. That comes first here too, so whoever lost access is out at once. Then Rex must
-/// still answer: one that ended starts again behind a closed relay, or the order ends as failed.
-///
-/// The order arrives with this call, not with the first poll.
-pub fn converge(
-    relay: &Relay<LinuxRex>,
-    order: RemoteControlTerminalOrder,
-) -> impl Future<Output = Report> + Send + '_ {
-    let arrival = lock(&relay.admission).arrival();
-    let enabled = order.enabled;
-    let apply = relay.apply(order.clone());
-    let again = relay.apply(order);
-    async move {
-        // No other order comes between the parts of this one.
-        let _turn = relay.service.turn.lock().await;
-        let served = relay.report().status == Some(Status::Ready);
-        let report = apply.await;
-        if !(enabled && served && report.status == Some(Status::Ready))
-            || relay.service.is_healthy().await
-        {
-            return relay.report();
-        }
-        let mut turn = relay.turn.lock().await;
-        {
-            let mut admission = lock(&relay.admission);
-            // Without the bus the order could not open again what this closes.
-            if !admission.is_current(arrival) {
-                return admission.report();
-            }
-            admission.close(Status::Starting);
-        }
-        tracing::warn!(unit = UNIT, "Rex no longer answers; starting it again");
-        if let Some(mut serving) = turn.serving.take() {
-            serving.accepting.shutdown().await;
-        }
-        drop(turn);
-        again.await
+        (self.systemctl)(args)
+            .map_err(|why| io::Error::other(format!("systemctl {}: {}", args[0], reason(&why))))
     }
 }
 
@@ -422,15 +305,6 @@ pub fn drop_peer<S: RexService>(relay: &Relay<S>, params: &Value) -> Result<Valu
     let DropPeer { peer_ip, scope } = read(params, wanted)?;
     relay.drop_peer(peer_ip, scope);
     Ok(json!({"dropped": 0}))
-}
-
-/// Tells the relay when the agent's bus connection comes and goes.
-pub fn on_bus_event<S: RexService>(relay: &Relay<S>, event: &async_nats::Event) {
-    match event {
-        async_nats::Event::Connected => relay.bus_connected(),
-        async_nats::Event::Disconnected | async_nats::Event::Closed => relay.bus_disconnected(),
-        _ => {}
-    }
 }
 
 /// What systemd says about the unit.

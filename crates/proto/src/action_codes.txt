@@ -344,6 +344,7 @@ dev.hardimpact.orbit.devices.engine
 dev.hardimpact.orbit.node-exporter
 dev.hardimpact.orbit.remote-control
 dev.hardimpact.orbit.remote-control.helper
+dev.hardimpact.orbit.rex
 dev.orbit.process.egress
 devices.agents_not_allowed
 devices.converge

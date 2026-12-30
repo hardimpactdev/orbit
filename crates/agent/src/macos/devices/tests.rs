@@ -923,6 +923,8 @@ fn devices_lifecycle_postponed_update_needs_the_hubs_current_policy() {
 
 #[test]
 fn devices_lifecycle_node_removal_waits_until_both_services_stopped() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = runtime.enter();
     let mac = Mac::new();
     let supervisor = mac.ready();
     let ctx = agent(&supervisor);

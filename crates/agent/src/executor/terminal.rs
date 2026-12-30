@@ -2,10 +2,7 @@
 
 use std::sync::Arc;
 
-use orbit_agent::remote_control_terminal::{
-    Relay,
-    linux::{self, LinuxRex},
-};
+use orbit_agent::remote_control_terminal::{self, Relay, linux::LinuxRex};
 use orbit_proto::ActionError;
 use serde_json::{Value, json};
 
@@ -22,10 +19,10 @@ pub fn system(report_wanted: Arc<tokio::sync::Notify>) -> Arc<Terminal> {
 /// Brings the Terminal to the order in `params`. Answers `{"status", "digest", "state"}`: a Terminal that cannot serve is
 /// a status, not a failed order.
 pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let order = linux::read_order(params)?;
+    let order = remote_control_terminal::read_order(params)?;
     // Orders run on the agent's blocking threads. The relay goes on accepting on its runtime.
     let runtime = tokio::runtime::Handle::current();
-    let report = runtime.block_on(linux::converge(&ctx.terminal, order));
+    let report = runtime.block_on(remote_control_terminal::converge(&ctx.terminal, order));
     let state = calls::doctor_report(ctx, super::instance::running_since);
     Ok(json!({"status": report.status, "digest": report.digest, "state": state}))
 }
@@ -99,12 +96,16 @@ pub(crate) mod tests {
             let (mut ctx, machine) = (ctx(), Machine::new());
             let port = Arc::new(AtomicU16::new(0));
             let bound = Arc::clone(&port);
-            ctx.terminal = Arc::new(linux::relay_on(machine.rex(), Arc::default(), move |_| {
-                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-                listener.set_nonblocking(true)?;
-                bound.store(listener.local_addr()?.port(), Ordering::SeqCst);
-                TcpListener::from_std(listener)
-            }));
+            ctx.terminal = Arc::new(Relay::listening_on(
+                machine.rex(),
+                Arc::default(),
+                move |_| {
+                    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                    listener.set_nonblocking(true)?;
+                    bound.store(listener.local_addr()?.port(), Ordering::SeqCst);
+                    TcpListener::from_std(listener)
+                },
+            ));
             let node = "10.44.0.12".parse().unwrap();
             let serving = Self {
                 ctx,

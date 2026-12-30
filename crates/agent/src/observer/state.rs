@@ -1650,7 +1650,7 @@ mod tests {
         use crate::executor::terminal::tests::Machine;
         use async_nats::Event;
         use futures::FutureExt as _;
-        use orbit_agent::remote_control_terminal::linux::on_bus_event;
+        use orbit_agent::remote_control_terminal::on_bus_event;
         use orbit_proto::state::NodeRemoteControlTerminalStatus as Status;
 
         let changed = Arc::new(tokio::sync::Notify::new());

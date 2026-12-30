@@ -3,17 +3,18 @@
 //! Rex listens on a private Unix socket and knows nothing of the network. This relay is the only way to it from another
 //! node: it listens on the node's WireGuard address and copies bytes, unread, between Rex's socket and the peers that the
 //! Hub's order allows. The platform supplies [`RexService`], hands over each order and drop, and says when the bus comes
-//! and goes.
+//! and goes. What both platforms need for that, from reading an order to the check of Rex's socket, is in [`host`].
 //!
 //! One lock ([`admission`]) covers admission, stream registration, orders, drops and bus changes, so a stream is either
 //! refused or known to whatever ends it. It is never held while Rex starts or stops: a drop or a disconnect takes effect
 //! at once, and the order under way finds it when it ends. Orders themselves take turns.
 
 mod admission;
+mod host;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     io,
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use admission::Admission;
 pub use admission::Report;
+pub use host::{connect, converge, dial, on_bus_event, read, read_order, reason, wait_for_socket};
 
 /// How long the relay waits when the node is short of what a new connection needs, such as file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
@@ -59,21 +61,36 @@ pub trait RexService: Send + Sync + 'static {
     /// Proves that Rex answers on its socket and that only its account may open it (`0600`). Returns the socket.
     fn probe(&self) -> impl Future<Output = io::Result<PathBuf>> + Send;
 
+    /// Whether Rex still runs and answers as it was last started. When its service manager cannot say, the socket decides:
+    /// a command that failed once must end no session.
+    fn is_healthy(&self) -> impl Future<Output = bool> + Send;
+
     /// Stops Rex. Succeeds when it does not run or is not installed.
     fn stop(&self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Why the relay may not serve on `ip`, asked before each order for it. A platform that does not know the node's
+    /// WireGuard address leaves the answer to the bind.
+    fn check_listen_ip(&self, _ip: Ipv4Addr) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 type Bind = Box<dyn Fn(Ipv4Addr) -> io::Result<TcpListener> + Send + Sync>;
+/// Whose connection it is, by the address it comes from.
+type PeerOf = Arc<dyn Fn(SocketAddrV4) -> Ipv4Addr + Send + Sync>;
 
 /// The relay. Dropping it closes the listener and every stream, and leaves Rex as it is.
 pub struct Relay<S> {
     service: S,
     bind: Bind,
+    peer_of: PeerOf,
     /// Tells the agent to publish a fresh state report.
     report_wanted: Arc<Notify>,
     admission: Arc<Mutex<Admission>>,
     /// Held by the order under way.
     turn: tokio::sync::Mutex<Turn>,
+    /// Held by the order that [`converge`] applies, across its parts.
+    converging: tokio::sync::Mutex<()>,
 }
 
 /// What earlier orders left running.
@@ -107,10 +124,34 @@ impl<S: RexService> Relay<S> {
         Self {
             service,
             bind,
+            peer_of: Arc::new(|from| *from.ip()),
             report_wanted,
             admission: Arc::new(Mutex::new(Admission::unsynced())),
             turn: tokio::sync::Mutex::default(),
+            converging: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The relay on a listener of the caller's, for the tests of the agent's binary, which is another crate: no address
+    /// that an order may name is sure to be on the host they run on.
+    #[doc(hidden)]
+    pub fn listening_on(
+        service: S,
+        report_wanted: Arc<Notify>,
+        bind: impl Fn(Ipv4Addr) -> io::Result<TcpListener> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_bind(service, report_wanted, Box::new(bind))
+    }
+
+    /// Tells peers apart by more than their address, for the tests on a Mac: its loopback has only one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn naming_peers(
+        mut self,
+        peer_of: impl Fn(SocketAddrV4) -> Ipv4Addr + Send + Sync + 'static,
+    ) -> Self {
+        self.peer_of = Arc::new(peer_of);
+        self
     }
 
     /// What the agent reports now.
@@ -129,7 +170,7 @@ impl<S: RexService> Relay<S> {
         async move {
             let mut turn = self.turn.lock().await;
             let digest = order.digest();
-            let wanted = wanted(&order);
+            let wanted = self.wanted(&order);
             {
                 let mut admission = lock(&self.admission);
                 if !admission.is_current(arrival) {
@@ -162,7 +203,11 @@ impl<S: RexService> Relay<S> {
                         let mut admission = lock(&self.admission);
                         admission.ready(arrival, &socket, &order.allowed_peers, digest);
                         let mut accepting = JoinSet::new();
-                        accepting.spawn(accept(listener, Arc::clone(&self.admission)));
+                        accepting.spawn(accept(
+                            listener,
+                            Arc::clone(&self.admission),
+                            Arc::clone(&self.peer_of),
+                        ));
                         turn.serving = Some(Serving {
                             login_user: user.to_owned(),
                             listen_ip: ip,
@@ -193,13 +238,30 @@ impl<S: RexService> Relay<S> {
         }
     }
 
+    /// [`wanted`], and refused too when the platform refuses its address.
+    fn wanted<'a>(
+        &self,
+        order: &'a RemoteControlTerminalOrder,
+    ) -> Result<Option<(&'a str, Ipv4Addr)>, &'static str> {
+        let wanted = wanted(order)?;
+        if let Some((_, ip)) = wanted {
+            self.service.check_listen_ip(ip)?;
+        }
+        Ok(wanted)
+    }
+
+    /// Asks the agent to publish a fresh state report.
+    pub fn want_report(&self) {
+        self.report_wanted.notify_one();
+    }
+
     /// Ends `peer`'s streams at once and refuses it for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`], unless
     /// `scope` leaves the Terminal out.
     pub fn drop_peer(&self, peer: Ipv4Addr, scope: DropPeerScope) {
         match scope {
             DropPeerScope::All | DropPeerScope::Terminal => {
                 if lock(&self.admission).drop_peer(peer) {
-                    self.report_wanted.notify_one();
+                    self.want_report();
                 }
             }
             DropPeerScope::Host => {}
@@ -214,7 +276,7 @@ impl<S: RexService> Relay<S> {
     /// The bus is back: asks for a fresh report, which the Hub answers with the order in force.
     pub fn bus_connected(&self) {
         lock(&self.admission).connected();
-        self.report_wanted.notify_one();
+        self.want_report();
     }
 
     /// Runs Rex as `user`, proves its socket and only then listens on `ip`.
@@ -283,7 +345,7 @@ fn listen(address: SocketAddrV4) -> io::Result<TcpListener> {
 }
 
 /// Accepts until aborted, which also ends the streams.
-async fn accept(listener: TcpListener, admission: Arc<Mutex<Admission>>) {
+async fn accept(listener: TcpListener, admission: Arc<Mutex<Admission>>, peer_of: PeerOf) {
     let mut streams = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -292,8 +354,8 @@ async fn accept(listener: TcpListener, admission: Arc<Mutex<Admission>>) {
         };
         match accepted {
             // A connection that is not admitted closes here.
-            Ok((stream, SocketAddr::V4(peer))) => {
-                if let Some((socket, ended)) = lock(&admission).admit(*peer.ip()) {
+            Ok((stream, SocketAddr::V4(from))) => {
+                if let Some((socket, ended)) = lock(&admission).admit(peer_of(from)) {
                     streams.spawn(relay(stream, socket, ended));
                 }
             }
