@@ -437,6 +437,34 @@ async fn a_restarted_conn_server_leaves_no_chat_running() {
     world.desk.hears(&end).await;
 }
 
+/// What the Hub gets of an event: the identity it knows it by, and what its extensions are given of it, which is the thread,
+/// whether it was delegated, the event's ID and the event. The identity alone proves nothing of the rest: it can be of the
+/// whole event, from before the node left something out.
+type Got = (String, String, bool, String, Value);
+
+/// What the Hub must get over the bus of an event that went over NATS as `observation`.
+fn expected(observation: &Observation) -> Got {
+    let safe = observation.event.status(orbit_redact::plain_word);
+    parts(observation.identity(), observation, &safe)
+}
+
+/// What the Hub got in `body`, just as it came.
+fn got(body: &[u8]) -> Got {
+    let chat: ask::Chat = serde_json::from_slice(body).unwrap();
+    let observation = &chat.observation;
+    parts(chat.identity(), observation, &observation.event)
+}
+
+fn parts(identity: String, observation: &Observation, event: &Event) -> Got {
+    (
+        identity,
+        observation.thread_id.clone(),
+        observation.delegated,
+        observation.event_id.clone(),
+        serde_json::to_value(event).unwrap(),
+    )
+}
+
 /// Both transports carry one event in the same words, by which the Hub counts it once. NATS carries no statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
@@ -468,28 +496,55 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
     }
     waits.sort();
     assert_eq!(waits, ["a", "a", "z"], "NATS asks nothing about a stop");
-    let mut on_nats = HashSet::new();
+    let mut on_nats = Vec::new();
     while on_nats.len() < 4 {
         let next = tokio::time::timeout(SOON, stored.recv());
-        on_nats.insert(next.await.unwrap().unwrap().identity());
+        on_nats.push(next.await.unwrap().unwrap());
     }
     let events = || {
         let told = world.desk.told.lock().unwrap();
-        let chats = told
-            .iter()
-            .map(|body| serde_json::from_slice::<ask::Chat>(body).unwrap());
-        let events = chats.filter(|chat| {
+        let events = told.iter().filter(|body| {
             let Observation {
                 event, thread_id, ..
-            } = &chat.observation;
+            } = read(body);
             !matches!(event, Event::Current { .. }) && thread_id != "z"
         });
-        events.map(|it| it.identity()).collect::<HashSet<_>>()
+        events.cloned().collect::<Vec<_>>()
     };
     eventually("the bus has all", || events().len() == 4).await;
-    let on_bus = events();
-    assert_eq!(on_nats, on_bus);
+    let bodies = events();
+    let on_bus: HashSet<_> = bodies.iter().map(|body| got(body)).collect();
+    assert_eq!(on_nats.iter().map(expected).collect::<HashSet<_>>(), on_bus);
     assert!(stored.try_recv().is_err());
+
+    // The failure lost its private code on the way, and its digest is of the whole. Whatever else was wrong in it would show.
+    let failed = |it: &Observation| matches!(it.event, Event::TurnFailed { .. });
+    let whole = on_nats.iter().find(|it| failed(it)).unwrap();
+    let body = bodies.iter().find(|body| failed(&read(body))).unwrap();
+    assert!(!String::from_utf8_lossy(body).contains("synthetic words"));
+    let sent: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(sent["whole"], whole.identity());
+    let changed = |field: &str, value: Value| {
+        assert_ne!(sent[field], value, "{field}");
+        let mut sent = sent.clone();
+        sent[field] = value;
+        got(&serde_json::to_vec(&sent).unwrap())
+    };
+    for (field, value) in [
+        ("run_id", json!("run:b:2")),
+        ("error_reason", json!("rate_limited")),
+        ("error_reason", Value::Null),
+        ("error_class", Value::Null),
+        ("error_code", json!("synthetic words")),
+        ("type", json!("turn_finished")),
+        ("event_id", json!("b:turn_failed:run:b:2")),
+        ("thread_id", json!("b")),
+        ("delegated", json!(false)),
+        ("whole", json!("0".repeat(64))),
+    ] {
+        assert_ne!(changed(field, value), expected(whole), "{field}");
+    }
+    assert_eq!(got(body), expected(whole));
 }
 
 /// One that the Hub refuses is told again before anything later. One that it can never read holds up nothing.

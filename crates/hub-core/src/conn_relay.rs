@@ -1471,9 +1471,12 @@ mod tests {
         assert_eq!(settle(true, 1), Settle::Acknowledge);
     }
 
-    /// `observation` as a node tells it over the bus.
+    /// `observation` as the Hub reads it after a node told it over the bus.
     fn as_told(observation: &conn::Observation) -> ask::Chat {
-        ask::Chat::of(observation, orbit_redact::plain_word)
+        let told = ask::Chat::of(observation, orbit_redact::plain_word);
+        let read = asks::read::<ask::Chat>(&serde_json::to_vec(&told).unwrap()).unwrap();
+        assert_eq!(read, told);
+        read
     }
 
     /// Extensions that `answer`, and how often they were asked.
