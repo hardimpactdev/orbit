@@ -18,7 +18,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor,
+    node_settings::{object, opt_string},
+    page, page_limit,
+};
 use crate::{
     AppState, access,
     bootstrap::{self, Target},
@@ -137,6 +141,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
             .or(ctx.default_resolver),
         "dns_server_override": n.dns_server_override,
+        "login_user": n.login_user,
         "tags": n.tags,
         "settings": n.settings.without_retired(),
         "task_slots_used": ctx.task_slots_used,
@@ -398,7 +403,7 @@ struct AddBody {
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
     /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::node_settings::request_settings")]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
     roles: Vec<String>,
@@ -667,6 +672,7 @@ async fn add(
             if let Some(lan_ip) = lan_ip {
                 db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
             }
+            db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
         }
         Ok((op, revoke_old))
     })
@@ -688,6 +694,7 @@ async fn add(
                 if let Some(lan_ip) = lan_ip {
                     db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
                 }
+                db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
                 Ok(())
             })
             .await
@@ -725,6 +732,7 @@ async fn add(
                 if let Some(lan_ip) = lan_ip {
                     db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
                 }
+                db::node_settings::set_login_user(&name, Some(&target.login_user)).await?;
                 Ok(())
             })
             .await
@@ -1056,14 +1064,21 @@ async fn check_self_enrollment(
 /// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
 /// per-node NATS nkey seed (returned once) and enabling Orbit Agent on the existing record in place.
 /// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
-/// ([`check_self_enrollment`]). iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
+/// ([`check_self_enrollment`]). A Mac may send its own account as `primary_user`, which becomes the node's login user
+/// only while the node has none. iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
 async fn self_enroll(
     state: Inject<AppState>,
     caller: Option<Extension<access::Caller>>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let caller = require_peer_caller(caller)?;
-    let reenroll = bool_flags(&body, &["reenroll"])?[0];
+    let body = object(&body, &["reenroll", "primary_user"])?;
+    let reenroll = match body.get("reenroll") {
+        None => false,
+        Some(Value::Bool(reenroll)) => *reenroll,
+        Some(_) => return Err(ApiError::validation("reenroll", "must be true or false")),
+    };
+    let primary_user = opt_string(&body, "primary_user")?.flatten();
     let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name)).await?;
     let (updated, nats_seed, rotated) = super::transaction(async || {
@@ -1075,6 +1090,13 @@ async fn self_enroll(
             Some(_) => db::node_wire::of(&node_name).await?,
             None => None,
         };
+        // A Mac that names no usable account still enrolls: `node:update` names one later.
+        if current.platform == "macos"
+            && let Some(user) = primary_user.as_deref()
+            && orbit_proto::is_login_user(user)
+        {
+            db::node_settings::init_login_user(&node_name, user).await?;
+        }
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
@@ -2228,6 +2250,49 @@ mod tests {
             let stored = crate::db::get_node(name).await.unwrap().unwrap();
             assert!(stored.agent, "{name}");
             assert!(stored.nats_key.is_some(), "{name}");
+            assert_eq!(stored.login_user, None, "{name}");
+        }
+
+        // A Mac names its login user once. Root, an unusable name and a Linux peer's leave it unset.
+        let login_user = async |ip: Ipv4Addr, body: serde_json::Value| {
+            let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(ip).await.json();
+            let enrolled = app
+                .post("/api/v1/nodes/whoami/enroll")
+                .with_ip(ip)
+                .json(body)
+                .await;
+            enrolled.assert_ok();
+            let name = who["data"]["node"].as_str().unwrap();
+            let stored = crate::db::get_node(name).await.unwrap().unwrap();
+            stored.login_user
+        };
+        for body in [
+            json!({"primary_user": "root"}),
+            json!({"primary_user": "Nick Smith"}),
+            json!({"primary_user": "nick;id"}),
+            json!({"primary_user": ""}),
+            json!({"primary_user": null}),
+            json!({"reenroll": false}),
+        ] {
+            assert_eq!(login_user(mac_ip, body.clone()).await, None, "{body}");
+        }
+        let nick = json!({"primary_user": "nick"});
+        assert_eq!(login_user(linux_ip, nick.clone()).await, None);
+        for body in [
+            nick,
+            json!({}),
+            json!({"primary_user": "other"}),
+            json!({"primary_user": "root"}),
+        ] {
+            let stored = login_user(mac_ip, body.clone()).await;
+            assert_eq!(stored.as_deref(), Some("nick"), "{body}");
+        }
+        for body in [json!({"primary_user": 5}), json!({"login_user": "other"})] {
+            app.post("/api/v1/nodes/whoami/enroll")
+                .with_ip(mac_ip)
+                .json(body)
+                .await
+                .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -2601,6 +2666,9 @@ mod tests {
         enroll().await.assert_ok();
         let second = key().await;
         assert_ne!(first, second);
+        let named = json!({"primary_user": "nick"});
+        enroll().json(named).await.assert_ok();
+        let second = key().await;
 
         // The agent connected with its key. The node is enrolled.
         crate::db::record_version("nicks-mac", "1.0.0")
@@ -2633,8 +2701,12 @@ mod tests {
         crate::db::access::add_grant("nicks-mac", SERVING_NODE, chrono::Utc::now())
             .await
             .unwrap();
-        let enrolled = enroll().json(json!({"reenroll": true})).await;
+        let enrolled = enroll()
+            .json(json!({"reenroll": true, "primary_user": "other"}))
+            .await;
         enrolled.assert_ok();
+        let node = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
+        assert_eq!(node.login_user.as_deref(), Some("nick"));
         let enrolled: serde_json::Value = enrolled.json();
         assert!(
             enrolled["credentials"]["nats_seed"]

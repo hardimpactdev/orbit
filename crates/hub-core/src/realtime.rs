@@ -751,6 +751,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 wireguard_ip: n.wireguard_ip.clone(),
                 lan_ip: n.lan_ip.clone(),
                 dns_server_override: None,
+                login_user: None,
                 agent: n.agent != 0,
                 settings: orbit_proto::RoleSettings {
                     devices: n.devices.map(|on| on != 0),

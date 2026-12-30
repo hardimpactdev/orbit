@@ -474,6 +474,10 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         devices: Option<NodeDevices>,
         #[serde(skip_serializing_if = "Option::is_none")]
         device_settings: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_control_terminal: Option<orbit_proto::state::NodeRemoteControlTerminalStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_control_terminal_digest: Option<&'a str>,
         vm_templates: &'a [String],
         #[serde(skip_serializing_if = "<[String]>::is_empty")]
         running_vm_templates: &'a [String],
@@ -517,6 +521,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         vm_observations,
         devices,
         device_settings,
+        remote_control_terminal,
+        remote_control_terminal_digest,
         vm_templates,
         running_vm_templates,
         vm_template_clis,
@@ -572,6 +578,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control,
         devices: *devices,
         device_settings: device_settings.as_deref(),
+        remote_control_terminal: *remote_control_terminal,
+        remote_control_terminal_digest: remote_control_terminal_digest.as_deref(),
         vm_observations,
         vm_templates,
         running_vm_templates,
@@ -2232,6 +2240,8 @@ mod tests {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
@@ -3842,6 +3852,7 @@ mod tests {
             wireguard_ip: None,
             lan_ip: None,
             dns_server_override: None,
+            login_user: None,
             agent: true,
             settings: Default::default(),
             offline_since: None,

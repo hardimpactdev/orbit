@@ -1,7 +1,7 @@
 //! The request stack above the composer: every request that waits for an answer (approvals of the
 //! thread and of its children, questions, secret requests) as one card, with up to two cards
 //! showing behind it for the requests that wait their turn. Styled after the mobile composer
-//! panels of the approved desktop lab, with the desktop's 16px radius.
+//! panels of the approved desktop lab, with the composer's corners.
 //!
 //! Approvals come before questions, as on the server's shell row: an approval of the thread or of
 //! a child shows on top, and questions and secret requests wait behind every approval. Within each
@@ -28,7 +28,7 @@ use super::{ChatEvent, ChatView, MONO_FONT_FAMILY, UI_FONT_PX, UI_LINE_HEIGHT_PX
 use crate::a11y::ConnA11yExt as _;
 
 /// The desktop composer's corner radius, which the panels share.
-const PANEL_RADIUS_PX: f32 = 16.0;
+const PANEL_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// Space between the panel's edge and its header, body and actions.
 const PANEL_INSET_PX: f32 = 3.0;
 /// How far each card behind the current one shows above it.
@@ -37,6 +37,18 @@ const LAYER_STEP_PX: f32 = 6.0;
 const MAX_BACK_LAYERS: usize = 2;
 /// Height a panel's header, footer and padding take from its share of the window.
 const PANEL_CHROME_PX: f32 = 120.0;
+/// What a panel draws around its scrolling body: its padding and line, the 36px header, the 52px
+/// row of actions, the gaps between them and the body's own line.
+const PANEL_FRAME_PX: f32 = 2.0 * PANEL_INSET_PX + 1.0 + 36.0 + 52.0 + 2.0 * PANEL_INSET_PX + 1.0;
+/// The least of a body that shows, in a thread too short for more. It scrolls.
+const LEAST_BODY_PX: f32 = 40.0;
+/// From the panel to what it stands on: the queue, or the composer.
+const STACK_GAP_PX: f32 = 8.0;
+
+/// The least height of the stack for `total` waiting requests, with the space under it.
+pub(super) fn min_height_px(total: usize) -> f32 {
+    LAYER_STEP_PX * back_layers(total) as f32 + PANEL_FRAME_PX + LEAST_BODY_PX + STACK_GAP_PX
+}
 
 /// One request in the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,7 +405,7 @@ impl ChatView {
                 .bg(hsla(color_mix_oklab(colors.surface, weight, colors.page)))
         };
         // The stack floats over the timeline; a press on it is its own.
-        let mut deck = super::selection::owns_presses(div().id("request-stack"))
+        let mut deck = super::selection::owns_presses(div().id("request-stack").test_support())
             .a11y_group(
                 "chat.request-stack",
                 if total == 1 {
@@ -407,7 +419,9 @@ impl ChatView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .mb(px(8.0))
+            // In a short thread its body gives way. Nothing else of the dock does.
+            .min_h(px(min_height_px(total) - STACK_GAP_PX))
+            .mb(px(STACK_GAP_PX))
             .pt(px(LAYER_STEP_PX * layers as f32));
         if layers >= 2 {
             deck = deck.child(layer(16.0, 0.0, 2.0 * LAYER_STEP_PX, 0.70));

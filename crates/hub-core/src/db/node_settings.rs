@@ -1,4 +1,5 @@
-//! What `node:update` writes: a node's name, platform, WireGuard public key, LAN address and private resolver override.
+//! What `node:update` writes: a node's name, platform, WireGuard public key, LAN address, private resolver override and
+//! login user.
 
 use super::{Result, node_ids, sql};
 use crate::node_id::NodeId;
@@ -58,6 +59,29 @@ pub async fn set_dns_server_override(
         .statement()
         .await?;
     realtime::updated(Record::Node(node)).await
+}
+
+/// Sets or clears the OS account the node's Remote Control Terminal runs as.
+pub async fn set_login_user(node: &str, user: Option<&str>) -> Result<()> {
+    sql("UPDATE nodes SET login_user = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(user)
+        .statement()
+        .await?;
+    realtime::updated(Record::Node(node)).await
+}
+
+/// Names the node's login user only while it has none: what a peer says of itself never replaces an account.
+pub async fn init_login_user(node: &str, user: &str) -> Result<()> {
+    let n = sql("UPDATE nodes SET login_user = ?2 WHERE name = ?1 AND login_user IS NULL")?
+        .bind(node)
+        .bind(user)
+        .update()
+        .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(node)).await?;
+    }
+    Ok(())
 }
 
 /// Writes `previous` back as the node's resolver override only while `expected` is still stored, so undoing an unproven

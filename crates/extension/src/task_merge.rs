@@ -281,6 +281,15 @@ pub enum MergeEvent {
         /// failure, so a rerun that turns it green before the next read cannot hide it.
         failed: Option<FailedCheck>,
     },
+    /// CI started or was re-requested on a commit, with PR numbers when GitHub supplies them.
+    /// Used only to refresh tasks that already hold hosted-CI `check_failed` attention or an
+    /// unconfirmed `claimed` retry, without reading GitHub for unaffected tasks.
+    ChecksRunning {
+        /// Commit GitHub is checking.
+        head: Commit,
+        /// Associated pull requests, if GitHub identified any.
+        pulls: Vec<u64>,
+    },
     /// A branch moved. A push to a Project's default branch makes its task pull requests worth reading for a conflict.
     Push {
         /// The branch that moved.

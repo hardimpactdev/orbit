@@ -3,13 +3,22 @@
 //! The timeline `List` fills the entire chat pane behind the floating composer, while the
 //! scrollbar, jump pill, and composer lane stack in a flex column above it. Measuring the
 //! composer lane inside `prepaint` *before* prepainting the timeline gives `EndSpacer` and the
-//! message lane width the exact current frame's geometry with zero frame-to-frame feedback loop,
-//! and lets [`super::viewport::TimelineViewport`] commit its pending diff at the frame boundary
-//! so GPUI's painted wheel listener always operates on the exact tree it painted.
+//! message lane width the exact current frame's geometry with zero frame-to-frame feedback loop.
+//! It also lets [`super::viewport::TimelineViewport`] commit its pending diff at the frame
+//! boundary, so GPUI's painted wheel listener always operates on the exact tree it painted.
+//!
+//! A row shows, and takes the pointer, only down to the composer or what is attached above it
+//! ([`ShownRow`]): the space around and between them is the thread's card, whose dark fill is
+//! translucent and could not hide a message. The list itself reaches under them, so the wheel
+//! scrolls it from anywhere in the thread.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Display, Element, ElementId, FlexDirection, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style, Window, px,
+    AnyElement, App, Bounds, ContentMask, Display, Element, ElementId, FlexDirection,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style,
+    Window, px,
 };
 
 type PrepaintHook = Box<dyn FnOnce(Bounds<Pixels>, Option<Bounds<Pixels>>, &mut Window, &mut App)>;
@@ -150,6 +159,81 @@ impl Element for TimelineStack {
 }
 
 impl IntoElement for TimelineStack {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// A timeline row that shows and takes the pointer only in `shown`, which is measured before any
+/// row is prepainted. What a row defers (a menu, a popover) is not held to it.
+pub(super) struct ShownRow {
+    row: AnyElement,
+    shown: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl ShownRow {
+    pub(super) fn new(row: AnyElement, shown: Rc<Cell<Bounds<Pixels>>>) -> Self {
+        Self { row, shown }
+    }
+}
+
+impl Element for ShownRow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.row.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bounds = self.shown.get();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.row.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bounds = self.shown.get();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.row.paint(window, cx);
+        });
+    }
+}
+
+impl IntoElement for ShownRow {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {

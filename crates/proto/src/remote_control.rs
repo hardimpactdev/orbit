@@ -16,6 +16,8 @@
 //! expiry. It does not remember tokens: the consumer enforces single use by keeping each accepted [`Claims::jti`] until
 //! its [`Claims::exp`] has passed.
 
+use std::{collections::BTreeSet, net::Ipv4Addr};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -288,6 +290,103 @@ impl CreateParam {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceFile {
     pub instance_id: i64,
+}
+
+/// The TCP port of a node's Remote Control Terminal, on its WireGuard address.
+pub const REMOTE_CONTROL_TERMINAL_PORT: u16 = 7297;
+
+/// Which connections of a peer a drop ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropPeerScope {
+    /// Every connection of the peer.
+    #[default]
+    All,
+    /// Its connections to the host's screen and devices alone.
+    Host,
+    /// Its Terminal connections alone.
+    Terminal,
+}
+
+/// The params of [`crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE`]: the whole wanted state of a node's Terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteControlTerminalOrder {
+    /// Serve the Terminal.
+    pub enabled: bool,
+    /// The OS account every Terminal runs as: present exactly while enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_user: Option<String>,
+    /// The node's WireGuard address, the only one to listen on: present exactly while enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_ip: Option<Ipv4Addr>,
+    /// The WireGuard addresses that may connect, ascending and each once. Empty admits nobody.
+    #[serde(default)]
+    pub allowed_peers: Vec<Ipv4Addr>,
+}
+
+impl RemoteControlTerminalOrder {
+    /// Serves no Terminal.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            login_user: None,
+            listen_ip: None,
+            allowed_peers: Vec::new(),
+        }
+    }
+
+    /// Serves the Terminal as `login_user` on `listen_ip` to `allowed_peers`, given in any order.
+    #[must_use]
+    pub fn enabled(
+        login_user: impl Into<String>,
+        listen_ip: Ipv4Addr,
+        allowed_peers: impl IntoIterator<Item = Ipv4Addr>,
+    ) -> Self {
+        let allowed_peers: BTreeSet<Ipv4Addr> = allowed_peers.into_iter().collect();
+        Self {
+            enabled: true,
+            login_user: Some(login_user.into()),
+            listen_ip: Some(listen_ip),
+            allowed_peers: allowed_peers.into_iter().collect(),
+        }
+    }
+
+    /// Checks that a node may apply this order.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the node refuses the order.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.enabled {
+            return if *self == Self::disabled() {
+                Ok(())
+            } else {
+                Err("a disabled Terminal takes no login_user, listen_ip or allowed_peers")
+            };
+        }
+        if !self.login_user.as_deref().is_some_and(crate::is_login_user) {
+            return Err("an enabled Terminal needs a login_user other than root");
+        }
+        // The unspecified address would listen on every interface.
+        if self.listen_ip.is_none_or(|ip| ip.is_unspecified()) {
+            return Err("an enabled Terminal needs the node's own listen_ip");
+        }
+        if !self.allowed_peers.is_sorted_by(|a, b| a < b) {
+            return Err("allowed_peers must be ascending without duplicates");
+        }
+        Ok(())
+    }
+
+    /// What a node that applied this order reports as [`crate::state::NodeState::remote_control_terminal_digest`]: the
+    /// SHA-256 hex of the whole order.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(self).expect("a Terminal order serializes");
+        format!("{:x}", Sha256::digest(bytes))
+    }
 }
 
 #[cfg(test)]
@@ -598,5 +697,100 @@ mod tests {
             };
             assert_eq!(param.public_key(), None, "{bad}");
         }
+    }
+
+    fn terminal() -> RemoteControlTerminalOrder {
+        RemoteControlTerminalOrder::enabled(
+            "orbit",
+            Ipv4Addr::new(10, 44, 0, 12),
+            [10, 2, 10].map(|last| Ipv4Addr::new(10, 44, 0, last)),
+        )
+    }
+
+    #[test]
+    fn terminal_orders_keep_their_json_and_digest() {
+        assert_eq!(REMOTE_CONTROL_TERMINAL_PORT, 7297);
+        for (order, golden, digest) in [
+            (
+                RemoteControlTerminalOrder::disabled(),
+                r#"{"enabled":false,"allowed_peers":[]}"#,
+                "08ef67d02f3db2909fae880e954acbac94e574bfc11538caaa518e7c05c99926",
+            ),
+            (
+                terminal(),
+                r#"{"enabled":true,"login_user":"orbit","listen_ip":"10.44.0.12","allowed_peers":["10.44.0.2","10.44.0.10"]}"#,
+                "7574bb97a0caf2b0817f45a20b563af694fde6e3b56ded9095e28f403b1016a8",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&order).unwrap(), golden);
+            assert_eq!(order.digest(), digest);
+            assert_eq!(order.validate(), Ok(()));
+            let read: RemoteControlTerminalOrder = serde_json::from_str(golden).unwrap();
+            assert_eq!(read, order);
+        }
+        let bare = serde_json::from_value(json!({"enabled": false}));
+        assert_eq!(bare.ok(), Some(RemoteControlTerminalOrder::disabled()));
+    }
+
+    #[test]
+    fn a_terminal_digest_changes_with_every_field() {
+        let changed = |change: fn(&mut RemoteControlTerminalOrder)| {
+            let mut order = terminal();
+            change(&mut order);
+            order.digest()
+        };
+        let digests = BTreeSet::from([
+            terminal().digest(),
+            changed(|order| order.enabled = false),
+            changed(|order| order.login_user = Some("nick".into())),
+            changed(|order| order.listen_ip = Some(Ipv4Addr::new(10, 44, 0, 13))),
+            changed(|order| order.allowed_peers.truncate(1)),
+        ]);
+        assert_eq!(digests.len(), 5);
+    }
+
+    #[test]
+    fn an_inconsistent_terminal_order_is_refused() {
+        let unknown = json!({"enabled": false, "allowed_peers": [], "port": 7297});
+        assert!(serde_json::from_value::<RemoteControlTerminalOrder>(unknown).is_err());
+        let changes: [fn(&mut RemoteControlTerminalOrder); 9] = [
+            |order| order.login_user = None,
+            |order| order.login_user = Some("root".into()),
+            |order| order.login_user = Some("orbit;id".into()),
+            |order| order.listen_ip = None,
+            |order| order.listen_ip = Some(Ipv4Addr::UNSPECIFIED),
+            |order| order.allowed_peers.reverse(),
+            |order| order.allowed_peers = vec![Ipv4Addr::new(10, 44, 0, 2); 2],
+            // Off, and still naming an account, an address and peers.
+            |order| order.enabled = false,
+            |order| {
+                *order = RemoteControlTerminalOrder::disabled();
+                order.allowed_peers = vec![Ipv4Addr::new(10, 44, 0, 2)];
+            },
+        ];
+        for (at, change) in changes.into_iter().enumerate() {
+            let mut order = terminal();
+            change(&mut order);
+            assert!(order.validate().is_err(), "change {at}: {order:?}");
+        }
+        let nobody = RemoteControlTerminalOrder::enabled("orbit", Ipv4Addr::new(10, 44, 0, 12), []);
+        assert_eq!(nobody.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_peer_drop_covers_everything_unless_it_says_otherwise() {
+        assert_eq!(DropPeerScope::default(), DropPeerScope::All);
+        for (scope, name) in [
+            (DropPeerScope::All, "all"),
+            (DropPeerScope::Host, "host"),
+            (DropPeerScope::Terminal, "terminal"),
+        ] {
+            assert_eq!(serde_json::to_value(scope).unwrap(), json!(name));
+            assert_eq!(
+                serde_json::from_value::<DropPeerScope>(json!(name)).unwrap(),
+                scope
+            );
+        }
+        assert!(serde_json::from_value::<DropPeerScope>(json!("Terminal")).is_err());
     }
 }

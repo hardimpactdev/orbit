@@ -231,30 +231,73 @@ pub(crate) async fn leave_queue(host: &dyn Host, task: i64) -> HostResult<()> {
     .await
 }
 
-/// Withdraws this module's own question, if it is still asked.
-pub(super) async fn withdraw_question(task: i64) -> HostResult<()> {
+/// What triggered [`refresh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshTrigger {
+    /// Full reconciliation from a completed check, pull request event, publication or periodic tick.
+    Reconcile,
+    /// A check-start or rerun delivery (`check_suite` `requested`/`rerequested`, `check_run`
+    /// `created`/`rerequested`, or `status` `pending`).
+    ChecksRunning,
+}
+
+/// Whether a check-start or rerun delivery should read live CI for `task` on `head`: only when this
+/// module asked a person about a failure or an unconfirmed retry claim is still waiting for GitHub to
+/// show a newer attempt. Unaffected tasks, repeated-failure holds and overdue reruns return `false`
+/// without reading GitHub.
+pub(super) async fn wants_running_refresh(
+    project: i64,
+    task: i64,
+    number: u64,
+    head: &Commit,
+) -> HostResult<bool> {
+    let group = tasks::find(task).await?;
+    if group.ended_at.is_some() || group.merged_at.is_some() {
+        return Ok(false);
+    }
+    let pull = Pull { project, number };
+    if retry::held(pull)
+        .await?
+        .is_some_and(|held| held.repeats_on(head))
+    {
+        return Ok(false);
+    }
+    let row = retry::read(pull, head).await?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.open() && row.overdue(Utc::now()))
+    {
+        return Ok(false);
+    }
+    Ok(asked(&group) || row.is_some_and(|row| row.state == State::Claimed))
+}
+
+/// Withdraws this module's own question, if it is still asked. Returns whether it cleared one.
+pub(super) async fn withdraw_question(task: i64) -> HostResult<bool> {
     if asked(&tasks::find(task).await?) {
         crate::clear_attention(task).await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Brings the head's rerun and question up to date with live CI before anything else reads the task: green CI ends
 /// both, a running rerun is waited for within its bound, and a question about an earlier head ends. Settled red CI is
-/// left to [`route`].
+/// left to [`route`]. Returns whether attention or retry state changed.
 pub(super) async fn refresh(
     host: &dyn Host,
     target: Target<'_>,
     base_branch: &str,
     evicted_group: Option<&Commit>,
-) -> HostResult<()> {
+    trigger: RefreshTrigger,
+) -> HostResult<bool> {
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
     if !asked(&group)
         && !row.as_ref().is_some_and(Retry::open)
         && retry::held(target.pull()).await?.is_none()
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
     let mut using_evicted_group = false;
@@ -276,10 +319,12 @@ pub(super) async fn refresh(
         .as_ref()
         .and_then(|attention| attention.message.as_deref())
         .is_some_and(|message| !message.contains(target.head.as_str()));
+    let mut changed = false;
     if asked(&group) && earlier {
-        withdraw_question(target.task).await?;
+        changed |= withdraw_question(target.task).await?;
     }
     if ci.green {
+        let settled_retry = row.as_ref().is_some_and(Retry::open);
         retry::settle(target.pull(), target.head.as_str(), State::Cleared).await?;
         return match held {
             // Green CI on a head the failure came back on, or without a documented repair, ends nothing.
@@ -289,32 +334,40 @@ pub(super) async fn refresh(
                         .await? =>
             {
                 target.leave_queue().await?;
-                target.ask_about_repeat(&held).await
+                target.ask_about_repeat(&held).await?;
+                Ok(changed || settled_retry)
             }
-            _ => withdraw_question(target.task).await,
+            _ => Ok(withdraw_question(target.task).await? || changed || settled_retry),
         };
     }
     if ci.settled() || held.is_some_and(|held| held.repeats_on(target.head)) {
-        return Ok(());
+        return Ok(changed);
     }
     match row.filter(Retry::open) {
         Some(row) if row.overdue(Utc::now()) => {
             target.leave_queue().await?;
-            target.ask(NOT_FINISHED, &row.evidence, "").await
+            target.ask(NOT_FINISHED, &row.evidence, "").await?;
+            Ok(changed)
         }
         // A destroyed merge group can keep unfinished sibling checks from before GitHub evicted it,
-        // so `!ci.settled()` alone is not evidence of a newer attempt. Preserve `Claimed` and any
-        // `check_failed` attention until `route` confirms a newer attempt, the group turns green,
-        // or the PR head changes.
-        _ if using_evicted_group => Ok(()),
+        // so `!ci.settled()` alone on reconciliation is not evidence of a newer attempt. Clear only
+        // when a required summary's workflow is actively rerunning with no concrete failed sibling,
+        // or when a check-start/rerun delivery finds no failing checks left on the group.
+        _ if using_evicted_group
+            && !ci.rerunning_aggregate()
+            && !(trigger == RefreshTrigger::ChecksRunning && ci.failure().is_none()) =>
+        {
+            Ok(changed)
+        }
         Some(row) => {
-            if row.state == State::Claimed {
+            let promoted = row.state == State::Claimed;
+            if promoted {
                 // The answer was lost, yet the checks run again.
                 retry::settle(target.pull(), target.head.as_str(), State::Pending).await?;
             }
-            withdraw_question(target.task).await
+            Ok(withdraw_question(target.task).await? || changed || promoted)
         }
-        None => withdraw_question(target.task).await,
+        None => Ok(withdraw_question(target.task).await? || changed),
     }
 }
 

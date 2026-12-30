@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use super::{
     ConnMacApp, FocusBrowserAddress, NewRightPanelSurface, NewThread, RENDERS, SeamDrag,
-    ToggleRightPanel, ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
+    ToggleRightPanel, ToggleSidebar, ToggleTerminal, regions,
 };
 
 /// How far one arrow key press moves a focused gap.
@@ -101,7 +101,7 @@ impl ConnMacApp {
                     _ => return,
                 };
                 cx.stop_propagation();
-                app.move_seam_by(right_panel, by, viewport);
+                app.move_seam_by(right_panel, by, viewport, cx);
                 app.save_thread_panels(cx);
                 cx.notify();
             }))
@@ -177,6 +177,7 @@ impl ConnMacApp {
     pub(super) fn render_chat_column(
         &self,
         (viewport_w, viewport_h): (f32, f32),
+        drawer_height: f32,
         scale_factor: f32,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
@@ -188,11 +189,7 @@ impl ConnMacApp {
         };
 
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
-        // The right panel's Terminal tab shows the same view, so the drawer yields to it.
-        let drawer_visible = self.terminal_drawer_open
-            && !(self.layout.right_panel_open
-                && self.layout.right_panel_tab == RightPanelTab::Terminal);
-        let chat = if drawer_visible {
+        let chat = if self.terminal_drawer_visible() {
             let terminal = self.right_panel.read(cx).terminal_entity();
             // A thread shown again with its drawer open starts the shell here, as the tab does.
             terminal.update(cx, |terminal, cx| terminal.ensure_started(cx));
@@ -208,7 +205,7 @@ impl ConnMacApp {
                 )
                 .child(super::terminal_drawer::render_terminal_drawer(
                     &terminal,
-                    clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h),
+                    drawer_height,
                     &self.tokens,
                     cx,
                 ))
@@ -938,12 +935,15 @@ impl Render for ConnMacApp {
             let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
+            let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
             self.chat.update(cx, |chat, cx| {
                 chat.set_width(chat_width, cx);
+                chat.set_height(chat_height, cx);
                 chat.set_under_side_cards(under_side_cards, cx);
             });
             root = root.child(self.render_chat_column(
                 (viewport_w, viewport_h),
+                drawer_height,
                 window.scale_factor(),
                 cx,
             ));
@@ -953,6 +953,11 @@ impl Render for ConnMacApp {
         let mut covered_chat = Vec::new();
         let mut covered_panel = Vec::new();
         if self.layout.right_panel_open {
+            // An agent's conversation in the panel is laid out for the panel's width.
+            if let Some(agent) = &self.task_agent {
+                let width = ChatWidth::of(self.right_panel_drawn_width(viewport_w));
+                agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
+            }
             let column = self.render_right_panel_column(viewport_w, cx);
             root = if narrow && !maximized {
                 let bounds = narrow_panel_bounds(viewport, &self.geometry);
@@ -1083,6 +1088,7 @@ impl Render for ConnMacApp {
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                             (viewport_w, viewport_h),
+                                            cx,
                                         );
                                     } else {
                                         app.seam_drag = None;

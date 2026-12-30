@@ -229,6 +229,10 @@ pub const NODE_CAPABILITIES: &[&str] = &[
 /// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
 pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 
+/// The agent carries out `remote_control_terminal.converge` ([`action::REMOTE_CONTROL_TERMINAL_CONVERGE`]). An agent that
+/// implements it adds this to its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
+pub const REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY: &str = "remote_control_terminal.converge";
+
 /// The agent reads the names orders give the Hub, Conn, Conn Server and the Agent themselves since the rename: the
 /// `conn_server` pin of `node.converge`, and the `hub` guest of a nested fleet. This Hub sends those names to every agent.
 /// The agent still announces this for a Hub of an earlier release, which sends the former names to one that does not.
@@ -790,6 +794,11 @@ pub mod action {
     /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
     /// [`super::DEVICES_CONVERGE_CAPABILITY`].
     pub const DEVICES_CONVERGE: &str = "devices.converge";
+    /// Params [`crate::remote_control::RemoteControlTerminalOrder`] `{"enabled", "login_user"?, "listen_ip"?,
+    /// "allowed_peers"}`. Turns the node's Remote Control Terminal on or off, and reports the order's digest as
+    /// [`crate::state::NodeState::remote_control_terminal_digest`]. Only for an agent that reports
+    /// [`super::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY`].
+    pub const REMOTE_CONTROL_TERMINAL_CONVERGE: &str = "remote_control_terminal.converge";
     /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
     /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports
     /// [`super::FIREWALL_SNAPSHOT_CAPABILITY`]. A repeat of the applied snapshot succeeds and touches nothing; a lower
@@ -1014,6 +1023,7 @@ pub mod action {
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
         DEVICES_CONVERGE,
+        REMOTE_CONTROL_TERMINAL_CONVERGE,
         FIREWALL_APPLY,
         TOOL_INSTALL,
         TOOL_UPDATE,

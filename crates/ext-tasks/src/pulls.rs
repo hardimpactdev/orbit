@@ -857,9 +857,53 @@ impl Ci {
         })
     }
 
+    /// Whether this read only looks red because a required GitHub Actions summary (such as
+    /// `Required checks`) still reports an earlier failed attempt while a job in the same workflow
+    /// run is queued or running again and no concrete failed sibling remains.
+    pub(super) fn rerunning_aggregate(&self) -> bool {
+        if self.green
+            || self
+                .statuses
+                .iter()
+                .any(|status| matches!(status.state.as_str(), "failure" | "error"))
+            || self
+                .failed_siblings
+                .iter()
+                .any(|run| !repairs::summary_aggregate(&run.name))
+        {
+            return false;
+        }
+        let mut failed_workflows = BTreeSet::new();
+        for run in &self.runs {
+            if !run.failed() {
+                continue;
+            }
+            if !repairs::summary_aggregate(&run.name)
+                || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+            {
+                return false;
+            }
+            let Some(workflow) = run.workflow_run() else {
+                return false;
+            };
+            failed_workflows.insert(workflow);
+        }
+        !failed_workflows.is_empty()
+            && failed_workflows.iter().all(|&workflow| {
+                self.reported.iter().any(|run| {
+                    run.status != "completed"
+                        && run.app.as_ref().map(|app| app.id) == Some(GITHUB_ACTIONS_APP_ID)
+                        && run.workflow_run() == Some(workflow)
+                })
+            })
+    }
+
     fn settled(&self) -> bool {
         if self.green {
             return true;
+        }
+        if self.rerunning_aggregate() {
+            return false;
         }
         let mut required = self.scope == CiScope::AllWithAggregate;
         let mut aggregate = false;

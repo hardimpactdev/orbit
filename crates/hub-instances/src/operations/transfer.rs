@@ -325,6 +325,8 @@ async fn cut_over() -> Result<bool, String> {
     Ok(load_step(STEP_CUTOVER).await?.is_some() || load_step(STEP_MOVE_INSTANCE).await?.is_some())
 }
 
+/// Each stage has a future of its own on the heap: a relocation awaits this one deep in others, and each of them would
+/// hold the largest stage on the stack.
 pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         let rollback = serde_json::from_value(rollback)
@@ -333,7 +335,7 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     }
     let mut cluster = None;
     if !cut_over().await? {
-        match before_cutover(&state, &plan).await {
+        match Box::pin(before_cutover(&state, &plan)).await {
             Ok(held) => cluster = Some(held),
             // Before cutover no visit reached the destination: the source comes back as it was.
             Err(e) if !cut_over().await? => {
@@ -353,7 +355,7 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     }
     // After cutover the destination may already serve visits and take writes: never destroy it and never wake the stale
     // source again. The remaining work goes forward, also when the caller cancels.
-    super::cancel::settling(after_cutover(&state, &plan, cluster)).await
+    super::cancel::settling(Box::pin(after_cutover(&state, &plan, cluster))).await
 }
 
 async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> JobResult {
@@ -362,7 +364,7 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> J
         imported,
         moved,
     } = rollback;
-    match super::cancel::settling(roll_back(state, plan, imported, moved)).await {
+    match super::cancel::settling(Box::pin(roll_back(state, plan, imported, moved))).await {
         Ok(()) => Err(error),
         Err(r) => {
             let code = if error.code() == orbit_proto::rpc::CANCELLED {

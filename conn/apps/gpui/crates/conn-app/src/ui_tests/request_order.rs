@@ -174,10 +174,47 @@ fn an_approval_after_a_question_shows_on_top(cx: &mut TestAppContext) {
 
 /// While the user types an answer, approvals of the thread and of a child that arrive wait
 /// behind the question: its card and the answer stay put, and keystrokes and Enter go to the
-/// answer. Once it is sent, the approval is on top.
+/// answer. Once it is sent, the approval is on top. The same with the context strip under the
+/// composer.
 #[gpui_kit::test]
 fn an_approval_waits_behind_a_question_being_answered(cx: &mut TestAppContext) {
+    for context_strip in [false, true] {
+        an_approval_waits(cx, context_strip);
+    }
+}
+
+/// The stack is as wide as the composer and ends 8px above the queued message that tucks behind
+/// it, inside the thread.
+fn assert_attached(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let card = window.find("chat-composer-card").bounds();
+        let stack = window.find("request-stack").bounds();
+        assert_eq!(
+            (stack.left(), stack.right()),
+            (card.left(), card.right()),
+            "as wide as the composer"
+        );
+        let queued = window.find("chat-queue-tray").bounds();
+        assert!(queued.top() < card.top() && queued.bottom() > card.top());
+        let gap = f32::from(queued.top() - stack.bottom());
+        assert!((gap - 8.0).abs() <= 0.5, "{gap}px above the queue");
+        assert!(stack.top() >= window.find("chat-timeline-scroll").bounds().top());
+        card
+    })
+    .expect("mounted window")
+}
+
+fn an_approval_waits(cx: &mut TestAppContext, context_strip: bool) {
     let (window, app) = mount(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_persist_composer_context_strip(context_strip, cx);
+        });
+    });
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
     show(cx, &app, with_question());
     let _ = cx.update_window(window, |_, window, cx| {
@@ -188,6 +225,7 @@ fn an_approval_waits_behind_a_question_being_answered(cx: &mut TestAppContext) {
         window.render_frame(cx);
     });
     assert_eq!(composer_text(cx, &app), "headless");
+    let composer = assert_attached(cx, window);
 
     let mut thread = with_question();
     add_approval(&mut thread);
@@ -206,6 +244,12 @@ fn an_approval_waits_behind_a_question_being_answered(cx: &mut TestAppContext) {
     with_child.push(format!("child:{CHILD_REQUEST}"));
     assert_eq!(stack(cx, window, &app), with_child);
     assert_eq!(composer_text(cx, &app), "headless");
+
+    assert_eq!(
+        assert_attached(cx, window),
+        composer,
+        "what waits behind the question does not move the prompt"
+    );
 
     // More keystrokes go to the answer, and Enter sends it as the question's answer.
     let _ = cx.update_window(window, |_, window, cx| {
@@ -242,6 +286,22 @@ fn an_approval_waits_behind_a_question_being_answered(cx: &mut TestAppContext) {
             format!("question:{QUESTION_ENTRY}"),
         ]
     );
+    assert_eq!(assert_attached(cx, window), composer);
+
+    // The server takes the answer and the approval is resolved: the child's is left, and the
+    // prompt still has the keyboard.
+    let mut thread = without_question();
+    add_approval(&mut thread);
+    resolve_approval(&mut thread);
+    show(cx, &app, thread);
+    add_child_approval(cx, &app);
+    assert_eq!(stack(cx, window, &app), [format!("child:{CHILD_REQUEST}")]);
+    assert_eq!(assert_attached(cx, window), composer);
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.input("next", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(composer_text(cx, &app), "next");
 }
 
 #[gpui_kit::test]

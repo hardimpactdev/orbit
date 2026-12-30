@@ -196,6 +196,34 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
     })
 }
 
+/// Open pull requests in `project` whose last recorded merge-queue CI eviction matches merge group
+/// commit `group`.
+pub(super) async fn pulls_for_evicted_group(project: i64, group: &Commit) -> HostResult<Vec<u64>> {
+    let rows = default_connection()
+        .map_err(database_error)?
+        .query(
+            "SELECT pull_request FROM task_pull_state
+             WHERE project_id = ?1
+               AND dequeued_group_sha = ?2
+               AND dequeued_reason IN ('CI_FAILURE', 'CI_TIMEOUT')
+               AND open = 1
+             ORDER BY pull_request",
+        )
+        .bind(project)
+        .bind(group.as_str())
+        .select()
+        .await
+        .map_err(database_error)?;
+    let mut pulls = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pull: i64 = row.try_get(0).map_err(database_error)?;
+        if let Ok(pull) = u64::try_from(pull) {
+            pulls.push(pull);
+        }
+    }
+    Ok(pulls)
+}
+
 /// Clears what was recorded for any head other than the live `head` of the open pull request, then reads what is left.
 pub(crate) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
@@ -638,5 +666,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(project, 5).await.unwrap(), PullState::default());
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn pulls_for_evicted_group_matches_only_open_ci_evictions(_app: Application) {
+        let project = project().await;
+        let (head, moved, group) = (commit('a'), commit('b'), commit('c'));
+        record_dequeue(project, 5, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        record_group(project, 5, &head, Some(&group), Some("dequeued"))
+            .await
+            .unwrap();
+        record_dequeue(project, 6, &head, Some("CI_TIMEOUT"))
+            .await
+            .unwrap();
+        record_group(project, 6, &head, Some(&group), Some("dequeued"))
+            .await
+            .unwrap();
+        // A manual dequeue on the same merge group does not match.
+        record_dequeue(project, 7, &head, Some("MANUAL"))
+            .await
+            .unwrap();
+        record_group(project, 7, &head, Some(&group), Some("dequeued"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            pulls_for_evicted_group(project, &group).await.unwrap(),
+            vec![5, 6]
+        );
+        // Closing a pull request excludes it until a live read finds it open again.
+        closed(project, 5).await.unwrap();
+        assert_eq!(
+            pulls_for_evicted_group(project, &group).await.unwrap(),
+            vec![6]
+        );
+        observe(project, 5, &head).await.unwrap();
+        assert_eq!(
+            pulls_for_evicted_group(project, &group).await.unwrap(),
+            vec![5, 6]
+        );
+        // Releasing the dequeue or moving to a new head clears the match.
+        release_dequeue(project, 5).await.unwrap();
+        assert_eq!(
+            pulls_for_evicted_group(project, &group).await.unwrap(),
+            vec![6]
+        );
+        observe(project, 6, &moved).await.unwrap();
+        assert_eq!(
+            pulls_for_evicted_group(project, &group).await.unwrap(),
+            Vec::<u64>::new()
+        );
     }
 }

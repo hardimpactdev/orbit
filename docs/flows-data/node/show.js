@@ -30,6 +30,7 @@
       "    %%> - reads the node record and its role assignments from SQLite; contacts no node and starts no Operation",
       "    %%> - uses the same role projection as `node:list` and `node:role:list`",
       "    %%> - returns `dns_server_override` as stored (`null` by default) and `dns_server`, the node's effective private resolver: the override, else the active `dns` node's WireGuard address; `dns_server` is `null` when no node or several nodes hold an active `dns` role",
+      "    %%> - returns `login_user` as stored: the node's OS login account, or `null` while none is set",
       "    %%> - returns `500` (`internal`) on a database error",
       "    alt node not found",
       "      %% path: unknown-node",

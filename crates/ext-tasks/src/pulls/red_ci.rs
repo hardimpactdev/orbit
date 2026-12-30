@@ -436,6 +436,9 @@ pub(super) async fn published(
 
 impl super::Ci {
     fn diagnostic_failures<'a>(&'a self, checked: Checked<'a>) -> Option<Vec<Failing<'a>>> {
+        if self.rerunning_aggregate() {
+            return None;
+        }
         failing(
             self.runs.iter().chain(&self.failed_siblings),
             &self.statuses,
@@ -1069,6 +1072,103 @@ mod tests {
                 conclusion != "failure"
             );
         }
+    }
+
+    #[test]
+    fn rerunning_aggregate_defers_settlement_until_workflow_finishes_unless_a_concrete_sibling_failed()
+     {
+        use crate::github::RequiredCheck;
+        use crate::pulls::{Ci, GITHUB_ACTIONS_APP_ID, REQUIRED_CHECKS};
+
+        let head = Commit::parse(&"a".repeat(40)).unwrap();
+        let required = [RequiredCheck {
+            context: REQUIRED_CHECKS.into(),
+            app_id: Some(i64::try_from(GITHUB_ACTIONS_APP_ID).unwrap()),
+        }];
+        let job = |mut run: CheckRun, workflow: u64, id: u64| {
+            run.id = Some(id);
+            run.details_url = Some(format!(
+                "https://github.com/o/r/actions/runs/{workflow}/job/{id}"
+            ));
+            run
+        };
+        let actions_running = |name: &str| run(name, "in_progress", None, Some(CHECK_APP));
+
+        // Re-running failed jobs turns the concrete job `in_progress` while `Checks verdict` and
+        // `Required checks` still report attempt 1's `completed/failure`.
+        let rerunning = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head.clone(),
+            vec![
+                job(actions_running("lint"), 7, 1),
+                job(actions("Checks verdict", "failure"), 7, 2),
+                job(actions(REQUIRED_CHECKS, "failure"), 7, 3),
+            ],
+            Vec::new(),
+            &required,
+        );
+        assert!(rerunning.rerunning_aggregate());
+        assert!(!rerunning.settled());
+        assert!(rerunning.diagnostic_failures(Checked::Head).is_none());
+        assert!(
+            rerunning
+                .diagnostic_failures(Checked::Group(&head))
+                .is_none()
+        );
+
+        // If a concrete sibling is still failed, another running job in the workflow does not defer.
+        let concrete_failed = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head.clone(),
+            vec![
+                job(actions("lint", "failure"), 7, 1),
+                job(actions_running("optional"), 7, 2),
+                job(actions(REQUIRED_CHECKS, "failure"), 7, 3),
+            ],
+            Vec::new(),
+            &required,
+        );
+        assert!(!concrete_failed.rerunning_aggregate());
+        assert!(concrete_failed.settled());
+        assert!(concrete_failed.diagnostic_failures(Checked::Head).is_some());
+
+        // `Plan` runs on its own rather than summarizing downstream jobs, so a failed `Plan` stays settled.
+        let plan_failed = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head.clone(),
+            vec![
+                job(actions("Plan", "failure"), 7, 1),
+                job(actions_running("optional"), 7, 2),
+                job(actions(REQUIRED_CHECKS, "failure"), 7, 3),
+            ],
+            Vec::new(),
+            &required,
+        );
+        assert!(!plan_failed.rerunning_aggregate());
+        assert!(plan_failed.settled());
+
+        // A non-Actions check running with the same workflow URL does not count as an Actions rerun.
+        let mut third_party = run("optional", "in_progress", None, None);
+        third_party.app = Some(CheckApp {
+            id: 99,
+            slug: Some("third-party".into()),
+        });
+        let foreign_running = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head,
+            vec![
+                job(third_party, 7, 1),
+                job(actions(REQUIRED_CHECKS, "failure"), 7, 2),
+            ],
+            Vec::new(),
+            &required,
+        );
+        assert!(!foreign_running.rerunning_aggregate());
+        assert!(foreign_running.settled());
     }
 
     #[test]

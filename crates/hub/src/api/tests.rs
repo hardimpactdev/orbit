@@ -649,6 +649,93 @@ async fn node_add_without_a_heartbeat_fails_its_roles(app: Application) {
     assert_eq!(role.status, "failed");
 }
 
+/// The account `node.setup` provisions is the node's login user, whoever the Hub logs in as to bootstrap it. Every way in
+/// records it: a new node, one enrolled again, and one enrolled again at another address.
+#[laravel::test(app = zero_timeout)]
+async fn node_add_records_the_login_user_that_setup_provisions(app: Application) {
+    let state = state(&app).await;
+    for (address, ssh_user, login_user, expected) in [
+        ("10.44.0.40", None, None, "orbit"),
+        ("10.44.0.40", Some("root"), Some("nick"), "nick"),
+        ("10.44.0.40", Some("ubuntu"), None, "orbit"),
+        ("10.44.0.41", Some("ubuntu"), Some("deploy"), "deploy"),
+    ] {
+        let mut body =
+            json!({"name": "a", "host": "h", "wireguard_ip": address, "ssh_host_fingerprint": FP});
+        for (field, value) in [("ssh_user", ssh_user), ("login_user", login_user)] {
+            if let Some(value) = value {
+                body[field] = json!(value);
+            }
+        }
+        let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let input = &res["data"]["input"];
+        assert_eq!(input["ssh_user"], ssh_user.unwrap_or("root"), "{body}");
+        assert_eq!(input["login_user"], expected, "{body}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        let (_, shown) = call(&state, Method::GET, "/api/v1/nodes/a", None).await;
+        assert_eq!(shown["data"]["login_user"], expected, "{body}");
+        assert_eq!(shown["data"]["wireguard_ip"], address, "{body}");
+    }
+    let body = json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.41", "ssh_host_fingerprint": FP, "login_user": "root"});
+    let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let kept = db::get_node("a").await.unwrap().unwrap();
+    assert_eq!(kept.login_user.as_deref(), Some("deploy"));
+
+    // An operator device has no account that Orbit set up.
+    let device =
+        json!({"name": "mac", "wireguard_ip": "10.44.0.42", "agent": false, "platform": "macos"});
+    let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(device)).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    assert_eq!(res["data"]["login_user"], Value::Null);
+}
+
+/// Terminal has no switch yet, so neither way to add a node takes one, and a refused request leaves nothing behind.
+#[laravel::test(app = zero_timeout)]
+async fn node_add_refuses_a_setting_it_does_not_know(app: Application) {
+    let state = state(&app).await;
+    let device =
+        json!({"name": "mac", "wireguard_ip": "10.44.0.42", "agent": false, "platform": "macos"});
+    let managed = json!({"name": "web", "host": "h", "wireguard_ip": "10.44.0.43", "ssh_host_fingerprint": FP});
+    let add = async |mut body: Value, settings: Value| {
+        body["settings"] = settings;
+        call(&state, Method::POST, "/api/v1/nodes", Some(body)).await
+    };
+    let operations = async || {
+        let (_, list) = call(&state, Method::GET, "/api/v1/operations", None).await;
+        list["data"].as_array().unwrap().len()
+    };
+    for body in [&device, &managed] {
+        for settings in [
+            json!({"remote_control_terminal": true}),
+            json!({"remote_control_terminal": false}),
+            json!({"remote_control_terminal": null}),
+            json!({"caddy_http_port": 8480, "unknown": 1}),
+        ] {
+            let (status, res) = add(body.clone(), settings.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{settings}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "validation.failed", "{settings}");
+        }
+        let name = body["name"].as_str().unwrap();
+        assert!(db::get_node(name).await.unwrap().is_none(), "{name}");
+    }
+    assert_eq!(operations().await, 0);
+
+    // The same requests are fine with settings the Hub knows.
+    let (status, res) = add(device, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (status, res) = add(managed, json!({"caddy_http_port": 8480})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let web = db::get_node("web").await.unwrap().unwrap();
+    assert_eq!(web.settings.caddy_http_port, Some(8480));
+    assert_eq!(operations().await, 1);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let state = state(&app).await;

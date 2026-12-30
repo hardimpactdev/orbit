@@ -205,11 +205,29 @@ async fn update_validates_its_fields(app: Application) {
         json!({"settings": {"nested_memory_cap_gib": 1025}}),
         json!({"settings": {"task_slots": 0}}),
         json!({"settings": {"task_slots": 65}}),
+        json!({"login_user": "root"}),
+        json!({"login_user": ""}),
+        json!({"login_user": "orbit; id"}),
+        json!({"login_user": "$(id)"}),
+        json!({"login_user": 5}),
+        json!({"settings": {"login_user": "orbit"}}),
+        // Terminal has no switch yet.
+        json!({"remote_control_terminal": true}),
+        json!({"settings": {"remote_control_terminal": true}}),
     ] {
         let (status, res) = patch(&state, "n1", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
         assert_eq!(res["error"]["code"], "validation.failed", "{body}");
     }
+    let (status, res) = call(
+        &state,
+        Method::PATCH,
+        "/api/v1/nodes/n1/settings",
+        Some(json!({"remote_control_terminal": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(db::get_node("n1").await.unwrap().unwrap().login_user, None);
     let (status, res) = patch(&state, "zz", json!({"platform": "linux"})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(res["error"]["code"], "not_found");
@@ -239,6 +257,132 @@ async fn a_wireguard_key_change_needs_hub_authority(app: Application) {
     let after = db::get_node("mac").await.unwrap().unwrap();
     assert_eq!(after.wireguard_public_key, before.wireguard_public_key);
     assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+/// Every column of the node `name`, `login_user` apart, and that one.
+async fn columns(name: &str) -> (String, Option<String>) {
+    let names: Vec<String> = db::sql("SELECT name FROM pragma_table_info('nodes') ORDER BY cid")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get(0).unwrap())
+        .collect();
+    let read = async |value: String| {
+        db::sql(format!("SELECT {value} FROM nodes WHERE name = ?1").leak())
+            .unwrap()
+            .bind(name)
+            .scalar::<Option<String>>()
+            .await
+            .unwrap()
+            .flatten()
+    };
+    let others: Vec<String> = names
+        .iter()
+        .filter(|column| *column != "login_user")
+        .map(|column| format!("'{column}', {column}"))
+        .collect();
+    let others = read(format!("json_object({})", others.join(", "))).await;
+    let login_user = if names.iter().any(|column| column == "login_user") {
+        read("login_user".into()).await
+    } else {
+        None
+    };
+    (others.unwrap(), login_user)
+}
+
+/// The upgrade changes nothing else of a node, and neither does a refused update after it.
+#[laravel::test(app = crate::app::testing)]
+async fn the_login_user_migration_keeps_every_node_row(app: Application) {
+    let state = state(&app).await;
+    for undo in [
+        "ALTER TABLE nodes DROP COLUMN login_user",
+        "DELETE FROM migrations WHERE migration = '2026_12_30_110000_node_login_user'",
+    ] {
+        assert!(db::sql(undo).unwrap().statement().await.is_ok(), "{undo}");
+    }
+    let id = orbit_hub_core::node_id::NodeId::new().to_string();
+    db::sql(
+        "INSERT INTO nodes (id, name, host, wireguard_ip, lan_ip, tags, created_at)
+         VALUES (?1, 'kept', '10.0.0.5', '10.44.0.5', '192.168.6.5', '[\"canary\"]', '2026-12-18 00:00:00+00:00')",
+    )
+    .unwrap()
+    .bind(&id)
+    .statement()
+    .await
+    .unwrap();
+    let before = columns("kept").await;
+    laravel::db::migrate().await.unwrap();
+    let migrated = columns("kept").await;
+    assert_eq!(migrated, (before.0, None));
+    let kept = db::get_node("kept").await.unwrap().unwrap();
+    assert_eq!((kept.id.to_string(), kept.login_user), (id, None));
+
+    let (status, res) = patch(
+        &state,
+        "kept",
+        json!({"login_user": "root", "lan_ip": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(columns("kept").await, migrated);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_login_user_is_shown_and_changed_with_hub_authority_only(app: Application) {
+    let state = state(&app).await;
+    let now = Utc::now();
+    node("n1", &[]).await;
+    db::access::insert_operator_node("phone", "10.44.0.40", "ios", now)
+        .await
+        .unwrap();
+    db::access::add_grant("phone", "n1", now).await.unwrap();
+    let shown = async |expected: Value| {
+        let (_, one) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+        assert_eq!(one["data"].get("login_user"), Some(&expected));
+        let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+        let rows = list["data"].as_array().unwrap();
+        let listed = rows.iter().find(|row| row["name"] == "n1").unwrap();
+        assert_eq!(listed.get("login_user"), Some(&expected));
+    };
+    shown(json!(null)).await;
+    let (status, res) = patch(&state, "n1", json!({"login_user": "nick"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["login_user"], "nick");
+    assert!(res.get("meta").is_none(), "{res}");
+    let (_, res) = patch(&state, "n1", json!({"login_user": "nick"})).await;
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+
+    // A grant to the node changes other things of it, and never this one, not even to the same value.
+    for body in [
+        json!({"login_user": "phone"}),
+        json!({"login_user": "nick"}),
+        json!({"login_user": null}),
+        json!({"login_user": "phone", "tags": ["canary"]}),
+    ] {
+        let refused = state
+            .app
+            .request(Method::PATCH, "/api/v1/nodes/n1")
+            .with_ip([10, 44, 0, 40])
+            .json(body.clone())
+            .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{body}");
+        let refused: Value = serde_json::from_str(&refused.text()).unwrap();
+        assert_eq!(refused["error"]["code"], "node_access.required", "{body}");
+    }
+    let stored = db::get_node("n1").await.unwrap().unwrap();
+    assert_eq!(stored.login_user.as_deref(), Some("nick"));
+    assert!(stored.tags.is_empty());
+
+    // Omitted it stays, and null clears it.
+    let (status, res) = patch(&state, "n1", json!({"tags": ["canary"]})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    shown(json!("nick")).await;
+    let (status, res) = patch(&state, "n1", json!({"login_user": null})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(res.get("meta").is_none(), "{res}");
+    shown(json!(null)).await;
 }
 
 /// A node whose agent has connected, at the WireGuard address `address`.
@@ -1002,6 +1146,8 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         vm_observations: Default::default(),
         devices: None,
         device_settings: None,
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
@@ -1117,6 +1263,8 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         vm_observations: Default::default(),
         devices: None,
         device_settings: None,
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
@@ -1228,6 +1376,8 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         vm_observations: Default::default(),
         devices: None,
         device_settings: None,
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
@@ -1495,6 +1645,8 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         vm_observations: Default::default(),
         devices: None,
         device_settings: None,
+        remote_control_terminal: None,
+        remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,

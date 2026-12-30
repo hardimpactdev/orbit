@@ -651,6 +651,18 @@ mod tests {
         }
     }
 
+    /// Stored settings and orders may come from a newer release. Requests are checked where the Hub takes them.
+    #[test]
+    fn a_setting_of_another_release_is_skipped() {
+        let newer = serde_json::json!({"caddy_http_port": 8480, "remote_control_terminal": true});
+        let read: RoleSettings = serde_json::from_value(newer).unwrap();
+        let known = RoleSettings {
+            caddy_http_port: Some(8480),
+            ..RoleSettings::default()
+        };
+        assert_eq!(read, known);
+    }
+
     #[test]
     fn validates_and_roundtrips_release_pool_size() {
         let default = RoleSettings::default();

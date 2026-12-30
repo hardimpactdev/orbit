@@ -351,7 +351,7 @@ pub(super) fn render_context_meter(
         ),
     };
     let fraction = (normalized / 100.0) as f32;
-    let highlight = hsla(tokens.shell_highlight);
+    let highlight = conn_ui::chrome::hover_fill(tokens);
 
     let ring = canvas(
         |_, _, _| {},
@@ -402,8 +402,8 @@ pub(super) fn render_context_meter(
             .items_center()
             .justify_center()
             .size(px(BUTTON_SIZE_PX))
-            // Round on hover, like the microphone and the toolbars (Nick, #319).
-            .rounded_full()
+            // The footer's corners on hover, like the microphone.
+            .rounded(px(super::footer::FOOTER_CONTROL_RADIUS_PX))
             .cursor_pointer()
             .hover(move |s| s.bg(highlight))
             // `openOnHover delay={150}`, closing when the pointer is off the trigger and the
