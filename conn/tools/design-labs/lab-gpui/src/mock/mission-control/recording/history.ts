@@ -5,7 +5,7 @@
 import snapshots from "../../taskInsights.json";
 import { OPERATIONS, isFailed, isTurn, type Operation } from "../operations/fixture";
 import { RECORDS } from "../instances/fixture";
-import { NODE_RECORDS } from "../nodes/fixture";
+import { MORE_NODES, NODE_RECORDS } from "../nodes/fixture";
 import { instanceById } from "../shared";
 import { bucketsOf, hash, HOURS, MINUTES, spanOf, startOf, THIS_HOUR, type Period } from "./clock";
 import { behindAt, safetyOf, standingOf, UPDATE_KINDS, type Safety, type SafetyScene, type UpdateKind, type Vulnerability } from "./safety";
@@ -266,20 +266,21 @@ export interface Scene extends SafetyScene {
   readonly fresh?: boolean;
 }
 
+/** How the others of a fleet of fifteen are used: CPU by itself, with the visitors and with the agents, memory, and what
+ *  the disk gains in a day. Their sizes are the Nodes page's. */
 const LARGE = [
-  ["node-5", 0.1, 0.1, 0.3, 0.41, 900, 2.2],
-  ["node-6", 0.06, 0.04, 0.12, 0.33, 500, 0.4],
-  ["node-7", 0.16, 0.34, 0.1, 0.52, 994, 3.8],
-  ["node-8", 0.09, 0.22, 0.2, 0.46, 1900, 5.1],
-  ["node-9", 0.05, 0.02, 0.05, 0.21, 240, 0.3],
-  ["node-10", 0.12, 0.12, 0.16, 0.6, 480, 0.8],
-  ["node-11", 0.07, 0.28, 0.12, 0.38, 994, 2.9],
-  ["node-12", 0.2, 0.05, 0.06, 0.66, 1900, 6.2],
-  ["node-13", 0.04, 0.03, 0.04, 0.28, 120, 0.1],
-  ["node-14", 0.11, 0.18, 0.14, 0.44, 3800, 9.4],
-  ["node-15", 0.06, 0.08, 0.1, 0.35, 960, 1.2],
+  ["node-5", 0.1, 0.1, 0.3, 0.41, 2.2],
+  ["node-6", 0.06, 0.04, 0.12, 0.33, 0.4],
+  ["node-7", 0.16, 0.34, 0.1, 0.52, 3.8],
+  ["node-8", 0.09, 0.22, 0.2, 0.46, 5.1],
+  ["node-9", 0.05, 0.02, 0.05, 0.21, 0.3],
+  ["node-10", 0.12, 0.12, 0.16, 0.6, 0.8],
+  ["node-11", 0.07, 0.28, 0.12, 0.38, 2.9],
+  ["node-12", 0.2, 0.05, 0.06, 0.66, 6.2],
+  ["node-13", 0.04, 0.03, 0.04, 0.28, 0.1],
+  ["node-14", 0.11, 0.18, 0.14, 0.44, 9.4],
+  ["node-15", 0.06, 0.08, 0.1, 0.35, 1.2],
 ] as const;
-const DISKS = [0.38, 0.52, 0.71, 0.44, 0.3, 0.66, 0.57, 0.49, 0.75, 0.35, 0.27] as const;
 
 export interface Measure {
   readonly id: string;
@@ -310,7 +311,17 @@ export interface History {
   /** What a task took, as the Tasks page has it: tokens that led to nothing are not in it. */
   readonly perTask?: { readonly value: string; readonly change: string } | undefined;
   readonly models: readonly (Measure & { readonly provider: string })[];
-  readonly machines: readonly { readonly id: string; readonly size: number; readonly daily: number; readonly cpu: Measure; readonly memory: Measure; readonly disk: Measure }[];
+  readonly machines: readonly {
+    readonly id: string;
+    readonly size: number;
+    readonly daily: number;
+    readonly cpu: Measure;
+    readonly memory: Measure;
+    readonly disk: Measure;
+    /** The same hour by hour, from 0 to 1, and as it is now. */
+    readonly hourly: Readonly<Record<Load, Hourly>>;
+    readonly now: Readonly<Record<Load, number>>;
+  }[];
   /** The hour each machine's CPU and memory stood highest, in hours back. */
   readonly peaks: Readonly<Record<"cpu" | "memory", Readonly<Record<string, number>>>>;
   /** The known vulnerabilities, and those of them that need a person: how many there are at each moment. */
@@ -327,12 +338,33 @@ export interface History {
   readonly unread: readonly string[];
 }
 
-type Hourly = (back: number) => number | undefined;
+/** What is measured of a machine. */
+export type Load = "cpu" | "memory" | "disk";
+export type Hourly = (back: number) => number | undefined;
 type Fold = (values: readonly number[]) => number | undefined;
 const sum: Fold = (values) => values.reduce((total, value) => total + value, 0);
 const highest: Fold = (values) => (values.length ? Math.max(...values) : undefined);
 /** Hours run back in time, so the first is the newest. */
 const newest: Fold = (values) => values[0];
+
+/** How many there are at a moment: a bucket has the number at its end, and none after the last lookup. */
+const levels =
+  (period: Period, fresh: boolean) =>
+  (id: string, at: (back: number) => number, since = 0): Measure => ({
+    id,
+    values: bucketsOf(period).map(([first]) => (fresh || first < since ? undefined : at(first))),
+    total: fresh ? undefined : at(since),
+    before: fresh ? undefined : at(spanOf(period).end),
+  });
+/** The known vulnerabilities, and those that need a person. */
+export function knownIn({ vulnerabilities, lookedUp }: Safety, period: Period, fresh = false): Pick<History, "open" | "urgent"> {
+  const level = levels(period, fresh);
+  const known = (which: (item: Vulnerability, back: number) => boolean) => (back: number) => vulnerabilities.filter((item) => which(item, back)).length;
+  return {
+    open: level("open", known((item, back) => !["fixed", undefined].includes(standingOf(item, back))), lookedUp),
+    urgent: level("urgent", known((item, back) => standingOf(item, back) === "needs you"), lookedUp),
+  };
+}
 
 export function historyOf(period: Period, scene: Scene = {}): History {
   const { calm = false, gap = false, fresh = false, large = false } = scene;
@@ -375,40 +407,36 @@ export function historyOf(period: Period, scene: Scene = {}): History {
   const machines = [
     ...measured(calm).filter((_, index) => !fresh || !index),
     ...(large
-      ? LARGE.map(([id, cpu, visitors, agentsPart, memory, size, daily], index) =>
-          machine(id, { cpu, visitors, agents: agentsPart, work: 0.1, memory, grows: 0.14, daily: [daily, daily] }, 20 + index, size * DISKS[index]!, size, calm),
-        )
+      ? LARGE.map(([id, cpu, visitors, agentsPart, memory, daily], index) => {
+          const [used, size] = MORE_NODES[index]!.metrics!.disk;
+          return machine(id, { cpu, visitors, agents: agentsPart, work: 0.1, memory, grows: 0.14, daily: [daily, daily] }, 20 + index, used, size, calm);
+        })
       : []),
   ].map((item) => {
     // Its exporter did not answer for a sixth of the period
     const lost = (back: number) => gap && item.id === "node-2" && back > end * 0.22 && back < end * 0.4;
     const read = (values: readonly (number | undefined)[]): Hourly => (back) => (lost(back) ? undefined : values[back]);
+    const hourly = { cpu: read(item.cpu), memory: read(item.memory), disk: read(item.disk) };
     return {
       id: item.id,
       size: item.size,
       daily: item.daily,
-      cpu: measure(item.id, read(item.cpu), highest),
-      memory: measure(item.id, read(item.memory), highest),
-      disk: measure(item.id, read(item.disk), newest),
-      hourly: item,
+      cpu: measure(item.id, hourly.cpu, highest),
+      memory: measure(item.id, hourly.memory, highest),
+      disk: measure(item.id, hourly.disk, newest),
+      hourly,
+      now: { cpu: item.cpu[0]!, memory: item.memory[0]!, disk: item.disk[0]! },
     };
   });
   const peak = (key: "cpu" | "memory") =>
     Object.fromEntries(
       machines.map((item) => {
-        const values = item.hourly[key].slice(0, Math.min(end, history)) as number[];
+        const values = Array.from({ length: Math.min(end, history) }, (_, back) => item.hourly[key](back) ?? 0);
         return [item.id, values.indexOf(Math.max(...values))];
       }),
     );
   const safety = safetyOf(scene);
-  /** How many there are at a moment: a bucket has the number at its end, and none after the last lookup. */
-  const level = (id: string, at: (back: number) => number, since = 0): Measure => ({
-    id,
-    values: buckets.map(([first]) => (fresh || first < since ? undefined : at(first))),
-    total: fresh ? undefined : at(since),
-    before: fresh ? undefined : at(end),
-  });
-  const known = (which: (item: Vulnerability, back: number) => boolean) => (back: number) => safety.vulnerabilities.filter((item) => which(item, back)).length;
+  const level = levels(period, fresh);
   const updateKinds = UPDATE_KINDS.map((kind) => ({
     ...counted(kind, safety.applied.filter((item) => item.kind === kind), ({ count }) => count),
     id: kind,
@@ -446,10 +474,9 @@ export function historyOf(period: Period, scene: Scene = {}): History {
         provider,
       })),
     ),
-    machines: machines.map(({ hourly: _, ...item }) => item),
+    machines,
     peaks: { cpu: peak("cpu"), memory: peak("memory") },
-    open: level("open", known((item, back) => !["fixed", undefined].includes(standingOf(item, back))), safety.lookedUp),
-    urgent: level("urgent", known((item, back) => standingOf(item, back) === "needs you"), safety.lookedUp),
+    ...knownIn(safety, period, fresh),
     updates: counted("updates", safety.applied, ({ count }) => count),
     updateKinds,
     behind: level("behind", (back) => UPDATE_KINDS.reduce((all, kind) => all + behindAt(kind, safety.behind[kind], back), 0)),

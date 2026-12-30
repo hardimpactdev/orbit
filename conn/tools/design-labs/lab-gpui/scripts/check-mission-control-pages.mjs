@@ -14,7 +14,12 @@ const PAGES = [
     ["section=hub", "section=critical", "section=warnings"],
     ["one warning", "all clear", "all safe", "gap", "new", "15 machines", "real amounts", "lookup failed", "one part failed", "loading", "error"],
   ],
-  ["nodes", "", ["item=node-1", "item=node-3&section=firewall", "item=node-2&section=tools", "item=new"]],
+  [
+    "nodes",
+    "dashboardState",
+    ["item=node-1", "item=node-3&section=firewall", "item=node-2&section=tools", "item=new"],
+    ["all safe", "gap", "new", "15 machines", "real amounts", "one part failed", "loading", "error"],
+  ],
   ["routes", "routesState", []],
   ["firewall", "firewallState", ["item=rule-10"]],
   ["runners", "runnersState", []],
@@ -223,6 +228,64 @@ const dashboard = async () => {
 };
 
 /**
+ * Runs in the page. The rows that Nodes opens with are the Dashboard's: the same numbers in every state and period.
+ * They stand still while the list is searched, and a name in them and its line in the list point at each other.
+ */
+const nodes = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const rows = () =>
+    ["cpu", "memory", "disk"].map((id) => all(`[data-track="${id}"] :is(strong, .mcx-recording-words, .mcx-recording-entry)`).map((part) => part.textContent).join(" ")).join(" | ");
+  for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all safe", "7d"], ["gap", "7d"], ["new", "24h"], ["15 machines", "7d"]]) {
+    const read = [];
+    for (const view of ["dashboard", "nodes"]) {
+      await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}`);
+      // A page is loaded on demand.
+      for (let i = 0; i < 100 && !all(".mcx-recording-entry").length; i++) await settle();
+      read.push(rows());
+    }
+    if (!/\d/.test(read[0]) || read[0] !== read[1]) fail("agree", `the Dashboard says "${read[0]}", Nodes "${read[1]}"`, `${state}, ${period}`);
+  }
+
+  await go("panel=mission-control&view=nodes&state.mission-control.dashboardState=15%20machines");
+  await settle();
+  const body = document.querySelector(".mc-page .mcx-body").getBoundingClientRect().bottom;
+  const shown = all(".mcx-table tbody tr").filter((row) => row.getBoundingClientRect().bottom <= body).length;
+  if (shown < 6) fail("list", `${shown} nodes in view under the rows, not 6`);
+  const places = () => all(":is(.mcx-recording-track, .mcx-list-bar)").map((part) => Math.round(part.getBoundingClientRect().top)).join();
+  const before = places();
+  const field = document.querySelector(".mc-page .mcx-list-bar input");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "node-3");
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  if (all(".mcx-table tbody tr").length !== 1) fail("list", "the search does not narrow the list");
+  if (places() !== before) fail("list", "the rows move while the list is searched");
+
+  const enter = async (element) => {
+    element.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, relatedTarget: document.body }));
+    element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    await settle();
+  };
+  await enter(document.querySelector('.mc-page [data-track="cpu"] .mcx-recording-entry'));
+  if (all(".mcx-table tr[data-marked]").length !== 1) fail("list", "a name in the rows does not mark its node in the list");
+  document.querySelector(".mc-page .mcx-recording-entry").dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+  await enter(document.querySelector(".mc-page .mcx-table tbody tr"));
+  if (all(".mcx-recording-entry[data-pointed]").length !== 3) fail("list", "a node in the list does not mark its name in every row");
+
+  // What runs on a node comes to what the node does.
+  await go("panel=mission-control&view=nodes&item=node-1");
+  await settle();
+  for (const row of all('.mcx-recording-track[data-form="lines"]')) {
+    const parts = [...row.querySelectorAll(".mcx-recording-value")].map((value) => parseInt(value.textContent));
+    const whole = parseInt(row.querySelector("strong").textContent);
+    if (parts.reduce((sum, part) => sum + part, 0) !== whole) fail("one count", `${parts.join(" + ")} is not ${whole}`, row.getAttribute("aria-label"));
+  }
+  return problems;
+};
+
+/**
  * One job for each page. `look` is the main script's own way to add a view to its results, `crashes` what the
  * browser threw or logged.
  */
@@ -257,11 +320,11 @@ export function pageJobs({ results, crashes }) {
     results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
-  /** What only the Dashboard promises: see `dashboard` below. */
-  const recording = async (page) => {
+  /** What only one page promises: see `dashboard` and `nodes` above. */
+  const promised = async (page, name, promise) => {
     await page.size(1500);
-    const problems = JSON.parse(await page.evaluate(`(${dashboard})().then(JSON.stringify)`));
-    results.push({ kind: "page", name: "dashboard, one moment", width: 1500, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
+    const problems = JSON.parse(await page.evaluate(`(${promise})().then(JSON.stringify)`));
+    results.push({ kind: "page", name, width: 1500, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
   return Object.fromEntries(
@@ -284,7 +347,8 @@ export function pageJobs({ results, crashes }) {
         await page.size(700);
         for (const value of state ? states : [])
           await visit(page, `${view}, ${value}`, 700, `view=${view}&state.mission-control.${state}=${encodeURIComponent(value)}`);
-        if (view === "dashboard") await recording(page);
+        if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
+        if (view === "nodes") await promised(page, "nodes, rows and list", nodes);
       },
     ]),
   );

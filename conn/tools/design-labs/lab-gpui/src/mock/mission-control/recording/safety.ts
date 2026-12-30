@@ -260,11 +260,19 @@ export function behindAt(kind: UpdateKind, { count, of }: Behind, back: number) 
   return Math.min(of, Math.max(0, count + Math.round(swing)));
 }
 
+const MANY_RESTARTS = ["node-1", "node-3", "node-6", "node-8", "node-9", "node-10", "node-12", "node-13", "node-15"];
+const restarting = () =>
+  NODE_RECORDS.get()
+    .filter((node) => node.reboot)
+    .map((node) => node.id);
+const lateTools = () => Object.fromEntries(Object.entries(TOOL_SETS.get()).map(([node, set]) => [node, set.tools.filter((tool) => tool.latest).length]));
+/** With fifteen machines, 64 in all. */
+const MANY_LATE = Object.fromEntries([4, 2, 1, 0, 6, 3, 9, 7, 4, 5, 6, 8, 2, 4, 3].map((count, index) => [`node-${index + 1}`, count]));
 const fleetBehind = (): Record<UpdateKind, Behind> => {
   const sets = Object.values(TOOL_SETS.get());
   const tools = sets.flatMap((set) => set.tools);
   return {
-    machines: { count: NODE_RECORDS.get().filter((node) => node.reboot).length, of: NODES.length, oldest: 9 },
+    machines: { count: restarting().length, of: NODES.length, oldest: 9 },
     tools: { count: tools.filter((tool) => tool.latest).length, of: tools.length, oldest: 26 },
     projects: {
       count: PROJECTS.filter(({ id }) => Object.values(dependencyResults(id).reports).some((report) => report.findings.length)).length,
@@ -285,8 +293,20 @@ export interface Safety {
   readonly entries?: { readonly all: number; readonly affected: number };
   readonly applied: readonly Applied[];
   readonly behind: Readonly<Record<UpdateKind, Behind>>;
-  /** The machines that wait for a restart. */
+  /** The machines that wait for a restart, and how many tools each has behind. */
   readonly restarts: readonly string[];
+  /** The machines whose own packages are behind. */
+  readonly lateNodes: readonly string[];
+  readonly lateTools: Readonly<Record<string, number>>;
+}
+/** The known vulnerabilities on a machine: all, those that need a person, and those being fixed. */
+export function onNode({ vulnerabilities, lookedUp }: Safety, node: string) {
+  const standings = vulnerabilities
+    .filter(({ places }) => places.some(({ name }) => name === node))
+    .map((item) => standingOf(item, lookedUp))
+    .filter((standing) => standing && standing !== "fixed");
+  const count = (which: Standing) => standings.filter((standing) => standing === which).length;
+  return { known: standings.length, urgent: count("needs you"), fixing: count("being fixed") };
 }
 export interface SafetyScene {
   /** Nothing needs a person, or there is nothing at all. */
@@ -315,7 +335,9 @@ export function safetyOf({ calm = false, safe = false, real = false, stale = fal
         projects: { count: 18, of: MANY_PROJECTS, oldest: 21 },
         instances: { count: 23, of: 61, oldest: 12 },
       },
-      restarts: ["node-1", "node-3", "node-6", "node-8", "node-9", "node-10", "node-12", "node-13", "node-15"],
+      lateTools: MANY_LATE,
+      restarts: MANY_RESTARTS,
+      lateNodes: [...MANY_RESTARTS, "node-5", "node-11"],
     };
   // In a calm fleet the runtime was raised on Saturday, and what is left waits for the round
   const open = safe
@@ -328,6 +350,8 @@ export function safetyOf({ calm = false, safe = false, real = false, stale = fal
     lookedUp,
     applied: applied(1),
     behind: safe ? scaled(behind, [[0, 0], [0, 0], [0, 0], [0, 0]]) : calm ? scaled(behind, [[0, 0], [2, 5], [1, 6], [1, 2]]) : behind,
-    restarts: calm || safe ? [] : NODE_RECORDS.get().filter((node) => node.reboot).map((node) => node.id),
+    lateTools: safe ? {} : calm ? { "node-1": 1, "node-2": 1 } : lateTools(),
+    restarts: calm || safe ? [] : restarting(),
+    lateNodes: calm || safe ? [] : restarting(),
   };
 }

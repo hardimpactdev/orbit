@@ -1,4 +1,5 @@
-// A list page: its bar (search, filters, actions) over what scrolls.
+// A list page: its bar (search, filters, actions) over what scrolls. With rows on top the page's name and period have a
+// bar of their own, and the other one goes with the list, right over what it searches.
 import { Children, Fragment, isValidElement, type ReactNode } from "react";
 import { Menu } from "../../Menu";
 import { ConnectionStatus } from "../../MissionControlConnection";
@@ -20,6 +21,8 @@ export function Page({
   actions,
   title,
   line = true,
+  rows,
+  period,
   children,
 }: {
   /** The page's name: a heading that is read, not drawn. */
@@ -36,8 +39,38 @@ export function Page({
   actions?: ReactNode;
   /** A line under the bar. Without it a `roomy` table's headings stand in one surface with the bar. */
   line?: boolean;
+  /** The rows of the recording that the page opens with. */
+  rows?: ReactNode;
+  /** The rows' period, at the end of the page's bar. */
+  period?: ReactNode;
   children: ReactNode;
 }) {
+  if (rows)
+    return (
+      <section className="mcx" aria-label={label}>
+        <h2 className="mcx-sr">{label}</h2>
+        <PanelBar line label={`${label} period`} className="mcx-page-bar">
+          <PanelBarText className="mcx-bar-title">
+            <span aria-hidden="true">{label}</span>
+          </PanelBarText>
+          <PanelBarSpacer />
+          <PanelBarGroup>{period}</PanelBarGroup>
+          <span className="mcx-bar-connection">
+            <ConnectionStatus />
+          </span>
+        </PanelBar>
+        <div className="mcx-body mcx-body-rows">
+          {rows}
+          <div className="mcx-list-bar">
+            <PanelBar line={line} label={`${label} toolbar`}>
+              {onSearch ? <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable /> : <PanelBarSpacer />}
+              <Controls filters={filters} actions={actions} />
+            </PanelBar>
+          </div>
+          {children}
+        </div>
+      </section>
+    );
   return (
     <section className="mcx" aria-label={label}>
       <h2 className="mcx-sr">{label}</h2>
@@ -60,17 +93,7 @@ export function Page({
               <PanelBarSpacer />
             </>
           )}
-          {filters && (
-            <PanelBarGroup>
-              {parts(filters).map((filter, index) => (
-                <Fragment key={index}>
-                  {index > 0 && <PanelBarDivider />}
-                  {filter}
-                </Fragment>
-              ))}
-            </PanelBarGroup>
-          )}
-          {actions && <PanelBarGroup>{actions}</PanelBarGroup>}
+          <Controls filters={filters} actions={actions} />
           <span className="mcx-bar-connection">
             <ConnectionStatus />
           </span>
@@ -80,6 +103,22 @@ export function Page({
     </section>
   );
 }
+
+const Controls = ({ filters, actions }: { filters: ReactNode; actions: ReactNode }) => (
+  <>
+    {filters && (
+      <PanelBarGroup>
+        {parts(filters).map((filter, index) => (
+          <Fragment key={index}>
+            {index > 0 && <PanelBarDivider />}
+            {filter}
+          </Fragment>
+        ))}
+      </PanelBarGroup>
+    )}
+    {actions && <PanelBarGroup>{actions}</PanelBarGroup>}
+  </>
+);
 
 /** One choice in a page's bar. An empty value is all of them. In a narrow bar only the icon stays. */
 export function Filter({

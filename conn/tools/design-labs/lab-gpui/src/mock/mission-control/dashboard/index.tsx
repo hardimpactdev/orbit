@@ -1,17 +1,14 @@
 // The Dashboard: how it is going, and what is changing. A verdict in one line, then one recording of everything Orbit
 // measures, on one time. It lists no records: those have pages.
 import { useMemo, useState, type ReactNode } from "react";
-import { useLabChoice, useLabRoute, writeChoice, type LabChoice } from "../../labState";
+import { useLabRoute } from "../../labState";
 import {
-  Button,
   Copy,
   Detail,
   EmptyState,
   Failed,
   Loading,
-  Menu,
   Page,
-  PanelBarFilter,
   Property,
   PropertyList,
   StateIcon,
@@ -23,42 +20,21 @@ import {
 } from "../shared";
 import { Ahead } from "../recording/Ahead";
 import { HUB, isVulnerability, urgency, useIssues, withSafety, type Issue, type Issues, type State } from "./fixture";
-import { PERIODS, type Period } from "../recording/clock";
-import { historyOf, type History, type Scene } from "../recording/history";
-import { fillingOf, NOW, outlooks, unmeasured, worstLimit, type Outlook } from "../recording/outlook";
+import { PERIODS } from "../recording/clock";
+import { PeriodFilter, useFleet, type Fleet, type FleetState } from "../recording/fleet";
+import type { History } from "../recording/history";
+import { fillingOf, NOW, outlooks, worstLimit, type Outlook } from "../recording/outlook";
 import { linkTo, Recording } from "../recording/Recording";
+import { NotLoaded } from "../recording/Rows";
 import { safetyOf, standingOf } from "../recording/safety";
-import { tracksOf } from "../recording/tracks";
 import { ahead, count, plural } from "../recording/words";
 import "./dashboard.css";
 
-const STATES = ["ready", "one warning", "all clear", "all safe", "gap", "new", "15 machines", "real amounts", "lookup failed", "one part failed", "loading", "error"] as const;
-type LabState = (typeof STATES)[number];
-const SCENES: Partial<Record<LabState, Scene>> = {
-  "one warning": { calm: true },
-  "all clear": { calm: true },
-  "all safe": { calm: true, safe: true },
-  gap: { gap: true },
-  new: { fresh: true, calm: true },
-  "15 machines": { large: true },
-  "real amounts": { large: true, real: true },
-  "lookup failed": { calm: true, stale: true },
-};
 const PAGES = { overview: "", critical: "critical", warnings: "warnings", hub: "hub" } as const;
 
-const PERIOD: LabChoice = {
-  kind: "choice",
-  section: "Mission Control",
-  key: "dashboardPeriod",
-  label: "Dashboard period",
-  options: Object.keys(PERIODS),
-  fallback: "7d",
-};
-
 export default function DashboardPage({ section, open }: PageProps) {
-  const state = useLabChoice("Mission Control", "dashboardState", "Dashboard", STATES) as LabState;
-  const chosen = useLabChoice(PERIOD.section, PERIOD.key, PERIOD.label, PERIOD.options, PERIOD.fallback);
-  const period = (Object.hasOwn(PERIODS, chosen) ? chosen : PERIOD.fallback) as Period;
+  const fleet = useFleet();
+  const { state, scene, period } = fleet;
   useLabRoute(
     "Mission Control",
     "dashboardPage",
@@ -69,7 +45,7 @@ export default function DashboardPage({ section, open }: PageProps) {
   );
   const issues = shownIn(useIssues(), state);
   if (section === "critical" || section === "warnings")
-    return <IssueList critical={section === "critical"} rows={withSafety(issues, safetyOf(SCENES[state] ?? {}))[section]} open={open} />;
+    return <IssueList critical={section === "critical"} rows={withSafety(issues, safetyOf(scene))[section]} open={open} />;
   if (section === "hub") return <Hub open={open} />;
   return (
     <Page
@@ -80,53 +56,34 @@ export default function DashboardPage({ section, open }: PageProps) {
           {state !== "new" && <small>Against the {PERIODS[period].span} before</small>}
         </>
       }
-      filters={
-        <Menu
-          label="Period"
-          entries={Object.entries(PERIODS).map(([key, { label }]) => ({ label, checked: key === period, run: () => writeChoice(PERIOD, key) }))}
-        >
-          {(opener) => (
-            <PanelBarFilter icon="clock" name="Period" label={`Period, ${PERIODS[period].label}`} {...opener}>
-              <span>{PERIODS[period].label}</span>
-            </PanelBarFilter>
-          )}
-        </Menu>
-      }
+      filters={<PeriodFilter />}
     >
       {state === "error" ? (
         <Failed title="Dashboard not loaded" message="The Hub did not answer in time." retry={() => {}} />
       ) : (
-        <Overview period={period} state={state} issues={issues} open={open} />
+        <Overview fleet={fleet} issues={issues} open={open} />
       )}
     </Page>
   );
 }
 
 /** The problems in the inspector's state: as they are, one of them, or none. */
-function shownIn(issues: Issues, state: LabState): Issues {
+function shownIn(issues: Issues, state: FleetState): Issues {
   if (["all clear", "all safe", "new", "lookup failed"].includes(state)) return { critical: [], warnings: [] };
   if (state === "one warning") return { critical: [], warnings: issues.warnings.filter((issue) => issue.kind === "Node") };
   return issues;
 }
 
-function Overview({ period, state, issues, open }: { period: Period; state: LabState; issues: Issues; open: PageProps["open"] }) {
-  const history = useMemo(() => historyOf(period, SCENES[state]), [period, state]);
-  const calm = !!SCENES[state]?.calm;
-  const tracks = useMemo(() => tracksOf(history, state === "new" ? [] : unmeasured(calm)), [history, state, calm]);
+function Overview({ fleet, issues, open }: { fleet: Fleet; issues: Issues; open: PageProps["open"] }) {
+  const { state, scene, history, tracks } = fleet;
+  const calm = !!scene.calm;
   const all = useMemo(() => withSafety(issues, history.safety), [issues, history]);
   const [retried, setRetried] = useState(false);
   const providers = useMemo(() => (state === "new" ? [] : outlooks(calm)), [state, calm]);
   const waiting = state === "loading";
   const notes: Record<string, ReactNode> = {};
   if (state === "one part failed" && !retried)
-    notes.visitors = (
-      <>
-        <span>Visitors not loaded. The Hub did not answer in time.</span>
-        <Button icon="refresh" onClick={() => setRetried(true)}>
-          Try again
-        </Button>
-      </>
-    );
+    notes.visitors = <NotLoaded what="Visitors" retry={() => setRetried(true)} />;
   else if (!history.sites.length) notes.visitors = "No site counts its visitors yet.";
   if (state === "new") {
     notes.vulnerabilities = "Nothing is known yet. The first lookup runs tomorrow at 06:00.";

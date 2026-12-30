@@ -69,7 +69,8 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 
 `from` is the table's width below which a column is left out: keep two or three without it. Give a
 column of long text `flex: true`, or it pushes the others out of a narrow panel.
-`detail={(r) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow.
+`detail={(r, out) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow; `out` has
+the keys of those columns, and a row for which it is `null` has no such line.
 Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
@@ -77,7 +78,7 @@ its name in the bar from 720px; one with filters but no search can put it there 
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
 and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
 own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
-line between the two, as Routes does. Routes has `roomy`, to be judged there. A main
+line between the two, as Routes does. Nodes and Routes have `roomy`. A main
 action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
@@ -224,6 +225,27 @@ not add a list or a bare count to it.
 - **States:** `state.mission-control.dashboardState` is `ready`, `one warning`, `all clear`, `all safe`, `gap`, `new`,
   `15 machines`, `real amounts` (15 machines, 30 projects, 143 vulnerabilities), `lookup failed`, `one part failed`,
   `loading` or `error`; `dashboardPeriod` is `24h`, `7d` or `30d`.
+
+## Rows on a resource's page
+
+A page of a resource opens with those of the Dashboard's rows that are about it, one to three, and its list stands under
+them. Nodes is the first, with CPU, memory and disk.
+
+- **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
+  picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period
+  (`PeriodFilter`) is one choice for all pages.
+- **What is a row and what is a column:** a trend is a row. What only is so now, for each thing by itself, is a column:
+  what is behind on a node, what is vulnerable, how much of its disk is free. The list never says a row's words again,
+  and its "now" is where the row's line ends.
+- **Two bars:** `<Page rows period>` gives the page's name and the period a bar on top, and puts the search, the filters
+  and the actions right over the list they are for. That bar stays on top while the list scrolls. The search does not
+  change the rows, and nothing moves while one types: a row's height is the window's, 93 to 144px, never what the list
+  leaves. In a window of 1500 by 900 at least six lines of the list are in view.
+- **Together:** a name or a line that is pointed at marks its line in the list, and a line in the list its names and
+  its lines in the charts (`onPoint` and `marked`, on `Recording` and on `Table`). A name, a line and a row's number lead
+  to the thing itself. Nothing leads to the page one is on.
+- **States:** the Dashboard's `dashboardState` is that of the whole fleet, and holds on these pages too. A row that did
+  not load says so in its place while the list stays; a list that did not load leaves its rows.
 
 ## State colours
 

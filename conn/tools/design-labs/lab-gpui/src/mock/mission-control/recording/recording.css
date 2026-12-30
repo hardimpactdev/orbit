@@ -457,6 +457,25 @@ a.mcx-recording-entry:focus-visible {
   table-layout: fixed;
 }
 
+/* Over a list a row's height is the window's, not what the list leaves: the rows stand still while it is searched. */
+.mcx .mcx-body-rows > .mcx-recording {
+  flex: none;
+}
+.mcx-body-rows .mcx-recording-track {
+  flex: none;
+  min-height: clamp(93px, 10vh, 144px);
+}
+/* On the page of one thing the words start under its title. */
+.mc-detail .mcx-recording {
+  --recording-start: var(--page-pad);
+  flex: none;
+  font-size: 13px;
+}
+.mc-detail .mcx-recording-track {
+  flex: none;
+  min-height: 93px;
+}
+
 /* With less room the names keep only their number: what changed most is in the words. */
 @container mc-page (max-width: 759.98px) {
   .mcx-recording-axis,

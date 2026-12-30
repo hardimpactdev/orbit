@@ -152,6 +152,31 @@
   top: 0;
   background: var(--side);
 }
+/* Under rows the list's bar stays on top while the list scrolls, and its table's headings under it. */
+.mcx .mcx-body-rows {
+  --mcx-list-bar: calc(var(--page-bar-height) - 1px);
+  gap: 0;
+  padding-block: 0 var(--control-inset);
+  scroll-padding-top: calc(var(--mcx-list-bar) + var(--mcx-head));
+}
+.mcx-list-bar {
+  position: sticky;
+  z-index: 4;
+  top: 0;
+  background: var(--side);
+}
+.mcx .mcx-body-rows > .mcx-table[data-roomy] th {
+  top: var(--mcx-list-bar);
+  z-index: 3;
+}
+.mcx-list-bar .panel-bar-field {
+  min-width: 120px;
+}
+@container mc-page (max-width: 559.98px) {
+  .mcx-list-bar .panel-bar-filter > span:not(.icon) {
+    display: none;
+  }
+}
 /* Its text does not count towards the column's width, so it cannot push the others out. */
 .mcx .mcx-table td[data-flex] {
   max-width: 0;
@@ -199,7 +224,7 @@
 .mcx-table tr[data-opens] {
   cursor: pointer;
 }
-.mcx .mcx-table tr[data-opens]:hover td {
+.mcx .mcx-table tr:is([data-opens]:hover, [data-marked]) td {
   background: var(--hover);
 }
 .mcx .mcx-table tr[aria-selected] td {

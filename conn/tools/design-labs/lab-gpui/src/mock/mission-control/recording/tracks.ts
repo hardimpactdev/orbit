@@ -32,6 +32,8 @@ export interface Part {
   readonly key: string;
   readonly name: string;
   readonly values: Values;
+  /** It is drawn only while it is pointed at. */
+  readonly quiet?: boolean;
 }
 export interface Words {
   readonly text: string;
@@ -51,11 +53,12 @@ export interface Second {
 export interface Track {
   readonly id: string;
   readonly label: string;
-  readonly to: Place;
+  /** Without it the row stands on the page it would lead to. */
+  readonly to?: Place | undefined;
   /** The name of the page that `to` leads to. */
   readonly page: string;
   readonly value: (at?: number) => string;
-  /** The machine that the number is of, beside it. */
+  /** The machine that the number is of, beside it, or what it is a part of. */
   readonly whose?: (at?: number) => string | undefined;
   readonly second?: Second;
   readonly change?: { readonly change: string; readonly tone: string };
@@ -82,7 +85,7 @@ const of = (measure: Measure, at?: number) => (at === undefined ? measure.total 
 const say = (value: number | undefined, words: (value: number) => string) => (value === undefined ? "–" : words(value));
 
 /** The first ones by name, and the others as one. The one that is `pointed` at elsewhere takes the others' place. */
-function listed<Item extends Measure>(
+export function listed<Item extends Measure>(
   items: readonly Item[],
   lines: number,
   pointed: string | undefined,
@@ -98,7 +101,7 @@ function listed<Item extends Measure>(
 }
 
 const LINES = 3;
-const MORE_LINES = 4;
+export const MORE_LINES = 4;
 /** Vulnerabilities by name, over the line with the others. */
 const NAMED = 3;
 const UPDATE_PAGES = { machines: "nodes", tools: "nodes", projects: "projects", instances: "instances" } as const;
@@ -188,15 +191,17 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
   /** The most serious first. Where none is left, those that were fixed last. */
   const known = open.total === undefined ? [] : safety.vulnerabilities.filter((item) => isOpen(item, latest)).sort(bySeriousness(latest));
   const worst = known.length ? known : safety.vulnerabilities.filter((item) => standingOf(item, latest) === "fixed").sort((a, b) => a.gone! - b.gone!).slice(0, NAMED);
+  /** One more has the others' line to itself. */
+  const names = worst.slice(0, worst.length === NAMED + 1 ? NAMED + 1 : NAMED);
   function advisories(at?: number): readonly Entry[] {
     const back = at === undefined ? latest : instants[at]!;
     const said = (item: Vulnerability) => (back < latest ? undefined : standingOf(item, back));
     // The others are those of the same moment, which may be gone by now
-    const named = new Set(worst.slice(0, NAMED));
+    const named = new Set(names);
     const rest = safety.vulnerabilities.filter((item) => isOpen(item, back) && !named.has(item));
     const forYou = rest.filter((item) => said(item) === "needs you").length;
     return [
-      ...worst.slice(0, NAMED).map(
+      ...names.map(
         (item): Entry => ({
           key: `advisory:${item.id}`,
           name: shortName(item),
@@ -332,10 +337,10 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
       form: "level",
       values: open.values,
       bad: urgent.values,
-      parts: worst.slice(0, NAMED).map((item) => ({ key: `advisory:${item.id}`, name: shortName(item), values: instants.map((back) => (isOpen(item, back) ? 1 : undefined)) })),
+      parts: names.map((item) => ({ key: `advisory:${item.id}`, name: shortName(item), values: instants.map((back) => (isOpen(item, back) ? 1 : undefined)) })),
       peak: count,
       entries: (at) => advisories(at),
-      summary: `${plural(open.total ?? 0, "known vulnerability", "known vulnerabilities")}, ${count(urgent.total ?? 0)} of them for you: ${worst.slice(0, NAMED).map((item) => `${shortName(item)} in ${whereOf(item)}, ${standingOf(item, latest)}`).join("; ")}.`,
+      summary: `${plural(open.total ?? 0, "known vulnerability", "known vulnerabilities")}, ${count(urgent.total ?? 0)} of them for you: ${names.map((item) => `${shortName(item)} in ${whereOf(item)}, ${standingOf(item, latest)}`).join("; ")}.`,
     },
     {
       id: "updates",

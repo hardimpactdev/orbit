@@ -20,7 +20,7 @@ const NEAR = 10;
 /** The line of a full-scale chart that is nearest to a height in its cell. */
 export function lineAt({ parts, top = 1 }: Track, at: number, height: number, cell: number) {
   const ground = cell - INSET;
-  const near = parts.flatMap(({ key, values }) => {
+  const near = parts.filter(({ quiet }) => !quiet).flatMap(({ key, values }) => {
     const value = values[at];
     return value === undefined ? [] : [{ key, away: Math.abs(ground - (value / top) * (ground - INSET) - height) }];
   });
@@ -92,6 +92,7 @@ export function Chart({
   const slot = (width - 2 * INSET) / buckets;
   const thick = Math.max(1, Math.min(24, slot - GAP));
   const part = parts.find(({ key }) => key === pointed);
+  const drawn = parts.filter((item) => !item.quiet || item === part);
   const peakAt = values.lastIndexOf(highest);
   const side = x(peakAt) < 24 ? "start" : x(peakAt) > width - 24 ? "end" : undefined;
 
@@ -143,7 +144,7 @@ export function Chart({
   return (
     <div className="mcx-recording-chart" ref={box} role="img" aria-label={`${track.label}. ${track.summary}`} data-form={form}>
       {width > 0 && !still && (
-        <svg width={width} height={height} aria-hidden="true" data-part={part ? true : undefined} data-many={parts.length > MANY || undefined}>
+        <svg width={width} height={height} aria-hidden="true" data-part={part ? true : undefined} data-many={drawn.length > MANY || undefined}>
           <defs>
             <linearGradient id={fill} x1="0" y1={head} x2="0" y2={ground} gradientUnits="userSpaceOnUse">
               <stop stopColor="var(--chart)" stopOpacity={form === "level" ? 0.22 : 0.3} />
@@ -169,7 +170,7 @@ export function Chart({
             </>
           )}
           {form === "lines" &&
-            [...parts].reverse().map((item, index, all) => (
+            [...drawn].reverse().map((item, index, all) => (
               <g key={item.key} className="mcx-recording-line" data-hue={hues[item.key]} data-first={index === all.length - 1 || undefined} data-own={item.key === pointed || undefined}>
                 {draw(item.values, item.key)}
               </g>
@@ -177,10 +178,10 @@ export function Chart({
           {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-recording-dot" data-alone data-hue={hues[parts[0]!.key]} />}
           {at !== undefined &&
             form !== "columns" &&
-            (form === "level" ? [{ key: "all", values }] : parts).map((item) => {
+            (form === "level" ? [{ key: "all", values }] : drawn).map((item) => {
               const value = item.values[at];
               // Among many machines only those that can be told apart have a dot
-              const plain = parts.length > MANY && !hues[item.key] && item.key !== pointed;
+              const plain = drawn.length > MANY && !hues[item.key] && item.key !== pointed;
               return value === undefined || plain ? null : (
                 <circle key={item.key} cx={x(at)} cy={y(value)} r="3.5" className="mcx-recording-dot" data-hue={hues[item.key]} data-own={item.key === pointed || undefined} />
               );

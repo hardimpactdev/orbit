@@ -2,6 +2,7 @@
 // firewall rules from `../firewall/fixture`. Addresses are from the ranges for documentation.
 import { NODES, type StateName } from "../shared";
 import { store, type LiveMatch } from "../firewall/fixture";
+import type { History, Scene } from "../recording/history";
 
 export interface Metrics {
   /** The load of each core, from 0 to 1. */
@@ -12,6 +13,11 @@ export interface Metrics {
   readonly swap: readonly [number, number];
   readonly uptime: string;
 }
+
+/** From which share of its processor or memory a node is amber, and red. */
+export const FULL = { warn: 0.8, bad: 0.9 } as const;
+/** The same of its disk, which is amber too where it is full before long. */
+export const DISK_FULL = { warn: 0.9, bad: 0.95 } as const;
 
 /** One thing Doctor compares: what Orbit expects with what the node reports. */
 export interface Check {
@@ -155,6 +161,65 @@ export const NODE_RECORDS = store<readonly NodeRecord[]>([
   },
 ]);
 
+/** Eleven more, for a fleet of fifteen: its disk, the share of it that is used, its memory and what runs on it. */
+const MORE = [
+  ["node-5", "linux", ["app-prod"], 900, 0.38, 64, 0.17],
+  ["node-6", "macos", ["app-dev"], 500, 0.52, 16, 0.08],
+  ["node-7", "linux", ["app-prod", "database"], 994, 0.71, 128, 0.31],
+  ["node-8", "linux", ["runner"], 1900, 0.44, 64, 0.22],
+  ["node-9", "linux", ["app-dev"], 240, 0.3, 16, 0.05],
+  ["node-10", "macos", ["app-dev", "runner"], 480, 0.66, 24, 0.19],
+  ["node-11", "macos", ["runner"], 994, 0.57, 32, 0.14],
+  ["node-12", "linux", ["app-prod"], 1900, 0.49, 128, 0.24],
+  ["node-13", "linux", ["hub"], 120, 0.75, 8, 0.04],
+  ["node-14", "linux", ["app-dev", "runner"], 3800, 0.35, 256, 0.18],
+  ["node-15", "macos", ["app-dev"], 960, 0.27, 32, 0.09],
+] as const;
+export const MORE_NODES: readonly NodeRecord[] = MORE.map(([id, platform, roles, size, used, memory, load], index) => ({
+  id,
+  name: id,
+  platform,
+  roles,
+  connection: "Online",
+  health: "Healthy",
+  heartbeat: `${2 + (index % 4)}s ago`,
+  report: `${18 + index * 3}s ago`,
+  architecture: platform === "macos" ? "arm64" : "x86_64",
+  version: "1.42.0",
+  tld: roles.some((role) => role === "app-prod") ? "example.com" : "example.test",
+  wireguard: `192.0.2.${15 + index}`,
+  ssh: `orbit@192.0.2.${15 + index}:22`,
+  tracked: true,
+  metrics: {
+    cores: Array.from({ length: 8 }, (_, core) => Math.min(1, load * (0.6 + ((core * 5 + index) % 8) / 8.75))),
+    memory: [memory * (0.34 + ((index * 7) % 11) / 32), memory],
+    disk: [size * used, size],
+    swap: [0, 8],
+    uptime: `${4 + ((index * 17) % 60)}d ${(index * 5) % 24}h`,
+  },
+  checks: [...ok("role", ...roles), ...ok("tool", "agent/orbit-agent")],
+}));
+
+/** The nodes as the state of the fleet has them. What they do now is where their lines in the recording end. */
+export function nodesIn(nodes: readonly NodeRecord[], { calm = false, fresh = false, large = false }: Scene, { machines, safety: { restarts } }: Pick<History, "machines" | "safety">): readonly NodeRecord[] {
+  const shown = fresh ? nodes.slice(0, 1) : large ? [...nodes, ...MORE_NODES] : nodes;
+  return shown.map((node): NodeRecord => {
+    const { reboot: _, ...plain } = calm ? inState(node, "healthy") : node;
+    const now = machines.find(({ id }) => id === node.id)?.now;
+    return {
+      ...plain,
+      ...(restarts.includes(node.id) && { reboot: true }),
+      ...(now && plain.metrics && { metrics: { ...measuredAt(plain.metrics, now), ...(fresh && { uptime: "1h 4m" }) } }),
+    };
+  });
+}
+
+/** Its cores keep their differences, and are together as busy as it is. */
+function measuredAt({ cores, memory: [, size], ...metrics }: Metrics, now: { readonly cpu: number; readonly memory: number }): Metrics {
+  const more = now.cpu - cores.reduce((sum, core) => sum + core, 0) / cores.length;
+  return { ...metrics, cores: cores.map((core) => Math.min(1, Math.max(0.01, core + more))), memory: [now.memory * size, size] };
+}
+
 /** The states of a node that the fleet has no example of. The inspector puts the open node in them. */
 export const NODE_STATES = [
   "as it is",
@@ -170,6 +235,9 @@ export const NODE_STATES = [
 
 const unverified = (checks: readonly Check[]) =>
   checks.map((check): Check => ({ ...check, status: "unverifiable", message: "No current observation" }));
+
+/** Nothing measures a node that does not answer. */
+const unmeasured = ({ metrics: _, ...node }: NodeRecord): NodeRecord => node;
 
 export function inState(node: NodeRecord, state: string): NodeRecord {
   if (state === "as it is") return node;
@@ -198,7 +266,7 @@ export function inState(node: NodeRecord, state: string): NodeRecord {
       };
     case "not seen":
       return {
-        ...online,
+        ...unmeasured(online),
         connection: "Not seen",
         health: "Unverified",
         reason: "The Hub has never received a heartbeat from this agent.",
@@ -208,7 +276,7 @@ export function inState(node: NodeRecord, state: string): NodeRecord {
       };
     case "offline":
       return {
-        ...online,
+        ...unmeasured(online),
         connection: "Offline",
         health: "Offline",
         reason: "The Hub has no current heartbeat from this agent.",

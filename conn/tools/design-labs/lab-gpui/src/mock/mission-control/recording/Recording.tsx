@@ -1,7 +1,7 @@
 // One recording of the fleet: a row for each thing Orbit measures, all on one time. A row says what it came to, draws
 // when that was, and names what was behind it. Pointing at a moment draws one line through all of them, and every
 // number becomes that moment's. Pointing at a name draws its part in every row that has it.
-import { useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { Change, StatisticText } from "../../Statistic";
 import { Status, type PageProps, type Place } from "../shared";
 import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
@@ -133,6 +133,9 @@ export function Recording({
   open,
   waiting,
   notes = {},
+  marked,
+  onPoint,
+  lineTo,
 }: {
   history: History;
   tracks: readonly Track[];
@@ -141,20 +144,31 @@ export function Recording({
   waiting?: boolean;
   /** What stands in a row in place of its chart: why it has none. */
   notes?: Readonly<Record<string, ReactNode>>;
+  /** The key of a name that is pointed at elsewhere on the page, and what is pointed at here. */
+  marked?: string | undefined;
+  onPoint?: (key: string | undefined) => void;
+  /** Where a line leads that is pointed at, on the page of what it stands for. */
+  lineTo?: (key: string) => Place;
 }) {
   const [axis, { width }] = useSize<HTMLDivElement>();
   const [moment, setAt] = useState<number>();
   /** The name that is pointed at, and the machine whose line is. */
   const [named, setNamed] = useState<string>();
   const [line, setLine] = useState<string>();
-  const pointed = named ?? line;
+  const pointed = named ?? line ?? marked;
+  // Tells the page what is pointed at. A name and a line are left and entered in one move, so neither can tell alone
+  useEffect(() => onPoint?.(named ?? line), [named, line]);
   const buckets = history.starts.length;
   const at = moment === undefined || waiting ? undefined : Math.min(moment, buckets - 1);
   const measured = buckets - history.from;
   /** The machines that lead a row have a colour, the same one in all rows. There are two, and a third is the text's. */
-  const leaders = new Set(tracks.filter(({ form }) => form === "lines").flatMap(({ parts }) => (parts[0] ? [parts[0].key] : [])));
+  const lines = tracks.filter(({ form }) => form === "lines");
+  /** On the page of one machine the names are of what runs on it, and its line needs no colour. */
+  const inside = lines.flatMap(({ parts }) => parts).some(({ quiet }) => quiet);
+  const leaders = new Set(inside ? [] : lines.flatMap(({ parts }) => (parts[0] ? [parts[0].key] : [])));
   const hues = Object.fromEntries([...leaders].sort().map((key, index) => [key, index + 1]));
-  const machines = tracks.find(({ form }) => form === "lines")?.parts ?? [];
+  /** What the keys go through. */
+  const machines = (lines[0]?.parts ?? []).filter(({ quiet }) => !inside || quiet);
 
   function follow(event: PointerEvent<HTMLDivElement>) {
     const cell = (event.target as Element).closest<HTMLElement>("[data-time]");
@@ -219,14 +233,14 @@ export function Recording({
       }}
     >
       <div className="mcx-recording-axis" data-moment={at !== undefined || undefined}>
-        <small>{!history.from && `Against the ${PERIODS[history.period].span} before`}</small>
+        <small>{!history.from && tracks.some(({ change }) => change) && `Against the ${PERIODS[history.period].span} before`}</small>
         <div
           ref={axis}
           data-time
           role="slider"
           tabIndex={waiting ? undefined : 0}
           aria-label="Moment"
-          aria-description="Left and right go through time, up and down through the machines"
+          aria-description={`Left and right go through time${machines.length ? `, up and down through ${inside ? "what runs on it" : "the machines"}` : ""}`}
           aria-orientation="horizontal"
           aria-valuemin={0}
           aria-valuemax={Math.max(0, measured - 1)}
@@ -249,27 +263,43 @@ export function Recording({
       {tracks.map((track) => {
         const note = notes[track.id];
         const quiet = waiting || note !== undefined;
+        const chart = <Chart track={track} at={at} pointed={pointed} hues={hues} {...(waiting && { still: true })} />;
+        const target = (line && track.form === "lines" && lineTo?.(line)) || track.to;
+        const what = (
+          <>
+            <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
+              {!quiet && at === undefined && track.change && <Change {...track.change} />}
+              {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
+              {!quiet && track.whose && <span>{track.whose(at)}</span>}
+            </StatisticText>
+            {!quiet && <WordsUnder words={track.words(at)} />}
+          </>
+        );
         return (
           <section key={track.id} className="mcx-recording-track" aria-label={track.label} data-form={track.form} data-track={track.id}>
-            <a className="statistic-cell mcx-recording-what" {...linkTo(track.to, open)}>
-              <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
-                {!quiet && at === undefined && track.change && <Change {...track.change} />}
-                {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
-                {!quiet && track.whose && <span>{track.whose(at)}</span>}
-              </StatisticText>
-              {!quiet && <WordsUnder words={track.words(at)} />}
-              <span className="mcx-sr">Opens {track.page}</span>
-            </a>
+            {track.to ? (
+              <a className="statistic-cell mcx-recording-what" {...linkTo(track.to, open)}>
+                {what}
+                <span className="mcx-sr">Opens {track.page}</span>
+              </a>
+            ) : (
+              <div className="mcx-recording-what">{what}</div>
+            )}
             {note !== undefined && !waiting ? (
               <div className="mcx-recording-when mcx-recording-missing" data-time>
                 {times}
                 {note}
               </div>
-            ) : (
-              <a className="mcx-recording-when" data-time={track.id} tabIndex={-1} draggable={false} {...linkTo(track.to, open)}>
+            ) : target ? (
+              <a className="mcx-recording-when" data-time={track.id} tabIndex={-1} draggable={false} {...linkTo(target, open)}>
                 {times}
-                <Chart track={track} at={at} pointed={pointed} hues={hues} {...(waiting && { still: true })} />
+                {chart}
               </a>
+            ) : (
+              <div className="mcx-recording-when" data-time={track.id}>
+                {times}
+                {chart}
+              </div>
             )}
             <Names entries={quiet ? [] : track.entries(at, pointed)} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />
           </section>
