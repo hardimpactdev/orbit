@@ -5,7 +5,8 @@ import { useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type 
 import { Change, StatisticText } from "../../Statistic";
 import { Status, type PageProps, type Place } from "../shared";
 import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
-import { PERIODS, type History } from "./history";
+import { PERIODS } from "./clock";
+import type { History } from "./history";
 import { momentOf, spokenOf, type Entry, type Track, type Words } from "./tracks";
 import { clock, count as number, monthDay, percent, shortDay, weekday } from "./words";
 

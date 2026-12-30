@@ -2,7 +2,8 @@
 // projects, kinds, models or machines were behind it. `at` is a moment, a bucket of the period; without one a row
 // speaks of the whole period.
 import type { Place } from "../shared";
-import { PERIODS, startOf, type History, type Measure } from "./history";
+import { PERIODS, startOf } from "./clock";
+import type { History, Measure } from "./history";
 import { fillingOf, NOW } from "./outlook";
 import { changed, count, longDay, percent, plural, seconds, start, tokens, toneOf, when } from "./words";
 

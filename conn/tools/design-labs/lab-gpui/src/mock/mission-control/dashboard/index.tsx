@@ -23,7 +23,8 @@ import {
 } from "../shared";
 import { Ahead } from "./Ahead";
 import { HUB, urgency, useIssues, type Issue, type Issues, type State } from "./fixture";
-import { historyOf, PERIODS, type History, type Period, type Scene } from "./history";
+import { PERIODS, type Period } from "./clock";
+import { historyOf, type History, type Scene } from "./history";
 import { fillingOf, NOW, outlooks, unmeasured, worstLimit, type Outlook } from "./outlook";
 import { linkTo, Recording } from "./Recording";
 import { tracksOf } from "./tracks";
