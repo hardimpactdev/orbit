@@ -787,8 +787,9 @@ pub mod action {
     /// address `peer_ip` to Instance `instance_id`, or to the host app, the device relay, every Instance and the node's
     /// Terminal when `instance_id` is absent, and refuses that peer's new connections there for
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. `scope` ([`crate::remote_control::DropPeerScope`]) limits it to
-    /// some of these; absent means all. A Mac agent that predates `scope` ignores it, and has no Terminal. Conn Server
-    /// routes and other peers are untouched. Answers `{"dropped"}`, the number of VM route connections closed.
+    /// some of these; absent means all. A VM has no Terminal, so an `instance_id` with the scope `terminal` is refused. A
+    /// Mac agent that predates `scope` ignores it, and has no Terminal. Conn Server routes and other peers are untouched.
+    /// Answers `{"dropped"}`, the number of VM route connections closed.
     ///
     /// A Linux node serves only the Terminal and refuses an `instance_id`. The scope `host` drops nothing there, and
     /// `dropped` counts no Terminal stream, so it is always 0.
@@ -801,9 +802,10 @@ pub mod action {
     /// Params [`crate::remote_control::RemoteControlTerminalOrder`] `{"enabled", "login_user"?, "listen_ip"?,
     /// "allowed_peers"}`. Turns the node's Remote Control Terminal on or off, and reports the order's digest as
     /// [`crate::state::NodeState::remote_control_terminal_digest`]. Only for an agent that reports
-    /// [`super::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY`]. A Linux node answers `{"status", "digest", "state"}`, with
-    /// its whole [`crate::state::NodeState`]; a Terminal that cannot serve is a status, not a failure. The
-    /// order in force again keeps a Rex that answers, with its sessions, and starts one that ended.
+    /// [`super::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY`]. Answers `{"status", "digest", "state"}`, with the node's
+    /// [`crate::state::NodeState`]: a Linux node's whole, a Mac's without what takes a scan. A Terminal that cannot serve
+    /// is a status, not a failure. The order in force again keeps a Rex that answers, with its sessions, and starts one
+    /// that ended.
     pub const REMOTE_CONTROL_TERMINAL_CONVERGE: &str = "remote_control_terminal.converge";
     /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
     /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports

@@ -420,7 +420,7 @@ async fn connect_nats(
         let refresh = std::sync::Arc::clone(&refresh);
         move |event| {
             // First: whoever hears of the new connection finds the Terminal closed and without a digest.
-            orbit_agent::remote_control_terminal::linux::on_bus_event(&terminal, &event);
+            orbit_agent::remote_control_terminal::on_bus_event(&terminal, &event);
             let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
             async move {
                 orbit_ai_forwarder::track_connection(&connection, &event);

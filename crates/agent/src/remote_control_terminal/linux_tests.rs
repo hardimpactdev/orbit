@@ -13,11 +13,17 @@ use orbit_proto::{
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     sync::Notify,
+    time::{Instant, sleep},
 };
 
-use super::super::{Report, listen, tests::within};
+use super::super::{
+    Report, converge,
+    host::{PROBE_LIMIT, PROBE_RETRY},
+    listen, on_bus_event,
+    tests::{Peers, within},
+};
 use super::*;
 
 #[path = "machine_tests.rs"]
@@ -57,6 +63,7 @@ fn rex(machine: &Machine) -> LinuxRex {
 struct Agent {
     relay: Relay<LinuxRex>,
     port: Arc<AtomicU16>,
+    peers: Peers,
     report_wanted: Arc<Notify>,
 }
 
@@ -74,9 +81,15 @@ impl Agent {
                 Ok(listener)
             }),
         );
+        let peers = Peers::default();
+        let relay = relay.naming_peers({
+            let peers = peers.clone();
+            move |from| peers.peer_of(from)
+        });
         Self {
             relay,
             port,
+            peers,
             report_wanted,
         }
     }
@@ -90,8 +103,7 @@ impl Agent {
     }
 
     async fn try_dial(&self, peer: Ipv4Addr) -> io::Result<TcpStream> {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind((peer, 0).into()).unwrap();
+        let socket = self.peers.socket(peer)?;
         let to = (Ipv4Addr::LOCALHOST, self.port.load(Ordering::SeqCst));
         socket.connect(to.into()).await
     }

@@ -1,8 +1,12 @@
 //! The relay against real sockets: loopback TCP in front, a Unix echo server as Rex behind. The clock is paused where a
 //! test needs the refusal window. A paused clock would skip straight to a timeout around a socket, so [`within`] bounds
 //! those waits by the wall clock: a broken relay fails its test instead of hanging it.
+//!
+//! On Linux each peer dials from an address of its own in 127.0.0.0/8. A Mac's loopback has 127.0.0.1 alone, so there
+//! [`Peers`] says which peer a port speaks for.
 
 use std::{
+    collections::HashMap,
     os::unix::fs::PermissionsExt as _,
     sync::{
         atomic::{AtomicU16, Ordering},
@@ -53,6 +57,30 @@ struct Script {
     echo: Option<JoinSet<()>>,
 }
 
+/// The peers that dial from one shared address, by their ports.
+#[derive(Clone, Default)]
+pub(super) struct Peers(Arc<Mutex<HashMap<u16, Ipv4Addr>>>);
+
+impl Peers {
+    /// A socket that dials as `peer`.
+    pub(super) fn socket(&self, peer: Ipv4Addr) -> io::Result<TcpSocket> {
+        let socket = TcpSocket::new_v4()?;
+        if cfg!(target_os = "macos") {
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+            let port = socket.local_addr()?.port();
+            self.0.lock().unwrap().insert(port, peer);
+        } else {
+            socket.bind((peer, 0).into())?;
+        }
+        Ok(socket)
+    }
+
+    pub(super) fn peer_of(&self, from: SocketAddrV4) -> Ipv4Addr {
+        let named = self.0.lock().unwrap();
+        named.get(&from.port()).copied().unwrap_or(*from.ip())
+    }
+}
+
 struct FakeRex {
     script: Arc<Mutex<Script>>,
     /// Each start takes one permit, and says that it waits.
@@ -89,6 +117,10 @@ impl RexService for FakeRex {
         }
         UnixStream::connect(&self.socket).await?;
         Ok(self.socket.clone())
+    }
+
+    async fn is_healthy(&self) -> bool {
+        self.script.lock().unwrap().echo.is_some()
     }
 
     async fn stop(&self) -> io::Result<()> {
@@ -130,6 +162,7 @@ struct Fixture {
     report_wanted: Arc<Notify>,
     /// The loopback port, taken at the first listen and kept.
     port: Arc<AtomicU16>,
+    peers: Peers,
     _dir: TempDir,
 }
 
@@ -164,13 +197,20 @@ impl Fixture {
                 Ok(listener)
             })
         };
+        let peers = Peers::default();
+        let relay = Relay::with_bind(rex, Arc::clone(&report_wanted), bind);
+        let relay = relay.naming_peers({
+            let peers = peers.clone();
+            move |from| peers.peer_of(from)
+        });
         Self {
-            relay: Arc::new(Relay::with_bind(rex, Arc::clone(&report_wanted), bind)),
+            relay: Arc::new(relay),
             script,
             starts,
             starting: started,
             report_wanted,
             port,
+            peers,
             _dir: dir,
         }
     }
@@ -198,8 +238,7 @@ impl Fixture {
     }
 
     async fn dial(&self, peer: Ipv4Addr) -> io::Result<TcpStream> {
-        let socket = TcpSocket::new_v4()?;
-        socket.bind((peer, 0).into())?;
+        let socket = self.peers.socket(peer)?;
         let port = self.port.load(Ordering::SeqCst);
         assert_ne!(port, 0, "nothing ever listened");
         socket.connect((Ipv4Addr::LOCALHOST, port).into()).await
@@ -213,7 +252,11 @@ impl Fixture {
     }
 
     async fn assert_refused(&self, peer: Ipv4Addr) {
-        assert_closed(self.dial(peer).await.unwrap()).await;
+        match self.dial(peer).await {
+            Ok(stream) => assert_closed(stream).await,
+            // A Mac tells the dial already that the relay closed the connection.
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::ConnectionReset),
+        }
     }
 
     async fn assert_no_listener(&self) {
@@ -473,11 +516,17 @@ async fn admission_drop_racing_a_connect_never_leaves_a_stream_open() {
                 }
                 relay.drop_peer(peer, DropPeerScope::Terminal);
             });
-            let mut stream = racing.dial(peer).await.unwrap();
-            let _ = stream.write_all(b"x").await;
-            dropping.await.unwrap();
-            // Whatever was echoed before the drop, the stream ends.
-            let _ = within(stream.read_to_end(&mut Vec::new())).await;
+            let dialed = racing.dial(peer).await;
+            if let Ok(mut stream) = dialed {
+                let _ = stream.write_all(b"x").await;
+                dropping.await.unwrap();
+                // Whatever was echoed before the drop, the stream ends.
+                let _ = within(stream.read_to_end(&mut Vec::new())).await;
+            } else {
+                // As in [`Fixture::assert_refused`].
+                assert_eq!(dialed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+                dropping.await.unwrap();
+            }
         });
     }
     while let Some(raced) = races.join_next().await {

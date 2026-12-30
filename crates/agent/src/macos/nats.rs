@@ -29,6 +29,7 @@ use super::app_permissions::AppPermissions;
 use super::app_sign;
 use super::ios_delivery;
 use super::lan_peers;
+use super::remote_control_terminal;
 use super::scaleset;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
@@ -63,6 +64,8 @@ pub struct MacContext {
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
     pub(crate) remote_control: Arc<super::host_remote_control::Supervisor>,
+    /// The Remote Control Terminal. The bus connection's events reach it before anything else.
+    pub(super) terminal: Arc<super::remote_control_terminal::Terminal>,
     /// The simulator and emulator tools in the console user's session.
     pub(crate) devices: Arc<super::devices::Supervisor>,
     /// The clones' state links: whether each VM runs, its address and its Remote Control status.
@@ -91,15 +94,16 @@ impl MacContext {
 }
 
 impl MacContext {
-    /// What this Mac's policy files allow, and the device order. An agent not yet at its fixed path installs no Tools, so
-    /// it takes no device order either.
+    /// What this Mac's policy files allow, and the orders for the devices and the Terminal. An agent not yet at its fixed
+    /// path is about to be replaced: it installs no Tools and takes neither order.
     fn local_capabilities(&self) -> super::policy_config::LocalNodeCapabilities {
         let mut local =
             super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
         if !self.awaiting_fixed_path {
-            local
-                .capabilities
-                .push(orbit_proto::DEVICES_CONVERGE_CAPABILITY.to_owned());
+            local.capabilities.extend([
+                orbit_proto::DEVICES_CONVERGE_CAPABILITY.to_owned(),
+                orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
+            ]);
         }
         local
     }
@@ -150,6 +154,7 @@ impl MacContext {
             || (Vec::new(), Vec::new(), None),
             |templates| (templates.names, templates.running, Some(templates.verified)),
         );
+        let terminal = self.terminal.report();
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -185,8 +190,8 @@ impl MacContext {
             vm_observations: self.links.observations(),
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
-            remote_control_terminal: None,
-            remote_control_terminal_digest: None,
+            remote_control_terminal: terminal.status,
+            remote_control_terminal_digest: terminal.digest,
             vm_templates,
             running_vm_templates,
             vm_template_clis,
@@ -234,6 +239,9 @@ impl MacContext {
         report.role_settings = self.remote_control.digest();
         report.devices = self.devices.platforms();
         report.device_settings = self.devices.digest();
+        let terminal = self.terminal.report();
+        report.remote_control_terminal = terminal.status;
+        report.remote_control_terminal_digest = terminal.digest;
         report.lan_addresses = lan_peers::current_lan_addresses();
         report.wireguard = self.wireguard.observe();
         if !self.awaiting_fixed_path
@@ -283,6 +291,7 @@ impl MacContext {
             tools.insert(agent_install::ORBIT_MANAGER.into(), agent_entry);
         }
         let local_caps = self.local_capabilities();
+        let terminal = self.terminal.report();
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -318,8 +327,8 @@ impl MacContext {
             vm_observations: self.links.observations(),
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
-            remote_control_terminal: None,
-            remote_control_terminal_digest: None,
+            remote_control_terminal: terminal.status,
+            remote_control_terminal_digest: terminal.digest,
             vm_templates: Vec::new(),
             running_vm_templates: Vec::new(),
             // Not read yet, which must not look like a Mac that holds no template.
@@ -1130,9 +1139,20 @@ fn dispatch_order_with(
                 Err(err) => ActionResult::failure(run_id, err),
             }
         }
-        // The device tools restart by themselves, so a Mac leaves only once both stopped. After a failure this agent
-        // stays and supervises them until the Hub asks again.
-        action::NODE_REMOVE => match ctx.devices.retire() {
+        action::REMOTE_CONTROL_TERMINAL_CONVERGE => {
+            match remote_control_terminal::converge(ctx, params) {
+                Ok(output) => ActionResult::success(run_id, output),
+                Err(err) => ActionResult::failure(run_id, err),
+            }
+        }
+        // Rex and the device tools restart by themselves, so a Mac leaves only once all of them stopped. After a failure
+        // this agent stays and supervises them until the Hub asks again. The Terminal goes first: the Hub sees that its
+        // order is gone and sends it again to a Mac that stays.
+        action::NODE_REMOVE => match remote_control_terminal::retire(ctx).and_then(|()| {
+            ctx.devices
+                .retire()
+                .map_err(|error| device_setup_failure(&error))
+        }) {
             Ok(()) => ActionResult::success(
                 run_id,
                 json!({
@@ -1141,7 +1161,7 @@ fn dispatch_order_with(
                     "stopping": true,
                 }),
             ),
-            Err(error) => ActionResult::failure(run_id, device_setup_failure(&error)),
+            Err(error) => ActionResult::failure(run_id, error),
         },
         action::NODE_WIREGUARD_LAN_PEERS => {
             match serde_json::from_value::<orbit_proto::lan_route::WireGuardLanPeers>(
@@ -1239,14 +1259,10 @@ fn dispatch_order_with(
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
-        action::REMOTE_CONTROL_DROP_PEER => {
-            match vmpal::drop_peer_with_host(&ctx.routes, params, |peer| {
-                ctx.remote_control.drop_peer(peer)
-            }) {
-                Ok(output) => ActionResult::success(run_id, output),
-                Err(err) => ActionResult::failure(run_id, err),
-            }
-        }
+        action::REMOTE_CONTROL_DROP_PEER => match remote_control_terminal::drop_peer(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, err),
+        },
         action::INSTANCE_TASK_VERIFY => {
             vmpal_result(run_id, ctx, kind, params, |uid, _, params| {
                 vmpal::task_verify(uid, params)
@@ -2561,8 +2577,8 @@ pub async fn run_orders(
     consumer.run(&js, &prefix, ACK_WAIT).await
 }
 
-/// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
-/// tunnel, removes the agent's keys, config and journal, and boots out its LaunchDaemon.
+/// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter, Rex and the active
+/// WireGuard tunnel, removes the agent's keys, config and journal, and boots out its LaunchDaemon.
 fn cleanup_and_stop(state_dir: &str) {
     if host::is_root() {
         if let Err(err) = launchd::ProxyJob::new(Path::new(state_dir)).and_then(|job| job.remove())
@@ -2573,6 +2589,9 @@ fn cleanup_and_stop(state_dir: &str) {
     }
     if let Err(err) = metrics::teardown() {
         tracing::warn!(%err, "could not remove the node exporter job");
+    }
+    if let Err(err) = remote_control_terminal::teardown() {
+        tracing::warn!(%err, "could not remove Rex");
     }
     let wg = WireGuardManager::new(state_dir);
     if let Err(err) = wg.disconnect() {
@@ -2594,6 +2613,8 @@ fn cleanup_and_stop(state_dir: &str) {
 
 #[cfg(test)]
 mod annotation_tests;
+#[cfg(test)]
+mod terminal_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -2621,6 +2642,7 @@ pub(super) mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            terminal: remote_control_terminal::tests::unused(),
             devices: crate::macos::devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
@@ -2675,6 +2697,8 @@ pub(super) mod tests {
 
     #[test]
     fn removal_reports_the_active_launchd_job() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
         let context = ctx();
         let reply = dispatch_order(&context, action::NODE_REMOVE, &json!({}));
         assert_eq!(reply.output["label"], context.agent_node().unit);
@@ -3815,6 +3839,7 @@ pub(super) mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            terminal: remote_control_terminal::tests::unused(),
             devices: crate::macos::devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),

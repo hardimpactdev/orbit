@@ -19,6 +19,7 @@ pub(crate) mod policy_config;
 mod providers;
 pub(crate) use providers::template::provider_guest;
 pub(super) mod proxy_job;
+mod remote_control_terminal;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;
 pub mod sync;
@@ -404,6 +405,37 @@ fn install_shutdown_token() -> CancellationToken {
     token
 }
 
+/// Who hears of the bus connection.
+struct BusEvents {
+    terminal: Arc<remote_control_terminal::Terminal>,
+    connected: Arc<AtomicBool>,
+    connection: watch::Sender<(u64, bool)>,
+    sync: Arc<sync::MacSync>,
+    refresh: mpsc::UnboundedSender<RefreshRequest>,
+}
+
+impl BusEvents {
+    fn on(&self, event: &async_nats::Event) {
+        // First: whoever hears of the new connection finds the Terminal closed and without a digest.
+        orbit_agent::remote_control_terminal::on_bus_event(&self.terminal, event);
+        let connected = match event {
+            async_nats::Event::Connected => true,
+            async_nats::Event::Disconnected | async_nats::Event::Closed => false,
+            _ => return,
+        };
+        self.connected.store(connected, Ordering::Relaxed);
+        orbit_agent::conn_relay::set_connected(&self.connection, connected);
+        self.sync.notify_ui();
+        if connected {
+            // The model bridge may have come up while NATS was away.
+            ai_forwarder::wake();
+            let _ = self.refresh.send(RefreshRequest::PolicyAndObserve(
+                host::ScanMode::WithOutdated,
+            ));
+        }
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -705,40 +737,22 @@ async fn serve(
     let seal_public = seal.public();
 
     let (connection_tx, connection) = watch::channel((0_u64, false));
-    let flag = nats_connected.clone();
-    let connection_ev = connection_tx.clone();
-    let sync_ev = Arc::clone(&sync);
-    let refresh_ev = refresh_tx.clone();
+    let terminal = remote_control_terminal::system(wg.clone(), Arc::clone(&network_changed));
+    let bus = Arc::new(BusEvents {
+        terminal: Arc::clone(&terminal),
+        connected: Arc::clone(&nats_connected),
+        connection: connection_tx.clone(),
+        sync: Arc::clone(&sync),
+        refresh: refresh_tx.clone(),
+    });
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let connect = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&node))
         .name(orbit_proto::identity::client(&node))
         .retry_on_initial_connect()
         .event_callback(move |ev| {
-            let f = flag.clone();
-            let s = Arc::clone(&sync_ev);
-            let r = refresh_ev.clone();
-            let c = connection_ev.clone();
-            async move {
-                match ev {
-                    async_nats::Event::Connected => {
-                        f.store(true, Ordering::Relaxed);
-                        orbit_agent::conn_relay::set_connected(&c, true);
-                        s.notify_ui();
-                        // The model bridge may have come up while NATS was away.
-                        ai_forwarder::wake();
-                        let _ = r.send(RefreshRequest::PolicyAndObserve(
-                            host::ScanMode::WithOutdated,
-                        ));
-                    }
-                    async_nats::Event::Disconnected | async_nats::Event::Closed => {
-                        f.store(false, Ordering::Relaxed);
-                        orbit_agent::conn_relay::set_connected(&c, false);
-                        s.notify_ui();
-                    }
-                    _ => {}
-                }
-            }
+            let bus = Arc::clone(&bus);
+            async move { bus.on(&ev) }
         })
         .connect(&nats_url);
     let client = tokio::select! {
@@ -819,6 +833,7 @@ async fn serve(
         links,
         routes: Arc::new(routes),
         remote_control,
+        terminal,
         devices,
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
@@ -1300,6 +1315,8 @@ mod tests {
 
     #[test]
     fn dispatches_macos_orders_and_validates_power_actions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
         let wg = wireguard::WireGuardManager::new("/tmp/orbit-mac-unused");
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = nats::MacContext {
@@ -1313,6 +1330,7 @@ mod tests {
             runtime_version: None,
             awaiting_fixed_path: false,
             remote_control: Default::default(),
+            terminal: remote_control_terminal::tests::unused(),
             devices: devices::Supervisor::unused(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
@@ -1377,6 +1395,69 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// The bus's own events, as the NATS client hands them over, up to the state that is published next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bus_events_close_the_terminal_to_new_peers_until_a_fresh_order() {
+        use async_nats::Event;
+        use orbit_proto::remote_control::RemoteControlTerminalOrder as Order;
+        use orbit_proto::state::NodeRemoteControlTerminalStatus as Status;
+        use remote_control_terminal::tests::{Agent, Mac, NODE};
+
+        let mac = Mac::new();
+        let agent = Agent::on(&mac);
+        let mut ctx = nats::tests::ctx();
+        ctx.terminal = Arc::clone(&agent.terminal);
+        let (refresh, mut refreshes) = mpsc::unbounded_channel();
+        let (connection, _) = watch::channel((0, true));
+        let bus = BusEvents {
+            terminal: Arc::clone(&agent.terminal),
+            connected: Arc::new(AtomicBool::new(true)),
+            connection,
+            sync: Arc::clone(&ctx.sync),
+            refresh,
+        };
+        let [ann, bob] = [8, 9].map(|last| std::net::Ipv4Addr::new(10, 44, 0, last));
+        let apply =
+            |order: Order| orbit_agent::remote_control_terminal::converge(&agent.terminal, order);
+        let both = Order::enabled("orbit", NODE, [ann, bob]);
+        apply(both.clone()).await;
+        let (gone, mut kept) = (agent.session(ann), agent.session(bob));
+        // The last full report, which every network event starts from.
+        let mut cached = ctx.fast_baseline_node_state();
+        assert_eq!(cached.remote_control_terminal, Some(Status::Ready));
+        assert_eq!(cached.remote_control_terminal_digest, Some(both.digest()));
+
+        for lost in [Event::Disconnected, Event::Closed] {
+            bus.on(&lost);
+            assert!(!bus.connected.load(Ordering::Relaxed));
+            assert!(!agent.report_was_wanted());
+            ctx.refresh_network_state(&mut cached);
+            assert_eq!(cached.remote_control_terminal, Some(Status::Ready));
+            assert_eq!(cached.remote_control_terminal_digest, None);
+            agent.assert_refused(bob);
+            kept.assert_open();
+        }
+        bus.on(&Event::Connected);
+        assert!(bus.connected.load(Ordering::Relaxed));
+        assert!(agent.report_was_wanted(), "the Hub must hear of it");
+        assert!(refreshes.try_recv().is_ok());
+        ctx.refresh_network_state(&mut cached);
+        assert_eq!(cached.remote_control_terminal_digest, None);
+        agent.assert_refused(bob);
+        kept.assert_open();
+
+        // Ann's grant went while the Mac was away.
+        let fresh = Order::enabled("orbit", NODE, [bob]);
+        apply(fresh.clone()).await;
+        gone.assert_ended();
+        agent.assert_refused(ann);
+        kept.assert_open();
+        agent.session(bob);
+        assert_eq!(mac.starts(), 1, "Rex kept running");
+        ctx.refresh_network_state(&mut cached);
+        assert_eq!(cached.remote_control_terminal_digest, Some(fresh.digest()));
     }
 
     #[test]

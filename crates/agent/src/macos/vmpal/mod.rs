@@ -50,6 +50,9 @@ use serde_json::Value;
 
 #[cfg(test)]
 pub(crate) use cli::VmpalCommand;
+/// Real VM routes for the tests of a drop, which covers more than VMs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use route::{Key as RouteKey, fake as fake_route};
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink, LaneSink};
