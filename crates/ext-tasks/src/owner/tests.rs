@@ -541,21 +541,173 @@ async fn a_refused_mac_wake_leaves_the_owners_slot_to_a_linux_wake_once_its_node
 async fn a_wake_its_owner_holds_back_reserves_no_node(_app: Application) {
     let fake = fake("asleep").await;
     let (first, second) = two_sleepers(&fake, Platform::Linux).await;
+    store::clear_wake(first).await.unwrap();
     *fake.node_task_slots.lock().unwrap() = Some(1);
     *fake.used_task_slots.lock().unwrap() = 1;
     crate::queue::wake_linux(&fake.host()).await;
     quiet(&fake).await;
     assert_eq!(crate::wake::reserved_nodes().await.unwrap(), ["dev"]);
+    let capacity = tasks::show(second).await.unwrap()["wake_waiting"].clone();
+    assert_eq!(
+        capacity["code"],
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
+    );
     // The owner's other task takes its slot meanwhile.
     run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
-    store::clear_wake(first).await.unwrap();
     *fake.used_task_slots.lock().unwrap() = 0;
-    crate::queue::wake_linux(&fake.host()).await;
+    let before = crate::queue::linux_epoch().await;
+    crate::wake::drain_linux(&fake.host()).await.unwrap();
     quiet(&fake).await;
+    assert!(crate::queue::linux_epoch().await > before);
     assert!(store::wake_requested(second).await.unwrap());
     assert!(!woken(&fake).contains(&92));
     assert_eq!(
         crate::wake::reserved_nodes().await.unwrap(),
         Vec::<String>::new()
     );
+    let wait = tasks::show(second).await.unwrap()["wake_waiting"].clone();
+    assert_eq!(wait["code"], BUSY);
+    assert_eq!(wait["message"], busy(first).message);
+    assert_eq!(wait["since"], capacity["since"]);
+
+    let other = create(json!({})).await;
+    running(other, 93).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 93).await;
+    store::request_wake(other, Utc::now()).await.unwrap();
+    crate::queue::wake_linux(&fake.host()).await;
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), [93]);
+    assert_eq!(tasks::show(second).await.unwrap()["wake_waiting"], wait);
+
+    *fake.power.lock().unwrap() = "asleep";
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    resume_free(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), [93, 92]);
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"],
+        Value::Null
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_mac_wake_reports_its_busy_owner_until_admission(_app: Application) {
+    let fake = fake("asleep").await;
+    let (first, second) = two_sleepers(&fake, Platform::Mac).await;
+    store::clear_wake(first).await.unwrap();
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    crate::wake::drain_mac(&fake.host()).await.unwrap();
+    let wait = tasks::show(second).await.unwrap()["wake_waiting"].clone();
+    assert_eq!(wait["code"], BUSY);
+    assert_eq!(wait["message"], busy(first).message);
+    assert_eq!(crate::wake::reserved_nodes().await.unwrap(), [""; 0]);
+    assert_eq!(woken(&fake), Vec::<i64>::new());
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    resume_free(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), [92]);
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"],
+        Value::Null
+    );
+}
+
+#[laravel::test(app = app)]
+async fn removing_an_owner_resumes_a_mac_wake_waiting_on_owner_busy(_app: Application) {
+    let fake = fake("asleep").await;
+    let (first, second) = two_sleepers(&fake, Platform::Mac).await;
+    store::clear_wake(first).await.unwrap();
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    crate::wake::drain_mac(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+    assert_eq!(woken(&fake), Vec::<i64>::new());
+
+    tasks::update(second, &json!({"owner": null}))
+        .await
+        .unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), [92]);
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"],
+        Value::Null
+    );
+    assert!(!store::wake_requested(second).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn removing_an_owner_resumes_a_linux_wake_waiting_on_owner_busy(_app: Application) {
+    let fake = fake("asleep").await;
+    let (first, second) = two_sleepers(&fake, Platform::Linux).await;
+    store::clear_wake(first).await.unwrap();
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    crate::wake::drain_linux(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+    assert_eq!(woken(&fake), Vec::<i64>::new());
+
+    tasks::update(second, &json!({"owner": null}))
+        .await
+        .unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), [92]);
+    assert_eq!(
+        tasks::show(second).await.unwrap()["wake_waiting"],
+        Value::Null
+    );
+    assert!(!store::wake_requested(second).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn reassigning_a_linux_capacity_waiter_to_a_busy_owner_releases_its_node_reservation(
+    _app: Application,
+) {
+    let fake = fake("asleep").await;
+    let (first, second) = two_sleepers(&fake, Platform::Linux).await;
+    store::clear_wake(first).await.unwrap();
+    tasks::update(second, &json!({"owner": null}))
+        .await
+        .unwrap();
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.used_task_slots.lock().unwrap() = 1;
+    crate::queue::wake_linux(&fake.host()).await;
+    quiet(&fake).await;
+    assert_eq!(crate::wake::reserved_nodes().await.unwrap(), ["dev"]);
+    let capacity = tasks::show(second).await.unwrap()["wake_waiting"].clone();
+    assert_eq!(
+        capacity["code"],
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    // Owner `a` holds a slot on `first`, and `dev` now has a free slot.
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    *fake.used_task_slots.lock().unwrap() = 0;
+    let other = create(json!({})).await;
+    running(other, 93).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 93).await;
+    store::request_wake(other, Utc::now()).await.unwrap();
+
+    let before = crate::queue::linux_epoch().await;
+    tasks::update(second, &json!({"owner": thread("a")}))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::wake::reserved_nodes().await.unwrap(),
+        Vec::<String>::new(),
+        "reassignment to a busy owner releases the Linux node reservation immediately"
+    );
+    let wait = tasks::show(second).await.unwrap()["wake_waiting"].clone();
+    assert_eq!(wait["code"], BUSY);
+    assert_eq!(wait["message"], busy(first).message);
+    assert_eq!(wait["since"], capacity["since"]);
+    quiet(&fake).await;
+    assert!(crate::queue::linux_epoch().await > before);
+    assert_eq!(woken(&fake), [93]);
+    assert!(store::wake_requested(second).await.unwrap());
 }
