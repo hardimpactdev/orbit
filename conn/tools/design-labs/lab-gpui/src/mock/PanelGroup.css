@@ -30,13 +30,18 @@
 }
 
 .desktop.group-window {
-  /* From the window's edge to the panel's card. */
-  --edge: var(--shell-inset);
+  /* The bar: the tabs, and as much over and under them as a container has around it. */
+  --bar: calc(var(--bar-control) + 2 * var(--control-inset));
+  /* From the window's sides and bottom to the panel's card: nothing, or with `data-border="4px"` a piece of the shell.
+     The window's corners run parallel to the card's. */
+  --edge: 0px;
+  --corner: calc(var(--shell-radius) + var(--edge));
   /* The window's three buttons, as large and as far apart as in Conn's own window (`.traffic`). The first one is as far
-     from the left as from the top, so it has its centre where the window's corner has its own. */
+     from the left as from the top, and right over the first button in a panel's bar. It stays there whichever panel
+     shows. */
   --light-size: 14px;
   --light-gap: 9px;
-  --light-inset: calc((var(--bar-control) + 2 * var(--shell-inset) - var(--light-size)) / 2);
+  --light-inset: calc((var(--bar) - var(--light-size)) / 2);
   --window-line: 0 0 0 0.5px rgb(255 255 255 / 0.16), 0 0 0 1px rgb(0 0 0 / 0.45);
   --window-shadow: 0 24px 68px rgb(0 0 0 / 0.45), 0 8px 24px rgb(0 0 0 / 0.25);
   position: absolute;
@@ -58,10 +63,13 @@
 .desktop.group-window[data-active="false"][data-theme="light"] {
   --window-shadow: 0 8px 24px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.08);
 }
-/* Without its bar and border the window is the card, with the card's own corners: what stands in the panel stays
-   parallel to them. */
-.desktop.group-window[data-bare="true"] {
-  --edge: 0px;
+.desktop.group-window[data-border="4px"][data-bare="false"] {
+  --edge: var(--shell-inset);
+}
+/* The half pixel that a card has at its edge would part a panel's dividers from the window's line. */
+.desktop.group-window[data-border="none"] {
+  --shell-edge: 0 solid transparent;
+  --card-edge: 0px;
 }
 
 .desktop.group-window > .panel {
@@ -69,15 +77,52 @@
   inset: 0;
   width: auto;
   padding: 0 var(--edge) var(--edge);
-  border-radius: calc(var(--shell-radius) + var(--edge));
+  border-radius: var(--corner);
   background: var(--chrome);
   box-shadow: var(--window-line), var(--window-shadow);
   cursor: grab;
 }
-/* As high as the tabs and the border over and under them: the bar is the window's border at the top, not under it. */
+/* Without a border a line runs along the card's sides and under it, in the colour of a panel's own dividers, which so run
+   into it. It is the card's shape, and on it the panel, 1px smaller at those three edges and not at the top: so the line
+   gets thinner along the two top corners until it is gone. Every curve is drawn once, with nothing under it that could
+   show. The panel is cut and not moved: all in it stays where it is. */
+.group-window[data-border="none"] > .panel {
+  background: none;
+  box-shadow: var(--window-shadow);
+}
+.group-window[data-border="none"] > .panel::before,
+.group-window[data-border="none"] > .panel::after {
+  position: absolute;
+  z-index: -1;
+  content: "";
+}
+/* The bar, as far down as the card's top corners show it. */
+.group-window[data-border="none"] > .panel::before {
+  inset: 0 0 auto;
+  height: calc(var(--bar) + var(--shell-radius));
+  border-radius: var(--corner) var(--corner) 0 0;
+  background: var(--chrome);
+}
+.group-window[data-border="none"] > .panel::after {
+  inset: var(--bar) 0 0;
+  border-radius: var(--shell-radius);
+  background: var(--list-line);
+}
+.group-window[data-border="none"] > .panel > .panel-body {
+  --inner: calc(var(--shell-radius) - 1px);
+  border-radius: 0;
+  clip-path: inset(0 1px 1px round var(--inner) / var(--shell-radius) var(--shell-radius) var(--inner) var(--inner));
+}
+.group-window[data-border="none"][data-bare="true"] > .panel::before {
+  display: none;
+}
+.group-window[data-border="none"][data-bare="true"] > .panel::after {
+  top: 0;
+}
+/* At the top of a window with a border these are that border, not more under it. */
 .group-window > .panel > header {
   flex: none;
-  height: calc(var(--bar-control) + 2 * var(--edge));
+  height: var(--bar);
   min-height: 0;
   margin: 0 calc(-1 * var(--edge));
   /* After the last of the window's buttons as far as from one of them to the next. */
@@ -99,7 +144,7 @@
   z-index: 2;
   inset: 0 0 auto;
   height: var(--control-inset);
-  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+  border-radius: var(--corner) var(--corner) 0 0;
   cursor: grab;
 }
 
@@ -162,21 +207,26 @@
    first container. */
 .group-resize {
   --reach: 6px;
+  --over: 0px;
   --size: calc(var(--reach) + var(--edge) + var(--control-inset));
   position: absolute;
   z-index: 4;
   touch-action: none;
 }
+/* The line along the panel is the window's edge too. */
+.group-window[data-border="none"] > .group-resize:not([data-edge="n"]) {
+  --over: 1px;
+}
 .group-resize:is([data-edge="n"], [data-edge="s"]) {
   right: 0;
   left: 0;
-  height: var(--reach);
+  height: calc(var(--reach) + var(--over));
   cursor: ns-resize;
 }
 .group-resize:is([data-edge="e"], [data-edge="w"]) {
   top: 0;
   bottom: 0;
-  width: var(--reach);
+  width: calc(var(--reach) + var(--over));
   cursor: ew-resize;
 }
 .group-resize:is([data-edge="ne"], [data-edge="nw"], [data-edge="se"], [data-edge="sw"]) {

@@ -60,7 +60,8 @@ const choice = (key: string, label: string, options: readonly string[], fallback
   fallback,
 });
 const singleChoice = choice("single", "One panel shows as", ["title", "tab"]);
-const barChoice = choice("bar", "Bar and border (⌘B)", ["shown", "hidden"]);
+const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
+const borderChoice = choice("border", "Outer border", ["none", "4px"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
 /** The value of a choice. An old link may have one that is no longer there. */
@@ -224,6 +225,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
   const shown = groups.length > 0;
   const single = useChoice(singleChoice, shown);
   const bar = useChoice(barChoice, shown);
+  const border = useChoice(borderChoice, shown);
   const size = useChoice(sizeChoice, shown) as Size;
   const active = useChoice(activeChoice, shown) === "active";
   const front = order.at(-1);
@@ -313,6 +315,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
               appearance={appearance}
               titled={single === "title" && group.panels.length === 1}
               linked={linked}
+              border={border}
               bare={hides(group.id)}
               active={active && group.id === front}
               level={order.indexOf(group.id) + 1}
@@ -335,6 +338,7 @@ function PanelGroupWindow({
   appearance,
   titled,
   linked,
+  border,
   bare,
   active,
   level,
@@ -351,7 +355,9 @@ function PanelGroupWindow({
   titled: boolean;
   /** The Mission Control whose page is in the URL. */
   linked: number | undefined;
-  /** Without its bar and its border. */
+  /** The shell around the panel: `none`, or `4px` at its sides and under it. */
+  border: string;
+  /** Without its bar, and without a border. */
   bare: boolean;
   active: boolean;
   level: number;
@@ -370,7 +376,7 @@ function PanelGroupWindow({
   function press(event: PointerEvent) {
     if (event.button) return;
     const target = event.target as HTMLElement;
-    // The window is held by its border, its bar beside what stands in it, and without them by the panel's top edge.
+    // The window is held by its bar beside what stands in it, by its border, and without a bar by the panel's top edge.
     const holds =
       target.matches(".group-window > .panel, .group-edge") ||
       (target.closest(".group-window > .panel > header") && !target.closest("button, [role=tab], [popover]"));
@@ -423,6 +429,7 @@ function PanelGroupWindow({
       data-id={group.id}
       data-panels="separate"
       data-theme={appearance}
+      data-border={border}
       data-bare={bare}
       data-active={active}
       data-dragging={dragging ?? undefined}

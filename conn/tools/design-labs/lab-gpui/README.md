@@ -535,7 +535,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 ## Panel groups
 
-Still being designed: how a group with one panel looks is still open.
+Still being designed: whether the window has a border, and how a group with one panel looks, are still open.
 
 A panel lives in a tab of a thread, or in a panel group. A panel group has a window of its own, made to stand on another display. It belongs to no thread and has no thread list and no composer. It shows its panels as [tabs](http://127.0.0.1:5800/?standalone=mission-control.devices.browser), one at a time.
 
@@ -545,16 +545,30 @@ A panel lives in a tab of a thread, or in a panel group. A panel group has a win
 
 **The window**
 
-- **Bar:** 36px on the outer shell: the tabs' 28px (`--bar-control`) with 4px over and under them. At the top those 4px are the window's border, not more on top of it.
-- **Card and border:** the panel's card with its 14px corners, 4px of the shell at its sides and under it, 18px corners outside.
-- **Window buttons:** the 14px dots of Conn's own window, 9px apart, in the middle of the bar's height. The first is 11px from the left as from the top, so its centre is that of the window's corner. Grey while the window is not active.
+- **Bar:** 36px on the outer shell: the tabs' 28px (`--bar-control`) with 4px over and under them.
+- **Border:** `state.standalone.border` compares two windows, both with a shadow. In both the panel is a card with four 14px corners (`--shell-radius`), the shell behind the two at the top, and the window's corners run parallel to it.
+
+| Border | |
+| --- | --- |
+| [`none`](http://127.0.0.1:5800/?standalone=mission-control.devices.browser), the default | the card runs to the window's left, right and bottom edge. The window has its 14px corners, so at the bottom the two are one curve. A 1px line in the colour of a panel's own dividers (`--list-line`) runs along its sides and under it, on its outermost pixel, and those dividers run into it. It gets thinner along the two top corners until it is gone: nothing around the bar, and nothing between the bar and the card |
+| [`4px`](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.border=4px) | 4px of the shell at the card's sides and under it, 18px corners outside. At the top the bar's own 4px are the border, not more on top of it. A hairline around it |
+
+- **Window buttons:** the 14px dots of Conn's own window, 9px apart, in the middle of the bar's height. The first is 11px from the left as from the top, its centre at 18px. Grey while the window is not active. They stand still whichever panel shows.
+- **Over the panel's first icon:** without a border the red button has its centre right over that of the first button in a bar's container. A row's or a field's icon stands further in, with the icons of every list, and stays there.
+
+| Panel, without a border | Centre of its first icon | From the red button's |
+| --- | --- | --- |
+| Browser (Back), MCP (Servers), API (Saved requests), Mission Control below 720px (Sections) | 18px | 0 |
+| Mission Control (Dashboard), Devices (search) | 21.5px | 3.5px |
+| Database (connection) | 22px | 4px |
+
 - **Tabs:** 9px after the last button, the same part as over a thread's right panel (`PanelTabs.tsx`): icon and name, a cross in the icon's place while the pointer is on it, 4px apart. Then "+", 28px, with a menu of the six panels, which adds one at the end and shows it.
 - **At least 24px** of the bar stay bare at its end, however many tabs there are.
-- **Holding it:** all that is bare in the bar, and the border, drag the window. A double click there fills the display and again brings its size back, as does pulling it away.
+- **Holding it:** all that is bare in the bar, and the border if there is one, drag the window. A double click there fills the display and again brings its size back, as does pulling it away.
 - **Resizing:** 6px outside the window's edges, and its corners. At least 360 by 280px.
-- **⌘B** [hides the bar and the border](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.bar=hidden): the panel has the whole window, with its own 14px corners. The top 4px, over its first container, still drag the window. ⌘B brings them back.
+- **⌘B** [hides the bar](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.bar=hidden), and the border with it: the panel has the whole window. The top 4px, over its first container, still drag the window. The window's corners are the card's 14px then, with either border. ⌘B brings the bar back.
 
-**Two levels of tabs.** Which panel is said outside the card: a filled shape with an icon, 14/20, on the shell. What is in it is said inside the card, by words with a line under them, 13/20 and without an icon, or by a container. The panel's own bar stands between the two in every panel but Mission Control, whose sidebar or [bar](http://127.0.0.1:5800/?standalone=mission-control.browser&state.standalone.size=small) follows at once.
+**Two levels of tabs.** Which panel is said in the bar: a filled shape with an icon, 14/20, on the shell. What is in it is said under the bar, on the panel's own colour, by words with a line under them, 13/20 and without an icon, or by a container. The panel's own bar stands between the two in every panel but Mission Control, whose sidebar or [bar](http://127.0.0.1:5800/?standalone=mission-control.browser&state.standalone.size=small) follows at once.
 
 **One panel:** `state.standalone.single` compares two looks.
 
