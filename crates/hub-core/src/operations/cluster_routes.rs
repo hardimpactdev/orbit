@@ -9,6 +9,7 @@ use crate::{
 };
 use orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 fn db_error(err: laravel::Error) -> JobError {
     tracing::error!(%err, "Cluster Router database error");
@@ -33,12 +34,16 @@ pub fn member_upstream(router: &Node, member: &Node) -> Option<String> {
 ///
 /// The change that holds it can count on the Cluster's Router and the changed members: one that missed an earlier configuration or
 /// rule took it before [`Self::lock`] answers, or the lock is refused. Nothing of the change is published or committed by then.
+///
+/// Whoever waits for a switch of a node to strict access does not hold it meanwhile ([`paths::unlocked`]): somebody whom that switch waits
+/// for can need it.
 pub struct RouteChanges<'a> {
     state: &'a AppState,
     members: BTreeMap<i64, Vec<&'a str>>,
     /// The active Router of each Cluster that has one.
     routers: Vec<(i64, String)>,
-    claim: Claim,
+    /// None only while [`Self::follow`] waits.
+    claim: Mutex<Option<Claim>>,
 }
 
 impl<'a> RouteChanges<'a> {
@@ -66,7 +71,6 @@ impl<'a> RouteChanges<'a> {
         concerns: impl Fn(&clusters::Cluster) -> bool,
     ) -> Result<Self, JobError> {
         let mut members = BTreeMap::<i64, Vec<&str>>::new();
-        let mut routers = Vec::new();
         for node in nodes {
             if let Some(cluster) = clusters::for_member(node).await.map_err(db_error)?
                 && concerns(&cluster)
@@ -74,45 +78,28 @@ impl<'a> RouteChanges<'a> {
                 members.entry(cluster.id).or_default().push(node);
             }
         }
-        let keys = members
-            .keys()
-            .map(|id| Key::new(ResourceKind::Cluster, id.to_string()));
-        let claim = state
-            .locks
-            .claim(keys, None)
-            .await
-            .map_err(|_| JobError::coded("cluster.router_busy", "The Cluster is changing."))?;
-        // Read under the claim: a Router change can have ended while this waited.
-        for &id in members.keys() {
-            let cluster = clusters::get(id).await.map_err(db_error)?;
-            let router = cluster.as_ref().and_then(clusters::Cluster::active_router);
-            routers.extend(router.map(|router| (id, router.to_owned())));
-        }
-        if let Some(follow) = state.hooks.cluster_routes {
-            follow(state, ClusterRoutesStep::Settle, &members).await?;
-        }
+        let claimed = &members;
+        let (routers, claim) = paths::unlocked(state, move || async move {
+            let claim = claim(state, claimed).await?;
+            // Read under the claim: a Router change can have ended while this waited.
+            let mut routers = Vec::new();
+            for &id in claimed.keys() {
+                let cluster = clusters::get(id).await.map_err(db_error)?;
+                let router = cluster.as_ref().and_then(clusters::Cluster::active_router);
+                routers.extend(router.map(|router| (id, router.to_owned())));
+            }
+            if let Some(follow) = state.hooks.cluster_routes {
+                follow(state, ClusterRoutesStep::Settle, claimed).await?;
+            }
+            Ok((routers, claim))
+        })
+        .await?;
         Ok(Self {
             state,
             members,
             routers,
-            claim,
+            claim: Mutex::new(Some(claim)),
         })
-    }
-
-    /// Makes sure that the Routers reach the changed members, before one of those gets a new private site. The order that gives it that
-    /// asks again ([`paths::open_routes`]), once its sender holds the member's Route sends.
-    ///
-    /// # Errors
-    ///
-    /// As [`paths::open_routed_member`].
-    pub async fn open_members(&self) -> Result<(), JobError> {
-        for (id, router) in &self.routers {
-            let changed = self.members.get(id).into_iter().flatten();
-            for member in changed.filter(|member| **member != router) {
-                drop(Box::pin(paths::open_routed_member(self.state, member)).await?);
-            }
-        }
-        Ok(())
     }
 
     /// Records that the Routers, and the rules of the changed members, have yet to follow the Routes, in the transaction that commits
@@ -132,7 +119,8 @@ impl<'a> RouteChanges<'a> {
     /// Keeps the Clusters for a change that nothing of them follows ([`Self::refresh`]).
     #[must_use]
     pub fn into_claim(self) -> Claim {
-        self.claim
+        let claim = self.claim.into_inner().expect("a Cluster claim");
+        claim.expect("only a refresh lets go of the Cluster")
     }
 
     /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they
@@ -144,9 +132,41 @@ impl<'a> RouteChanges<'a> {
 
     /// Reads the committed Routes after the member Caddies are ready, then publishes the Router and DNS.
     pub async fn refresh(&self) -> Result<(), JobError> {
-        if let Some(follow) = self.state.hooks.cluster_routes {
-            follow(self.state, ClusterRoutesStep::Refresh, &self.members).await?;
-        }
-        Ok(())
+        let Some(follow) = self.state.hooks.cluster_routes else {
+            return Ok(());
+        };
+        let step = ClusterRoutesStep::Refresh;
+        self.follow(|| follow(self.state, step, &self.members))
+            .await
     }
+
+    /// Runs `work`, which has nodes of the Cluster follow what is committed. Until that is done it is on record what they have yet to do. So
+    /// this lets go of the Cluster, too, while a switch to strict access comes first, and runs `work` again.
+    ///
+    /// # Errors
+    ///
+    /// Those of `work`, and a cancel while it waits.
+    pub async fn follow<T, F>(&self, work: impl Fn() -> F) -> Result<T, JobError>
+    where
+        F: Future<Output = Result<T, JobError>>,
+    {
+        loop {
+            let (out, behind) = paths::without_waiting(Box::pin(work())).await;
+            if behind.is_empty() {
+                return out;
+            }
+            drop(self.claim.lock().expect("a Cluster claim").take());
+            behind.resolved(self.state).await?;
+            let again = claim(self.state, &self.members).await?;
+            *self.claim.lock().expect("a Cluster claim") = Some(again);
+        }
+    }
+}
+
+/// Holds the Clusters of `members`.
+async fn claim(state: &AppState, members: &BTreeMap<i64, Vec<&str>>) -> Result<Claim, JobError> {
+    let ids = members.keys();
+    let keys = ids.map(|id| Key::new(ResourceKind::Cluster, id.to_string()));
+    let claim = state.locks.claim(keys, None).await;
+    claim.map_err(|_| JobError::coded("cluster.router_busy", "The Cluster is changing."))
 }

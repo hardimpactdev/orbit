@@ -24,7 +24,6 @@ use orbit_proto::{ActionResult, FIREWALL_ACCESS_CAPABILITY};
 use super::*;
 use crate::db::Operation;
 use crate::db::firewall::{Given, Switch, Switched};
-use crate::locks::paths::{On, Party};
 use crate::node_id::NodeId;
 use crate::operations::{interrupt, kinds};
 
@@ -160,27 +159,30 @@ pub(in crate::firewall) fn is_open_to_strict(node: &db::Node) -> bool {
     open.is_some_and(|open| open.access == Access::Strict)
 }
 
-/// Waits until no switch to strict access of any of `nodes` that comes before `party` is announced or open, however long a node is away.
+/// Waits until no switch to strict access of any of `nodes` that comes before `operation` is announced or open, however long a node is
+/// away. Whoever waits must hold nothing that such a switch waits for in turn ([`crate::locks::Locks::obstructs`]).
 ///
 /// # Errors
 ///
 /// A cancel while it waits, or when the records do not read.
 pub(in crate::firewall) async fn resolved(
     state: &AppState,
-    party: Option<Party>,
+    operation: Option<Uuid>,
     nodes: &BTreeSet<NodeId>,
 ) -> Result<(), JobError> {
+    if let Some(operation) = operation.filter(|id| state.locks.obstructs(*id)) {
+        tracing::error!(%operation, "an Operation waits for a switch to strict access and holds what that can wait for");
+        debug_assert!(false, "a wait for a switch that can wait for the waiter");
+    }
     let mut settled = state.firewall_attempts.settled.subscribe();
     cancel::wait(async {
         let mut releases = state.locks.releases(None);
-        let on = On::Switches(nodes.iter().copied().collect());
-        let _waiting = state.locks.waiting(party, on);
         loop {
             settled.borrow_and_update();
             // It is on record before it stops being announced, so in this order none is missed.
             let announced = nodes
                 .iter()
-                .any(|node| state.locks.is_behind_switch(party, *node));
+                .any(|node| state.locks.is_behind_switch(operation, *node));
             let is_open = |node: &db::Node| nodes.contains(&node.id) && is_open_to_strict(node);
             let known = db::list_nodes(None, usize::MAX >> 1).await;
             if !announced && !known.map_err(db_err)?.iter().any(is_open) {

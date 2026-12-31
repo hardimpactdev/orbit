@@ -1019,6 +1019,20 @@ pub async fn awaited_switches(operation: Uuid) -> Result<BTreeSet<NodeId>> {
     ids.collect()
 }
 
+/// Whether a switch of the access of `node` ended since `operation` began, or its Operation has yet to.
+pub async fn switched_since(operation: Uuid, node: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM operations s JOIN operations o ON o.id = ?1
+         WHERE s.kind = 'firewall.access' AND s.node = (SELECT id FROM nodes WHERE name = ?2)
+         AND (s.finished_at IS NULL OR s.finished_at >= o.created_at) LIMIT 1")?
+        .bind(operation.to_string())
+        .bind(node)
+        .scalar::<i64>()
+        .await?
+        .is_some(),
+    )
+}
+
 /// The step of an Operation that uses paths to these nodes in more than one order, and the one of its end.
 pub const ADMITTED: &str = "firewall.admitted";
 pub const ADMITTED_ENDED: &str = "firewall.admitted.ended";

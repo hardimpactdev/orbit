@@ -1225,8 +1225,8 @@ async fn update_node(
     // recorded, and repeating the same request retries the refresh. A WireGuard-only change that leaves the Router's
     // upstream as it was needs no Router refresh.
     let cluster_refresh = match (live, cluster_lock) {
-        (Some(id), Some(_lock)) if router_refresh && router_change => Some(
-            crate::operations::clusters::refresh_router_lan(state, id, &renamed)
+        (Some(id), Some(lock)) if router_refresh && router_change => Some(
+            lock.follow(|| crate::operations::clusters::refresh_router_lan(state, id, &renamed))
                 .await
                 .map_err(|error| {
                     ApiError::new(

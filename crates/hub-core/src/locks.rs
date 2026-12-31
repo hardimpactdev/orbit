@@ -135,8 +135,8 @@ enum Holder {
         id: u64,
         /// The Operation that keeps it until it ends.
         operation: Option<Uuid>,
-        /// Whoever took it.
-        by: Option<paths::Party>,
+        /// The running Operation that took it.
+        by: Option<Uuid>,
     },
     Operation {
         id: Uuid,
@@ -285,10 +285,17 @@ impl Locks {
 
     /// Holds every key in `keys`, or none: the first held key (in sorted order) is the error.
     pub fn try_claim(&self, keys: impl IntoIterator<Item = Key>) -> Result<Claim, Key> {
+        self.claim_by(crate::operations::running_operation(), keys)
+    }
+
+    fn claim_by(
+        &self,
+        by: Option<Uuid>,
+        keys: impl IntoIterator<Item = Key>,
+    ) -> Result<Claim, Key> {
         let mut keys: Vec<Key> = keys.into_iter().collect();
         keys.sort();
         keys.dedup();
-        let by = paths::Party::current();
         let mut state = self.0.state.lock().expect("locks");
         if let Some(busy) = keys.iter().find(|k| {
             state.held.get(*k).is_some_and(|h| !h.is_empty())
@@ -329,15 +336,6 @@ impl Locks {
         wait: Option<Duration>,
     ) -> Result<Claim, Key> {
         let keys: Vec<Key> = keys.into_iter().collect();
-        assert!(
-            !in_transaction(),
-            "a lock wait inside a database transaction would hold the only connection"
-        );
-        if let Ok(claim) = self.try_claim(keys.iter().cloned()) {
-            return Ok(claim);
-        }
-        // Whoever holds one of them, and waits for a switch behind this one, goes on ([`paths`]).
-        let _waiting = self.waiting(paths::Party::current(), paths::On::Keys(keys.clone()));
         self.wait_until(wait, || self.try_claim(keys.iter().cloned()))
             .await
     }

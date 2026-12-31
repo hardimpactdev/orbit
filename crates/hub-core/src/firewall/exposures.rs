@@ -1443,6 +1443,14 @@ impl Records {
         Ok(everyone.filter_map(there).collect())
     }
 
+    /// The paths to `node` that `operation` holds open, without those of what it left unfinished.
+    pub(super) fn held_by(&self, operation: Uuid, node: &str) -> Vec<Opening> {
+        let own = self.held.iter().filter(|held| {
+            held.operation == operation && held.unfinished.is_none() && held.opening.node == node
+        });
+        own.map(|held| held.opening.clone()).collect()
+    }
+
     /// The address of the node of `opening` in its zone.
     pub(super) fn own_address(&self, opening: &Opening) -> Option<IpAddr> {
         address(self.node(&opening.node)?, opening.zone)

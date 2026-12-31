@@ -571,8 +571,11 @@ async fn give_rule(
     }
     let routed = is_pending(id, node).await?;
     let (_send, admission) = if routed {
-        let send = claim_site_sends(state, node).await;
-        let admission = Box::pin(replaceable(state, node)).await?;
+        let held = paths::unlocked(state, move || async move {
+            let send = claim_site_sends(state, node).await;
+            Ok((send, Box::pin(replaceable(state, node)).await?))
+        });
+        let (send, admission) = held.await?;
         (Some(send), Some(admission))
     } else {
         (None, None)
@@ -701,7 +704,9 @@ async fn withdraw_router(
     config: Option<Config>,
     after: After<'_>,
 ) -> Result<Value, JobError> {
-    let sent = async {
+    let given = &config;
+    let sent = paths::unlocked(state, move || async move {
+        let config = given.clone();
         let _send = claim_site_sends(state, node).await;
         let _admission = open_after(state, id, node, after).await?;
         if is_pending(id, node).await? {
@@ -715,7 +720,7 @@ async fn withdraw_router(
             close_site(id, node).await?;
         }
         send_config(state, id, node, config).await
-    }
+    })
     .await;
     match &sent {
         Ok(_) => {
@@ -936,8 +941,11 @@ async fn settle(state: &AppState, id: i64, node: &str) -> Result<(), JobError> {
     if !is_pending(id, node).await? && !owes_rule(id, node).await? {
         return Ok(());
     }
-    let _send = claim_site_sends(state, node).await;
-    Box::pin(settle_held(state, id, node)).await
+    paths::unlocked(state, move || async move {
+        let _send = claim_site_sends(state, node).await;
+        Box::pin(settle_held(state, id, node)).await
+    })
+    .await
 }
 
 /// The one way in which a record of `node` and Cluster `id` ends, for the next change and for a restart alike: `node` confirms what
@@ -1382,7 +1390,7 @@ pub async fn resume_router_lan_changes(state: AppState) {
     for change in pending {
         let id = change.cluster_id;
         let result = async {
-            let _lock = RouteChanges::lock(&state, [change.node.as_str()]).await?;
+            let lock = RouteChanges::lock(&state, [change.node.as_str()]).await?;
             let cluster = clusters::get(id).await.map_err(db_error)?;
             let live = cluster.as_ref().is_some_and(|cluster| {
                 cluster.mode == Mode::Router
@@ -1393,7 +1401,8 @@ pub async fn resume_router_lan_changes(state: AppState) {
                 end_router_lan_change(id).await?;
                 return Ok(Value::Null);
             }
-            let refreshed = refresh_router_lan(&state, id, &change.node).await?;
+            let refresh = || refresh_router_lan(&state, id, &change.node);
+            let refreshed = lock.follow(refresh).await?;
             vpn::refresh_peers(&state).await;
             Ok::<_, JobError>(refreshed)
         }
@@ -2126,8 +2135,11 @@ pub async fn clear_before_converge(state: &AppState, node: &str) -> Result<(), J
         tracing::warn!(node, %error, "the node keeps an earlier Cluster configuration until private DNS confirms its answers");
         return Ok(());
     }
-    let _send = claim_site_sends(state, node).await;
-    clear_abandoned(state, node).await
+    paths::unlocked(state, move || async move {
+        let _send = claim_site_sends(state, node).await;
+        clear_abandoned(state, node).await
+    })
+    .await
 }
 
 /// Leaves a `node` that was a Router with what it kept, and a member with the rule it had: the sites and names that work by it matter
@@ -2227,6 +2239,16 @@ async fn resume_departure(state: &AppState, id: i64, node: &str) -> Result<(), J
         // Its departure went with it.
         return Ok(());
     };
+    paths::unlocked(state, move || resume_departure_of(state, id, node, node_id)).await
+}
+
+/// [`resume_departure`] of the node with this identity, which can end where a switch to strict access comes first.
+async fn resume_departure_of(
+    state: &AppState,
+    id: i64,
+    node: &str,
+    node_id: orbit_hub_core::node_id::NodeId,
+) -> Result<(), JobError> {
     let untimed = "an untimed claim waits until free";
     let _node = state.locks.claim([Key::node(node_id)], None).await;
     let _node = _node.expect(untimed);
@@ -2505,20 +2527,23 @@ async fn leave_former_clusters(state: &AppState, id: i64, member: &str) -> Resul
         if former == id && !mail && !is_pending(id, member).await? {
             continue;
         }
-        // The change holds its own Cluster. Another one that is changing keeps its record.
-        let held = (former != id).then(|| state.locks.try_claim([cluster_key(former)]));
-        if matches!(held, Some(Err(_))) {
-            if mail {
-                return Err(JobError::coded(
-                    "cluster.router_busy",
-                    "The Node's former Cluster is changing.",
-                ));
+        paths::unlocked(state, move || async move {
+            // The change holds its own Cluster. Another one that is changing keeps its record.
+            let held = (former != id).then(|| state.locks.try_claim([cluster_key(former)]));
+            if matches!(held, Some(Err(_))) {
+                if mail {
+                    return Err(JobError::coded(
+                        "cluster.router_busy",
+                        "The Node's former Cluster is changing.",
+                    ));
+                }
+                return Ok(());
             }
-            continue;
-        }
-        let _send = claim_site_sends(state, member).await;
-        let finished = finish_pending(state, former, member, mail).await;
-        kept_by_router(former, member, mail || former == id, finished)?;
+            let _send = claim_site_sends(state, member).await;
+            let finished = finish_pending(state, former, member, mail).await;
+            kept_by_router(former, member, mail || former == id, finished)
+        })
+        .await?;
     }
     Ok(())
 }

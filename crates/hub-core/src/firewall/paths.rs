@@ -14,11 +14,14 @@
 //! - What it gets is an [`Admission`]. Its holder keeps it until the last write that depends on the path is done, and no switch to
 //!   strict access begins before that. A job with several of them, or one that stops something in between, takes it for all
 //!   ([`during`], [`Admission::lasts`]), also over a Hub restart: it never waits for a switch, nor is refused by it, halfway.
+//! - Whoever takes a Cluster or a node's Route sends first tries that and the admission together ([`unlocked`]). When a switch comes first
+//!   it has neither while it waits: an Operation that is admitted already can need them, and the switch waits for that one.
 //! - Whoever cannot keep it that long opens the same ways again right before the write, all of them, also those that a record gives. A
 //!   switch can have come and gone in between.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 
 use orbit_proto::cluster::UpstreamUrl;
 use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
@@ -32,7 +35,7 @@ use super::snapshot::{self, switch};
 use crate::AppState;
 use crate::db::routes::Route;
 use crate::db::{self, firewall as fdb, held_paths};
-use crate::locks::paths::{Party, PathAdmission};
+use crate::locks::paths::PathAdmission;
 use crate::node_id::NodeId;
 use crate::operations::{self, JobError, db_err};
 
@@ -43,6 +46,66 @@ pub const NO_OPERATION: &str = "firewall.path_without_operation";
 
 /// The service of the staged broker store on the source of a `nats` relocation.
 pub const HANDOFF: &str = "broker-handoff";
+
+/// What [`admit`] fails with where it must not wait. [`unlocked`] waits then, so nobody else sees it.
+const BEHIND_SWITCH: &str = "firewall.path_behind_switch";
+
+tokio::task_local! {
+    /// The nodes whose switch comes first, for whoever must not wait for one here ([`without_waiting`]).
+    static BEHIND: Arc<Mutex<BTreeSet<NodeId>>>;
+}
+
+/// The nodes whose switch to strict access comes before what somebody tried.
+#[must_use]
+pub(crate) struct Behind(BTreeSet<NodeId>);
+
+impl Behind {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Waits until the switches are over. The caller has let go of its claims.
+    ///
+    /// # Errors
+    ///
+    /// A cancel while it waits, or when the records do not read.
+    pub async fn resolved(self, state: &AppState) -> Result<(), JobError> {
+        switch::resolved(state, operations::running_operation(), &self.0).await
+    }
+}
+
+/// Runs `attempt`, which never waits for a switch to strict access: where one comes first it fails. Then what it did counts for nothing,
+/// whatever it answers. Inside of another one that is for the outer one to find.
+pub(crate) async fn without_waiting<T>(attempt: impl Future<Output = T>) -> (T, Behind) {
+    if BEHIND.try_with(|_| ()).is_ok() {
+        return (attempt.await, Behind(BTreeSet::new()));
+    }
+    let behind = Arc::<Mutex<BTreeSet<NodeId>>>::default();
+    let out = BEHIND.scope(Arc::clone(&behind), attempt).await;
+    let nodes = std::mem::take(&mut *behind.lock().expect("switches that come first"));
+    (out, Behind(nodes))
+}
+
+/// Takes the claims that `attempt` takes, on a Cluster or a node's Route sends, together with the admission that it needs under them. While
+/// a switch to strict access comes first it lets go of all of that, waits, and tries again from the start. So `attempt` changes nothing
+/// that another try would not do again, and what depends on it comes after this.
+///
+/// # Errors
+///
+/// Those of `attempt`, and a cancel while it waits.
+pub async fn unlocked<T, F>(state: &AppState, attempt: impl Fn() -> F) -> Result<T, JobError>
+where
+    F: Future<Output = Result<T, JobError>>,
+{
+    loop {
+        let (out, behind) = without_waiting(Box::pin(attempt())).await;
+        if behind.is_empty() {
+            return out;
+        }
+        drop(out);
+        behind.resolved(state).await?;
+    }
+}
 
 /// The right to use the paths that an Operation just opened, or found open. No switch of one of their nodes to strict access begins
 /// before it is dropped.
@@ -81,8 +144,8 @@ impl Admission {
         Ok(())
     }
 
-    /// Keeps the admission until the Operation ends, or this Hub stops. Outside of an Operation it is over.
-    pub fn until_end(self) {
+    /// Keeps the admission in this Hub until [`end_lasting`]. Outside of an Operation it is over.
+    fn until_end(self) {
         if let Some(operation) = self.operation {
             let nodes = self.nodes.iter().copied();
             self.state.locks.restore_paths(operation, nodes);
@@ -176,7 +239,7 @@ async fn admit<P>(
 where
     P: Future<Output = Planned>,
 {
-    let (operation, party) = (operations::running_operation(), Party::current());
+    let operation = operations::running_operation();
     let mut awaited = match operation {
         Some(operation) => fdb::awaited_switches(operation).await.map_err(db_err)?,
         None => BTreeSet::new(),
@@ -188,13 +251,14 @@ where
         let nodes = records.fleet.nodes.iter();
         let waits = |node: &&db::Node| {
             targets.contains_key(&node.id)
-                && (switch::is_open_to_strict(node) || state.locks.is_behind_switch(party, node.id))
+                && (switch::is_open_to_strict(node)
+                    || state.locks.is_behind_switch(operation, node.id))
         };
         let waits: BTreeSet<NodeId> = nodes.filter(waits).map(|node| node.id).collect();
         if waits.is_empty() {
             let nodes = targets.keys().copied();
             // None when a switch was announced, or ended, since the records were read.
-            let Some(order) = state.locks.admit_paths(party, nodes, seen) else {
+            let Some(order) = state.locks.admit_paths(operation, nodes, seen) else {
                 continue;
             };
             let has = |with: &dyn Fn(&db::Node) -> bool| {
@@ -218,7 +282,17 @@ where
                 fdb::await_switch(operation, *node).await.map_err(db_err)?;
             }
         }
-        switch::resolved(state, party, &waits).await?;
+        let elsewhere = BEHIND.try_with(|behind| {
+            let mut behind = behind.lock().expect("switches that come first");
+            behind.extend(waits.iter().copied());
+        });
+        if elsewhere.is_ok() {
+            return Err(JobError::coded(
+                BEHIND_SWITCH,
+                "a switch to strict access comes first",
+            ));
+        }
+        switch::resolved(state, operation, &waits).await?;
         awaited.extend(waits);
     }
 }
@@ -517,7 +591,7 @@ pub struct Moving<'a> {
 ///
 /// # Errors
 ///
-/// As [`open`], and as [`open_routed_member`] for a private Route.
+/// As [`open`], and as [`open_routes`] for a private Route.
 pub async fn open_moving_instance(
     state: &AppState,
     step: &str,
@@ -547,14 +621,14 @@ pub async fn open_moving_instance(
             nodes: vec![to.consumer.to_owned()],
             ..Ways::default()
         };
-        if moving.is_private {
-            if let Some(dial) = records.router_dial(to.consumer) {
-                ways.dial(dial, None);
-            }
-            for member in [moving.from, to.consumer] {
-                ways.nodes.extend(routing(&records, member).await?);
-            }
+        if moving.is_private
+            && let Some(dial) = records.router_dial(to.consumer)
+        {
+            ways.dial(dial, None);
         }
+        let members = [moving.from, to.consumer];
+        let routing = routing(&records, &members, moving.is_private).await?;
+        ways.nodes.extend(routing);
         Ok((records, ways))
     };
     if began {
@@ -564,21 +638,31 @@ pub async fn open_moving_instance(
     open_once(state, step, what, plan).await
 }
 
-/// Every node that the Cluster of `member` leads over: its members and Routers, and where the sites that a Router serves lead. A change of
-/// its private Routes gives those Routers another configuration.
-async fn routing(records: &Records, member: &str) -> Result<Vec<String>, JobError> {
-    let clusters = records.fleet.clusters.iter();
-    let own = clusters.filter(|cluster| cluster.nodes.iter().any(|name| name == member));
-    let mut nodes = Vec::new();
+/// Every node that a change of private Routes on `members` can lead over, beside those of the Routes themselves: their Clusters, whose
+/// Routers follow it, and wherever the sites lead that any of these nodes serves. One that missed an earlier configuration takes it with the
+/// change, and its sites get other dials with that.
+async fn routing(
+    records: &Records,
+    members: &[&str],
+    clusters: bool,
+) -> Result<Vec<String>, JobError> {
+    let mut nodes: BTreeSet<String> = members.iter().map(|&name| name.to_owned()).collect();
+    let own = records.fleet.clusters.iter().filter(|cluster| {
+        clusters
+            && cluster
+                .nodes
+                .iter()
+                .any(|name| members.contains(&name.as_str()))
+    });
     for cluster in own {
-        nodes.extend(cluster.nodes.iter().cloned());
-        for router in cluster.router.iter().chain(&cluster.retiring_router) {
-            let ways = proxy(records, router, &served(router).await?);
-            nodes.extend(ways.targets(records).into_values());
-            nodes.push(router.clone());
-        }
+        let routers = cluster.router.iter().chain(&cluster.retiring_router);
+        nodes.extend(cluster.nodes.iter().chain(routers).cloned());
     }
-    Ok(nodes)
+    for node in nodes.clone() {
+        let ways = proxy(records, &node, &served(&node).await?);
+        nodes.extend(ways.targets(records).into_values());
+    }
+    Ok(nodes.into_iter().collect())
 }
 
 /// Makes sure that the Caddy of a Route's node can use the new or changed `route` before it gets it: its way to where it will
@@ -596,7 +680,9 @@ pub async fn open_route(state: &AppState, route: &Route) -> Result<Admission, Jo
 }
 
 /// [`open_route`] for all of `routes`, which `node` gets with one order. With `routed` the Router of its Cluster has to reach it as
-/// well, as for [`open_routed_member`].
+/// well: it proxies to `node` once a private one is on record. Nothing opens that way for the Operation, so a record or an operator's rule
+/// has to. The caller holds the Cluster then, and keeps the admission until the Router follows: it leads over everything that this
+/// touches.
 ///
 /// # Errors
 ///
@@ -613,23 +699,15 @@ pub async fn open_routes(
         if routes.iter().any(|route| route.publication == "public") {
             ways.opened.extend(records.public_web(node, false));
         }
-        if routed && let Some(dial) = records.router_dial(node) {
-            ways.dial(dial, None);
+        if routed {
+            if let Some(dial) = records.router_dial(node) {
+                ways.dial(dial, None);
+            }
+            ways.nodes.extend(routing(&records, &[node], true).await?);
         }
         Ok((records, ways))
     };
     open_by(state, plan).await
-}
-
-/// Makes sure that the Router of its Cluster reaches `member`, before that gets a new private site: the Router proxies to it once
-/// the Route is on record. Nothing opens that way for the Operation, so a record or an operator's rule has to. The caller holds the
-/// Cluster.
-///
-/// # Errors
-///
-/// As [`open_route`].
-pub async fn open_routed_member(state: &AppState, member: &str) -> Result<Admission, JobError> {
-    open_routes(state, member, &[], true).await
 }
 
 /// [`open_route`] on `to` for all the public `routes` that the `ingress` role takes there from `from`. The web ports of `to`
@@ -895,6 +973,35 @@ pub async fn open_extension(
     open_by(state, plan).await
 }
 
+/// Admits the running Operation for an order that has an extension use the ports of `node` that it opened there. When a switch ended since it
+/// did, or was waited for, all of them have to pass the table that came out of it.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn before_extension_order(state: &AppState, node: &str) -> Result<Admission, JobError> {
+    let operation = operations::running_operation();
+    let plan = move || async move {
+        let records = Records::load(state, None).await?;
+        let held = operation.map(|id| records.held_by(id, node));
+        let ways = Ways {
+            opened: held.unwrap_or_default(),
+            nodes: vec![node.to_owned()],
+            ..Ways::default()
+        };
+        Ok((records, ways))
+    };
+    let (admission, records, ways) = Box::pin(admit(state, plan)).await?;
+    let switched = match operation {
+        Some(id) => fdb::switched_since(id, node).await.map_err(db_err)?,
+        None => false,
+    };
+    if switched || !admission.awaited.is_empty() {
+        Box::pin(check(state, &admission, records, ways)).await?;
+    }
+    Ok(admission)
+}
+
 /// [`keep`] for ports that an extension uses.
 ///
 /// # Errors
@@ -1000,7 +1107,7 @@ pub async fn close(service: &str) -> Result<(), JobError> {
 pub fn may_be_strict(state: &AppState, node: &db::Node) -> bool {
     node.firewall.access == Access::Strict
         || switch::is_open_to_strict(node)
-        || state.locks.is_behind_switch(Party::current(), node.id)
+        || state.locks.is_behind_switch(None, node.id)
 }
 
 fn is_strict(records: &Records, opening: &Opening) -> bool {

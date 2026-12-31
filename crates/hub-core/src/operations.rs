@@ -1409,10 +1409,6 @@ pub async fn wait_settled(
     timeout: Duration,
 ) -> crate::api::ApiResult<Operation> {
     let mut releases = state.locks.releases(Some(timeout));
-    let on = crate::locks::paths::On::End(id);
-    let _waiting = state
-        .locks
-        .waiting(crate::locks::paths::Party::current(), on);
     loop {
         let operation = db::get_operation(id)
             .await?

@@ -429,3 +429,89 @@ async fn a_switch_during_the_wake_waits_for_a_resumed_transfer(app: Application)
     assert!(sent(&agent, "b", action::INSTANCE_DESTROY).is_empty());
     assert!(last(&agent, "b", action::ROUTE_CADDY_CONVERGE) < switched(&agent));
 }
+
+/// A transfer to `b` is admitted to the database's node when somebody asks for the switch of that, and another sender has its turn on the
+/// firewall. A Route that has nothing to do with it comes to `b` then, with an upstream on another port of the same node. It holds up
+/// neither the transfer nor the switch, and is no part of any order before the switch is over. Then the strict table decides.
+async fn an_unrelated_route_comes_after_the_switch(app: Application, allows: bool) {
+    const SECOND: &str = "second.orbit";
+    let s = state(&app).await;
+    with_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let now = Utc::now();
+    let own = db::routes::NewRoute {
+        domain: "shop.example.test".into(),
+        node: "a".into(),
+        publication: "public".into(),
+        upstream: None,
+        instance_id: Some(1),
+        web_root: None,
+    };
+    let own = db::routes::insert(&own, now).await.unwrap().unwrap();
+    db::routes::set_status(own, "active", now).await.unwrap();
+    if allows {
+        let rule = db::firewall::NewRule {
+            node: "data",
+            action: "allow",
+            port: "9000",
+            protocol: "tcp",
+            source: "10.44.0.22",
+            label: None,
+        };
+        let id = db::firewall::insert(&rule, now).await.unwrap();
+        let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+        let query = db::sql(hold).unwrap().bind(id);
+        query.statement().await.unwrap();
+        snapshot::deliver(&s, "data").await.unwrap();
+    }
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    let hub = s.clone();
+    let moved = laravel::task::spawn(async move { transferred(&hub, "beside-a-route").await });
+    agent.wait_for_held_receipt().await;
+    let switch = queue_strict(&s, "data").await;
+    let hub = s.clone();
+    let second = laravel::task::spawn(async move {
+        let body = json!({"domain": SECOND, "node": "b", "upstream": "http://10.44.0.10:9000"});
+        let (status, res) = post(&hub, "/api/v1/routes", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&hub, res["data"]["id"].as_str().unwrap()).await
+    });
+    until_waiting(1).await;
+    agent.hold(false);
+    s.bus.release_held();
+
+    let (op, _) = moved.await.unwrap();
+    assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+    assert!(!switch.began(), "the switch waits for its turn still");
+    let sites = sites_sent(&agent, "b");
+    assert!(sites.contains(&"shop.example.test".to_owned()), "{sites:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!sites_sent(&agent, "b").contains(&SECOND.to_owned()));
+    assert!(!second.is_finished());
+
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let done = second.await.unwrap();
+    let is_sent = sites_sent(&agent, "b").contains(&SECOND.to_owned());
+    if allows {
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(is_sent);
+        assert!(switched(&agent) < last(&agent, "b", action::ROUTE_CADDY_CONVERGE));
+    } else {
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        let why = done["error"].as_str().unwrap();
+        assert!(why.contains("nothing opens 9000/tcp"), "{why}");
+        assert!(!is_sent);
+    }
+}
+
+#[laravel::test(app = transfer_agent_app)]
+async fn an_unrelated_route_is_refused_after_the_switch_that_a_transfer_holds_up(app: Application) {
+    an_unrelated_route_comes_after_the_switch(app, false).await;
+}
+
+#[laravel::test(app = transfer_agent_app)]
+async fn an_unrelated_route_is_published_after_the_switch_that_a_transfer_holds_up(
+    app: Application,
+) {
+    an_unrelated_route_comes_after_the_switch(app, true).await;
+}

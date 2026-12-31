@@ -539,6 +539,8 @@ pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
                     'route.target_set', 'route.caddy_converge', 'instance.destroy'))
                 OR (o.kind = 'instance.transfer'
                     AND (o.node = m.node OR json_extract(o.params, '$.destination') = m.node))
+                OR (o.kind = 'role.relocate' AND json_extract(o.params, '$.role') IN ('app-dev', 'app-prod')
+                    AND (o.node = m.node OR json_extract(o.params, '$.from') = m.node))
            ))
          ) LIMIT 1")?
         .bind(id).bind(candidate).scalar::<i64>().await?.is_some())

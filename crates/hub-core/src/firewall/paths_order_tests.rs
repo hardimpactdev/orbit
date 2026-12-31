@@ -287,11 +287,13 @@ async fn a_switch_waits_for_the_order_that_uses_a_path(app: Application) {
     succeeded(&second.ends().await, "after the switch");
 }
 
-/// One Operation has its turn before the switch and needs the Route sends of a node. Another one has those and waits for the switch, which
-/// waits for the first. So that one is before the switch too: nobody waits forever, and the first keeps its admission all the time.
+/// One Operation has its turn before the switch and needs the Route sends of a node. Another one takes those for a path to another port and
+/// comes after the switch. It has them no more while it waits: the first one ends, then the switch, and only then the second one opens
+/// anything.
 #[laravel::test(app = app)]
-async fn whoever_holds_up_an_admitted_operation_does_not_wait_for_its_switch(app: Application) {
-    static ASKED: Notify = Notify::const_new();
+async fn whoever_waits_for_a_switch_holds_nothing_that_an_admitted_operation_needs(
+    app: Application,
+) {
     static NEEDS: Notify = Notify::const_new();
     let state = switchable(&app).await;
     let sends = || [Key::new(ResourceKind::RouteSend, "dev")];
@@ -303,33 +305,75 @@ async fn whoever_holds_up_an_admitted_operation_does_not_wait_for_its_switch(app
             admitted_first.send(()).unwrap();
             NEEDS.notified().await;
             let _sends = state.locks.claim(sends(), None).await.unwrap();
+            assert_eq!(paths().await, [("dev".to_owned(), 3000)]);
             let node = db::get_node("legacy").await.unwrap().unwrap();
             assert_eq!(node.firewall.access, Access::Legacy);
-            assert_eq!(node.firewall.switch, None, "nothing came in between");
             drop(admission);
             Ok(json!({}))
         })
         .await
     });
     first_is.await.unwrap();
+    let switch = ask_for_strict(&state, "legacy").await;
     let hub = AppState::clone(&state);
     let second = laravel::task::spawn(async move {
         run(&hub, move |state| async move {
-            let _sends = state.locks.claim(sends(), None).await.unwrap();
-            ASKED.notified().await;
-            drop(open(&state, vec![way("legacy", "other", 3001)]).await?);
-            Ok(json!({}))
+            let hub = &state;
+            let held = unlocked(hub, move || async move {
+                let sends = hub.locks.claim(sends(), None).await.unwrap();
+                Ok((sends, open(hub, vec![way("legacy", "other", 3001)]).await?))
+            });
+            let (_sends, _admission) = held.await?;
+            Ok(json!({"admitted": admitted(&state, "legacy", OTHER)}))
         })
         .await
     });
-    let switch = ask_for_strict(&state, "legacy").await;
-    ASKED.notify_one();
     until_waiting(1).await;
-    assert!(!second.is_finished(), "nobody waits for it yet");
+    assert!(!state.locks.held(&sends()[0]), "it let go of them");
     NEEDS.notify_one();
-    succeeded(&second.await.unwrap(), "it holds what the first one needs");
     succeeded(&first.await.unwrap(), "the first one");
     assert_eq!(switch.ends(&state).await.status, Status::Succeeded);
+    let second = second.await.unwrap();
+    assert_eq!(
+        second.result,
+        Some(json!({"admitted": [3001]})),
+        "{second:?}"
+    );
+}
+
+/// An extension opened its port and orders its exporter later. A switch that came and went in between, for which nobody waited, decides.
+#[laravel::test(app = app)]
+async fn an_extension_order_is_judged_by_a_switch_since_its_port_was_opened(app: Application) {
+    let state = switchable(&app).await;
+    for denies in [false, true] {
+        let hub = AppState::clone(&state);
+        let op = run(&state, move |state| async move {
+            drop(open(&state, vec![way("legacy", "dev", 3000)]).await?);
+            if denies {
+                rule("legacy", "deny", "3000", "10.44.0.12").await;
+            }
+            let access = if denies {
+                Access::Legacy
+            } else {
+                Access::Strict
+            };
+            for access in [access, Access::Strict] {
+                if let Some(op) = switch::start(&hub, "legacy", access).await? {
+                    let wait = Duration::from_secs(10);
+                    let ended = operations::wait_settled(&hub, op.id, wait).await;
+                    assert_eq!(ended.unwrap().status, Status::Succeeded);
+                }
+            }
+            drop(before_extension_order(&state, "legacy").await?);
+            Ok(json!({}))
+        })
+        .await;
+        if denies {
+            failed(&op, NOT_OPEN, "denies 3000/tcp");
+        } else {
+            succeeded(&op, "its table has the port");
+        }
+    }
 }
 
 /// The two jobs of the tests below, which a restart cuts off.

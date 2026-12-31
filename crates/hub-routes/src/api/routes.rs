@@ -890,20 +890,16 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
     let node = &route.node;
     let id = route.id;
     let member = (route.publication == "private" && previous == "active").then_some(node.as_str());
-    let cluster = operations::cluster_routes::RouteChanges::lock(&state, member).await?;
+    let mut held = hold_withdrawal(&state, member, node, contact).await?;
     rdb::set_status(id, "removing", Utc::now())
         .await
         .map_err(db_err)?;
-    let res = if contact {
-        converge(&state, node).await
-    } else {
-        Ok(json!({"contacted": false}))
-    };
+    let res = held.converge(&state, node, None).await;
     // The Cluster Router and DNS drop the Route while its row still reads `removing` (they publish only `active`
     // Routes), before the row goes: a failed refresh keeps the Route, so a retry of the destroy finishes it, instead
     // of a deleted Route the Router still sends visitors to.
     let res = match res {
-        Ok(caddy) => cluster.refresh().await.map(|()| caddy),
+        Ok(caddy) => held.cluster.refresh().await.map(|()| caddy),
         Err(error) => Err(error),
     };
     match &res {
@@ -1163,25 +1159,17 @@ impl Change {
         if routed || matches!(self, Self::Update { .. }) {
             operations::run(state, op, move |s| async move {
                 let member = route.node.clone();
-                let cluster = if routed {
-                    match hold_cluster(&s, &member, &route).await {
-                        Ok(cluster) => Some(cluster),
-                        Err(refused) => {
-                            self.fail_create(&route).await?;
-                            return Err(refused);
-                        }
-                    }
+                let around = if routed {
+                    Around::Cluster
                 } else {
-                    None
+                    self.around()
                 };
-                let _member = match (&cluster, &self) {
-                    (None, Self::Update { .. }) => hold_member(&s, &route).await?,
-                    _ => None,
-                };
-                let published = self.publish(&s, route).await?;
+                let mut held = self.hold(&s, &member, &route, around).await?;
+                let published = self.publish(&s, route, &mut held).await?;
+                let cluster = &held.cluster;
                 let committed = db::transaction(async |_| {
                     let committed = published.try_commit().await?;
-                    if let (Some(_), Some(cluster)) = (&committed, &cluster) {
+                    if let (Some(_), Some(cluster)) = (&committed, cluster) {
                         cluster.record_pending().await?;
                     }
                     Ok(committed)
@@ -1201,20 +1189,27 @@ impl Change {
             operations::run_committing(
                 state,
                 op,
-                move |s| async move { self.publish(&s, route).await },
+                move |s| async move {
+                    let member = route.node.clone();
+                    let mut held = self.hold(&s, &member, &route, Around::Nothing).await?;
+                    self.publish(&s, route, &mut held).await
+                },
                 PublishedRoute::commit,
             );
         }
     }
 
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
-    async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
+    async fn publish(
+        self,
+        state: &AppState,
+        route: Route,
+        held: &mut Publication<'_>,
+    ) -> Result<PublishedRoute, JobError> {
         let routes = std::slice::from_ref(&route);
         let send = if matches!(self, Self::Update { switch: true, .. }) {
-            let _send = claim_send(state, &route.node).await?;
-            let _admission = admit(state, &route.node, routes).await?;
             let upstream = route.upstream.clone().ok_or("proxy upstream missing")?;
-            operations::send_step(
+            let sent = operations::send_step(
                 state,
                 &route.node,
                 action::ROUTE_CADDY_SWITCH,
@@ -1224,9 +1219,11 @@ impl Change {
                     upstream
                 }),
             )
-            .await
+            .await;
+            held.send = None;
+            sent
         } else {
-            publish_step(state, &route.node, routes, "forward").await
+            held.publish(state, &route.node, routes, "forward").await
         };
         let caddy = match send {
             Ok(caddy) => caddy,
@@ -1249,6 +1246,31 @@ impl Change {
             }
         }
         Ok(published)
+    }
+
+    /// What a change that no Router follows holds beside its own send.
+    fn around(&self) -> Around {
+        match self {
+            Self::Create => Around::Nothing,
+            Self::Update { .. } | Self::Target => Around::Member,
+        }
+    }
+
+    /// [`hold_publication`] for this change of `route`. A new Route that is refused is `failed`.
+    async fn hold<'a>(
+        &self,
+        state: &'a AppState,
+        node: &'a str,
+        route: &Route,
+        around: Around,
+    ) -> Result<Publication<'a>, JobError> {
+        match hold_publication(state, node, std::slice::from_ref(route), around).await {
+            Ok(held) => Ok(held),
+            Err(refused) => {
+                self.fail_create(route).await?;
+                Err(refused)
+            }
+        }
     }
 
     async fn fail_create(&self, route: &Route) -> Result<(), String> {
@@ -1464,11 +1486,14 @@ async fn target_set(
             move |s| async move {
                 let mut candidate = route;
                 candidate.instance_id = Some(target_id);
-                let member = hold_member(&s, &candidate).await?;
-                let published = Change::Target.publish(&s, candidate).await?;
-                Ok((published, member))
+                let node = candidate.node.clone();
+                let change = Change::Target;
+                let held = change.hold(&s, &node, &candidate, change.around()).await?;
+                let (mut held, kept) = held.keeping_member();
+                let published = change.publish(&s, candidate, &mut held).await?;
+                Ok((published, kept))
             },
-            |(published, _member)| async move { published.commit().await },
+            |(published, _kept)| async move { published.commit().await },
         );
     }
     Ok(accepted(op))
@@ -1861,15 +1886,15 @@ pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
 /// Sends the node every Route it serves by the records. The Routes another running Operation holds go in `keep`: the node
 /// leaves them as it serves them, and their own Operation publishes or withdraws them.
 pub async fn converge(state: &AppState, node: &str) -> JobResult {
-    let _send = claim_send(state, node).await?;
-    converge_locked(state, node, &[], None).await
+    let _send = claim_cleared(state, node).await?;
+    send_sites(state, node, &[], None).await
 }
 
 /// [`converge`] with an explicit order step name, so multi-step jobs and rollbacks never share or shift order ids on
 /// resume.
 pub async fn converge_step(state: &AppState, node: &str, step: &str) -> JobResult {
-    let _send = claim_send(state, node).await?;
-    converge_locked(state, node, &[], Some(step)).await
+    let _send = claim_cleared(state, node).await?;
+    send_sites(state, node, &[], Some(step)).await
 }
 
 /// [`converge_step`] that publishes the `candidates`: new Routes, still `pending`, and changed ones, which replace their stored
@@ -1884,58 +1909,167 @@ pub async fn publish_step(
     candidates: &[Route],
     step: &str,
 ) -> JobResult {
-    let _send = claim_send(state, node).await?;
-    let _admission = admit(state, node, candidates).await?;
-    send_sites(state, node, candidates, Some(step)).await
+    let held = hold_publication(state, node, candidates, Around::Nothing).await;
+    held?.publish(state, node, candidates, step).await
 }
 
-/// Makes sure that `node` can serve the `candidates`, a private one also through the Router of its Cluster. The caller holds the node's
-/// RouteSend claim until it sent them, so nothing changes in between where this Caddy dials, and the answer as long, so no node on the
-/// way gets strict access in between.
-async fn admit(
-    state: &AppState,
-    node: &str,
+/// What a publication holds beside the node's Route sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Around {
+    Nothing,
+    /// The Cluster of a private Route on a node that has strict access, or is about to get it ([`hold_member`]).
+    Member,
+    /// The Cluster, whose Router and DNS follow the Route.
+    Cluster,
+}
+
+/// The right to publish Routes on a node, and all that has to stay as it is until everything that follows them did.
+pub struct Publication<'a> {
+    pub cluster: Option<operations::cluster_routes::RouteChanges<'a>>,
+    member: Option<crate::locks::Claim>,
+    /// None once the sites are sent.
+    send: Option<crate::locks::Claim>,
+    _admission: paths::Admission,
+}
+
+impl Publication<'_> {
+    /// Sends the node its sites with the `candidates` that this was held for. Other sends to it can follow then.
+    ///
+    /// # Errors
+    ///
+    /// Why the node did not take them.
+    pub async fn publish(
+        &mut self,
+        state: &AppState,
+        node: &str,
+        candidates: &[Route],
+        step: &str,
+    ) -> JobResult {
+        let _send = self.send.take();
+        send_sites(state, node, candidates, Some(step)).await
+    }
+
+    /// Takes out what a commit after the job still needs: the member's Cluster.
+    fn keeping_member(mut self) -> (Self, Option<crate::locks::Claim>) {
+        let member = self.member.take();
+        (self, member)
+    }
+}
+
+/// Holds what the publication of `candidates` on `node` needs, `around` it, the node's Route sends and an admission, so nothing changes in
+/// between where this Caddy dials, and no node on the way gets strict access. A private Route also has to be reached by the Router of the
+/// node's Cluster. While a switch comes first it holds none of that ([`paths::unlocked`]).
+///
+/// # Errors
+///
+/// [`paths::NOT_OPEN`] when a node on the way does not let a candidate through, and when the Cluster is busy. Nothing is sent then.
+pub async fn hold_publication<'a>(
+    state: &'a AppState,
+    node: &'a str,
     candidates: &[Route],
-) -> Result<paths::Admission, JobError> {
-    clear_departed(state, node).await?;
+    around: Around,
+) -> Result<Publication<'a>, JobError> {
     let private = candidates
         .iter()
         .any(|route| route.publication == "private");
+    let held = paths::unlocked(state, move || async move {
+        let cluster = match around {
+            Around::Cluster => {
+                Some(operations::cluster_routes::RouteChanges::lock(state, [node]).await?)
+            }
+            _ => None,
+        };
+        let member = match around {
+            Around::Member if private => hold_member(state, node).await?,
+            _ => None,
+        };
+        let send = claim_send(state, node).await?;
+        clear_departed(state, node).await?;
+        let admission = paths::open_routes(state, node, candidates, private);
+        Ok(Publication {
+            cluster,
+            member,
+            send: Some(send),
+            _admission: Box::pin(admission).await?,
+        })
+    });
     // Callers nest this deep: its state stays off their stack.
-    Box::pin(paths::open_routes(state, node, candidates, private)).await
+    Box::pin(held).await
 }
 
-/// Holds the Cluster of `member` for a change of `route` that its Router and DNS follow. The Router has to reach the member before
-/// that gets a private site.
-async fn hold_cluster<'a>(
-    state: &'a AppState,
-    member: &'a str,
-    route: &Route,
-) -> Result<operations::cluster_routes::RouteChanges<'a>, JobError> {
-    let cluster = operations::cluster_routes::RouteChanges::lock(state, [member]).await?;
-    if route.publication == "private" {
-        cluster.open_members().await?;
-    }
-    Ok(cluster)
-}
-
-/// Holds the Cluster of a private `route` for a change that its Router and DNS have nothing to follow in, such as another upstream or
-/// Instance. Visitors come through the Router all the same, so a node that has strict access, or is about to get it, has to admit it.
+/// Holds the Cluster of the private Routes on `node` for a change that its Router and DNS have nothing to follow in, such as another upstream
+/// or Instance. Visitors come through the Router all the same, so a node that has strict access, or is about to get it, has to admit it.
 /// One with legacy access does, and holds nothing up.
 async fn hold_member(
     state: &AppState,
-    route: &Route,
+    node: &str,
 ) -> Result<Option<crate::locks::Claim>, JobError> {
-    let node = db::get_node(&route.node).await.map_err(db_err)?;
-    let strict = node.is_some_and(|node| paths::may_be_strict(state, &node));
-    if route.publication != "private" || !strict {
+    let record = db::get_node(node).await.map_err(db_err)?;
+    if !record.is_some_and(|record| paths::may_be_strict(state, &record)) {
         return Ok(None);
     }
     // No admission check keeps every such change apart from those of the Cluster.
-    let cluster =
-        operations::cluster_routes::RouteChanges::lock_managed(state, &route.node).await?;
-    cluster.open_members().await?;
+    let cluster = operations::cluster_routes::RouteChanges::lock_managed(state, node).await?;
     Ok(Some(cluster.into_claim()))
+}
+
+/// What the withdrawal of Routes from a node holds: the Cluster whose Router and DNS follow it, and the node's Route sends when it gets an
+/// order.
+pub struct Withdrawal<'a> {
+    pub cluster: operations::cluster_routes::RouteChanges<'a>,
+    send: Option<crate::locks::Claim>,
+}
+
+impl Withdrawal<'_> {
+    /// Sends the node the sites that the records leave it, as `step` or as a counted order. Without its Route sends this sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why the node did not take them.
+    pub async fn converge(
+        &mut self,
+        state: &AppState,
+        node: &str,
+        step: Option<&str>,
+    ) -> JobResult {
+        match self.send.take() {
+            Some(_send) => send_sites(state, node, &[], step).await,
+            None => Ok(json!({"contacted": false})),
+        }
+    }
+}
+
+/// Holds the Cluster of `member`, when a private Route goes, and the Route sends of `node`, when that gets an order (`contact`). While a
+/// switch to strict access comes first it holds neither ([`paths::unlocked`]).
+///
+/// # Errors
+///
+/// When the Cluster is busy, or `node` or its Router has to keep an earlier configuration of it.
+pub async fn hold_withdrawal<'a>(
+    state: &'a AppState,
+    member: Option<&'a str>,
+    node: &'a str,
+    contact: bool,
+) -> Result<Withdrawal<'a>, JobError> {
+    let held = paths::unlocked(state, move || async move {
+        let cluster = operations::cluster_routes::RouteChanges::lock(state, member).await?;
+        let send = match contact {
+            true => Some(claim_cleared(state, node).await?),
+            false => None,
+        };
+        Ok(Withdrawal { cluster, send })
+    });
+    Box::pin(held).await
+}
+
+/// Holds the Route sends of `node` once it dropped what it left a Cluster with ([`clear_departed`]).
+async fn claim_cleared(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {
+    paths::unlocked(state, move || async move {
+        let send = claim_send(state, node).await?;
+        clear_departed(state, node).await?;
+        Ok(send)
+    })
+    .await
 }
 
 pub async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {
@@ -1951,17 +2085,6 @@ pub async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Cl
                 format_args!("{} stayed held", busy.name()),
             )
         })
-}
-
-/// Sends the projection while the caller holds the node's RouteSend claim.
-async fn converge_locked(
-    state: &AppState,
-    node: &str,
-    candidates: &[Route],
-    step: Option<&str>,
-) -> JobResult {
-    clear_departed(state, node).await?;
-    send_sites(state, node, candidates, step).await
 }
 
 /// A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site. A former Router whose

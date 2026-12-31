@@ -1150,3 +1150,91 @@ async fn a_new_router_of_a_direct_cluster_waits_for_a_switch_while_it_prepares(a
 async fn a_new_router_of_a_direct_cluster_is_judged_by_a_switch_that_ended(app: Application) {
     a_member_switches_while_the_candidate_prepares(app, Switched::Settled, true).await;
 }
+
+/// A private Route moves to a member that is about to get strict access, and somebody creates another private Route there meanwhile. That
+/// one needs the Cluster as the move does, and the member's firewall: it lets go of the Cluster while it waits for the switch. The move
+/// ends first, then the switch, and an operator's deny for the Router refuses the new Route without a site.
+#[laravel::test(app = router_agent)]
+async fn a_private_route_waits_for_a_switch_without_the_cluster_that_a_move_needs(
+    app: Application,
+) {
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    routed_dev_nodes(&s).await;
+    web_project(&s).await;
+    let body =
+        json!({"project": "shop", "node": "source", "name": "default", "domain": "shop.orbit"});
+    let path = "/api/v1/instances";
+    let op = router_operation(&s, Method::POST, path, Some(body), "instance.create").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let id = op["input"]["instance_id"].as_i64().unwrap();
+    make_switchable(&s, "destination").await;
+    let agent = s.bus.agent().unwrap();
+    let sites = || {
+        let runs = agent.runs().into_iter();
+        let sent = runs
+            .filter(|run| run.node == "destination" && run.kind == action::ROUTE_CADDY_CONVERGE);
+        sent.map(|run| run.params["sites"].to_string())
+            .collect::<String>()
+    };
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    let hub = s.clone();
+    let moved = laravel::task::spawn(async move {
+        let path = format!("/api/v1/instances/{id}/transfer");
+        let body = Some(json!({"node": "destination"}));
+        router_operation(&hub, Method::POST, &path, body, "instance.transfer").await
+    });
+    agent.wait_for_held_receipt().await;
+    deny_on(&s, "destination", WIREGUARD).await;
+    let switch = queue_strict(&s, "destination").await;
+    let hub = s.clone();
+    let second = laravel::task::spawn(async move {
+        let body = Some(route_body("destination", "second.orbit"));
+        router_operation(&hub, Method::POST, "/api/v1/routes", body, "route.create").await
+    });
+    until_waiting(1).await;
+    agent.hold(false);
+    s.bus.release_held();
+
+    let op = moved.await.unwrap();
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(!switch.began() && !second.is_finished());
+    assert!(sites().contains("shop.orbit") && !sites().contains("second.orbit"));
+    let done = switch.ends(&s).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    let op = second.await.unwrap();
+    assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+    let error = op["error"].as_str().unwrap();
+    assert!(error.contains("denies 443/tcp to 10.44.0.10"), "{error}");
+    assert!(!sites().contains("second.orbit"));
+}
+
+/// The relocation of an app role moves Instances with their private Routes, and needs the Cluster while a switch to strict access waits for it.
+/// So no change of that Cluster, which would keep it and wait for the switch, starts beside it, whichever of the two members it is about.
+#[laravel::test(app = router_agent)]
+async fn no_cluster_change_starts_beside_the_relocation_of_its_members_apps(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    db::set_role("joining", "ingress", "active", Utc::now())
+        .await
+        .unwrap();
+    for (to, from) in [("existing", "fresh"), ("fresh", "existing")] {
+        let input = json!({"role": "app-prod", "from": from});
+        let kind = orbit_hub_core::operations::kinds::ROLE_RELOCATE;
+        let relocation = crate::operations::record(to, kind, input).await.unwrap();
+        let path = "/api/v1/clusters/1/router/joining";
+        let (status, res) = call(&s, Method::PUT, path, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "cluster.router_busy", "{res}");
+        let over =
+            "UPDATE operations SET status = 'succeeded', finished_at = created_at WHERE id = ?1";
+        let query = db::sql(over).unwrap().bind(relocation.id.to_string());
+        query.statement().await.unwrap();
+        s.locks.release(relocation.id);
+    }
+    assert!(!clusters::routing_busy(1, None).await.unwrap());
+}

@@ -11,6 +11,7 @@
 //!
 //! A failed create or destroy leaves the Instance `failed`, to destroy and create again.
 
+use crate::api::routes as route_api;
 use crate::operations::JobError;
 
 use std::time::{Duration, Instant};
@@ -299,24 +300,25 @@ pub(super) async fn publish_routes(
         .iter()
         .any(|r| private(r) && matches!(r.status.as_str(), "pending" | "active"))
         .then_some(i.node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
     let pending: Vec<rdb::Route> = routes
         .into_iter()
         .filter(|r| r.status == "pending")
         .collect();
     if pending.is_empty() {
+        let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
         cluster.refresh().await?;
         return Ok(None);
     }
-    let published = async {
-        if pending.iter().any(private) {
-            cluster.open_members().await?;
-        }
-        crate::api::routes::publish_step(state, &i.node, &pending, "publish").await
+    let around = match member {
+        Some(_) => route_api::Around::Cluster,
+        None => route_api::Around::Nothing,
     };
-    published
-        .await
-        .map_err(|e: JobError| e.map_message(|text| format!("route: {text}")))?;
+    let failed = |e: JobError| e.map_message(|text| format!("route: {text}"));
+    // Kept until the Router follows, too.
+    let held = route_api::hold_publication(state, &i.node, &pending, around);
+    let mut held = held.await.map_err(failed)?;
+    let published = held.publish(state, &i.node, &pending, "publish").await;
+    published.map_err(failed)?;
     crate::db::transaction(async |_| {
         for route in &pending {
             rdb::set_status(route.id, "active", Utc::now()).await?;
@@ -325,7 +327,9 @@ pub(super) async fn publish_routes(
     })
     .await
     .map_err(db_err)?;
-    cluster.refresh().await?;
+    if let Some(cluster) = &held.cluster {
+        cluster.refresh().await?;
+    }
     Ok(i.domain.clone())
 }
 
@@ -425,7 +429,7 @@ pub(super) async fn withdraw_routes(
         .iter()
         .any(|r| r.publication == "private" && matches!(r.status.as_str(), "active" | "removing"))
         .then_some(node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
+    let mut held = route_api::hold_withdrawal(state, member, &node, plan.contact).await?;
     for r in &routes {
         if r.status == "active" {
             rdb::set_status(r.id, "removing", Utc::now())
@@ -434,13 +438,13 @@ pub(super) async fn withdraw_routes(
         }
     }
     let res = if plan.contact {
-        let converge = crate::api::routes::converge_step(state, &node, step);
+        let converge = held.converge(state, &node, Some(step));
         phases.run_async("caddy", converge).await
     } else {
         Ok(Value::Null)
     };
     if res.is_ok() {
-        phases.run_async("cluster", cluster.refresh()).await?;
+        phases.run_async("cluster", held.cluster.refresh()).await?;
     }
     for r in &routes {
         match (&res, delete) {
