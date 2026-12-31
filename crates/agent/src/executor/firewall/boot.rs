@@ -6,6 +6,9 @@
 //! interfaces by name, and the zones are the saved ones. A grant for an address that is not up yet comes with the agent's
 //! next repair, as after every start.
 //!
+//! While an attempt to retire `ufw` is marked ([`super::retire`]), the unit loads that attempt's table: `ufw` can be off
+//! then, and the agent brings it back only later.
+//!
 //! The agent installs the unit on a node whose confirmed mode is `Enforce`, and takes it away when `ufw` decides. It never
 //! starts it: the running node has its table. Nothing requires the unit, so when it fails the boot goes on, the agent
 //! loads the table as it starts, and the node reports why ([`BootUnit`]).
@@ -22,7 +25,10 @@ use super::*;
 const UNITS: &str = "/etc/systemd/system";
 
 /// How long one `systemctl` command may take.
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
+
+/// How many of them one install or removal and the look after it run at most.
+pub(super) const COMMANDS: u32 = 5;
 
 /// The longest reason a failed run leaves behind, in characters.
 const REASON: usize = 300;
@@ -162,9 +168,14 @@ impl Systemd<'_> {
         (self.systemctl)(args).map(drop)
     }
 
+    /// Whether something has the unit's place.
+    pub(super) fn has(&self, prefix: &str) -> bool {
+        fs::symlink_metadata(self.units.join(unit(prefix))).is_ok()
+    }
+
     /// Installs and enables the unit, or finishes an install that was cut off. A repeat changes nothing. Answers whether
     /// this one did.
-    fn install(&self, prefix: &str) -> Result<bool, String> {
+    pub(super) fn install(&self, prefix: &str) -> Result<bool, String> {
         let unit = unit(prefix);
         let path = self.units.join(&unit);
         let mut changed =
@@ -186,7 +197,7 @@ impl Systemd<'_> {
     }
 
     /// Takes the unit away, its file last, so that one that was cut off goes on. Answers whether there was one.
-    fn remove(&self, prefix: &str) -> Result<bool, String> {
+    pub(super) fn remove(&self, prefix: &str) -> Result<bool, String> {
         let unit = unit(prefix);
         let path = self.units.join(&unit);
         if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
@@ -200,7 +211,7 @@ impl Systemd<'_> {
         Ok(true)
     }
 
-    fn observe(&self, prefix: &str) -> Result<BootUnit, String> {
+    pub(super) fn observe(&self, prefix: &str) -> Result<BootUnit, String> {
         let unit = unit(prefix);
         let path = self.units.join(&unit);
         let is_installed = match fs::read(&path) {
@@ -222,14 +233,20 @@ impl Systemd<'_> {
 
 impl<N: Copy> HostFirewall<'_, N> {
     /// Makes the unit follow the confirmed mode. Before there is one, nothing changes. A failure is logged and shows in the
-    /// node's state: it stops neither the agent nor the change of the table.
+    /// node's state: it stops neither the agent nor the change of the table. A marked attempt to retire `ufw` keeps the unit
+    /// as it is.
     pub(super) fn settle_boot_unit(&self) {
         let Some(systemd) = &self.systemd else { return };
         let prefix = &self.roles.prefix;
-        let settled = self.held().and_then(|held| match held.mode {
-            Some(PolicyMode::Enforce) => systemd.install(prefix),
-            Some(_) => systemd.remove(prefix),
-            None => Ok(false),
+        let settled = self.protection().and_then(|protection| {
+            if protection.is_some() {
+                return Ok(false);
+            }
+            match self.held()?.mode {
+                Some(PolicyMode::Enforce) => systemd.install(prefix),
+                Some(_) => systemd.remove(prefix),
+                None => Ok(false),
+            }
         });
         match settled {
             Ok(true) => tracing::info!(unit = unit(prefix), "firewall boot unit settled"),
@@ -253,8 +270,8 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// Loads the saved confirmed table, and answers whether the kernel held another. On a shared host nothing changes.
     ///
     /// It makes up nothing: without a confirmed policy it fails, and the kernel stays as it is. A candidate that waits for
-    /// its confirmation is no part of what is saved, and the agent settles it. So does it with rules that `ufw` still has to
-    /// delete, since `ufw` is not asked here.
+    /// its confirmation is no part of what is saved, unless `ufw` can be off for it, and the agent settles it. So does it
+    /// with rules that `ufw` still has to delete, since `ufw` is not asked here.
     pub(super) fn restore_saved(&self) -> Result<bool, String> {
         if self.saved()?.is_none() {
             return Ok(false);
@@ -267,8 +284,11 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         }
     }
 
-    /// The confirmed policy of a node that enforces it; None on a shared host.
+    /// The confirmed policy of a node that enforces it, or the one of a marked attempt to; None on a shared host.
     fn saved(&self) -> Result<Option<Stored>, String> {
+        if let Some(protection) = self.protection()? {
+            return Ok(Some(protection));
+        }
         let stored = self.load()?;
         if stored.mode == Some(PolicyMode::Coexist) {
             return Ok(None);
@@ -324,4 +344,4 @@ pub(crate) fn command() -> Result<(), String> {
 
 #[cfg(test)]
 #[path = "boot_tests.rs"]
-mod tests;
+pub(super) mod tests;

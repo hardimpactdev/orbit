@@ -590,6 +590,21 @@ mod tests {
         }
     }
 
+    /// Only a Linux agent has the two handlers. Every agent reports the shared list, a Mac's too.
+    #[test]
+    fn only_an_agent_that_adds_it_announces_that_it_retires_ufw() {
+        const CAPABILITY: &str = crate::FIREWALL_UFW_RETIRE_CAPABILITY;
+        let supports = |state: &NodeState| {
+            let report = serde_json::to_value(state).unwrap();
+            let known: KnownRoles = serde_json::from_value(report).unwrap();
+            known.supports(CAPABILITY)
+        };
+        let mut report = state();
+        assert!(!supports(&report));
+        report.extra_capabilities = vec![CAPABILITY.into()];
+        assert!(supports(&report));
+    }
+
     #[test]
     fn vm_observations_are_optional_and_round_trip() {
         use crate::vm_link::{RemoteControlStatus, VmObservation};

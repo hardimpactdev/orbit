@@ -233,6 +233,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::FIREWALL_APPLY | action::DNS_CONVERGE => {
             ACTION_TIMEOUT + confirm::TURN + confirm::LIMIT
         }
+        // The node asks this Hub twice, and `ufw` can take its time to stop and to come back.
+        action::FIREWALL_UFW_RETIRE => {
+            ACTION_TIMEOUT + orbit_proto::firewall::ufw::RETIRE_LIMIT
+        }
         // They change the firewall without a confirmation, after the change ahead of them.
         action::HUB_SWITCH_CONFIRM
         | action::HUB_SWITCH_ROLLBACK
@@ -2045,6 +2049,11 @@ pub(crate) mod tests {
         // One that switches the access is confirmed in the same time.
         let switch = json!({"snapshot": {"access": "strict"}, "switch": "firewall-switch-1"});
         assert!(order_timeout(action::FIREWALL_APPLY, &switch) >= worst_case + ACTION_TIMEOUT);
+        // The agent checks that its slowest way through a retirement of `ufw` fits in the limit.
+        assert_eq!(
+            budget(action::FIREWALL_UFW_RETIRE),
+            orbit_proto::firewall::ufw::RETIRE_LIMIT + ACTION_TIMEOUT
+        );
         for kind in [
             action::HUB_SWITCH_EXECUTE,
             action::HUB_SWITCH_CONFIRM,

@@ -166,13 +166,19 @@ fn collect(readers: Readers, limit: Duration) -> Audit {
 
 /// Text from outside Orbit as the audit shows it: redacted, without control characters, at most [`MAX_TEXT`] bytes.
 fn text(raw: &str) -> String {
+    let mut plain = plain(raw);
+    plain.truncate(plain.floor_char_boundary(MAX_TEXT));
+    plain
+}
+
+/// Text from outside Orbit, redacted and without control characters, however long it is.
+pub(super) fn plain(raw: &str) -> String {
     let mut plain = orbit_redact::redact_credentials(raw);
     if plain.contains(char::is_control) {
         plain.retain(|c| !c.is_control());
         // A control character can have split what the first pass looked for.
         plain = orbit_redact::redact_credentials(&plain);
     }
-    plain.truncate(plain.floor_char_boundary(MAX_TEXT));
     plain
 }
 
