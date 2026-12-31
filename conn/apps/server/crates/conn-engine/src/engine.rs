@@ -586,6 +586,7 @@ impl SqliteEngine {
         for (thread_id, _) in &unfinished {
             if held.insert(thread_id.as_str()) {
                 commands::cancel_buffered_notifications(&mut tx, thread_id)?;
+                crate::pull_requests::reconcile_wakes(&mut tx, thread_id, None)?;
                 commands::hold_queue(&mut tx, thread_id)?;
             }
         }

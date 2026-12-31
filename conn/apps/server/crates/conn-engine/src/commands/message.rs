@@ -448,10 +448,21 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         return Err(CommandError::ThreadArchived(refusal));
     }
     // Both a late decline and end-of-turn recovery dispatch the same message again.
-    if c.steer_follow_up_of_run_id.is_some()
-        && crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)?
-    {
-        return Ok(vec![]);
+    if c.steer_follow_up_of_run_id.is_some() {
+        if crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)? {
+            return Ok(vec![]);
+        }
+        if let Some(message) = tx
+            .entity(&c.thread_id, "messages", &c.message_id)?
+            .filter(crate::pull_requests::is_watch_wake)
+        {
+            let Some(current) = crate::pull_requests::for_delivery(tx, &c.thread_id, message)?
+            else {
+                return Ok(vec![]);
+            };
+            c.text = current["text"].as_str().unwrap_or_default().to_owned();
+            c.notification = Some(current["notification"].clone());
+        }
     }
     // A steer fallback cannot create a second live or completed follow-up for the same
     // `(source run, message)` pair (e.g. if `end_run` and a late steer decline race). A

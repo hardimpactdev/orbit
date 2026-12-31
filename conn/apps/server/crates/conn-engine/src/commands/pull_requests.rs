@@ -329,12 +329,10 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
                 .payload_instance(),
         )?;
     }
-    let Some(wake) = wake else {
+    let Some(wake) = wake.filter(|_| outdated.first() != Some(&true)) else {
+        crate::pull_requests::reconcile_wakes(tx, &thread_id, None)?;
         return Ok(vec![]);
     };
-    if outdated.first() == Some(&true) {
-        return Ok(vec![]);
-    }
     let sections = wake["sections"].as_array();
     let mut terminal = false;
     let stamps: Vec<Value> = entries
@@ -344,7 +342,25 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
             let mut stamp = crate::pull_requests::entry_key(entry);
             if let Some(map) = stamp.as_object_mut() {
                 map.insert("watchStartedAt".into(), entry["startedAt"].clone());
-                let head = if entry["includesRemarks"] == true {
+                for field in ["changeKinds", "failedChecks"] {
+                    if entry[field]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                    {
+                        map.insert(field.into(), entry[field].clone());
+                    }
+                }
+                let has_change = |kind: &str| {
+                    entry["changeKinds"]
+                        .as_array()
+                        .is_some_and(|kinds| kinds.iter().any(|k| k == kind))
+                };
+                if has_change("merge-queue-removed")
+                    && let Some(id) = entry["watch"]["mergeQueueRemovalId"].as_str()
+                {
+                    map.insert("mergeQueueRemovalId".into(), json!(id));
+                }
+                let head = if entry["includesRemarks"] == true || has_change("remarks") {
                     Value::Null
                 } else {
                     entry["watch"]["headSha"].clone()
@@ -362,8 +378,12 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
                     map.insert("watchEnded".into(), json!(true));
                     // Comment exhaustion saves an endedWatch. Giving up on host reads fails.
                     // Only a merge or close ends a watch with a completed or updated notice.
-                    terminal |= entry["endedWatch"].is_null()
-                        && matches!(notice["outcome"].as_str(), Some("completed" | "updated"));
+                    if entry["endedWatch"].is_null()
+                        && matches!(notice["outcome"].as_str(), Some("completed" | "updated"))
+                    {
+                        map.insert("watchTerminal".into(), json!(true));
+                        terminal = true;
+                    }
                 }
             }
             stamp
@@ -386,7 +406,7 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
         }
         notification["source"] = source;
     }
-    message_dispatch(
+    let effects = message_dispatch(
         tx,
         json!({
             "type": "message.dispatch",
@@ -401,5 +421,7 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
             "createdBy": "agent",
             "creationSource": "server",
         }),
-    )
+    )?;
+    crate::pull_requests::reconcile_wakes(tx, &thread_id, wake["messageId"].as_str())?;
+    Ok(effects)
 }

@@ -2170,6 +2170,8 @@ async fn watched_api_held(
                         return Json(json!({"errors": [{"message": "Something went wrong"}]}));
                     }
                     pr["headRefOid"] = now["head"].clone();
+                    pr["isInMergeQueue"] = now["queued"].clone();
+                    pr["mergeQueueRemovals"] = now["removals"].clone();
                     pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] =
                         json!({"nodes": now["contexts"], "pageInfo": {"hasNextPage": false, "endCursor": null}});
                     pr["comments"] = json!({"nodes": now["comments"], "pageInfo": {"hasNextPage": false}});
@@ -2197,6 +2199,88 @@ async fn watched_api_held(
         axum::serve(listener, router).await.expect("stub API");
     });
     (base, task)
+}
+
+#[tokio::test]
+async fn startup_sweeps_existing_watches_and_stamps_each_pr_in_the_batch() {
+    let dir = TestDir::new();
+    let shell = shell(&dir.0);
+    let head = "1111111111111111111111111111111111111111";
+    let state = Arc::new(Mutex::new(
+        json!({"head":head, "queued":false, "comments":[],
+        "contexts":[{"__typename":"StatusContext","context":"ci","state":"FAILURE"},
+                    {"__typename":"StatusContext","context":"lint","state":"FAILURE"}]}),
+    ));
+    let (base, task) = watched_api(state).await;
+    let started = "2026-11-16T00:00:00.000Z";
+    let link = |number: u64, previous: &str| {
+        json!({"host":"github.com","repository":"a/b","number":number,
+        "url":format!("https://github.com/a/b/pull/{number}"),"source":"agent","linkedAt":started,
+        "snapshot":null,"stack":null,"watch":{"startedAt":started,"headSha":head,
+            "failedChecks":[previous],"passed":false,"conflicting":false,"remarksThrough":started,
+            "remarkIds":[],"wakes":0,"checksPending":false}})
+    };
+    shell.snapshot.lock().unwrap()["threads"] = json!([{"id":"t1","projectId":"p1",
+        "title":"T","pullRequests":[link(7,"lint"),link(8,"ci")]}]);
+    let loop_task = tokio::spawn(watches::run(panel(shell.clone(), &dir, &base)));
+    let sync = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(sync) = shell.syncs.lock().unwrap().pop() {
+                break sync;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("immediate sweep without a shell update");
+    loop_task.abort();
+    task.abort();
+    for (entry, name) in [(&sync, "ci"), (&sync["others"][0], "lint")] {
+        assert_eq!(entry["changeKinds"], json!(["checks-failed"]), "{sync}");
+        assert_eq!(entry["failedChecks"], json!([name]));
+    }
+}
+
+#[tokio::test]
+async fn a_cold_sweep_records_queue_reentry_quietly_and_keeps_polling() {
+    let dir = TestDir::new();
+    let shell = shell(&dir.0);
+    let state = Arc::new(Mutex::new(json!({
+        "head": "1111111111111111111111111111111111111111",
+        "contexts": [{"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"}],
+        "comments": [], "queued": true, "removals": {"nodes": [{"id":"R2","reason":"MANUAL"}]}
+    })));
+    let (base, task) = watched_api(state.clone()).await;
+    let started = "2026-11-16T00:00:00.000Z";
+    let thread = |watch: &Value| {
+        json!({"id":"t1","projectId":"p1","title":"T",
+        "pullRequests":[{"host":"github.com","repository":"a/b","number":7,
+            "url":"https://github.com/a/b/pull/7","source":"agent","linkedAt":started,
+            "snapshot":null,"stack":null,"watch":watch}]})
+    };
+    let watch = json!({"startedAt":started,"headSha":null,"failedChecks":[],"passed":false,
+        "conflicting":false,"awaitingBaseline":"all","remarksThrough":started,"remarkIds":[],
+        "wakes":0,"mergeQueueRemovalId":"R1","inMergeQueue":false});
+    shell.snapshot.lock().unwrap()["threads"] = json!([thread(&watch)]);
+    let mut watcher = watches::Watcher::new(panel(shell.clone(), &dir, &base));
+    watcher.pass(None).await;
+    let quiet = shell.syncs.lock().unwrap().pop().unwrap();
+    assert!(quiet.get("wake").is_none(), "{quiet}");
+    assert_eq!(quiet["watch"]["inMergeQueue"], true);
+    assert_eq!(quiet["watch"]["mergeQueueRemovalId"], "R2");
+    assert_eq!(quiet["watch"]["checksPending"], false);
+    shell.snapshot.lock().unwrap()["threads"] = json!([thread(&quiet["watch"])]);
+    state.lock().unwrap()["queued"] = json!(false);
+    watcher.pass(None).await;
+    let left = shell
+        .syncs
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("next normal sweep");
+    assert_eq!(left["watch"]["inMergeQueue"], false);
+    assert!(left.get("wake").is_none(), "{left}");
+    task.abort();
 }
 
 /// The watch loop reads a watched pull request through `gh`'s login and the panel's client,
@@ -2274,6 +2358,8 @@ async fn a_watched_pull_request_wakes_its_thread_when_its_checks_or_comments_cha
             .is_some_and(|id| id.starts_with("message:pr-watch:"))
     );
     assert_eq!(woke["watch"]["failedChecks"], json!(["ci"]));
+    assert_eq!(woke["changeKinds"], json!(["checks-failed", "remarks"]));
+    assert_eq!(woke["failedChecks"], json!(["ci"]));
 
     // A pass with nothing new sends nothing.
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([thread(&woke["watch"])]);

@@ -52,6 +52,9 @@ mod linked_roots;
 #[path = "engine_tests/orbit_tasks.rs"]
 mod orbit_tasks;
 
+#[path = "engine_tests/pr_wakes.rs"]
+mod pr_wakes;
+
 #[path = "engine_tests/membership.rs"]
 mod membership;
 

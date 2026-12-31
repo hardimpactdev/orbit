@@ -443,12 +443,14 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: f
         mergeability == Some("conflicting")
     };
 
+    let in_merge_queue = detail.get("inMergeQueue").and_then(Value::as_bool);
     let removal = detail.get("mergeQueueRemoval").filter(|v| v.is_object());
     let stored_removal = watch.get("mergeQueueRemovalId");
     if let Some(removal) = removal {
         let id = removal.get("id").unwrap_or(&Value::Null);
         let started = parse(string(watch, "startedAt").unwrap_or_default());
-        if removal["reason"] != "merged"
+        if in_merge_queue != Some(true)
+            && removal["reason"] != "merged"
             && Some(id) != stored_removal
             && (stored_removal.is_some()
                 || parse(string(removal, "removedAt").unwrap_or_default())
@@ -488,6 +490,9 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: f
     next.insert("conflicting".into(), json!(conflicting));
     if let Some(rebase) = rebase_required {
         next.insert("rebaseRequired".into(), rebase);
+    }
+    if let Some(queued) = in_merge_queue {
+        next.insert("inMergeQueue".into(), json!(queued));
     }
     next.insert("mergeQueueRemovalId".into(), merge_queue_removal_id);
     next.insert("wakes".into(), json!(wakes));
@@ -1009,6 +1014,24 @@ pub fn message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejoined_queue_consumes_the_removal_without_announcing_it() {
+        let watch = json!({"mergeQueueRemovalId": "previous"});
+        let mut detail = json!({"inMergeQueue": true, "mergeQueueRemoval": {"id": "removed"}});
+        let queued = evaluate(&watch, &detail, None, 0.0);
+        assert!(queued.changes.is_empty());
+        assert_eq!(queued.next["mergeQueueRemovalId"], "removed");
+        assert_eq!(queued.next["inMergeQueue"], true);
+        detail["inMergeQueue"] = json!(false);
+        let left = evaluate(&queued.next, &detail, None, 0.0);
+        assert!(left.changes.is_empty());
+        assert_eq!(left.next["inMergeQueue"], false);
+        assert_eq!(
+            evaluate(&watch, &detail, None, 0.0).changes,
+            [Change::MergeQueueRemoved(None)]
+        );
+    }
 
     #[test]
     fn workflow_runs_take_the_last_run_on_the_first_line() {
