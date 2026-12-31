@@ -590,50 +590,163 @@ A screen reader hears of the axis the moment and every row's number, of a chart 
 
 #### What Orbit cannot measure yet
 
-The lab invents these. Build the row with what there is, and leave out what is not known: no zero, no estimate.
+The lab invents every number. This is what Orbit has of each, page by page: a page is built from what is answered, and leaves out the rest: no zero, no guess. Checked on 31 December 2026 against `main` at `0a892bfa8`: the contract (`docs/openapi.json`), the code, and real answers of a fleet of that day.
 
-| Shown | Today |
-| --- | --- |
-| CPU and memory of a machine | measured by node_exporter on Linux and macOS, kept for 32 days. An offline machine, or one without the exporter, has no line |
-| CPU and memory of each instance and process | only on machines that measure their containers: Linux with Docker, by cAdvisor. Everywhere else a machine names programs, system and waiting for the disk, then "Not measured per instance", and an instance has one line in place of its rows ([both](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&state.mission-control.eachInstance=not%20measured) [states](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured)) |
-| Disk of each instance | not at all. A machine's disk names its volumes |
-| Visitors over time | Plausible is read for totals and top pages of three periods, not for hours or days, and its "24 hours" begin at midnight. The columns need its time series |
-| What a deployment waited for | from merge to live is known as a median of merged tasks, by hour and by day. How much of it was waiting to start is not: a deployment has when it started and ended, not when its change was merged |
-| Deployments of 30 days | the 50 newest finished ones of each instance are listed |
-| Vulnerabilities | advisories of a project's locked packages, as they are now, and whether a machine's kernel has a security update. Not known are those of a machine's other packages, how many there were at an earlier moment, and what is accepted, exposed or being fixed |
-| Updates | known are what maintenance changed on a machine (its 100 newest receipts), the version a tool could have, and whether a machine waits for a restart. Not known are since when something is behind, and how many were at an earlier moment |
-| Tokens of each model over time | tokens are known by hour and by day for all models together |
-| Activity: how many commands, by command and by caller | not counted. The Hub has only the records: `activity-list` gives 200 at most at a time, narrowed by `command`, `caller_node`, `status` and `since`, so counting them means reading all. Cheap would be a counter that the Hub raises when it writes a record, by command, caller and result (`orbit_hub_commands_total`), which Prometheus reads as it reads the task figures: some hundred series, no query. Successful reads are recorded once a minute at most and left out of the list, so a counter should leave them out too, or count them apart; the row says that they are not in it |
-| Activity: failed ones, and as what | the same counter, with the error's code where there is one. The codes are a fixed set of the Hub's own, but by command, caller and code there can be many: count the code without the caller. Who gave a failed one is then known by command, not by code |
-| Activity: what stands out | nothing the Hub works out. The page compares the counters of the period with those of the one before. Since when something fails is the first hour in which its counter rose; who gives it comes from the newest records |
-| Activity: how long, usually and at the slowest 5% | each record has its `duration_ms`. Over time it needs a histogram of it by command, whose steps have to reach from a millisecond to a minute, each about three times the last: ten series for each command. By caller it is not worth its price: show the slowest commands there |
-| Activity: how long a job took | not here. A command that starts a job is answered at once, and in its record succeeds whatever becomes of the job. What the Hub notes when a deployment ends (`instance.deploy`, with the whole length and no caller) is not a command: the page leaves it out, it is in Operations |
-| Activity: narrowing the list | `activity-list` can do command, caller, status and since. It lacks an end for a moment (`until`), the error's code, the shortest duration with the slowest first, "no caller", and how many there are |
+- **Answered:** a read of the Hub has it. The read and its field are named.
+- **Needs a read:** it is measured or recorded already, in Prometheus or in the Hub's own database, and no read gives it out.
+- **Not counted:** nobody knows it. Named are the counter, its labels and where it would be raised.
 
-The rows of the pages that are not approved yet:
+| Page | Can be built today | Missing |
+| --- | --- | --- |
+| [AI router](#ai-router-today) | nearly whole | what a model spent in one column; the chart of one provider |
+| [Dashboard](#dashboard-today) | ten of eleven rows, most of them with fewer names | Vulnerabilities; visitors by hour in 7 days; the line of a disk |
+| [Nodes](#nodes-today) | list, CPU, memory, and how full a disk is | the line of a disk; what runs on a machine; uptime |
+| [Operations](#operations-today) | both rows, without their names | which kinds, and with them what runs too long; a target and a step in the list |
+| [Instances](#instances-today) | in production, but for visitors in 7 days | in development CPU and memory |
+| [Projects](#projects-today) | list, and deployments by paging | vulnerabilities as a number; one project's charts |
+| [Schedules](#schedules-today) | the list with its last run | both rows, though most of it is recorded |
+| [Routes](#routes-today) | the list | both rows, though both are measured; certificates |
+| [Activity](#activity-today) | the list | all three rows, though all of it is recorded |
+| [Firewall](#firewall-today) | the list, and how many rules are not in place | blocked attempts |
+| [Databases](#databases-today) | the list with sizes, a query for each | both rows, last backup |
+| [Processes](#processes-today) | what Orbit wants of each | both rows, and whether a process runs |
 
-| Shown | Where it would come from |
-| --- | --- |
-| Requests by domain | Prometheus: `caddy_http_requests_total`, which every machine that serves Routes counts by `host`. Known today |
-| Failed answers by domain | Prometheus: Caddy's `caddy_http_request_duration_seconds_count` with a `code` from 500, by `host`. Known today. A request that never reached Caddy is in neither |
-| How long a certificate lasts | the Hub knows the end of each machine's own certificate, which private domains hang on, but no route's answer has it. A public domain's is not known: Caddy keeps it and has no figure for it |
-| Blocked attempts by machine and port | not over time. A machine's own table counts the packets of each rule since it was last loaded, and only `firewall-audit` reads that; what no rule names is refused without being counted. It needs a counter there, and the agent to write it for the node exporter, as it does for `orbit_site_*` |
-| Restarts, and those after a crash | not kept. The Hub has the last `runtime_status` a machine reported of each process, and its own `process.restart` and `instance.deploy` operations, so planned restarts can be counted. A crash that systemd or Docker repaired by itself is seen by nobody: the agent would have to report `NRestarts` and a container's start time |
-| CPU and memory of a process | Prometheus: cAdvisor, of Docker processes only. What runs under systemd inside an instance is not measured by itself anywhere ([the page then](http://127.0.0.1:5800/?panel=mission-control&view=processes&state.mission-control.eachInstance=not%20measured)) |
-| Runs, and how long they take | the Hub's own facts, for a Schedule that came from a Project schedule: `project:schedule:runs` has each run with when it started and ended, and how. Of any other Schedule only the last run is kept. To count them by hour the Hub would answer sums, not pages of runs |
-| Next run | the Hub has `next_run_at` of what it starts itself. A machine's timer has its own, which the agent could report beside `timer_state` |
-| Connections of a server | not measured. The machine's agent has the server's admin login and could ask it once a minute (`pg_stat_activity`, `Threads_connected`, `INFO clients`) for the node exporter, or each server gets its own exporter. Known today is what its container takes of CPU and memory, by cAdvisor |
-| Slow queries | not measured. PostgreSQL has them with `pg_stat_statements`, MySQL in its status counters and slow log. As figures by database, never the queries: those can hold what people wrote |
-| Size of a database | not kept. It can be asked for at the same time as the connections |
-| Last backup | not known. Orbit backs up only the Hub's own database. A backup of a project is a Schedule whose command means nothing to Orbit: it would have to be told which databases a Schedule copies, and then has its last run |
-| Rules not in place | the Hub's own `drift` of each rule, with when that was last read. How many there were earlier is not kept |
-| Operations: how many, how many failed, and which kinds | known since 30 December, on `main`: `orbit_operations_total` counts what ended by `kind`, `node` (its ID, or `*` for several) and `status` (`succeeded`, `failed`, `cancelled`), and Prometheus reads it from the Hub as the job `event-counters`. `insights:dashboard` has it by status for each column and the period before. By kind it takes a query more, no label. It counts an operation when it ends, so what still runs is not in it |
-| Operations: how long, usually and at the slowest 5% | known too: `orbit_operation_duration_seconds`, a histogram with `kind` as its only label. `insights:dashboard` has its p50 and p95 for each column and the period before, for who reaches the whole fleet. By kind it takes a query more, no label. Its twelve steps end at 1, 5, 15 and 30 seconds, 1, 2, 5, 10, 20 and 30 minutes, 1 and 2 hours: what lies between two is an estimate, so round to minutes from two minutes on, and over two hours there is only "over 2h". The average is exact, `_sum` by `_count`. It counts from when an operation was made, so what it waited for its turn is in it, and the list's Duration has to count the same way |
-| Operations: what needs a label more | `status` on the histogram: what failed early or was cancelled makes "usually" shorter than what goes well. `node` on it: which machine is slow, and for who reaches only some nodes there is no duration at all today; by kind and node together that is many series, so better a histogram of its own by node. How long one waited before it began needs a second histogram: an operation has when it was made and ended, not when it started |
-| Operations: what takes longer than it did, and what still runs | the same histogram: the period against the one before, and for one that runs what was usual for a month, which Prometheus keeps. `operation-list` with `status=running` has its `kind` and `created_at`. The page compares, the Hub works out nothing |
-| Operations: narrowing the list | `operation-list` can do node, kind, status, and with `finished_from` and `finished_before` a moment, by when it ended. It lacks the shortest duration with the slowest first, and how many there are |
+**What holds for every row:**
 
-Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, Activity and the last table on the 31st, Operations with `main` of that day.
+- **One read has most of it:** `insights-dashboard`, `GET /api/v1/insights/dashboard?period=24h`, `7d` or `30d`. Its columns are those of the lab, 24 of an hour, 56 of three hours and 30 days, each with the period before. In `data.series[]` a metric has `current.values` for the chart, `current.value` for the number, `previous` and `change`.
+- **It answers for all that the caller reaches,** never for one project, one machine or one kind. The question that the Hub passes on to the Metrics node has a scope for one project and for one node already (`Scope`, `crates/proto/src/dashboard.rs`): the read lacks only the parameter.
+- **`null` is not known,** and `coverage` and `reasons` say why. The Hub's counters began with the release of 30 December: in a real answer of the 31st, 8 of 56 of their columns were known, and none had a period before. Machines had both.
+- **30 days have nothing to compare with:** Prometheus keeps 32 days, at most 20 GB. In that period leave out the change. Only what the Hub keeps itself goes further back: it deletes neither operations nor activity.
+- **Numbers are estimates** with a fraction, "10.99 deployments". Round each by itself; the names then need not come to the row's number to the last one.
+- **It counts what has ended,** when it ended: a deployment and an operation at their finish, tokens at the end of their task. What still runs is in no number.
+- **Names at a moment** are known only for machines, and for sites where they have columns. Elsewhere the names keep the period's numbers, or stand back.
+
+##### Dashboard, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Verdict, Critical, Warnings | **answered,** but for what is vulnerable | `insights-dashboard`: `now.restarts`, `now.disks`, `now.ai_limits`, `now.blockers`, `items.failed_deploys`, `items.failed_operations`; `node-list` `online` and `health`, `instance-list` and `route-list` `status`, `firewall-rule-list` `drift` |
+| Tasks finished | **answered** | `series` `task_results`, `completed`. In progress and waiting: `task-insights` `open.by_status`. By project: `task-insights` `projects[].throughput.completed`, without the period before |
+| Operations | **answered** | `series` `operations`: `succeeded`, `failed`, `cancelled`. "Took in all" by kind **needs a read:** `orbit_operation_duration_seconds_sum` by `kind` |
+| Busiest CPU, Fullest memory | **answered,** as means | `machines[].cpu` and `.memory`, `current.values`. A column is the mean of its hours, not their highest, so the row is flatter than here. The highest **needs a read:** the same series with `max_over_time` |
+| Fullest disk | **answered** for now | `now.disks[].fullest`: `used`, `available_bytes`, and `forecast.at`, when it is full. In the real answer all fourteen said `too_large`; since that day's `56bf2824b` the read looks at one week only, so look again. The line over time **needs a read:** `node_filesystem_avail_bytes` by `node` and `mountpoint` |
+| Vulnerabilities | **not counted** | `project-dependencies-show` scans the lockfiles of one project while one waits, and has `packages[].advisory_ids`: no severity, no fixed version, no date. See [Projects](#projects-today) |
+| Updates by Orbit | **answered,** a read for each machine | made: `node-maintenance-receipts` `items[]` with `status` `updated`, by `completed_at`, the 100 newest. Behind: `tool-list` `available_version`. To restart: `now.restarts`. Since when and how many were behind earlier is **not counted:** a gauge `orbit_tools_behind` by `node` and `manager`, from the table `tools`, exposed with the other counters (`crates/ext-metrics/src/counters.rs`) |
+| Visitors | **answered** in 24 hours and 30 days | `sites[].current.value` and `.values`. In 7 days `values` is always `null` (`unsupported_granularity`): Plausible has to be asked by the hour or by the day, so draw seven days, not 56 columns. One who visits two sites is in both, so the sum is no number of people |
+| Production deployments | **answered** | `series` `production_deploys`, and `merge_to_production_seconds` `p50`. By project: `deployment-list` with `status`, `finished_from` and `finished_before` has every one with its `project`, up to 50 for each instance. The time by project **needs a read:** `orbit_merge_to_production_seconds` by `project_id` |
+| Tokens spent | **answered** | `series` `tokens`, four types that add up. By model `models.found[]` has the period and the one before, no columns. For each task: `task-insights` `tokens_per_merged_pr` |
+| Fullest AI limit | **answered** | `now.ai_limits[].windows[]`: `used_percent`, `resets_at`. When it runs out the page works out from both and the window's length |
+
+##### Nodes, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| CPU, memory, disk | as on the [Dashboard](#dashboard-today) | |
+| Status, roles, restart, kernel | **answered** | `node-list`: `online`, `health`, `roles`, `reboot_required`, `kernel`. "Updating": `operation-list` with `node` and `status=running` |
+| CPU now, memory now | **answered** | the last column of 24 hours: the mean of the hour that runs |
+| Updates | **answered** | `tool-list` for each machine |
+| Vulnerabilities | **answered** for the kernel only | `kernel.security_update_available`, Ubuntu only. Of a machine's other packages it is **not counted** |
+| WireGuard IP | **answered** with access to the Hub | `vpn-show` `peers[].address`. `node-list` does not have it |
+| Uptime | **needs a read** | `node_boot_time_seconds` |
+| What ran on it | **needs a read,** Linux only | cAdvisor's `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` for each instance (its number is in `id`) and each Docker container (`name`). Macs, and instances on them, are not measured: "Not measured per instance" ([node](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&state.mission-control.eachInstance=not%20measured), [instance](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured)) |
+| Metrics now: cores, swap | **needs a read** | node_exporter, on Linux and macOS |
+| Tools, Firewall, Doctor | **answered** | `tool-list`, `firewall-rule-list`, `doctor` |
+
+##### Projects, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Production deployments | **answered,** by paging | the names as on the Dashboard. One project's chart: count its lines of `deployment-list`, or give `insights-dashboard` the parameter |
+| What it waited for | **needs a read** | from merge to live: `orbit_merge_to_production_seconds` by `project_id`. How much of it was waiting: the Hub has `tasks.merge_time`, the first release of each merge (`task_first_releases`) and `deployments.started_at`, and nothing puts them together |
+| Vulnerabilities | **not counted** | each project is scanned when asked. A row needs a scan a day that is kept: advisory, project, severity, first and last seen. Then a gauge `orbit_advisories` by `project_id` and `severity`. What is accepted, exposed or being fixed nobody records |
+| Tasks finished | **answered** | `task-insights` with `project_id` |
+| Last deployment, instances | **answered** | `deployment-list`, `instance-list` |
+
+##### Instances, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Visitors, and top pages | **answered,** but for the columns of 7 days | `insights-dashboard` `sites[]` by its `ref`, at most 50 sites; `instance-analytics-stats` with `period`: `pages`, `live_visitors`. A page over time is **not** there |
+| Production deployments | **answered** | `instance-deployment-list`: the 50 newest, with `duration_seconds`. 30 days of a busy one can be more |
+| CPU and memory in development | **needs a read,** Linux only | cAdvisor by the instance's number, as on [Nodes](#nodes-today) |
+| By its processes | measured, then **thrown away** | cAdvisor reports every service inside an instance, and the scrape rule drops it (`kept`, `crates/ext-metrics/src/scrape.rs`). Keeping `/lxc.payload.*/system.slice/orbit-process-*` is enough; it costs a series of each kind for each process |
+| Status, awake, domain, log, schedules, processes | **answered** | `instance-show` `status` and `power`, `instance-logs`, `schedule-list`, `process-list` |
+| Queue and its jobs | **not counted** | no read has them |
+
+##### Routes, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Requests | **needs a read** | Prometheus has `caddy_http_requests_total` by `node` and `host`. Caddy counts a request once for each handler that it passes, so take one `handler`, not the sum |
+| Failed answers | **needs a read** | `caddy_http_request_duration_seconds_count` with `code` from 500, by `host`, again of one `handler`. What never reached Caddy is in neither |
+| Certificate | private: **needs a read;** public: **not counted** | private: the machine's own certificate, `node_pki.not_after` in the Hub, renewed 90 days before its end. Public: Caddy keeps it and has no figure for it; the agent can read the file and write `orbit_certificate_not_after_seconds` by `host` for the node exporter, as it writes `orbit_site_*` |
+| Domain, target, publication, status | **answered** | `route-list` |
+
+##### Firewall, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Blocked attempts | **not counted** | what no rule names falls to the table's `policy drop`, which has no counter. `firewall-audit` has `rules.items[].packets` of the rules that have a name, since the table was last loaded, which many changes do. It needs a last rule that counts by port (`crates/firewall/src/policy.rs`), as `observe.rs` does for what is let in, and `orbit_firewall_refused_packets_total` by `port` from the agent. A machine in `coexist` mode refuses nothing |
+| Rules not in place | **answered** for now | `firewall-rule-list`: `status`, `error_code`, `drift`, `drift_at`. The Hub reads a table only after a change of its own or with `live=true`, so what someone changed on the machine shows late. Earlier numbers are **not counted:** a gauge by `node` and `drift` |
+| The rules | **answered** | the same read |
+
+##### Processes, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Status | **not known** | `process-list` has what Orbit wants (`desired_state`) and what the last action of Orbit left behind (`runtime_status`). No machine reports its processes, so one that has crashed since still says `active`. Say "Wanted running", never "Active", until the agent reports them |
+| Restarts | planned: **needs a read;** after a crash: **not counted** | planned: `orbit_operations_total` with `kind="process.restart"` has the machine, not the process; the Hub's own operation has it. A crash that systemd or Docker repaired nobody sees. The agent reads `NRestarts` already while it checks one (`crates/agent/src/executor/processes/check.rs`): let it write `orbit_process_restarts_total` and `orbit_process_up` by `process` every minute |
+| CPU, memory | Docker: **needs a read;** systemd: **thrown away,** or not measured | cAdvisor by `name="orbit-process-<id>-<name>"`. Inside an instance as on [Instances](#instances-today). On a Mac nothing measures it ([the page then](http://127.0.0.1:5800/?panel=mission-control&view=processes&state.mission-control.eachInstance=not%20measured)) |
+| Name, instance, node, runtime, log | **answered** | `process-list`, `process-logs` |
+
+##### Schedules, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Runs, and failed ones | **needs a read,** for those of a project | `project-schedule-runs` has each run of one Project schedule: `status`, `started_at`, `finished_at`. Over all of them the Hub would have to answer sums by hour from `project_schedule_runs`. Of any other schedule, and of runs by hand, only the last is kept: **not counted.** Yet the end of each run reaches the Hub with its start and how it ended: `orbit_schedule_runs_total` by `schedule` and `status`, raised where that is recorded (`crates/hub-schedules/src/schedule_runs.rs`) |
+| Longest run | the same | `orbit_schedule_run_seconds`, a histogram by `schedule`, at the same place. Its limit is answered: `timeout_seconds` |
+| Last run, timer | **answered** | `schedule-list`: `last_run_at`, `last_run_status`, `last_run_exit_code`, `timer_state`. The code has them, `docs/openapi.json` does not: correct that first |
+| Took | **needs a read** | of a project's from its last run; of any other the start is not kept |
+| Next run | **answered** for what the Hub starts | `project-schedule-list` `next_run_at`. A machine's timer has its own (`NextElapseUSecRealtime`), which its agent could report beside `timer_state`; until then show the calendar |
+
+##### Databases, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Size | **answered,** a query for each | `database-query`, which reads only: PostgreSQL `SELECT pg_database_size('<database>')`; MySQL the sum of `data_length + index_length` in `information_schema.tables`. Its rules let both pass (`crates/agent-database/src/sql.rs`); not tried on a server. Valkey takes no queries. For a list better one read that has them all |
+| Connections | over time **not counted** | those of now by the same query: `SELECT count(*) FROM pg_stat_activity` and `SHOW max_connections`, or `SHOW STATUS LIKE 'Threads_connected'`. For the row the agent, which has the server's admin login, asks once a minute and writes `orbit_database_connections` and `orbit_database_connections_max` by `server`. CPU and memory of a server's container are in Prometheus and **need a read:** cAdvisor by `name="<prefix>-db-<slug>"` |
+| Slow queries | **not counted** | `pg_stat_statements` or MySQL's `Slow_queries`, as `orbit_database_slow_queries_total` by `server` and `database`. Never the queries: they can hold what people wrote |
+| Last backup | **not known** | Orbit backs up the Hub's database only. A project's backup is a schedule whose command means nothing to Orbit: someone has to say which databases it copies, then its `last_run_at` is the answer |
+| Name, server, engine, node, status, users, tables | **answered** | `database-list`, `database-server-list`, `database-user-list`, `database-tables` |
+
+##### Operations, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Operations, and failed ones | **answered** | `series` `operations`. Which kinds failed **needs a read:** `orbit_operations_total` with `status="failed"`, by `kind` |
+| Duration | **answered,** with access to the whole fleet | `series` `operation_seconds`: `p50` is "usually", `p95` the slowest 5%. By kind it **needs a read:** `orbit_operation_duration_seconds` by `kind`. Its steps end at 1, 5, 15 and 30 seconds, 1, 2, 5, 10, 20 and 30 minutes, 1 and 2 hours: what lies between is an estimate, so round to minutes from two minutes on. The average is exact, `_sum` by `_count` |
+| What takes longer than it did | as Duration | the page compares the two periods. For a kind it needs the same read |
+| What still runs | **answered** | `operation-list` with `status=running`: `kind` and `created_at`. What is usual for its kind needs the read above |
+| The list | **answered** in part | `operation-list` has kind, node, status, `error`, `created_at`, `finished_at`. Target, step and error code are only in `operation-show`; until they are in the list, show the node |
+| Narrowing it | **answered** in part | by node, kind, status, and by when it ended. It lacks the slowest first, and how many there are |
+| What a label more would give | **not counted** | `status` on the histogram: what failed early makes "usually" shorter. `node` on it: which machine is slow, and a duration for who reaches only some. When it began: an operation has when it was made and ended, so what it waited for its turn is in its time, and the list has to count the same way |
+
+##### Activity, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Failed, Commands, Duration | **needs a read,** better a counter | the Hub keeps each record with `command`, `caller_node`, `status`, `error_code` and `duration_ms`, and an index by time. `activity-list` gives 200 at a time: 200 real ones were 85 minutes, so 7 days are some 24,000. Adding those up on each look is work for the Hub; a counter is not: `orbit_commands_total` by `command`, `caller` and `status`, `orbit_command_errors_total` by `command` and `code`, `orbit_command_duration_seconds` by `command`, raised where the record ends (`crates/hub-core/src/db/activities.rs`). 24 commands and 5 callers in the sample: a few hundred series. Half of them took 2ms at most, so its steps begin at 1ms |
+| What stands out | the same | the page compares the two periods. Who gives it: `caller_node` of the newest records |
+| The list | **answered** | `activity-list`. A target has a type and a number, `operation_id` leads to its job. Successful reads are left out of it, and out of the counters |
+| Narrowing it | **answered** in part | by command, caller, status, target and `since`. It lacks an end (`until`), the error's code, "no caller", the slowest first, and how many there are |
+
+##### AI router, today
+
+| Shown | | Where |
+| --- | --- | --- |
+| Tokens spent | **answered** | `series` `tokens`; by model `models.found[]` with its `provider`, for the period and the one before. A model's part of a column, and a provider's chart, **need a read:** `orbit_task_tokens_total` by `provider` and `model`. Counted are the tasks' tokens, not those of other threads, and not by account |
+| The week ahead | **answered** | `now.ai_limits[]`, or `ai-router-provider-list` |
+| Providers and accounts | **answered** with access to the Hub | `ai-router-provider-show`: for each account `label`, `disabled`, `status`, and `windows[]` with `used_percent` and `resets_at`. `docs/openapi.json` has no fields for this answer: write them first |
 
 ### Dashboard
 
