@@ -1,84 +1,161 @@
-// The two lists under the timetable: how each workflow did, and what each push made run.
-import { Meter, Status, Table, type Column, type PageProps } from "../shared";
+// What stands under the rows: the jobs that wait now, the runners with what each does, and how each workflow did.
+import type { ReactNode } from "react";
 import { Moment } from "../processes/workload";
-import { FAILS, hasFailed, isRunning, isWaiting, LATEST, passOf, poolOf, SYSTEMS, tookOf, waited, type Known, type Record } from "./reading";
-import type { Job, Run } from "./schedule";
+import type { Did } from "../recording/runners";
+import { count, moment, percent } from "../recording/words";
+import { Meter, Status, Table, type Column, type PageProps } from "../shared";
+import { MINUTE, type Runner } from "./fixture";
+import { goneSince, isForgotten, isRunning, isSlow, keepsFailing, LATEST, queueOf, tookOf, waitOf, type Known, type WorkflowRecord, type Waiting } from "./reading";
+import { systemOf, type Job } from "./schedule";
 import { Strip } from "./Strip";
-import { about, changeOf, placeOf, refOf, titleOf } from "./words";
+import { about, changeOf, placeOf, refOf, since, titleOf } from "./words";
 
-export const matches = (search: string, ...values: readonly string[]) => {
+export const matches = (search: string, ...values: readonly (string | undefined)[]) => {
   const words = search.trim().toLowerCase();
-  return !words || values.some((value) => value.toLowerCase().includes(words));
+  return !words || values.some((value) => value?.toLowerCase().includes(words));
 };
-export const inJob = (search: string, { run, workflow, runner = "" }: Job) => matches(search, workflow.name, run.project, refOf(run), run.commit, runner, titleOf(run));
+const Quiet = ({ children }: { children: ReactNode }) => <span className="mcx-runners-quiet">{children}</span>;
 
-/** Where its jobs run, in the order of the timetable. */
-const placesOf = ({ passes }: Record) => {
-  const pools = new Set(passes.flatMap(({ jobs }) => jobs.map(({ asks }) => poolOf(asks))));
-  return [...SYSTEMS, "github" as const].filter((pool) => pools.has(pool)).map((pool) => (pool === "github" ? "GitHub" : pool)).join(", ");
+/* What waits. */
+
+/** Who gets a runner sooner does not wait. */
+const WAITS = MINUTE;
+const LINES = 5;
+const reason = ({ missing, turn = 0, job }: Waiting) => {
+  if (!missing) return `A free ${systemOf(job.asks) === "macOS" ? "Mac" : "Linux runner"}, ${turn < MINUTE ? "any moment" : `in about ${about(turn)}`}`;
+  if (!missing.length) return `A runner with the label ${(job.asks as readonly string[]).at(-1)}`;
+  return `${missing.map(({ name }) => name).join(" or ")}, offline`;
 };
-const Failures = ({ record: { streak, failed, over } }: { record: Record }) => (streak >= FAILS ? <Status state="failed">Last {streak} failed</Status> : failed ? `${failed} of ${over}` : over ? "None" : "—");
+export function WaitingList({ known, open }: { known: Known; open: PageProps["open"] }) {
+  const waiting = queueOf(known).waiting.filter(({ job, missing }) => missing || waitOf(job, known.known) >= WAITS);
+  if (!waiting.length) return null;
+  const rest = waiting.slice(LINES);
+  const columns: readonly Column<Waiting>[] = [
+    {
+      key: "job",
+      label: "Waiting now",
+      flex: true,
+      cell: ({ job }) => (
+        <span className="mcx-runners-now">
+          <span>{job.workflow.name}</span>
+          <Quiet>{refOf(job.run)}</Quiet>
+        </span>
+      ),
+    },
+    { key: "for", label: "Waits for", flex: true, from: 560, cell: (entry) => (entry.missing ? <Status state="attention">{reason(entry)}</Status> : reason(entry)) },
+    { key: "waited", label: "Waited", width: "88px", align: "end", cell: ({ job }) => about(waitOf(job, known.known)) },
+  ];
+  return (
+    <>
+      <Table label="Waiting now" columns={columns} rows={waiting.slice(0, LINES)} rowId={({ job }) => String(job.id)} onOpen={({ job }) => open(placeOf(job.run, job.workflow.id))} detail={(entry, out) => out.includes("for") && `Waits for ${reason(entry).replace(/^A /, "a ")}`} />
+      {rest.length > 0 && (
+        <p className="mcx-runners-end">
+          {rest.length} more, the longest for {about(waitOf(rest[0]!.job, known.known))}.
+        </p>
+      )}
+    </>
+  );
+}
 
-const workflowColumns = (now: number, most: number): readonly Column<Record>[] => [
-  { key: "name", label: "Workflow", flex: true, cell: ({ workflow }) => workflow.name, sort: ({ workflow }) => workflow.name },
-  { key: "project", label: "Project", flex: true, from: 620, cell: ({ workflow }) => workflow.project, sort: ({ workflow }) => workflow.project },
-  { key: "on", label: "Runs on", width: "128px", from: 900, cell: placesOf, sort: placesOf },
-  { key: "latest", label: `Last ${LATEST} runs`, width: `${LATEST * 6 + 16}px`, from: 560, cell: (record) => <Strip record={record} now={now} most={most} /> },
-  { key: "usual", label: "Usually", width: "88px", align: "end", cell: ({ usual }) => (usual === undefined ? "—" : about(usual)), sort: ({ usual = 0 }) => usual },
-  { key: "failed", label: "Failed", width: "136px", cell: (record) => <Failures record={record} />, sort: ({ failed, over, streak }) => (streak >= FAILS ? 1 : 0) + failed / Math.max(1, over) },
-  { key: "last", label: "Last run", width: "136px", from: 760, align: "end", cell: ({ passes }) => <Moment time={passes.at(-1)!.run.at} now={now} />, sort: ({ passes }) => passes.at(-1)!.run.at },
-];
+/* The runners. */
 
-export function WorkflowList({ records, known: { known }, pointed, onPoint, open }: { records: readonly Record[]; known: Known; pointed: Job | undefined; onPoint: (record: Record | undefined) => void; open: PageProps["open"] }) {
-  // What keeps failing first, then what ran last
-  const sorted = [...records].sort((a, b) => Number(b.streak >= FAILS) - Number(a.streak >= FAILS) || b.passes.at(-1)!.run.at - a.passes.at(-1)!.run.at);
+export interface RunnerLine {
+  readonly runner: Runner;
+  readonly did: Did;
+  /** What it runs. */
+  readonly job?: Job | undefined;
+  readonly gone?: number | undefined;
+}
+export const lineOf = (runner: Runner, did: Did, { schedule, known }: Known): RunnerLine => ({ runner, did, job: schedule.jobs.find((job) => job.runner === runner.name && isRunning(job, known)), gone: goneSince(runner, known) });
+export const progress = ({ started, usual }: Job, at: number) => (isSlow({ started, usual } as Job, at) ? `${about(at - started!)}, usually ${about(usual)}` : `${about(at - started!)} of about ${about(usual)}`);
+export function Does({ line: { runner, job, gone }, at, short }: { line: Pick<RunnerLine, "runner" | "job" | "gone">; at: number; short?: boolean }) {
+  if (gone !== undefined) return isForgotten(runner, at) ? `Not seen for ${about(at - gone)}` : <Status state="failed">Offline since {since(gone, at)}</Status>;
+  if (!job) return "Idle";
+  const slow = isSlow(job, at);
+  return (
+    <span className="mcx-runners-now">
+      <Status state={slow ? "attention" : "running"}>
+        {job.workflow.name} {refOf(job.run)}
+      </Status>
+      {!short && <Quiet>{progress(job, at)}</Quiet>}
+    </span>
+  );
+}
+/** What needs a person first. The others keep their place, whatever they do. */
+const rank = ({ job, gone }: RunnerLine, at: number) => (gone !== undefined ? 0 : job && isSlow(job, at) ? 1 : 2);
+const share = (value: number | undefined) => (value === undefined ? "—" : percent(value));
+
+export function RunnerList({ lines, known: { known, now }, span, marks, open, empty }: { lines: readonly RunnerLine[]; known: Known; span: string; marks: { readonly marked: (line: RunnerLine) => boolean; readonly onPoint: (line: RunnerLine | undefined) => void }; open: PageProps["open"]; empty: string }) {
+  const columns: readonly Column<RunnerLine>[] = [
+    { key: "name", label: "Name", width: "112px", cell: ({ runner }) => runner.name, sort: ({ runner }) => runner.name },
+    { key: "now", label: now - known > MINUTE ? `At ${since(known, now)}` : "Now", flex: true, cell: (line) => <Does line={line} at={known} /> },
+    { key: "system", label: "System", width: "88px", from: 760, cell: ({ runner }) => runner.system, sort: ({ runner }) => runner.system },
+    { key: "node", label: "Node", width: "88px", from: 680, cell: ({ runner }) => runner.nodeId ?? "—", sort: ({ runner }) => runner.nodeId ?? "" },
+    { key: "used", label: `In use in ${span}`, width: "176px", from: 900, cell: ({ did }) => (did.used.total === undefined ? "—" : <Meter ratio={did.used.total} warn={2} bad={2} />), sort: ({ did }) => did.used.total ?? -1 },
+    { key: "jobs", label: "Jobs", width: "72px", from: 520, align: "end", cell: ({ did }) => count(did.jobs.total ?? 0), sort: ({ did }) => did.jobs.total ?? 0 },
+    { key: "failed", label: "Failed", width: "80px", from: 520, align: "end", cell: ({ did }) => (did.failed.total ? count(did.failed.total) : "None"), sort: ({ did }) => did.failed.total ?? 0 },
+  ];
+  return (
+    <Table
+      label="Runners"
+      columns={columns}
+      rows={[...lines].sort((a, b) => rank(a, known) - rank(b, known) || b.runner.system.localeCompare(a.runner.system) || a.runner.name.localeCompare(b.runner.name, "en", { numeric: true }))}
+      rowId={({ runner }) => runner.name}
+      onOpen={({ runner }) => open({ item: runner.name })}
+      {...marks}
+      detail={({ runner, did }, out) =>
+        out.includes("used") &&
+        [out.includes("node") && runner.nodeId, `${share(did.used.total)} in use in ${span}`, out.includes("jobs") && `${count(did.jobs.total ?? 0)} jobs, ${did.failed.total ? count(did.failed.total) : "none"} failed`].filter(Boolean).join(" · ")
+      }
+      empty={empty}
+    />
+  );
+}
+
+/* The workflows. */
+
+const Failures = ({ record }: { record: WorkflowRecord }) => (keepsFailing(record) ? <Status state="failed">Last {record.streak} failed</Status> : record.failed ? `${record.failed} of ${record.over}` : record.over ? "None" : "—");
+export function WorkflowList({ records, known: { known }, marks, open }: { records: readonly WorkflowRecord[]; known: Known; marks: { readonly marked: (record: WorkflowRecord) => boolean; readonly onPoint: (record: WorkflowRecord | undefined) => void }; open: PageProps["open"] }) {
+  const last = ({ passes }: WorkflowRecord) => passes.at(-1)!.run.at;
+  const columns: readonly Column<WorkflowRecord>[] = [
+    { key: "name", label: "Workflow", flex: true, cell: ({ workflow }) => workflow.name, sort: ({ workflow }) => workflow.name },
+    { key: "project", label: "Project", flex: true, from: 620, cell: ({ workflow }) => workflow.project, sort: ({ workflow }) => workflow.project },
+    { key: "latest", label: `Last ${LATEST} runs`, width: `${LATEST * 6 + 16}px`, from: 560, cell: (record) => <Strip record={record} now={known} most={LATEST} /> },
+    { key: "failed", label: "Failed", width: "136px", cell: (record) => <Failures record={record} />, sort: (record) => (keepsFailing(record) ? 1 : 0) + record.failed / Math.max(1, record.over) },
+    { key: "usual", label: "Usually takes", width: "128px", align: "end", from: 440, cell: ({ usual }) => (usual === undefined ? "—" : about(usual)), sort: ({ usual = 0 }) => usual },
+    { key: "last", label: "Last run", width: "136px", from: 760, align: "end", cell: (record) => <Moment time={last(record)} now={known} />, sort: last },
+  ];
   return (
     <Table
       label="Workflows"
-      columns={workflowColumns(known, LATEST)}
-      rows={sorted}
+      columns={columns}
+      rows={records}
       rowId={({ workflow }) => workflow.id}
       onOpen={({ workflow }) => open({ item: workflow.id })}
-      marked={({ workflow }) => pointed?.workflow === workflow}
-      onPoint={onPoint}
-      detail={({ workflow }, out) => out.includes("project") && workflow.project}
+      {...marks}
+      detail={({ workflow, usual, ...record }, out) => out.includes("project") && [workflow.project, out.includes("usual") && usual !== undefined && `usually ${about(usual)}`, moment(record.passes.at(-1)!.run.at, known)].filter(Boolean).join(" · ")}
       empty="No workflow matches."
     />
   );
 }
 
-const over = (run: Run, at: number) => run.jobs.filter(({ ended = Infinity }) => ended <= at).length;
-function RunState({ run, at }: { run: Run; at: number }) {
-  const failed = run.jobs.filter((job) => hasFailed(job, at)).length;
-  if (failed) return <Status state="failed">{failed} failed</Status>;
-  if (run.jobs.some((job) => isRunning(job, at))) return <Status state="running">Running</Status>;
-  return run.jobs.some((job) => isWaiting(job, at)) ? <Status>Waiting</Status> : <Status>Succeeded</Status>;
-}
-const runColumns = (now: number): readonly Column<Run>[] => [
-  { key: "title", label: "Run", flex: true, cell: titleOf },
-  { key: "change", label: "Change", width: "88px", from: 700, cell: changeOf },
-  { key: "project", label: "Project", width: "92px", from: 700, cell: ({ project }) => project },
-  { key: "event", label: "Event", width: "116px", from: 1100, cell: ({ event }) => event },
-  { key: "status", label: "Status", width: "112px", cell: (run) => <RunState run={run} at={now} /> },
-  { key: "jobs", label: "Jobs", width: "128px", from: 480, cell: (run) => <Meter ratio={over(run, now) / run.jobs.length} reading={`${over(run, now)} of ${run.jobs.length}`} warn={2} bad={2} /> },
-  { key: "waited", label: "Waited", width: "80px", from: 860, align: "end", cell: (run) => { const pass = passOf(run, run.jobs, now); return run.jobs.some((job) => waited(job, now)) ? about(pass.waited) : "—"; } },
-  { key: "took", label: "Took", width: "72px", from: 620, align: "end", cell: (run) => { const took = tookOf(passOf(run, run.jobs, now), now); return took === undefined ? "—" : about(took); } },
-  { key: "started", label: "Started", width: "132px", from: 760, align: "end", cell: ({ at }) => <Moment time={at} now={now} /> },
-];
-/** As many as are looked through at once: the older ones are found by searching. */
-const MOST = 100;
-export function RunList({ runs, known: { known }, pointed, onPoint, open, label = "Runs", hides = [] }: { runs: readonly Run[]; known: Known; pointed?: Job | undefined; onPoint?: (run: Run | undefined) => void; open: PageProps["open"]; label?: string; hides?: readonly string[] }) {
+/** The latest runs of one workflow. */
+export function RunList({ record: { passes }, known: { known }, open }: { record: WorkflowRecord; known: Known; open: PageProps["open"] }) {
+  const columns: readonly Column<(typeof passes)[number]>[] = [
+    { key: "title", label: "Run", flex: true, cell: ({ run }) => titleOf(run) },
+    { key: "change", label: "Change", width: "88px", from: 560, cell: ({ run }) => changeOf(run) },
+    { key: "status", label: "Status", width: "120px", cell: ({ failed, ended, started }) => (failed ? <Status state="failed">Failed</Status> : ended !== undefined ? "Succeeded" : started === undefined ? "Waiting" : <Status state="running">Running</Status>) },
+    { key: "took", label: "Took", width: "72px", from: 440, align: "end", cell: (pass) => { const took = tookOf(pass, known); return took === undefined ? "—" : about(took); } },
+    { key: "started", label: "Started", width: "136px", from: 640, align: "end", cell: ({ run }) => <Moment time={run.at} now={known} /> },
+  ];
   return (
     <Table
-      label={label}
-      columns={runColumns(known).filter(({ key }) => !hides.includes(key))}
-      rows={runs.slice(0, MOST)}
-      rowId={({ id }) => id}
-      onOpen={(run) => open(placeOf(run))}
-      marked={(run) => pointed?.run === run}
-      {...(onPoint && { onPoint })}
-      detail={(run, out) => (out.includes("change") ? [!hides.includes("project") && run.project, changeOf(run) !== "—" && changeOf(run), out.includes("took") && about(tookOf(passOf(run, run.jobs, known), known) ?? 0)].filter(Boolean).join(" · ") : null)}
-      empty="No run matches."
+      label="Latest runs"
+      columns={columns}
+      rows={[...passes].reverse()}
+      rowId={({ run }) => run.id}
+      onOpen={({ run, jobs }) => open(placeOf(run, jobs[0]!.workflow.id))}
+      detail={({ run }, out) => out.includes("started") && [out.includes("change") && changeOf(run) !== "—" && changeOf(run), moment(run.at, known)].filter(Boolean).join(" · ")}
     />
   );
 }

@@ -1,24 +1,16 @@
-/* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). */
+/* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). Its rows are the recording's. */
 
-.mcx {
-  --runners-what: 200px;
-  --runners-which: 300px;
-  /* A job that is over: as dark as a column of the recording at its head. */
-  --runners-done: color-mix(in srgb, var(--native-mutedForeground) 50%, var(--side));
-}
-/* The sentence stands right under the bar's line, with its own room, whether the list is there yet or not. */
+/* The sentence: as large as a page's title. It stands right under the bar's line, whether the list is there or not. */
 .mcx .mcx-body.mcx-body-rows > section.mcx-runners-verdict:first-child {
   margin-top: 0;
 }
-
-/* The verdict: the page's one sentence, as large as a page's title. */
 .mcx-runners-verdict {
   display: grid;
   align-content: center;
   gap: 2px;
   box-sizing: border-box;
-  min-height: 82px;
-  padding: 14px 12px 15px 16px;
+  min-height: 76px;
+  padding: 14px var(--recording-end) 15px var(--recording-start);
   border-bottom: 1px solid var(--list-line);
 }
 .mcx-runners-verdict[data-state] {
@@ -51,425 +43,84 @@
   padding: 0;
   color: var(--muted);
 }
-.mcx-runners-verdict a {
+:is(.mcx-runners-verdict, .mcx-runners-end) a {
   border-radius: 4px;
   color: inherit;
   text-decoration: underline 1px color-mix(in srgb, currentColor 28%, transparent);
   text-underline-offset: 0.22em;
 }
-.mcx-runners-verdict a:is(:hover, :focus-visible) {
+:is(.mcx-runners-verdict, .mcx-runners-end) a:is(:hover, :focus-visible) {
   text-decoration-color: currentColor;
 }
-.mcx-runners-verdict a:focus-visible {
+:is(.mcx-runners-verdict, .mcx-runners-end) a:focus-visible {
   outline: 1px solid var(--native-focus);
   outline-offset: 2px;
 }
-
-/* The timetable: what it is, its time, and what it does. */
-.mcx-runners-time {
-  --recording-start: 16px;
-  --recording-end: 12px;
-  position: relative;
-  border-bottom: 1px solid var(--list-line);
-}
-.mcx-runners-time[data-job] .mcx-runners-when {
-  cursor: pointer;
-}
-.mcx-runners-head,
-.mcx-runners-line {
-  display: grid;
-  grid-template-columns: var(--runners-what) minmax(0, 1fr) var(--runners-which);
-}
-.mcx-runners-head {
-  position: sticky;
-  z-index: 3;
-  top: 0;
-  height: 28px;
-  border-bottom: 1px solid var(--list-line);
-  background: var(--side);
-  line-height: 28px;
-}
-.mcx-runners-head > :is(.mcx-runners-what, .mcx-runners-which) {
-  color: color-mix(in srgb, var(--muted) 90%, var(--ink));
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-.mcx-runners-axis {
-  position: relative;
-  cursor: default;
-}
-.mcx-runners-axis:focus-visible {
-  outline: 1px solid var(--native-focus);
-  outline-offset: -2px;
-}
-.mcx-runners-axis > span {
-  position: absolute;
-  padding-inline-start: 6px;
-  color: var(--muted);
-  font-size: 12px;
-  white-space: nowrap;
-  transition: opacity 120ms;
-}
-.mcx-runners-head[data-moment] .mcx-runners-axis > span {
-  opacity: 0.35;
-}
-.mcx-runners-axis > output {
-  position: absolute;
-  top: 3px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--pop);
-  font-size: 12px;
-  line-height: 20px;
-  white-space: nowrap;
-  translate: var(--share);
-}
-
-.mcx-runners-lines {
-  position: relative;
-}
-/* The hours behind the bars and the moment over them, one line each through all of them. */
-.mcx-runners-over {
-  position: absolute;
-  inset: 0 var(--runners-which) 0 var(--runners-what);
-  pointer-events: none;
-}
-.mcx-runners-over > :is(i, b) {
-  position: absolute;
-  inset-block: 0;
-  width: 1px;
-}
-.mcx-runners-over > i {
-  background: color-mix(in srgb, var(--list-line) 55%, transparent);
-}
-.mcx-runners-over > b {
-  z-index: 2;
-  translate: -0.5px;
-  background: color-mix(in srgb, var(--ink) 45%, transparent);
-}
-/* What nobody knows is not empty: it is drawn as missing. */
-.mcx-runners-gap {
-  position: absolute;
-  inset-block: 0;
-  display: grid;
-  place-content: center;
-  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--list-line) 70%, transparent) 0 1px, transparent 1px 7px);
-}
-.mcx-runners-gap > em {
-  padding: 0 8px;
-  background: var(--side);
-  color: var(--muted);
-  font-size: 12px;
-  font-style: normal;
-}
-
-.mcx-runners-line {
-  position: relative;
-  min-height: 28px;
-}
-.mcx-runners-line[data-head]:not(:first-of-type, .mcx-runners-over + *) {
-  border-top: 1px solid var(--list-line);
-}
-.mcx-runners-line[data-form="stack"] {
-  min-height: calc(var(--room) * 20px + 10px);
-}
-.mcx-runners-time .mcx-runners-what {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding-inline: var(--recording-start) 12px;
-  white-space: nowrap;
-}
-.mcx :is(a, button).mcx-runners-what {
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  text-decoration: none;
-}
-.mcx-runners-head > .mcx-runners-what {
-  justify-content: space-between;
-}
-.mcx-runners-line[data-head] > .mcx-runners-what {
-  display: grid;
-  align-content: start;
-  padding-block: 4px 5px;
-  gap: 0;
-}
-.mcx-runners-what > b {
-  font-weight: 500;
-}
-.mcx-runners-what > small {
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 16px;
-  text-overflow: ellipsis;
-}
-.mcx-runners-what > small > span + span::before {
-  content: " · ";
-}
-.mcx-runners-what > em {
-  margin-inline-start: auto;
-  font-style: normal;
-  font-variant-numeric: tabular-nums;
-}
-:is(a, button).mcx-runners-what:is(:hover, :focus-visible) {
-  background: var(--hover);
-}
-:is(a, button).mcx-runners-what:focus-visible {
-  outline: 1px solid var(--native-focus);
-  outline-offset: -2px;
-}
-.mcx-runners-when {
-  position: relative;
-  min-width: 0;
-  touch-action: pan-y;
-}
-.mcx-runners-track {
-  position: absolute;
-  inset: 0;
-}
-.mcx-runners-track > svg {
-  display: block;
-}
-.mcx-runners-there {
-  stroke: color-mix(in srgb, var(--native-mutedForeground) 34%, var(--side));
-  stroke-width: 1;
-}
-.mcx-runners-bar[data-tone="done"] {
-  fill: var(--runners-done);
-}
-.mcx-runners-bar[data-tone="failed"] {
-  fill: var(--state-bad);
-}
-.mcx-runners-bar[data-tone="runs"] {
-  fill: var(--state-busy);
-}
-.mcx-runners-bar:is([data-tone="slow"], [data-tone="vain"]) {
-  fill: var(--state-warning);
-}
-.mcx-runners-bar[data-tone="waited"] {
-  fill: var(--runners-done);
-}
-.mcx-runners-bar[data-tone="waits"] {
-  fill: var(--ink);
-}
-
-/* What stands at a line's end: now, or at the moment that is pointed at. */
-.mcx-runners-which {
-  min-width: 0;
-  padding-inline: 12px var(--recording-end);
-  border-inline-start: 1px solid var(--list-line);
-}
-.mcx-runners-line > .mcx-runners-which {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.mcx-runners-line[data-head] > .mcx-runners-which {
-  align-items: flex-start;
-  padding-block: 4px 5px;
-}
-.mcx .mcx-runners-which :is(ul, p) {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.mcx-runners-which li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: 20px;
-  margin: 0;
-}
-/* What it is of would go to a second line, which is not seen: whole or not at all. */
-.mcx-runners-named {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 8px;
-  min-width: 0;
-  height: 20px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.mcx-runners-named > span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mcx-runners-named > small {
-  color: var(--muted);
-  font-size: 12px;
-}
-.mcx-runners-end {
-  flex: none;
-  margin-inline-start: auto;
-  font-variant-numeric: tabular-nums;
-}
-.mcx-runners-end[data-tone="bad"] {
-  color: var(--state-bad);
-}
-.mcx-runners-end[data-tone="warning"] {
-  color: var(--state-warning);
-}
-.mcx-runners-idle {
-  color: var(--muted);
-}
-/* The tracks of all of them stand under each other. */
-.mcx-runners-which > .mcx-meter > span:last-child {
-  min-width: 62px;
-  text-align: end;
-}
-.mcx-runners-fold {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.mcx-runners-fold > .icon {
-  width: 12px;
-  height: 12px;
-}
-
-/* A workflow's latest runs in a row of the table. */
-.mcx-runners-strip {
-  display: block;
-  overflow: visible;
-}
-
-/* With more room what is done now has it, for what it is of. */
-@container mc-page (min-width: 1200px) {
-  .mcx {
-    --runners-which: 360px;
-  }
-}
-@container mc-page (max-width: 759.98px) {
-  .mcx {
-    --runners-which: 260px;
-  }
-}
-/* Narrow: what it is and what it does side by side, its time under both. */
-@container mc-page (max-width: 639.98px) {
-  /* Its two sentences take two lines each, before they are there too */
+/* It has a line more there, before it is known too. */
+@container mc-page (max-width: 859.98px) {
   .mcx-runners-verdict {
-    min-height: 124px;
+    min-height: 100px;
   }
-  .mcx-runners-head {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .mcx-runners-head > :is(.mcx-runners-what, .mcx-runners-which) {
-    display: none;
-  }
-  .mcx-runners-time .mcx-runners-line {
-    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-    grid-template-rows: auto 22px;
-  }
-  .mcx-runners-time .mcx-runners-line[data-form="stack"] {
-    grid-template-rows: max(58px, calc(var(--room) * 20px + 8px)) 36px;
-  }
-  .mcx-runners-line[data-head] > .mcx-runners-what > small {
-    white-space: normal;
-  }
-  .mcx-runners-what > small > span {
-    display: block;
-  }
-  .mcx-runners-what > small > span + span::before {
-    content: none;
-  }
-  /* Its heading is not there either. */
-  .mcx-runners-line > .mcx-runners-what > em {
-    display: none;
-  }
-  .mcx-runners-time .mcx-runners-line[data-line="GitHub"] {
-    grid-template-rows: auto 88px;
-  }
-  .mcx-runners-time .mcx-runners-line[data-bare] {
-    grid-template-rows: 28px;
-  }
-  .mcx-runners-line[data-bare] > .mcx-runners-when {
-    display: none;
-  }
-  .mcx-runners-line > .mcx-runners-when {
-    grid-row: 2;
-    grid-column: 1 / -1;
-  }
-  .mcx-runners-line > .mcx-runners-which {
-    padding-inline-start: 0;
-    border: 0;
-  }
-  .mcx-runners-over {
-    inset: 0;
-  }
-  .mcx-runners-line:not([data-head]) > .mcx-runners-what {
-    padding-block: 4px 0;
-  }
-  .mcx-runners-line:not([data-head]) > .mcx-runners-which {
-    padding-block: 4px 0;
+}
+@container mc-page (max-width: 519.98px) {
+  .mcx-runners-verdict {
+    min-height: 120px;
   }
 }
 @container mc-page (max-width: 439.98px) {
-  .mcx-runners-line > .mcx-runners-what > small:not([data-head] *) {
-    display: none;
-  }
-  .mcx-runners-which > .mcx-meter > i {
-    display: none;
+  .mcx-runners-verdict {
+    min-height: 144px;
   }
 }
 
-/* On the page of one thing the words start under its title. */
-.mc-detail :is(.mcx-runners-time, .mcx-runners-passes) {
-  --recording-start: var(--page-pad);
-  --runners-what: 176px;
-  --runners-which: 260px;
-  isolation: isolate;
-  flex: none;
+/* What a runner does, and quietly how far it is: that goes as a whole where it has no room. */
+.mcx-runners-now {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  height: 20px;
+  overflow: hidden;
+}
+.mcx-runners-now > .mcx-status {
+  max-width: 100%;
+}
+.mcx-runners-quiet {
+  color: var(--muted);
+}
+/* What waits ends with a line, where the runners begin. */
+.mcx .mcx-body-rows > .mcx-table:has(+ .mcx-table) tbody tr:last-child td {
+  border-bottom: 1px solid var(--row-line);
+}
+.mcx .mcx-body-rows > .mcx-table:has(+ .mcx-table) tbody tr:last-child:not(:has(.mcx-row-detail)) td {
+  padding-bottom: 0;
+}
+/* What is not in the list. */
+.panel .mcx-runners-end {
+  margin: 0;
+  padding: 9px var(--recording-end) 12px var(--recording-start);
   border-top: 1px solid var(--list-line);
-  font-size: 13px;
-}
-.mc-detail .mcx-runners-time {
-  display: block;
-}
-.mc-detail .mcx-runners-head {
-  top: var(--mc-crumbs);
+  color: var(--muted);
+  text-wrap: pretty;
 }
 .mcx-runners-labels {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
 }
-/* The latest runs of a workflow: how long as a rule, each run as a column, and the one that is pointed at. */
-.mcx-runners-passes {
-  display: grid;
-  grid-template-columns: var(--runners-what) minmax(0, 1fr) var(--runners-which);
-  min-height: 112px;
-  border-bottom: 1px solid var(--list-line);
+
+/* A workflow's last runs, small in its line of the list and large on its page. */
+.mcx-runners-strip {
+  display: block;
+  overflow: visible;
 }
-.mcx-runners-passes > .mcx-runners-what {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 8px 7px var(--recording-start);
+.mcx-runners-bar[data-tone="done"] {
+  fill: color-mix(in srgb, var(--native-mutedForeground) 50%, var(--side));
 }
-.mcx-runners-passes > .mcx-runners-when {
-  border-inline-start: 1px solid var(--list-line);
-  cursor: pointer;
+.mcx-runners-bar[data-tone="failed"] {
+  fill: var(--state-bad);
 }
-.mcx-runners-passes > .mcx-runners-when > svg {
-  position: absolute;
-  inset: 0;
-}
-.mcx-runners-passes > .mcx-runners-when:focus-visible {
-  outline: 1px solid var(--native-focus);
-  outline-offset: -2px;
+.mcx-runners-bar[data-tone="runs"] {
+  fill: var(--state-busy);
 }
 .mcx-runners-bar[data-back] {
   opacity: 0.35;
@@ -478,16 +129,34 @@
   stroke: color-mix(in srgb, var(--ink) 45%, transparent);
   stroke-dasharray: 3 3;
 }
-.mcx .mcx-runners-passes > .mcx-runners-which {
-  padding-inline: 0;
+.mcx-runners-passes {
+  --recording-start: var(--page-pad);
+  display: grid;
+  flex: none;
+  grid-template-columns: var(--what) minmax(0, 1fr) 260px;
+  min-height: 93px;
+  border-block: 1px solid var(--list-line);
+  font-size: 13px;
+}
+.mcx-runners-columns {
+  position: relative;
+  border-inline: 1px solid var(--list-line);
+  touch-action: pan-y;
+}
+.mcx-runners-columns > svg {
+  position: absolute;
+  inset: 0;
+}
+.mcx-runners-columns:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
 }
 .mcx-runners-pass {
   display: grid;
   align-content: start;
   gap: 2px;
-  height: 100%;
-  box-sizing: border-box;
-  padding: 8px 12px 7px;
+  min-width: 0;
+  padding: 8px var(--recording-end) 7px;
   color: inherit;
   text-decoration: none;
 }
@@ -507,26 +176,18 @@
   outline: 1px solid var(--native-focus);
   outline-offset: -2px;
 }
-/* Muted words on a hovered cell are darker in light, for 4.5:1. */
-.desktop[data-theme="light"] .mcx :is(a, button).mcx-runners-what:is(:hover, :focus-visible) {
-  --muted: color-mix(in oklab, var(--native-textMuted) 90%, #000);
-}
-@media (prefers-reduced-motion: reduce) {
-  .mcx-runners-axis > span {
-    transition: none;
-  }
-}
 @container mc-page (max-width: 639.98px) {
   .mcx-runners-passes {
     grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-    grid-template-rows: auto 88px;
+    grid-template-rows: auto 80px;
   }
-  .mcx-runners-passes > .mcx-runners-when {
+  .mcx-runners-columns {
     grid-row: 2;
     grid-column: 1 / -1;
     border: 0;
   }
-  .mcx-runners-passes > .mcx-runners-which {
-    border: 0;
-  }
+}
+/* Muted words on what is hovered are darker in light, for 4.5:1. */
+.desktop[data-theme="light"] .mcx .mcx-runners-pass:is(:hover, :focus-visible) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 90%, #000);
 }

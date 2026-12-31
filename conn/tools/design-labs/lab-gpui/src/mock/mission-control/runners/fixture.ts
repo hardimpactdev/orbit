@@ -1,11 +1,13 @@
 // The Runners page's invented records: the runners of the shared fleet, the workflows of its projects, and what started
-// them over a week. Nothing here says who waited or who was busy: `schedule.ts` works that out, one job after another.
-import { hash, MINUTES, THIS_HOUR } from "../recording/clock";
+// them over two months. Nothing here says who waited or who was busy: `schedule.ts` works that out, one job after another.
+import { hash, HOURS, MINUTES, THIS_HOUR } from "../recording/clock";
 
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
+/** A runner that was not seen for longer is forgotten. */
+export const FEW_DAYS = 7 * DAY;
 /** The fixtures' clock when the page loads. */
 export const LOADED = THIS_HOUR + MINUTES * MINUTE;
 const before = (minutes: number) => LOADED - minutes * MINUTE;
@@ -65,7 +67,7 @@ export interface Workflow {
 }
 const workflow = (project: string, name: string, ...jobs: Workflow["jobs"]): Workflow => ({ id: `${project}-${name.toLowerCase().replaceAll(" ", "-")}`, project, name, jobs });
 const github = (...seconds: number[]) => seconds.map((value) => ["github", value] as const);
-const CHECKS = workflow("orbit", "Checks", ...github(22, 38, 64, 71, 118, 164, 236, 305, 412, 540, 610), [LINUX, 214], [LINUX, 486]);
+const CHECKS = workflow("orbit", "Checks", ...github(38, 71, 164, 236, 412, 540, 610), [LINUX, 214], [LINUX, 486]);
 const MAC_APP = workflow("orbit", "Conn for Mac", [MAC, 850]);
 const IPHONE = workflow("orbit", "Conn for iPhone", [MAC, 560]);
 const SIMULATOR = workflow("orbit", "Simulator check", [XCODE, 390]);
@@ -128,7 +130,7 @@ function rhythm(time: number) {
 }
 const ORBIT_PULLS = [4871, 4867, 4882, 4874, 4887, 4885, 4879, 1928, 4893];
 /** What was pushed before that, and what comes after, by chance and by the hour of the day. */
-function pushes(from: number, to: number, pace: number): readonly Trigger[] {
+function pushes(from: number, to: number, pace: number, calm: boolean): readonly Trigger[] {
   const found: Trigger[] = [];
   for (let time = from, index = 0; time < to; time += 4 * MINUTE, index++) {
     const at = time + hash(index, 1) * 4 * MINUTE;
@@ -136,18 +138,18 @@ function pushes(from: number, to: number, pace: number): readonly Trigger[] {
     const pick = hash(index, 3);
     const chance = hash(index, 4);
     const event: Event = chance < 0.5 ? "Pull request" : chance < 0.75 ? "Merge queue" : "Push";
-    const failed = hash(index, 5) < 0.07;
+    const failed = hash(index, 5) < 0.13;
     if (pick < 0.62) {
       const app = hash(index, 6);
       const workflows = [CHECKS, ...(app < 0.56 ? [MAC_APP] : []), ...(app > 0.24 && app < 0.72 ? [IPHONE] : []), ...(app > 0.95 && at < before(330) ? [SIMULATOR] : [])];
       const broken = workflows[Math.floor(hash(index, 7) * workflows.length)]!;
       const pullRequest = ORBIT_PULLS[Math.floor(hash(index, 8) * ORBIT_PULLS.length)]!;
-      found.push({ at, project: "orbit", event, ...(event !== "Push" && { pullRequest }), workflows, ...(failed && { fails: [`${broken.id}:${Math.floor(hash(index, 9) * broken.jobs.length)}`] }) });
+      found.push({ at, project: "orbit", event, ...(event !== "Push" && { pullRequest }), workflows, ...(failed && { fails: broken.jobs.map((_, place) => `${broken.id}:${place}`).filter((_, place) => hash(index, place, 9) < 0.4 || broken.jobs.length === 1) }) });
       continue;
     }
     const one = pick < 0.72 ? LEDGER : pick < 0.79 ? ATLAS : pick < 0.86 ? HARBOR : pick < 0.91 ? RELAY : pick < 0.96 ? LUMEN : COMPASS;
     // Relay's tests fail since this morning
-    const fails = one === RELAY ? at > before(300) : failed;
+    const fails = one === RELAY && !calm ? at > before(300) : failed;
     const live = one === LEDGER && !failed && hash(index, 10) < 0.5;
     found.push({ at, project: one.project, event: "Push", workflows: live ? [one, LEDGER_DEPLOY] : [one], ...(fails && { fails: [`${one.id}:1`] }) });
   }
@@ -160,9 +162,18 @@ const clockwork = (from: number, to: number): readonly Trigger[] => {
   return found;
 };
 
-export const TRIGGERS_FROM = LOADED - 7.4 * DAY;
-/** Everything that starts workflows, from a week ago to some hours after the page has loaded. */
-export function triggers(pace: number): readonly Trigger[] {
-  const lately = LATELY.map(([minutes, event, pullRequest, workflows, more]): Trigger => ({ at: before(minutes), project: PROJECT_OF[pullRequest ?? 0] ?? workflows[0]!.project, event, ...(pullRequest && { pullRequest }), workflows, ...more }));
-  return [...pushes(TRIGGERS_FROM, before(95), pace), ...lately, ...pushes(before(-4), LOADED + 5 * HOUR, pace), ...clockwork(TRIGGERS_FROM, LOADED + 5 * HOUR)].sort((a, b) => a.at - b.at);
+/** What can be different: all is well, nothing has come for a while, or a larger fleet. */
+export interface Story {
+  readonly calm?: boolean;
+  readonly lull?: boolean;
+  readonly pace?: number;
+}
+/** How long nothing came in a lull. */
+const LULL = 75;
+/** Everything that starts workflows, from two months ago to some hours after the page has loaded. */
+export function triggers({ calm = false, lull = false, pace = 1 }: Story): readonly Trigger[] {
+  const from = THIS_HOUR - HOURS * HOUR;
+  const lately = LATELY.map(([minutes, event, pullRequest, workflows, more]): Trigger => ({ at: before(minutes), project: PROJECT_OF[pullRequest ?? 0] ?? workflows[0]!.project, event, ...(pullRequest && { pullRequest }), workflows, ...(!calm && more) }));
+  const all = [...pushes(from, before(95), pace, calm), ...lately, ...pushes(before(-4), LOADED + 5 * HOUR, pace, calm), ...clockwork(from, LOADED + 5 * HOUR)];
+  return all.filter(({ at }) => !lull || at < before(LULL) || at > before(-20)).sort((a, b) => a.at - b.at);
 }

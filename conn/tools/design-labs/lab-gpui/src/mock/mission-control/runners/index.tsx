@@ -1,25 +1,39 @@
-// The Runners page: whether CI is well, a timetable of who ran what and what waits, and how each workflow did.
+// The Runners page: what is wrong with CI now, how many jobs ran and failed and how long one had to wait, then what waits
+// now and every runner with what it does. How each workflow did is the same list's other side.
 import { useMemo, useState } from "react";
-import { EmptyState, Failed, Missing, Page, PanelBarButton, type PageProps } from "../shared";
-import { recordsOf } from "./reading";
-import { Board } from "./Board";
-import { PeriodChoice, useKnown } from "./known";
-import { inJob, RunList, WorkflowList } from "./Lists";
+import { PeriodFilter, useLinks, useRowState } from "../recording/fleet";
+import { PERIODS } from "../recording/clock";
+import { linkTo, Recording } from "../recording/Recording";
+import { didOf, hostedOf, runnerRows, tallyOf } from "../recording/runners";
+import { count, plural } from "../recording/words";
+import { EmptyState, Failed, Filter, Loading, Missing, Page, PanelBarButton, type PageProps } from "../shared";
+import { MINUTE, type System } from "./fixture";
+import { useKnown } from "./known";
+import { lineOf, matches, RunnerList, WaitingList, WorkflowList, type RunnerLine } from "./Lists";
+import { goneSince, isForgotten, isRunning, ownRunners, recordsOf, SYSTEMS, type Known, type WorkflowRecord } from "./reading";
 import { RunnerDetail } from "./RunnerDetail";
-import type { Job } from "./schedule";
+import { systemOf } from "./schedule";
 import { Verdict } from "./Verdict";
+import { about, refOf } from "./words";
 import { WorkflowDetail } from "./WorkflowDetail";
 import "./runners.css";
 
 export default function RunnersPage({ item, section, open }: PageProps) {
-  const { state, known, period } = useKnown();
+  const { state, known, fleet } = useKnown();
+  const { history } = fleet;
   const [search, setSearch] = useState("");
-  const [pointed, setPointed] = useState<Job>();
-  const [listed, setListed] = useState<{ readonly has: (job: Job) => boolean }>();
+  const [system, setSystem] = useState("");
   const records = useMemo(() => recordsOf(known), [known]);
+  // What was counted changes with the minute, not with every look at the clock
+  const tally = useMemo(() => tallyOf(known), [known.schedule, Math.floor(known.known / MINUTE)]);
+  const tracks = useMemo(() => runnerRows(known, tally, history, system, (next) => setSystem((now) => (now === next ? "" : next))), [tally, history, system]);
+  const opening = useRowState(fleet, "jobs", "Jobs");
+  const runners = useLinks(({ runner }: RunnerLine) => [`runner:${runner.name}`, `system:${runner.system}`]);
+  const workflows = useLinks(({ workflow }: WorkflowRecord) => `workflow:${workflow.id}`);
+
   const runner = known.schedule.runners.find(({ name }) => name === item);
   const record = records.find(({ workflow }) => workflow.id === item);
-  if (runner) return <RunnerDetail key={item} runner={runner} known={known} open={open} />;
+  if (runner) return <RunnerDetail key={item} runner={runner} known={known} tally={tally} open={open} />;
   if (record) return <WorkflowDetail key={item} record={record} known={known} open={open} />;
   if (item)
     return (
@@ -27,56 +41,105 @@ export default function RunnersPage({ item, section, open }: PageProps) {
         No runner and no workflow has this name.
       </Missing>
     );
-  if (state === "error" || state === "no access" || state === "nothing yet")
+  if (fleet.state === "error" || ["error", "no access", "nothing yet"].includes(state))
     return (
       <Page label="Runners">
-        {state === "error" ? (
-          <Failed title="Runners not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        {state === "no access" ? (
+          <EmptyState icon="lock" title="Orbit cannot read GitHub Actions">
+            Its GitHub App needs to be allowed to read Actions and self-hosted runners.
+          </EmptyState>
         ) : state === "nothing yet" ? (
           <EmptyState icon="workflow" title="Nothing has run yet">
             Once GitHub Actions runs a job of one of your projects, it shows here with the runner that took it.
           </EmptyState>
         ) : (
-          <EmptyState icon="lock" title="Orbit cannot read GitHub Actions">
-            Its GitHub App needs to be allowed to read Actions and self-hosted runners.
-          </EmptyState>
+          <Failed title="Runners not loaded" message="The Hub did not answer in time." retry={() => {}} />
         )}
       </Page>
     );
-  const waiting = state === "loading";
-  const byRun = section === "runs";
-  const has = search.trim() ? (job: Job) => inJob(search, job) : undefined;
-  const runs = known.schedule.runs.filter((run) => run.at <= known.known && run.at >= known.since && (!has || run.jobs.some(has))).reverse();
-  const point = <T,>(of: T | undefined, test: (job: Job, of: T) => boolean) => setListed(of && { has: (job) => test(job, of) });
+  const waiting = opening.waiting || state === "loading";
+  const own = ownRunners(known);
+  const byWorkflow = section === "workflows" || !own.length;
+  const links = byWorkflow ? workflows : runners;
+  const { span } = PERIODS[fleet.period];
   return (
     <Page
       label="Runners"
-      period={<PeriodChoice />}
+      period={<PeriodFilter />}
       rows={
         <>
-          <Verdict known={known} records={records} refused={state === "GitHub refused"} waiting={waiting} onPoint={(has) => setListed(has && { has })} open={open} />
-          <Board key={state} known={known} period={period} lit={listed?.has ?? has} onPoint={setPointed} open={open} quiet={waiting} />
+          <Verdict known={known} records={records} refused={state === "GitHub refused"} waiting={waiting} open={open} />
+          <Recording history={history} tracks={tracks} waiting={waiting} notes={opening.notes} {...links.rows} open={open} />
         </>
       }
       line={false}
       search={search}
       onSearch={setSearch}
-      searchLabel="Search workflows and runs"
-      filters={<ListSwitch byRun={byRun} open={open} />}
+      searchLabel={byWorkflow ? "Search workflows" : "Search runners"}
+      {...(own.length > 0 && {
+        filters: (
+          <>
+            <ListSwitch byWorkflow={byWorkflow} open={open} />
+            <Filter label="System" icon="computer-mini" value={system} options={SYSTEMS} onChange={(next) => setSystem(next as System | "")} />
+          </>
+        ),
+      })}
     >
-      {waiting ? null : byRun ? (
-        <RunList runs={runs} known={known} pointed={pointed} onPoint={(run) => point(run, (job, of) => job.run === of)} open={open} />
+      {waiting ? (
+        <Loading label="Loading runners…" />
+      ) : byWorkflow ? (
+        <WorkflowList
+          records={records.filter(({ workflow, passes }) => matches(search, workflow.name, workflow.project) && (!system || passes.some(({ jobs }) => jobs.some(({ asks }) => systemOf(asks) === system))))}
+          known={known}
+          marks={workflows.list}
+          open={open}
+        />
       ) : (
-        <WorkflowList records={records.filter(({ passes }) => !has || passes.some(({ jobs }) => jobs.some(has)))} known={known} pointed={pointed} onPoint={(record) => point(record, (job, of) => job.workflow === of.workflow)} open={open} />
+        <>
+          <WaitingList known={known} open={open} />
+          <RunnerList
+            lines={own.filter((entry) => !system || entry.system === system).map((entry) => lineOf(entry, didOf(entry, tally, known, history), known)).filter(({ runner: entry, job }) => matches(search, entry.name, entry.system, entry.nodeId, ...entry.labels, job?.workflow.name, job && refOf(job.run)))}
+            known={known}
+            span={span}
+            marks={runners.list}
+            open={open}
+            empty="No runner matches."
+          />
+          <Rest known={known} hosted={hostedOf(tally, history)} span={span} open={open} />
+        </>
       )}
     </Page>
   );
 }
 
-/** Two lists of the same jobs: how each workflow did, and what each push made run. */
-const ListSwitch = ({ byRun, open }: { byRun: boolean; open: PageProps["open"] }) =>
-  ["Workflows", "Runs"].map((name) => (
-    <PanelBarButton key={name} label={name} aria-pressed={byRun === (name === "Runs")} onClick={() => open(name === "Runs" ? { section: "runs" } : {})}>
+/** Two sides of the same jobs: who ran them, and what they were. */
+const ListSwitch = ({ byWorkflow, open }: { byWorkflow: boolean; open: PageProps["open"] }) =>
+  ["Runners", "Workflows"].map((name) => (
+    <PanelBarButton key={name} label={name} aria-pressed={byWorkflow === (name === "Workflows")} onClick={() => open(name === "Workflows" ? { section: "workflows" } : {})}>
       {name}
     </PanelBarButton>
   ));
+
+/** What is not in the list, because nobody looks after it. */
+function Rest({ known: { schedule, known }, hosted, span, open }: { known: Known; hosted: number; span: string; open: PageProps["open"] }) {
+  const now = schedule.jobs.filter((job) => job.asks === "github" && isRunning(job, known)).length;
+  const old = schedule.runners.filter((runner) => isForgotten(runner, known));
+  return (
+    <p className="mcx-runners-end">
+      GitHub’s own machines ran {plural(hosted, "more job")} in {span}, and run {now ? count(now) : "none"} now.
+      {old.length > 0 && (
+        <>
+          {" "}
+          GitHub also lists {plural(old.length, "runner")} not seen for {about(known - Math.max(...old.map((runner) => goneSince(runner, known)!)))} or more:{" "}
+          {old.map(({ name }, index) => (
+            <span key={name}>
+              {index > 0 && ", "}
+              <a {...linkTo({ view: "runners", item: name }, open)}>{name}</a>
+            </span>
+          ))}
+          .
+        </>
+      )}
+    </p>
+  );
+}

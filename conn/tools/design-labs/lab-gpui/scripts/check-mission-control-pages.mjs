@@ -25,8 +25,8 @@ const PAGES = [
   [
     "runners",
     "runnersState",
-    ["section=runs", "item=mac-1", "item=mac-3", "item=mac-4", "item=builder-1", "item=relay-tests", "item=orbit-checks", "item=nobody"],
-    ["all well", "all idle", "GitHub refused", "200 jobs", "many runners", "no runners", "nothing yet", "no access", "loading", "error"],
+    ["section=workflows", "item=mac-1", "item=mac-3", "item=mac-4", "item=builder-1", "item=relay-tests", "item=orbit-checks", "item=nobody"],
+    ["all idle", "GitHub refused", "no runners", "nothing yet", "no access", "loading", "error"],
   ],
   ["projects", "projectsState", ["item=orbit", "item=lumen", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
   ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies", "item=orbit-production&section=deployment&sub=4131"]],
@@ -385,7 +385,7 @@ const own = async (OPENS) => {
   /** Nothing where it is written short, as "64.9K": that does not add up to the last digit. */
   const exact = (words) => (/^[\d,]+$/.test(words) ? Number(words.replaceAll(",", "")) : undefined);
   const sum = (values) => values.reduce((total, value) => total + value, 0);
-  for (const [view, { own }] of Object.entries(OPENS)) {
+  for (const [view, { own, fresh = own }] of Object.entries(OPENS)) {
     if (!own) continue;
     for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all clear", "7d"], ["new", "24h"], ["real amounts", "7d"]]) {
       await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}`);
@@ -394,7 +394,8 @@ const own = async (OPENS) => {
       const where = `${view}, ${state}, ${period}`;
       const tracks = all(".mcx-recording-track");
       const ids = tracks.map((track) => track.dataset.track ?? "ahead").join();
-      if (ids !== own.join()) fail("own rows", `the rows are ${ids}, not ${own.join()}`, where);
+      const want = (state === "new" ? fresh : own).join();
+      if (ids !== want) fail("own rows", `the rows are ${ids}, not ${want}`, where);
       const heads = all(".mcx-recording-values thead th").map(text);
       for (const track of tracks) {
         const label = track.getAttribute("aria-label");
@@ -705,9 +706,9 @@ const presses = async () => {
 };
 
 /**
- * Runs in the page. The timetable of the runners: its lines stand still whatever is pointed at, what stands at their
- * ends is the moment's, a job lights up all that was started with it, and the keyboard goes from job to job. The
- * sentence over it, the lines and the list say the same, and so do a runner's and a workflow's own page.
+ * Runs in the page. The sentence, what waits, the runners and the rows over them say the same: who is offline stands on
+ * top, what the runners and GitHub ran comes to the number of jobs, and the longest wait is the one that still goes on.
+ * A runner says of itself what the list says of it, and its page has a column for each day.
  */
 const runners = async () => {
   const problems = [];
@@ -715,152 +716,81 @@ const runners = async () => {
   const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 30)), 30));
   const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
   const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
-  const show = async (address) => {
+  const number = (words) => Number(/[\d,]+/.exec(words)?.[0].replaceAll(",", "") ?? NaN);
+  const show = async (address, state = "ready", period = "7d") => {
     // Without a connection the clock stands still, and what is compared is one moment
-    await go(`panel=mission-control&view=runners&state.mission-control.connection=reconnecting${address}`);
-    for (let i = 0; i < 100 && !all(".mcx-runners-line, h2").length; i++) await settle();
+    await go(`panel=mission-control&view=runners&state.mission-control.connection=reconnecting&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}${address}`);
+    for (let i = 0; i < 100 && !all(":is(.mcx-recording-chart, h2, .lab-empty)").length; i++) await settle();
     await settle();
   };
-  const state = (name) => `&state.mission-control.runnersState=${encodeURIComponent(name)}`;
-  const line = (id) => all(".mcx-runners-line").find((element) => element.dataset.line === id);
-  const ends = () => all(".mcx-runners-line > .mcx-runners-which").map(text);
-  const places = () => all(":is(.mcx-runners-line, .mcx-list-bar)").map((part) => part.getBoundingClientRect().top.toFixed(1)).join();
-  const slider = () => document.querySelector(".mc-page .mcx-runners-axis");
-  const press = async (key) => {
-    slider().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-    await settle();
-  };
-  const point = async (element, share, height = 0.5) => {
-    const box = element.getBoundingClientRect();
-    element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.left + share * box.width, clientY: box.top + height * box.height }));
-    await settle();
-  };
+  const own = (name) => `&state.mission-control.runnersState=${encodeURIComponent(name)}`;
+  const table = (label) => all(".mcx-table table").find((element) => element.getAttribute("aria-label") === label);
+  const lines = (label) => [...(table(label)?.querySelectorAll("tbody tr") ?? [])];
+  const heads = (label) => [...(table(label)?.querySelectorAll("th") ?? [])].map(text);
+  const cell = (line, label, head) => text(line.children[heads(label).findIndex((name) => name.startsWith(head))]);
+  const row = (id, part) => text(document.querySelector(`.mc-page [data-track="${id}"] ${part}`));
 
-  for (const hours of ["6h", "24h"])
-    for (const name of ["ready", "all idle", "many runners"]) {
-      await show(`&state.mission-control.runnersPeriod=${hours}${state(name)}`);
-      const where = `${name}, ${hours}`;
-      // Every line of a system is told: those that are online are as many as its head says
-      for (const head of all(".mcx-runners-line[data-head]")) {
-        const [online, of] = (/(\d+) of (\d+) online/.exec(text(head)) ?? []).slice(1).map(Number);
-        if (of === undefined) continue;
-        const own = [];
-        let folded = 0;
-        for (let next = head.nextElementSibling; next?.matches(".mcx-runners-line:not([data-head])"); next = next.nextElementSibling) {
-          if (!next.matches("[data-bare]")) own.push(text(next.querySelector(".mcx-runners-which")));
-          else if (/Idle/.test(text(next))) folded += parseInt(text(next));
-        }
-        const there = own.filter((words) => !words.startsWith("Offline")).length + folded;
-        if (there !== online || own.length + folded !== of) fail("agree", `${online} of ${of} online, but ${there} of ${own.length + folded} lines`, `${where}, ${head.dataset.line}`);
-      }
-      const [still, now] = [places(), ends().join("|")];
-      const track = all(".mcx-runners-when")[0];
-      const said = new Set();
-      for (const share of [0.02, 0.3, 0.55, 0.8, 0.97]) {
-        await point(track, share, 0.01);
-        if (places() !== still) fail("stands still", `the lines move at ${share} of the time`, where);
-        if (text(all(".mcx-runners-head > .mcx-runners-which")[0]) !== "Then") fail("moment", "the last heading still says now", where);
-        said.add(ends().join("|"));
-      }
-      if (said.size < 4 || said.has(now)) fail("moment", `${said.size} different moments in 5`, where);
-      const over = document.querySelector(".mc-page .mcx-runners-over > b").getBoundingClientRect();
-      const lines = all(".mcx-runners-lines")[0].getBoundingClientRect();
-      if (Math.abs(over.top - lines.top) > 1 || Math.abs(over.bottom - lines.bottom) > 1) fail("moment", "its line does not go through all lines", where);
-      document.querySelector(".mc-page .mcx-runners-time").dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
-      await settle();
-      if (ends().join("|") !== now) fail("moment", "it does not go back to now", where);
-    }
+  for (const [state, period, address] of [["ready", "24h", ""], ["ready", "7d", ""], ["all clear", "7d", ""], ["15 machines", "7d", ""], ["ready", "7d", own("all idle")], ["ready", "7d", own("GitHub refused")]]) {
+    await show(address, state, period);
+    const where = `${state}, ${period}${address && `, ${address.split("=")[1]}`}`;
+    const list = lines("Runners");
+    const said = list.map((line) => line.querySelector(".mcx-status")?.dataset.stateTone ?? "");
+    const rank = said.map((tone) => ["bad", "warning"].indexOf(tone)).map((at) => (at < 0 ? 2 : at));
+    if (!list.length || rank.some((at, index) => index && at < rank[index - 1])) fail("order", `the runners say ${said.join(", ")}`, where);
+    const ran = list.reduce((sum, line) => sum + number(cell(line, "Runners", "Jobs")), 0) + number(/ran ([\d,]+)/.exec(text(all(".mcx-runners-end").at(-1)))?.[1] ?? "");
+    if (ran !== number(row("jobs", "strong"))) fail("one count", `${row("jobs", "strong")} jobs, but the runners and GitHub ran ${ran}`, where);
+    const waiting = lines("Waiting now");
+    const longest = Math.max(0, ...waiting.map((line) => parseInt(cell(line, "Waiting now", "Waited"))));
+    if (row("wait", ".mcx-recording-words") === "Still waiting" && `${longest}m` !== row("wait", "strong")) fail("agree", `the longest wait is ${row("wait", "strong")} and goes on, but the list has ${longest}m`, where);
+    // What the sentence says cannot start is the first that waits, and the runner that it needs the first in the list
+    const [, job, missing] = /^(.+?) cannot start while (\S+) is offline/.exec(text(all(".mcx-runners-verdict h3")[0])) ?? [];
+    if (missing && (!text(waiting[0]).startsWith(job) || !text(waiting[0]).includes(missing) || !text(lines("Runners").find((line) => text(line).startsWith(missing))).includes("Offline"))) fail("agree", `${job} needs ${missing}, but the list says "${text(waiting[0])}"`, where);
+    if ((state !== "all clear" && !address) !== !!missing && !address.includes("refused")) fail("agree", `the sentence is "${text(all(".mcx-runners-verdict h3")[0])}"`, where);
+    if (address.includes("idle") && (waiting.length || list.some((line) => cell(line, "Runners", "Now") !== "Idle"))) fail("agree", "something runs or waits while all is idle", where);
+    if (address.includes("refused") && !heads("Runners").some((head) => /^At \d\d:\d\d$/.test(head))) fail("agree", "the list does not say that it is old", where);
+  }
 
-  // From job to job by the keys, and then to where it leads
+  // A line shows its part of the rows, and a name narrows the list until it is pressed again
   await show("");
-  slider().focus();
-  await press("ArrowDown");
-  await press("ArrowDown");
-  const [first, before] = [slider().getAttribute("aria-valuetext"), text(line("mac-1").querySelector(".mcx-runners-which"))];
-  await press("ArrowLeft");
-  await press("ArrowLeft");
-  const spoken = slider().getAttribute("aria-valuetext");
-  if (!/on mac-1, (took|failed after|runs for) /.test(first) || spoken === first || text(line("mac-1").querySelector(".mcx-runners-which")) === before) fail("keys", `"${first}", two jobs before "${spoken}"`);
-  // Lit are the bars of its run, which stand over the ones that are back
-  if (all(".mcx-runners-track g[opacity]").length !== all(".mcx-runners-track").length) fail("lit", "a job that is pointed at does not put the others back");
-  if (all(".mcx-table tr[data-marked]").length !== 1) fail("lit", "a job that is pointed at marks no line of the list");
-  await press("Enter");
-  if (!/view=pull-requests|item=orbit-/.test(location.search)) fail("keys", `Enter leads to ${location.search}`);
-
-  // The sentence is what the lines and the list say
-  await show("");
-  const verdict = text(all(".mcx-runners-verdict h3")[0]);
-  const [, waits, missing] = /(.+?) waits for (\S+), which is offline/.exec(verdict) ?? [];
-  if (!waits || !text(line("macOS")).includes(`needs ${missing}`) || !text(line(missing)).includes("Offline")) fail("agree", `"${verdict}", but the lines say otherwise`);
-  const streak = /failed (\d+) times in a row/.exec(verdict)?.[1];
-  const listed = all(".mcx-table tbody tr").map(text);
-  if (!streak || !listed[0].includes(`Last ${streak} failed`)) fail("agree", `failed ${streak} times, but the list begins with "${listed[0]}"`);
-  const strip = all(".mcx-table tbody tr")[0].querySelectorAll('.mcx-runners-bar[data-tone="failed"]').length;
-  if (strip < Number(streak)) fail("agree", `failed ${streak} times, but ${strip} of its runs are red`);
-  // A link in the sentence shows what it speaks of
-  const link = all(".mcx-runners-verdict a")[0];
-  link.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, relatedTarget: document.body }));
+  const line = lines("Runners").find((entry) => text(entry).startsWith("mac-1"));
+  line.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, relatedTarget: document.body }));
   await settle();
-  if (!all(".mcx-runners-track g[opacity]").length) fail("lit", "a link of the verdict does not show its job");
-  link.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+  if (!text(all(".mcx-recording-entry[data-pointed]")[0]).startsWith("For a Mac") || all('.mcx-recording-column[data-kind="own"]').length < 20) fail("list", "a runner does not show its part of the rows");
+  line.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+  const places = () => all(":is(.mcx-recording-track, .mcx-list-bar)").map((part) => Math.round(part.getBoundingClientRect().top)).join();
+  const [still, many] = [places(), lines("Runners").length];
+  const narrow = () => all('[data-track="wait"] button.mcx-recording-entry')[0];
+  narrow().click();
+  await settle();
+  if (lines("Runners").length >= many || lines("Runners").some((entry) => !text(entry).startsWith("mac-"))) fail("list", "a name does not narrow the list to its runners");
+  narrow().click();
+  await settle();
+  if (lines("Runners").length !== many) fail("list", "a second press does not show all runners again");
+  const field = document.querySelector(".mc-page .mcx-list-bar input");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "node-4");
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  if (lines("Runners").length !== 1 || places() !== still) fail("list", `"node-4" finds ${lines("Runners").length} runners, or moves the rows`);
 
-  // The search narrows both lists and moves nothing over them
-  for (const [address, words] of [["", "relay"], ["&section=runs", "#318"]]) {
-    await show(address);
-    const [many, still] = [all(".mcx-table tbody tr").length, places()];
-    const field = document.querySelector(".mc-page .mcx-list-bar input");
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, words);
-    field.dispatchEvent(new Event("input", { bubbles: true }));
-    await settle();
-    const found = all(".mcx-table tbody tr").map(text);
-    if (!found.length || found.length >= many || !found.every((row) => row.includes(words))) fail("list", `"${words}" finds ${found.length} of ${many}`, address);
-    if (places() !== still) fail("list", "the timetable moves while the list is searched", address);
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "");
-    field.dispatchEvent(new Event("input", { bubbles: true }));
-    await settle();
-  }
-
-  // Nothing moves when it is loaded, and what was not read is not drawn as nothing
-  await show(state("loading"));
-  const loading = places();
-  await show(state("ready"));
-  if (places() !== loading) fail("stands still", `at ${loading} while it loads, then at ${places()}`);
-  await show(state("GitHub refused"));
-  if (!/^At \d\d:\d\d$/.test(text(all(".mcx-runners-head > .mcx-runners-which")[0])) || all(".mcx-runners-gap").length !== 1) fail("gap", "it does not say that what it shows is old");
-  await show(state("200 jobs"));
-  if (all(".mcx-runners-gap").length !== 1) fail("gap", "it does not say that it knows less than the hours it shows");
-  await show(state("no runners"));
-  if (all(".mcx-runners-line").length !== 1 || /Linux|macOS/.test(all(".mcx-table tbody tr").map(text).join())) fail("no runners", "it shows some");
-
-  // A runner's days come to what it ran, and a workflow's columns to what failed
-  for (const runner of ["mac-1", "linux-2"]) {
-    await show(`&item=${runner}`);
-    const days = all(".mcx-runners-line > .mcx-runners-which").map(text);
-    if (days.length !== 7 || days.some((words) => !/^(\d+ jobs?|No jobs|Offline)/.test(words))) fail("days", days.join(", "), runner);
-    if (!all(".mcx-table")[0]?.querySelector("tbody tr")) fail("days", "nothing of what it runs", runner);
-  }
+  // The workflows are the same list's other side, what keeps failing first
+  await show("&section=workflows");
+  const streak = /failed (\d+) times in a row/.exec(text(all(".mcx-runners-verdict h3")[0]))?.[1];
+  if (all(".mcx-table").length !== 1 || !text(lines("Workflows")[0]).includes(`Last ${streak} failed`)) fail("agree", `failed ${streak} times, but the list begins with "${text(lines("Workflows")[0])}"`);
   await show("&item=relay-tests");
-  const failed = parseInt(text(all(".mcx-runners-passes > .mcx-runners-what > span:last-child")[0]));
-  const red = all('.mcx-runners-passes .mcx-runners-bar[data-tone="failed"]').length;
+  const [failed, red] = [number(text(all(".mcx-runners-passes .mcx-recording-words")[0])), all('.mcx-runners-passes .mcx-runners-bar[data-tone="failed"]').length];
   if (failed !== red) fail("agree", `${failed} failed, but ${red} are red`, "relay-tests");
-  return problems;
-};
 
-/** Runs in the page. In the timetable no number is cut, at any width and in any state. */
-const timetable = async () => {
-  const problems = [];
-  for (const address of ["", "&state.mission-control.runnersState=many%20runners&state.mission-control.runnersPeriod=24h", "&state.mission-control.runnersState=no%20runners", "&item=mac-1", "&item=relay-tests"]) {
-    await go(`panel=mission-control&view=runners${address}`);
-    for (let i = 0; i < 100 && !document.querySelector(".mc-page :is(.mcx-runners-line, .mcx-runners-passes)"); i++) await new Promise((done) => setTimeout(done, 20));
-    await settle();
-    for (const part of document.querySelectorAll(".mc-page :is(.mcx-runners-what, .mcx-runners-which) :is(small, em, span, b)")) {
-      const words = part.textContent.trim();
-      // The words of a run may be cut, and what it is of goes to a line that is not seen
-      if (!/\d/.test(words) || !part.checkVisibility() || part.closest(".mcx-runners-pass > span:first-child") || part.matches(".mcx-runners-named")) continue;
-      if (part.scrollWidth > part.clientWidth + 1 && part.clientWidth) problems.push({ rule: "cut number", what: `"${words}" is cut`, where: address });
-    }
-    for (const line of document.querySelectorAll(".mc-page :is(.mcx-runners-line, .mcx-runners-passes)"))
-      if (line.scrollWidth > line.clientWidth + 1) problems.push({ rule: "sideways", what: `${line.scrollWidth - line.clientWidth}px past its line`, where: `${address} ${line.dataset.line ?? ""}` });
+  // Of itself a runner says what the list says of it in the same thirty days, a column for each
+  for (const name of ["mac-1", "linux-2"]) {
+    await show("", "ready", "30d");
+    const listed = lines("Runners").find((entry) => text(entry).startsWith(name));
+    const want = [cell(listed, "Runners", "In use"), cell(listed, "Runners", "Jobs"), cell(listed, "Runners", "Failed")].join(", ");
+    await show(`&item=${name}`);
+    const has = [row("used", "strong"), row("jobs", "strong"), row("jobs", ".mcx-recording-second b")].join(", ");
+    if (has !== want) fail("agree", `the list says ${want}, its page ${has}`, name);
+    if (all(".mcx-recording-values tbody tr").length !== 30) fail("days", `${all(".mcx-recording-values tbody tr").length} columns for 30 days`, name);
+    const parts = all('[data-track="used"] .mcx-recording-value').reduce((sum, value) => sum + parseInt(text(value)), 0);
+    if (parts !== parseInt(row("used", "strong"))) fail("one count", `${row("used", "strong")} in use, but its workflows come to ${parts}%`, name);
   }
   return problems;
 };
@@ -980,8 +910,10 @@ export function pageJobs({ results, crashes }) {
   };
 
   return {
-    "runners whole numbers": (page) => everywhere(page, "runners, whole numbers", timetable, [""]),
-    "runners row height": (page) => everywhere(page, "runners, one row height", heights, ["runners", "runners&section=runs"]),
+    "runners whole numbers": (page) => everywhere(page, "runners, whole numbers", numbers, ["runners", "runners&item=mac-3"]),
+    "runners row height": (page) => everywhere(page, "runners, one row height", heights, ["runners", "runners&section=workflows"]),
+    "runners still": (page) => everywhere(page, "runners stand still", still, ["runners"], [2100, 1500, 1180, 1000, 700, 440]),
+    "runners own rows": (page) => promised(page, "runners, rows of one page", own, JSON.stringify({ runners: { own: ["jobs", "wait"], fresh: ["jobs"] } })),
     "page row height": (page) => everywhere(page, "one row height", heights, LISTS),
     "page whole numbers": (page) => everywhere(page, "whole numbers", numbers, ["dashboard", ...Object.keys(OPENS)]),
     "page still": (page) => everywhere(page, "stands still", still, Object.keys(OPENS), [2100, 1500, 1180, 1000, 700, 440]),
@@ -1000,7 +932,8 @@ export function pageJobs({ results, crashes }) {
             await visit(page, view, width, `view=${view}${theme}`, width === 1500 ? view : "");
             // The detail that a click on the first row opens.
             const opened = await page.evaluate(`(async () => {
-              const row = document.querySelector(".mc-page .mcx-open");
+              // Of two tables the last one is the page's own: over it stands what waits
+              const row = document.querySelector(".mc-page .mcx-table:not(:has(+ .mcx-table)) .mcx-open");
               row?.click();
               await settle();
               return row ? location.search.slice(1) : "";
@@ -1018,7 +951,7 @@ export function pageJobs({ results, crashes }) {
         if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
-        if (view === "runners") await promised(page, "runners, one moment", runners);
+        if (view === "runners") await promised(page, "runners, one story", runners);
         },
       ]),
     ),
