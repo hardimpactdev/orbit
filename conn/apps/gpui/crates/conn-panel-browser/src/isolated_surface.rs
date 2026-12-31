@@ -162,6 +162,12 @@ fn surface_policy(
     }
 }
 
+/// Whether `url` names a part (`#...`) of the document at `shown`, so going there loads no document.
+fn is_part_of(url: &str, shown: &str) -> bool {
+    url.split_once('#')
+        .is_some_and(|(document, _)| shown.split('#').next() == Some(document))
+}
+
 /// A signed URL: a secret, so it never prints.
 pub struct SecretUrl(pub String);
 
@@ -848,7 +854,12 @@ impl IsolatedSurface {
     pub fn reload_page(&mut self, cx: &mut Context<'_, Self>) {
         self.load_state.begin_attempt();
         if let Some(view) = self.view.borrow().as_ref() {
-            view.load_url(&self.page_url);
+            if is_part_of(&self.page_url, &view.url()) {
+                // Chromium only scrolls to a part of the document it shows: nothing would load.
+                view.reload();
+            } else {
+                view.load_url(&self.page_url);
+            }
             return;
         }
         // The page went with its host: make a new one.

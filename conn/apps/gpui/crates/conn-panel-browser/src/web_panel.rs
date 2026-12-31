@@ -3572,8 +3572,10 @@ impl WebPanelHost {
     }
 
     /// Reloads the web panel's configured address and re-pushes theme/context once it finishes
-    /// loading. A load error stays shown until the page answers; callbacks of the load before
-    /// this one no longer count. This is also the error state's Retry.
+    /// loading. When that address is a part of the page shown (`#/tasks`), the page reloads where
+    /// it is. Either way a new document starts, with the bridge credentials. A load error stays
+    /// shown until the page answers; callbacks of the load before this one no longer count. This
+    /// is also the error state's Retry.
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         #[cfg(any(test, feature = "test-support"))]
         {

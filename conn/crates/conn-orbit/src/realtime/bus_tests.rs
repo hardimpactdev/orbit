@@ -4,6 +4,7 @@
 //! `conn/crates/conn-orbit/tests/live-bus.sh` builds it from this tree and runs them with every other
 //! realtime test, as the task check does.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, Command, Stdio};
@@ -1112,6 +1113,91 @@ async fn live_bus_a_late_ticket_a_revocation_and_a_refresh_leave_one_follower() 
     drop(app);
     eventually("the app left the bus", async || {
         apps(&hub_client).await.is_empty()
+    })
+    .await;
+}
+
+/// A way to the bus at `server` that can go silent: it drops what comes and tells nobody.
+fn silenceable(server: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+    let entry = UdpSocket::bind("127.0.0.1:0").unwrap();
+    entry.set_nonblocking(true).unwrap();
+    let address = entry.local_addr().unwrap();
+    let (silent, silence) = watch::channel(false);
+    tokio::spawn(async move {
+        let entry = Arc::new(tokio::net::UdpSocket::from_std(entry).unwrap());
+        let mut ways: BTreeMap<SocketAddr, Arc<tokio::net::UdpSocket>> = BTreeMap::new();
+        let mut packet = [0; 65_536];
+        loop {
+            let (length, from) = entry.recv_from(&mut packet).await.unwrap();
+            let way = match ways.entry(from) {
+                Entry::Occupied(way) => way.into_mut(),
+                Entry::Vacant(new) => {
+                    let way = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    way.connect(server).await.unwrap();
+                    let back = Arc::clone(&way);
+                    let (entry, silence) = (Arc::clone(&entry), silence.clone());
+                    tokio::spawn(async move {
+                        let mut packet = [0; 65_536];
+                        while let Ok(length) = back.recv(&mut packet).await {
+                            if !*silence.borrow() {
+                                let _ = entry.send_to(&packet[..length], from).await;
+                            }
+                        }
+                    });
+                    new.insert(way)
+                }
+            };
+            if !*silence.borrow() {
+                let _ = way.send(&packet[..length]).await;
+            }
+        }
+    });
+    (address, silent)
+}
+
+/// The network goes away without a word, as when the computer sleeps or its VPN changes, for longer
+/// than the ticket lasts. Neither the Hub nor the bus answers. Once both can be reached the follower
+/// is live again by itself, with a new ticket and everything read again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_BUS_SERVER"]
+async fn live_bus_a_silent_network_and_an_expired_ticket_end_live_again() {
+    let fleet = Arc::new(Fleet::new());
+    let server = fleet.serve(free_address());
+    let hub_client = fleet.hub(server.address).await;
+    let (address, silent) = silenceable(server.address);
+    let reachable = silent.subscribe();
+    let (shows, grants) = (Arc::clone(&fleet), Arc::clone(&fleet));
+    let hub = Hub::new(
+        move || {
+            if *reachable.borrow() {
+                return (503, json!({}));
+            }
+            shows.show("bus_show", address)
+        },
+        move || grants.grant("ticket_grant", 1, 5),
+    );
+    let mut app = App::follow(&hub, quick());
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    let before = apps(&hub_client).await;
+    assert_eq!(before.len(), 1);
+
+    silent.send_replace(true);
+    app.is(TasksLiveStatus::Polling).await;
+    let (asked, granted) = hub.asked();
+    // The ticket ended by now: the bus notices a silent client only after more than its time.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+    assert!(hub.asked().0 > asked, "the Hub is asked again and again");
+    assert_eq!(hub.asked().1, granted, "no ticket came meanwhile");
+
+    silent.send_replace(false);
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    assert!(hub.asked().1 > granted, "it needed a new ticket");
+    eventually("one new connection is left", async || {
+        let now = apps(&hub_client).await;
+        now.len() == 1 && now != before
     })
     .await;
 }
