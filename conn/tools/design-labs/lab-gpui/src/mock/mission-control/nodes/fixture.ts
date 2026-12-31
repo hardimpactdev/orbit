@@ -1,6 +1,6 @@
 // The Nodes page's invented records. Names, roles and platforms come from `../shared/fleet`, the operators'
 // firewall rules from `../firewall/fixture`. Addresses are from the ranges for documentation.
-import { NODES, type StateName } from "../shared";
+import { MORE_NODES as MORE_FLEET, NODES, type StateName } from "../shared";
 import { store, type LiveMatch } from "../firewall/fixture";
 import type { History, Scene } from "../recording/history";
 
@@ -161,44 +161,47 @@ export const NODE_RECORDS = store<readonly NodeRecord[]>([
   },
 ]);
 
-/** Eleven more, for a fleet of fifteen: its disk, the share of it that is used, its memory and what runs on it. */
-const MORE = [
-  ["node-5", "linux", ["app-prod"], 900, 0.38, 64, 0.17],
-  ["node-6", "macos", ["app-dev"], 500, 0.52, 16, 0.08],
-  ["node-7", "linux", ["app-prod", "database"], 994, 0.71, 128, 0.31],
-  ["node-8", "linux", ["runner"], 1900, 0.44, 64, 0.22],
-  ["node-9", "linux", ["app-dev"], 240, 0.3, 16, 0.05],
-  ["node-10", "macos", ["app-dev", "runner"], 480, 0.66, 24, 0.19],
-  ["node-11", "macos", ["runner"], 994, 0.57, 32, 0.14],
-  ["node-12", "linux", ["app-prod"], 1900, 0.49, 128, 0.24],
-  ["node-13", "linux", ["hub"], 120, 0.75, 8, 0.04],
-  ["node-14", "linux", ["app-dev", "runner"], 3800, 0.35, 256, 0.18],
-  ["node-15", "macos", ["app-dev"], 960, 0.27, 32, 0.09],
-] as const;
-export const MORE_NODES: readonly NodeRecord[] = MORE.map(([id, platform, roles, size, used, memory, load], index) => ({
-  id,
-  name: id,
-  platform,
-  roles,
-  connection: "Online",
-  health: "Healthy",
-  heartbeat: `${2 + (index % 4)}s ago`,
-  report: `${18 + index * 3}s ago`,
-  architecture: platform === "macos" ? "arm64" : "x86_64",
-  version: "1.42.0",
-  tld: roles.some((role) => role === "app-prod") ? "example.com" : "example.test",
-  wireguard: `192.0.2.${15 + index}`,
-  ssh: `orbit@192.0.2.${15 + index}:22`,
-  tracked: true,
-  metrics: {
-    cores: Array.from({ length: 8 }, (_, core) => Math.min(1, load * (0.6 + ((core * 5 + index) % 8) / 8.75))),
-    memory: [memory * (0.34 + ((index * 7) % 11) / 32), memory],
-    disk: [size * used, size],
-    swap: [0, 8],
-    uptime: `${4 + ((index * 17) % 60)}d ${(index * 5) % 24}h`,
-  },
-  checks: [...ok("role", ...roles), ...ok("tool", "agent/orbit-agent")],
-}));
+/** How large the disk of each of the eleven more is, the share of it that is used, its memory and what runs on it. */
+const MORE: Readonly<Record<string, readonly [size: number, used: number, memory: number, load: number]>> = {
+  "node-5": [900, 0.38, 64, 0.17],
+  "node-6": [500, 0.52, 16, 0.08],
+  "node-7": [994, 0.71, 128, 0.31],
+  "node-8": [1900, 0.44, 64, 0.22],
+  "node-9": [240, 0.3, 16, 0.05],
+  "node-10": [480, 0.66, 24, 0.19],
+  "node-11": [994, 0.57, 32, 0.14],
+  "node-12": [1900, 0.49, 128, 0.24],
+  "node-13": [120, 0.75, 8, 0.04],
+  "node-14": [3800, 0.35, 256, 0.18],
+  "node-15": [960, 0.27, 32, 0.09],
+};
+export const MORE_NODES: readonly NodeRecord[] = MORE_FLEET.map(({ id, platform, roles }, index) => {
+  const [size, used, memory, load] = MORE[id]!;
+  return {
+    id,
+    name: id,
+    platform,
+    roles,
+    connection: "Online",
+    health: "Healthy",
+    heartbeat: `${2 + (index % 4)}s ago`,
+    report: `${18 + index * 3}s ago`,
+    architecture: platform === "macos" ? "arm64" : "x86_64",
+    version: "1.42.0",
+    tld: roles.some((role) => role === "app-prod") ? "example.com" : "example.test",
+    wireguard: `192.0.2.${15 + index}`,
+    ssh: `orbit@192.0.2.${15 + index}:22`,
+    tracked: true,
+    metrics: {
+      cores: Array.from({ length: 8 }, (_, core) => Math.min(1, load * (0.6 + ((core * 5 + index) % 8) / 8.75))),
+      memory: [memory * (0.34 + ((index * 7) % 11) / 32), memory],
+      disk: [size * used, size],
+      swap: [0, 8],
+      uptime: `${4 + ((index * 17) % 60)}d ${(index * 5) % 24}h`,
+    },
+    checks: [...ok("role", ...roles), ...ok("tool", "agent/orbit-agent")],
+  };
+});
 
 /** The nodes as the state of the fleet has them. What they do now is where their lines in the recording end. */
 export function nodesIn(nodes: readonly NodeRecord[], { calm = false, fresh = false, large = false }: Scene, { machines, safety: { restarts } }: Pick<History, "machines" | "safety">): readonly NodeRecord[] {

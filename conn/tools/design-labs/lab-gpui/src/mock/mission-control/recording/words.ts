@@ -9,6 +9,10 @@ export function tokens(value: number) {
 }
 export const count = (value: number) => number.format(Math.round(value));
 export const percent = (share: number) => `${Math.round(share * 100)}%`;
+/** A part that is often under one percent: "0.14%", "2.1%", "12%". */
+export const smallShare = (share: number) => (share && share < 0.0001 ? "<0.01%" : `${Number((share * 100).toFixed(share < 0.01 ? 2 : share < 0.1 ? 1 : 0))}%`);
+/** "512 MiB", "2.3 GiB". */
+export const bytes = (value: number) => (value < 1024 ** 3 ? `${Math.round(value / 1024 ** 2)} MiB` : `${(value / 1024 ** 3).toFixed(1)} GiB`);
 /** "45s", "7m 30s", "14m", "1h 5m": seconds only below ten minutes. */
 export function seconds(value: number) {
   const whole = Math.round(value);
@@ -59,6 +63,14 @@ export function when(time: number, now: number) {
   if (back === 0) return `today ${clock(time)}`;
   if (back === 1) return `yesterday ${clock(time)}`;
   return `${back > 0 && back < 7 ? weekday(time) : monthDay(time)} ${clock(time)}`;
+}
+/** When something happened, in a list of all days: "12m ago" within the hour, then its day and time as the rows over the
+ *  list say it, "Today 09:14", "Yesterday 20:32", "Sat 10:02", "15 Dec 04:00". */
+export function moment(time: number, now: number) {
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  if (seconds < 5) return "Just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  return seconds < 3600 ? `${Math.floor(seconds / 60)}m ago` : start(when(time, now));
 }
 /** "tonight 02:24", "Sat 04:32": a time ahead. */
 export function ahead(time: number, now: number) {

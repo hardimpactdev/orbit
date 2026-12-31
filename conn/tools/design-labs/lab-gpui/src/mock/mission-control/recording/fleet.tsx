@@ -52,17 +52,22 @@ function usePeriod() {
   return (Object.hasOwn(PERIODS, chosen) ? chosen : PERIOD.fallback) as Period;
 }
 
-/** The rows and the list of a page point at each other. `keyOf` is what a line of the list is in the rows. */
-export function useLinks<Row>(keyOf: (row: Row) => string | undefined) {
+/** The rows and the list of a page point at each other. `keyOf` is what a line of the list is in the rows: itself, and
+ *  also what it belongs to where a row names that, as a database's server. */
+export function useLinks<Row>(keyOf: (row: Row) => string | Pointed | undefined) {
   const [named, setNamed] = useState<Pointed>([]);
-  const [listed, setListed] = useState<string>();
+  const [listed, setListed] = useState<Pointed>();
+  const keysOf = (row: Row): Pointed | undefined => {
+    const keys = keyOf(row);
+    return typeof keys === "string" ? [keys] : keys;
+  };
   return {
     /** All that is pointed at, wherever. */
-    pointed: listed ? [listed] : named,
-    rows: { ...(listed && { marked: [listed] }), onPoint: setNamed },
+    pointed: listed ?? named,
+    rows: { ...(listed && { marked: listed }), onPoint: setNamed },
     list: {
-      marked: (row: Row) => named.includes(keyOf(row) ?? "-"),
-      onPoint: (row: Row | undefined) => setListed(row && keyOf(row)),
+      marked: (row: Row) => !!keysOf(row)?.some((key) => named.includes(key)),
+      onPoint: (row: Row | undefined) => setListed(row && keysOf(row)),
     },
   };
 }

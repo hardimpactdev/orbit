@@ -153,7 +153,7 @@ function made(back: number, index: number, fails?: boolean): Order {
   };
 }
 const KNOWN = 2 * DAY + 3;
-const ORDERS: readonly Order[] = [
+export const ORDERS: readonly Order[] = [
   ...listed,
   // A deployment is an operation too. One that failed in the past days is on the Operations page already.
   ...DEPLOYS.filter((deploy) => !deploy.running && (deploy.back > KNOWN || !deploy.failed)).map(
@@ -256,6 +256,9 @@ const SITES: readonly Site[] = RECORDS.filter((record) => record.kind === "produ
   const totals = parts(visitors["24h"], visitors["24h"] * day, visitors["7d"], visitors["7d"] * week, visitors["30d"], visitors["30d"] * month);
   return { project: record.projectId, hours: shareOut(totals, (back) => (0.12 + wave(hourOfDay(back), 15) ** 1.6) * (0.82 + 0.36 * hash(seed, back, 41))) };
 });
+
+/** How many came to a site in an hour. Nothing where that is not counted. */
+export const visitorsAt = (project: string, back: number) => SITES.find((site) => site.project === project)?.hours?.[back];
 
 /** What the page can be shown with, beside the fleet as it is. */
 export interface Scene extends SafetyScene {
@@ -368,8 +371,16 @@ export function measuring(period: Period, hours: number) {
     before: hours < HOURS ? undefined : over(hourly, fold, ...before),
   });
 }
+/** Counts what happened, or adds up a value of it. */
+export const counting =
+  (measure: ReturnType<typeof measuring>) =>
+  <Item extends { readonly back: number }>(id: string, items: readonly Item[], value: (item: Item) => number = () => 1): Measure => {
+    const hours = new Float64Array(HOURS);
+    for (const item of items) if (item.back < HOURS) hours[item.back]! += value(item);
+    return measure(id, (back) => hours[back], sum);
+  };
 /** How many there are at a moment: a bucket has the number at its end, and none after the last lookup. */
-const levels =
+export const levels =
   (period: Period, fresh: boolean) =>
   (id: string, at: (back: number) => number, since = 0): Measure => ({
     id,
@@ -393,11 +404,7 @@ export function historyOf(period: Period, scene: Scene = {}): History {
   const { end, before } = spanOf(period);
   const history = fresh ? 2 : HOURS;
   const measure = measuring(period, history);
-  const counted = <Item extends { readonly back: number }>(id: string, items: readonly Item[], value: (item: Item) => number = () => 1) => {
-    const hours = new Float64Array(HOURS);
-    for (const item of items) if (item.back < HOURS) hours[item.back]! += value(item);
-    return measure(id, (back) => hours[back], sum);
-  };
+  const counted = counting(measure);
   const largest = <Part extends Measure>(list: readonly Part[]) =>
     [...list].filter(({ total }) => total).sort((a, b) => b.total! - a.total!);
 

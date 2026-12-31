@@ -604,7 +604,15 @@ The lab invents these. Build the row with what there is, and leave out what is n
 | Updates | known are what maintenance changed on a machine (its 100 newest receipts), the version a tool could have, and whether a machine waits for a restart. Not known are since when something is behind, and how many were at an earlier moment |
 | Tokens of each model over time | tokens are known by hour and by day for all models together |
 
-Checked against `docs/openapi.json` and the exporters' code on 30 December 2026.
+The rows of the pages that are not approved yet:
+
+| Shown | Where it would come from |
+| --- | --- |
+| Requests by domain | Prometheus: `caddy_http_requests_total`, which every machine that serves Routes counts by `host`. Known today |
+| Failed answers by domain | Prometheus: Caddy's `caddy_http_request_duration_seconds_count` with a `code` from 500, by `host`. Known today. A request that never reached Caddy is in neither |
+| How long a certificate lasts | the Hub knows the end of each machine's own certificate, which private domains hang on, but no route's answer has it. A public domain's is not known: Caddy keeps it and has no figure for it |
+
+Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, the last table on the 31st.
 
 ### Dashboard
 

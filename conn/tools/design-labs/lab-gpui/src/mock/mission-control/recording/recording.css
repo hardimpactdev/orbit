@@ -153,6 +153,12 @@
   font-size: 18px;
   font-weight: 500;
 }
+/* Whose it is gives way, never the number. */
+.mcx-recording-whose {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .mcx-recording-words {
   overflow: hidden;
   color: var(--muted);
@@ -579,6 +585,12 @@ button.mcx-recording-entry {
 /* What is inside a thing has longer names than the things of a list. */
 @container mc-page (min-width: 1000px) {
   .mc-detail :is(.mcx-recording, .mcx-recording-ahead) {
+    --which: 296px;
+  }
+}
+/* So have names with what they belong to beside them. */
+@container mc-page (min-width: 1000px) {
+  .mcx-body-rows .mcx-recording[data-long] {
     --which: 296px;
   }
 }

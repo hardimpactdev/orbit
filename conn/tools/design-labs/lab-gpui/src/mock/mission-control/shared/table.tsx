@@ -85,7 +85,7 @@ export function Table<Row>({
   const sorted = by
     ? [...rows].sort((a, b) => {
         const [x, y] = [by(a), by(b)];
-        const step = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+        const step = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "en", { numeric: true });
         return order!.descending ? -step : step;
       })
     : rows;

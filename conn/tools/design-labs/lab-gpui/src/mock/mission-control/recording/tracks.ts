@@ -46,8 +46,8 @@ export interface Part {
 export interface Words {
   readonly text: string;
   readonly change?: string;
-  /** What needs a look, or what is being worked on. */
-  readonly tone?: "warning" | "busy";
+  /** What needs a look, what is broken, or what is being worked on. */
+  readonly tone?: "warning" | "bad" | "busy";
 }
 /** A second number, as large as the first: how many of them went wrong, or what is still to do. */
 export interface Second {

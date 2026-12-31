@@ -201,7 +201,11 @@ them. A page for which nothing is measured has none. How they look and work is
 | Operations | operations, with the failed ones | – |
 | AI router | tokens, the week ahead | the same of its models and accounts |
 | Processes | – | CPU, memory |
+| Routes | requests, failed answers | – |
 
+- **Rows of one page:** what only one page tells is in a file of its own beside the Dashboard's rows, `recording/routes.ts`.
+  `countedRow` makes one that counts: what went wrong is named first, in red. Its line in the README's table says where
+  the number would come from.
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period
   (`PeriodFilter`) is one choice for all pages. Projects count only what is vulnerable in projects, so the last line

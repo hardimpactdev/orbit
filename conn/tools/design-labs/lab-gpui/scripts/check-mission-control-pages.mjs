@@ -271,11 +271,13 @@ const OPENS = {
   instances: { rows: ["visitors", "deployments"], search: "harbor-dev", state: "ready" },
   operations: { rows: ["operations"], search: "8838", state: "ready" },
   "ai-router": { rows: ["tokens"], search: "codex", state: "ready", least: 5 },
+  routes: { own: ["requests", "failures"], search: "harbor", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
  * They stand still while the list is searched, and a name in them and its line in the list point at each other. What
- * is inside a thing comes to its number, and says the same on its own page.
+ * is inside a thing comes to its number, and says the same on its own page. Rows that only one page has (`own`) agree
+ * with themselves: see `own` below.
  */
 const opened = async (OPENS) => {
   const problems = [];
@@ -292,9 +294,10 @@ const opened = async (OPENS) => {
   const number = (id) => parseInt(document.querySelector(`.mc-page [data-track="${id}"] strong`).textContent.replace(",", ""));
   for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all safe", "7d"], ["gap", "7d"], ["new", "24h"], ["15 machines", "7d"]]) {
     await show("view=dashboard", state, period);
-    const said = Object.fromEntries(Object.values(OPENS).flatMap(({ rows }) => rows).map((id) => [id, row(id)]));
+    const said = Object.fromEntries(Object.values(OPENS).flatMap(({ rows = [] }) => rows).map((id) => [id, row(id)]));
     const vulnerable = state === "new" ? undefined : number("vulnerabilities");
     for (const [view, { rows }] of Object.entries(OPENS)) {
+      if (!rows) continue;
       await show(`view=${view}`, state, period);
       for (const id of rows) if (row(id) !== said[id]) fail("agree", `${id}: the Dashboard says "${said[id]}", this page "${row(id)}"`, `${view}, ${state}, ${period}`);
       if (view !== "projects" || vulnerable === undefined) continue;
@@ -350,6 +353,62 @@ const opened = async (OPENS) => {
   }
   const [there, here] = [parts["view=nodes&item=node-3"], parts["view=instances&item=orbit-instance-filters"]];
   if (!there.length || there.some((value, at) => Math.abs(value - here[at]) > 1)) fail("agree", `node-3 says ${there.join(" ")} of the instance, itself ${here.join(" ")}`);
+  return problems;
+};
+
+/**
+ * Runs in the page. A row that only one page has says one thing: its number is what its moments come to, or the highest
+ * of them, its names are parts of it, and what went wrong is counted once. In every period and state of the fleet.
+ */
+const own = async (OPENS) => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 30)), 30));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const text = (part) => part?.textContent.trim() ?? "";
+  /** Nothing where it is written short, as "64.9K": that does not add up to the last digit. */
+  const exact = (words) => (/^[\d,]+$/.test(words) ? Number(words.replaceAll(",", "")) : undefined);
+  const sum = (values) => values.reduce((total, value) => total + value, 0);
+  for (const [view, { own }] of Object.entries(OPENS)) {
+    if (!own) continue;
+    for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all clear", "7d"], ["new", "24h"], ["real amounts", "7d"]]) {
+      await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}&state.mission-control.dashboardPeriod=${period}`);
+      for (let i = 0; i < 100 && !all(".mcx-recording-chart").length; i++) await settle();
+      await settle();
+      const where = `${view}, ${state}, ${period}`;
+      const tracks = all(".mcx-recording-track");
+      const ids = tracks.map((track) => track.dataset.track ?? "ahead").join();
+      if (ids !== own.join()) fail("own rows", `the rows are ${ids}, not ${own.join()}`, where);
+      const heads = all(".mcx-recording-values thead th").map(text);
+      for (const track of tracks) {
+        const label = track.getAttribute("aria-label");
+        const column = heads.indexOf(label);
+        const moments = all(".mcx-recording-values tbody tr").map((line) => text(line.children[column]));
+        const number = exact(text(track.querySelector("strong")));
+        const entries = [...track.querySelectorAll(".mcx-recording-entry")];
+        if ((track.querySelector(".mcx-recording-chart")?.getAttribute("aria-label") ?? "").length < 30) fail("own rows", "a chart without a summary in words", `${where}, ${label}`);
+        const wrong = (words) => Number(/([\d,]+) (?:failed|crashed|after a crash)/.exec(words)?.[1]?.replaceAll(",", "") ?? 0);
+        if (track.dataset.form === "columns" && number !== undefined && !track.hasAttribute("data-highest")) {
+          const values = moments.map((words) => exact(words.split(",")[0]) ?? parseInt(words.replaceAll(",", "")));
+          const counted = sum(moments.map((words) => Number(/^[\d,]+/.exec(words.replace(/(\d),(\d{3})/g, "$1$2"))?.[0].replaceAll(",", "") ?? 0)));
+          if (counted !== number) fail("one count", `${number}, but its ${values.length} moments come to ${counted}`, `${where}, ${label}`);
+          const second = wrong(text(track.querySelector(".mcx-recording-second")));
+          const failed = sum(moments.map(wrong));
+          if (second !== failed) fail("one count", `${second} went wrong, but the moments say ${failed}`, `${where}, ${label}`);
+          // Where a name says how many went wrong, that stands in place of its count
+          const parts = entries.map((entry) => text(entry.querySelector(".mcx-recording-value")));
+          if (parts.every((part) => exact(part) !== undefined) && parts.length && sum(parts.map(exact)) !== number) fail("one count", `${parts.join(" + ")} is not ${number}`, `${where}, ${label}`);
+          if (sum(parts.map(wrong)) !== second && second) fail("one count", `${second} went wrong, but the names say ${sum(parts.map(wrong))}`, `${where}, ${label}`);
+        }
+        if (track.dataset.form === "lines" && entries[0] && state !== "new") {
+          const [whose, first, value] = [track.querySelector(".mcx-recording-whose"), entries[0].querySelector(".mcx-recording-name"), entries[0].querySelector(".mcx-recording-value")].map(text);
+          if (!whose.startsWith(text(entries[0].querySelector(".mcx-recording-name"))) || text(track.querySelector("strong")) !== value) fail("one count", `${text(track.querySelector("strong"))} of ${whose}, but the first name is ${first} with ${value}`, `${where}, ${label}`);
+        }
+        // Whatever is named leads to its own page
+        for (const entry of entries) if (!entry.matches("a, button") && !/others|not measured/.test(text(entry))) fail("own rows", `"${text(entry)}" leads nowhere`, `${where}, ${label}`);
+      }
+    }
+  }
   return problems;
 };
 
@@ -439,6 +498,7 @@ export function pageJobs({ results, crashes }) {
 
   return {
     "page rows": (page) => promised(page, "rows, list and thing", opened, JSON.stringify(OPENS)),
+    "page own rows": (page) => promised(page, "rows of one page", own, JSON.stringify(OPENS)),
     ...Object.fromEntries(
       PAGES.map(([view, state, more, states = LIST_STATES]) => [
         `page ${view}`,

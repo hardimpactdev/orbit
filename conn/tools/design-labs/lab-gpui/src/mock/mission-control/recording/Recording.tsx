@@ -61,9 +61,10 @@ const SecondNumber = ({ second, at }: { second: Second; at: number | undefined }
   );
 };
 
+const TONES = { warning: "attention", bad: "failed", busy: "running" } as const;
 const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
   <span className="mcx-recording-words">
-    {tone ? <Status state={tone === "busy" ? "running" : "attention"}>{text}</Status> : text}
+    {tone ? <Status state={TONES[tone]}>{text}</Status> : text}
     {change && <small>{change}</small>}
   </span>
 );
@@ -149,6 +150,8 @@ export function Recording({
   marked = NOTHING,
   onPoint,
   lineTo,
+  things = "the machines",
+  long,
 }: {
   history: History;
   tracks: readonly Track[];
@@ -162,6 +165,10 @@ export function Recording({
   onPoint?: (keys: Pointed) => void;
   /** Where a line leads that is pointed at, on the page of what it stands for. */
   lineTo?: (key: string) => Place;
+  /** What the lines are of, for the keys that go through them. */
+  things?: string;
+  /** Its names have what they belong to beside them, so they get more room in a wide page. */
+  long?: boolean;
 }) {
   const [axis, { width }] = useSize<HTMLDivElement>();
   const [moment, setAt] = useState<number>();
@@ -179,7 +186,8 @@ export function Recording({
   const lines = tracks.filter(({ form }) => form === "lines");
   /** On the page of one thing the names are of what is in it, and its line needs no colour. */
   const names = tracks.some(({ entries }) => entries);
-  const inside = !names || lines.flatMap(({ parts }) => parts).some(({ quiet }) => quiet);
+  const drawn = new Set(lines.flatMap(({ parts }) => parts.flatMap(({ key, quiet }) => (quiet ? [] : [key]))));
+  const inside = !names || (drawn.size === 1 && lines.some(({ parts }) => parts.length > 1));
   const leaders = new Set(inside ? [] : lines.flatMap(({ parts }) => (parts[0] ? [parts[0].key] : [])));
   const hues = Object.fromEntries([...leaders].sort().map((key, index) => [key, index + 1]));
   /** What the keys go through. */
@@ -236,6 +244,7 @@ export function Recording({
     <div
       className="mcx-recording"
       data-bare={!names || undefined}
+      data-long={long}
       onPointerMove={follow}
       onPointerDown={follow}
       // A finger that is lifted leaves its moment to be read, until it touches something else
@@ -256,7 +265,7 @@ export function Recording({
           role="slider"
           tabIndex={waiting ? undefined : 0}
           aria-label="Moment"
-          aria-description={`Left and right go through time${machines.length ? `, up and down through ${inside ? "what runs on it" : "the machines"}` : ""}`}
+          aria-description={`Left and right go through time${machines.length ? `, up and down through ${inside ? "what runs on it" : things}` : ""}`}
           aria-orientation="horizontal"
           aria-valuemin={0}
           aria-valuemax={Math.max(0, measured - 1)}
@@ -286,7 +295,7 @@ export function Recording({
             <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
               {!quiet && at === undefined && track.change && <Change {...track.change} />}
               {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
-              {!quiet && track.whose && <span>{track.whose(at)}</span>}
+              {!quiet && track.whose && <span className="mcx-recording-whose">{track.whose(at)}</span>}
             </StatisticText>
             {!quiet && <WordsUnder words={track.words(at)} />}
           </>
@@ -321,7 +330,7 @@ export function Recording({
           </section>
         );
       })}
-      {!waiting && <Values history={history} tracks={tracks} />}
+      {!waiting && <Values history={history} tracks={inside ? tracks : tracks.map((track) => ({ ...track, parts: track.parts.filter(({ quiet }) => !quiet) }))} />}
     </div>
   );
 }
