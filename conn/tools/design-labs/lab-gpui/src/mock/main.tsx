@@ -34,7 +34,7 @@ import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
-import { StandaloneLab, StandaloneWindows, useOpenedStandalone } from "./Standalone";
+import { PanelGroupLab, PanelGroupWindows, ThreadPanelGroupScenes, useThreadPanelGroups } from "./PanelGroup";
 import { LabProjectContext } from "./LabProjectContext";
 import { ThreadDetails } from "./ThreadDetails";
 import {
@@ -229,8 +229,8 @@ function DesktopLab() {
   const maxPanel =
     useLabChoice(panelSize.section, panelSize.key, panelSize.label, panelSize.options, panelSize.fallback, !!panel) ===
     "maximized";
-  // Standalone panels opened from this thread. Their windows lie over this one.
-  const standalone = useOpenedStandalone(!!panel);
+  // Panel groups with panels opened from this thread. Their windows lie over this one.
+  const panelGroups = useThreadPanelGroups();
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
@@ -1041,6 +1041,7 @@ function DesktopLab() {
       )}
       {panel && (
         <LabProjectContext.Provider value={thread.project}>
+          <ThreadPanelGroupScenes />
           <SidePanel
             panel={panel}
             maximized={maxPanel}
@@ -1077,7 +1078,8 @@ function DesktopLab() {
               />
             }
             onPanel={(p) => navigate(thread.id, p)}
-            onStandalone={standalone.open}
+            windows={panelGroups.windows}
+            onWindow={panelGroups.open}
             onClose={() => {
               writeChoice(panelSize, panelSize.fallback);
               navigate(thread.id, null);
@@ -1086,7 +1088,7 @@ function DesktopLab() {
         </LabProjectContext.Provider>
       )}
     </div>
-    <StandaloneWindows over="thread" appearance={theme.appearance} windows={standalone.windows} onClose={standalone.close} />
+    <PanelGroupWindows over="thread" appearance={theme.appearance} groups={panelGroups} />
     </div>
     <LabInspector appearance={theme.appearance} panel={panel} />
     </div>
@@ -1200,5 +1202,5 @@ function Seam({
   );
 }
 const bare = new URLSearchParams(location.search).has("standalone");
-createRoot(document.getElementById("root")!).render(bare ? <StandaloneLab /> : <DesktopLab />);
+createRoot(document.getElementById("root")!).render(bare ? <PanelGroupLab /> : <DesktopLab />);
 

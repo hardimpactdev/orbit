@@ -15,6 +15,8 @@ export function DesktopTooltip() {
     function show(event: Event) {
       const anchor = findAnchor(event.target);
       if (!anchor?.dataset.tip) return;
+      // A press gives the focus too, and it has just hidden the tooltip.
+      if (event.type === "focusin" && !anchor.matches(":focus-visible")) return;
       tip.textContent = anchor.dataset.tip;
       tip.showPopover();
       const rect = anchor.getBoundingClientRect();
