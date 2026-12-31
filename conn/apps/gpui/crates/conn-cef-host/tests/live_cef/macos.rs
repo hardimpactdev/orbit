@@ -3295,14 +3295,18 @@ fn a_route_keeps_the_document_and_a_reload_starts_one_with_its_scripts(session: 
     assert_eq!(state(first), json!([given, false, "#/tasks"]), "at first");
     js(&page, first, &origin, &main_world(), "window.__old = true");
 
-    page.navigate(&at("nodes")).expect("navigate");
-    wait_until(
-        "the route",
-        || page.snapshot().map_or(Value::Null, |s| json!(s.url)),
-        |url| *url == json!(at("nodes")),
-    );
-    let shown = page.snapshot().and_then(|snapshot| snapshot.document);
-    assert_eq!(shown, Some(first), "the same document");
+    // However the address is written: Chromium compares what it parsed.
+    let written_otherwise = format!("{origin}/elsewhere/../plain?route#/other");
+    for (asked, shown) in [(written_otherwise, at("other")), (at("nodes"), at("nodes"))] {
+        page.navigate(&asked).expect("navigate");
+        wait_until(
+            "the route",
+            || page.snapshot().map_or(Value::Null, |s| json!(s.url)),
+            |url| *url == json!(shown),
+        );
+        let document = page.snapshot().and_then(|snapshot| snapshot.document);
+        assert_eq!(document, Some(first), "{asked}: the same document");
+    }
     assert_eq!(state(first), json!([given, true, "#/nodes"]), "moved");
 
     page.reload().expect("reload");

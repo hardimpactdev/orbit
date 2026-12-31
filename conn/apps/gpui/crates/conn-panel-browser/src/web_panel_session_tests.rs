@@ -2018,3 +2018,84 @@ fn a_reload_starts_a_document_and_hands_it_the_bridge(cx: &mut TestAppContext) {
     assert!(matches!(reloads(cx), SentNavigation::To(url) if url == format!("{APP}#/tasks")));
     assert_eq!(session_of(host, cx), session, "the same session throughout");
 }
+
+/// A profile may register a panel without the slash Chromium writes after the host. That is the same
+/// document all the same, so a reload must load it again; another path or query is another document,
+/// and the panel goes back to its address.
+#[gpui_kit::test]
+fn a_reload_knows_its_document_however_the_address_is_written(cx: &mut TestAppContext) {
+    use crate::isolated_surface::TestViewOpener;
+    use conn_web::host_runtime::testing::{ScriptedHost, SentNavigation};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const ORIGIN: &str = "https://mission-control.test";
+    const REGISTERED: &str = "https://mission-control.test#/tasks";
+    cx.executor().allow_parking();
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let chromium = Rc::new(RefCell::new(ScriptedHost::default()));
+    let opener = chromium.clone();
+    cx.update(|cx| {
+        cx.set_global(TestViewOpener(Rc::new(move |_, _| {
+            Ok(opener.borrow_mut().open())
+        })));
+    });
+    let panel = config("orbit", Some(REGISTERED), true);
+    let (_window, hosts) = mount(cx, vec![(panel, context("env:a"))]);
+    let host = &hosts[0];
+    host.update(cx, |host, cx| {
+        assert_eq!(host.target_url, REGISTERED, "as it was registered");
+        host.surface.update(cx, |surface, cx| {
+            surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+        });
+    });
+    cx.run_until_parked();
+    let session = session_of(host, cx);
+    for (shown, wanted) in [
+        ("/#/nodes", SentNavigation::Reload),
+        ("/#/tasks", SentNavigation::Reload),
+        ("/", SentNavigation::Reload),
+        ("/other#/nodes", SentNavigation::To(REGISTERED.to_owned())),
+        ("/?view=2#/nodes", SentNavigation::To(REGISTERED.to_owned())),
+    ] {
+        let shown = format!("{ORIGIN}{shown}");
+        chromium.borrow_mut().show(&shown);
+        host.update(cx, |host, cx| {
+            host.reload(cx);
+            assert!(
+                !host.page_loaded,
+                "{shown}: the old document counts no more"
+            );
+            host.take_deliveries_for_test();
+        });
+        assert_eq!(chromium.borrow_mut().next_navigation(), wanted, "{shown}");
+        let next = match wanted {
+            SentNavigation::Reload => shown.clone(),
+            SentNavigation::To(_) => format!("{ORIGIN}/#/tasks"),
+        };
+        {
+            let mut chromium = chromium.borrow_mut();
+            chromium.commit(&next, ORIGIN);
+            chromium.show(&next);
+            chromium.load(&next, 200);
+        }
+        cx.run_until_parked();
+        host.update(cx, |host, _| {
+            assert!(host.page_loaded, "{shown}: loaded again");
+            let delivered = host.take_deliveries_for_test();
+            assert_eq!(delivered[0], "bridge", "{shown}: with the bridge");
+        });
+    }
+
+    // Following another Mac to a part of the page starts no document: the one there still counts.
+    host.update(cx, |host, cx| {
+        host.follow_route("/#/nodes", cx);
+        assert!(host.page_loaded, "the same document");
+    });
+    assert_eq!(
+        chromium.borrow_mut().next_navigation(),
+        SentNavigation::To(format!("{ORIGIN}/#/nodes"))
+    );
+    assert_eq!(session_of(host, cx), session, "the same session throughout");
+}

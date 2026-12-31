@@ -162,10 +162,21 @@ fn surface_policy(
     }
 }
 
-/// Whether `url` names a part (`#...`) of the document at `shown`, so going there loads no document.
+/// The document `url` is in and the part (`#...`) of it that it names, if any. Parsed as Chromium
+/// does, so one document is the same however its address is written: `https://a.test#/tasks` is in
+/// `https://a.test/`. `None` for what is no URL, which is no document's.
+fn document_and_part(url: &str) -> Option<(url::Url, Option<String>)> {
+    let mut document = url::Url::parse(url).ok()?;
+    let part = document.fragment().map(str::to_owned);
+    document.set_fragment(None);
+    Some((document, part))
+}
+
+/// Whether `url` names a part of the document at `shown`, so going there loads no document.
 fn is_part_of(url: &str, shown: &str) -> bool {
-    url.split_once('#')
-        .is_some_and(|(document, _)| shown.split('#').next() == Some(document))
+    document_and_part(url).is_some_and(|(document, part)| {
+        part.is_some() && document_and_part(shown).is_some_and(|(shown, _)| shown == document)
+    })
 }
 
 /// A signed URL: a secret, so it never prints.
@@ -869,8 +880,8 @@ impl IsolatedSurface {
     /// Loads `url` in place of the host page's address, which it becomes, now or when the page is
     /// first made. Whether a new document loads: another part of the shown one loads none.
     pub fn open_address(&mut self, url: String) -> bool {
-        let document = |url: &str| url.split('#').next().map(str::to_owned);
-        let within = document(&url) == document(&self.page_url);
+        let document = |url: &str| document_and_part(url).map(|(document, _)| document);
+        let within = document(&url).is_some_and(|new| document(&self.page_url) == Some(new));
         self.page_url = url;
         let view = self.view.borrow();
         let Some(view) = view.as_ref() else {
