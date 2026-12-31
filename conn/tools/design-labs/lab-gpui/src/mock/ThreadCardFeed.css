@@ -13,6 +13,18 @@
   background: transparent;
   /* A card's corners are the composer's; what is in it runs parallel, less the 3px between them. */
   --thread-card-radius: var(--composer-radius);
+  /* Its letters are as large as those of the 14px text around it. */
+  --thread-code: 13px;
+}
+.desktop-card-feed .m-thread .m-feed .m-md-code {
+  font-size: calc(1em * 13 / 14);
+}
+.desktop-card-feed .m-feed .m-review-code {
+  font-size: var(--thread-code);
+}
+.desktop-card-feed .m-feed .m-code-body {
+  /* On the line of the card's icon and words, 14px from its edge. */
+  padding: 13px calc(14px - var(--thread-card-inset));
 }
 /* A message of one's own has a card's corners, and so has what is in it. */
 .desktop-card-feed .m-thread .m-feed .m-user-bubble {
