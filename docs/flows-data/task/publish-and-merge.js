@@ -201,6 +201,8 @@
       "      %%> - An unknown answer waits for a later event, reconciliation or task:resolve-conflicts.",
       "      %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round",
       "      G->>D: Record a conflict round on the live base tip<br/>pin head and base · see task/resolve-conflicts",
+      "      %%> - The round holds admission through CI repairs until approval and green CI meet. Only its pinned head or a published head GitHub reports as conflicting gets a conflict refusal.",
+      "      %%> - A clean managed successor clears that refusal before waiting for CI. Unknown mergeability leaves it unchanged.",
       "    else red CI on the published head",
       "      G->>GH: Check settled CI on the published head or evicted merge group",
       "      %%> Checks:",

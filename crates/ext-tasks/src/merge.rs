@@ -184,6 +184,40 @@ pub(crate) async fn correction_approvals(
     Ok(verified)
 }
 
+const CONFLICT: &str = "tasks.pr_merge.conflict";
+
+/// Publication can advance between the GitHub read and the refusal. Check the
+/// commit in the same transaction that stamps it.
+pub(crate) async fn record_conflict(task: i64, head: &Commit) -> HostResult<()> {
+    crate::tasks::transaction(async {
+        if publish::already_published(task, head).await? {
+            Reviews
+                .set_admission_refusal(task, Some(CONFLICT.to_owned()))
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A clean managed successor can wait for CI while the original repair stays open.
+/// Leave refusals from other decisions, including spent queue re-entry, alone.
+pub(crate) async fn clear_successor_conflict(task: i64, head: &Commit) -> HostResult<()> {
+    crate::tasks::transaction(async {
+        if Reviews.admission_refusal(task).await?.as_deref() == Some(CONFLICT)
+            && publish::already_published(task, head).await?
+            && workflow::conflict_view(task)
+                .await?
+                .and_then(|view| view.round)
+                .is_some_and(|round| round.head != *head)
+        {
+            Reviews.set_admission_refusal(task, None).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 pub(super) struct Reviews;
 
 impl TaskReviews for Reviews {

@@ -961,6 +961,11 @@ async fn check(
         {
             problem::settle(id, Decision::Conflict, Some(HoldReason::ConflictInstance)).await?;
         }
+        // A round holds admission across revisions. Without a fresh conflict on the live
+        // head, only the pinned commit can inherit the round's refusal.
+        if mergeable != Some(false) {
+            crate::merge::record_conflict(id, &record.round.head).await?;
+        }
         return Ok(Ok(ConflictCheck::Repairing));
     }
     // A clean or unknown mergeability starts no round: the live read would answer the same.
