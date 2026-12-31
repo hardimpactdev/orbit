@@ -691,6 +691,41 @@ async fn the_registrar_records_no_secret_and_backs_off_on_failure() {
     assert_eq!(result, Ok(Outcome::Current));
     assert_eq!(script.issued(), 1);
 
+    // Discovery failed while the previous registration was still current on disk.
+    let denied = |_: Ipv4Addr| {
+        Err(
+            "conn.host_conn_server_missing: environment-id: Operation not permitted (os error 1)"
+                .into(),
+        )
+    };
+    let (result, delay) = registrar
+        .tick(
+            &denied,
+            &|s, a| script.run(s, a),
+            &|at| documents.fetch(at),
+            now(),
+        )
+        .await;
+    assert_eq!(
+        registration_problem(&result, &path),
+        Some(HostConnServerProblem::PermissionDenied)
+    );
+    assert_eq!(delay, FIRST_RETRY_DELAY);
+    assert!(path.exists());
+    for issued in [true, false] {
+        let (result, _) = registrar
+            .tick(
+                &host,
+                &|s, a| script.run(s, a),
+                &|at| documents.fetch(at),
+                now(),
+            )
+            .await;
+        assert_eq!(registration_problem(&result, &path), None);
+        assert_eq!(matches!(result, Ok(Outcome::Registered(_))), issued);
+        assert_eq!(script.issued(), 2);
+    }
+
     // Failures back off, doubling up to the bound; a success resets it.
     std::fs::remove_file(&path).unwrap();
     let failing = fake_hub(Reply::Answer(503, "{}".into())).await;
@@ -708,7 +743,7 @@ async fn the_registrar_records_no_secret_and_backs_off_on_failure() {
         assert!(result.is_err());
         delays.push(delay.as_secs());
     }
-    assert_eq!(delays, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+    assert_eq!(delays, [60, 120, 240, 300, 300, 300, 300, 300]);
     assert!(!path.exists(), "an unsure registration records nothing");
     registrar.hub = hub_client(&fake.base);
     let (result, delay) = registrar

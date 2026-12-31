@@ -16,6 +16,19 @@ use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
 use super::{host, lan_peers, scaleset, vmpal};
 
+// The Mac has no Linux runtime inventory. Report only problems with its own Conn Server.
+fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObservation> {
+    use orbit_proto::conn_server::{ConnServerInstall, ConnServerObservation};
+    orbit_agent::conn_guest::register::problem().map(|problem| ConnServerObservation {
+        problem: Some(problem),
+        host: None,
+        provider_cli_pending: false,
+        install: ConnServerInstall::Unknown,
+        active: None,
+        instances: BTreeMap::new(),
+    })
+}
+
 pub struct MacContext {
     /// What the Hub calls the node in the orders that name it.
     pub node: String,
@@ -147,7 +160,7 @@ impl MacContext {
             runtimes: None,
             development_mail: None,
             conn_server: None,
-            conn_server_observation: None,
+            conn_server_observation: conn_server_observation(),
             provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
@@ -206,6 +219,7 @@ impl MacContext {
         user_apps_dir: Option<&Path>,
     ) {
         report.observed_at = Utc::now();
+        report.conn_server_observation = conn_server_observation();
         report.remote_control = self.remote_control.status();
         report.role_settings = self.remote_control.digest();
         report.devices = self.devices.platforms();
@@ -284,7 +298,7 @@ impl MacContext {
             runtimes: None,
             development_mail: None,
             conn_server: None,
-            conn_server_observation: None,
+            conn_server_observation: conn_server_observation(),
             provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,

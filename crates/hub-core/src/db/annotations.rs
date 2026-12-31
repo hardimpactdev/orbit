@@ -39,6 +39,11 @@ use sha2::{Digest, Sha256};
 
 use super::{Result, opt_time, sql, time, ts};
 
+/// A host registration makes the node's pending annotations and task events eligible immediately.
+pub async fn node_registered(node: String) {
+    Resend::Node(node).after_commit().await;
+}
+
 /// The thread that owns an annotation, in the Conn environment it lives in. A thread id is unique only within its
 /// environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

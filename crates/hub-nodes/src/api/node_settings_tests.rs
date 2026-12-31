@@ -1313,11 +1313,23 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
     for flag in [true, false] {
         let mut report = observed.clone();
         report.reboot_required = flag;
+        report.conn_server_observation = flag.then(|| {
+            serde_json::from_value(json!({
+                "install": "unknown", "problem": "permission_denied"
+            }))
+            .unwrap()
+        });
         app_state.node_states.record(report, Utc::now());
         for path in ["/api/v1/nodes/beast", "/api/v1/nodes/beast/doctor"] {
             let (status, reply) = call(&test, Method::GET, path, None).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
             assert_eq!(reply["data"]["reboot_required"], flag);
+            assert_eq!(
+                reply["data"]
+                    .get("conn_server_problem")
+                    .and_then(Value::as_str),
+                flag.then_some("permission_denied")
+            );
             assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
             // No live presence heartbeat: the fresh report's network health is unknown, not failing.
             for signal in ["wireguard", "broker"] {

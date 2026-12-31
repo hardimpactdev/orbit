@@ -923,6 +923,7 @@ mod tests {
         let mut s = state();
         s.conn_server_observation = Some(ConnServerObservation {
             host: None,
+            problem: Some(crate::conn_server::HostConnServerProblem::PermissionDenied),
             provider_cli_pending: false,
             install: ConnServerInstall::Mismatched,
             active: Some("0.7.7".into()),
@@ -945,6 +946,10 @@ mod tests {
         });
         let mut report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["conn_server_observation"]["install"], "mismatched");
+        assert_eq!(
+            report["conn_server_observation"]["problem"],
+            "permission_denied"
+        );
         assert_eq!(
             report["conn_server_observation"]["instances"]["7"],
             serde_json::json!({"state": "deferred_busy", "target": "0.7.7"})
