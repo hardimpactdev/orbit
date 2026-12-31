@@ -1013,7 +1013,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots(&updated.name).await?;
+    let task_slots_used = db::instances::awake_task_slots(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
         view(
@@ -1273,7 +1273,7 @@ async fn list(
             .map(|env| (env.node.clone(), env))
             .collect();
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots_by_node().await?;
+    let task_slots_used = db::instances::awake_task_slots_by_node().await?;
     let default_resolver = crate::vpn::default_resolver().await?;
     let hub_destination = crate::vpn::hub_destination(&state).await?;
     let approval = db::provider_approval::load().await?;
@@ -1330,7 +1330,7 @@ async fn show(
         None
     };
     let fleet_root_ca = db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_linux_task_slots(&n.name).await?;
+    let task_slots_used = db::instances::awake_task_slots(&n.name).await?;
     let rex_url = rex_url(&state, &caller, &n).await?;
     let mut node = view(
         &state,

@@ -374,7 +374,7 @@ pub(crate) struct Paused {
 pub(crate) struct RunningTurn {
     pub run_id: String,
     pub role: Role,
-    pub accepted_at: DateTime<Utc>,
+    pub last_progress_at: DateTime<Utc>,
 }
 
 /// Where the workflow of a task stands, for its owner.
@@ -404,19 +404,22 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
                     run_id,
                     terminal: false,
                     ended: false,
-                    accepted_at: Some(accepted_at),
+                    accepted_at,
+                    last_progress_at,
                     ..
                 },
             ..
-        }) => Some(RunningTurn {
-            run_id: run_id.clone(),
-            role: if candidate.is_some() {
-                Role::Reviewer
-            } else {
-                Role::Implementer
-            },
-            accepted_at: *accepted_at,
-        }),
+        }) => last_progress_at
+            .or(*accepted_at)
+            .map(|last_progress_at| RunningTurn {
+                run_id: run_id.clone(),
+                role: if candidate.is_some() {
+                    Role::Reviewer
+                } else {
+                    Role::Implementer
+                },
+                last_progress_at,
+            }),
         _ => None,
     };
     let gate = workflow.gate.as_deref();
@@ -905,13 +908,17 @@ async fn plan(host: &dyn Host, task: &Row, input: &StepInput) -> HostResult<Plan
         .actions(task.objectives.as_deref())?
         .contains(&input.action)
     {
-        return Err(Refusal::conflict(
-            "tasks.step_not_allowed",
-            format!(
+        let message = match (gate.kind, input.action) {
+            (GateKind::ImplementFinished, Action::Publish) if gate.checked() =>
+                "Every new candidate commit requires an independent review before publishing. Use action review first.".into(),
+            (GateKind::ImplementFinished, Action::Publish) =>
+                "Every new candidate commit requires an independent review before publishing. Pass the check and use action review first.".into(),
+            _ => format!(
                 "The task is paused at {}, which does not take this action.",
                 gate.kind
             ),
-        ));
+        };
+        return Err(Refusal::conflict("tasks.step_not_allowed", message));
     }
     let mut approval = Approval::Stands;
     if input.action == Action::Publish {

@@ -47,6 +47,23 @@ async fn refused(fake: &Arc<Fake>, task: i64, body: Value) -> (u16, &'static str
     (refusal.status, refusal.code)
 }
 
+async fn publish_before_review(fake: &Arc<Fake>, task: i64, expected: &str) {
+    let before = json!(store::workflow(task).await.unwrap());
+    let refusal = step(
+        fake,
+        task,
+        json!({"action": "publish", "override_reason": "Ready."}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (refusal.status, refusal.code),
+        (409, "tasks.step_not_allowed")
+    );
+    assert_eq!(refusal.message, expected);
+    assert_eq!(json!(store::workflow(task).await.unwrap()), before);
+}
+
 /// The turn the fake Conn accepted ends with `receipt`.
 async fn answer(task: i64, receipt: &Value) {
     let workflow = store::workflow(task).await.unwrap().unwrap();
@@ -159,6 +176,11 @@ async fn a_manual_task_pauses_after_implement_and_after_review_then_publishes_an
         refused(&fake, task, json!({"action": "publish"})).await,
         (409, "tasks.step_not_allowed")
     );
+    publish_before_review(
+        &fake,
+        task,
+        "Every new candidate commit requires an independent review before publishing. Use action review first.",
+    ).await;
     // A restart leaves the task at its gate, and task:start does not go around it.
     reconcile(&host).await.unwrap();
     assert_eq!(gate_of(task).await, "implement_finished");
@@ -235,6 +257,11 @@ async fn a_failed_check_pauses_and_only_an_implement_step_repairs_it(_app: Appli
         assert_eq!(shown["manual_gate"], "implement_finished", "failure {n}");
         assert_eq!(shown["needs_attention"], false);
         assert_eq!(shown["manual_gate_context"]["check"]["exit_code"], 7);
+        publish_before_review(
+            &fake,
+            task,
+            "Every new candidate commit requires an independent review before publishing. Pass the check and use action review first.",
+        ).await;
         assert_eq!(
             shown["manual_gate_context"]["actions"],
             json!(["implement"])
