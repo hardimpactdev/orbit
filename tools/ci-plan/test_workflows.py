@@ -2198,6 +2198,63 @@ class WorkflowTests(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
+    def test_macos_agent_repeats_the_bus_tests_and_stops_at_any_run_that_is_not_whole(self):
+        steps = [s for s in self.jobs["macos-agent"]["steps"] if s.get("name") == "macOS bus tests, run after run"]
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        state = "state_goes_over_the_bus_on_each_connection_above_all_before"
+        orphans = "the_startup_pass_asks_the_hub_for_the_instances_over_the_bus"
+        for name in (state, orphans):
+            self.assertIn(f"fn {name}()", (ROOT / "crates/agent/src/macos/bus_tests.rs").read_text())
+        # Cargo as the step sees it: `listed` tests, one of them ignored, and what run `bad` prints and exits with.
+        fake = """#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+case " $* " in
+  *" --list --ignored "*) echo "macos::bus_tests::live: test"; exit 0 ;;
+  *" --list "*) for name in $LISTED live; do echo "macos::bus_tests::$name: test"; done; exit 0 ;;
+esac
+run="$(grep -vc -- --list "$CALLS")"
+status=0
+for name in $LISTED; do
+  if [[ "$run" == "$BAD_RUN" && "$name" == "$BAD_TEST" ]]; then
+    [[ "$BAD" == silent ]] || { echo "test macos::bus_tests::$name ... FAILED"; status=101; }
+  else
+    echo "test macos::bus_tests::$name ... ok"
+  fi
+done
+echo "test macos::bus_tests::live ... ignored, requires a server"
+exit "$status"
+"""
+        whole = f"another {state} {orphans}"
+        for label, listed, bad_run, bad, runs, passes in (
+            ("every run is whole", whole, 0, "", 20, True),
+            ("the last run fails", whole, 20, "failed", 20, False),
+            ("an earlier run fails", whole, 3, "failed", 3, False),
+            ("a run leaves a test out", whole, 7, "silent", 7, False),
+            ("an affected test is gone", f"another {state}", 0, "", 0, False),
+            ("nothing matches", "", 0, "", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                cargo, calls = Path(tmp) / "cargo", Path(tmp) / "calls"
+                cargo.write_text(fake)
+                cargo.chmod(0o755)
+                calls.write_text("")
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "RUNNER_TEMP": tmp, "CALLS": str(calls), "LISTED": listed,
+                       "BAD_RUN": str(bad_run), "BAD_TEST": orphans, "BAD": bad}
+                proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+                self.assertEqual("::error::" in proc.stdout, not passes, proc.stdout)
+                ran = [call for call in calls.read_text().splitlines() if "--list" not in call]
+                self.assertEqual(len(ran), runs)
+                for call in ran:
+                    self.assertTrue(call.startswith(
+                        "test --locked --package orbit-agent --bin orbit-agent macos::bus_tests:: -- "), call)
+                    # Every test at once, whatever the runner's number of cores.
+                    self.assertIn("--test-threads=3", call.split())
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["calls", "cargo"])
+
     def test_macos_agent_self_hosted_short_private_work_root(self):
         steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
         iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
