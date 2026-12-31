@@ -765,6 +765,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         round.clone(),
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -805,6 +806,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         MergeRound { head, ..round },
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -918,6 +920,7 @@ async fn the_third_review_is_the_last_across_replays_a_reload_and_a_conflict(_ap
             round,
             Uuid::now_v7(),
             "Merge main.",
+            crate::conflict::Source::Event,
         ))
         .await
         .unwrap();
@@ -1116,6 +1119,7 @@ async fn a_held_ci_repair_costs_nothing() {
                         round,
                         Uuid::now_v7(),
                         "Merge main.",
+                        crate::conflict::Source::Event,
                     ))
                     .await
                     .unwrap();
@@ -1497,6 +1501,7 @@ async fn an_upgrade_with_a_rejected_draft_keeps_every_earlier_finding() {
                             round,
                             Uuid::now_v7(),
                             "Merge main.",
+                            crate::conflict::Source::Event,
                         ))
                         .await
                         .unwrap();
@@ -1860,13 +1865,15 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(id).await;
     assert!(prepare_start(id).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
@@ -2579,6 +2586,199 @@ async fn green_rerun_recovers_approved_draft_from_check_failed_and_guards_findin
     assert!(row.admission_refusal.is_none());
 }
 
+/// A task whose approved, published head `sha(1)` conflicts with its base, and whose implementer resolved that in the
+/// published draft `sha(2)`. Its review and CI are still to come.
+async fn conflict_draft() -> (i64, MergeRound, Commit) {
+    let task = group_task().await.id;
+    let pinned = publish_checked(task, 1).await;
+    review(task, "rev-pinned", &approval_of(&pinned)).await;
+    green(task, &pinned).await;
+    ready(task, &pinned).await.unwrap();
+    let round = MergeRound {
+        head: pinned,
+        base: sha(0xb),
+        base_branch: "main".into(),
+    };
+    tasks_store::sql(
+        "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id, source,
+             request_id, created_at)
+         VALUES (?1, 42, ?2, ?3, 'main', ?4, 'event', ?4, ?5)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(round.head.as_str())
+    .bind(round.base.as_str())
+    .bind(Uuid::new_v4().to_string())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    crate::tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        round.clone(),
+        Uuid::now_v7(),
+        &crate::conflict::instruction(&round),
+        crate::conflict::Source::Event,
+    ))
+    .await
+    .unwrap();
+    // Nothing of the round is approved yet: green CI on the pinned head, which is still in conflict, recovers nothing.
+    assert_not_recovered(task, &round.head, &round).await;
+    let resolved = publish_checked(task, 2).await;
+    (task, round, resolved)
+}
+
+/// The publication that completed `task`'s only conflict round, once it is complete.
+async fn round_completed_by(task: i64) -> Option<String> {
+    tasks_store::sql(
+        "SELECT published FROM task_conflict_rounds WHERE task_id = ?1 AND completed_at IS NOT NULL",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar()
+    .await
+    .unwrap()
+}
+
+async fn assert_not_recovered(task: i64, head: &Commit, round: &MergeRound) {
+    let recovery = red_ci_recovery(task).await.unwrap();
+    assert!(
+        !recovery.is_some_and(|r| r.head == *head && r.recoverable),
+        "{head:?} is not recoverable"
+    );
+    for state in [PullDraftState::Draft, PullDraftState::Ready] {
+        assert!(
+            !crate::tasks::transaction(recover_green_rerun(task, head, state))
+                .await
+                .unwrap()
+        );
+    }
+    let kept = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(json!(kept.merge_round), json!(round));
+    assert!(!matches!(kept.step, Step::Approved(_)));
+    assert_eq!(round_completed_by(task).await, None);
+}
+
+/// A conflict round whose resolution passed review keeps its pins while red CI on it is repaired. A green rerun of that
+/// very commit completes the round and restores the approval, right after the repair was queued and from a record an
+/// earlier Hub saved, also one held at the CI repair limit.
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_recovers_an_approved_conflict_resolution_and_completes_its_round(
+    _app: Application,
+) {
+    let (task, round, resolved) = conflict_draft().await;
+    review(task, "rev-resolved", &approval_of(&resolved)).await;
+    observe_ci(task, &resolved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        crate::tasks::transaction(join(task, &resolved, Some("macOS agent flake")))
+            .await
+            .unwrap()
+    );
+    let queued = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(json!(queued.merge_round), json!(round));
+    assert_eq!(queued.review.red_ci_approved.as_ref(), Some(&resolved));
+    assert!(queued.conflict_merged);
+
+    // A live repair turn is never raced, and the pinned head never recovers.
+    let mut live = json!(queued);
+    live["step"] = json!(Step::Agent(super::tests::active(None)));
+    let save = async |state: &Value| {
+        change(
+            "UPDATE task_workflows SET state = ?2 WHERE task_id = ?1",
+            task,
+            state.to_string(),
+        )
+        .await;
+    };
+    save(&live).await;
+    assert_not_recovered(task, &resolved, &round).await;
+    let unsent = json!(queued);
+    save(&unsent).await;
+    assert_not_recovered(task, &round.head, &round).await;
+
+    // The same record as another Hub left it: whatever it says of an earlier approval and whoever has the turn.
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    let mut persisted = unsent.clone();
+    persisted["conflict_prior_approved"] = json!(true);
+    persisted["conflict_implementer"] = json!(implementer);
+    persisted["review"]["held"] = json!(true);
+    for (case, state) in [("fresh", &unsent), ("persisted", &persisted)] {
+        save(state).await;
+        change(
+            "UPDATE task_conflict_rounds SET completed_at = NULL, published = nullif(?2, '') WHERE task_id = ?1",
+            task,
+            String::new(),
+        )
+        .await;
+        let recovery = red_ci_recovery(task).await.unwrap().unwrap();
+        assert_eq!(recovery.head, resolved, "{case}");
+        assert!(recovery.recoverable && recovery.allows_draft, "{case}");
+        assert!(
+            crate::tasks::transaction(recover_green_rerun(task, &resolved, PullDraftState::Draft))
+                .await
+                .unwrap(),
+            "{case}"
+        );
+
+        assert_eq!(
+            round_completed_by(task).await.as_deref(),
+            Some(resolved.as_str()),
+            "{case}"
+        );
+        let restored = store::workflow(task).await.unwrap().unwrap();
+        assert!(
+            matches!(&restored.step, Step::Approved(commit) if *commit == resolved),
+            "{case}"
+        );
+        assert!(restored.merge_round.is_none(), "{case}");
+        assert_eq!(restored.conflict_implementer, None, "{case}");
+        assert!(
+            !restored.conflict_prior_approved && !restored.conflict_merged,
+            "{case}"
+        );
+        assert!(!restored.review.held, "{case}");
+        assert_eq!(restored.review.red_ci_approved, None, "{case}");
+        let draft = restored.review.draft.expect("a draft to promote");
+        assert_eq!(
+            (&draft.head, draft.ci, draft.reviewed, draft.ready),
+            (&resolved, Some(CiOutcome::Green), true, false),
+            "{case}"
+        );
+        assert_eq!(
+            tasks::find(task).await.unwrap().status,
+            "waiting_for_review"
+        );
+        assert!(!should_publish(task).await.unwrap(), "{case}");
+    }
+    ready(task, &resolved).await.unwrap();
+}
+
+/// A resolution without an approval, and one with findings, stay in their round whatever a rerun of CI shows.
+#[laravel::test(app = super::wake_tests::app)]
+async fn green_rerun_leaves_an_unapproved_conflict_round_alone(_app: Application) {
+    let (task, round, resolved) = conflict_draft().await;
+    observe_ci(task, &resolved, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert_not_recovered(task, &resolved, &round).await;
+
+    review(task, "rev-resolved", &changes_on(&resolved, "Drops a fix")).await;
+    assert!(
+        crate::tasks::transaction(join(task, &resolved, Some("CI red too")))
+            .await
+            .unwrap()
+    );
+    let rejected = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(rejected.review.red_ci_approved, None);
+    for head in [&resolved, &round.head] {
+        assert_not_recovered(task, head, &round).await;
+    }
+}
+
 #[laravel::test(app = super::wake_tests::app)]
 async fn green_rerun_never_bypasses_reviewer_findings(_app: Application) {
     // A draft rejected by reviewer findings + red CI is NEVER eligible for green-rerun recovery.
@@ -3084,7 +3284,7 @@ async fn admits(task: i64, head: &Commit) -> bool {
 /// turn, and again for the next such update, always from the one original receipt.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_carries_once(_app: Application) {
-    let (task, fake) = repaired(Obstacle::None).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::None)).await;
     let host = fake.host();
     let (approved, update, tip) = (sha(1), sha(2), sha(3));
     let expected = |candidate: &Commit, onto: &Commit, published_base: &Commit| BaseUpdate {
@@ -3303,7 +3503,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
     ] {
         super::wake_tests::app()
             .scope(async || {
-                let (task, fake) = repaired(obstacle).await;
+                let (task, fake) = Box::pin(repaired(obstacle)).await;
                 let turns = || {
                     fake.calls()
                         .iter()
@@ -3344,7 +3544,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
 /// until the jobs of exactly that head are verified. A review of the head itself settles it, as its reviewer saw them.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
-    let (task, fake) = repaired(Obstacle::Hosted).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::Hosted)).await;
     let update = sha(2);
     assert_eq!(count(CARRIES, task).await, 1);
     assert!(!fake.calls().contains(&"task_turn"));

@@ -279,6 +279,16 @@ async fn turn_failure_causes_name_a_failed_conflict_fetch(_app: Application) {
     assert!(fake.prompts.lock().unwrap().is_empty());
 }
 
+/// The reviews of `task` are from before a review recorded which objectives it assessed.
+pub(super) async fn assessed_before_digests(task: i64) {
+    tasks_store::sql("UPDATE task_handoffs SET objectives_sha256 = NULL WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+}
+
 #[laravel::test(app = app)]
 async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_app: Application) {
     use crate::workflow::{review_guard_tests as reviews, tests};
@@ -287,6 +297,7 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
     let mut group = tasks::find(task).await.unwrap();
     group.objectives.as_mut().unwrap()[0].requires_hosted_ci = true;
     tasks_store::save(&group, Utc::now()).await.unwrap();
+    assessed_before_digests(task).await;
     let fake = fake("awake").await;
     let queue = github(Vec::new(), live(Some(false), BASE)).await;
     assert_eq!(event(&fake, task).await, ConflictCheck::Started);
@@ -668,6 +679,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
         round.clone(),
         Uuid::now_v7(),
         &conflict::instruction(&round),
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -766,6 +778,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
         carried_round.clone(),
         Uuid::now_v7(),
         &conflict::instruction(&carried_round),
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -819,6 +832,7 @@ async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_
         rejected_round.clone(),
         Uuid::now_v7(),
         &conflict::instruction(&rejected_round),
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -883,6 +897,7 @@ async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancest
         round.clone(),
         Uuid::now_v7(),
         &conflict::instruction(&round),
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -1051,7 +1066,7 @@ async fn start_prior_approved_conflict_round(
     let host = fake.host();
     let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
 
-    if mode == crate::model::TaskMode::Interactive {
+    if mode == crate::model::TaskMode::Manual {
         tasks_store::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
             .unwrap()
             .bind(task)
@@ -1078,6 +1093,7 @@ async fn start_prior_approved_conflict_round(
         round.clone(),
         Uuid::now_v7(),
         &conflict::instruction(&round),
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -1101,7 +1117,7 @@ async fn interactive_feedback_fixup_during_prior_approved_conflict_round_clears_
     use crate::workflow::review_guard_tests as reviews;
 
     let (task, fake, host) =
-        start_prior_approved_conflict_round(crate::model::TaskMode::Interactive).await;
+        start_prior_approved_conflict_round(crate::model::TaskMode::Manual).await;
 
     // The merge commit passes checks, flipping `conflict_merged = true`.
     let merged = reviews::sha(2);
@@ -1187,7 +1203,7 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
     use crate::workflow::review_guard_tests as reviews;
 
     let (task, fake, host) =
-        start_prior_approved_conflict_round(crate::model::TaskMode::Automated).await;
+        start_prior_approved_conflict_round(crate::model::TaskMode::Autopilot).await;
 
     // Exhaust the 3-review budget while leaving 2 unresolved blockers (`F3`, `F4`).
     let verdicts = [
@@ -1320,7 +1336,7 @@ async fn post_merge_ci_repair_on_approved_conflict_merge_scopes_review_to_approv
     use crate::workflow::review_guard_tests as reviews;
 
     let (task, fake, host) =
-        start_prior_approved_conflict_round(crate::model::TaskMode::Automated).await;
+        start_prior_approved_conflict_round(crate::model::TaskMode::Autopilot).await;
 
     // Merge commit passes local checks, publishes as draft, and is approved by the reviewer.
     let merged = reviews::sha(2);

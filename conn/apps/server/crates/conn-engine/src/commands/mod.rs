@@ -22,7 +22,10 @@ mod thread;
 
 pub(crate) use message::{admit_launch, is_native_maintenance};
 pub(crate) use organize::is_delegated_completion;
-pub(crate) use pull_requests::{pull_request_watch_checks_reopen, pull_request_watch_sync};
+pub(crate) use organize::settle;
+pub(crate) use pull_requests::{
+    pull_request_watch_checks_reopen, pull_request_watch_sync, thread_pull_request_link,
+};
 pub(crate) use queue::{
     Held, cancel_buffered_notifications, hold_queue, hold_queued, referenced_attachment_ids,
     release_unattended_holds,
@@ -46,8 +49,8 @@ use organize::{
 };
 use preparation::{prepared_run_fail, prepared_run_release};
 use pull_requests::{
-    thread_issue_link, thread_pull_request_link, thread_pull_request_link_sync,
-    thread_pull_request_sync, thread_pull_request_unlink, thread_pull_request_watch,
+    thread_issue_link, thread_pull_request_link_sync, thread_pull_request_sync,
+    thread_pull_request_unlink, thread_pull_request_watch,
 };
 use queue::{
     queue_resume, queued_message_promote_to_steer, queued_run_cancel, queued_run_edit,
@@ -198,15 +201,22 @@ pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// Refuses what a person starts, or takes back, on a thread in a voice call: a new message, a
-/// queued one sent now, an answer that goes out as a message, a rollback. The queue and every other setting stay as they are.
+/// queued one sent now, an answer that goes out as a message, a rollback. The queue and every other
+/// setting stay as they are. After the call, while the provider still completes what was said in it, a
+/// message or an answer queues, and only what cannot wait in the queue is refused.
 pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
-    let manual = match command["type"].as_str() {
-        Some("message.dispatch") => !message::is_non_human(command),
-        Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => true,
-        Some("runtime-request.respond") => request::sends_message(tx, command)?,
+    let thread_id = command["threadId"].as_str().unwrap_or_default();
+    let refused = match command["type"].as_str() {
+        Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => {
+            tx.voice_call_withholds(thread_id)
+        }
+        Some("message.dispatch") => tx.in_voice_call(thread_id) && !message::is_non_human(command),
+        Some("runtime-request.respond") => {
+            tx.in_voice_call(thread_id) && request::sends_message(tx, command)?
+        }
         _ => false,
     };
-    if manual && tx.in_voice_call(command["threadId"].as_str().unwrap_or_default()) {
+    if refused {
         return Err(CommandError::InVoiceCall(
             "This thread is in a voice call. Try again after the call ends.".into(),
         ));

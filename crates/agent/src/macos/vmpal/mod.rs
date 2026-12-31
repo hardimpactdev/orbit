@@ -48,10 +48,8 @@ use std::time::{Duration, Instant};
 use orbit_proto::{ActionError, instance_inventory};
 use serde_json::Value;
 
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use cli::STAND_IN;
 #[cfg(test)]
-pub(crate) use cli::VmpalCommand;
+pub(crate) use cli::{STAND_IN, StandIn, VmpalCommand};
 /// Real VM routes for the tests of a drop, which covers more than VMs.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use route::{Key as RouteKey, fake as fake_route};
@@ -112,8 +110,16 @@ pub(crate) fn guest(
 /// One VM operation at a time: the host runs at most 2 VMs.
 static VM_OPERATIONS: Mutex<()> = Mutex::new(());
 
+fn operations() -> &'static Mutex<()> {
+    #[cfg(test)]
+    if let Some(host) = STAND_IN.get() {
+        return &host.operations;
+    }
+    &VM_OPERATIONS
+}
+
 pub(super) fn exclusive() -> MutexGuard<'static, ()> {
-    VM_OPERATIONS
+    operations()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -186,7 +192,7 @@ pub(super) struct TaskSweep<'a> {
 
 /// Startup must not queue behind a long-running VM operation or recover a poisoned lock.
 pub(super) fn try_exclusive() -> Result<MutexGuard<'static, ()>, String> {
-    VM_OPERATIONS
+    operations()
         .try_lock()
         .map_err(|_| "VM operations unavailable".to_owned())
 }
@@ -2299,6 +2305,26 @@ mod tests {
             vm_templates(None, Path::new("/nonexistent"), cancel).unwrap_err(),
             "cancelled"
         );
+    }
+
+    /// The startup pass gives up at once while its Mac works on a VM, so the VMs of another test's Mac must not count.
+    #[test]
+    fn a_stand_in_waits_for_its_own_vm_operations_alone() {
+        let on = |host: &'static StandIn| {
+            let free = move || {
+                STAND_IN.set(Some(host));
+                try_exclusive().is_ok()
+            };
+            std::thread::spawn(free).join().unwrap()
+        };
+        let [one, other] = ["one", "other"].map(|cli| StandIn::new(cli.into()));
+        STAND_IN.set(Some(one));
+        let guard = exclusive();
+        assert!(!on(one), "it does one VM operation at a time");
+        assert!(on(other), "another Mac's VMs are its own");
+        drop(guard);
+        assert!(on(one));
+        STAND_IN.set(None);
     }
 
     #[test]

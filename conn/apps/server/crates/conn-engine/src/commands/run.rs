@@ -224,7 +224,7 @@ pub(super) fn start_next_queued_as(
     only: Option<&str>,
     user_started: bool,
 ) -> StoreResult<Option<Effect>> {
-    if active_run(tx, thread_id)?.is_some() || tx.in_voice_call(thread_id) {
+    if active_run(tx, thread_id)?.is_some() || tx.voice_call_withholds(thread_id) {
         return Ok(None);
     }
     let Some(thread) = tx.thread(thread_id)? else {

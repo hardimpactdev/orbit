@@ -38,9 +38,24 @@ struct Published {
 struct PullState {
     failed_sha: Option<String>,
     failed_check: Option<String>,
+    /// When a live read found every selected check of `failed_sha` green after the failure.
+    recovered_at: Option<String>,
     dequeued_sha: Option<String>,
     dequeued_reason: Option<String>,
     open: bool,
+}
+
+impl PullState {
+    /// When GitHub's checks of `commit` were found green after their recorded failure. An eviction for red CI is a
+    /// failure of the merge group, which no green check of the head itself ends.
+    fn recovered(&self, commit: &str) -> Option<&str> {
+        let evicted = same_commit(self.dequeued_sha.as_deref(), commit)
+            && matches!(
+                self.dequeued_reason.as_deref(),
+                Some("CI_FAILURE" | "CI_TIMEOUT")
+            );
+        self.recovered_at.as_deref().filter(|_| !evicted)
+    }
 }
 
 /// The latest review receipt's verdict for a commit, and when it was recorded.
@@ -70,7 +85,7 @@ struct TaskFacts {
     cancelled: bool,
     ended: bool,
     running: bool,
-    interactive: bool,
+    manual: bool,
     merged_at: Option<DateTime<Utc>>,
     merge_commit_sha: Option<String>,
     deployed_at: Option<DateTime<Utc>>,
@@ -101,7 +116,7 @@ pub(crate) async fn revisions(
         cancelled: status == TaskStatus::Cancelled,
         ended: status.ended(),
         running: status == TaskStatus::Running,
-        interactive: task.mode.is_interactive(),
+        manual: task.mode.is_manual(),
         merged_at: task.merged_at,
         merge_commit_sha: task.deploy.merge_commit_sha.clone(),
         deployed_at: task.deploy.deployed_at,
@@ -220,9 +235,15 @@ fn stages(
 
     let red = pull.filter(|p| same_commit(p.failed_sha.as_deref(), &revision.commit));
     let checks = if let Some(red) = red {
-        DeliveryStage {
-            detail: red.failed_check.clone(),
-            ..stage(State::Failed)
+        match red.recovered(&revision.commit) {
+            Some(at) => DeliveryStage {
+                at: Some(rfc3339(at)),
+                ..stage(State::Passed)
+            },
+            None => DeliveryStage {
+                detail: red.failed_check.clone(),
+                ..stage(State::Failed)
+            },
         }
     } else if let Some(fact) = check {
         let state = match fact.status.as_str() {
@@ -242,7 +263,7 @@ fn stages(
     };
 
     let preview = match &facts.preview_url {
-        Some(url) if facts.interactive && current && !facts.ended => DeliveryStage {
+        Some(url) if facts.manual && current && !facts.ended => DeliveryStage {
             url: Some(url.clone()),
             ..stage(State::Active)
         },
@@ -395,7 +416,7 @@ async fn published(task: i64) -> HostResult<Vec<Published>> {
 
 async fn pull_state(project: i64, pull_request: i64) -> HostResult<Option<PullState>> {
     let rows = sql(
-        "SELECT failed_sha, failed_check, dequeued_sha, dequeued_reason, open FROM task_pull_state
+        "SELECT failed_sha, failed_check, dequeued_sha, dequeued_reason, open, recovered_at FROM task_pull_state
          WHERE project_id = ?1 AND pull_request = ?2",
     )?
     .bind(project)
@@ -411,6 +432,7 @@ async fn pull_state(project: i64, pull_request: i64) -> HostResult<Option<PullSt
                 dequeued_sha: row.try_get(2).map_err(db)?,
                 dequeued_reason: row.try_get(3).map_err(db)?,
                 open: row.try_get::<i64>(4).map_err(db)? != 0,
+                recovered_at: row.try_get(5).map_err(db)?,
             })
         })
         .transpose()
@@ -815,6 +837,34 @@ mod tests {
         );
         assert_eq!(s.checks.state, State::Failed);
         assert_eq!(s.checks.detail.as_deref(), Some("ci / test"));
+
+        // A green rerun of that head passes, whatever the Hub's own check of a repeated delivery said.
+        let recovered = PullState {
+            recovered_at: Some("2026-12-20T11:00:00.000000Z".into()),
+            ..red
+        };
+        let checks = |pull: &PullState, status: &str| {
+            let check = check(status);
+            stages(&revision(), true, &auto(), Some(pull), None, Some(&check)).checks
+        };
+        for status in ["passed", "refused"] {
+            let shown = checks(&recovered, status);
+            assert_eq!((shown.state, shown.detail), (State::Passed, None));
+            assert_eq!(shown.at.as_deref(), Some("2026-12-20T11:00:00+00:00"));
+        }
+        // GitHub evicting the green head for red CI on its merge group is no recovery. Any other dequeue is.
+        for (reason, state) in [
+            ("CI_FAILURE", State::Failed),
+            ("CI_TIMEOUT", State::Failed),
+            ("MANUAL", State::Passed),
+        ] {
+            let evicted = PullState {
+                dequeued_sha: Some(A.into()),
+                dequeued_reason: Some(reason.into()),
+                ..recovered.clone()
+            };
+            assert_eq!(checks(&evicted, "passed").state, state, "{reason}");
+        }
     }
 
     #[test]
@@ -830,7 +880,7 @@ mod tests {
             at: "2026-12-20 10:00:00+00:00".into(),
         };
         let facts = TaskFacts {
-            interactive: true,
+            manual: true,
             preview_url: Some("https://p.example".into()),
             ..merged(Some("verified"), Some(M))
         };
@@ -855,9 +905,9 @@ mod tests {
                 NotApplicable
             ]
         );
-        // The current one of a live interactive task shows its preview.
+        // The current one of a live manual task shows its preview.
         let facts = TaskFacts {
-            interactive: true,
+            manual: true,
             preview_url: Some("https://p.example".into()),
             ..auto()
         };
@@ -890,6 +940,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),

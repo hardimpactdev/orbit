@@ -25,6 +25,7 @@ pub(crate) mod devices;
 mod html;
 mod issues;
 mod manage;
+pub(crate) use manage::settle_after_run;
 mod message;
 mod panels;
 mod preview;

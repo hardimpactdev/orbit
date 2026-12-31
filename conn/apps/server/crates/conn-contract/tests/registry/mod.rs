@@ -171,6 +171,7 @@ pub(crate) fn round_trip(
         }
         "ModelSelection" => go::<conn_contract::ModelSelection>(value),
         "OrbitProjectRef" => go::<conn_contract::OrbitProjectRef>(value),
+        "ThreadOrbitTask" => go::<conn_contract::ThreadOrbitTask>(value),
         "OrchestrationGetWorkflowScriptError" => {
             go::<conn_contract::OrchestrationGetWorkflowScriptError>(value)
         }

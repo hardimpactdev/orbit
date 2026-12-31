@@ -121,7 +121,7 @@ test(
             ...[{ calendar: "*:0/15" }, { command: "true" }].map(
               (bad) => [422, "validation.failed", "POST", own, task(bad)] as [number, string, string, string, object],
             ),
-            ...[{ title: "" }, { objectives: [] }, { mode: "interactive" }].map(
+            ...[{ title: "" }, { objectives: [] }, { mode: "manual" }].map(
               (bad) => [422, "validation_failed", "POST", own, task(bad)] as [number, string, string, string, object],
             ),
           ],

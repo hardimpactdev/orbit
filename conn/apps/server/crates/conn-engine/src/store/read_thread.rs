@@ -225,6 +225,25 @@ impl StoreRead<'_> {
         crate::settlement::candidates(self.conn, thread_id)
     }
 
+    /// `None` means no live thread.
+    pub(crate) fn orbit_task_synced(
+        &self,
+        thread_id: &str,
+        sync: &crate::OrbitTaskSync,
+    ) -> StoreResult<Option<crate::OrbitTasksSynced>> {
+        if !self.thread_exists(thread_id)? {
+            return Ok(None);
+        }
+        crate::orbit_tasks::synced(self.conn, thread_id, sync).map(Some)
+    }
+
+    pub(crate) fn orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<Option<crate::OrbitSettleTarget>> {
+        crate::orbit_tasks::settle_target(self.conn, completion)
+    }
+
     /// Upstream's projection also lists the provider threads this thread's subagents run on
     /// (`provider_thread_id IN (SELECT provider_thread_id FROM subagents WHERE thread_id =
     /// …)` in `ProjectionStore`). Those rows live on the child threads; each is read by key.

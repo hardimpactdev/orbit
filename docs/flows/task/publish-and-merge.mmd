@@ -5,7 +5,7 @@ sequenceDiagram
   %% internal: Task reactions run with or without auto_merge. Merge admission requires it.
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% internal: pulls/reactive.rs refreshes live state on relevant deliveries, publication and the ten-minute reconciliation. Overlapping ticks skip and a failed read leaves the pull request for a later refresh.
-  %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it; `open` says whether a live read last found it open, so a close is remembered also when nothing else was recorded, and `task:show` stops waiting for its review and checks; the next read that finds it open again sets it back; and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself
+  %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it; `open` says whether a live read last found it open, so a close is remembered also when nothing else was recorded, and `task:show` stops waiting for its review and checks; the next read that finds it open again sets it back; and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself; `recovered_at` says when a live read found every selected check of that head green after it, and a newer failure on the head clears it, whether a delivery names it or only a later read finds it; while a failure is recorded, every refresh reads the head's checks again, also during a repair or a conflict round and when the recovery of an approval declines, also when GitHub confirms a conflict on it; only a managed draft that hands its confirmed conflict to a round does so without a CI read, so `task:show` reports the head's current checks while the first failure stays
   %% internal: `task_ci_retries` keeps the one automatic rerun of a pull request head, written before GitHub is asked: `claimed` (outcome not known), `pending` (GitHub accepted it), `cleared` (green, or another failure) or `held` (a newer completed attempt repeated a claimed failure). It keeps the task, pull request, head, run, both attempts, the failures and their evidence. A head without a row has its rerun left
   %% internal: for `hardimpactdev/orbit` only, six tables outlive the dequeue record and its cleanup: `task_queue_memberships` is the head Orbit last queued or saw queued and the newest queue event before that, `task_queue_dequeues` the last `dequeued` delivery that named each head, with its reason if it gave one (an upgrade takes over those in `task_pull_state`), `task_queue_removals` the head each removal took out and the head that was live when Orbit first saw it, `task_queue_groups` each commit of a merge group GitHub destroyed with the pull request in it (an upgrade takes over the one in `task_pull_state`), `task_conflict_evictions` each head GitHub evicted for a merge conflict, and `task_conflict_reentries` each spent head and `main` tip. Only the pull request's merge deletes them
   %% internal: the attention hosted CI sets is `check_failed` with a message that starts "Hosted CI needs a person"; it never stops Orbit from reading CI again, and a later read — including a check-start or rerun delivery (`check_suite` `requested`/`rerequested`, `check_run` `created`/`rerequested`, or `status` `pending`) on the published head or an open evicted merge group — replaces or clears it as soon as checks run again (also when a required GitHub Actions summary still shows an earlier failed attempt while a job in its workflow runs again with no concrete failed sibling left); unaffected, held repeated-failure, and overdue-rerun tasks make no GitHub read on check-start deliveries
@@ -65,7 +65,7 @@ sequenceDiagram
         %%> - A head has no CI at all when GitHub reports no check run and no commit status on it, the rules of the base branch ask for no result, and `.github/workflows` holds no `.yml` or `.yaml` file at that exact commit. GitHub must show those rules, or answer that the plan of a private repository has none. The Hub reads the commit's Git trees only once everything else holds
         %%> - Rules GitHub does not show, a rule that asks for another result such as required workflows or code scanning, a rule type Orbit does not know, and a tree that is unreadable, truncated or ambiguous all leave the head waiting for CI. `hardimpactdev/orbit` never counts as having none
       end
-      opt automated task on its own open draft without a confirmed conflict
+      opt autopilot task on its own open draft without a confirmed conflict
         opt delivery repairs only red CI on a head with the latest independent approval
           G->>GH: Fetch both heads and the target · prove a clean update before asking a reviewer
           %%> Checks:
@@ -88,6 +88,7 @@ sequenceDiagram
         else CI already red or turns red after approval
           G->>D: Keep draft open · one repair with related failures and any findings unless held or exhausted
           %%> - A failure that finished before the other checks and is proven related records red CI at once. The repair starts then on an approved head, else with the verdict of the reviewer at work. The remaining checks of that head start no second round. A failure that is not related waits for settled CI, and so does a head that waits for a person, a rerun, an outage or the base branch. Orbit checks that again under the task lock before it records or sends anything.
+          %%> - A rerun that turns every selected check of an approved head green before its repair turn reached Conn, or after that turn ended without a new commit, withdraws the repair and restores the approval, also at the CI repair limit. In a conflict round the approval must be of the round's own resolved commit: the restored approval then completes the round and clears its pins, as green CI would have. A round whose resolution is not approved, a head with findings and a pull request a person turned back into a draft stay as they are.
           %%> - Recorded red CI joins a change request only while a check is still red. After a green rerun, or when CI cannot be read, the findings go back at once by themselves and spend no CI repair.
           %%> - Each failure is attributed first, as below. Findings that return early carry only finished failures of required checks that the change can have caused. The first required failure is kept as the head's first CI result whosever it is. When no failed job can be tied to a red required summary, that summary is kept, and its output is never sent. Other failures never delay or join them.
         else approved for every objective
@@ -142,7 +143,7 @@ sequenceDiagram
   Note over G,GH: Keep the Instance while the pull request is open
   %%> What it does:
   %%> - opening the pull request never completes the task or destroys its Instance: CI can still fail, a reviewer can request changes and the default branch can move
-  opt automated task waiting on its pull request
+  opt task waiting on its pull request
     G->>I: Park the task Instance<br/>instance.sleep · see task/park-and-wake
     %%> Checks:
     %%> - The unflagged task waits on its approved published head, ready or still a draft whose hosted CI runs. No turn, check, publication, wake or fixup is pending. See task/park-and-wake for eligible idle attention reasons.
@@ -168,6 +169,9 @@ sequenceDiagram
         G->>D: Keep the publication and approval on the earlier head · remember a refusal
         %%> - Admission refuses the new head with `tasks.pr_merge.review_required`. A fetch that failed is tried again on the next refresh.
       end
+    end
+    opt manual task
+      G->>D: Pause at post_publish_attention instead of starting the round<br/>wake first · no round limit · see task/step
     end
     alt trusted review feedback
       GH-)G: Changes requested · /fix comment<br/>pull_request_review · review comment · issue_comment
@@ -195,7 +199,7 @@ sequenceDiagram
       G->>GH: Check settled CI on the published head or evicted merge group
       %%> Checks:
       %%> - every selected check run and commit status on the published head has finished and at least one failed (a required GitHub Actions summary still showing an earlier failed attempt does not count as settled while a job in the same workflow runs again and no concrete failed sibling remains); while one still runs, a later event decides, whichever run ends last. Only a managed draft repairs a proven related failure earlier (above)
-      %%> - the task is `waiting_for_review` with no `needs_attention` flag and is not an interactive task still edited before `task:finish` (after `task:finish` an interactive task is treated as an automated one), the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
+      %%> - the task is `waiting_for_review` with no `needs_attention` flag and is not still edited before `task:finish`, the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
       %%> - one round per head: a redelivery or a later event on the same head changes nothing; a check of no trusted account is needed
       %%> - a queued pull request leaves the merge queue before the round is recorded, and only for red CI that records a round or flags `check_failed`: red CI the task ignores leaves the queue alone; when GitHub cannot be read or refuses, nothing is recorded and a later event on the head retries
       %%> - a green head GitHub evicted from the merge queue for `CI_FAILURE` or `CI_TIMEOUT` takes its round from the checks of the destroyed merge group instead, once for the head; a group check that never finished counts as failing; a delivery waits for the `merge_group` `destroyed` event that names the group, and once the tick or that event finds no failing group check, the round asks for a new commit on the head merged with its base branch, without job logs or shared repair
@@ -254,7 +258,7 @@ sequenceDiagram
       else two repairs in a row left CI red
         G->>D: Flag needs_attention<br/>review_limit · keep draft and findings
         %%> What it does:
-        %%> - This budget is separate from the review loop. It counts the repairs the implementer got since CI was last proven repaired (see `task/review`). Inspect the failing checks. An idle automated task can park while waiting for attention.
+        %%> - This budget is separate from the review loop. It counts the repairs the implementer got since CI was last proven repaired (see `task/review`). Inspect the failing checks. An idle task can park while waiting for attention.
       end
     end
     opt a fixup or conflict round started
@@ -276,7 +280,7 @@ sequenceDiagram
         G->>GH: Update the same draft with the checked revision
         G->>I: Start a fresh review under the same hosted evidence rule
         G->>D: Join both outcomes for the new head
-        G->>I: Park an idle automated Instance again<br/>when only waiting · see task/park-and-wake
+        G->>I: Park an idle Instance again<br/>when only waiting · see task/park-and-wake
       end
     end
     opt auto_merge on and no repair or hold

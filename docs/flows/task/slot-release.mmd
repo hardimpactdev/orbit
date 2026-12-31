@@ -17,7 +17,7 @@ sequenceDiagram
   %%> Checks:
   %%> - each Mac has `max_concurrent_vms` slots (1 or 2, default 2). The Hub counts its task VM claims, including starts and wakes in progress. VMs outside Orbit can still make a Mac report `instance.vm_limit_reached`
   %%> - a queued start holds no slot or host. A parked VM keeps its pinned `host` and disk but releases its running slot. The Hub keeps placements, claims and queued starts across restarts
-  alt an automated task parks
+  alt a task parks
     G->>I: Put the waiting VM to sleep<br/>see task/park-and-wake
     I->>H: vmpal stop<br/>keep the VM and checkout
     alt sleep confirmed and no wake holds the slot
@@ -47,6 +47,15 @@ sequenceDiagram
     %%> What it does:
     %%> - changes to `task_instances` or `task_priority` and an increase in `max_concurrent_vms` wake the queue. Lowering the limit leaves running VMs alone and restricts future admissions
     %%> - changing the Project's runner or task execution setting also prompts a fresh check
+  end
+  opt a task with an owner parked or ended
+    G->>D: Read the owner's waiting wakes and starts<br/>tasks.owner_busy
+    G-)G: Start the owner's next one<br/>a pending wake first · then the oldest ready start
+    %%> What it does:
+    %%> - an owner holds one slot, on Linux or a Mac. The check and the claim are one transaction for a start and for a wake. A start's claim lasts until core decided on its copy, also while the start still shows its place in the Linux queue
+    %%> - a start or wake that ends without the slot, because it failed or waits for something else, gives the claim up, and the owner's other waiting tasks are looked at again. A wake a Mac refused at its VM limit is not among them until Mac capacity changes
+    %%> - after a task with an owner merged and ended, the owner's `todo` tasks whose `blocked_by` all completed request their start by themselves
+    %%> - every drain of either start queue and a Hub start look again, so a lost signal strands nothing
   end
   opt slot released or capacity changed
     G-)G: Wake the shared Mac FIFO after commit<br/>one worker · no polling

@@ -17,6 +17,9 @@
 //! budget, the end of a park or wake that held the Instance, and `task:complete` run it again, keeping `merged_at` and
 //! the merge commit. A repeated merged delivery, the merge queue's tick or Hub start leave it alone.
 //!
+//! The end of a merged task with an owner also starts the owner's next `todo` task whose blockers all completed
+//! ([`crate::owner`]).
+//!
 //! `task:complete` itself needs this evidence ([`confirm`]): a recorded merge, or a live GitHub read under the task lock
 //! that shows the task's pull request merged into the default branch, which it records here as the webhook would, before
 //! any teardown. Completion never archives the task.
@@ -560,6 +563,9 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
             Box::pin(async move {
                 lifecycle::close(&worker, task, End::Complete, crate::teardown::Check::Work)
                     .await?;
+                if let Some(owner) = &row.owner {
+                    crate::owner::merged(&worker, owner).await?;
+                }
                 Ok(OperationOutput::default())
             }),
         )

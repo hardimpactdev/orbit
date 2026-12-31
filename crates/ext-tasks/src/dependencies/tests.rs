@@ -800,6 +800,7 @@ async fn waiting_since(project_id: i64, at: DateTime<Utc>) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: Some(at),
         },
         at,

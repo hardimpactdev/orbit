@@ -1483,7 +1483,7 @@ mod tests {
         let full = TaskDraftSubmission {
             status: Some("backlog".to_owned()),
             issue: Some(12),
-            mode: Some("interactive".to_owned()),
+            mode: Some("manual".to_owned()),
             runner: Some(super::super::submission::TaskRunner {
                 node: "nick".to_owned(),
                 vm_template: "nick-vm".to_owned(),
@@ -1514,7 +1514,7 @@ mod tests {
                     {"id":"tests","position":1,"title":"Tests","verify_command":"cargo test","directory":"app"},
                     {"id":"review","position":2,"title":"Review","verify_note":"Inspect the result"}
                 ],
-                "status": "backlog", "issue": 12, "mode": "interactive",
+                "status": "backlog", "issue": 12, "mode": "manual",
                 "runner": { "node": "nick", "vm_template": "nick-vm" },
                 "submission_id": SUBMISSION, "repo": "hardimpactdev/orbit",
                 "base_ref": "main", "base_commit": "a03df2450f0170f2b9b9814dd66bbd9192949e86",
@@ -1859,12 +1859,12 @@ mod tests {
             ),
             (
                 TaskDraftSubmission {
-                    mode: Some("manual".to_owned()),
+                    mode: Some("robot".to_owned()),
                     ..draft()
                 },
                 false,
                 "mode",
-                "must be automated or interactive",
+                "must be manual or autopilot",
             ),
             (
                 TaskDraftSubmission {

@@ -295,6 +295,8 @@ impl Store {
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.execute_batch(SCHEMA).map_err(err)?;
         conn.execute_batch(LEGACY_CLEANUP_SCHEMA).map_err(err)?;
+        conn.execute_batch(crate::orbit_tasks::SCHEMA)
+            .map_err(err)?;
         // A thread's events that write no row (`thread_changes_after`).
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS rowless_events_by_thread ON events(thread_id, seq)

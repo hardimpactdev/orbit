@@ -34,7 +34,7 @@ test(
       await section(observations, "signed webhooks", () => githubApp(w, steps));
 
       const shop = ok("GET", "/projects/" + slug).data;
-      const { task, todo, start } = tasks(steps);
+      const { task, todo, edits, start } = tasks(steps);
       const cancel = (id: number) => run("POST", `/tasks/${id}/cancel`, { force: true }, { kind: "tasks.cancel", seconds: 180 });
       const turn = (id: number, prompt: string, request_id: string) => run("POST", `/tasks/${id}/turns`, { prompt, request_id }, { kind: "tasks.turn", seconds: 90 });
       const kinds = (kind: string) => ok("GET", "/operations?limit=200&kind=" + kind).data as any[];
@@ -54,7 +54,7 @@ test(
       const { web, next, copy } = await section(observations, "a place, a seed and a slot", async () => {
         const home = await awake((await create(slug)).id);
         places({ task_instances: false, task_slots: null });
-        const web = todo(shop.id, "Proof web task", brief("The proof page lacks PROOF-EDIT-A."));
+        const web = await edits(shop.id, "Proof web task", brief("The proof page lacks PROOF-EDIT-A."));
         expect(await start(web)).toMatchObject({ status: "failed", error_code: "instance.no_eligible_task_node" });
         expect(task(web)).toMatchObject({ status: "todo", instance_id: null, start_waiting: null });
         slots(1);
@@ -252,7 +252,7 @@ test(
         choose(2, { model: claude.sonnet, effort: "low" });
         refuse([[409, "tasks.model_revision_conflict", "PUT", at, { provider_instance_id: "claudeAgent", model: claude.opus, expected_revision: 1 }]]);
         await start(next);
-        await until("the turn that was sent again", 180, () => task(next).interactive.phase === "idle" && task(next).interactive.turns === 1);
+        await until("the turn that was sent again", 180, () => task(next).manual_gate === "implement_finished");
         expect(task(next)).toMatchObject({ needs_attention: false, attention: null, instance_id: own });
         // One request, one row and one call, with the choice that held when it was finally taken.
         expect([turns(), other.calls()]).toEqual([
@@ -267,8 +267,8 @@ test(
         const worker = scriptedModel(w, "handoff", 8118);
         ok("POST", "/ai-router", { cliproxy_url: worker.url, ...routerKeys });
         const earlier = kinds("tasks.check").map((op) => op.id);
-        // Nobody stands beside an automated task. Its first turn leaves a file uncommitted and writes no receipt.
-        const body = { project_id: shop.id, title: "Proof handoff task", mode: "automated", brief: brief("The proof page lacks PROOF-HANDOFF."), objectives: [objective] };
+        // Nobody stands beside an autopilot task. Its first turn leaves a file uncommitted and writes no receipt.
+        const body = { project_id: shop.id, title: "Proof handoff task", mode: "autopilot", brief: brief("The proof page lacks PROOF-HANDOFF."), objectives: [objective] };
         const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
         ok("PATCH", "/tasks/" + id, { status: "todo" });
         // The corrected commit is checked. This Hub has no GitHub App any more, so its publication ends the run.
@@ -290,7 +290,7 @@ test(
         ok("POST", "/ai-router", { cliproxy_url: worker.url, ...routerKeys });
         // The first turn commits, writes a complete receipt and reports success. Only the command shows that marker B lacks.
         const wants = { ...objective, title: "Both markers are on the page.", verify_command: "grep -q orbit-proof-marker-B public/orbit-proof.html" };
-        const body = { project_id: shop.id, title: "Proof objective task", mode: "automated", brief: brief("The proof page lacks PROOF-OBJECTIVE."), objectives: [wants] };
+        const body = { project_id: shop.id, title: "Proof objective task", mode: "autopilot", brief: brief("The proof page lacks PROOF-OBJECTIVE."), objectives: [wants] };
         const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
         ok("PATCH", "/tasks/" + id, { status: "todo" });
         // As above, the publication that this Hub cannot finish ends the run.

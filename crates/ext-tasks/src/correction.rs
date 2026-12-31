@@ -470,11 +470,11 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     let not_correctable = || {
         refusal(
             "tasks.not_correctable",
-            "Request changes on a task that is waiting for review with an approved candidate. An interactive task takes changes only after task:finish.",
+            "Request changes on a task that is waiting for review with an approved candidate. A manual task takes changes only once its caller published it.",
         )
     };
     if tasks::status_of(task)? != TaskStatus::WaitingForReview
-        || workflow::interactive_editing(task).await?
+        || workflow::interactive_editing(task.id).await?
     {
         return Err(not_correctable());
     }
@@ -780,6 +780,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),

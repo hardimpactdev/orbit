@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - Omit objective commands and their working directories. Tell the implementer to commit locally and report evidence for each objective. A delivery without `check_results` records an empty list of reported checks.
   %%> - In the `orbit` Project the brief's Proof section and each objective's `verify_note` define the acceptance proof. The implementer extends and runs the targeted Rust operation proofs, needs a nonzero match, and fixes failures until they pass on what it delivers. A first delivery and every repair report the command, match count and result per objective ID. Native and offline checks the brief or the changed files require still run. Live Bun lifecycle proofs run only on request, and deployment checks stay with their owner. A skipped, empty or stale run never counts as passed. Other Projects keep the common rules.
   %%> - Tell the implementer to choose a sensible default for an unspecified minor reversible choice, continue and record it in the receipt's optional `assumptions`. A question is for a real product decision or an irreversible choice.
-  alt interactive edits
+  alt edit loop of a task an annotation batch created
     loop optional task:turn follow-ups on the same thread
       I-->>G: Idle · no automatic check
       C->>G: task:turn
@@ -27,7 +27,7 @@ sequenceDiagram
     end
     C->>G: task:finish · use the latest idle delivery<br/>see task/finish for initial dispatch recovery
     G->>D: Pin the candidate once · refuse further edits
-  else automated delivery
+  else delivery of every other task
     I-->>G: Settled work · delivery receipt · candidate commit
     G->>I: Read the whole handoff together<br/>task.receipt · task.work · branch, HEAD, uncommitted paths
     %%> What it does:

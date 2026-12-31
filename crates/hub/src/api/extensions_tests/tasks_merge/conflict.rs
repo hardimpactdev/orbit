@@ -152,10 +152,8 @@ async fn resolve_conflicts_waits_for_finish_on_an_interactive_task_then_starts_t
                 .unwrap().bind(task).bind(state.to_string()).statement().await.unwrap();
         };
 
-        // Before `task:finish`, with or without interactive state yet, nothing starts.
+        // Before `task:finish` nothing starts.
         db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
-        refused(&s, task, "tasks.merge_round_unavailable").await;
-        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
         interactive(json!({"turns": 1})).await;
         refused(&s, task, "tasks.merge_round_unavailable").await;
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");

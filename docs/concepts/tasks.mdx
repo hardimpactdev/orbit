@@ -3,7 +3,7 @@ title: "Tasks"
 description: "Queue a task, verify the delivered commit, review it independently and follow its pull request through merge or recovery."
 ---
 
-The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally. After the local checks pass, the Hub publishes an automated task’s commit as a draft pull request through its GitHub App.
+The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally. After the local checks pass, the Hub publishes an autopilot task’s commit as a draft pull request through its GitHub App.
 
 ## Ordered objectives
 
@@ -29,7 +29,7 @@ While an unreserved task waits in `todo`, [edit it in place](/api/task/update) t
 | --- | --- |
 | `backlog` | Preparation. The title, brief and objectives change freely, and `todo_readiness` lists what stops the move to `todo`. |
 | `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief or objectives in place, or [delete it](/api/task/destroy). |
-| `running` | The implementer works on the task or a repair. The task keeps this status during candidate checks and interactive editing. |
+| `running` | The implementer works on the task or a repair. The task keeps this status during candidate checks, at gates and during edit turns. |
 | `reviewing` | Orbit publishes the checked candidate and waits for independent review and hosted checks. |
 | `waiting_for_review` | The reviewer approved the final commit. Orbit keeps the Instance for any further work on the pull request. |
 | `completed` | The pull request merged. The Instance is gone. |
@@ -45,7 +45,7 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
 | `missing_receipt` | The [one correction](#one-correction-per-handoff) was spent, and still no valid receipt names the current commit. The message gives the receipt ID and the reason. Retry with `task:start`. |
-| `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
+| `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. `attention.failure` gives the [reason a run failed](#when-an-agent-run-fails). Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For follow-up edits use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
 | `check_failed` | Inspect [check evidence](/api/task/show). A message that starts with "Hosted CI needs a person" is about [a failed check on the pull request](#whose-a-failed-check-is). Repeated failures on the same commit, exhausted Project repairs, an objective that fails after the [one correction](#one-correction-per-handoff), or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
@@ -72,9 +72,9 @@ Conn Server gives each failed run one reason, taken from the provider's structur
 | `no_changes` | The delivery names the task's starting commit. Flags `turn_failed`. |
 | `dispatch_failed` | The prompt could not be prepared, or Conn refused or did not acknowledge it. Flags `turn_failed`. Orbit sends a saved prompt again when the refusal can pass. |
 
-Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. For an automated delivery this takes a complete [handoff](#one-correction-per-handoff): a receipt beside uncommitted work counts as none. A receipt or checkout the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
+Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. For a delivery outside an edit loop this takes a complete [handoff](#one-correction-per-handoff): a receipt beside uncommitted work counts as none. A receipt or checkout the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
 
-A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances an automated task. Otherwise Orbit flags `turn_failed`.
+A run that Conn stopped, such as one a Conn Server restart cut off and continued in another run, is never sent again. Its receipt advances the task. Otherwise Orbit flags `turn_failed`.
 
 A task that waits for a retry stays in its status, keeps its Instance and does not need attention. After the third retry fails, Orbit flags `turn_failed` and the idle task can park. Use [task:start](/api/task/start) to continue. Only a turn that ends well gives the task new automatic retries: a start or a wake alone does not. [task:insights](/api/task/task-insights#turn-failures) reports the reasons, retries and recoveries.
 
@@ -92,7 +92,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
+Orbit starts a fresh read-only review alongside hosted checks for each published autopilot candidate. If any objective sets `requires_hosted_ci`, the review still starts at once, but the pull request becomes Ready only after Orbit verifies green GitHub Actions jobs on that commit. A commit status or a missing check never counts for them. Objective commands still run locally.
 
 The first review covers the whole change and numbers each blocker (`F1`, `F2`), with a condition that shows when it is resolved. Each later review gets only the unresolved findings and the changes since the last reviewed commit. It decides every listed finding and can add only regressions that the repair introduced or exposed, each with the changed location, the cause and the failure. The implementer reproduces each behavioral finding with a failing test before the fix, and answers every open finding with evidence. Changes that a merge brought in from the base branch alone are left out.
 
@@ -218,9 +218,9 @@ The round invalidates the old head's approval for merging at once, and the new h
 
 ### A waiting task gives its room back
 
-Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. An approved draft whose CI still runs parks too, with status `reviewing`: only red CI wakes it. Otherwise the task stays `waiting_for_review`. It keeps its checkout, branch and receipts.
+Orbit parks a task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. An approved draft whose CI still runs parks too, with status `reviewing`: only red CI wakes it. Otherwise the task stays `waiting_for_review`. It keeps its checkout, branch and receipts.
 
-An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt`, `turn_failed` or the `unsaved_work` of a handoff. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
+An idle task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt`, `turn_failed` or the `unsaved_work` of a handoff. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic retry of a stalled or failed turn, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for tasks still in an edit loop and for Conn questions and approval requests (`agent_question`, `approval`).
 
 Orbit checks whether a task can park after work finishes, at Hub startup and when the node's agent returns. An operator can also request [`instance:sleep`](/api/instance/sleep). A failed park leaves the slot held and adds no attention flag. A successful park frees capacity for other tasks.
 
@@ -254,9 +254,9 @@ When [AI Router](/concepts/ai-router) is enabled and configured, a Linux `app-de
 ## From delivery to publication
 
 1. **Provision.** Orbit prepares the restricted Instance and queues the implementer’s first turn.
-2. **Deliver.** Once Conn reports settled work, Orbit validates the receipt. An [interactive task](#interactive-tasks) waits for Finish.
+2. **Deliver.** Once Conn reports settled work, Orbit validates the receipt. A task in an [edit loop](#edit-loop-of-annotation-tasks) waits for Finish.
 3. **Check.** Orbit runs `tasks.check` on the delivered commit. A failed candidate cannot advance to review.
-4. **Publish.** The Hub exports the checked commit with `tasks.sync`, pushes it with `tasks.publish` and opens or updates the automated draft with `tasks.pr_ready`.
+4. **Publish.** The Hub exports the checked commit with `tasks.sync`, pushes it with `tasks.publish` and opens or updates the draft with `tasks.pr_ready`.
 5. **Review.** Orbit joins independent review and hosted CI before marking the pull request Ready or requesting one combined repair. [Merge admission](#merge-admission) checks the live head again.
 
 The implementer keeps the conversation through checks, repairs and corrections. A new repair starts a fresh read-only review of the checked commit.
@@ -290,7 +290,7 @@ Each implementer prompt ends with its **handoff ID**, the Conn request ID the Hu
 
 The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Hub, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Hub reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 
-When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. An automated delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
+When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. A delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 
 #### Acceptance proof in the Orbit project
 
@@ -320,7 +320,7 @@ When a brief leaves a minor, reversible choice open, the implementer picks a sen
 
 #### One correction per handoff
 
-An automated implementer hands off its checkout along with its receipt. When the work settles, Orbit reads both and accepts the delivery only if the task branch is checked out, nothing is left uncommitted, and the receipt names the current `HEAD`. Commits that Orbit has not published yet are expected.
+An implementer hands off its checkout along with its receipt. When the work settles, Orbit reads both and accepts the delivery only if the task branch is checked out, nothing is left uncommitted, and the receipt names the current `HEAD`. Commits that Orbit has not published yet are expected.
 
 If uncommitted paths or the receipt are all that is wrong, the same agent gets one correction in the same conversation. It names every uncommitted file, tracked or not, and says why no receipt counts. A new folder is listed file by file. The agent commits the work it recognizes, leaves unknown paths alone and writes the receipt for the resulting commit. Orbit never commits files, discards work or writes a receipt for the agent.
 
@@ -353,15 +353,33 @@ Hub saves the prompt when it queues the turn. Resending a pending turn preserves
 
 The receipt reminder lists the task objectives in order and explains what evidence the agent must provide. If a repair began with only its own criteria, the agent gets one reminder with the task objectives and a fresh handoff ID. The agent can correct the receipt in the same conversation without repeating the implementation.
 
-## Interactive tasks
+## Manual and autopilot
 
-Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`). An interactive task with a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without one, a web-serving Project's interactive task starts on Linux with a private preview. Any other Project is refused (`422 tasks.macos_runner_required`).
+Both modes run the same implementer and reviewer turns, Project check, publication and merge queue. `autopilot` takes every step by itself. `manual` starts the first implementer turn and then pauses at a gate after each step, so the thread that owns the task can look, steer or go on.
+
+A Project's `task_mode` ([`project:update`](/api/project/update)) is the mode of its new tasks. It is `manual` until you set `autopilot`. A task can name its own `mode` while it is in `backlog`. Scheduled tasks run on `autopilot`.
+
+| `manual_gate` | When | Actions of [`task:step`](/api/task/step) |
+| --- | --- | --- |
+| `implement_finished` | The implementer's turn ended and its check settled, passed or failed. | `implement`, and `review` once the check passed. |
+| `review_finished` | The independent reviewer approved the commit or requested changes. | `implement`, and `publish` while the check covers the objectives. |
+| `post_publish_attention` | Red CI, a merge conflict or requested changes reached the published pull request. The task instance is woken first. | `implement`. |
+
+At a gate you can also change the brief and objectives with [`task:update`](/api/task/update). A changed objective command needs a new commit that passes it before a review or publication, whatever the reviewer or an override said. Any other change of the objectives after the review needs a new commit and review before a publication. `interventions` on [`task:show`](/api/task/show) records each time a caller steered, overrode or edited the task, and [task insights](/api/task/task-insights) counts them per Project. A Project whose manual tasks are mostly untouched is ready for `autopilot`.
+
+A manual task parks after its publication and after ten idle minutes at a gate. [`task:park`](/api/task/park) parks it at once.
+
+An `owner` names the Conn thread that steers a task. At most one task of an owner holds a task slot, so its other `todo` tasks wait with `tasks.owner_busy`, and a task that holds a slot moves only to an owner without one. When a task of the owner merges, its next task whose blockers all completed starts.
+
+## Edit loop of annotation tasks
+
+A task that an [annotation batch](/concepts/annotations) created is `manual`, but it edits in turns of its own instead of pausing at gates. With a macOS runner on the task or its Project it starts on that runner. Without one it starts on Linux, with a private preview when the Project serves the web.
 
 After the initial implementer turn, the task pauses in `interactive.phase: idle`. Send [follow-up edits](/api/task/turn) on the same thread and inspect [readiness](/api/task/show). [Finish](/api/task/finish) hands the latest delivery to the normal check, independent review and publication sequence. The Project’s merge policy still applies.
 
 ### Website preview on Linux
 
-An interactive Linux task gets one restricted, writable copy of the Project's development `default`, like an automated task, and core places it the same way: on an opted-in Linux node with enough free task slots, the default's or one holding a ready replica. The copy [counts against that node's `task_slots`](/api/node/update#task-slots), two when the Project has a nested fleet and otherwise one. When no eligible node has room, the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
+A Linux task gets one restricted, writable copy of the Project's development `default`, and core places it the same way: on an opted-in Linux node with enough free task slots, the default's or one holding a ready replica. The copy [counts against that node's `task_slots`](/api/node/update#task-slots), two when the Project has a nested fleet and otherwise one. When no eligible node has room, the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
 
 The copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}`, such as `https://task-42-<uuid>.orbit`. The name is the task's stable reserved Instance name under the Hub's configured private suffix, and its Route belongs to the task's copy alone. `interactive.preview.url` appears only once the copy is active and its Route is live. Every turn edits the same copy, so the same URL shows each change. The copy may sleep between turns and wakes on the next request. A [`task:turn`](/api/task/turn) sent while the copy is asleep wakes it and is refused `409 tasks.instance_waking`; send the same turn again once it is awake.
 
@@ -396,7 +414,7 @@ Suppose the Project sets the implementer to `astra` with provider instance `code
 
 If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. A family without a released version or a pin, an unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the Conn Server's availability checks.
 
-After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For an interactive follow-up, retry with the same request ID and prompt. Orbit resolves the role again on that record.
+After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For a follow-up edit, retry with the same request ID and prompt. Orbit resolves the role again on that record.
 
 ## Pull-only usage and model pricing
 
@@ -415,6 +433,7 @@ Tasks responds to red CI, trusted feedback and merge conflicts whether or not `a
 Configure autonomy per Project with the Tasks settings on [`project:update`](/api/project/update):
 
 - **`auto_merge`:** Enables webhook-driven merging of task pull requests, and of trusted pull requests opened outside tasks, once required checks pass.
+- **`task_mode`:** The [mode](#manual-and-autopilot) of new tasks that name none, `manual` or `autopilot`.
 - **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
 
 ### Webhook-driven auto-merge and authorship guard
@@ -465,8 +484,10 @@ Tasks drives deterministic Git, merge, and maintenance steps through five Hub-in
 | [`task:model-set`](/api/task/model-set) | `task-model-set` | Set the provider instance, model and effort of a task's implementer or reviewer for its next turn (`tasks.model_set`). |
 | [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete an unreserved todo task. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
-| [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
-| [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
+| [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an annotation task (`tasks.turn`). |
+| [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle annotation task to check, review, and publication (`tasks.finish`). |
+| [`task:step`](/api/task/step) | `task-step` | Take the next step of a manual task from its gate (`tasks.step`). |
+| [`task:park`](/api/task/park) | `task-park` | Put an idle manual task's task instance to sleep (`tasks.park`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:recovery-bundle`](/api/task/recovery-bundle) | `task-recovery-bundle` | Read the commits a cancelled task never published. |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |

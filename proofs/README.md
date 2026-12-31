@@ -22,7 +22,7 @@ python3 -m unittest discover -s proofs/offline # the Python fixtures' own checks
 
 Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on every machine and split by expected length (`seconds` in [run.ts](run.ts)), where one shard takes as long as its longest lane.
 
-`run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
+`run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build and to the proof's own sources, and always tears down. A proof that ran from a file that is not the commit's is not bound, and fails. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
 
 `--rust-live` runs the ignored `live_nats_` tests of the Hub's crates, four at a time. Alone it runs only them. With any filter it adds them beside the chosen worlds. `bun proofs/lib/live.ts` builds them once, with the number of tests each binary holds, and a binary passes only when that many ran and passed.
 
@@ -36,7 +36,7 @@ A topology with many proofs runs on several worlds at once. `control` and `app` 
 
 Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
 
-A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about ten minutes on its four slots: 40 seconds to bring them up, then 1,990 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
+A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. A warm run of `app` takes at least 13 minutes on its four slots: 40 seconds to bring them up, then about 2,600 seconds of proofs, of which `metrics/lifecycle` alone takes 730 and `ai-router/provider-rollout` 350. The first waits for Prometheus, which scrapes once a minute, and the second follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
 
 The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins. The message bus, `orbit-bus`, is one of the candidates and runs beside it in every world. A world is ready once its Hub can use the bus.
 
@@ -84,6 +84,14 @@ The default size is Beast's, a host with 16 threads and 128 GB. Set `CPUS`, `MEM
 
 Keep `--world-slots 3` at this size. With four, eight worlds start at once and some proofs run into their time limits. The swap is needed too: a world freezes a sleeping Instance and swaps it out. The disk is that large because the templates take 120 GiB, and a run that bakes new ones keeps the old until then. With 256 GiB it filled up.
 
+### Inside a container
+
+A machine that is itself a container, such as an Instance with a nested fleet, has no loop devices and no virtual machines, so it runs only topologies without `machines`. It keeps golden worlds as above, with these differences:
+
+- Both pools are made by hand, as directories on a Btrfs filesystem that do not exist yet: the one for `ORBIT_PROOF_POOL`, and for each slot `incus storage create golden-<topology>-<slot> btrfs source=<directory> user.proof-golden=pool`. The volumes notice by themselves that such a pool is an idmapped mount.
+- The machine has at least a million ids to give to a guest.
+- Guests need names and ports 80 and 443 of the internet from the bridge. Where the machine has only a proxy, something on it has to answer their DNS and pass their connections on to that proxy. A reserved address, such as one of `198.18.0.0/15`, is no use for that: an Instance's own proxy refuses it.
+
 ### Pull requests
 
 [proofs-spike.yml](../.github/workflows/proofs-spike.yml) builds everything once on a GitHub machine, then runs one shard on each proof machine, the Rust tests beside the first. It stays off until the repository variable `ORBIT_PROOF_CI_ENABLED` is `true`.
@@ -126,7 +134,7 @@ The other [fixtures](fixtures) are small services a proof starts in a guest: a c
 
 Baking it downloads what its proofs would otherwise wait for: the database and Metrics images by the digests Orbit pins, and the Composer packages of the two PHP applications in [fixtures/php-bridge](fixtures/php-bridge). Inside a proof Composer runs without a network. The downloads left are the Agent's own: the pinned Mailpit release when a Node takes `mail-dev`, `prometheus-node-exporter` from Ubuntu's archive, and the two earlier releases a rollout of provider versions starts from, Grok and CLIProxyAPI, which an Agent takes from their vendors only.
 
-Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Hub and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, and its receipt then names the last processes. Every binary is hashed again either way.
+Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Hub and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, best with the guests it does that on, so that a restart anywhere else still fails it. Its receipt then names the last processes. Every binary is hashed again either way.
 
 | Proof | What it proves | Warm |
 | --- | --- | --- |
@@ -140,7 +148,7 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 | [firewall/confirm](firewall/confirm.test.ts) | a changed firewall the Node keeps only when it reaches the Hub with it, one it puts back by itself or after a restart, and an emergency opening the kernel closes | not measured |
 | [firewall/audit](firewall/audit.test.ts) | the peers that reached a Node over WireGuard, by the port they used, through a replaced firewall table; a temporary grant until its time is over; and what strict access would close | not measured |
 | [websocket/lifecycle](websocket/lifecycle.test.ts) | Reverb, its applications in the broker, and what a visitor and an application say through it | 64 s |
-| [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor replaced in place | 136 s |
+| [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor and scrape configuration replaced in place: what stays running, who gets in, the series that go, and an unbroken line for every Instance that stays | 728 s, mostly waiting for scrapes |
 | [conn/session-events](conn/session-events.test.ts) | sessions, thread filings and annotations by grant, and every request of a turn, once and in order | 115 s |
 | [task/lifecycle](task/lifecycle.test.ts) | a task from the queue to its review: copy, preview, turns, check, wake, a turn sent again and a handoff corrected once | 109 s |
 | [ai-router/provider-rollout](ai-router/provider-rollout.test.ts) | the agents' CLIs through the forwarder, a rollout that goes back and one that goes through | 351 s |

@@ -137,8 +137,15 @@ export function createPool(w: World, run = incus, host = command) {
   run("storage", "create", name, "btrfs", `size=${size}GiB`, mountOptions, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
 }
 
-// Shifted volumes keep plain owners on disk, so a clone fits any guest.
-export const volumeConfig = (w: Pick<World, "id">) => ({ "security.shifted": "true", "user.proof": w.id });
+// Shifted volumes keep plain owners on disk, so a clone fits any guest. That takes an idmapped mount of each, which the kernel
+// refuses on a pool that is one already, as in a container whose own disk is shifted. Incus gives all guests there the same ids,
+// so a clone fits them as it is.
+export function volumeConfig(w: Pick<World, "id" | "topology" | "slot" | "cidr">, host = command) {
+  const pool = "/var/lib/incus/storage-pools/" + volumePool(w);
+  const mounts = host(["findmnt", "--raw", "--noheadings", "--output", "TARGET,OPTIONS"]).split("\n").map((line) => line.split(" "));
+  const mapped = mounts.some(([target, options]) => target === pool && options?.split(",").includes("idmapped"));
+  return { "security.shifted": String(!mapped), "user.proof": w.id };
+}
 
 export function appDevices(w: World, node: Node) {
   const devices: Record<string, Record<string, string>> = {};
@@ -178,6 +185,9 @@ export async function attachPool(w: World, node: Node) {
     );
 }
 
+// A Node maps ids into its Instances from its own. A nested fleet gives a Node a million, a single container only 65,536.
+export const idsMapped = (map: string) => `awk '$1 == 0 && $3 >= 1000000 { ok=1 } END { exit !ok }' ${map}`;
+
 export function prepareApp(w: World, node: Node) {
   script(
     w,
@@ -189,7 +199,7 @@ for pool in ${volumes(w, node)
   test "$(findmnt -no FSTYPE --mountpoint /var/lib/orbit/$pool)" = btrfs
 done
 for kind in uid gid; do
-  awk '$1 == 0 && $3 >= 10000000 { ok=1 } END { exit !ok }' /proc/self/\${kind}_map
+  ${idsMapped("/proc/self/${kind}_map")}
   echo root:1000000:9000000 >>/etc/sub$kind
 done
 # Guests restart between the enrolled snapshot and the test, so keep this on disk.

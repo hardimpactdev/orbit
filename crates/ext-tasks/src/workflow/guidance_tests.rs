@@ -269,7 +269,15 @@ async fn guidance_survives_a_conflict_round_that_replaces_the_review(_app: Appli
     };
     let request = Uuid::now_v7();
     tasks::transaction(async {
-        begin_merge_round(group.id, implementer, merge, request, "Merge the base.").await
+        begin_merge_round(
+            group.id,
+            implementer,
+            merge,
+            request,
+            "Merge the base.",
+            crate::conflict::Source::Event,
+        )
+        .await
     })
     .await
     .unwrap();

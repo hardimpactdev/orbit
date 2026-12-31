@@ -10,7 +10,7 @@ use super::{Outcome, is_null, live_thread, reject};
 
 /// `thread.pull-request.link` and `unlink`: upstream's decider (`pull_requests.rs`). Upstream emits
 /// `thread.pull-request-synced` with the thread also when nothing changed.
-pub(super) fn thread_pull_request_link(tx: &mut Tx<'_>, command: Value) -> Outcome {
+pub(crate) fn thread_pull_request_link(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     let thread = live_thread(tx, &thread_id)?;
     let now = tx.now().to_owned();

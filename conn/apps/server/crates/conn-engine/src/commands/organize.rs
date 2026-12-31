@@ -28,7 +28,17 @@ pub(super) fn thread_settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
                 "Thread {thread_id} changed before automatic settlement."
             ));
         }
+        // Not in `updatedAt`: a task bound since the sweep's read moves no thread.
+        if let Some(refusal) = crate::orbit_tasks::automatic_settle_refusal(tx.sql(), &thread)? {
+            return reject(refusal);
+        }
     }
+    settle(tx, command)
+}
+
+/// The settle itself, once an automatic one is allowed.
+pub(crate) fn settle(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     refuse_archived(tx, &command)?;
     // Upstream compares every run, queued ones too, and refuses when the latest is another.
     if let Some(expected) = command["expectedLatestRunId"].as_str() {

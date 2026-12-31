@@ -112,14 +112,14 @@ async fn a_scheduled_task_is_created_once_and_its_end_ends_only_its_own_run(app:
     let definition = schedule(&s, project, "refresh", json!({})).await;
     let slot = definition.runs.next_run_at.unwrap();
     let spec = json!(definition.spec);
-    assert_eq!(spec["mode"], "automated");
+    assert_eq!(spec["mode"], "autopilot");
     assert_eq!(spec["objectives"][0]["id"], "tests");
     let (_, shown) = call(&s, Method::GET, &format!("{SCHEDULES}/refresh"), None).await;
     assert_eq!(shown["data"]["spec"], spec);
     let (_, listed) = call(&s, Method::GET, SCHEDULES, None).await;
     assert_eq!(
         listed["data"][0]["spec"],
-        json!({"calendar": "hourly", "title": "Refresh the catalog", "mode": "automated"})
+        json!({"calendar": "hourly", "title": "Refresh the catalog", "mode": "autopilot"})
     );
 
     // A calendar time creates one task, however many looks see it.
@@ -138,7 +138,7 @@ async fn a_scheduled_task_is_created_once_and_its_end_ends_only_its_own_run(app:
     assert_eq!(first.operation_id, None);
     let shown = show(&s, &json!(task)).await;
     assert_eq!(shown["status"], "todo");
-    assert_eq!(shown["mode"], "automated");
+    assert_eq!(shown["mode"], "autopilot");
     assert_eq!(shown["title"], "Refresh the catalog");
     assert_eq!(
         shown["provenance"]["source_link"],

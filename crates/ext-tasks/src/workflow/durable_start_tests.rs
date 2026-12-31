@@ -34,6 +34,7 @@ pub(super) async fn task(status: &str, name: &str) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

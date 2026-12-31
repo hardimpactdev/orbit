@@ -247,8 +247,8 @@ fn valid_source_link(link: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | ':' | '/' | '-'))
 }
 
-/// The SHA-256 of the request without `submission_id` and `start`, with object keys sorted, null members dropped and the defaults
-/// `status: backlog` and `mode: automated` left out, so a retry that spells the same request differently still matches.
+/// The SHA-256 of the request without `submission_id` and `start`, with object keys sorted, null members dropped and the default
+/// `status: backlog` left out, so a retry that spells the same request differently still matches.
 fn fingerprint(map: &Map<String, Value>) -> String {
     let mut normalized = Map::new();
     for (key, value) in map {
@@ -256,7 +256,6 @@ fn fingerprint(map: &Map<String, Value>) -> String {
             // Save and Save and start are one submission: switching between them answers the same task.
             "submission_id" | "start" => true,
             "status" => value == "backlog",
-            "mode" => value == "automated",
             _ => value.is_null(),
         };
         if !default {

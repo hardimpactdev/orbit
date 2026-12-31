@@ -190,7 +190,7 @@ pub async fn serve_with_instances(
             conn_provider_support::agent_scope::AgentScope::start(&state_dir).await,
         );
     }
-    let projects: Vec<ProjectConfig> = projects
+    let mut projects: Vec<ProjectConfig> = projects
         .iter()
         .map(|root| ProjectConfig {
             title: root
@@ -225,6 +225,14 @@ pub async fn serve_with_instances(
         environment.scratch_dir.clone_from(dir);
     }
     let environment = Arc::new(environment);
+    // An inert copy keeps the projects it was copied with.
+    if !inert {
+        let descriptor = environment.descriptor();
+        let workspace = tokio::task::spawn_blocking(move || {
+            crate::project::instance_workspace(&descriptor, &crate::project::INSTANCE_WORKSPACES)
+        });
+        projects.extend(workspace.await.ok().flatten());
+    }
     // The label and Orbit Instance facts follow the file, the hostname and SIGHUP.
     crate::reload::start(environment.clone(), hangup);
     let restart = environment.restart.clone();

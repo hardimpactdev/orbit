@@ -124,17 +124,18 @@ struct World {
     dir: tempfile::TempDir,
 }
 
-/// Runs `test` on a runtime of its own, whose every thread logs to the same place and has the stand-in for VMPal.
+/// Runs `test` on a runtime of its own, whose every thread logs to the same place and has the stand-in for VMPal. The VMs of the
+/// tests beside it are another Mac's.
 fn on_a_mac(test: impl AsyncFnOnce(&mut World)) {
     let dir = tempfile::tempdir().unwrap();
-    let vmpal = stand_in(dir.path());
+    let vmpal = vmpal::StandIn::new(stand_in(dir.path()));
     let (log, _logging) = logs();
     let logging = tracing::dispatcher::get_default(Clone::clone);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .on_thread_start(move || {
-            vmpal::STAND_IN.set(Some(vmpal.clone()));
+            vmpal::STAND_IN.set(Some(vmpal));
             std::mem::forget(tracing::dispatcher::set_default(&logging));
         })
         .build()
@@ -492,10 +493,14 @@ fn a_long_order_holds_up_no_short_one_and_no_call() {
         let sleep = action::INSTANCE_SLEEP;
         let order = mac.order("op.long", sleep, &nine);
         let signed = order.sign(&mac.line.fleet.hub_key).unwrap();
-        let left = mac.send(signed.clone());
-        let left = tokio::time::timeout(Duration::from_millis(300), left).await;
-        assert!(left.is_err(), "the VM stops slowly");
-        eventually("the VM is asked to stop", || mac.vm_runs().len() == 1).await;
+        {
+            let left = mac.send(signed.clone());
+            let stopping = eventually("the VM is asked to stop", || mac.vm_runs().len() == 1);
+            tokio::select! {
+                ended = left => panic!("the VM stops slowly: {ended:?}"),
+                () = stopping => {}
+            }
+        }
 
         let short = async {
             for at in 0..3 {
@@ -981,14 +986,23 @@ fn the_startup_pass_asks_the_hub_for_the_instances_over_the_bus() {
 
         pass().await;
         assert!(there(), "a Hub that says nothing lists nothing");
-        for (listed, stays) in [(vec![7, 9], true), (vec![9], false)] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        for (at, (listed, stays)) in [(vec![7, 9], true), (vec![9], false)]
+            .into_iter()
+            .enumerate()
+        {
+            let asks = Arc::clone(&asked);
             let answer = move |request: &[u8]| {
+                asks.fetch_add(1, Ordering::SeqCst);
                 let request: instance_inventory::Request = serde_json::from_slice(request).unwrap();
                 Ok(serde_json::to_vec(&request.complete(NODE, listed.clone())).unwrap())
             };
             mac.line.silence();
             mac.line.answer(ask::INSTANCES, answer).await;
+            assert!(there());
             pass().await;
+            // A pass that did not run would keep the VM as well.
+            assert_eq!(asked.load(Ordering::SeqCst), at + 1);
             assert_eq!(there(), stays);
         }
         assert!(ports.reservation(7).is_none());
@@ -1067,22 +1081,29 @@ fn state_goes_over_the_bus_on_each_connection_above_all_before() {
             last().is_some_and(|(over, _)| over == next)
         })
         .await;
-        let high = last().unwrap().1.seq;
-        assert!(high > state.seq);
+        assert!(last().unwrap().1.seq > state.seq);
 
-        taken.lock().unwrap().clear();
-        let told = async {
-            // A report that came before its Hub answered is lost, and the next Hub gets another.
-            while last().is_none() {
-                mac.line.replace_hub().await;
-                mac.line.answer(ask::STATE, take(&taken)).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+        // Another Hub is there before it answers, and misses the report that its arrival brings. It gets the next one.
+        let lost = || {
+            let log = mac.log.lock().unwrap();
+            let log = String::from_utf8_lossy(&log);
+            log.matches("the Hub did not confirm the node state")
+                .count()
         };
-        tokio::time::timeout(SOON, told).await.unwrap();
-        assert!(last().unwrap().1.seq > high);
-        let seqs: Vec<_> = taken.lock().unwrap().iter().map(|(_, s)| s.seq).collect();
-        assert!(seqs.is_sorted());
+        let before = lost();
+        mac.line.replace_hub().await;
+        eventually("a report that nobody takes", || lost() > before).await;
+        let told = Taken::default();
+        mac.line.answer(ask::STATE, take(&told)).await;
+        eventually("the report to the next Hub", || {
+            !told.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(own(&mac.line), next, "the Mac's connection stayed");
+        let (taken, told) = (taken.lock().unwrap(), told.lock().unwrap());
+        assert!(told.iter().all(|(over, _)| *over == next));
+        let seqs: Vec<_> = taken.iter().chain(&*told).map(|(_, s)| s.seq).collect();
+        assert!(seqs.is_sorted_by(|one, next| one < next), "{seqs:?}");
     });
 }
 

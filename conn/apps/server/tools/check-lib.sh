@@ -26,6 +26,18 @@ scratch="$(mktemp -d "${TMPDIR:-/tmp}/conn-check.XXXXXX")"
 # Cargo and rustup keep their real folders, named here before HOME changes.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+# The compiler cache's server is shared and outlives this script, so it never starts in the
+# canary's environment: once the canary's TMPDIR is gone, every later build on the machine would
+# fail there. `run` starts it before each check, as it stops by itself when idle.
+outer_env=(env -u TMPDIR HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"})
+start_compiler_cache() {
+  case "${RUSTC_WRAPPER:-}" in
+    sccache | */sccache) ;;
+    *) return 0 ;;
+  esac
+  # It fails when a server runs already.
+  "${outer_env[@]}" "$RUSTC_WRAPPER" --start-server </dev/null >/dev/null 2>&1 || true
+}
 canary="$(mktemp -d /tmp/conn-canary.XXXXXX)"
 canary_log="$canary/output.log"
 canary_watch=""
@@ -113,6 +125,7 @@ run() {
     || { [ "$group" = lint ] && [ "$check_group" = fast-lint ]; } || return 0
   printf '\n==> %s\n' "$name"
   local started=$SECONDS status elapsed
+  start_compiler_cache
   check_timeout "$limit" "$@" 2>&1 | tee -a "$canary_log"
   status=${PIPESTATUS[0]}
   node tools/canary.mjs mark "$canary" "$name"
