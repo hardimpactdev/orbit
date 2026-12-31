@@ -248,6 +248,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 - **Send:** a 28px square with 8px corners, accent fill, 14px arrow. With nothing to send the fill is at 40% (35% in light) and the arrow at 60%. While a turn runs, there is nothing to send (no text and no attachment) and no queued message is being edited, it is Stop: the destructive colour at 90%. Its icon says what it does: send, queue, steer, or update a queued message.
 - **Around the box** is the card's own surface, so messages show only above it.
 - **What is attached to it** has its 10px corners: queued messages above, and the goal below, both 20px in from its sides and 16px behind it, in the app's rows and piles; and a request that waits for an answer, as wide as the box and 8px above it.
+- **A request** (approval, question, secret): one line at the left for all of it, 16px from the card's edge, where the message's text starts too: the drawn icon, the command or the words, an answer's mark, and Cancel, Skip or Back. A 34px header (13/16 medium, muted), its content 3px in from the card's edges, then the buttons, 6px from the content and from the card's edges, 4px apart. They have the shape of the box's own: 28px high, 8px corners, 13/20 medium, 12px at the sides; Decline on the red fill, Approve, Send, Next and Save on the accent. Cancel, Skip and Back have no fill until they are hovered, then the same shape, 8px around the words. An answer's hover and chosen fill has 8px corners, 8px around it.
 
 | State | |
 | --- | --- |
