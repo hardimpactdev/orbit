@@ -18,7 +18,7 @@ use conn_source_control::{
     pull_requests::{
         link_sync,
         normalize::{array, text},
-        watch::{self, Change, Wake},
+        watch::{self, Wake},
     },
 };
 use conn_support::time::{millis_from_iso, now_ms};
@@ -134,7 +134,6 @@ fn entry(
     target: &Target,
     next: Option<Value>,
     ended: Option<Value>,
-    changes: &[Change],
 ) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -150,23 +149,6 @@ fn entry(
     map.insert("watch".into(), next.unwrap_or(Value::Null));
     if let Some(ended) = ended {
         map.insert("endedWatch".into(), ended);
-    }
-    if !changes.is_empty() {
-        if changes.iter().any(|c| matches!(c, Change::Remarks(_))) {
-            map.insert("includesRemarks".into(), json!(true));
-        }
-        map.insert(
-            "changeKinds".into(),
-            json!(changes.iter().map(Change::kind).collect::<Vec<_>>()),
-        );
-        for change in changes {
-            if let Change::ChecksFailed(checks) = change {
-                let names: Vec<_> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
-                if !names.is_empty() {
-                    map.insert("failedChecks".into(), json!(names));
-                }
-            }
-        }
     }
     map
 }
@@ -273,7 +255,7 @@ impl Watcher {
         self.held.push(Held {
             group_key: group_key.to_owned(),
             thread_id: target.thread_id().to_owned(),
-            entry: entry(target, None, None, &[]),
+            entry: entry(target, None, None),
             wake: watch::end_message(target.number(), text(&target.link, "url"), detail),
         });
     }
@@ -289,12 +271,8 @@ impl Watcher {
         next: Option<Value>,
         wake: Option<&Wake>,
     ) -> Result<(), String> {
-        self.send(command(
-            target.thread_id(),
-            entry(target, next, None, &[]),
-            wake,
-        ))
-        .await
+        self.send(command(target.thread_id(), entry(target, next, None), wake))
+            .await
     }
 
     /// One pass over every watch, or with `changed` only that pull request's (`pass`).
@@ -523,7 +501,7 @@ impl Watcher {
                 }
                 continue;
             }
-            let wake = watch::message(
+            let (wake, fields) = watch::message_with_changes(
                 target.number(),
                 text(&target.link, "url"),
                 text(&detail, "baseBranch"),
@@ -536,10 +514,12 @@ impl Watcher {
             } else {
                 (Some(report.next), None)
             };
+            let mut entry = entry(target, next, ended);
+            entry.extend(fields);
             self.held.push(Held {
                 group_key: group.key.clone(),
                 thread_id: target.thread_id().to_owned(),
-                entry: entry(target, next, ended, &report.changes),
+                entry,
                 wake,
             });
         }

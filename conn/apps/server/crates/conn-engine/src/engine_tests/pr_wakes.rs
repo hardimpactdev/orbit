@@ -487,3 +487,251 @@ async fn neither_a_late_decline_nor_an_unread_steer_requeues_a_resolved_failure(
         assert_eq!(run_statuses(&p).len(), 1);
     }
 }
+
+fn remark() -> Value {
+    json!({"kind":"remarks","outcome":"updated","summary":"new comments",
+        "text":"- Review comment\n  - Please keep this."})
+}
+
+fn failure() -> Value {
+    json!({"kind":"checks-failed","outcome":"failed","summary":"checks failed",
+        "text":"- Optional lint failed","failedChecks":["lint"]})
+}
+
+fn removal() -> Value {
+    json!({"kind":"merge-queue-removed","outcome":"failed","summary":"removed from merge queue",
+        "text":"- Removed from queue","mergeQueueRemovalId":"R1"})
+}
+
+async fn structured(engine: &SqliteEngine, id: &str, number: u64, changes: Vec<Value>) -> Value {
+    let mut command = sync(engine, id, number, json!({}), &[]).await;
+    for change in &changes {
+        match change["kind"].as_str().unwrap() {
+            "checks-failed" => command["watch"]["failedChecks"] = change["failedChecks"].clone(),
+            "checks-passed" => command["watch"]["passed"] = json!(true),
+            "merge-queue-removed" => {
+                command["watch"]["inMergeQueue"] = json!(false);
+                command["watch"]["mergeQueueRemovalId"] = change["mergeQueueRemovalId"].clone();
+            }
+            "remarks" => command["includesRemarks"] = json!(true),
+            _ => unreachable!(),
+        }
+    }
+    let header = format!("PR #{number}");
+    let wake =
+        conn_source_control_core::wake::render(number, &header, "Keep watching", false, &changes);
+    command["header"] = json!(header);
+    command["footer"] = json!("Keep watching");
+    command["wake"] = json!({"messageId":id,"text":wake.text,"notification":wake.notification()});
+    conn_source_control_core::wake::set_changes(command.as_object_mut().unwrap(), changes);
+    command
+}
+
+fn assert_remark_only(p: &Value, id: &str, number: u64) {
+    let msg = notice(p, id);
+    let note = &msg["notification"];
+    let stamp = &note["source"]["pullRequest"];
+    assert_eq!(
+        msg["text"],
+        format!("PR #{number}\n- Review comment\n  - Please keep this.\n\nKeep watching")
+    );
+    assert_eq!(note["summary"], format!("#{number}: new comments"));
+    assert_eq!(note["outcome"], "updated");
+    assert_eq!(stamp["number"], number);
+    assert_eq!(stamp["changeKinds"], json!(["remarks"]));
+    assert_eq!(stamp["changes"], json!([remark()]));
+    for key in ["section", "failedChecks", "mergeQueueRemovalId"] {
+        assert!(stamp.get(key).is_none(), "{stamp}");
+    }
+    assert!(note["source"].get("otherPullRequests").is_none());
+}
+
+#[tokio::test]
+async fn required_success_keeps_a_live_optional_failure_until_that_check_clears() {
+    let db = TempDb::new("pr-optional-failure");
+    let (engine, _) = open(&db);
+    busy(&engine).await;
+    let failed = structured(&engine, "failed", 7, vec![failure()]).await;
+    engine.sync_pull_request_watch(failed).await.unwrap();
+    send(
+        &engine,
+        "required",
+        json!({"passed":true,"passedChecks":["ci"]}),
+        &["checks-passed"],
+    )
+    .await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_for(&p, "failed")["status"], "queued");
+    assert_eq!(notice(&p, "failed")["notification"]["outcome"], "failed");
+    send(
+        &engine,
+        "lint-fixed",
+        json!({"failedChecks":["other"]}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        run_for(&projection(&engine, "t1").await, "failed")["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn reentry_push_and_later_pass_each_remove_only_the_obsolete_bullet() {
+    let pass = json!({"kind":"checks-passed","outcome":"completed","summary":"checks passed","text":"- CI passed"});
+    for (change, state, kinds) in [
+        (removal(), json!({"inMergeQueue":true}), vec![]),
+        (failure(), json!({"headSha":"new-head"}), vec![]),
+        (pass, json!({"passed":true}), vec!["checks-passed"]),
+    ] {
+        let db = TempDb::new("pr-mixed");
+        let (engine, _) = open(&db);
+        busy(&engine).await;
+        let command = structured(&engine, "mixed", 7, vec![remark(), change]).await;
+        engine.sync_pull_request_watch(command).await.unwrap();
+        let before = projection(&engine, "t1").await;
+        let note = &notice(&before, "mixed")["notification"];
+        assert_eq!(note["source"]["pullRequest"]["headSha"], "be0ded50f");
+        if kinds.is_empty() {
+            assert_eq!(note["outcome"], "failed");
+        }
+        send(&engine, "later", state, &kinds).await;
+        let p = projection(&engine, "t1").await;
+        assert_eq!(run_for(&p, "mixed")["status"], "queued");
+        assert_remark_only(&p, "mixed", 7);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_can_lose_one_bullet_and_then_a_whole_pr() {
+    let db = TempDb::new("pr-batch-changes");
+    let (engine, _) = open(&db);
+    busy(&engine).await;
+    dispatch(&engine, watch_command("watch8", 8, true)).await;
+    let mut command = structured(&engine, "both", 7, vec![removal()]).await;
+    let mut other = structured(&engine, "other", 8, vec![failure(), remark()]).await;
+    let section_of = |entry: &Value| {
+        json!({"text":entry["wake"]["text"],
+        "summary":entry["wake"]["notification"]["summary"], "outcome":entry["wake"]["notification"]["outcome"]})
+    };
+    command["wake"]["sections"] = json!([section_of(&command), section_of(&other)]);
+    other.as_object_mut().unwrap().remove("wake");
+    command["others"] = json!([other]);
+    engine.sync_pull_request_watch(command).await.unwrap();
+    let pass = sync(
+        &engine,
+        "pass",
+        8,
+        json!({"passed":true,"failedChecks":[]}),
+        &[],
+    )
+    .await;
+    engine.sync_pull_request_watch(pass).await.unwrap();
+    let p = projection(&engine, "t1").await;
+    let msg = notice(&p, "both");
+    let second = &msg["notification"]["source"]["otherPullRequests"][0];
+    assert_eq!(second["section"]["summary"], "#8: new comments");
+    assert_eq!(second["section"]["outcome"], "updated");
+    assert_eq!(second["changeKinds"], json!(["remarks"]));
+    assert!(!msg["text"].as_str().unwrap().contains("lint"));
+    send(&engine, "rejoin", json!({"inMergeQueue":true}), &[]).await;
+    assert_remark_only(&projection(&engine, "t1").await, "both", 8);
+}
+
+#[tokio::test]
+async fn restart_recovers_only_unclaimed_current_steers_as_held_follow_ups() {
+    for case in ["merged", "rejoined", "mixed"] {
+        let db = TempDb::new("pr-recover-steer");
+        let (engine, _) = open_with(
+            &db,
+            FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+        );
+        watching_goal(&engine).await;
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).run_pause =
+            Some(("provider-turn.steer", entered, resume));
+        send(&engine, "claimed", json!({}), &["remarks"]).await;
+        paused.await.unwrap();
+        let pending = match case {
+            "merged" => {
+                let mut end = sync(&engine, "pending", 7, json!({}), &[]).await;
+                end["watch"] = Value::Null;
+                end["wake"] = json!({"messageId":"pending","text":"PR merged",
+                    "notification":{"source":{"kind":"monitor"},"outcome":"completed","summary":"merged"}});
+                end
+            }
+            "mixed" => structured(&engine, "pending", 7, vec![removal(), remark()]).await,
+            _ => structured(&engine, "pending", 7, vec![removal()]).await,
+        };
+        engine.sync_pull_request_watch(pending).await.unwrap();
+        assert_eq!(
+            outbox_statuses(&db, "provider-turn.steer"),
+            ["running", "pending"]
+        );
+        if case == "merged" {
+            // The thread has no unfinished run. Duplicate delivery rows still owe one follow-up.
+            engine
+                .inner()
+                .end_run_for_test("t1", "run:t1:1", "completed")
+                .await;
+            engine.inner().write(|tx| {
+                tx.sql().execute("INSERT INTO effect_outbox (thread_id,lane,effect_type,payload,status,created_at,updated_at)
+                    SELECT thread_id,lane,effect_type,payload,status,created_at,updated_at FROM effect_outbox
+                    WHERE effect_type='provider-turn.steer' AND status='pending'",[]).map_err(crate::store::err)?;
+                Ok(())
+            }).await.unwrap();
+        } else {
+            // Simulate a store whose last sweep saved only the new watch state.
+            engine
+                .inner()
+                .write(|tx| {
+                    let mut thread = tx.thread("t1")?.unwrap();
+                    thread["pullRequests"][0]["watch"]["inMergeQueue"] = json!(true);
+                    tx.append(crate::store::Draft::new(
+                        "t1",
+                        "thread.pull-request-synced",
+                        thread,
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        drop(engine);
+        let engine = open_held(&db);
+        let _ = release.send(());
+        let p = projection(&engine, "t1").await;
+        let runs = p["runs"].as_array().unwrap();
+        assert!(!runs.iter().any(|r| r["userMessageId"] == "claimed"));
+        let recovered: Vec<_> = runs
+            .iter()
+            .filter(|r| r["userMessageId"] == "pending")
+            .collect();
+        if case == "rejoined" {
+            assert!(recovered.is_empty(), "{runs:?}");
+            continue;
+        }
+        assert_eq!(recovered.len(), 1, "{runs:?}");
+        let run = recovered[0];
+        assert_eq!(run["status"], "queued");
+        assert_eq!(run["queueHeld"], true);
+        assert_eq!(run["steerFollowUpOfRunId"], "run:t1:1");
+        assert!(run["startedAt"].is_null());
+        if case == "mixed" {
+            assert_remark_only(&p, "pending", 7);
+            assert_eq!(
+                item_of(&p, "turn-item:pending")["summary"],
+                "#7: new comments"
+            );
+        } else {
+            let msg = notice(&p, "pending");
+            assert_eq!(msg["text"], "PR merged");
+            assert_eq!(
+                msg["notification"]["source"]["pullRequest"]["watchTerminal"],
+                true
+            );
+            assert_eq!(runs.len(), 2);
+        }
+    }
+}

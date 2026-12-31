@@ -514,6 +514,11 @@ impl SqliteEngine {
         // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
         // cancelled when it was process-bound and runs again when it is replay-safe. An inert
         // copy cancels everything.
+        let pending_steers = if config.recover_runs {
+            crate::restart::pending_watch_steers(store.raw())?
+        } else {
+            vec![]
+        };
         store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
         let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
@@ -583,12 +588,22 @@ impl SqliteEngine {
         // replayed effect runs, so a replayed capture cannot start one. A buffered provider
         // notification is cancelled instead: its output went with the old process.
         let mut held = std::collections::HashSet::new();
-        for (thread_id, _) in &unfinished {
+        for thread_id in unfinished
+            .iter()
+            .map(|(id, _)| id)
+            .chain(pending_steers.iter().map(|steer| &steer.thread_id))
+        {
             if held.insert(thread_id.as_str()) {
                 commands::cancel_buffered_notifications(&mut tx, thread_id)?;
                 crate::pull_requests::reconcile_wakes(&mut tx, thread_id, None)?;
-                commands::hold_queue(&mut tx, thread_id)?;
             }
+        }
+        effects.extend(crate::restart::recover_watch_steers(
+            &mut tx,
+            &pending_steers,
+        )?);
+        for thread_id in held {
+            commands::hold_queue(&mut tx, thread_id)?;
         }
         // The background tasks on a roster ended with the process: every roster is cleared,
         // and the agent hears which tasks the stopped process left unfinished.

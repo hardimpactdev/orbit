@@ -342,28 +342,45 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
             let mut stamp = crate::pull_requests::entry_key(entry);
             if let Some(map) = stamp.as_object_mut() {
                 map.insert("watchStartedAt".into(), entry["startedAt"].clone());
-                for field in ["changeKinds", "failedChecks"] {
-                    if entry[field]
-                        .as_array()
-                        .is_some_and(|items| !items.is_empty())
-                    {
-                        map.insert(field.into(), entry[field].clone());
-                    }
-                }
-                let has_change = |kind: &str| {
-                    entry["changeKinds"]
-                        .as_array()
-                        .is_some_and(|kinds| kinds.iter().any(|k| k == kind))
-                };
-                if has_change("merge-queue-removed")
-                    && let Some(id) = entry["watch"]["mergeQueueRemovalId"].as_str()
+                let head = if let Some(changes) = entry["changes"]
+                    .as_array()
+                    .filter(|items| !items.is_empty())
                 {
-                    map.insert("mergeQueueRemovalId".into(), json!(id));
-                }
-                let head = if entry["includesRemarks"] == true || has_change("remarks") {
-                    Value::Null
+                    for field in ["header", "footer", "exhausted"] {
+                        if let Some(value) = entry.get(field) {
+                            map.insert(field.into(), value.clone());
+                        }
+                    }
+                    conn_source_control_core::wake::set_changes(map, changes.clone());
+                    // A mixed notice needs its original head even when remarks outlive it.
+                    entry["watch"]
+                        .get("headSha")
+                        .unwrap_or(&entry["endedWatch"]["headSha"])
+                        .clone()
                 } else {
-                    entry["watch"]["headSha"].clone()
+                    for field in ["changeKinds", "failedChecks"] {
+                        if entry[field]
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty())
+                        {
+                            map.insert(field.into(), entry[field].clone());
+                        }
+                    }
+                    let has_change = |kind: &str| {
+                        entry["changeKinds"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|k| k == kind))
+                    };
+                    if has_change("merge-queue-removed")
+                        && let Some(id) = entry["watch"]["mergeQueueRemovalId"].as_str()
+                    {
+                        map.insert("mergeQueueRemovalId".into(), json!(id));
+                    }
+                    if entry["includesRemarks"] == true || has_change("remarks") {
+                        Value::Null
+                    } else {
+                        entry["watch"]["headSha"].clone()
+                    }
                 };
                 map.insert("headSha".into(), head);
                 let notice = if entries.len() == 1 {

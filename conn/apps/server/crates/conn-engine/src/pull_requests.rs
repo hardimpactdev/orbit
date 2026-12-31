@@ -10,6 +10,7 @@ use conn_source_control_core::registry::thread_keys::{
     normalize_thread_pull_request_key,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::store::{Draft, StoreResult, Tx, err};
 
@@ -573,8 +574,7 @@ fn obsolete(kind: &Value, stamp: &Value, watch: &Value) -> bool {
         }
         Some("checks-failed") => {
             let names = array(&stamp["failedChecks"]);
-            passed
-                || failed.is_empty()
+            failed.is_empty()
                 || (!names.is_empty()
                     && names.iter().all(Value::is_string)
                     && !names.iter().any(|name| failed.contains(name)))
@@ -586,6 +586,7 @@ fn obsolete(kind: &Value, stamp: &Value, watch: &Value) -> bool {
                 || watch["checksPending"] == true
                 || !failed.is_empty()
                 || !array(&watch["passedChecks"]).is_empty()
+                || !array(&watch["awaitingApproval"]).is_empty()
         }
         Some("conflicting") => watch["conflicting"] != true,
         Some("needs-rebase") => watch["rebaseRequired"] != true,
@@ -594,26 +595,32 @@ fn obsolete(kind: &Value, stamp: &Value, watch: &Value) -> bool {
     }
 }
 
-fn stale_stamp(thread: &Value, messages: &[Value], message: &Value, stamp: &Value) -> bool {
+/// None retires a PR, a borrowed stamp keeps it, and an owned stamp replaces
+/// its section with only the changes still owed to this watch.
+fn current_stamp<'a>(
+    thread: &Value,
+    messages: &[Value],
+    message: &Value,
+    stamp: &'a Value,
+) -> Option<Cow<'a, Value>> {
+    let keep = Some(Cow::Borrowed(stamp));
     let key = key_of(stamp);
     let links = links_of(thread);
-    let Some(link) = visible_match(&links, &key) else {
-        return true;
-    };
+    let link = visible_match(&links, &key)?;
     let started = &stamp["watchStartedAt"];
     let watch = link.get("watch").filter(|w| w.is_object());
     if stamp["watchEnded"] == true {
         // The final notice outlives its watch, but a replacement watch supersedes it.
         let latest = watch.or_else(|| link.get("endedWatch").filter(|w| w.is_object()));
-        return latest.map(|w| &w["startedAt"]) != Some(started);
+        return keep.filter(|_| latest.map(|w| &w["startedAt"]) == Some(started));
     }
     if snapshot_ends_watch(&link["snapshot"], started.as_str().unwrap_or_default()) {
-        return true;
+        return None;
     }
     let same_watch = |other: &Value| &other["watchStartedAt"] == started && key_of(other) == key;
     let Some(watch) = watch else {
         if &link["endedWatch"]["startedAt"] != started {
-            return true;
+            return None;
         }
         // Exhaustion and read failures still owe earlier updates. A merge or close
         // supersedes them even when the link sweep has not seen the new snapshot.
@@ -624,25 +631,20 @@ fn stale_stamp(thread: &Value, messages: &[Value], message: &Value, stamp: &Valu
         {
             if ending["watchEnded"] == true && same_watch(ending) {
                 if ending["watchTerminal"] == true {
-                    return true;
+                    return None;
                 }
                 ended_with_notice = true;
             }
         }
-        return !ended_with_notice;
+        return keep.filter(|_| ended_with_notice);
     };
-    let kinds = array(&stamp["changeKinds"]);
-    if &watch["startedAt"] != started
-        || (!stamp["headSha"].is_null()
-            && watch["headSha"] != stamp["headSha"]
-            && !kinds.iter().any(|kind| kind == "remarks"))
-    {
-        return true;
+    if &watch["startedAt"] != started {
+        return None;
     }
     // Messages are ordered by first insertion, preserved through steer follow-ups.
     // Required checks and later optional checks can both report success on one head.
-    if matches!(kinds, [kind] if kind == "checks-passed")
-        && messages
+    let newer_pass = || {
+        messages
             .iter()
             .skip_while(|m| m["id"] != message["id"])
             .skip(1)
@@ -651,12 +653,51 @@ fn stale_stamp(thread: &Value, messages: &[Value], message: &Value, stamp: &Valu
                 same_watch(later)
                     && array(&later["changeKinds"])
                         .iter()
-                        .any(|kind| kind == "checks-passed")
+                        .any(|k| k == "checks-passed")
             })
-    {
-        return true;
+    };
+    let moved = watch["headSha"] != stamp["headSha"];
+    let changes = array(&stamp["changes"]);
+    if changes.is_empty() {
+        // Earlier notices have only a complete section. Keep it intact if still relevant.
+        let kinds = array(&stamp["changeKinds"]);
+        if (moved && !stamp["headSha"].is_null() && !kinds.iter().any(|k| k == "remarks"))
+            || (matches!(kinds, [kind] if kind == "checks-passed") && newer_pass())
+            || (!kinds.is_empty() && kinds.iter().all(|kind| obsolete(kind, stamp, watch)))
+        {
+            return None;
+        }
+        return keep;
     }
-    !kinds.is_empty() && kinds.iter().all(|kind| obsolete(kind, stamp, watch))
+    let current: Vec<_> = changes
+        .iter()
+        .filter(|item| {
+            let kind = &item["kind"];
+            kind == "remarks"
+                || (!moved
+                    && !obsolete(kind, item, watch)
+                    && !(kind == "checks-passed" && newer_pass()))
+        })
+        .cloned()
+        .collect();
+    if current.is_empty() {
+        return None;
+    }
+    if current.len() == changes.len() {
+        return keep;
+    }
+    let section = conn_source_control_core::wake::render(
+        number(stamp),
+        text(stamp, "header"),
+        text(stamp, "footer"),
+        stamp["exhausted"] == true,
+        &current,
+    );
+    let mut updated = stamp.clone();
+    updated["section"] =
+        json!({"text": section.text, "outcome": section.outcome,"summary": section.summary});
+    conn_source_control_core::wake::set_changes(updated.as_object_mut()?, current);
+    Some(Cow::Owned(updated))
 }
 
 /// Whether a message carries a pull request watch stamp.
@@ -664,29 +705,30 @@ pub(crate) fn is_watch_wake(message: &Value) -> bool {
     monitor_stamps(&message["notification"]).next().is_some()
 }
 
-/// `isStalePullRequestWatchWake`: every pull request a queued wake speaks for has moved on.
 pub(crate) fn stale_wake(thread: &Value, messages: &[Value], message: &Value) -> bool {
-    let mut stamps = monitor_stamps(&message["notification"]).peekable();
-    stamps.peek().is_some() && stamps.all(|s| stale_stamp(thread, messages, message, s))
+    current_wake(thread, messages, message).is_none()
 }
 
-/// `currentPullRequestWatchWake`: a queued wake for several pull requests, rebuilt from the
-/// ones still current, or `None` when it needs no change.
-pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) -> Option<Value> {
+/// Filter both the batch and each section. Unchanged messages need no write.
+fn current_wake<'a>(
+    thread: &Value,
+    messages: &[Value],
+    message: &'a Value,
+) -> Option<Cow<'a, Value>> {
     use conn_source_control_core::wake::{Wake, combine};
-    let stamps: Vec<_> = monitor_stamps(&message["notification"]).collect();
-    if stamps.len() < 2 {
-        return None;
+    let mut current = Vec::new();
+    let mut changed = false;
+    for stamp in monitor_stamps(&message["notification"]) {
+        let retained = current_stamp(thread, messages, message, stamp);
+        changed |= !matches!(retained, Some(Cow::Borrowed(_)));
+        if let Some(stamp) = retained {
+            current.push(stamp);
+        }
     }
-    let current: Vec<&Value> = stamps
-        .iter()
-        .copied()
-        .filter(|s| !stale_stamp(thread, messages, message, s))
-        .collect();
+    if !changed {
+        return Some(Cow::Borrowed(message));
+    }
     let (first, rest) = current.split_first()?;
-    if rest.len() == stamps.len() - 1 {
-        return None;
-    }
     let sections: Vec<Wake> = current
         .iter()
         .filter_map(|stamp| {
@@ -703,11 +745,11 @@ pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) 
         })
         .collect();
     if sections.len() != current.len() {
-        return None;
+        return Some(Cow::Borrowed(message));
     }
     let wake = combine(&sections)?;
     let mut source = json!({"kind": "monitor"});
-    let mut primary = (*first).clone();
+    let mut primary = first.as_ref().clone();
     if rest.is_empty()
         && let Some(map) = primary.as_object_mut()
     {
@@ -721,7 +763,7 @@ pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) 
     updated["text"] = json!(wake.text);
     updated["notification"] =
         json!({"source": source, "outcome": wake.outcome, "summary": wake.summary});
-    Some(updated)
+    Some(Cow::Owned(updated))
 }
 
 /// Keep the stored message and any existing steer notice in step when a batch shrinks.
@@ -732,11 +774,10 @@ fn refresh_wake(
     messages: &[Value],
     message: Value,
 ) -> StoreResult<Option<Value>> {
-    if stale_wake(thread, messages, &message) {
-        return Ok(None);
-    }
-    let Some(mut current) = current_wake(thread, messages, &message) else {
-        return Ok(Some(message));
+    let mut current = match current_wake(thread, messages, &message) {
+        None => return Ok(None),
+        Some(Cow::Borrowed(_)) => return Ok(Some(message)),
+        Some(Cow::Owned(current)) => current,
     };
     current["updatedAt"] = json!(tx.now());
     let draft = |kind, body| {
@@ -900,6 +941,7 @@ mod tests {
             json!({"checksPending":true}),
             json!({"failedChecks":["ci"]}),
             json!({"passedChecks":["ci"]}),
+            json!({"awaitingApproval":["ci"]}),
         ] {
             assert!(stale(json!(["no-checks"]), state));
         }

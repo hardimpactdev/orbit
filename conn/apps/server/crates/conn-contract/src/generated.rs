@@ -3881,6 +3881,19 @@ pub struct OrchestrationV2NotificationSourceMonitorPullRequestSection {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2NotificationSourceMonitorPullRequestChange {
+    pub kind: String,
+    pub text: String,
+    pub summary: String,
+    pub outcome: OrchestrationV2NotificationSourceMonitorPullRequestSectionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_removal_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2NotificationSourceMonitorPullRequest {
     pub host: String,
     pub repository: String,
@@ -3891,6 +3904,14 @@ pub struct OrchestrationV2NotificationSourceMonitorPullRequest {
     pub watch_ended: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_terminal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<OrchestrationV2NotificationSourceMonitorPullRequestChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_kinds: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

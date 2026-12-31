@@ -2360,6 +2360,22 @@ async fn a_watched_pull_request_wakes_its_thread_when_its_checks_or_comments_cha
     assert_eq!(woke["watch"]["failedChecks"], json!(["ci"]));
     assert_eq!(woke["changeKinds"], json!(["checks-failed", "remarks"]));
     assert_eq!(woke["failedChecks"], json!(["ci"]));
+    let changes = &woke["changes"];
+    assert_eq!(changes[0]["kind"], "checks-failed");
+    assert_eq!(changes[0]["outcome"], "failed");
+    assert_eq!(changes[0]["failedChecks"], json!(["ci"]));
+    assert_eq!(changes[1]["kind"], "remarks");
+    assert_eq!(changes[1]["outcome"], "updated");
+    assert_eq!(
+        wake["text"],
+        format!(
+            "{}\n{}\n{}\n\n{}",
+            text(&woke, "header"),
+            text(&changes[0], "text"),
+            text(&changes[1], "text"),
+            text(&woke, "footer")
+        )
+    );
 
     // A pass with nothing new sends nothing.
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([thread(&woke["watch"])]);
