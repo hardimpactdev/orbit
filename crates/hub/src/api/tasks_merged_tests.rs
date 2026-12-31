@@ -1437,21 +1437,22 @@ async fn a_merge_without_its_time_is_deployed_and_measures_nothing(app: Applicat
         .await
         .unwrap();
     let instance = production(project).await;
-    let given: [(&str, fn() -> Option<Value>, u64, u64); 3] = [
-        ("1", || Some(Value::Null), 1, 0),
-        ("2", || None, 2, 0),
-        // With its time, after the deploys before it, a merge counts.
-        ("3", || Some(json!(Utc::now())), 3, 1),
-    ];
-    for (digit, merged_at, deploys, merges) in given {
+    // With its time, after the deploys before it, a merge counts.
+    for (digit, given, deploys, merges) in [
+        ("1", "null", 1, 0),
+        ("2", "missing", 2, 0),
+        ("3", "time", 3, 1),
+    ] {
         let commit = digit.repeat(40);
         let (task, _) = published(project, "waiting_for_review", RECORDED).await;
         let mut pull = json!({
             "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
             "merged": true, "merge_commit_sha": commit,
         });
-        if let Some(merged_at) = merged_at() {
-            pull["merged_at"] = merged_at;
+        match given {
+            "null" => pull["merged_at"] = Value::Null,
+            "time" => pull["merged_at"] = json!(Utc::now()),
+            _ => assert!(pull.get("merged_at").is_none()),
         }
         deliver_merge(&s, pull).await;
         let shown = completed(&s, task).await;
@@ -1462,6 +1463,6 @@ async fn a_merge_without_its_time_is_deployed_and_measures_nothing(app: Applicat
         let shown = show(&s, &json!(task)).await;
         assert_eq!(shown["deploy_outcome"], "verified", "{shown}");
         assert_eq!(shown["deploy_release_id"], format!("deployment:{release}"));
-        assert_eq!(counted(project).await, (merges, [deploys, 0]), "{digit}");
+        assert_eq!(counted(project).await, (merges, [deploys, 0]), "{given}");
     }
 }
