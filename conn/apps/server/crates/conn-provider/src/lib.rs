@@ -1102,6 +1102,15 @@ pub enum ProviderEvent {
         turn_item: TurnItem,
         source: mcp_apps::Source,
     },
+    /// Something said in a voice call outside every turn: its message and its turn item, both
+    /// without a run. The ids name the native thread, call and item, so a repeat has the same
+    /// ones and is stored once.
+    #[serde(rename = "speech")]
+    Speech {
+        /// Boxed: the two together would be the largest payload, and this event is rare.
+        message: Box<ConversationMessage>,
+        turn_item: TurnItem,
+    },
     /// Not persisted; goes only to clients that show the row.
     #[serde(rename = "command_output.delta")]
     CommandOutputDelta {

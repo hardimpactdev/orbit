@@ -23,7 +23,7 @@ use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 #[derive(Default)]
 struct Mac {
     state: Mutex<State>,
-    /// Ends the input sockets admitted so far, also one that is still opening.
+    /// Ends the input sockets served so far, also one that is still being accepted.
     dropped: tokio::sync::watch::Sender<()>,
 }
 
@@ -183,7 +183,7 @@ impl Mac {
         if length == 0 {
             return;
         }
-        // Before the socket counts as served, so a drop right after that is not missed.
+        // Before the connection counts as served, so a drop after that reaches it.
         let dropped = self.dropped.subscribe();
         let target = match self.admit(&head) {
             Ok(target) => target,
@@ -600,7 +600,7 @@ async fn devices_a_denied_android_stream_keeps_its_reason() {
         if !connected_first {
             mac.state.lock().unwrap().denies = denied;
         }
-        // Reconnecting takes a second or more: the wait for a picture must not end the stream before the refusal.
+        // However slow the machine, the wait for a picture must not end the stream before the refusal.
         let (_handle, receivers) = start_stream_session_within(
             source,
             key(DevicePlatform::Android),

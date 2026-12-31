@@ -96,6 +96,8 @@ pub enum SessionMsg {
     /// Marks of awaited background commands changed: publish the roster in order with the
     /// frames ([`crate::mapper::Mapper::publish_background`]).
     PublishBackground,
+    /// Answered once the session has sent what came before it.
+    Drained(oneshot::Sender<()>),
     /// The answer to a child thread's metadata read (`Value::Null` when none came).
     ChildMetadata {
         thread: String,
@@ -847,7 +849,9 @@ impl AppServer {
                 return;
             }
             Inbound::Notification { method, params } => {
-                if method.starts_with("thread/realtime/") {
+                // What was said goes to the thread's session like its other items, also after the
+                // call's stop: Codex completes the last segments only then.
+                if method.starts_with("thread/realtime/") && !realtime::is_speech(method, params) {
                     realtime::on_notification(self, method, params);
                     return;
                 }
@@ -973,7 +977,7 @@ impl AppServer {
         }
     }
 
-    fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
+    pub(crate) fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
         let mut state = self.lock();
         let relay = state
             .relays

@@ -854,6 +854,7 @@ name = "conn-provider-codex"
 version = "0.7.7"
 dependencies = [
  "conn-contract",
+ "conn-engine",
  "conn-provider",
  "conn-provider-support",
  "conn-support",

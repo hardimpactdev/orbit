@@ -78,7 +78,7 @@ fn delivery(
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
     let Some(active) = active else {
-        if tx.in_voice_call(&c.thread_id) {
+        if tx.voice_call_withholds(&c.thread_id) {
             let first = c.steer_follow_up_of_run_id.is_some();
             return Ok((Delivery::Queue { first }, None));
         }
@@ -462,7 +462,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .entities(&c.thread_id, "runs")?
             .iter()
             .any(|run| run["status"] == "queued" || is_active(run))
-            || tx.in_voice_call(&c.thread_id)
+            || tx.voice_call_withholds(&c.thread_id)
             || tx
                 .entities(&c.thread_id, "subagents")?
                 .iter()
@@ -677,7 +677,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         || (queued
             && !wake_skips_hold
             // Without the call it would have started past the held ones.
-            && !tx.in_voice_call(&c.thread_id)
+            && !tx.voice_call_withholds(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?
                 .iter()
                 .any(|r| r["queueHeld"] == true));
