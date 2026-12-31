@@ -23,7 +23,7 @@ async fn set(sql: &'static str, task: i64) {
 }
 
 /// A manual task on its awake Linux copy of a Project that serves no web, with its first turn queued.
-async fn manual() -> i64 {
+pub(super) async fn manual() -> i64 {
     let id = task_with_instance().await.id;
     set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", id).await;
     assert!(prepare_start(id).await.unwrap());
@@ -855,6 +855,193 @@ async fn a_gate_parks_when_asked_or_after_ten_idle_minutes_and_a_wake_starts_the
     assert_eq!(count(&fake, "task_turn"), 1);
     woken(&fake).await;
     assert_eq!(count(&fake, "task_turn"), 2);
+}
+
+async fn read_with_hub(host: &Fake, task: i64) -> Value {
+    tasks::read(
+        tasks::Reader {
+            host,
+            caller: &operator(),
+        },
+        task,
+    )
+    .await
+    .unwrap()
+}
+
+async fn deferred_gate(fake: &Arc<Fake>, task: i64, code: &str) {
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    Box::pin(feedback_round(&fake.host(), &row)).await;
+    wake::settled_claims().await;
+    let shown = read_with_hub(fake, task).await;
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert_eq!(shown["hub"]["instance_state"], "waking");
+    assert_eq!(shown["wake_waiting"]["code"], code);
+    assert!(!park::consider(&fake.host(), task).await.unwrap());
+    assert!(tasks_store::wake_requested(task).await.unwrap());
+}
+
+async fn park_deferred_gate(fake: &Arc<Fake>, task: i64) {
+    let host = fake.host();
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(gate::check_park(&*host, &row).await.unwrap(), INSTANCE);
+    let response = lifecycle::park(Arc::clone(&host), task, None)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let (id, _, _) = fake
+        .operation_inputs()
+        .into_iter()
+        .find(|(_, kind, _)| kind == "tasks.park")
+        .unwrap();
+    let op = fake.settle(id).await.unwrap();
+    assert_eq!(op.status, OperationStatus::Succeeded, "{op:?}");
+    assert_eq!(
+        fake.outputs.lock().unwrap()[&id],
+        json!({"task_id": task, "instance_id": INSTANCE})
+    );
+    assert_eq!(count(fake, "instance_sleep_frozen"), 0);
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    let shown = read_with_hub(fake, task).await;
+    assert_eq!(shown["wake_waiting"], Value::Null);
+    assert_eq!(shown["hub"]["instance_state"], "asleep");
+    assert_eq!(shown["manual_gate"], "post_publish_attention");
+    assert_eq!(kinds(task).await, [("manual_park".into(), None)]);
+    assert_eq!(wake::reserved_nodes().await.unwrap(), Vec::<String>::new());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.instance_asleep"
+    );
+    // A follow-up looking at the same gate must not request the wake again.
+    dispatch_with_host(&host, task).await.unwrap();
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_releases_linux_capacity_until_the_repair_step(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    deferred_wakes::slots(&fake, 1, 1);
+    deferred_gate(&fake, task, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED).await;
+    assert_eq!(wake::reserved_nodes().await.unwrap(), ["dev"]);
+    park_deferred_gate(&fake, task).await;
+
+    deferred_wakes::slots(&fake, 1, 0);
+    step(&fake, task, json!({"action": "implement"}))
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(count(&fake, "instance_wake"), 1);
+    assert_eq!(count(&fake, "task_turn"), 1);
+    assert!(fake.prompts.lock().unwrap()[0].contains("Handle an empty cart."));
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_resumes_the_owners_queued_start(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    let sibling = deferred_wakes::another().await;
+    owned_by_a_thread(task).await;
+    owned_by_a_thread(sibling).await;
+    set(
+        "INSERT INTO instances (id, project_id, name) VALUES (?1, 1, 'other')",
+        deferred_wakes::OTHER,
+    )
+    .await;
+    deferred_gate(&fake, task, crate::owner::BUSY).await;
+    let mut body = objectives("Tests pass.", "cargo test");
+    body["project_id"] = json!(1);
+    body["title"] = json!("Next");
+    body["status"] = json!("todo");
+    body["owner"] = json!({"environment_id": "env-1", "thread_id": "a"});
+    let todo = tasks::create(None, &body).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    lifecycle::starts_settled().await;
+    assert_eq!(
+        tasks::show(todo).await.unwrap()["start_waiting"]["code"],
+        crate::owner::BUSY
+    );
+    // The sibling has parked. Only the outstanding gate wake now holds the owner's slot.
+    set(
+        "UPDATE instances SET power = 'asleep' WHERE id = ?1",
+        deferred_wakes::OTHER,
+    )
+    .await;
+    let next = tasks::find(todo).await.unwrap();
+    assert_eq!(
+        crate::owner::holder(&next, crate::owner::Asks::Start)
+            .await
+            .unwrap(),
+        Some(task)
+    );
+    park_deferred_gate(&fake, task).await;
+    lifecycle::starts_settled().await;
+    for (id, _, _) in fake.operation_inputs() {
+        fake.settle(id).await;
+    }
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(
+        tasks::show(todo).await.unwrap()["start_waiting"]["code"],
+        crate::owner::BUSY
+    );
+}
+
+#[laravel::test(app = app)]
+async fn parking_a_deferred_gate_sleeps_an_instance_that_woke_elsewhere(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    deferred_wakes::slots(&fake, 1, 1);
+    deferred_gate(&fake, task, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED).await;
+    *fake.power.lock().unwrap() = "awake";
+    assert_eq!(park::asked(&fake.host(), task).await.unwrap(), INSTANCE);
+    assert_eq!(count(&fake, "instance_sleep_frozen"), 1);
+    assert_eq!(fake.power(), "asleep");
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn parking_refuses_a_running_wake_a_teardown_and_a_wake_outside_a_gate(_app: Application) {
+    let task = manual().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let row = tasks::find(task).await.unwrap();
+    published(&row).await;
+    tasks_store::request_wake(task, Utc::now()).await.unwrap();
+    assert!(
+        gate::parks(&*host, task, gate::ParkReason::Asked)
+            .await
+            .unwrap()
+    );
+    assert!(!gate::paused(task).await.unwrap());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
+
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&hold));
+    feedback_round(&host, &row).await;
+    wake::settled_claims().await;
+    assert!(gate::paused(task).await.unwrap());
+    assert!(wake::running(&*host, task).await.unwrap().is_some());
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
+    hold.notify_one();
+    woken(&fake).await;
+    assert!(
+        tasks_store::request_safety_wake(task, "cancel", Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        gate::check_park(&*host, &row).await.unwrap_err().code,
+        "tasks.step_in_flight"
+    );
 }
 
 /// Red CI, requested changes and a conflict on the published pull request wake the task instance and pause.

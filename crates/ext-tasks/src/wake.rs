@@ -699,6 +699,28 @@ async fn owner_holder(task: i64) -> HostResult<Option<i64>> {
     crate::owner::holder(&tasks::find(task).await?, crate::owner::Asks::Wake).await
 }
 
+/// The caller holds the task lock and verified the gate. Exclude wake admission until the cancellation commits.
+pub(crate) async fn cancel_gate_wake(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
+    let _start = host.lock(SLUG, &start_key(task)).await?;
+    if running(&**host, task).await?.is_some() || store::teardown(task).await?.is_some() {
+        return Err(crate::park::busy());
+    }
+    if !store::wake_requested(task).await? {
+        return Ok(false);
+    }
+    tasks::transaction(async {
+        retire(host, task).await?;
+        crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
+        if flagged(&tasks::find(task).await?) {
+            store::clear(task, Utc::now()).await?;
+        }
+        workflow::gate::clear_wake(task).await?;
+        workflow::changed(task).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Serialize with wake admission so a queued request cannot claim a slot between the check and removal.
 /// The task lock already excludes explicit wakes. Leave a running wake or pending cancel to its owner.
 pub(crate) async fn finish_parked(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
