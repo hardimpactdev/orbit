@@ -49,6 +49,9 @@ pub(super) const ACTION_RADIUS_PX: f32 = conn_ui::chrome::BAR_BUTTON_RADIUS_PX;
 /// From the buttons to the body and to the card's edges, and from one to the next.
 const ACTION_ROOM_PX: f32 = 6.0;
 const ACTION_GAP_PX: f32 = 4.0;
+/// At the sides of a filled button's words, and an icon beside them.
+const BUTTON_PAD_PX: f32 = 12.0;
+const ACTION_ICON_PX: f32 = 12.0;
 /// From the words of a button without a fill, and from an answer, to the edge of its hover fill.
 pub(super) const HOVER_PAD_PX: f32 = 8.0;
 /// How far each card behind the current one shows above it.
@@ -67,10 +70,23 @@ const STACK_GAP_PX: f32 = 8.0;
 /// cards behind it and the space under it.
 const PANEL_CHROME_PX: f32 = PANEL_FRAME_PX + LAYER_STEP_PX * MAX_BACK_LAYERS as f32 + STACK_GAP_PX;
 
-/// The least height of the stack for `total` waiting requests, with the space under it.
-pub(super) fn min_height_px(total: usize) -> f32 {
-    LAYER_STEP_PX * back_layers(total) as f32 + PANEL_FRAME_PX + LEAST_BODY_PX + STACK_GAP_PX
+/// The least height of the stack for `total` waiting requests, whose current one has its buttons on
+/// `lines` lines, with the space under it.
+pub(super) fn min_height_px(total: usize, lines: usize) -> f32 {
+    LAYER_STEP_PX * back_layers(total) as f32
+        + PANEL_FRAME_PX
+        + more_lines_px(lines)
+        + LEAST_BODY_PX
+        + STACK_GAP_PX
 }
+
+/// What the buttons take beyond their first line.
+fn more_lines_px(lines: usize) -> f32 {
+    lines.saturating_sub(1) as f32 * (ACTION_HEIGHT_PX + ACTION_GAP_PX)
+}
+
+/// A button's words, and whether an icon stands beside them.
+type ActionWords = (String, bool);
 
 /// One request in the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,14 +157,16 @@ const COMPOSER_ALLOWANCE_PX: f32 = 240.0;
 const MIN_BODY_PX: f32 = 80.0;
 
 /// How tall a panel's scrolling body may grow: the panel stays within 65% of the window, and in
-/// a compact window it leaves room for the composer, so the header stays on screen.
-pub(super) fn request_body_max(window: &Window) -> f32 {
-    body_max_for(f32::from(window.viewport_size().height))
+/// a compact window it leaves room for the composer, so the header stays on screen. A second line of
+/// buttons comes off the body.
+pub(super) fn request_body_max(window: &Window, lines: usize) -> f32 {
+    body_max_for(f32::from(window.viewport_size().height), lines)
 }
 
-fn body_max_for(viewport_height: f32) -> f32 {
-    let share = viewport_height * 0.65 - PANEL_CHROME_PX;
-    let free = viewport_height - COMPOSER_ALLOWANCE_PX - PANEL_CHROME_PX;
+fn body_max_for(viewport_height: f32, lines: usize) -> f32 {
+    let chrome = PANEL_CHROME_PX + more_lines_px(lines);
+    let share = viewport_height * 0.65 - chrome;
+    let free = viewport_height - COMPOSER_ALLOWANCE_PX - chrome;
     share.min(free).clamp(MIN_BODY_PX, 520.0)
 }
 
@@ -390,32 +408,96 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let current = self.request_stack.first()?.clone();
         let total = self.request_stack.len();
-        let body_max = request_body_max(window);
+        let lines = self.request_lines(cx);
+        let body_max = request_body_max(window, lines);
         let panel = match &current {
-            RequestKey::Approval(entry_id) => {
-                let card = self
-                    .own_approvals
-                    .iter()
-                    .find(|card| card.entry_id.as_deref() == Some(entry_id.as_str()))?
-                    .clone();
-                self.render_approval_panel(&card, body_max, cx)
-            }
-            RequestKey::Child(request_id) => {
-                let card = self
-                    .child_approvals
-                    .iter()
-                    .find(|card| card.request_id == *request_id)?
-                    .clone();
+            RequestKey::Approval(_) | RequestKey::Child(_) => {
+                let card = self.approval_card(&current)?.clone();
                 self.render_approval_panel(&card, body_max, cx)
             }
             RequestKey::Question(_) => self.render_question_panel(window, body_max, cx)?,
             RequestKey::Secret(entry_id) => self.render_secret_panel(entry_id, body_max, cx)?,
         };
-        Some(self.request_deck(panel, total))
+        Some(self.request_deck(panel, total, lines))
+    }
+
+    /// The approval `key` stands for, of the open thread or of a child.
+    fn approval_card(&self, key: &RequestKey) -> Option<&ChildApprovalCard> {
+        match key {
+            RequestKey::Approval(entry_id) => self
+                .own_approvals
+                .iter()
+                .find(|card| card.entry_id.as_deref() == Some(entry_id.as_str())),
+            RequestKey::Child(request_id) => self
+                .child_approvals
+                .iter()
+                .find(|card| card.request_id == *request_id),
+            RequestKey::Question(_) | RequestKey::Secret(_) => None,
+        }
+    }
+
+    /// How many lines the current request's buttons take at the thread's width: two where those of
+    /// words and the filled ones do not fit side by side ([`Self::request_actions`] wraps them), else
+    /// one. It is known before the frame is laid out, as the least height of the thread is.
+    pub(super) fn request_lines(&self, cx: &gpui_kit::App) -> usize {
+        let Some(current) = self.request_stack.first() else {
+            return 1;
+        };
+        let (left, right): (Vec<ActionWords>, Vec<ActionWords>) = match current {
+            RequestKey::Approval(_) | RequestKey::Child(_) => {
+                let Some(card) = self.approval_card(current) else {
+                    return 1;
+                };
+                let more = (!card.more().is_empty()).then(|| ("More".to_owned(), true));
+                let answers = card
+                    .primary()
+                    .map(|choice| (choice.label.clone(), choice.warning.is_some()));
+                (more.into_iter().collect(), answers.collect())
+            }
+            RequestKey::Secret(entry_id) => {
+                let page = self.secret_page(entry_id);
+                (
+                    page.map(|_| (OPEN_PAGE_LABEL.to_owned(), true))
+                        .into_iter()
+                        .collect(),
+                    vec![("Decline".to_owned(), false), ("Save".to_owned(), false)],
+                )
+            }
+            // Back, Skip and Send are short enough for the narrowest thread.
+            RequestKey::Question(_) => return 1,
+        };
+        if left.is_empty() || right.is_empty() {
+            return 1;
+        }
+        let text = gpui_kit::WindowTextSystem::new(std::sync::Arc::clone(cx.text_system()));
+        let width = |words: &[ActionWords], pad: f32| {
+            let buttons = words.iter().map(|(label, icon)| {
+                let label = conn_ui::text::sanitize_single_line(label.clone());
+                let run = gpui_kit::TextRun {
+                    len: label.len(),
+                    font: super::question_panel::system_font(FontWeight::MEDIUM),
+                    ..gpui_kit::TextRun::default()
+                };
+                let shaped = text.layout_line(&label, px(UI_FONT_PX), &[run], None);
+                // An element of text is as wide as its words, rounded up.
+                let icon = if *icon {
+                    ACTION_GAP_PX + ACTION_ICON_PX
+                } else {
+                    0.0
+                };
+                f32::from(shaped.width).ceil() + icon + 2.0 * pad
+            });
+            buttons.sum::<f32>() + words.len().saturating_sub(1) as f32 * ACTION_GAP_PX
+        };
+        let wanted = width(&left, HOVER_PAD_PX) + ACTION_GAP_PX + width(&right, BUTTON_PAD_PX);
+        let room = super::composer_column_px(self.width_px - 2.0 * crate::shell::CARD_EDGE_PX)
+            - (super::COMPOSER_TEXT_PX - HOVER_PAD_PX)
+            - ACTION_ROOM_PX;
+        if wanted > room { 2 } else { 1 }
     }
 
     /// The current card with its back layers peeking out above it.
-    fn request_deck(&self, panel: AnyElement, total: usize) -> AnyElement {
+    fn request_deck(&self, panel: AnyElement, total: usize, lines: usize) -> AnyElement {
         let colors = panel_colors(&self.tokens);
         let layers = back_layers(total);
         let layer = |inset: f32, top: f32, bottom: f32, weight: f32| {
@@ -446,7 +528,7 @@ impl ChatView {
             .w_full()
             .min_w_0()
             // In a short thread its body gives way. Nothing else of the dock does.
-            .min_h(px(min_height_px(total) - STACK_GAP_PX))
+            .min_h(px(min_height_px(total, lines) - STACK_GAP_PX))
             .mb(px(STACK_GAP_PX))
             .pt(px(LAYER_STEP_PX * layers as f32));
         if layers >= 2 {
@@ -551,26 +633,39 @@ impl ChatView {
             .child(div().min_w_0().truncate().child(title.to_owned()))
     }
 
-    /// The row of buttons under a request's body: `left` starts on the text line, `right` ends at
-    /// the card's edge.
+    /// The buttons under a request's body, on one row: `left` starts on the text line, `right` ends
+    /// at the card's edge. Where a narrow thread has no room for both, `right` stands under `left`,
+    /// still at that end ([`Self::request_lines`] counts it).
     pub(super) fn request_actions(
         left: impl IntoIterator<Item = AnyElement>,
         right: impl IntoIterator<Item = AnyElement>,
     ) -> gpui_kit::Div {
         // The panel's inset and the gap over the row are part of the room around the buttons.
         let room = ACTION_ROOM_PX - PANEL_INSET_PX;
+        let group = |buttons: Vec<AnyElement>| {
+            (!buttons.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(ACTION_GAP_PX))
+                    .children(buttons)
+            })
+        };
+        let left = group(left.into_iter().collect());
+        let right = group(right.into_iter().collect()).map(|right| right.ml_auto());
         div()
             .flex()
             .flex_row()
             .flex_none()
+            .flex_wrap()
             .items_center()
             .gap(px(ACTION_GAP_PX))
-            .h(px(ACTION_HEIGHT_PX))
             .my(px(room))
             .ml(px(REQUEST_PAD_X_PX - HOVER_PAD_PX))
             .mr(px(room))
             .children(left)
-            .child(div().flex_1())
             .children(right)
     }
 
@@ -596,6 +691,17 @@ impl ChatView {
             .when(!enabled, |button| button.opacity(0.5))
     }
 
+    /// The button that opens a request's web page: [`Self::request_text_action`] with its icon.
+    pub(super) fn open_page_action(&self, key: String) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let ax_id = format!("chat.{key}");
+        self.request_text_action(key, ax_id, OPEN_PAGE_LABEL, OPEN_PAGE_LABEL, true)
+            .child(icons::icon(
+                icons::EXTERNAL_LINK,
+                ACTION_ICON_PX,
+                hsla(self.tokens.muted_foreground),
+            ))
+    }
+
     /// A decision button of a request.
     pub(super) fn request_button(
         &self,
@@ -607,7 +713,7 @@ impl ChatView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let (bg, text) = request_button_colors(&self.tokens, decision, enabled);
         request_action(key, ax_id, label, label)
-            .px(px(12.0))
+            .px(px(BUTTON_PAD_PX))
             .bg(bg)
             .text_color(text)
             .when(enabled, |button| {
@@ -816,7 +922,7 @@ impl ChatView {
                     enabled,
                 )
                 .when(enabled, move |button| button.on_click(toggle))
-                .child(icons::icon(icons::CARET_DOWN, 12.0, muted))
+                .child(icons::icon(icons::CARET_DOWN, ACTION_ICON_PX, muted))
                 .test_support(),
             );
             if open {
@@ -849,7 +955,7 @@ impl ChatView {
             if choice.warning.is_some() {
                 button = button.child(icons::icon(
                     icons::SHIELD_WARNING,
-                    12.0,
+                    ACTION_ICON_PX,
                     hsla(self.tokens.warning_foreground),
                 ));
             }
@@ -957,6 +1063,9 @@ impl ChatView {
     }
 }
 
+/// The words of the button that opens a request's web page.
+const OPEN_PAGE_LABEL: &str = "Open sign-in page";
+
 /// The shape a request's buttons share.
 fn request_action(
     key: String,
@@ -972,7 +1081,7 @@ fn request_action(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
+        .gap(px(ACTION_GAP_PX))
         .h(px(ACTION_HEIGHT_PX))
         .rounded(px(ACTION_RADIUS_PX))
         .text_size(px(UI_FONT_PX))
@@ -999,13 +1108,16 @@ mod tests {
 
     #[test]
     fn the_body_shrinks_with_the_window_and_never_vanishes() {
-        assert_eq!(body_max_for(2000.0), 520.0);
-        assert!(body_max_for(900.0) > body_max_for(600.0));
-        assert_eq!(body_max_for(400.0), MIN_BODY_PX);
-        assert_eq!(body_max_for(0.0), MIN_BODY_PX);
+        assert_eq!(body_max_for(2000.0, 1), 520.0);
+        assert!(body_max_for(900.0, 1) > body_max_for(600.0, 1));
+        assert_eq!(body_max_for(400.0, 1), MIN_BODY_PX);
+        assert_eq!(body_max_for(0.0, 1), MIN_BODY_PX);
         // The panel never takes more than 65% of the window while there is room.
         let viewport = 800.0;
-        assert!(body_max_for(viewport) + PANEL_CHROME_PX <= viewport * 0.65 + 0.01);
+        assert!(body_max_for(viewport, 1) + PANEL_CHROME_PX <= viewport * 0.65 + 0.01);
+        // A second line of buttons, 28px and 4px over it, comes off the body.
+        assert_eq!(body_max_for(viewport, 1) - body_max_for(viewport, 2), 32.0);
+        assert_eq!(min_height_px(1, 2) - min_height_px(1, 1), 32.0);
     }
 
     #[test]

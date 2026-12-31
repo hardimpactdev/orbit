@@ -349,6 +349,69 @@ fn a_changed_file_in_a_message_has_the_lines_of_a_block() {
     .expect("a window");
 }
 
+/// GPUI clips to rectangles, so the first and the last row of a drawn diff carry the body's round
+/// corners themselves: the frame shows in the corners of its body.
+#[test]
+fn a_drawn_diff_follows_the_corners_of_its_card() {
+    let mut ctx = headless();
+    for (name, diff, titled) in [
+        (
+            "one file",
+            "--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,3 @@\n same\n+one\n+two",
+            false,
+        ),
+        (
+            "two files",
+            "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n--- a/y.rs\n+++ b/y.rs\n@@ -1,2 +1,1 @@\n a\n-b",
+            true,
+        ),
+        (
+            "no newline",
+            "@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file",
+            false,
+        ),
+    ] {
+        let markdown = format!("```diff\n{diff}\n```");
+        for theme in ["dark-ocean", "conn-light"] {
+            let at = format!("{name}, {theme}");
+            let scene = thread(vec![assistant("answer", &markdown)]);
+            let (window, _) = open_thread_scene(&mut ctx, theme, WIDTH, 800.0, scene);
+            hover(&mut ctx, window, point(px(2.0), px(2.0)));
+            let body = ctx
+                .update_window(window, |_, window, _| by_id(window, "code-body-"))
+                .expect("a window");
+            let shot = ctx.capture_screenshot(window).expect("a screenshot");
+            let scale = shot.width() as f32 / WIDTH;
+            let pixel = |x: f32, y: f32| shot.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+            let (left, right) = (f32::from(body.left()), f32::from(body.right()));
+            let (top, bottom) = (f32::from(body.top()), f32::from(body.bottom()));
+            // The frame's own fill, in the 3px beside the body.
+            let frame = pixel(left - 1.5, f32::from(body.center().y));
+            for (corner, x, y, inward) in [
+                ("top left", left, top, (1.0, 1.0)),
+                ("top right", right, top, (-1.0, 1.0)),
+                ("bottom left", left, bottom, (1.0, -1.0)),
+                ("bottom right", right, bottom, (-1.0, -1.0)),
+            ] {
+                let at_px = |by: f32| pixel(x + inward.0 * by, y + inward.1 * by);
+                // A 7px curve is 2.05px in on the diagonal.
+                for outside in [0.25, 0.75, 1.25] {
+                    assert_eq!(at_px(outside), frame, "{at}: {corner}, {outside}px in");
+                }
+                assert_ne!(at_px(3.25), frame, "{at}: {corner}, inside the curve");
+                // The row's fill reaches the side again past the curve.
+                if !(titled && inward.1 > 0.0) {
+                    assert_ne!(
+                        pixel(x + inward.0 * 0.75, y + inward.1 * 8.5),
+                        frame,
+                        "{at}: {corner}, the straight side"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// What a tool printed is 12px code on 18px lines.
 #[test]
 fn a_tools_output_is_12px() {

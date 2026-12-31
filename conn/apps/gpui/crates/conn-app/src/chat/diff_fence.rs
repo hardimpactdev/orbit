@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use conn_panel_diff::chat_fence::{self, FenceDiff, FenceFile};
 use conn_panel_diff::{
-    DiffPalette, FileHighlight, change_counts, hunk_header_row, unified_line_row,
+    DiffPalette, FileHighlight, RowShape, change_counts, hunk_header_row, unified_line_row,
 };
 use conn_state::diff_parser::{DiffLine, DiffLineKind};
 use conn_theme::Tokens;
@@ -28,7 +28,8 @@ use gpui_kit::{
 
 use super::ChatView;
 use super::card_face::{
-    CARD_HEADER_PAD_PX, CARD_ICON_GAP_PX, CARD_ICON_PX, CARD_META_LINE_PX, CARD_TEXT_PX,
+    CARD_BODY_RADIUS_PX, CARD_HEADER_PAD_PX, CARD_ICON_GAP_PX, CARD_ICON_PX, CARD_META_LINE_PX,
+    CARD_TEXT_PX,
 };
 use super::color::hsla;
 use super::markdown::{self, DiffFenceBlock, DiffFencePreview};
@@ -218,7 +219,8 @@ fn marker_line(text: &str) -> DiffLine {
     }
 }
 
-/// Every file's hunks as the Diff panel's unified rows.
+/// Every file's hunks as the Diff panel's unified rows. The first and the last of them have the round
+/// corners of the card's body they fill.
 fn rows(
     block_id: &str,
     prepared: &Prepared,
@@ -230,6 +232,17 @@ fn rows(
     let highlights = prepared.highlights(tokens);
     let files = &prepared.diff.files;
     let titled = files.len() > 1;
+    // A title over the first hunk has no fill of its own.
+    let mut top_radius_px = if titled { 0.0 } else { CARD_BODY_RADIUS_PX };
+    let mut left: usize = prepared.diff.row_count();
+    let mut shape = || {
+        left = left.saturating_sub(1);
+        RowShape {
+            line_px: markdown::CODE_LINE_HEIGHT_PX,
+            top_radius_px: std::mem::take(&mut top_radius_px),
+            bottom_radius_px: if left == 0 { CARD_BODY_RADIUS_PX } else { 0.0 },
+        }
+    };
     let mut body = div().flex().flex_col().w_full().min_w_0();
     for (index, file) in files.iter().enumerate() {
         let highlight = highlights.get(index);
@@ -272,7 +285,7 @@ fn rows(
                 hunk_index > 0 || titled,
                 pal,
                 &mono,
-                markdown::CODE_LINE_HEIGHT_PX,
+                shape(),
             ));
             let mut markers = file
                 .no_newline
@@ -281,14 +294,8 @@ fn rows(
                 .peekable();
             for (line_index, line) in hunk.lines.iter().enumerate() {
                 let spans = highlight.and_then(|h| h.spans(hunk_index, line_index));
-                section = section.child(unified_line_row(
-                    line,
-                    spans,
-                    pal,
-                    &mono,
-                    wrapped,
-                    markdown::CODE_LINE_HEIGHT_PX,
-                ));
+                section =
+                    section.child(unified_line_row(line, spans, pal, &mono, wrapped, shape()));
                 while let Some((_, _, text)) =
                     markers.next_if(|(_, before, _)| *before == line_index + 1)
                 {
@@ -298,7 +305,7 @@ fn rows(
                         pal,
                         &mono,
                         wrapped,
-                        markdown::CODE_LINE_HEIGHT_PX,
+                        shape(),
                     ));
                 }
             }

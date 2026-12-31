@@ -475,8 +475,7 @@ impl ChatView {
                     // The button's words start on the text line.
                     .ml(px(-HOVER_PAD_PX))
                     .child(
-                        self.ghost_button(&format!("mcp-open-{id}"), "Open sign-in page", true, cx)
-                            .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
+                        self.open_page_action(format!("mcp-open-{id}"))
                             .on_click(move |_, _, cx| {
                                 // A hostile MCP server could hand back any scheme; open only web pages.
                                 if is_web_url(&open_url) {
@@ -560,6 +559,21 @@ impl ChatView {
         let attempt = self.begin_mcp_sign_in(entry_id, window, cx);
         let failed = Err("Couldn't start the sign-in.".to_owned());
         self.apply_mcp_start(entry_id, attempt, "linear", failed, cx);
+    }
+
+    /// Starts the sign-in of `entry_id` and gets its page, as a successful start does.
+    pub(super) fn ready_mcp_sign_in_for_test(
+        &mut self,
+        entry_id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let attempt = self.begin_mcp_sign_in(entry_id, window, cx);
+        let page = ProviderMcpSignInStartResult {
+            authorization_url: Some("https://auth.example.com/authorize".to_owned()),
+            signed_in_at: None,
+        };
+        self.apply_mcp_start(entry_id, attempt, "linear", Ok(page), cx);
     }
 }
 
@@ -815,6 +829,27 @@ mod tests {
                 "other server"
             );
         });
+    }
+
+    /// The page's button opens the address the server gave, and only a web address.
+    #[gpui_kit::test]
+    fn the_ready_card_opens_only_a_web_page(cx: &mut TestAppContext) {
+        for (url, opened) in [
+            ("file:///etc/passwd", None),
+            ("https://auth.example/x", Some("https://auth.example/x")),
+        ] {
+            let (window, _, chat) = mount(cx);
+            let attempt = begin(cx, window, &chat, "auth-1");
+            chat.update(cx, |view, cx| {
+                view.apply_mcp_start("auth-1", attempt, "linear", ready(url), cx);
+            });
+            settle(cx, window);
+            cx.update_window(window, |_, window, cx| {
+                window.click("mcp-open-auth-1", cx);
+            })
+            .expect("a window");
+            assert_eq!(cx.opened_url().as_deref(), opened, "{url}");
+        }
     }
 
     #[gpui_kit::test]

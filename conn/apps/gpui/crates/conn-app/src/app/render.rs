@@ -938,12 +938,13 @@ impl Render for ConnMacApp {
 
         if !maximized {
             // The thread is laid out for the width it is drawn at, before it renders this frame.
-            let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
+            let chat_width = self.chat_column_width(viewport_w);
+            self.chat
+                .update(cx, |chat, cx| chat.set_width(chat_width, cx));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
             let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
             self.chat.update(cx, |chat, cx| {
-                chat.set_width(chat_width, cx);
                 chat.set_height(chat_height, cx);
                 chat.set_under_side_cards(under_side_cards, cx);
             });
@@ -961,7 +962,7 @@ impl Render for ConnMacApp {
         if self.layout.right_panel_open {
             // An agent's conversation in the panel is laid out for the panel's width.
             if let Some(agent) = &self.task_agent {
-                let width = ChatWidth::of(self.right_panel_drawn_width(viewport_w));
+                let width = self.right_panel_drawn_width(viewport_w);
                 agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
             }
             let column = self.render_right_panel_column(viewport_w, window, cx);

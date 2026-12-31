@@ -15,6 +15,7 @@ use gpui_kit::{
     canvas, div, px,
 };
 
+use super::card_face::CARD_BODY_RADIUS_PX;
 use super::color::{fade_ends, hsla, hsla_alpha};
 use super::composer_state::thread_draft_key;
 use super::markdown::{self, MarkdownOptions, ProseStyle};
@@ -99,7 +100,7 @@ fn kbd_badge(label: String, tokens: &conn_theme::Tokens) -> impl IntoElement {
         .child(label)
 }
 
-fn system_font(weight: FontWeight) -> Font {
+pub(super) fn system_font(weight: FontWeight) -> Font {
     Font {
         family: ".SystemUIFont".into(),
         features: FontFeatures::default(),
@@ -764,19 +765,23 @@ impl ChatView {
         let colors = panel_colors(tokens);
         let fade = |top: bool| {
             let (from, to) = fade_ends(colors.inner);
+            // It ends in the body's own colour, so it keeps to the body's corners.
+            let corner = px(CARD_BODY_RADIUS_PX);
             let mut el = div().absolute().left_0().right_0().h(px(FADE_PX));
             el = if top {
-                el.top_0().bg(gpui_kit::linear_gradient(
+                el.top_0().rounded_t(corner).bg(gpui_kit::linear_gradient(
                     180.0,
                     gpui_kit::linear_color_stop(from, 0.0),
                     gpui_kit::linear_color_stop(to, 1.0),
                 ))
             } else {
-                el.bottom_0().bg(gpui_kit::linear_gradient(
-                    0.0,
-                    gpui_kit::linear_color_stop(from, 0.0),
-                    gpui_kit::linear_color_stop(to, 1.0),
-                ))
+                el.bottom_0()
+                    .rounded_b(corner)
+                    .bg(gpui_kit::linear_gradient(
+                        0.0,
+                        gpui_kit::linear_color_stop(from, 0.0),
+                        gpui_kit::linear_color_stop(to, 1.0),
+                    ))
             };
             el
         };

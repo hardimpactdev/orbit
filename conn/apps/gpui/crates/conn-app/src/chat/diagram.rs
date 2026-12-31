@@ -275,6 +275,7 @@ impl RenderOnce for DiagramMount {
             .relative()
             .w_full()
             .h(px(height))
+            .rounded(px(self.host.corner_radius_px))
             .bg(hsla(self.host.tokens.code_background))
             .children(placement)
             .child(match surface {

@@ -640,14 +640,19 @@ impl ChatView {
             stack = stack.child(if attachment_downloadable(id) {
                 slot.child(self.render_sent_video(key, idx, id, name, &video_type))
             } else {
-                slot.child(self.render_unavailable_video(name))
+                slot.child(self.render_unavailable_video(name, radii))
             });
         }
         stack.into_any_element()
     }
 
-    /// The 4:3 black tile of a video that cannot play: its name, and why there is no player.
-    fn render_unavailable_video(&self, name: &str) -> AnyElement {
+    /// The 4:3 black tile of a video that cannot play: its name, and why there is no player. It has
+    /// its slot's corners.
+    fn render_unavailable_video(
+        &self,
+        name: &str,
+        radii: super::attachment_thumb::TileRadii,
+    ) -> AnyElement {
         let white = |alpha: f32| Hsla {
             h: 0.0,
             s: 0.0,
@@ -664,6 +669,10 @@ impl ChatView {
             .gap(px(4.0))
             .px(px(8.0))
             .py(px(12.0))
+            .rounded_tl(px(radii.top_left))
+            .rounded_tr(px(radii.top_right))
+            .rounded_br(px(radii.bottom_right))
+            .rounded_bl(px(radii.bottom_left))
             .bg(Hsla {
                 h: 0.0,
                 s: 0.0,
@@ -1859,6 +1868,19 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// The web page the secret request `id` names. Only such a page goes to the system browser; a
+    /// request names any URL it likes.
+    pub(super) fn secret_page(&self, id: &str) -> Option<&str> {
+        self.cache.rows().iter().find_map(|row| match &row.entry {
+            TimelineEntry::SecretRequest {
+                id: entry_id, url, ..
+            } if entry_id == id => url
+                .as_deref()
+                .filter(|url| conn_desktop::control::is_web_url(url)),
+            _ => None,
+        })
+    }
+
     /// The pending secret request as a card of the request stack: the masked field, then Decline
     /// and Save below it. The secret lives only in the field until it is sent.
     pub(super) fn render_secret_panel(
@@ -1867,18 +1889,15 @@ impl ChatView {
         body_max: f32,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let (label, reason, url, file_delivery) =
+        let (label, reason, file_delivery) =
             self.cache.rows().iter().find_map(|row| match &row.entry {
                 TimelineEntry::SecretRequest {
                     id: entry_id,
                     label,
                     reason,
-                    url,
                     file_delivery,
                     ..
-                } if entry_id == id => {
-                    Some((label.clone(), reason.clone(), url.clone(), *file_delivery))
-                }
+                } if entry_id == id => Some((label.clone(), reason.clone(), *file_delivery)),
                 _ => None,
             })?;
         let form = self.secret_forms.get(id)?;
@@ -1959,22 +1978,13 @@ impl ChatView {
             .into_any_element();
 
         use gpui_kit::TestSupportExt as _;
-        // Only a web page goes to the system browser; a request names any URL it likes.
-        let open_page = url
-            .filter(|url| conn_desktop::control::is_web_url(url))
-            .map(|url| {
-                self.request_text_action(
-                    format!("secret-url-{id}"),
-                    format!("chat.secret-url-{id}"),
-                    "Open sign-in page",
-                    "Open sign-in page",
-                    true,
-                )
-                .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
+        let open_page = self.secret_page(id).map(|url| {
+            let url = url.to_owned();
+            self.open_page_action(format!("secret-url-{id}"))
                 .on_click(move |_, _, cx| cx.open_url(&url))
                 .test_support()
                 .into_any_element()
-            });
+        });
         let decline_id = id.to_owned();
         let save_id = id.to_owned();
         let answers = [

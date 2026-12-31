@@ -103,7 +103,16 @@ enum Request {
     /// The second question, which has a way back.
     SecondQuestion,
     Secret,
+    /// A sign-in that did not start.
     SignIn,
+    /// A sign-in whose page is ready.
+    ReadySignIn,
+}
+
+impl Request {
+    fn is_sign_in(self) -> bool {
+        matches!(self, Self::SignIn | Self::ReadySignIn)
+    }
 }
 
 const COMMAND: &str = "cargo test --locked -p conn-app";
@@ -156,7 +165,7 @@ fn thread(request: Request, command: &str) -> ThreadState {
             pending: true,
             created_at: None,
         }),
-        Request::SignIn => thread.entries.push(TimelineEntry::McpSignIn {
+        Request::SignIn | Request::ReadySignIn => thread.entries.push(TimelineEntry::McpSignIn {
             id: "auth-1".to_owned(),
             server: "linear".to_owned(),
             message: "The linear MCP server requires OAuth reauthentication.".to_owned(),
@@ -169,6 +178,7 @@ fn thread(request: Request, command: &str) -> ThreadState {
 
 struct Scene {
     window: AnyWindowHandle,
+    app: Entity<crate::app::ConnMacApp>,
     chat: Entity<ChatView>,
 }
 
@@ -208,6 +218,7 @@ impl Scene {
                 Request::SignIn => {
                     chat.fail_mcp_start_for_test("auth-1", window, cx);
                 }
+                Request::ReadySignIn => chat.ready_mcp_sign_in_for_test("auth-1", window, cx),
                 _ => {}
             });
         })
@@ -226,7 +237,41 @@ impl Scene {
             settle(ctx, window);
         }
         hover(ctx, window, point(px(2.0), px(2.0)));
-        Self { window, chat }
+        Self { window, app, chat }
+    }
+
+    /// The narrowest thread the seam allows, beside an open right panel.
+    fn beside_panel(
+        ctx: &mut HeadlessAppContext,
+        request: Request,
+        theme: &str,
+        height: f32,
+    ) -> Self {
+        let scene = Self::open(ctx, request, "cargo build", theme, PANEL_WINDOW_PX, height);
+        ctx.update(|cx| {
+            scene.app.update(cx, |app, cx| {
+                if !app.layout().right_panel_open {
+                    app.toggle_right_panel(cx);
+                }
+            });
+        });
+        scene.set_thread_width(ctx, 280.0);
+        scene
+    }
+
+    fn set_thread_width(&self, ctx: &mut HeadlessAppContext, thread_px: f32) {
+        let panel = PANEL_WINDOW_PX - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - thread_px;
+        ctx.update(|cx| {
+            self.app
+                .update(cx, |app, cx| app.set_right_panel_width_for_test(panel, cx));
+        });
+        settle(ctx, self.window);
+        let column = self.find(ctx, "conn-chat-column");
+        near(
+            f32::from(column.size.width),
+            thread_px,
+            "the thread as drawn",
+        );
     }
 
     fn find(&self, ctx: &mut HeadlessAppContext, id: &str) -> Bounds<Pixels> {
@@ -258,7 +303,7 @@ impl Scene {
 
     /// The painted card of the request.
     fn card(&self, ctx: &mut HeadlessAppContext, request: Request) -> Bounds<Pixels> {
-        if request == Request::SignIn {
+        if request.is_sign_in() {
             // The element is the messages' column; its card is as wide as the composer.
             let column = self.find(ctx, "mcp-sign-in-auth-1");
             return Bounds::from_corners(
@@ -323,32 +368,48 @@ fn buttons(request: Request) -> (&'static [&'static str], &'static [&'static str
             &["secret-decline-secret-1", "secret-save-secret-1"],
         ),
         Request::SignIn => (&["mcp-cancel-auth-1"], &["mcp-retry-auth-1"]),
+        Request::ReadySignIn => (&["mcp-cancel-auth-1"], &["mcp-finish-auth-1"]),
     }
 }
 
-const REQUESTS: [Request; 6] = [
+/// A window with room for a right panel beside the thread.
+const PANEL_WINDOW_PX: f32 = 1440.0;
+
+const REQUESTS: [Request; 7] = [
     Request::Approval,
     Request::Child,
     Request::Question,
     Request::SecondQuestion,
     Request::Secret,
     Request::SignIn,
+    Request::ReadySignIn,
 ];
 
 fn check(ctx: &mut HeadlessAppContext, request: Request, theme: &str, width: f32) {
     let at = format!("{request:?}, {theme}, {width}px");
     let scene = Scene::open(ctx, request, COMMAND, theme, width, 900.0);
+    check_scene(ctx, &scene, request, width, &at);
+}
+
+/// Measures the request `scene` shows, in a window `width` wide.
+fn check_scene(
+    ctx: &mut HeadlessAppContext,
+    scene: &Scene,
+    request: Request,
+    width: f32,
+    at: &str,
+) {
     let (composer, line) = scene.composer(ctx);
     let card = scene.card(ctx, request);
-    near(f32::from(card.left()), f32::from(composer.left()), &at);
-    near(f32::from(card.right()), f32::from(composer.right()), &at);
-    near(line, f32::from(card.left()) + 16.0, &at);
+    near(f32::from(card.left()), f32::from(composer.left()), at);
+    near(f32::from(card.right()), f32::from(composer.right()), at);
+    near(line, f32::from(card.left()) + 16.0, at);
     let right_line = f32::from(card.right()) - 16.0;
-    scene.with(ctx, |window| has_corners(window, card, 10.0, &at));
+    scene.with(ctx, |window| has_corners(window, card, 10.0, at));
 
     // The line over a card of the stack is its own; the header is 34px, between two 3px insets.
     let body = scene.body(ctx, card);
-    let edge = if request == Request::SignIn { 0.0 } else { 1.0 };
+    let edge = if request.is_sign_in() { 0.0 } else { 1.0 };
     near(
         f32::from(body.top() - card.top()),
         edge + 3.0 + 34.0 + 3.0,
@@ -416,7 +477,7 @@ fn check(ctx: &mut HeadlessAppContext, request: Request, theme: &str, width: f32
                 line,
                 &format!("{at}: an answer"),
             );
-            near(f32::from(option.right()) - 8.0, right_line, &at);
+            near(f32::from(option.right()) - 8.0, right_line, at);
             let mark = ink(
                 &shot,
                 width,
@@ -430,7 +491,44 @@ fn check(ctx: &mut HeadlessAppContext, request: Request, theme: &str, width: f32
             near(f32::from(mark.left()), line, &format!("{at}: its mark"));
             // Its hover fill, which a chosen answer keeps.
             hover(ctx, scene.window, option.center());
-            scene.with(ctx, |window| has_corners(window, option, 8.0, &at));
+            scene.with(ctx, |window| has_corners(window, option, 8.0, at));
+        }
+        Request::ReadySignIn => {
+            let open = scene.find(ctx, "mcp-open-auth-1");
+            near(
+                f32::from(open.left()) + 8.0,
+                line,
+                &format!("{at}: Open sign-in page"),
+            );
+            near(
+                f32::from(open.size.height),
+                28.0,
+                &format!("{at}: its height"),
+            );
+            let words = scene.with(ctx, |window| {
+                let font = gpui_kit::Font {
+                    weight: gpui_kit::FontWeight::MEDIUM,
+                    ..window.text_style().font()
+                };
+                inline_code::shape(
+                    window,
+                    "Open sign-in page",
+                    font,
+                    px(13.0),
+                    gpui_kit::black(),
+                )
+                .width
+            });
+            near(
+                f32::from(open.size.width),
+                f32::from(words).ceil() + 2.0 * 8.0 + 4.0 + 12.0,
+                &format!("{at}: its 13px medium words, the icon and the space around them"),
+            );
+            scene.with(ctx, |window| {
+                assert!(quads_at(window, open).is_empty(), "{at}: no fill at rest");
+            });
+            hover(ctx, scene.window, open.center());
+            scene.with(ctx, |window| has_corners(window, open, 8.0, at));
         }
         Request::Secret | Request::SignIn => {}
     }
@@ -444,6 +542,14 @@ fn check(ctx: &mut HeadlessAppContext, request: Request, theme: &str, width: f32
     }
 
     let (plain, filled) = buttons(request);
+    // The words stand over the filled buttons only where one row has no room for both.
+    let wraps = {
+        let mut wide = 8.0 + 6.0 - 4.0;
+        for id in plain.iter().chain(filled) {
+            wide += f32::from(scene.find(ctx, id).size.width) + 4.0;
+        }
+        wide > f32::from(card.size.width)
+    };
     let mut next = f32::from(card.left()) + 8.0;
     for id in plain {
         let button = scene.find(ctx, id);
@@ -456,22 +562,104 @@ fn check(ctx: &mut HeadlessAppContext, request: Request, theme: &str, width: f32
             );
         });
         hover(ctx, scene.window, button.center());
-        scene.with(ctx, |window| has_corners(window, button, 8.0, &at));
+        scene.with(ctx, |window| has_corners(window, button, 8.0, at));
     }
     let mut end = f32::from(card.right()) - 6.0;
     for id in filled.iter().rev() {
         let button = scene.find(ctx, id);
         near(f32::from(button.right()), end, &format!("{at}: {id}"));
         end = f32::from(button.left()) - 4.0;
-        scene.with(ctx, |window| has_corners(window, button, 8.0, &at));
+        scene.with(ctx, |window| has_corners(window, button, 8.0, at));
     }
-    assert!(next - 4.0 <= end + 4.0, "{at}: the buttons stand apart");
+    if !wraps {
+        assert!(next <= end + 4.0 + 0.5, "{at}: the buttons stand apart");
+    }
     for id in plain.iter().chain(filled) {
         let button = scene.find(ctx, id);
         near(f32::from(button.size.height), 28.0, &format!("{at}: {id}"));
-        near(f32::from(button.top() - body.bottom()), 6.0, &at);
-        near(f32::from(card.bottom() - button.bottom()), 6.0, &at);
+        assert!(
+            button.left() >= card.left() && button.right() <= card.right(),
+            "{at}: {id} is inside the card"
+        );
+        let second_line = if wraps { 28.0 + 4.0 } else { 0.0 };
+        let (over, under) = if plain.contains(id) {
+            (6.0, 6.0 + second_line)
+        } else {
+            (6.0 + second_line, 6.0)
+        };
+        near(
+            f32::from(button.top() - body.bottom()),
+            over,
+            &format!("{at}: over {id}"),
+        );
+        near(
+            f32::from(card.bottom() - button.bottom()),
+            under,
+            &format!("{at}: under {id}"),
+        );
     }
+    assert_eq!(
+        wraps,
+        request == Request::Secret && card.size.width < px(300.0),
+        "{at}: only a secret with a page in the narrowest threads needs a second line"
+    );
+}
+
+/// Beside a panel the thread is 280px at its narrowest.
+#[test]
+fn requests_fit_the_narrowest_thread_beside_a_panel() {
+    let mut ctx = headless();
+    for theme in ["dark-ocean", "conn-light"] {
+        for request in REQUESTS {
+            let at = format!("{request:?}, {theme}, beside a panel");
+            let scene = Scene::beside_panel(&mut ctx, request, theme, 900.0);
+            check_scene(&mut ctx, &scene, request, PANEL_WINDOW_PX, &at);
+        }
+    }
+}
+
+/// The height kept for a request counts its second line of buttons exactly where one is drawn, so
+/// the body keeps its least height in the lowest window with a long prompt under it.
+#[test]
+fn a_second_line_of_buttons_has_its_height_in_the_lowest_window() {
+    let mut ctx = headless();
+    let scene = Scene::beside_panel(
+        &mut ctx,
+        Request::Secret,
+        "dark-ocean",
+        crate::MIN_WINDOW_HEIGHT_PX,
+    );
+    let composer = ctx.update(|cx| scene.chat.read(cx).composer_for_test());
+    ctx.update_window(scene.window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test(&["a line"; 8].join("\n"), window, cx);
+        });
+    })
+    .expect("a window");
+    let mut seen = [false; 2];
+    for step in 0..=24 {
+        let thread_px = 280.0 + 2.5 * step as f32;
+        scene.set_thread_width(&mut ctx, thread_px);
+        let card = scene.card(&mut ctx, Request::Secret);
+        let body = scene.body(&mut ctx, card);
+        let open = scene.find(&mut ctx, "secret-url-secret-1");
+        let save = scene.find(&mut ctx, "secret-save-secret-1");
+        let lines = if save.top() > open.top() { 2 } else { 1 };
+        seen[lines - 1] = true;
+        let counted = ctx.update(|cx| scene.chat.read(cx).request_lines(cx));
+        assert_eq!(counted, lines, "{thread_px}px: as counted");
+        assert!(
+            f32::from(body.size.height) >= 39.5,
+            "{thread_px}px: {body:?} keeps its least"
+        );
+        near(f32::from(card.bottom() - save.bottom()), 6.0, "under Save");
+        let dock = scene.find(&mut ctx, "chat-composer-card");
+        assert!(
+            card.top() >= px(44.0) && card.bottom() < dock.top(),
+            "{card:?}"
+        );
+    }
+    assert_eq!(seen, [true, true], "both layouts are in the range");
 }
 
 #[test]
@@ -542,17 +730,26 @@ fn the_order_and_the_names_of_the_actions_stay() {
             vec!["Open sign-in page", "Decline", "Save"],
         ),
         (Request::SignIn, vec!["Cancel", "Try again"]),
+        (
+            Request::ReadySignIn,
+            vec!["Open sign-in page", "Copy link", "Cancel", "Finish sign-in"],
+        ),
     ] {
-        let scene = Scene::open(&mut ctx, request, COMMAND, "dark-ocean", 1100.0, 900.0);
-        let names = scene.with(&mut ctx, |window| {
-            window
-                .elements()
-                .iter()
-                .filter_map(|element| element.label().map(str::to_owned))
-                .filter(|label| expected.contains(&label.as_str()))
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(names, expected, "{request:?}");
+        // On one line, and in the narrowest thread, where a secret's buttons take two.
+        for scene in [
+            Scene::open(&mut ctx, request, COMMAND, "dark-ocean", 1100.0, 900.0),
+            Scene::beside_panel(&mut ctx, request, "dark-ocean", 900.0),
+        ] {
+            let names = scene.with(&mut ctx, |window| {
+                window
+                    .elements()
+                    .iter()
+                    .filter_map(|element| element.label().map(str::to_owned))
+                    .filter(|label| expected.contains(&label.as_str()))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(names, expected, "{request:?}");
+        }
     }
 }
 
@@ -671,6 +868,13 @@ fn render_request_screenshots() {
                     .save(dir.join(format!("{request:?}-{label}-{size}.png")))
                     .expect("a saved PNG");
             }
+        }
+        for request in REQUESTS {
+            let scene = Scene::beside_panel(&mut ctx, request, theme, 640.0);
+            scene
+                .shot(&mut ctx)
+                .save(dir.join(format!("{request:?}-{label}-panel.png")))
+                .expect("a saved PNG");
         }
     }
 }

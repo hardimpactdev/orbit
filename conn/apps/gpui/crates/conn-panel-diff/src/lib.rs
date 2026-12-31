@@ -1955,7 +1955,7 @@ impl DiffPanel {
                     .and_then(|f| f.hunks.get(hunk))
                     .map(|h| h.header.clone())
                     .unwrap_or_default();
-                hunk_header_row(header, hunk > 0, &pal, &mono, UI_LINE_HEIGHT_PX)
+                hunk_header_row(header, hunk > 0, &pal, &mono, RowShape::PANEL)
             }
             DiffRow::Line { file, hunk, line } => {
                 let Some(diff_file) = files.get(file) else {
@@ -1983,7 +1983,7 @@ impl DiffPanel {
                     &pal,
                     &mono,
                     self.word_wrap,
-                    UI_LINE_HEIGHT_PX,
+                    RowShape::PANEL,
                     comment,
                 )
             }
@@ -2294,17 +2294,37 @@ fn counts(additions: usize, deletions: usize, gap: f32, pal: &DiffPalette) -> An
         .into_any_element()
 }
 
-/// A hunk's `@@ -a,b +c,d @@` row as written, on a line of `line_px`. Every hunk after a file's first
+/// The shape of a drawn row: its line, and the corners of its fills at its top and its bottom.
+/// GPUI clips to rectangles, so in a card with round corners the first and the last row have them.
+#[derive(Clone, Copy, Debug)]
+pub struct RowShape {
+    pub line_px: f32,
+    pub top_radius_px: f32,
+    pub bottom_radius_px: f32,
+}
+
+impl RowShape {
+    /// A row of the Diff panel, which is square.
+    const PANEL: Self = Self {
+        line_px: UI_LINE_HEIGHT_PX,
+        top_radius_px: 0.0,
+        bottom_radius_px: 0.0,
+    };
+}
+
+/// A hunk's `@@ -a,b +c,d @@` row as written. Every hunk after a file's first
 /// has a line above.
 pub fn hunk_header_row(
     header: impl Into<SharedString>,
     after_another: bool,
     pal: &DiffPalette,
     mono: &SharedString,
-    line_px: f32,
+    shape: RowShape,
 ) -> AnyElement {
     div()
         .w_full()
+        .rounded_t(px(shape.top_radius_px))
+        .rounded_b(px(shape.bottom_radius_px))
         .px(px(12.0))
         .py(px(3.0))
         .bg(pal.separator_bg)
@@ -2315,23 +2335,23 @@ pub fn hunk_header_row(
         .border_color(pal.divider)
         .font_family(mono.clone())
         .text_size(px(UI_TEXT_PX))
-        .line_height(px(line_px))
+        .line_height(px(shape.line_px))
         .text_color(pal.muted)
         .child(header.into())
         .into_any_element()
 }
 
-/// One unified diff line of `line_px`: old and new line numbers, change sign and syntax-colored text.
+/// One unified diff line: old and new line numbers, change sign and syntax-colored text.
 pub fn unified_line_row(
     line: &DiffLine,
     spans: Option<&[HighlightSpan]>,
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
-    line_px: f32,
+    shape: RowShape,
 ) -> AnyElement {
     let code = styled_diff_line(&line.text, spans).into_any_element();
-    unified_line_row_with(line, code, pal, mono, word_wrap, line_px, None)
+    unified_line_row_with(line, code, pal, mono, word_wrap, shape, None)
 }
 
 /// A line-number gutter that starts an inline review comment on its line when clicked.
@@ -2366,7 +2386,7 @@ fn unified_line_row_with(
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
-    line_px: f32,
+    shape: RowShape,
     comment: Option<GutterComment>,
 ) -> AnyElement {
     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
@@ -2390,6 +2410,8 @@ fn unified_line_row_with(
     let gutter = h_flex()
         .flex_shrink_0()
         .items_start()
+        .rounded_tl(px(shape.top_radius_px))
+        .rounded_bl(px(shape.bottom_radius_px))
         .border_r_1()
         .border_color(pal.divider)
         .when_some(gutter_bg, |el, bg| el.bg(bg))
@@ -2415,9 +2437,11 @@ fn unified_line_row_with(
 
     let mut row = h_flex()
         .w_full()
+        .rounded_t(px(shape.top_radius_px))
+        .rounded_b(px(shape.bottom_radius_px))
         .font_family(mono.clone())
         .text_size(px(UI_TEXT_PX))
-        .line_height(px(line_px));
+        .line_height(px(shape.line_px));
     if let Some(bg) = row_bg {
         row = row.bg(bg);
     }
