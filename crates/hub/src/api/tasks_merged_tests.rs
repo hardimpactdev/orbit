@@ -1466,3 +1466,71 @@ async fn a_merge_without_its_time_is_deployed_and_measures_nothing(app: Applicat
         assert_eq!(counted(project).await, (merges, [deploys, 0]), "{given}");
     }
 }
+
+/// GitHub gives the time of a merge only after its task completed and went live. The same merge then counts once, up to the
+/// finish of that deploy, and neither the task nor GitHub hears of it.
+#[laravel::test(app = app)]
+async fn a_merge_time_after_the_task_completed_measures_it_once(app: Application) {
+    let (s, project) = hub(&app).await;
+    db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
+        .unwrap()
+        .bind(project)
+        .statement()
+        .await
+        .unwrap();
+    let instance = production(project).await;
+    let commit = "4".repeat(40);
+    let merged_at = Utc::now();
+    let pull = json!({
+        "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
+        "merged": true, "merged_at": null, "merge_commit_sha": commit,
+    });
+    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+    deliver_merge(&s, pull.clone()).await;
+    completed(&s, task).await;
+    let release = deploy(instance, &commit).await;
+    crate::api::tests::admission_signals_settled(&app).await;
+    let before = show(&s, &json!(task)).await;
+    assert_eq!(before["deploy_outcome"], "verified", "{before}");
+    assert_eq!(counted(project).await, (0, [1, 0]));
+
+    let http = laravel::http::client::fake();
+    let mut timed = pull;
+    timed["merged_at"] = json!(merged_at);
+    deliver_merge(&s, timed.clone()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while counted(project).await.0 == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counted(project).await, (1, [1, 0]));
+    // The delivery and the release once more.
+    deliver_merge(&s, timed).await;
+    let operation: String = db::sql("SELECT operation FROM deployments WHERE id = ?1")
+        .unwrap()
+        .bind(release)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    let kind = orbit_hub_core::operations::kinds::instances::DEPLOY;
+    let event = db::deployments::settled(kind, &operation).await.unwrap();
+    orbit_hub_core::extensions::spawn_deployment_settled(event.unwrap()).await;
+    crate::api::tests::admission_signals_settled(&app).await;
+    assert_eq!(counted(project).await, (1, [1, 0]));
+    assert_eq!(http.sent().len(), 0);
+    assert_eq!(show(&s, &json!(task)).await, before);
+
+    let recorded: i64 = db::sql(
+        "SELECT count(*) FROM task_first_releases f JOIN deployments d ON f.release_id = 'deployment:' || d.id
+         WHERE d.id = ?1 AND f.merge_commit_sha = ?2 AND f.merged_at = ?3 AND f.released_at = d.finished_at",
+    )
+    .unwrap()
+    .bind(release)
+    .bind(&commit)
+    .bind(db::ts(merged_at))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(recorded, 1);
+}

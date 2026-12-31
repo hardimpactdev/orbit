@@ -68,8 +68,24 @@ fn knows(fake: &Fake, pairs: &[(&str, &str, bool)]) {
     }
 }
 
-/// A top-level task in Project 1 whose pull request merged at `merge_commit_sha`.
+/// A top-level task in Project 1 whose pull request merged at `merge_commit_sha`, at a time that GitHub gave.
 async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
+    let id = merged_at_commit(merge_commit_sha).await;
+    tasks_store::sql("UPDATE tasks SET merge_time = merged_at WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    id
+}
+
+/// [`merged_task`] as the release before `merge_time` recorded it.
+async fn merged_before(merge_commit_sha: &str) -> i64 {
+    merged_at_commit(Some(merge_commit_sha)).await
+}
+
+async fn merged_at_commit(merge_commit_sha: Option<&str>) -> i64 {
     tasks_store::sql(
         "INSERT OR IGNORE INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
     )
@@ -95,16 +111,14 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
     )
     .await
     .unwrap();
-    tasks_store::sql(
-        "UPDATE tasks SET merged_at = ?2, merge_time = ?2, merge_commit_sha = ?3 WHERE id = ?1",
-    )
-    .unwrap()
-    .bind(id)
-    .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(5)))
-    .bind(merge_commit_sha)
-    .statement()
-    .await
-    .unwrap();
+    tasks_store::sql("UPDATE tasks SET merged_at = ?2, merge_commit_sha = ?3 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(5)))
+        .bind(merge_commit_sha)
+        .statement()
+        .await
+        .unwrap();
     id
 }
 
@@ -1224,7 +1238,7 @@ async fn each_merge_counts_once_with_the_time_to_its_first_production_release(_a
     // One that was under way at the merge brings neither.
     settle(&host, &production(&fake, 1, BASELINE, 1)).await;
     assert_eq!(delivered(&fake), [0_u64; 0]);
-    assert_eq!(first_release(MERGE).await, Some((false, None)));
+    assert_eq!(first_release(MERGE).await, None);
 
     // Two merges land in one release.
     let first = production(&fake, 2, RELEASE, 10);
@@ -1337,20 +1351,46 @@ async fn a_late_confirmation_counts_the_time_the_release_finished(_app: Applicat
     assert_eq!(delivered(&fake), [3]);
 }
 
-/// The upgrade cannot tell which merges have GitHub's time, so none from before it has one. Such a merge can have been in
-/// production before, and a release after the upgrade is not taken for its first one.
+/// The migration runs over merges that are there already, one settled and one that waits. It cannot tell which of them have
+/// GitHub's time, so it gives none to either. A release after the upgrade is then not taken for the first one of them.
 #[laravel::test(app = app)]
 async fn the_upgrade_takes_no_earlier_delivery_for_a_first_one(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
-    let settled = merged_task(Some(MERGE)).await;
-    verified_long_ago(settled, TimeDelta::days(2), RELEASE, "deployment:1").await;
-    let waiting = merged_task(Some(OLDER)).await;
-    tasks_store::sql("UPDATE tasks SET merge_time = NULL")
-        .unwrap()
-        .statement()
-        .await
-        .unwrap();
+    let run = async |statement: &'static str| {
+        let done = tasks_store::sql(statement).unwrap().statement().await;
+        done.unwrap_or_else(|error| panic!("{statement}: {error}"));
+    };
+    // The schema of the release before.
+    for statement in [
+        "ALTER TABLE tasks DROP COLUMN merge_time",
+        "DROP TABLE task_first_releases",
+        "DROP TABLE task_release_findings",
+    ] {
+        run(statement).await;
+    }
+    let settled = merged_before(MERGE).await;
+    let waiting = merged_before(OLDER).await;
+    tasks_store::sql(
+        "UPDATE tasks SET deployed_at = ?2, deploy_commit = ?3, deploy_release_id = 'deployment:1',
+             deploy_outcome = 'verified' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(settled)
+    .bind(tasks_store::ts(Utc::now()))
+    .bind(RELEASE)
+    .statement()
+    .await
+    .unwrap();
+
+    for statement in crate::first_releases_migration::STATEMENTS {
+        run(statement).await;
+    }
+    for task in [settled, waiting] {
+        assert!(tasks::find(task).await.unwrap().merged_at.is_some());
+        assert_eq!(merge_time(task).await, None, "task {task}");
+    }
+
     knows(&fake, &[(OLDER, MERGE, true)]);
     settle(&host, &production(&fake, 2, MERGE, 10)).await;
     assert_eq!(
@@ -1360,6 +1400,18 @@ async fn the_upgrade_takes_no_earlier_delivery_for_a_first_one(_app: Application
     assert_eq!(delivered(&fake), [0_u64; 0]);
     assert_eq!(first_release(MERGE).await, None);
     assert_eq!(first_release(OLDER).await, None);
+}
+
+/// GitHub's time of the merge of `task`, as recorded.
+async fn merge_time(task: i64) -> Option<DateTime<Utc>> {
+    let time = tasks_store::sql("SELECT merge_time FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten();
+    time.map(|time| tasks_store::parse_time(&time).unwrap())
 }
 
 /// A delivery without the time of the merge leaves the way to production unmeasured. One that gives it later measures from
@@ -1469,4 +1521,168 @@ async fn a_rollback_that_finds_the_merge_in_the_first_release_counts_it(_app: Ap
     assert_eq!(again.release_id.as_deref(), Some("deployment:3"));
     assert_eq!(delivered(&fake), [10]);
     assert_eq!(first_release(MERGE).await, decided);
+}
+
+/// Ends the held task `group`, as its end leaves it.
+async fn end(group: &Row) {
+    until_task(group.id, |task| {
+        attention(task) == Some(AttentionReason::PullRequestMerged)
+    })
+    .await;
+    tasks_store::sql("UPDATE tasks SET status = 'completed', ended_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// Waits until as many merges were counted as `minutes` has, and holds them against it.
+async fn until_delivered(fake: &Fake, minutes: &[u64]) {
+    for _ in 0..200 {
+        if delivered(fake).len() >= minutes.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(delivered(fake), minutes);
+}
+
+/// Gives what a delivery started in the background the time to end.
+async fn background_ended() {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// The task has ended when GitHub's time of its merge arrives. Meanwhile its first production release was rolled back, the
+/// merge went live again, and the history lost the first one. What was found out about that one still measures the merge.
+#[laravel::test(app = app)]
+async fn a_time_after_the_end_measures_to_the_first_release_that_was_found(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let group = running_publication().await;
+    deliver_at(&group, "main", Some(MERGE), None).await;
+    end(&group).await;
+    knows(
+        &fake,
+        &[
+            (MERGE, OLDER, false),
+            (MERGE, RELEASE, true),
+            (MERGE, BASELINE, false),
+            (MERGE, LATER, true),
+        ],
+    );
+    // One that was under way at the merge, the first one that has it, its rollback, and another delivery.
+    settle(&host, &production(&fake, 1, OLDER, 6)).await;
+    let first = production(&fake, 2, RELEASE, 10);
+    settle(&host, &first).await;
+    let rollback = deploy(
+        "deployment:3",
+        DeploymentOutcome::RolledBack,
+        Some(BASELINE),
+        Some(RELEASE),
+    );
+    settle(&host, &rollback).await;
+    let again = production(&fake, 4, LATER, 60);
+    settle(&host, &again).await;
+    {
+        let mut history = fake.production.lock().unwrap();
+        history
+            .found
+            .retain(|one| one.release_id == again.release_id);
+        history.complete_since = Some(again.settled_at);
+    }
+    let before = tasks::find(group.id).await.unwrap();
+    assert_eq!(before.deploy.release_id.as_deref(), Some("deployment:4"));
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    let merged_at = first.settled_at - TimeDelta::minutes(5);
+    // Another branch and another merge commit are about something else, and no time says nothing new.
+    deliver_at(&group, "release", Some(MERGE), Some(merged_at)).await;
+    deliver_at(&group, "main", Some(OLDER), Some(merged_at)).await;
+    deliver_at(&group, "main", Some(MERGE), None).await;
+    background_ended().await;
+    assert_eq!(merge_time(group.id).await, None);
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    deliver_at(&group, "main", Some(MERGE), Some(merged_at)).await;
+    until_delivered(&fake, &[5]).await;
+    // A repeat, also one with another time, and a replay change nothing.
+    let other = merged_at - TimeDelta::minutes(1);
+    deliver_at(&group, "main", Some(MERGE), Some(other)).await;
+    *fake.settled_deployments.lock().unwrap() = vec![again];
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    background_ended().await;
+    assert_eq!(delivered(&fake), [5]);
+    let decided = Some((true, Some("deployment:2".to_owned())));
+    assert_eq!(first_release(MERGE).await, decided);
+
+    let after = tasks::find(group.id).await.unwrap();
+    assert_eq!(after.deploy, before.deploy);
+    assert_eq!(
+        (after.merged_at, after.ended_at, after.status),
+        (before.merged_at, before.ended_at, before.status)
+    );
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads);
+}
+
+/// The live release was compared already and lacks the merge. The time of the merge alone asks nothing about it again, nor
+/// about another merge that waits. What was answered before still counts when the merge goes live.
+#[laravel::test(app = app)]
+async fn a_time_alone_compares_nothing_again(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let group = running_publication().await;
+    let other = merged_task(Some(BASELINE)).await;
+    knows(&fake, &[(MERGE, OLDER, false), (BASELINE, OLDER, false)]);
+    let live = production(&fake, 1, OLDER, 6);
+    *fake.settled_deployments.lock().unwrap() = vec![live.clone()];
+    deliver_at(&group, "main", Some(MERGE), None).await;
+    until_task(group.id, |task| {
+        attention(task) == Some(AttentionReason::PullRequestMerged)
+    })
+    .await;
+    background_ended().await;
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    assert_eq!(reads, 2, "each merge once");
+    let states = [deploy_state(group.id).await, deploy_state(other).await];
+
+    let merged_at = live.settled_at - TimeDelta::minutes(4);
+    deliver_at(&group, "main", Some(MERGE), Some(merged_at)).await;
+    background_ended().await;
+    assert_eq!(merge_time(group.id).await, Some(merged_at));
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads);
+    assert_eq!(
+        [deploy_state(group.id).await, deploy_state(other).await],
+        states
+    );
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    knows(&fake, &[(BASELINE, MERGE, false)]);
+    settle(&host, &production(&fake, 2, MERGE, 14)).await;
+    assert_eq!(
+        delivered(&fake),
+        [12],
+        "the release before is known to lack it"
+    );
+    // Only the other merge had to be compared with that release.
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 1);
+}
+
+/// A time after the finish of the release that has the merge leaves nothing to measure, also not to a later release.
+#[laravel::test(app = app)]
+async fn a_time_after_the_first_release_measures_nothing(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let group = running_publication().await;
+    deliver_at(&group, "main", Some(MERGE), None).await;
+    end(&group).await;
+    let first = production(&fake, 1, MERGE, 6);
+    settle(&host, &first).await;
+    let late = first.settled_at + TimeDelta::minutes(1);
+    deliver_at(&group, "main", Some(MERGE), Some(late)).await;
+    settle(&host, &production(&fake, 2, MERGE, 20)).await;
+    background_ended().await;
+    assert_eq!(delivered(&fake), [0_u64; 0]);
 }

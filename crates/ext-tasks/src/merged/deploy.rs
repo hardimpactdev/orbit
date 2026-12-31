@@ -87,6 +87,16 @@ pub(crate) async fn after_merge(host: &dyn Host, project: i64) -> HostResult<()>
     Ok(())
 }
 
+/// GitHub's time of a merge of `project` arrived, and nothing else: what is known already can tell now how long the merge took
+/// to production. No release applies again, so nothing is compared and no task changes.
+pub(super) async fn after_time(host: &dyn Host, project: i64) -> HostResult<()> {
+    let _serial = APPLY.lock().await;
+    if host.hub_release_projects().await?.contains(&project) {
+        return Ok(());
+    }
+    production::decide(host, project, |_, _| None).await
+}
+
 async fn apply(host: &dyn Host, event: &DeploymentSettled, only: Option<i64>) -> HostResult<()> {
     apply_paged(host, event, only, PAGE).await
 }
