@@ -367,7 +367,7 @@ const Checks = ({ label, rows }: { label: string; rows: readonly Check[] }) => (
         },
         sort: (check) => check.status,
       },
-      { key: "detail", label: "Detail", from: 600, flex: true, muted: true, cell: (check) => <span data-tip={check.message}>{check.message ?? "—"}</span> },
+      { key: "detail", label: "Detail", from: 600, flex: true, muted: true, cell: (check) => (check.message ? <span data-tip={check.message}>{check.message}</span> : "—") },
     ]}
   />
 );

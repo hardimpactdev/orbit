@@ -161,7 +161,7 @@ export function NodeTools({ node, say }: { node: NodeRecord; say: (result: Resul
                 cell: (tool) => <Status {...(tool.failure && { state: "failed" })}>{tool.failure ? "Failed" : "Installed"}</Status>,
                 sort: (tool) => (tool.failure ? "Failed" : "Installed"),
               },
-              { key: "failure", label: "Failure", from: 780, flex: true, muted: true, cell: (tool) => <span data-tip={tool.failure}>{tool.failure ?? "—"}</span> },
+              { key: "failure", label: "Failure", from: 780, flex: true, muted: true, cell: (tool) => (tool.failure ? <span data-tip={tool.failure}>{tool.failure}</span> : "—") },
               {
                 key: "actions",
                 label: "",

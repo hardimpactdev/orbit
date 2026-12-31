@@ -14,6 +14,19 @@
   font-size: 11px;
   letter-spacing: 0.08em;
 }
+/* What a cell says has the text's colour, so that only headings, a dash and what stands beside a value are grey. So has a meter
+   that is in good shape, with its track. */
+.mcx-nodes .mcx-table :is(td[data-muted]:not([data-none]), .mcx-status),
+.mcx-nodes .mcx-meter:not([data-tone]) {
+  color: var(--ink);
+}
+.mcx-nodes .mcx-meter:not([data-tone]) b {
+  background: var(--ink);
+}
+.mcx-nodes .mcx-table td[data-none],
+.mcx-nodes .mcx-meter > span:first-child:not(:last-child) {
+  color: var(--muted);
+}
 
 /* Tables that stand over each other line up: what is not as wide as its column says shares the rest evenly. */
 .mcx .mcx-nodes-even .mcx-table table {
