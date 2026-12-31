@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The one check to run before committing, and the combined repository's Orbit task check (a Project's task_check), for
-# Linux and macOS task Instances:
+# Orbit runs this project check automatically at handoff. It always selects the `--task-check` profile.
+# Use `--plan` to inspect the selection.
 #
 #   cd /srv/workspace && monorepo/task-check.sh                     # base: refs/remotes/origin/main
 #   cd /srv/workspace && TASK_CHECK_BASE=<40-hex commit> monorepo/task-check.sh

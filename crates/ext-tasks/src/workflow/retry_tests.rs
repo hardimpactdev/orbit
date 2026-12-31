@@ -223,7 +223,7 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
         "Node dev is offline.",
     ));
 
-    crate::merged::schedule(group.id);
+    crate::merged::schedule(group.id).await;
     until(&fake, || async {
         retry(group.id, RetryKind::Cleanup).await.is_some()
     })
@@ -246,26 +246,16 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
     assert_eq!(rows(group.id).await, 0);
 }
 
-/// Lets the background steps run a while, settling every Operation they start, for a step expected to do nothing.
-async fn settle_a_while(fake: &Fake) {
-    for _ in 0..40 {
-        let running: Vec<Uuid> = fake
-            .operations
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|run| run.job.is_some())
-            .map(|run| run.facts.id)
-            .collect();
-        for id in running {
-            fake.settle(id).await;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 /// A repeated merged delivery (as the merge queue's tick sends it too) and Hub start, for task `group`.
 async fn merged_again(fake: &Fake, group: &Row) {
+    use orbit_extension::Extension as _;
+
+    let before = fake.operations.lock().unwrap().len();
+    let lock = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(group.id.to_string(), Arc::clone(&lock));
     crate::merged::PullRequests
         .merged(
             group.project_id,
@@ -273,13 +263,24 @@ async fn merged_again(fake: &Fake, group: &Row) {
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
+    // The delivery counts even before its worker acquires the task lock.
+    let mut settled = crate::Tasks.background_settled();
+    assert!(futures::poll!(&mut settled).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        lock.wait().await;
+        settled.await;
+    })
+    .await
+    .expect("the merge worker acquires the task lock and finishes");
+
     crate::merged::reconcile().await.unwrap();
-    crate::merged::schedule(group.id);
-    settle_a_while(fake).await;
+    crate::merged::schedule(group.id).await;
+    crate::Tasks.background_settled().await;
+    assert_eq!(fake.operations.lock().unwrap().len(), before);
 }
 
 #[laravel::test(app = app)]
@@ -301,7 +302,7 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -346,7 +347,7 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
 
     // The retry's own path still ends it.
-    crate::merged::retry_cleanup(group.id);
+    crate::merged::retry_cleanup(group.id).await;
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
     })
@@ -768,6 +769,85 @@ async fn turn_failure_causes_follow_each_refused_dispatch(_app: Application) {
     // No run failed, so no streak of failed runs starts and no retry but the prompt's own waits.
     assert_eq!(streak(task).await, None);
     assert_eq!(rows(task).await, 1);
+}
+
+/// Everything `work` logs.
+async fn logged(work: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber as _;
+
+    // With a single subscriber alive, a line first written by another test's thread counts as one nobody wants, for good.
+    // A second one that stays makes `tracing` ask them all.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| tracing_subscriber::registry().into());
+    std::sync::LazyLock::force(&ANOTHER);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen().unwrap()))
+        .finish();
+    work.with_subscriber(subscriber).await;
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+/// The warning of a turn that did not start names the refused Conn tool and its code beside the Hub's own code. A message
+/// that is not exactly that text is left out, and none of it reaches the log or the task's attention.
+#[laravel::test(app = app)]
+async fn a_refused_dispatch_logs_the_conn_tool_and_code_and_no_free_text(_app: Application) {
+    const TOOL: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
+    const SECRET: &str = "synthetic-test-value";
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut first = true;
+    for (message, refusal) in [
+        (
+            format!("{TOOL} (folder_owned_by_other_project)"),
+            Some("conn_thread_launch (folder_owned_by_other_project)"),
+        ),
+        (TOOL.to_owned(), Some("conn_thread_launch")),
+        (format!("{TOOL} (folder_owned) TOKEN={SECRET}"), None),
+        (format!("{TOOL} (TOKEN={SECRET})"), None),
+        (format!("{TOOL} ({})", "x".repeat(65)), None),
+        (format!("{TOOL} (folder\nowned)"), None),
+        (format!("{TOOL} (földer)"), None),
+        (format!("{TOOL} ()"), None),
+        (format!("{TOOL}: {SECRET}"), None),
+        (format!("conn.unavailable: {TOOL} {SECRET}"), None),
+        (format!("TOKEN={SECRET}"), None),
+    ] {
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(502, "conn.prompt_failed", message.clone()));
+        let logs = logged(Box::pin(async {
+            if std::mem::take(&mut first) {
+                let _ = start_claimed(&host, task).await;
+            } else {
+                let _ = dispatch_with_host(&host, task).await;
+            }
+        }))
+        .await;
+        let warnings: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Could not start task agent turn"))
+            .collect();
+        let [warning] = warnings[..] else {
+            panic!("expected one warning for {message:?}: {logs}");
+        };
+        assert!(warning.contains("code=\"conn.prompt_failed\""), "{warning}");
+        match refusal {
+            Some(refusal) => assert!(
+                warning.contains(&format!("refusal=\"{refusal}\"")),
+                "{warning}"
+            ),
+            None => assert!(!warning.contains("refusal="), "{warning}"),
+        }
+        assert!(!logs.contains(SECRET), "{logs}");
+        let shown = tasks::find(task).await.unwrap().attention.unwrap();
+        assert_eq!(
+            shown.message.unwrap(),
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it."
+        );
+    }
 }
 
 #[laravel::test(app = app)]

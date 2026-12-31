@@ -2,8 +2,9 @@
 // Mirrors `lib.rs`, `ui.rs`, `setup.rs`, `hosts.rs`, `workspace.rs`, `stream.rs`,
 // `vm_screen.rs`, `vm_stream.rs`, and `logic.rs` using local fixtures in `devicesFixture.ts`.
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "./Icon";
+import { InThreadContext } from "./LabProjectContext";
 import { useLabChoice } from "./labState";
 import {
   PanelBar,
@@ -719,7 +720,8 @@ export function DevicesPanel() {
   // Interactive legacy fixture state
   const [hosts, setHosts] = useState<DeviceHost[]>(INITIAL_HOSTS);
   const [devices, setDevices] = useState<DeviceSummary[]>(INITIAL_DEVICES);
-  const [vms] = useState<VmCandidate[]>(INITIAL_VMS);
+  const inThread = useContext(InThreadContext);
+  const [vms] = useState<VmCandidate[]>(() => INITIAL_VMS.map((vm) => ({ ...vm, current: vm.current && inThread })));
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(INITIAL_ORBIT_DEVICES[0]!.id);
   const [screenTarget, setScreenTarget] = useState<ScreenTarget>({
     key: INITIAL_VMS[0]!.key,

@@ -2669,6 +2669,7 @@ pub(super) mod tests {
     ) -> ConnServerObservation {
         ConnServerObservation {
             host: None,
+            problem: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -3142,6 +3143,7 @@ pub(super) mod tests {
             None,
             Some(ConnServerObservation {
                 host: None,
+                problem: None,
                 provider_cli_pending: false,
                 install: ConnServerInstall::Missing,
                 active: None,

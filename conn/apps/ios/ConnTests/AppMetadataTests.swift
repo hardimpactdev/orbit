@@ -40,7 +40,7 @@ final class AppMetadataTests: XCTestCase {
         XCTAssertEqual(info["NSLocalNetworkUsageDescription"] as? String,
                        "Conn connects to your Orbit devices on the local network.")
         XCTAssertEqual(info["NSMicrophoneUsageDescription"] as? String,
-                       "Conn records your voice to dictate messages.")
+                       "Conn uses the microphone to dictate messages and for voice calls with Codex.")
         XCTAssertEqual(info["NSSpeechRecognitionUsageDescription"] as? String,
                        "Conn uses speech recognition on this device to turn your dictation into text.")
     }

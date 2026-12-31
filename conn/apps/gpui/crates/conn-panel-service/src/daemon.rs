@@ -505,6 +505,16 @@ fn live(entry: &SessionEntry<Session>) -> bool {
     entry.detached_since.is_none() && entry.snapshot.config.capabilities.api_send
 }
 
+/// Sends `event` to the session's streams. One that tells the session's state is recorded first:
+/// a stream that opens from then on starts with it, and one open already gets it in order.
+fn push_to(entry: &mut SessionEntry<Session>, event: &SseEvent) {
+    let bridge = &entry.server.bridge;
+    if sse::record(event, &mut entry.snapshot.config) {
+        bridge.update(&entry.snapshot.config);
+    }
+    bridge.shared().sse.push(event);
+}
+
 /// The core: the session table, the active shell and the bridges.
 struct Core {
     state: ServiceState<Session>,
@@ -1095,15 +1105,15 @@ impl Core {
     }
 
     fn push_event(&mut self, session_id: BridgeSessionId, event: &SseEvent) {
-        if let Some(entry) = self.state.get(session_id).filter(|entry| live(entry)) {
-            entry.server.bridge.shared().sse.push(event);
+        if let Some(entry) = self.state.get_mut(session_id).filter(|entry| live(entry)) {
+            push_to(entry, event);
         }
     }
 
     fn broadcast_event(&mut self, upstream_key: &str, event: &SseEvent) {
         for entry in self.state.iter_mut() {
             if live(entry) && entry.snapshot.config.upstream_key.as_deref() == Some(upstream_key) {
-                entry.server.bridge.shared().sse.push(event);
+                push_to(entry, event);
             }
         }
     }

@@ -23,6 +23,7 @@ const THREADS: &str = r#"- `conn_thread_launch` and `create_threads` make new to
 const SECRETS: &str = r#"- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument."#;
 const CHILD_SECRETS: &str = "- If only the user can supply a secret, ask your parent to handle that step securely. Never ask for secrets in chat.";
 const SCHEDULING: &str = r#"Asked only to schedule: `schedule_task` without running its prompt.
+- Asked for a monitor, reminder or recurring check, other than watching a pull request: use Conn's `schedule_task`, not a provider-native schedule, cron or timer tool.
 - Conn tools may load late. Try the name once before you call it absent."#;
 /// Conn's `### Background work you wait on` (Claude's text), for Codex's background commands.
 const BACKGROUND_WAIT: &str = "- To wait for a background command you started (tests, a build), call `conn_background_wait` with its session ID before you end your turn. Do not mark work you leave running, or PRs.";

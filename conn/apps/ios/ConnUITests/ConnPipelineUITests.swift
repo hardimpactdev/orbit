@@ -183,7 +183,7 @@ final class ConnPipelineUITests: XCTestCase {
         openThread("mock-agents")
         XCTAssertTrue(field.waitForExistence(timeout: 20))
         XCTAssertFalse(app.descendants(matching: .any)["thread.agents"].exists, "no agents capsule")
-        app.buttons["thread.moreButton"].tap()
+        app.buttons["thread.titlePill"].tap()
         let heading = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Subagents")).firstMatch
         XCTAssertTrue(heading.waitForExistence(timeout: 10))
         print("PIPELINE-RESULT subagents=\(heading.label)")

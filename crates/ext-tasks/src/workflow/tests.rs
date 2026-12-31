@@ -1430,7 +1430,7 @@ pub(super) async fn apply_with(task: i64, observation: &Observation, receipts: &
         return false;
     };
     Box::pin(tasks::transaction(async {
-        advance(task, observation, turn).await
+        advance(&wake_tests::Fake::default(), task, observation, turn).await
     }))
     .await
     .unwrap();
@@ -1651,7 +1651,7 @@ async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Applic
     active.nudged = true;
     store::save(group.id, &moved).await.unwrap();
     Box::pin(tasks::transaction(async {
-        advance(group.id, &done, stale).await
+        advance(&wake_tests::Fake::default(), group.id, &done, stale).await
     }))
     .await
     .unwrap();

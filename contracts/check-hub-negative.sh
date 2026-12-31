@@ -97,8 +97,8 @@ conn_target="$negative_root/conn-root"
 api_target="$negative_root/conn-hub-api"
 run_target="$negative_root/conn-hub-api-gen"
 export_target="$negative_root/contracts-export"
-for production in "$repo/target" "$repo/target/conn-root" "$repo/target/conn-hub-api" "$repo/contracts/target" \
-  "${CONN_ROOT_TARGET:-}" "${CONN_HUB_API_TARGET:-}" "${CONTRACTS_TARGET:-}"; do
+for production in "$repo/target" "$repo/conn/target" "$crate/target" "$repo/contracts/target" \
+  "${CARGO_TARGET_DIR:-}" "${CARGO_BUILD_TARGET_DIR:-}" "${CONN_ROOT_TARGET:-}" "$target" "${CONTRACTS_TARGET:-}"; do
   for own in "$conn_target" "$api_target" "$run_target" "$export_target"; do
     [ "$own" != "$production" ] || fail "negative target $own is a production target"
   done
@@ -161,11 +161,11 @@ conn_orbit_fixture_tests=(
 conn_orbit_in() { # conn_orbit_in <copy root> <log> [test names...]
   local root=$1 log=$2
   shift 2
-  CARGO_TARGET_DIR="$conn_target" run_in "$root/conn" test --locked "${jobs[@]}" -p conn-orbit --lib \
+  run_in "$root/conn" "$conn_target" test --locked -p conn-orbit --lib \
     --no-fail-fast -- --exact "$@" >"$log" 2>&1
 }
 api_in() { # api_in <copy root> <log>
-  crate_tests "$1/$crate_rel" "$api_target" --no-fail-fast >"$2" 2>&1
+  run_in "$1/$crate_rel" "$api_target" test --locked --no-fail-fast >"$2" 2>&1
 }
 
 if [ "$only_routes" != 1 ]; then
@@ -245,7 +245,7 @@ regen=$(conn_copy regenerated)
 edit_rs "$regen/contracts/hub-shared-operations/src/wire.rs" \
   $'    #[cfg_attr(feature = "schema", schemars(extend("format" = "uri")))]\n    pub url: String,\n' \
   $'    #[cfg_attr(feature = "schema", schemars(extend("format" = "uri")))]\n    #[serde(rename = "server_url")]\n    pub url: String,\n'
-CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$export_target" run_in "$regen/contracts" run --locked -q "${jobs[@]}" \
+CARGO_NET_OFFLINE=true run_in "$regen/contracts" "$export_target" run --locked -q \
   -p orbit-hub-openapi -- --base "$regen/docs/openapi.json" --fixtures "$regen/contracts" --out "$work/n-openapi.json" \
   >"$work/n-export.log" 2>&1 || { cat "$work/n-export.log"; fail "n: the copy's exporter failed"; }
 python3 -I - "$work/n-openapi.json" <<'EOF2' || fail "n: the export does not carry the renamed field"
@@ -254,7 +254,7 @@ held = json.load(open(sys.argv[1]))["components"]["schemas"]["ConnHeldSession"]
 assert "server_url" in held["required"] and "url" not in held["properties"], held["required"]
 EOF2
 cp "$work/n-openapi.json" "$regen/docs/openapi.json"
-CARGO_TARGET_DIR="$run_target" run_in "$regen/$crate_rel" run --locked -q "${jobs[@]}" --features gen >"$work/n-gen.log" 2>&1 ||
+run_in "$regen/$crate_rel" "$run_target" run --locked -q --features gen >"$work/n-gen.log" 2>&1 ||
   { cat "$work/n-gen.log"; fail "n: regeneration failed"; }
 conn_orbit_in "$regen" "$work/n-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
   fail "n: conn-orbit on a renamed held-session field passed its caller tests"

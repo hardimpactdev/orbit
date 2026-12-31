@@ -67,6 +67,7 @@ const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
 const DELIVERY_UNAVAILABLE: &str = "conn.unavailable: Conn could not deliver the annotation";
 const TASK_UNAVAILABLE: &str = "conn.unavailable: Conn could not take the task event";
 const CATALOG_UNAVAILABLE: &str = "conn.unavailable: Conn did not acknowledge the model catalog";
+const PERMISSION_DENIED: &str = "conn.unavailable: permission_denied (EPERM/EACCES) opening a Conn session. Check agent access to the Conn state directory and Full Disk Access on macOS.";
 const ENVIRONMENT_MISMATCH: &str = "conn.environment_mismatch: Conn serves another environment";
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -161,19 +162,35 @@ impl<I> Relay<I> {
                 let environment = environment.to_owned();
                 tokio::task::spawn_blocking(move || host_prompt(&environment))
                     .await
-                    .map_err(|_| unavailable)?
+                    .unwrap_or_else(|_| Err("host prompt worker stopped".into()))
             }
         }
         .map_err(|error| {
-            if error.starts_with("conn.environment_mismatch:") {
-                ENVIRONMENT_MISMATCH
+            use orbit_proto::conn_server::HostConnServerProblem as Problem;
+            // Never emit discovery output, CLI arguments or a session token.
+            let (problem, reason) = if error.starts_with("conn.environment_mismatch:") {
+                ("environment_mismatch", ENVIRONMENT_MISMATCH)
             } else {
-                unavailable
-            }
+                match crate::conn_guest::host::problem(&error) {
+                    Problem::PermissionDenied => ("permission_denied", PERMISSION_DENIED),
+                    Problem::Missing => ("missing", "conn.unavailable: check the host Conn Server installation and environment-id"),
+                    _ => ("unreachable", unavailable),
+                }
+            };
+            tracing::warn!(environment_id = environment, instance_id, problem, reason, "Could not open Conn delivery session");
+            reason
         })?;
         session
             .verify_environment(&self.http, environment, unavailable)
-            .await?;
+            .await
+            .inspect_err(|reason| {
+                tracing::warn!(
+                    environment_id = environment,
+                    instance_id,
+                    reason,
+                    "Could not verify Conn delivery environment"
+                );
+            })?;
         Ok(session)
     }
 

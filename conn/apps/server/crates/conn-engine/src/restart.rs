@@ -503,22 +503,6 @@ fn stop_requested(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<bool
     Ok(!settled && commands::interrupt_request(tx, &parent_id, task_run)?.is_some())
 }
 
-/// A runtime request of the run still waits for an answer (`unstartedRuns`).
-fn request_pending(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<bool> {
-    let run_id = run["id"].as_str().unwrap_or_default();
-    for request in tx.entities_where(thread_id, "runtimeRequests", "status", "pending")? {
-        let node = request["nodeId"]
-            .as_str()
-            .map(|id| tx.entity(thread_id, "nodes", id))
-            .transpose()?
-            .flatten();
-        if node.is_some_and(|n| n["runId"] == run_id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// What a restart does with a run whose prompt the provider never accepted
 /// (`reconcileProjection`).
 enum Unaccepted {
@@ -549,7 +533,7 @@ fn unaccepted(
     let delivered_elsewhere =
         message["notification"].is_object() || message["delegatedCompletion"].is_object();
     let scheduled = message["scheduledTaskId"].is_string();
-    if request_pending(tx, thread_id, run)? {
+    if commands::request_pending(tx, thread_id, run)? {
         return Ok(Unaccepted::Cancel);
     }
     if message["createdBy"] == "user" && !scheduled && !delivered_elsewhere {

@@ -64,6 +64,10 @@ pub struct EngineConfig {
     /// folder they ran in (`place_scratch`).
     pub scratch: Option<PathBuf>,
     pub projects: Vec<ProjectConfig>,
+    /// Folders that are links to the folder of a project, as `(link, folder)`. At open, before
+    /// `projects` are added, the project of a link moves to the folder with its settings and
+    /// threads (`projects::move_project`). The caller has checked that both are one directory.
+    pub linked_roots: Vec<(String, String)>,
     pub providers: Vec<Arc<dyn Provider>>,
     /// The server's shared, changing list of instances. When set, it replaces `providers`.
     pub provider_set: Option<conn_provider::ProviderSet>,
@@ -175,6 +179,7 @@ impl EngineConfig {
             home: None,
             scratch: None,
             projects: vec![],
+            linked_roots: vec![],
             providers: vec![],
             provider_set: None,
             idle_session: IdleTimeout::ProviderDefault,
@@ -387,7 +392,7 @@ pub(crate) struct Inner {
     pub(crate) idle_session: IdleTimeout,
     /// Raised when outbox rows may be claimable (`outbox.rs`); the effect worker waits on it.
     pub(crate) effects_wake: Arc<tokio::sync::Notify>,
-    /// Notified after each effect's row settles ([`Inner::schedules_disabled`]).
+    /// Notified after each effect that ran, once its row settled ([`Inner::schedules_disabled`]).
     pub(crate) effect_settled: tokio::sync::Notify,
     /// The effect worker started ([`Inner::ensure_effect_worker`]).
     pub(crate) effect_worker: std::sync::atomic::AtomicBool,
@@ -527,6 +532,9 @@ impl SqliteEngine {
             .unwrap_or_else(|| home.join("scratch"));
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
+        for (link, folder) in &config.linked_roots {
+            crate::projects::move_project(&mut tx, link, folder)?;
+        }
         for project in &config.projects {
             // A configured folder that is the scratch folder: a row there (deleted, or the No
             // project) settles it, and `place_scratch` refuses another live one. Without a row
@@ -643,6 +651,9 @@ impl SqliteEngine {
             effects.extend(crate::families::finalize_tasks(&mut tx, thread_id)?);
         }
         tx.enqueue(None, &effects)?;
+        if config.recover_runs {
+            crate::orbit_tasks::reconcile_failed_targets(tx.sql(), None)?;
+        }
         tx.commit(None)?;
         let readers = Arc::new(ReadPool::open(
             &config.database,
@@ -1086,7 +1097,7 @@ impl Inner {
 
     /// Runs `f` on the writer connection and classifies a failed `StoreResult` as
     /// [`DispatchError::StoreBusy`] when SQLite reported `BUSY` or `LOCKED`.
-    async fn db_store<T: Send + 'static>(
+    pub(crate) async fn db_store<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
     ) -> Result<T, DispatchError> {
@@ -3371,6 +3382,16 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(crate::OrbitCompletion, String)>, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| store.pending_orbit_settlements())
+                .await
+        })
+    }
+
     fn orbit_settle_target(
         &self,
         completion: &crate::OrbitCompletion,
@@ -3379,6 +3400,71 @@ impl Engine for SqliteEngine {
         Box::pin(async move {
             self.inner
                 .read(move |store| store.orbit_settle_target(&completion))
+                .await
+        })
+    }
+
+    fn orbit_wake_origin_run(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.orbit_wake_origin_run(&completion))
+                .await
+        })
+    }
+
+    fn await_orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitSettleTarget>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            loop {
+                let mut settled = std::pin::pin!(self.inner.effect_settled.notified());
+                let mut shutdown = std::pin::pin!(self.inner.shutdown_wake.notified());
+                // Listen before reading, so a settlement or shutdown right after is not missed.
+                settled.as_mut().enable();
+                shutdown.as_mut().enable();
+                if self
+                    .inner
+                    .engine_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(None);
+                }
+                let check = completion.clone();
+                let (target, steer_pending) = self
+                    .inner
+                    .read(move |store| store.orbit_settle_state(&check))
+                    .await?;
+                if !steer_pending {
+                    return Ok(target);
+                }
+                tokio::select! {
+                    () = settled => {}
+                    () = shutdown => return Ok(None),
+                }
+            }
+        })
+    }
+
+    fn keep_orbit_completion(
+        &self,
+        completion: &crate::OrbitCompletion,
+        run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let completion = completion.clone();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .write(move |tx| crate::orbit_tasks::keep_completion(tx, &completion, &run_id))
                 .await
         })
     }

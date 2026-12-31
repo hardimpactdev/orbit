@@ -18,17 +18,18 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{future::try_join_all, join, try_join};
 use orbit_proto::{
     dashboard::{
-        Count, Disk, Forecast, Machine, MachineUse, Metric, NoForecast, Query, Reason, Series,
-        Volume, Window,
+        Change, Count, Disk, Forecast, Machine, MachineUse, Metric, NoForecast, Query, Reason,
+        Series, Volume, Window,
     },
     metrics::NODE_EXPORTER_JOB,
 };
 
-use super::{Line, Load, Prometheus, Run, SCRAPE, number, runs};
+use super::{HOUR, Line, Load, Prometheus, Run, SCRAPE, both, number, runs};
 
 /// The most series of CPU time: one for each mode of each thread. A month of that many takes most of the time an answer has.
 const MAX_CPU_SERIES: usize = 4000;
-const MAX_VOLUMES: usize = 1000;
+/// The most volumes in the week before the end, which is all that is read of them in any period.
+pub(super) const MAX_VOLUMES: usize = 1000;
 /// The file systems on a disk of the machine, which keep their data over a restart. The others are in memory, on the network, over
 /// other ones, or can never be written.
 const PERSISTENT: &str = "ext[234]|xfs|btrfs|zfs|f2fs|bcachefs|jfs|nilfs2|reiserfs|vfat|msdos|exfat|ntfs3?|fuseblk|apfs|hfs(?:plus)?|ufs";
@@ -54,8 +55,8 @@ pub(super) async fn read(prometheus: &Prometheus<'_>, query: &Query) -> Vec<Mach
     );
     let uses = machines.iter().map(|machine| {
         let series = |metric: Metric, found: &Result<Measured, Reason>| {
-            Series::build(query, metric, metric.groups()[0], |window| {
-                // A bucket is one part, and a window has all of its buckets.
+            // A bucket is one part, and a window has all of its buckets.
+            let parts = |window: Window| {
                 let parts = window.split(query.period.bucket()).into_iter();
                 let parts = parts.map(|part| {
                     let count = match (&scrapes, found) {
@@ -64,8 +65,13 @@ pub(super) async fn read(prometheus: &Prometheus<'_>, query: &Query) -> Vec<Mach
                     };
                     (part, count)
                 });
-                Count::mean(&parts.collect::<Vec<_>>())
-            })
+                parts.collect::<Vec<_>>()
+            };
+            let mean = |window| Count::mean(&parts(window));
+            Series {
+                change: Change::between_means(&parts(query.previous()), &parts(query.current())),
+                ..Series::build(query, metric, metric.groups()[0], mean)
+            }
         };
         let newest = scrapes.as_ref().ok();
         let newest = newest.and_then(|(_, newest)| newest.get(&machine.id).copied());
@@ -372,7 +378,7 @@ async fn memory(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, 
 async fn cpu(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, Reason> {
     let series = selector("node_cpu_seconds_total", query, "");
     prometheus
-        .check_size(&series, MAX_CPU_SERIES, query)
+        .check_size(&series, MAX_CPU_SERIES, both(query))
         .await?;
     let by = MACHINE.join(", ");
     let modes = |length: i64| {
@@ -571,9 +577,13 @@ async fn volumes(prometheus: &Prometheus<'_>, query: &Query) -> Result<Volumes, 
         selector(&name, query, &format!(",fstype=~\"{PERSISTENT}\""))
     };
     let (size, available) = (of("size_bytes"), of("avail_bytes"));
-    prometheus.check_size(&size, MAX_VOLUMES, query).await?;
+    let end = query.current().end;
+    // The first of the week's hours that are looked at begins up to an hour before the week.
+    let start = end - WEEK - HOUR;
+    let week = Window { start, end };
+    prometheus.check_size(&size, MAX_VOLUMES, week).await?;
     let read = async |expression: String| {
-        let run = Run::moment(query.current().end);
+        let run = Run::moment(end);
         let lines = prometheus.range(expression, run, Load::Light).await?;
         let mounts = lines.iter().map(|line| {
             let label = |name| line.metric.get(name).cloned().ok_or(Reason::Unavailable);

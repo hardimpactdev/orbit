@@ -25,9 +25,10 @@ sequenceDiagram
     H->>A: metrics.dashboard with the resource, its reach, the epoch of the counters, the end and the period
     %%> The question changes nothing on the node. While no agent takes calls it is sent again
     par What the Hub counted, in whole hours
-      A->>P: Read deploys and task results by Project, and Operations by node
+      A->>P: Read deploys, delivered merges and task results by Project, and Operations by node
       %%> - every selector names what the question reaches before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
       %%> - succeeded, failed and cancelled are series of their own, and so are completed and cancelled tasks
+      %%> - the merges that reached production are one histogram of the time they took. Its last bucket is how many there are. That is no number of deploys
       %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
       opt The question reaches the whole fleet
         A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
@@ -41,9 +42,10 @@ sequenceDiagram
       %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
     and Their volumes, at the end of the period
       A->>P: Read size, free and available space, and a week of both
-      %%> Every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - at one end every period has the same volumes
     end
-    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000
+    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000. They are counted over the time that is read: both windows, and for volumes the week before the end
     %%> - a part that fails or takes too long is a gap with its reason, and the others stay. The tokens by model say by themselves whether there are none or they could not be read. One of the four queries at a time is always kept for the smaller parts
     P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
     A->>A: Add the hours up to buckets, the current window and the previous one
@@ -51,7 +53,7 @@ sequenceDiagram
     %%> - the previous window is the current one a period earlier, so as much time has passed in both. It has the same buckets, each a period earlier
     %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
     %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
-    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation there is none
+    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation or a matched merge there is none, and never a time of zero
     %%> - CPU and memory of a window are the mean of its buckets, by their length
     alt Every scrape is there and has the counter
       Note over A: complete
@@ -61,8 +63,12 @@ sequenceDiagram
       Note over A: gap without a value
       %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
     end
-    opt Both windows are complete
-      A->>A: Compare them
+    opt At least 95% of the hours of each window are complete, and all hours of both have one epoch
+      A->>A: Compare the average per complete hour, times the length of the window
+      %%> - an hour that misses anything is left out as a whole. The hour in progress counts by its length
+      %%> - CPU and memory compare the mean of their complete buckets, by the same limit
+      %%> - a restore can hide from every hour, during an outage or between the windows. So the epochs of all hours count together
+      %%> - the times compare only between two complete windows
     end
     A->>A: Forecast when the fullest volume of each machine is full
     alt Its size changed within the week
@@ -76,7 +82,7 @@ sequenceDiagram
     end
     alt The node answers the question
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
-      %%> The Hub checks that the answer fits the question and compares only complete windows. It calculates nothing
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable

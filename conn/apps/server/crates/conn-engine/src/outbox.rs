@@ -17,7 +17,7 @@
 //! A rollback keeps its phase in its row's `progress` (`rollback.rs`): upstream has no such journal;
 //! it lets a restart tell whether the provider was asked to roll back.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::commands::Effect;
@@ -410,6 +410,43 @@ impl Store {
             .map_err(err)
     }
 
+    /// The latest `attemptId` and `modelSelection` recorded for a steer of `message_id` into
+    /// `run_id`, so unread or provider-declined steers reuse the same fallback receipt as
+    /// [`crate::engine::Inner::steer`].
+    pub(crate) fn latest_steer_attempt(
+        conn: &Connection,
+        thread_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) -> StoreResult<(Option<String>, Option<Value>)> {
+        let payload: Option<String> = conn
+            .prepare_cached(
+                "SELECT payload FROM effect_outbox
+                 WHERE thread_id = ?1
+                   AND effect_type = 'provider-turn.steer'
+                   AND json_extract(payload, '$.runId') = ?2
+                   AND json_extract(payload, '$.messageId') = ?3
+                 ORDER BY id DESC
+                 LIMIT 1",
+            )
+            .map_err(err)?
+            .query_row(params![thread_id, run_id, message_id], |row| row.get(0))
+            .optional()
+            .map_err(err)?;
+        let Some(payload) = payload else {
+            return Ok((None, None));
+        };
+        let Ok(Effect::Steer {
+            attempt_id,
+            model_selection,
+            ..
+        }) = serde_json::from_str::<Effect>(&payload)
+        else {
+            return Ok((None, None));
+        };
+        Ok((attempt_id.filter(|id| !id.is_empty()), model_selection))
+    }
+
     fn now_iso(&self) -> String {
         conn_support::time::iso_from_ms(self.now_millis())
     }
@@ -633,6 +670,22 @@ impl Store {
                 [&now],
             )
             .map_err(err)?;
+        // A completed turn cannot confirm delivery of a lost steer. Match the
+        // current run too, so a rebound wake still settles after its follow-up.
+        if replay {
+            tx.execute(
+                "UPDATE orbit_task_completions AS c SET outcome = 'kept'
+                 WHERE c.outcome = 'pending' AND c.idle = 0
+                   AND c.run_id IS NOT NULL AND c.wake_id IS NOT NULL
+                   AND (SELECT e.status FROM effect_outbox e
+                        WHERE e.thread_id = c.thread_id AND e.effect_type = 'provider-turn.steer'
+                          AND e.payload ->> '$.runId' = c.run_id
+                          AND e.payload ->> '$.messageId' = c.wake_id
+                        ORDER BY e.id DESC LIMIT 1) IN ('cancelled', 'failed')",
+                [],
+            )
+            .map_err(err)?;
+        }
         let requeued = tx
             .execute(
                 "UPDATE effect_outbox

@@ -32,6 +32,9 @@ pub struct Config {
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.orbit:4223`. None when unset.
     pub realtime_url: Option<String>,
+    /// `ORBIT_HUB_URL`: the HTTP origin nodes reach this Hub at, such as `https://hub.example.com:8443`. None when unset:
+    /// nodes are then told none, and nothing else stands in for it.
+    pub hub_url: Option<String>,
     /// `ORBIT_BUS_ENDPOINT`: the message bus of a fleet where no node holds the `bus` role.
     pub bus_endpoint: Option<orbit_bus_proto::Endpoint>,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
@@ -90,6 +93,20 @@ pub(crate) fn nats_seed() -> anyhow::Result<String> {
     let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
     nats_auth::Keys::from_seed(&seed)?;
     Ok(seed)
+}
+
+/// `ORBIT_HUB_URL` as [`orbit_proto::hub_url::parse`] writes it. Unset or empty is none. An error never repeats the value,
+/// which may hold credentials.
+fn hub_url() -> anyhow::Result<Option<String>> {
+    use orbit_proto::hub_url::{VAR, parse};
+    match std::env::var(VAR) {
+        Ok(text) if text.is_empty() => Ok(None),
+        Ok(text) => parse(&text)
+            .map(Some)
+            .map_err(|error| anyhow::anyhow!("{VAR} {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{VAR} must be UTF-8"),
+    }
 }
 
 /// `first-last`, two ports from 1024 up with `first <= last` (Orbit's upstream ports are 3800-3999).
@@ -185,6 +202,7 @@ impl Config {
             std::env::var("ORBIT_AGENT_NATS_URL").ok(),
         )?;
         let realtime_url = nats_config::realtime_url()?.map(String::from);
+        let hub_url = hub_url()?;
         let bus_endpoint = bus_link::configured(wireguard_network)?;
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
@@ -210,6 +228,7 @@ impl Config {
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url: broker.agent_url().to_owned(),
+                hub_url: hub_url.clone(),
                 firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
@@ -233,6 +252,7 @@ impl Config {
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url,
+            hub_url,
             bus_endpoint,
             github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
             release_keep,
@@ -491,6 +511,8 @@ pub struct AppState {
     pub egress_changed: Arc<tokio::sync::Notify>,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
+    /// The HTTP origin nodes are told to reach this Hub at (`ORBIT_HUB_URL`).
+    pub hub_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
     /// Every node's open live log streams.
     pub log_streams: logs::Streams,
@@ -641,6 +663,7 @@ impl AppState {
             nats_connection,
             egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
+            hub_url: config.hub_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -720,6 +743,7 @@ impl AppState {
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             egress_changed: Arc::default(),
             realtime_url: None,
+            hub_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
             task_git_remote: None,
@@ -1002,13 +1026,15 @@ mod settings_tests {
         if std::env::var_os(CHILD).is_some() {
             let config = Config::from_env().unwrap();
             println!(
-                "read: keep={} hosts={} label={:?} prefix={} keys={}",
+                "read: keep={} hosts={} label={:?} prefix={} keys={} url={:?}",
                 config.release_keep,
                 config.hub_hosts.allows("fleet.example.com"),
                 crate::operations::conn::hub_label(),
                 config.bootstrap.prefix,
                 config.bootstrap.key_dir.display(),
+                config.hub_url,
             );
+            assert_eq!(config.bootstrap.hub_url, config.hub_url);
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1017,8 +1043,8 @@ mod settings_tests {
             .unwrap()
             .execute_batch("CREATE TABLE sample (n INTEGER)")
             .unwrap();
-        let read = |settings: &[(&str, &str)]| {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let start = |settings: &[(&str, &str)]| {
+            std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "--nocapture",
@@ -1031,13 +1057,16 @@ mod settings_tests {
                 .env("ORBIT_NATS_SEED", format!("base64:{}=", "A".repeat(43)))
                 .envs(settings.iter().copied())
                 .output()
-                .unwrap();
+                .unwrap()
+        };
+        let read = |settings: &[(&str, &str)]| {
+            let child = start(settings);
             let output = String::from_utf8(child.stdout).unwrap();
             assert!(child.status.success(), "{output}");
             let (_, line) = output.split_once("read: ").unwrap();
             line.lines().next().unwrap().to_owned()
         };
-        let unset = "keep=3 hosts=false label=None prefix=orbit keys=/etc/orbit/ssh";
+        let unset = "keep=3 hosts=false label=None prefix=orbit keys=/etc/orbit/ssh url=None";
         assert_eq!(read(&[]), unset);
         // Settings the Hub does not know change nothing, whatever they hold.
         assert_eq!(
@@ -1054,9 +1083,29 @@ mod settings_tests {
                 ("ORBIT_HUB_HOSTS", "fleet.example.com"),
                 ("ORBIT_HUB_LABEL", "Fleet Hub"),
                 ("ORBIT_NAME_PREFIX", "orbit-alt"),
+                ("ORBIT_HUB_URL", "https://fleet.example.com:8443/"),
             ]),
-            r#"keep=5 hosts=true label=Some("Fleet Hub") prefix=orbit-alt keys=/etc/orbit-alt/ssh"#
+            r#"keep=5 hosts=true label=Some("Fleet Hub") prefix=orbit-alt keys=/etc/orbit-alt/ssh url=Some("https://fleet.example.com:8443")"#
         );
+        assert_eq!(read(&[("ORBIT_HUB_URL", "")]), unset);
+
+        // A damaged origin stops the Hub, and what it says holds no part of the value.
+        for url in [
+            "fleet.example.com:8443",
+            "https://synthetic-user:synthetic-secret@fleet.example.com",
+            "https://fleet.example.com/?token=synthetic-secret",
+        ] {
+            let refused = start(&[("ORBIT_HUB_URL", url)]);
+            assert!(!refused.status.success(), "{url}");
+            let said = [refused.stdout, refused.stderr].concat();
+            let said = String::from_utf8(said).unwrap();
+            assert!(
+                said.contains("ORBIT_HUB_URL must be an http or https origin"),
+                "{said}"
+            );
+            assert!(!said.contains("synthetic-"), "{said}");
+            assert!(!said.contains("fleet.example.com"), "{said}");
+        }
     }
 
     #[test]

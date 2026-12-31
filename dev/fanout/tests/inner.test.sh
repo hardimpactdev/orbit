@@ -62,6 +62,9 @@ done
 bootstrap=$(sed -n '/^bootstrap_hub() {/,/^GW$/p' "$HERE/inner-setup.sh")
 check "a fresh Hub guest enables its units" "$(grep '^systemctl enable' <<<"$bootstrap")" "systemctl enable --quiet nats-server.service orbit-hub.service"
 check "no unit of a fresh Hub guest starts the bus" "$(grep -cE '^(Wants|Requires)=.*orbit-bus' <<<"$bootstrap")" 0
+# A fresh Hub and one that a publish brings up to date name the same origin, at the port the Hub listens on.
+check "a fresh Hub guest has the fleet's origin" "$(grep '^ORBIT_HUB_URL=' <<<"$bootstrap") $(grep '^ORBIT_LISTEN=' <<<"$bootstrap")" \
+  "ORBIT_HUB_URL=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$INNER_HUB_URL"' t "$HERE") ORBIT_LISTEN=0.0.0.0:8080"
 # The Hub's address is where bus-config has the bus listen: the guest's own on the fleet's network, never a wildcard.
 check "the bus's address is the Hub guest's own" "$(grep -c '^ORBIT_SERVING_ADDRESS=10.232.2.11$' <<<"$bootstrap") $(grep -c '^GUESTS="[a-z]* 10.232.2.11 ' "$HERE/inner-setup.sh")" "1 1"
 check "no device opens a guest to the outside" "$(grep -cE 'config device add .* proxy' "$HERE/inner-setup.sh")" 0
@@ -79,7 +82,7 @@ out=$(converge_with 1); check "a build that stays only warns" "$?:$out" "0:$step
 printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$stub" >"$stub/systemctl"; chmod +x "$stub/systemctl"
 env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_ENV_SH"' t "$HERE")
 env_file=$stub/hub.env
-gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem 2>&1; }
+gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem http://10.232.2.11:8080 2>&1; }
 
 printf 'APP_KEY=base64:k\n' >"$env_file"
 gw_env >/dev/null
@@ -89,16 +92,18 @@ check "the Hub serving address is added" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env
 check "the inner WireGuard subnet is added" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
 check "the realtime WSS URL is added" "$(grep '^ORBIT_REALTIME_URL=' "$env_file")" "ORBIT_REALTIME_URL=wss://10.232.2.11:8443"
 check "the NATS WS PEM path is added" "$(grep '^ORBIT_NATS_WS_PEM=' "$env_file")" "ORBIT_NATS_WS_PEM=/etc/nats/ws.pem"
+check "the Hub's HTTP origin is added" "$(grep '^ORBIT_HUB_URL=' "$env_file")" "ORBIT_HUB_URL=http://10.232.2.11:8080"
 check "the key is kept" "$(grep -c '^APP_KEY=base64:k$' "$env_file")" 1
 check "the Hub restarts after a change" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
 rm "$stub/systemctl.log"
 check "a second run prints nothing" "$(gw_env)" ""
 check "a second run restarts nothing" "$(cat "$stub/systemctl.log" 2>/dev/null)" ""
-printf 'ORBIT_DOMAIN_SUFFIX=orbit\nORBIT_SERVING_ADDRESS=10.232.2.99\nORBIT_WIREGUARD_CIDR=10.44.0.0/24\n' >"$env_file"
+printf 'ORBIT_DOMAIN_SUFFIX=orbit\nORBIT_SERVING_ADDRESS=10.232.2.99\nORBIT_WIREGUARD_CIDR=10.44.0.0/24\nORBIT_HUB_URL=http://10.232.2.99:8080\n' >"$env_file"
 gw_env >/dev/null
 check "another suffix is replaced" "$(grep '^ORBIT_DOMAIN_SUFFIX=' "$env_file")" "ORBIT_DOMAIN_SUFFIX=test"
 check "another serving address is replaced" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "another WireGuard subnet is replaced" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
+check "another origin is replaced" "$(grep '^ORBIT_HUB_URL=' "$env_file")" "ORBIT_HUB_URL=http://10.232.2.11:8080"
 check "a missing key is made" "$(grep -c '^APP_KEY=base64:' "$env_file")" 1
 rm -f "$stub/systemctl.log"
 printf 'ORBIT_TOKEN=old\n' >>"$env_file"

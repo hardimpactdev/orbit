@@ -162,6 +162,23 @@ fn surface_policy(
     }
 }
 
+/// The document `url` is in and the part (`#...`) of it that it names, if any. Parsed as Chromium
+/// does, so one document is the same however its address is written: `https://a.test#/tasks` is in
+/// `https://a.test/`. `None` for what is no URL, which is no document's.
+fn document_and_part(url: &str) -> Option<(url::Url, Option<String>)> {
+    let mut document = url::Url::parse(url).ok()?;
+    let part = document.fragment().map(str::to_owned);
+    document.set_fragment(None);
+    Some((document, part))
+}
+
+/// Whether `url` names a part of the document at `shown`, so going there loads no document.
+fn is_part_of(url: &str, shown: &str) -> bool {
+    document_and_part(url).is_some_and(|(document, part)| {
+        part.is_some() && document_and_part(shown).is_some_and(|(shown, _)| shown == document)
+    })
+}
+
 /// A signed URL: a secret, so it never prints.
 pub struct SecretUrl(pub String);
 
@@ -848,7 +865,12 @@ impl IsolatedSurface {
     pub fn reload_page(&mut self, cx: &mut Context<'_, Self>) {
         self.load_state.begin_attempt();
         if let Some(view) = self.view.borrow().as_ref() {
-            view.load_url(&self.page_url);
+            if is_part_of(&self.page_url, &view.url()) {
+                // Chromium only scrolls to a part of the document it shows: nothing would load.
+                view.reload();
+            } else {
+                view.load_url(&self.page_url);
+            }
             return;
         }
         // The page went with its host: make a new one.
@@ -858,8 +880,8 @@ impl IsolatedSurface {
     /// Loads `url` in place of the host page's address, which it becomes, now or when the page is
     /// first made. Whether a new document loads: another part of the shown one loads none.
     pub fn open_address(&mut self, url: String) -> bool {
-        let document = |url: &str| url.split('#').next().map(str::to_owned);
-        let within = document(&url) == document(&self.page_url);
+        let document = |url: &str| document_and_part(url).map(|(document, _)| document);
+        let within = document(&url).is_some_and(|new| document(&self.page_url) == Some(new));
         self.page_url = url;
         let view = self.view.borrow();
         let Some(view) = view.as_ref() else {

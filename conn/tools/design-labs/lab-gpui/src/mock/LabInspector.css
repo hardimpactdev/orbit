@@ -80,14 +80,16 @@
   color: var(--i-muted);
 }
 .lab-inspector-row > div {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 2px;
   background: var(--i-field);
   border-radius: 7px;
 }
 .lab-inspector-row button {
+  flex: 1 0 auto;
+  min-width: 68px;
   padding: 5px 8px;
   border-radius: 5px;
   text-align: center;

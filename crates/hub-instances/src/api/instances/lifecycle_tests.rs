@@ -3869,8 +3869,9 @@ fn worker_ssr(web: std::net::Ipv4Addr) -> Value {
         "host_port": 20_002, "container_port": 13_714, "web_peer_ip": web.to_string()})
 }
 
-/// How many `restore_quiesced` orders a `fail-restore` transfer's worker refused.
-static REFUSED_RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The `fail-restore` transfers whose worker refused its first `restore_quiesced`.
+static REFUSED_RESTORES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The production transfer agent, with a retained worker that serves `LIVE` and an SSR service bound to the source web
 /// node, and Incus peer trust. A `fail-restore` transfer's worker refuses its first `restore_quiesced`.
@@ -3890,7 +3891,7 @@ fn split_transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_prot
         action::INSTANCE_SPLIT_WORKER_CUTOVER
             if params["phase"] == "restore_quiesced"
                 && transfer.starts_with("fail-restore")
-                && REFUSED_RESTORES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+                && REFUSED_RESTORES.lock().unwrap().insert(transfer.to_owned()) =>
         {
             Err(orbit_proto::ActionError::coded(
                 "deployment.not_ready",
@@ -5548,3 +5549,6 @@ async fn a_clone_with_a_public_domain_waits_for_the_web_ports(app: Application) 
     assert_eq!(sites_sent(agent, "three"), ["three.example.test"]);
     assert!(is_public(&s, "three").await);
 }
+
+#[path = "transfer_switch_tests.rs"]
+mod switch_order;

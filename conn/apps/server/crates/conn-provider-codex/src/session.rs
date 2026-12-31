@@ -3291,22 +3291,26 @@ impl Session for CodexSession {
                 .await
                 .map_err(call_failed_about(voice, "steer_turn"));
             if let Err(err) = steer_result {
-                // A steer Codex did not take is not waiting to be read; the caller handles it.
-                let removed = pending_steers
-                    .as_ref()
-                    .and_then(|steers| crate::lock(steers).remove(&client_user_message_id));
-                if let (Some(events), Some(steer)) = (&events, removed) {
-                    let _ = events
-                        .send(ProviderEvent::SteerUpdated {
-                            thread_id: steer.thread_id.into(),
-                            run_id: steer.run_id.into(),
-                            message_id: steer.message_id.into(),
-                            status: conn_provider::SteerStatus::Completed,
-                            at_prompt_start: None,
-                        })
-                        .await;
+                let Some(steers) = pending_steers else {
+                    return Err(err);
+                };
+                // Only a matching userMessage echo can have removed this registration.
+                // That records delivery even if the RPC reply was lost, including app notes.
+                let unread = crate::lock(&steers).remove(&client_user_message_id);
+                if let Some(steer) = unread {
+                    if let Some(events) = &events {
+                        let _ = events
+                            .send(ProviderEvent::SteerUpdated {
+                                thread_id: steer.thread_id.into(),
+                                run_id: steer.run_id.into(),
+                                message_id: steer.message_id.into(),
+                                status: conn_provider::SteerStatus::Completed,
+                                at_prompt_start: None,
+                            })
+                            .await;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             if !unsent.is_empty() {
                 let mut state = inner.lock();

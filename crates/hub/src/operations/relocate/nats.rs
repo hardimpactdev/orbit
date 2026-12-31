@@ -74,6 +74,9 @@ pub const SWITCH_WINDOW: Duration = Duration::minutes(30);
 /// The step id every order of the handoff names.
 const STEP_ID: &str = "nats-relocate";
 
+/// The handoff's window ended before the source was fenced.
+const EXPIRED: &str = "broker.handoff_expired";
+
 /// The longest wait for a managed source's fence answer, past the Orbit Agent's own 90-second exit budget.
 const FENCE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -114,6 +117,15 @@ impl Playbook for Nats {
 
     fn admit<'a>(&'a self, a: Admission<'a>) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
         Box::pin(admit(a))
+    }
+
+    /// The broker stands still on the destination until the source is fenced, long after its install: the fleet, the store and the fence
+    /// all count on the same two nodes.
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(open(m))
     }
 
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
@@ -265,6 +277,11 @@ where
     Ok(out)
 }
 
+async fn open(m: &Movement) -> Result<Option<paths::Admission>, JobError> {
+    m.open_role(&[paths::handoff(&m.from, &m.to, HANDOFF_PORT)])
+        .await
+}
+
 async fn install(m: &Movement) -> JobResult {
     once(INSTALLED, async {
         let node = db::get_node(&m.to)
@@ -307,15 +324,29 @@ async fn deadline() -> Result<DateTime<Utc>, JobError> {
         .map_err(|_| JobError::from("invalid recorded handoff deadline"))
 }
 
+/// Checks that the staged handoff is still authorized. The destination starts its broker for the first time only before the deadline, and
+/// a wait for a switch to strict access has no end of its own: whoever stops the source's broker after both would leave the fleet without
+/// any. A relocation that continues another one has no window: the source refuses the fence of a stage that is not its own.
+///
+/// # Errors
+///
+/// [`EXPIRED`] from the deadline on.
+async fn still_authorized() -> Result<(), JobError> {
+    if load_step(WINDOW).await?.is_some() && Utc::now() >= deadline().await? {
+        return Err(JobError::coded(
+            EXPIRED,
+            "the broker handoff's window ended with no fence of the source on record; nothing is fenced for it any more",
+        ));
+    }
+    Ok(())
+}
+
 async fn transfer(m: &Movement) -> JobResult {
     let plan = Plan::of(m)?;
     let url = plan
         .url
         .clone()
         .ok_or("the relocation names no broker URL")?;
-    if load_step(SOURCE_STAGED).await?.is_none() {
-        paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?;
-    }
     let deadline = deadline().await?;
     let stage = |side| BrokerHandoffStage {
         operation_id: m.id,
@@ -412,6 +443,8 @@ async fn transfer(m: &Movement) -> JobResult {
         Ok(json!({"switched": switched}))
     })
     .await?;
+    // The role does not move for a handoff that cannot end.
+    still_authorized().await?;
     Ok(json!({"broker_url": url, "deadline": deadline, "agents": plan.agents}))
 }
 
@@ -457,6 +490,11 @@ async fn retire(m: &Movement) -> JobResult {
     let restarted = m.state.broker.owner() == bdb::BrokerOwner::External
         && m.state.broker.hub_url() == settings.hub_url();
     if !restarted {
+        // The broker serves until the fence, so whoever goes on without an admission waits for a switch here at the latest.
+        if load_step(FENCED).await?.is_none() {
+            m.take_turn().await?;
+            still_authorized().await?;
+        }
         // This Hub still dials the old broker, which is not fenced yet (or a fence it refused).
         once(FENCED, fence(m)).await?;
         once(ACCEPTED, async {

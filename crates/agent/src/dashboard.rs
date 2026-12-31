@@ -72,21 +72,43 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         })),
         machines::read(prometheus, query),
     );
-    let (scrapes, newest) = match scrapes {
-        Ok((scrapes, newest)) => (Ok(scrapes), newest),
-        Err(reason) => (Err(reason), None),
+    let (scrapes, newest, restored) = match scrapes {
+        Ok((scrapes, newest, restored)) => (Ok(scrapes), newest, restored),
+        Err(reason) => (Err(reason), None, false),
     };
     let counted = Counted {
         scrapes,
+        restored,
         counters: counted.into_iter().collect(),
     };
     let mut reply = Reply::assemble(query, newest, |metric, group, window| {
         match Counter::of(metric) {
-            Some(Counter::Durations) => counted.quantile(group, window),
+            Some(counter @ (Counter::Durations | Counter::Deliveries)) => {
+                // Every merge took a time, so the bucket that has all of them is their count.
+                if metric == Metric::DeliveredMerges {
+                    counted.total(counter, "+Inf", window)
+                } else {
+                    counted.quantile(counter, group, window)
+                }
+            }
             Some(counter) => counted.total(counter, group, window),
             None => Count::new(None, BTreeSet::from([Reason::Unavailable])),
         }
     });
+    for series in &mut reply.series {
+        let group = match series.metric {
+            // The times stay compared between complete windows only.
+            Metric::OperationSeconds | Metric::MergeToProductionSeconds => {
+                series.change = series.change.filter(|_| !counted.restored);
+                continue;
+            }
+            Metric::DeliveredMerges => "+Inf",
+            _ => &series.group,
+        };
+        if let Some(counter) = Counter::of(series.metric) {
+            series.change = counted.change(counter, group, query);
+        }
+    }
     reply.models = query.reach.fleet.then(|| counted.models(query));
     reply.machines = machines;
     reply
@@ -96,6 +118,8 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Counter {
     Deploys,
+    /// The merges that went live by the upper bound of the time they took.
+    Deliveries,
     Tasks,
     Operations,
     /// The finished Operations by the upper bound of the time they took.
@@ -120,6 +144,7 @@ impl Counter {
     const fn of(metric: Metric) -> Option<Self> {
         Some(match metric {
             Metric::ProductionDeploys => Self::Deploys,
+            Metric::DeliveredMerges | Metric::MergeToProductionSeconds => Self::Deliveries,
             Metric::TaskResults => Self::Tasks,
             Metric::Operations => Self::Operations,
             Metric::OperationSeconds => Self::Durations,
@@ -132,6 +157,7 @@ impl Counter {
     const fn name(self) -> &'static str {
         match self {
             Self::Deploys => "orbit_production_deploys_total",
+            Self::Deliveries => "orbit_merge_to_production_seconds_bucket",
             Self::Tasks => "orbit_task_results_total",
             Self::Operations => "orbit_operations_total",
             Self::Durations => "orbit_operation_duration_seconds_bucket",
@@ -145,7 +171,7 @@ impl Counter {
         match self {
             Self::Deploys | Self::Tasks => &["result"],
             Self::Operations => &["status"],
-            Self::Durations => &["le"],
+            Self::Durations | Self::Deliveries => &["le"],
             Self::Tokens | Self::UnattributedTokens => &["type"],
             Self::Models => &["provider", "model"],
         }
@@ -153,7 +179,7 @@ impl Counter {
 
     const fn owner(self) -> Owner {
         match self {
-            Self::Deploys | Self::Tasks => Owner::Project,
+            Self::Deploys | Self::Deliveries | Self::Tasks => Owner::Project,
             Self::Operations => Owner::Node,
             Self::Durations | Self::Tokens | Self::UnattributedTokens | Self::Models => {
                 Owner::Nobody
@@ -163,7 +189,7 @@ impl Counter {
 
     const fn load(self) -> Load {
         match self {
-            Self::Operations | Self::Durations => Load::Heavy,
+            Self::Operations | Self::Durations | Self::Deliveries => Load::Heavy,
             Self::Deploys
             | Self::Tasks
             | Self::Tokens
@@ -179,7 +205,7 @@ impl Counter {
             Self::Deploys => known(Metric::ProductionDeploys),
             Self::Tasks => known(Metric::TaskResults),
             Self::Operations => known(Metric::Operations),
-            Self::Durations => group.parse::<f64>().is_ok(),
+            Self::Durations | Self::Deliveries => group.parse::<f64>().is_ok(),
             Self::Tokens | Self::UnattributedTokens => known(Metric::Tokens),
             Self::Models => true,
         }
@@ -190,6 +216,8 @@ impl Counter {
 fn counters(query: &Query) -> Vec<Counter> {
     let metrics = query.metrics().into_iter();
     let mut counters: Vec<_> = metrics.filter_map(Counter::of).collect();
+    // The merges and their times are one histogram.
+    counters.dedup();
     if counters.contains(&Counter::Tokens) {
         counters.push(Counter::Models);
     }
@@ -282,7 +310,7 @@ enum Probe {
     UnknownStart(Counter),
     /// How often the counters were scraped, as [`Due`] counts it.
     Scrapes,
-    /// How many epochs and addresses the counters had.
+    /// How many addresses the counters had in each epoch.
     Sources,
     /// How many of its minutes have a scrape at most five minutes before.
     Minutes,
@@ -295,7 +323,8 @@ impl Probe {
             | Self::Observed(counter)
             | Self::Resets(counter)
             | Self::UnknownStart(counter) => counter.labels(),
-            Self::Scrapes | Self::Sources | Self::Minutes => &[],
+            Self::Sources => &["epoch"],
+            Self::Scrapes | Self::Minutes => &[],
         }
     }
 
@@ -332,7 +361,7 @@ impl Probe {
                 )
             }
             Self::Scrapes => scrapes("sum", &epoch),
-            Self::Sources => format!("count(count_over_time({epoch}[{range}ms]))"),
+            Self::Sources => format!("count by (epoch) (count_over_time({epoch}[{range}ms]))"),
             Self::Minutes => {
                 format!("count_over_time(count(last_over_time({epoch}[5m]))[{length}ms:60s])")
             }
@@ -380,6 +409,8 @@ type Found = HashMap<(Probe, String, i64), f64>;
 struct Counted {
     /// The scrapes of all counters, as they are one target.
     scrapes: Result<Found, Reason>,
+    /// Whether the hours of both windows have more than one epoch. Then nothing compares, also when no single hour has two.
+    restored: bool,
     counters: HashMap<Counter, Result<Found, Reason>>,
 }
 
@@ -400,20 +431,36 @@ impl Counted {
         keys.map(|(_, group, _)| group.as_str()).collect()
     }
 
-    fn total(&self, counter: Counter, group: &str, window: Window) -> Count {
-        match self.read(counter) {
-            Err(reason) => Count::new(None, BTreeSet::from([reason])),
-            Ok((scrapes, own)) => {
-                let hours = window.split(HOUR).into_iter();
-                let hours = hours.map(|hour| count(scrapes, own, counter, group, hour));
-                Count::total(&hours.collect::<Vec<_>>())
-            }
-        }
+    /// What was counted in each hour of `window`.
+    fn hours(&self, counter: Counter, group: &str, window: Window) -> Vec<(Window, Count)> {
+        let read = self.read(counter);
+        let hours = window.split(HOUR).into_iter();
+        let hours = hours.map(|hour| {
+            let count = match read {
+                Err(reason) => Count::new(None, BTreeSet::from([reason])),
+                Ok((scrapes, own)) => count(scrapes, own, counter, group, hour),
+            };
+            (hour, count)
+        });
+        hours.collect()
     }
 
-    /// The `group` of the times that the Operations of `window` took, in seconds.
-    fn quantile(&self, group: &str, window: Window) -> Count {
-        let bounds = self.groups(Counter::Durations);
+    fn total(&self, counter: Counter, group: &str, window: Window) -> Count {
+        let hours = self.hours(counter, group, window).into_iter();
+        Count::total(&hours.map(|(_, count)| count).collect::<Vec<_>>())
+    }
+
+    fn change(&self, counter: Counter, group: &str, query: &Query) -> Option<Change> {
+        if self.restored {
+            return None;
+        }
+        let hours = |window| self.hours(counter, group, window);
+        Change::between_totals(&hours(query.previous()), &hours(query.current()))
+    }
+
+    /// The `group` of the times that what `counter` counted in `window` took, in seconds.
+    fn quantile(&self, counter: Counter, group: &str, window: Window) -> Count {
+        let bounds = self.groups(counter);
         // Without any bound there is still a reason, which the last one has.
         let bounds = if bounds.is_empty() {
             BTreeSet::from(["+Inf"])
@@ -423,7 +470,7 @@ impl Counted {
         let mut reasons = BTreeSet::new();
         let mut buckets = Vec::new();
         for text in bounds {
-            let count = self.total(Counter::Durations, text, window);
+            let count = self.total(counter, text, window);
             if let (Ok(bound), Some(value)) = (text.parse::<f64>(), count.value) {
                 buckets.push((bound, value));
             }
@@ -449,7 +496,7 @@ impl Counted {
             Some(ModelTokens {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
-                change: Change::between(&previous, &current),
+                change: self.change(Counter::Models, group, query),
                 current,
                 previous,
             })
@@ -461,7 +508,7 @@ impl Counted {
     }
 }
 
-/// The time that `share` of the Operations took at most, by how many took at most each bound. It is estimated as
+/// The time that `share` of the observations took at most, by how many took at most each bound. It is estimated as
 /// `histogram_quantile` does: evenly within a bucket, and the last finite bound for one that took longer than that.
 fn quantile(share: f64, mut buckets: Vec<(f64, f64)>) -> Option<f64> {
     buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -578,20 +625,30 @@ impl Prometheus<'_> {
         read
     }
 
-    /// The scrapes of the counters in each hour, and the newest one.
-    async fn scrapes(&self, query: &Query) -> Result<(Found, Option<DateTime<Utc>>), Reason> {
+    /// The scrapes of the counters in each hour, the newest one, and whether the hours have more than one epoch.
+    async fn scrapes(&self, query: &Query) -> Result<(Found, Option<DateTime<Utc>>, bool), Reason> {
         let probes = [Probe::Scrapes, Probe::Sources, Probe::Minutes];
-        try_join!(
+        let (mut found, newest) = try_join!(
             self.probes(&probes, query),
             self.newest_scrape(query.current().end)
-        )
+        )?;
+        // An hour itself needs only the number of its sources.
+        let sources: Vec<_> = found
+            .extract_if(|(probe, ..), _| *probe == Probe::Sources)
+            .collect();
+        let mut epochs = BTreeSet::new();
+        for ((probe, epoch, at), number) in sources {
+            *found.entry((probe, String::new(), at)).or_default() += number;
+            epochs.insert(epoch);
+        }
+        Ok((found, newest, epochs.len() > 1))
     }
 
     async fn counter(&self, counter: Counter, query: &Query) -> Result<Found, Reason> {
         let reach = &query.reach;
         let one = !reach.fleet && reach.projects.len() + reach.machines.len() == 1;
         let most = if one { MAX_SERIES } else { MAX_GRANTED_SERIES };
-        self.check_size(&selector(counter, query), most, query)
+        self.check_size(&selector(counter, query), most, both(query))
             .await?;
         let probes = [
             Probe::Increase(counter),
@@ -649,12 +706,12 @@ impl Prometheus<'_> {
         })
     }
 
-    /// Refuses more than `most` series before any query reads their samples.
-    async fn check_size(&self, selector: &str, most: usize, query: &Query) -> Result<(), Reason> {
+    /// Refuses more than `most` series in `window`, which the queries read, before any of them reads their samples.
+    async fn check_size(&self, selector: &str, most: usize, window: Window) -> Result<(), Reason> {
         let parameters = [
             ("match[]", selector.to_owned()),
-            ("start", seconds(query.previous().start)),
-            ("end", seconds(query.current().end)),
+            ("start", seconds(window.start)),
+            ("end", seconds(window.end)),
             ("limit", (most + 1).to_string()),
         ];
         let series: Vec<IgnoredAny> = self.read("series", &parameters).await?;
@@ -726,6 +783,14 @@ impl Prometheus<'_> {
         Ok(DateTime::from_timestamp_millis(
             (number(at)? * 1000.0) as i64,
         ))
+    }
+}
+
+/// Both windows of `query`, and what is between them.
+fn both(query: &Query) -> Window {
+    Window {
+        start: query.previous().start,
+        end: query.current().end,
     }
 }
 

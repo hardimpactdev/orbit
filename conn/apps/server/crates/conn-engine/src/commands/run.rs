@@ -15,7 +15,7 @@ use super::{Effect, active_run, is_live, is_null, queued_runs_in_delivery_order}
 /// Starts the next queued run when nothing is active (`startNextQueuedRun`). `only` picks one
 /// queued run, as `queued-run.start` does. Returns the effect that starts it.
 /// Whether the next queued run the queue would start runs on the failed run's provider.
-/// Stale pull request wakes at the head of the queue are dropped first, as upstream's
+/// Stale Orbit and pull request wakes at the head of the queue are dropped first, as upstream's
 /// `startNextQueuedRun` drops them before it compares providers.
 pub(crate) fn next_runs_on_failed_provider(
     tx: &mut Tx<'_>,
@@ -35,10 +35,8 @@ pub(crate) fn next_runs_on_failed_provider(
         else {
             return Ok(false);
         };
-        let message = match next["userMessageId"].as_str() {
-            Some(id) => tx.entity(thread_id, "messages", id)?,
-            None => None,
-        };
+        let message_id = next["userMessageId"].as_str().unwrap_or_default();
+        let message = tx.entity(thread_id, "messages", message_id)?;
         // Only a pull request wake needs the thread's history.
         let stale = match message.filter(crate::pull_requests::is_watch_wake) {
             Some(message) => crate::pull_requests::stale_wake(
@@ -48,7 +46,7 @@ pub(crate) fn next_runs_on_failed_provider(
             ),
             None => false,
         };
-        if !stale {
+        if !stale && !crate::orbit_tasks::stale_wake(tx, thread_id, message_id)? {
             break next;
         }
         let id = next["id"].as_str().unwrap_or_default().to_owned();
@@ -99,6 +97,35 @@ pub(crate) fn worktree_setup_pending(tx: &Tx<'_>, thread_id: &str) -> StoreResul
             .entities(thread_id, "runs")?
             .iter()
             .any(failed_worktree_setup))
+}
+
+/// Usage limits are checked at turn start, so they do not hold other providers.
+pub(crate) fn failure_holds_queue(failure: &Value) -> bool {
+    !matches!(
+        failure["class"].as_str(),
+        Some("validation_error" | "usage_limit")
+    )
+}
+
+/// A steer can be declined after the queue was held. Only the last executed run can
+/// still impose its failure hold, and only on work returning to its provider.
+pub(super) fn failed_run_holds_follow_up(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    source: &str,
+    instance: &str,
+) -> StoreResult<bool> {
+    if active_run(tx, thread_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(run) = latest_executed_run(tx, thread_id)? else {
+        return Ok(false);
+    };
+    Ok(run["id"] == source
+        && run["providerInstanceId"] == instance
+        && crate::shell::latest_root_failure(tx, thread_id, Some(&run))?
+            .as_ref()
+            .is_some_and(failure_holds_queue))
 }
 
 /// `usageLimitHoldsQueue`: the provider instance's last run failed on its usage limit, and
@@ -261,6 +288,7 @@ pub(super) fn start_next_queued_as(
         // and an annotation run queued before annotations became claims: its saved prompt may
         // name pins that are gone or claimed since.
         let stale = is_legacy_annotation_run(&run)
+            || crate::orbit_tasks::stale_wake(tx, thread_id, message_id)?
             || match &message {
                 Some(message) => crate::families::stale_question_wake(tx, thread_id, message)?,
                 None => false,

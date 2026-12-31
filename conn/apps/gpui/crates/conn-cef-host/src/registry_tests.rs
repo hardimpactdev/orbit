@@ -3791,6 +3791,105 @@ fn template_origins_must_run_somewhere_and_any_https_only_in_main_frames() {
     assert_eq!(sent, ["exact"]);
 }
 
+/// A page's policy brings scripts of its own, such as a web panel's bridge credentials. They run in
+/// every document of their origins from the first on, reloads included, and carry no token.
+#[test]
+fn a_policys_document_start_scripts_run_in_every_document_of_their_origin() {
+    const PANEL: &str = "https://panel.test";
+    let script = |id: &str, source: &str| conn_web_proto::UserScript {
+        id: id.into(),
+        source: source.into(),
+        run_at: conn_web_proto::ScriptRunAt::DocumentStart,
+        world: ScriptWorld::Main,
+        origins: vec![PANEL.into()],
+        all_frames: false,
+    };
+    let with = |scripts| PagePolicy {
+        scripts,
+        ..PagePolicy::default()
+    };
+    let mut r = registry();
+    r.handle(
+        A,
+        ClientToHost::CreatePage {
+            request: RequestId(1),
+            url: format!("{PANEL}/"),
+            profile: ProfileSelector::Shared,
+            policy: with(vec![script("bridge", "first")]),
+            width: 32,
+            height: 16,
+            scale_milli: 2000,
+        },
+    );
+    drain(&mut r);
+    let page = r.page_ids()[0];
+    let lengths = |r: &mut Registry<StubBackend>| -> Vec<u64> {
+        let out = drain(r);
+        assert!(rejections(&out, A).is_empty(), "nothing is refused");
+        let only_templates = tokens_to(&out, A).iter().all(|(_, id)| id == "token");
+        assert!(only_templates, "a policy script has no token");
+        let state = stub_state(r, A, page, 1);
+        let scripts = state["scripts"].as_array().expect("scripts");
+        scripts.iter().filter_map(|s| s["len"].as_u64()).collect()
+    };
+    let reload = |r: &mut Registry<StubBackend>| {
+        let epoch = ControllerEpoch(1);
+        let delta = 0;
+        r.handle(A, ClientToHost::History { page, epoch, delta });
+    };
+    r.handle(A, navigate(page, 1, &format!("{PANEL}/app#/tasks")));
+    assert_eq!(lengths(&mut r), [5], "a document of the origin");
+    for _ in 0..2 {
+        reload(&mut r);
+        assert_eq!(lengths(&mut r), [5], "each reload");
+    }
+    r.handle(A, navigate(page, 1, "https://elsewhere.test/"));
+    assert!(lengths(&mut r).is_empty(), "no other origin");
+
+    // A new policy counts from the next document on. What cannot run at a document's start does
+    // not, and a template takes the place of a script with its id.
+    let mut late = script("late", "late");
+    late.run_at = conn_web_proto::ScriptRunAt::DocumentEnd;
+    r.handle(
+        A,
+        ClientToHost::SetPolicy {
+            page,
+            epoch: ControllerEpoch(1),
+            policy: with(vec![script("bridge", "another"), late, script("token", "")]),
+        },
+    );
+    let template = ScriptTokenTemplate {
+        source: "\"__T__\"".into(),
+        ..any_https("token", false)
+    };
+    r.handle(
+        A,
+        ClientToHost::RegisterScriptTemplate {
+            page,
+            epoch: ControllerEpoch(1),
+            template,
+        },
+    );
+    r.handle(A, navigate(page, 1, &format!("{PANEL}/")));
+    let ran = lengths(&mut r);
+    assert_eq!(ran.len(), 2, "the new script and the template: {ran:?}");
+    assert_eq!(ran[0], 7, "the new policy's");
+    r.handle(
+        A,
+        ClientToHost::SetPolicy {
+            page,
+            epoch: ControllerEpoch(1),
+            policy: with(Vec::new()),
+        },
+    );
+    reload(&mut r);
+    assert_eq!(
+        lengths(&mut r).len(),
+        1,
+        "a policy without scripts ends them"
+    );
+}
+
 #[test]
 fn a_page_unattached_for_the_grace_is_evicted() {
     let grace = Duration::from_millis(400);

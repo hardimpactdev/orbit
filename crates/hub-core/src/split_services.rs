@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::AppState;
 use crate::db;
 use crate::db::processes::Process;
+use crate::firewall::exposures::EndpointNode;
 use crate::lan::{PeerAddress, peer_host};
 use crate::operations::kinds::PROCESS_RUNNING;
 use crate::operations::{JobError, db_err, send_action, send_step};
@@ -399,14 +400,90 @@ pub async fn resolve_split_peers(
     })
 }
 
+/// What the two nodes of a split Instance reach of each other by a release, for the admission of all its ways
+/// (`firewall::paths`): the order that brings them comes long after the first one that stops something.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerWays<'a> {
+    pub web_node: &'a str,
+    pub worker_node: &'a str,
+    pub peers: &'a SplitPeers,
+    /// The services of the worker's release, which the web side dials ([`merge_web_access`]).
+    pub services: &'a [ExposedService],
+    /// The ports that they can be on when nobody tells those services ([`possible_ports`]).
+    pub untold: &'a [u16],
+    /// Whether the worker gets to the Incus of the web node, where a deploy pushes the workspace.
+    pub pushes: bool,
+}
+
+impl PeerWays<'_> {
+    /// The endpoints that the web side dials on the worker.
+    #[must_use]
+    pub fn to_worker(&self) -> Vec<EndpointNode> {
+        let ports = self.services.iter().map(|svc| svc.host_port);
+        ports.map(|port| self.on_worker(port)).collect()
+    }
+
+    /// The endpoints of the worker that the web side may dial, for all that anybody knows.
+    #[must_use]
+    pub fn may_be_on_worker(&self) -> Vec<EndpointNode> {
+        let ports = self.untold.iter();
+        ports.map(|&port| self.on_worker(port)).collect()
+    }
+
+    fn on_worker(&self, port: u16) -> EndpointNode {
+        EndpointNode {
+            node: self.worker_node.to_owned(),
+            address: self.peers.worker_peer_v4.to_string(),
+            port,
+        }
+    }
+
+    /// The endpoint that the worker dials on the web node.
+    #[must_use]
+    pub fn to_web(&self) -> Option<EndpointNode> {
+        self.pushes.then(|| EndpointNode {
+            node: self.web_node.to_owned(),
+            address: self.peers.web_peer_v4.to_string(),
+            port: self.peers.web_incus_port,
+        })
+    }
+}
+
+/// The exposed services of the releases that a worker retains.
+#[derive(Debug, Default)]
+pub struct WorkerServices {
+    pub live: Vec<ExposedService>,
+    /// Those that a rollback brings back. None when the worker's agent does not tell, which is not the same as a release without any.
+    pub old: Option<Vec<ExposedService>>,
+}
+
+/// Every host port that a release of Instance `id` can expose a service on.
+#[must_use]
+pub fn possible_ports(id: i64) -> Vec<u16> {
+    let slots = [ServiceSlot::Primary, ServiceSlot::Secondary];
+    let ports = slots.map(|slot| [ssr_host_port(id, slot), nightwatch_host_port(id, slot)]);
+    ports.concat()
+}
+
 /// Reads the active `exposed_services` recorded on `worker_node` for split Instance `instance_id`
-/// via `instance.release_read` (`role: "worker"`).
+/// ([`read_worker_services`]).
 pub async fn read_worker_exposed_services(
     state: &AppState,
     instance_id: i64,
     worker_node: &str,
     step: Option<&str>,
 ) -> Result<Vec<ExposedService>, JobError> {
+    let services = read_worker_services(state, instance_id, worker_node, step).await?;
+    Ok(services.live)
+}
+
+/// Reads what the releases of split Instance `instance_id` on `worker_node` expose via `instance.release_read` (`role: "worker"`).
+pub async fn read_worker_services(
+    state: &AppState,
+    instance_id: i64,
+    worker_node: &str,
+    step: Option<&str>,
+) -> Result<WorkerServices, JobError> {
     let params = json!({
         "instance_id": instance_id,
         "role": ReleaseRole::Worker,
@@ -424,14 +501,20 @@ pub async fn read_worker_exposed_services(
         }
         None => send_action(state, worker_node, action::INSTANCE_RELEASE_READ, params).await?,
     };
-    let Some(raw) = out.get("exposed_services").filter(|v| !v.is_null()) else {
-        return Ok(Vec::new());
+    let read = |field: &str| {
+        let Some(raw) = out.get(field).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        serde_json::from_value(raw.clone()).map(Some).map_err(|e| {
+            JobError::coded(
+                "deployment.selection_invalid",
+                format_args!("invalid worker {field} readback: {e}"),
+            )
+        })
     };
-    serde_json::from_value(raw.clone()).map_err(|e| {
-        JobError::coded(
-            "deployment.selection_invalid",
-            format_args!("invalid worker exposed_services readback: {e}"),
-        )
+    Ok(WorkerServices {
+        live: read("exposed_services")?.unwrap_or_default(),
+        old: read("old_exposed_services")?,
     })
 }
 

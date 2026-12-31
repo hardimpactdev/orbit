@@ -9,9 +9,10 @@ use serde_json::json;
 use crate::app::ConnMacApp;
 
 use super::{
-    ThreadSeedSpec, center_by_label, click_row, drag_row, focus_sidebar_row, kitchen_sink_shell,
-    kitchen_sink_thread, labelled, make_thread_shell, mount_app, mount_kitchen_sink, open_thread,
-    press, release, render_twice, row_center, search_for, sidebar_rows, two_project_shell,
+    ThreadSeedSpec, center_by_label, click_row, drag_row, focus_sidebar_row, has_label,
+    kitchen_sink_shell, kitchen_sink_thread, labelled, make_thread_shell, mount_app,
+    mount_kitchen_sink, open_thread, press, release, render_twice, row_center, search_for,
+    sidebar_rows, two_project_shell,
 };
 
 /// Whether the last frame painted a row's shape at `bounds` in `fill`.
@@ -961,7 +962,7 @@ fn mount_task_owners(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMa
 }
 
 #[gpui_kit::test]
-fn threads_that_own_orbit_tasks_stand_between_pinned_and_active_with_their_pill(
+fn threads_that_own_orbit_tasks_stand_between_pinned_and_active_without_a_pill(
     cx: &mut TestAppContext,
 ) {
     use gpui_kit::test::TestQueryExt as _;
@@ -981,14 +982,21 @@ fn threads_that_own_orbit_tasks_stand_between_pinned_and_active_with_their_pill(
     assert_eq!(drawn, order, "the walk follows what is drawn");
 
     for label in [
-        "Orbit task: Reviewing · PR #42",
-        "Orbit task: Implementing",
-        "Orbit task needs you: Gate",
-        // The rows keep their own badges.
+        // The quiet pinned thread shows its task.
+        "Working: Pinned active thread",
+        // The others keep their own badges, one with a task at a gate.
         "Working: Unselected background working thread",
         "Failed: Failed thread card",
     ] {
         assert!(labelled(cx, window, label), "missing {label}");
+    }
+    assert!(!labelled(cx, window, "Question: Failed thread card"));
+    for label in [
+        "Orbit task: Reviewing · PR #42",
+        "Orbit task: Implementing",
+        "Orbit task needs you: Gate",
+    ] {
+        assert!(!labelled(cx, window, label), "a pill: {label}");
     }
     cx.update_window(window, |_, window, _| {
         let heading = window.find("sidebar-tasks-heading").bounds();
@@ -1011,6 +1019,128 @@ fn threads_that_own_orbit_tasks_stand_between_pinned_and_active_with_their_pill(
         assert!(window.find("pinned-divider").visible());
     })
     .expect("the window is open");
+}
+
+/// A quiet thread's Orbit task shows on the top-right corner of the row's icon and nowhere else:
+/// the title runs as far as on a row without a task. A goal keeps its place, and a settled row
+/// draws no badge.
+#[gpui_kit::test]
+fn a_quiet_task_owner_shows_its_task_on_the_icon_and_nothing_at_the_rows_end(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+    let (window, app) = mount_kitchen_sink(cx);
+    let mut shell = kitchen_sink_shell();
+    let project = shell.projects[0].id.clone();
+    let task = |stage: &str| crate::fixture::orbit_task(stage);
+    let owners = [
+        ("own-none", "No task", None),
+        (
+            "own-gate",
+            "At a gate",
+            Some(conn_contract::ThreadOrbitTask {
+                gate: Some("merge".to_owned()),
+                ..task("reviewing")
+            }),
+        ),
+        (
+            "own-attention",
+            "Needs attention",
+            Some(conn_contract::ThreadOrbitTask {
+                needs_attention: true,
+                ..task("parked")
+            }),
+        ),
+        ("own-failed", "Task failed", Some(task("failed"))),
+        ("own-running", "Task running", Some(task("running"))),
+        (
+            "own-implementing",
+            "Task implementing",
+            Some(task("implementing")),
+        ),
+        ("own-queued", "Task queued", Some(task("queued"))),
+        ("own-merged", "Task merged", Some(task("merged"))),
+        ("own-goal", "Goal and task", Some(task("implementing"))),
+        ("own-settled", "Settled owner", Some(task("implementing"))),
+    ];
+    shell.threads = owners
+        .iter()
+        .map(|(id, title, task)| {
+            let mut thread = make_thread_shell(ThreadSeedSpec {
+                id,
+                project_id: &project,
+                title,
+                status: "completed",
+                activity_run_status: None,
+                pinned_at: None,
+                settled_at: (*id == "own-settled").then_some("2026-11-22T11:00:00.000Z"),
+                pending_kind: None,
+            });
+            thread.orbit_tasks = task.clone().map(|task| vec![task]);
+            if *id == "own-goal" {
+                thread.goal = Some(Some(
+                    serde_json::from_value(json!({"objective": "Ship it", "status": "paused"}))
+                        .expect("goal decodes"),
+                ));
+            }
+            thread
+        })
+        .collect();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.toggle_settled_shelf(cx);
+        });
+    });
+    render_twice(cx, window);
+
+    cx.update_window(window, |_, window, cx| {
+        let title_end = |window: &mut gpui_kit::Window, id: &str| {
+            window
+                .find_by_label(&format!("Thread title: {id}"))
+                .bounds()
+                .right()
+        };
+        let plain = title_end(window, "own-none");
+        for (id, title, badge) in [
+            ("own-gate", "At a gate", Some("Question")),
+            ("own-attention", "Needs attention", Some("Question")),
+            ("own-failed", "Task failed", Some("Failed")),
+            ("own-running", "Task running", Some("Working")),
+            ("own-implementing", "Task implementing", Some("Working")),
+            ("own-queued", "Task queued", Some("Waiting")),
+            ("own-merged", "Task merged", None),
+            ("own-goal", "Goal and task", Some("Goal paused")),
+        ] {
+            for label in ["Question", "Failed", "Working", "Waiting", "Goal paused"] {
+                assert_eq!(
+                    has_label(window, cx, &format!("{label}: {title}")),
+                    badge == Some(label),
+                    "{title}: {label}"
+                );
+            }
+            assert_eq!(title_end(window, id), plain, "{title}: its title is cut");
+            if let Some(badge) = badge {
+                let mark = window
+                    .find_by_label(&format!("Thread mark: {id}"))
+                    .bounds()
+                    .center();
+                let badge = window
+                    .find_by_label(&format!("{badge}: {title}"))
+                    .bounds()
+                    .center();
+                assert!(
+                    badge.x > mark.x && badge.y < mark.y,
+                    "{title}: the badge is at the icon's top right"
+                );
+            }
+        }
+    })
+    .expect("the window is open");
+
+    reveal_row(cx, window, &app, "own-settled");
+    assert!(labelled(cx, window, "Thread mark: own-settled"));
+    assert!(!labelled(cx, window, "Working: Settled owner"));
 }
 
 #[gpui_kit::test]

@@ -810,36 +810,6 @@ impl<'a> Node<'a> {
         format!("{}-frankenphp.service", self.s().prefix)
     }
 
-    /// Worker-side `instance.release_read`: reports `{live, old, artifact, exposed_services}` from
-    /// `inventory.json`, `live` symlink, and `<container>.json` without checking Caddy upstreams.
-    pub(super) fn worker_readback(&mut self) -> Result<Value, ActionError> {
-        let inventory = Releases::inventory(self)?;
-        if Releases::live_link(self)?.as_deref() != inventory.live.as_deref().map(short) {
-            return Err(ActionError::coded(
-                "deployment.selection_invalid",
-                "the node's live link changed",
-            ));
-        }
-        let (artifact, exposed_services) = match &inventory.live {
-            Some(live) => {
-                let record = Releases::record(self, live)?;
-                let artifact = match record.as_ref() {
-                    Some(rec) => Some(rec.artifact.clone()),
-                    None => Some(Releases::artifact(self, live)?),
-                };
-                let exposed = record.map(|rec| rec.exposed_services).unwrap_or_default();
-                (artifact, exposed)
-            }
-            None => (None, Vec::new()),
-        };
-        Ok(json!({
-            "live": inventory.live,
-            "old": inventory.old,
-            "artifact": artifact,
-            "exposed_services": exposed_services,
-        }))
-    }
-
     /// Writes the Hub's `.env` into the live release and refreshes its runtime (Orbit's production `env:sync`): when
     /// the release caches its configuration, `php artisan config:cache` again as `agent`; when `role` is not
     /// [`ReleaseRole::Worker`], the web server reloads (a fresh PHP worker reads the new values); and the running

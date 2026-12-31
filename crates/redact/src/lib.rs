@@ -44,6 +44,10 @@ const SECRET_WORDS: &[&str] = &[
     "jitconfig",
 ];
 
+/// A node's credential in an enrollment answer. A `seed` alone is no secret word: databases and default Instances have
+/// seeds too.
+const SEED_KEYS: &[&str] = &["nats_seed", "node_seed"];
+
 const NON_SECRET_KEYS: &[&str] = &[
     "public_key",
     "wireguard_public_key",
@@ -99,7 +103,10 @@ pub fn has_secret_word(name: &str) -> bool {
 /// Whether `key` names a sensitive value that must be redacted unless it is a numeric metric.
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized = normalize_key(key);
-    if normalized == "content_text" || normalized == "content_base64" {
+    if normalized == "content_text"
+        || normalized == "content_base64"
+        || SEED_KEYS.contains(&normalized.as_str())
+    {
         return true;
     }
     if NON_SECRET_KEYS.contains(&normalized.as_str()) {
@@ -201,7 +208,7 @@ fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         let keys = format!(
-            "(?:{PREFIX}*(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|AUTHTOKEN|ACCESSTOKEN|PRIVATEKEY|JITCONFIG)|{PREFIX}+KEYS?){SUFFIX}"
+            "(?:{PREFIX}*(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|AUTHTOKEN|ACCESSTOKEN|PRIVATEKEY|JITCONFIG|NATS_?SEED|NODE_?SEED)|{PREFIX}+KEYS?){SUFFIX}"
         );
         let compile = |pattern: &str| Regex::new(pattern).expect("redaction pattern compiles");
         Patterns {
@@ -1220,6 +1227,24 @@ mod tests {
     }
 
     #[test]
+    fn a_nodes_seed_is_redacted_under_each_of_its_names() {
+        const SEED: &str = "SUSYNTHETICSEED";
+        for text in [
+            format!(r#"{{"credentials":{{"nats_seed":"{SEED}","node_seed":"{SEED}"}}}}"#),
+            format!(r#"{{"node_seed": "{SEED}"}}"#),
+            format!("enroll answered node_seed={SEED} nats_seed: {SEED}"),
+            format!("ORBIT_NATS_SEED={SEED}"),
+        ] {
+            for redacted in [redact_text(&text), redact_credentials(&text)] {
+                assert!(redacted.contains(REDACTED), "{redacted}");
+                assert!(!redacted.contains(SEED), "{redacted}");
+            }
+        }
+        let plain = "seed=demo seed_archive=nightly";
+        assert_eq!(redact_text(plain), plain);
+    }
+
+    #[test]
     fn key_normalization_and_sensitivity_match_orbit() {
         assert_eq!(normalize_key("apiKey"), "api_key");
         assert_eq!(normalize_key("HTTPToken"), "http_token");
@@ -1237,6 +1262,8 @@ mod tests {
             "cookie",
             "session_id",
             "bearer",
+            "nats_seed",
+            "nodeSeed",
         ] {
             assert!(
                 is_sensitive_key(sensitive),
@@ -1256,6 +1283,8 @@ mod tests {
             "name",
             "monkey",
             "keyboard",
+            "seed",
+            "seed_archive",
         ] {
             assert!(!is_sensitive_key(safe), "should not be sensitive: {safe}");
         }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
     ExporterConverged, Refusal,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -675,6 +675,28 @@ impl OperationOutput {
     }
 }
 
+/// The turn on some nodes, before their next switch to strict access, of whoever opened ports there ([`Host::open_node_exposures`]). It
+/// ends when this is dropped.
+#[must_use = "a node can get strict access before the ports are used as soon as this is dropped"]
+pub struct OpenPorts {
+    _guard: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl OpenPorts {
+    /// Wraps the Hub's admission and takes ownership of its lifetime.
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl std::fmt::Debug for OpenPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenPorts").finish_non_exhaustive()
+    }
+}
+
 /// Holds an extension-scoped claim until dropped.
 pub struct HostLock {
     guard: Box<dyn std::any::Any + Send + Sync>,
@@ -1013,6 +1035,12 @@ pub trait Host: Transactions {
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
+    /// The successful deploys of the production Instances of Project `project` that the deployment history still has. A
+    /// default Instance is none, also when the Project has no production Instance, and neither is a rollback or a Hub release.
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<crate::ProductionReleases>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,
@@ -1245,6 +1273,12 @@ pub trait Host: Transactions {
         id: i64,
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Whether [`Self::process_reconcile_docker`] would start a container now, for whoever has to open what that reads first.
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// The runtime state of a node-owned Docker Process, read directly from the node.
@@ -1257,10 +1291,13 @@ pub trait Host: Transactions {
     /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
     /// their consumers through. They stay open until the Operation ends, and longer when
     /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.
+    ///
+    /// No node of them gets strict access while the caller keeps the answer: until whatever uses the ports was started. It waits for no
+    /// [`Self::lock`] meanwhile, and opens nothing on another node: somebody else can hold that lock and wait for such a switch.
     fn open_node_exposures(
         &self,
         exposures: Vec<crate::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>>;
+    ) -> BoxFuture<'_, HostResult<OpenPorts>>;
     /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
     /// node.
     fn keep_node_exposures(
@@ -1329,6 +1366,13 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::task_insights::Query,
     ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
+    /// Asks that node for the rolling summary that Metrics scrapes, which it computes from the same copy. It changes nothing
+    /// there. Refuses as [`Self::metrics_task_facts`] does.
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::RollingReply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
@@ -1532,6 +1576,40 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>>;
+    /// Counts the merge of a top-level task of `project` in the same counters, with the milliseconds from its start to the
+    /// merge when both are known in that order. Joins the caller's transaction: call it in the one that records the merge
+    /// first, and never for a repeated one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a merge of Project `project` that went live `delay` after it, in its first production release. Joins the
+    /// caller's transaction: call it last in the one that records the release of the merge, and once for each merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a review of a task of `project` that gave `verdict`. Joins the caller's transaction: call it in the one that
+    /// records the review, which a repeated receipt cannot commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Records the token counters of `models` at zero, so that a scrape can see them before a task that used them ends.
     /// Joins the caller's transaction. One that has counters keeps them.
     ///

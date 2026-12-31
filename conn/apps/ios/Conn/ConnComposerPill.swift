@@ -12,6 +12,8 @@ struct ConnComposerPill<Trailing: View>: View {
     var maxLines = 4
     var isBusy = false
     var canSend = false
+    /// Off while a voice call has the microphone.
+    var allowsDictation = true
     let onSend: () -> Void
     var onStop: (() -> Void)?
     @ViewBuilder let trailing: () -> Trailing
@@ -173,7 +175,8 @@ struct ConnComposerPill<Trailing: View>: View {
                                 trailing().frame(minHeight: Self.control)
                                 // Conn mobile keeps the mic beside stop while the agent works, so a follow-up
                                 // can be dictated and queued; it is only disabled while the draft is locked.
-                                micButton.disabled(draft.locked).opacity(draft.locked ? 0.4 : 1)
+                                micButton.disabled(draft.locked || !allowsDictation)
+                                    .opacity(draft.locked || !allowsDictation ? 0.4 : 1)
                                 if draft.locked {
                                     ProgressView()
                                         .frame(width: Self.control, height: Self.control)

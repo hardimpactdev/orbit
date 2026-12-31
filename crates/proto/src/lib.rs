@@ -41,6 +41,7 @@ pub mod github_credentials;
 pub mod health_check;
 pub mod host_link;
 pub mod hub_switch;
+pub mod hub_url;
 pub mod identity;
 pub mod instance;
 pub mod instance_check;
@@ -244,6 +245,11 @@ pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 /// The agent pins the Hub's public key an order carries ([`bulk::HUB_KEY_PARAM`]) and reports the pinned one
 /// ([`state::AgentState::hub_public_key`]). It tells an agent that has pinned none yet from one that cannot.
 pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
+
+/// The agent keeps the Hub's HTTP origin an order carries ([`hub_url::PARAM`]) and reports the one it keeps
+/// ([`state::AgentState::hub_url`]). An agent that implements it adds this to its [`state::NodeState::extra_capabilities`];
+/// the Hub sends the origin to no other. It is not in [`CAPABILITIES`]: no agent of this release takes it.
+pub const HUB_URL_CAPABILITY: &str = "hub.url";
 
 /// The agent serves, reads and uploads artifacts over the bulk lane ([`action::BULK_OFFER`], [`action::BULK_FETCH`],
 /// [`action::BULK_RELEASE`] and orders of [`bulk::Carrier::Bulk`]). A macOS agent exchanges artifacts with the Hub's store

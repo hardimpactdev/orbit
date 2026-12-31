@@ -33,7 +33,7 @@ test(
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
           expect(meta).toHaveProperty("next_cursor");
           for (const row of data)
-            for (const key of ["id", "name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
+            for (const key of ["id", "name", "host", "roles", "online", "transport", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
               expect(row).toHaveProperty(key);
           expect(ok("GET", "/nodes").data.map((n: any) => n.name)).toEqual(data.map((n: any) => n.name));
 
@@ -48,6 +48,7 @@ test(
             host: w.ips["node-a"],
             wireguard_ip: w.ips["node-a"],
             online: true,
+            transport: expect.stringMatching(/^(bus|nats)$/),
             possibly_outdated: false,
             platform: "linux",
             roles: [],
@@ -87,7 +88,7 @@ test(
         const grant = "/nodes/node-a/access/node-b";
         // A Node knows itself before anyone grants it anything. A machine that is no
         // Node is nobody.
-        quiet(() => expect(ok("GET", "/nodes/whoami", undefined, peer).data).toMatchObject({ node: "node-b", ip: w.ips["node-b"], platform: "linux", agent: true, online: true }));
+        quiet(() => expect(ok("GET", "/nodes/whoami", undefined, peer).data).toMatchObject({ node: "node-b", ip: w.ips["node-b"], platform: "linux", agent: true, online: true, hub_url: expect.stringMatching(/^http:\/\/[\d.]+:8080$/) }));
         const required = (method: string, path: string, body?: object) =>
           [403, "node_access.required", method, path, body, peer] as [number, string, string, string, object | undefined, typeof peer];
         const fresh = { name: "unauthorized", host: w.ips.denied, wireguard_ip: w.ips.denied, ssh_host_fingerprint: "SHA256:" + "A".repeat(43) };

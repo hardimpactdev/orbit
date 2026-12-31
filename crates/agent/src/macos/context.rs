@@ -16,6 +16,19 @@ use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
 use super::{host, lan_peers, scaleset, vmpal};
 
+// The Mac has no Linux runtime inventory. Report only problems with its own Conn Server.
+fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObservation> {
+    use orbit_proto::conn_server::{ConnServerInstall, ConnServerObservation};
+    orbit_agent::conn_guest::register::problem().map(|problem| ConnServerObservation {
+        problem: Some(problem),
+        host: None,
+        provider_cli_pending: false,
+        install: ConnServerInstall::Unknown,
+        active: None,
+        instances: BTreeMap::new(),
+    })
+}
+
 pub struct MacContext {
     /// What the Hub calls the node in the orders that name it.
     pub node: String,
@@ -147,7 +160,7 @@ impl MacContext {
             runtimes: None,
             development_mail: None,
             conn_server: None,
-            conn_server_observation: None,
+            conn_server_observation: conn_server_observation(),
             provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
@@ -206,6 +219,7 @@ impl MacContext {
         user_apps_dir: Option<&Path>,
     ) {
         report.observed_at = Utc::now();
+        report.conn_server_observation = conn_server_observation();
         report.remote_control = self.remote_control.status();
         report.role_settings = self.remote_control.digest();
         report.devices = self.devices.platforms();
@@ -284,7 +298,7 @@ impl MacContext {
             runtimes: None,
             development_mail: None,
             conn_server: None,
-            conn_server_observation: None,
+            conn_server_observation: conn_server_observation(),
             provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
@@ -407,6 +421,19 @@ pub(super) mod tests {
         let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
         assert!(known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY));
         assert!(known.supports(orbit_proto::BULK_LANE_CAPABILITY));
+    }
+
+    /// The Hub sends its origin to an agent that announces it. This one cannot keep it yet, and would be asked again each
+    /// time it returns.
+    #[test]
+    fn a_mac_does_not_announce_that_it_takes_the_hub_url() {
+        let ctx = ctx();
+        for state in [ctx.fast_baseline_node_state(), ctx.build_node_state()] {
+            let state = serde_json::to_value(state).unwrap();
+            let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
+            assert!(!known.capabilities.is_empty());
+            assert!(!known.supports(orbit_proto::HUB_URL_CAPABILITY));
+        }
     }
 
     #[test]

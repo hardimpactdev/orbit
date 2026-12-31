@@ -254,6 +254,8 @@ pub(crate) struct Tx<'a> {
     now: String,
     /// Threads whose shell row may have changed, with the last sequence that touched them.
     touched: Vec<(String, u64)>,
+    /// A failed, interrupted or cancelled run may end a waiting Orbit completion.
+    unsuccessful_run: bool,
     pub(crate) generates_titles: bool,
     providers: &'a conn_provider::ProviderSet,
     starts: &'a mut StartLedger,
@@ -420,6 +422,7 @@ impl Store {
             start,
             now: conn_support::time::iso_from_ms(now_ms),
             touched: Vec::new(),
+            unsuccessful_run: false,
         })
     }
 

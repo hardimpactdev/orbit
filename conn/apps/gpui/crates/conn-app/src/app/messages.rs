@@ -163,14 +163,27 @@ impl ConnMacApp {
         } else {
             None
         };
+        // The engine places a goal command itself, given an intent: it stops the goal's run and
+        // goes first. Without one it only queues behind that run.
+        let goal = origin == send_pending::SendOrigin::Goal;
         let command = match crate::commands::send_message(
             &thread_id,
             &text,
             &attachments,
-            working,
+            working && !goal,
             steer_target.as_deref(),
         ) {
-            Ok(command) => command,
+            Ok(mut command) => {
+                if goal
+                    && let conn_contract::OrchestrationV2Command::MessageDispatch(message) =
+                        &mut command
+                {
+                    message.delivery_intent = Some(
+                        conn_contract::OrchestrationV2CommandMessageDispatchDeliveryIntent::Auto,
+                    );
+                }
+                command
+            }
             Err(e) => {
                 eprintln!("send: could not build message.dispatch: {e}");
                 self.chat.update(cx, |chat, cx| {
@@ -894,9 +907,10 @@ impl ConnMacApp {
         })
     }
 
-    /// An action on the goal strip: sends `command` (`/goal clear`, `/goal pause` or
-    /// `/goal resume`) to the goal's thread as its own message, as if typed. The engine runs it as
-    /// a native goal command for Claude and Codex. Nobody typed it: a failed send shows its error
+    /// An action on the goal strip: sends `command` (`/goal clear`, `/goal <text>`, `/goal pause`
+    /// or `/goal resume`) to the goal's thread as its own message, as if typed. The engine runs it
+    /// as a native goal command on every provider that shows the strip, and stops the goal's run
+    /// for it ([`send_pending::SendOrigin::Goal`]). Nobody typed it: a failed send shows its error
     /// and leaves the composer draft alone. A strip left over from another thread sends nothing.
     pub(crate) fn send_goal_command(
         &mut self,
@@ -913,7 +927,7 @@ impl ConnMacApp {
             return;
         };
         self.dispatch_message_from(
-            send_pending::SendOrigin::Generated,
+            send_pending::SendOrigin::Goal,
             connection,
             thread_id,
             command,

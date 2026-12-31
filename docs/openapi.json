@@ -18478,10 +18478,10 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, top-level tasks by Project and result, and final task tokens by provider, model and type. Counting started with the release that added them, and goes on while the Metrics and Tasks switches are off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, and final task tokens by provider, model and type. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
-            "description": "Prometheus text exposition. The task and token series are left out while Tasks is disabled.",
+            "description": "Prometheus text exposition. The task, token and merge series are left out while Tasks is disabled.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -18514,7 +18514,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over exactly the last 30 days. The node running Metrics computes them, and the Hub reads no task history. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
             "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks is disabled or there are no outcomes.",
@@ -18539,6 +18539,9 @@
           },
           "409": {
             "description": "The Metrics switch is off (extension.disabled)."
+          },
+          "503": {
+            "description": "There is no current answer (task_insights.unavailable). details.reason is metrics_missing, node_unavailable or catching_up."
           }
         }
       }
@@ -25830,7 +25833,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
+        "description": "Returns top-level tasks by descending ID. The done lane and finished spans show the latest end time first, with descending ID for ties. Tasks without an end time come last in the done lane. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
         "parameters": [
           {
             "name": "project_id",
@@ -29890,6 +29893,11 @@
                         "hub_public_key": {
                           "type": "string",
                           "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
+                        },
+                        "hub_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "description": "The HTTP origin the node reaches the Hub at, such as `https://hub.example.com:8443`: scheme, host and port, without a path. The port is left out where it is the scheme's own. The agent takes it as `ORBIT_HUB_URL`. Absent while the Hub has no `ORBIT_HUB_URL` of its own."
                         }
                       }
                     }
@@ -29989,6 +29997,11 @@
                         "hub_public_key": {
                           "type": "string",
                           "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
+                        },
+                        "hub_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "description": "The HTTP origin the node reaches the Hub at, such as `https://hub.example.com:8443`: scheme, host and port, without a path. The port is left out where it is the scheme's own. The agent takes it as `ORBIT_HUB_URL`. Absent while the Hub has no `ORBIT_HUB_URL` of its own."
                         }
                       }
                     },
@@ -34319,9 +34332,31 @@
           "private_route": {
             "$ref": "#/components/schemas/PrivateRouteHealth"
           },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "bus",
+              "nats",
+              null
+            ],
+            "description": "What reaches the node's agent now: `bus` while it is on the message bus, also when it is on NATS too, and otherwise `nats` while it has a live NATS connection. Null while neither reaches it: on an offline node, and within the 10 seconds after a lost connection, when `online` is still true."
+          },
           "ai_router_direct_ready": {
             "type": "boolean",
             "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and until the node has its router key."
+          },
+          "conn_server_problem": {
+            "type": "string",
+            "enum": [
+              "permission_denied",
+              "missing",
+              "unavailable",
+              "unknown"
+            ],
+            "description": "Latest host Conn Server registration problem. Check the agent's Full Disk Access on macOS for permission_denied. Omitted when clear or unreported."
           },
           "reboot_required": {
             "type": [
@@ -38213,12 +38248,17 @@
       "NodeCredentials": {
         "type": "object",
         "required": [
-          "nats_seed"
+          "nats_seed",
+          "node_seed"
         ],
         "properties": {
           "nats_seed": {
             "type": "string",
             "description": "The node's NATS nkey seed (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
+          },
+          "node_seed": {
+            "type": "string",
+            "description": "The same seed as `nats_seed`, always equal to it, under the name that says nothing about what the node connects over. Shown only in this response."
           }
         }
       },
@@ -49761,7 +49801,7 @@
       },
       "InsightsChange": {
         "type": "object",
-        "description": "The current window compared with the previous one. Only between two complete windows.",
+        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or the counters were restored since the previous window began, and for quantiles unless both windows are complete.",
         "additionalProperties": false,
         "required": [
           "difference",
@@ -49795,9 +49835,11 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `cpu` and `memory` are shares from 0 to 1.",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1.",
             "enum": [
               "production_deploys",
+              "delivered_merges",
+              "merge_to_production_seconds",
               "task_results",
               "operations",
               "operation_seconds",
@@ -49809,7 +49851,7 @@
           },
           "group": {
             "type": "string",
-            "description": "The result, status, quantile (`p50`, `p95`), token type, or `busy` and `used`."
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`."
           },
           "estimated": {
             "const": true

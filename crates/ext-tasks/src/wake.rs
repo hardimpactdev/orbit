@@ -624,7 +624,7 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
         if stop_waiting(task).await? {
             crate::queue::wake_linux(host).await;
         }
-        crate::merged::schedule(task);
+        crate::merged::schedule(task).await;
         return Ok(());
     }
     // While its owner runs another task, the wake waits for that one and keeps no node's slots from others.

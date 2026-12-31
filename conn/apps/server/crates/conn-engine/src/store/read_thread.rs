@@ -79,6 +79,24 @@ pub(super) const OPEN_REMOTE_TASK_SQL: &str = "e.kind = 'subagents'
    )";
 
 impl StoreRead<'_> {
+    pub(crate) fn entity(
+        &self,
+        thread_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> StoreResult<Option<Value>> {
+        self.conn
+            .prepare_cached(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = ?2 AND id = ?3",
+            )
+            .map_err(err)?
+            .query_row(params![thread_id, kind, id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(err)?
+            .map(parse)
+            .transpose()
+    }
+
     pub(crate) fn entities(&self, thread_id: &str, kind: &str) -> StoreResult<Vec<Value>> {
         entities(self.conn, thread_id, kind)
     }
@@ -237,11 +255,51 @@ impl StoreRead<'_> {
         crate::orbit_tasks::synced(self.conn, thread_id, sync).map(Some)
     }
 
+    /// Include runs that completed before the watcher could record its decision.
+    /// A wake awaiting admission has no target yet. Idle settlements have no watcher.
+    pub(crate) fn pending_orbit_settlements(
+        &self,
+    ) -> StoreResult<Vec<(crate::OrbitCompletion, String)>> {
+        self.conn
+            .prepare(
+                "SELECT thread_id, task_id, event_key, run_id FROM orbit_task_completions
+                 WHERE outcome = 'pending' AND idle = 0 AND run_id IS NOT NULL",
+            )
+            .map_err(err)?
+            .query_map([], |row| {
+                Ok((
+                    crate::OrbitCompletion {
+                        thread_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        event_key: row.get(2)?,
+                    },
+                    row.get(3)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
+    }
+
     pub(crate) fn orbit_settle_target(
         &self,
         completion: &crate::OrbitCompletion,
     ) -> StoreResult<Option<crate::OrbitSettleTarget>> {
         crate::orbit_tasks::settle_target(self.conn, completion)
+    }
+
+    pub(crate) fn orbit_settle_state(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<(Option<crate::OrbitSettleTarget>, bool)> {
+        crate::orbit_tasks::settle_state(self.conn, completion)
+    }
+
+    pub(crate) fn orbit_wake_origin_run(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> StoreResult<Option<String>> {
+        crate::orbit_tasks::wake_origin_run(self.conn, completion)
     }
 
     /// Upstream's projection also lists the provider threads this thread's subagents run on

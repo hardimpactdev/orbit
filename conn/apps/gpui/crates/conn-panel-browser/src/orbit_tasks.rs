@@ -79,6 +79,26 @@ impl OrbitTasksRuntime {
         }
     }
 
+    /// [`Self::following`], for a test that holds the Hub's answers back
+    /// ([`follow_orbit_tasks_patiently`](conn_desktop::orbit::realtime::follow_orbit_tasks_patiently)).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn following_patiently(client: OrbitTasksClient) -> Self {
+        let (refused, refusal) = watch::channel(None);
+        let follower = conn_desktop::orbit::realtime::follow_orbit_tasks_patiently(
+            conn_ui::RT.handle(),
+            client.clone(),
+            move |reason| {
+                refused.send_replace(Some(reason));
+            },
+        );
+        Self {
+            client: Some(client),
+            follower: Some(follower),
+            refusal,
+        }
+    }
+
     /// Creates a runtime backed by an explicit client, without a follower, for unit tests.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]

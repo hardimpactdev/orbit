@@ -22,6 +22,9 @@ pub const BUDGET: Duration = Duration::from_secs(10);
 /// The most models an answer has: every pair of provider and model with series of its own, and the one the others share.
 pub const MAX_MODELS: usize = 65;
 
+/// The least share of a window that has to be complete for a comparison: all but one hour of a day.
+const COMPARABLE: f64 = 0.95;
+
 /// What a question is about. A question adds the epoch ([`Query::epoch`]) within which each names one resource only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -71,6 +74,11 @@ pub struct Access {
 pub enum Metric {
     /// Finished production deploys, by result.
     ProductionDeploys,
+    /// Merges whose first production release is known, when that was found out. One deploy can bring several or none, so this
+    /// is no count of deploys.
+    DeliveredMerges,
+    /// How long those merges took to the finish of that release, in seconds: estimated quantiles.
+    MergeToProductionSeconds,
     /// Ended top-level tasks, by result.
     TaskResults,
     /// Finished Operations, by status. Those on several nodes are only in the whole fleet's.
@@ -93,9 +101,10 @@ impl Metric {
     pub const fn groups(self) -> &'static [&'static str] {
         match self {
             Self::ProductionDeploys => &["succeeded", "failed"],
+            Self::DeliveredMerges => &["matched"],
             Self::TaskResults => &["completed", "cancelled"],
             Self::Operations => &["succeeded", "failed", "cancelled"],
-            Self::OperationSeconds => &["p50", "p95"],
+            Self::OperationSeconds | Self::MergeToProductionSeconds => &["p50", "p95"],
             Self::Tokens | Self::UnattributedTokens => {
                 &["input", "output", "other_input", "other_output"]
             }
@@ -224,7 +233,12 @@ impl Query {
         } = &self.reach;
         let mut metrics = Vec::new();
         if *fleet || !projects.is_empty() {
-            metrics.extend([Metric::ProductionDeploys, Metric::TaskResults]);
+            metrics.extend([
+                Metric::ProductionDeploys,
+                Metric::DeliveredMerges,
+                Metric::MergeToProductionSeconds,
+                Metric::TaskResults,
+            ]);
         }
         if *fleet || !machines.is_empty() {
             metrics.push(Metric::Operations);
@@ -404,9 +418,9 @@ pub struct Bucket {
 /// How the current window compares with the previous one.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Change {
-    /// The current count less the previous one.
+    /// The current number less the previous one.
     pub difference: f64,
-    /// The difference as a share of the previous count. `None` when that is zero.
+    /// The difference as a share of the previous number. `None` when that is zero.
     pub ratio: Option<f64>,
 }
 
@@ -414,13 +428,54 @@ impl Change {
     /// The change between two complete counts. There is none when either misses anything.
     #[must_use]
     pub fn between(previous: &Count, current: &Count) -> Option<Self> {
-        let (previous, current) = (previous.complete()?, current.complete()?);
+        Some(Self::of(previous.complete()?, current.complete()?))
+    }
+
+    /// The change between the counts of two windows, by the hours of each. The average of the complete ones stands for all.
+    #[must_use]
+    pub fn between_totals(
+        previous: &[(Window, Count)],
+        current: &[(Window, Count)],
+    ) -> Option<Self> {
+        let estimate = |hours| {
+            let (complete, share) = comparable(hours)?;
+            let sum: f64 = complete.iter().filter_map(|(_, one)| one.value).sum();
+            Some(sum / share)
+        };
+        Some(Self::of(estimate(previous)?, estimate(current)?))
+    }
+
+    /// The change between the means of two windows, by the complete ones of the buckets of each.
+    #[must_use]
+    pub fn between_means(
+        previous: &[(Window, Count)],
+        current: &[(Window, Count)],
+    ) -> Option<Self> {
+        let estimate = |buckets| Count::mean(&comparable(buckets)?.0).value;
+        Some(Self::of(estimate(previous)?, estimate(current)?))
+    }
+
+    fn of(previous: f64, current: f64) -> Self {
         let difference = current - previous;
-        Some(Self {
+        Self {
             difference,
             ratio: (previous > 0.0).then(|| difference / previous),
-        })
+        }
     }
+}
+
+/// The complete ones of the `parts` of a window and their share of its length, when that is enough to compare it. No window with
+/// a restored database is compared.
+fn comparable(parts: &[(Window, Count)]) -> Option<(Vec<(Window, Count)>, f64)> {
+    let length = |parts: &[(Window, Count)]| {
+        let lengths = parts.iter().map(|(window, _)| window.end - window.start);
+        lengths.sum::<TimeDelta>().num_milliseconds() as f64
+    };
+    let complete = parts.iter().filter(|(_, one)| one.complete().is_some());
+    let complete: Vec<_> = complete.cloned().collect();
+    let share = length(&complete) / length(parts);
+    let restored = |(_, one): &(Window, Count)| one.reasons.contains(&Reason::Restored);
+    (share >= COMPARABLE && !parts.iter().any(restored)).then_some((complete, share))
 }
 
 /// One group of a metric.
@@ -438,12 +493,12 @@ pub struct Series {
     pub current: Count,
     /// All of the previous window.
     pub previous: Count,
-    /// `None` unless both windows are complete.
+    /// `None` when either window misses too much.
     pub change: Option<Change>,
 }
 
 impl Series {
-    /// The series of `metric` and `group` for `query`, whose buckets and windows `count` finds.
+    /// The series of `metric` and `group` for `query`, whose buckets and windows `count` finds. It compares complete windows only.
     #[must_use]
     pub fn build(
         query: &Query,
@@ -491,18 +546,38 @@ impl Series {
 
     fn sound(&self) -> bool {
         self.counts().all(Count::sound)
-            && compares_fairly(self.change, &self.previous, &self.current)
+            && compares_fairly(self.metric, self.change, &self.previous, &self.current)
     }
 }
 
-/// Whether there is a change exactly when both windows are complete, with a share exactly when there is something to share.
-/// What the numbers are is the node's to say: its decimals can come through JSON a little different.
-fn compares_fairly(change: Option<Change>, previous: &Count, current: &Count) -> bool {
-    match (change, previous.complete(), current.complete()) {
-        (Some(change), Some(previous), Some(_)) => change.ratio.is_some() == (previous > 0.0),
-        (change, previous, current) => {
-            change.is_none() && (previous.is_none() || current.is_none())
+/// Whether `change` can be the one of `metric` between the two windows. Complete ones have one, with a share exactly when there
+/// is something to share, unless the metric goes on in another epoch, which can begin between them. Other windows can have one,
+/// but no times, and none without a value or across a restore. How much they may miss and what the numbers are is the node's to
+/// say: its decimals can come through JSON a little different.
+fn compares_fairly(
+    metric: Metric,
+    change: Option<Change>,
+    previous: &Count,
+    current: &Count,
+) -> bool {
+    use Metric::{
+        MergeToProductionSeconds, OperationSeconds, Operations, Tokens, UnattributedTokens,
+    };
+    let times = matches!(metric, OperationSeconds | MergeToProductionSeconds);
+    let goes_on = matches!(
+        metric,
+        Operations | OperationSeconds | Tokens | UnattributedTokens
+    );
+    let whole = previous.complete().is_some() && current.complete().is_some();
+    let restored = |count: &Count| count.reasons.contains(&Reason::Restored);
+    match (change, previous.value, current.value) {
+        (Some(change), Some(value), Some(_)) => {
+            let shares = value > 0.0;
+            // What the hours that are left out counted is in the value alone.
+            let fits = change.ratio.is_some() == shares || (!whole && change.ratio.is_none());
+            fits && (whole || !times) && !restored(previous) && !restored(current)
         }
+        (change, ..) => change.is_none() && (goes_on || !whole),
     }
 }
 
@@ -515,7 +590,7 @@ pub struct ModelTokens {
     pub current: Count,
     /// All of the previous window.
     pub previous: Count,
-    /// `None` unless both windows are complete.
+    /// `None` when either window misses too much.
     pub change: Option<Change>,
 }
 
@@ -543,7 +618,7 @@ impl Models {
             && self.found.iter().all(|one| {
                 one.current.sound()
                     && one.previous.sound()
-                    && compares_fairly(one.change, &one.previous, &one.current)
+                    && compares_fairly(Metric::Tokens, one.change, &one.previous, &one.current)
             })
     }
 }
@@ -815,6 +890,8 @@ mod tests {
             limited.metrics(),
             [
                 Metric::ProductionDeploys,
+                Metric::DeliveredMerges,
+                Metric::MergeToProductionSeconds,
                 Metric::TaskResults,
                 Metric::Operations
             ]
@@ -907,6 +984,92 @@ mod tests {
     }
 
     #[test]
+    fn windows_compare_by_their_complete_hours() {
+        // Two counts in each hour, and in the one in progress as many for its length. The first `missed` hours miss something.
+        let hours = |window: Window, missed: usize, value: Option<f64>, reason| {
+            let hours = window.split(TimeDelta::hours(1)).into_iter().enumerate();
+            let hours = hours.map(|(at, hour)| {
+                let length = (hour.end - hour.start).as_seconds_f64() / 3600.0;
+                let count = if at < missed {
+                    Count::new(value, BTreeSet::from([reason]))
+                } else {
+                    Count::new(Some(2.0 * length), BTreeSet::new())
+                };
+                (hour, count)
+            });
+            hours.collect::<Vec<_>>()
+        };
+        for (period, most) in [(Period::Day, 1), (Period::Week, 8), (Period::Month, 35)] {
+            // In the middle of an hour, and just after one began.
+            for end in ["2026-12-30T10:42:05Z", "2026-12-30T09:00:05Z"] {
+                let asked = query(period, end);
+                let (now, before) = (asked.current(), asked.previous());
+                let whole = hours(now, 0, None, Reason::Absent);
+                for reason in [
+                    Reason::MissedScrapes,
+                    Reason::Reset,
+                    Reason::UnknownStart,
+                    Reason::Absent,
+                    Reason::Restored,
+                ] {
+                    for value in [None, Some(70.0)] {
+                        for (missed, compared) in [(most, true), (most + 1, false)] {
+                            let short = hours(before, missed, value, reason);
+                            let compared = compared && reason != Reason::Restored;
+                            for (previous, current) in [(&short, &whole), (&whole, &short)] {
+                                let case = format!("{period:?} {end} {missed} {reason:?}");
+                                let change = Change::between_totals(previous, current);
+                                assert_eq!(change.is_some(), compared, "{case}");
+                                let same = |change: Change| change.difference.abs() < 1e-9;
+                                assert!(change.is_none_or(same), "{case}: {change:?}");
+                                let change = Change::between_means(previous, current);
+                                assert_eq!(change.is_some(), compared, "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Times compare between complete windows only, and counts also when they miss a little. After a restore between the windows
+    /// what goes on in another epoch has no change, though both are complete.
+    #[test]
+    fn an_answer_compares_times_more_strictly_than_counts() {
+        let asked = granted(true);
+        let full = Reply::build(&asked, None, |_, _, _| {
+            Count::new(Some(0.5), BTreeSet::new())
+        });
+        assert_eq!(full.fault(&asked), None);
+        let refused = Some(Reason::Unavailable);
+        for (at, series) in full.series.iter().enumerate() {
+            let (times, one_epoch) = match series.metric {
+                Metric::OperationSeconds => (true, false),
+                Metric::MergeToProductionSeconds => (true, true),
+                Metric::Operations | Metric::Tokens | Metric::UnattributedTokens => (false, false),
+                _ => (false, true),
+            };
+            let case = format!("{:?} {}", series.metric, series.group);
+            let short = Count::new(Some(0.5), BTreeSet::from([Reason::MissedScrapes]));
+            for current in [true, false] {
+                let mut reply = full.clone();
+                let own = &mut reply.series[at];
+                *(if current {
+                    &mut own.current
+                } else {
+                    &mut own.previous
+                }) = short.clone();
+                assert_eq!(reply.fault(&asked), refused.filter(|_| times), "{case}");
+                reply.series[at].change = None;
+                assert_eq!(reply.fault(&asked), None, "{case}");
+            }
+            let mut reply = full.clone();
+            reply.series[at].change = None;
+            assert_eq!(reply.fault(&asked), refused.filter(|_| one_epoch), "{case}");
+        }
+    }
+
+    #[test]
     fn a_query_names_one_resource_an_end_and_a_known_period_and_nothing_else() {
         let asked = json!({"scope": {"type": "project", "id": 7}, "epoch": Uuid::from_u128(1), "reach": {"fleet": false, "projects": [7], "machines": []}, "end": "2026-12-30T10:42:05Z", "period": "24h"});
         let read = |value: &serde_json::Value| serde_json::from_value::<Query>(value.clone());
@@ -981,7 +1144,7 @@ mod tests {
         assert_eq!(
             with(|r| r.series[0].previous = Count::new(None, BTreeSet::from([Reason::Absent]))),
             unavailable,
-            "a change without a complete previous window"
+            "a change without a previous value"
         );
     }
 
@@ -1049,11 +1212,14 @@ mod tests {
         assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);
         assert_eq!(reply.fault(&asked), None);
 
-        // A change that no complete previous window stands behind is still refused, and so is one that is missing.
+        // A change across a restore is refused, and so is one that is missing between complete windows.
         let change = reply.series[0].change.take();
         assert_eq!(reply.fault(&asked), Some(Reason::Unavailable));
         reply.series[0].change = change;
-        reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([Reason::MissedScrapes]));
+        reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([Reason::Restored]));
         assert_eq!(reply.fault(&asked), Some(Reason::Unavailable));
+        // How much a window may miss is the node's to say.
+        reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([Reason::MissedScrapes]));
+        assert_eq!(reply.fault(&asked), None);
     }
 }

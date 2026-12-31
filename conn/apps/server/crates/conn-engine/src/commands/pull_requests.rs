@@ -336,6 +336,7 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
         return Ok(vec![]);
     }
     let sections = wake["sections"].as_array();
+    let mut terminal = false;
     let stamps: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -349,13 +350,20 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
                     entry["watch"]["headSha"].clone()
                 };
                 map.insert("headSha".into(), head);
+                let notice = if entries.len() == 1 {
+                    &wake["notification"]
+                } else if let Some(section) = sections.and_then(|s| s.get(index)) {
+                    map.insert("section".into(), section.clone());
+                    section
+                } else {
+                    &Value::Null
+                };
                 if entry["watch"].is_null() {
                     map.insert("watchEnded".into(), json!(true));
-                }
-                if entries.len() > 1
-                    && let Some(section) = sections.and_then(|s| s.get(index))
-                {
-                    map.insert("section".into(), section.clone());
+                    // Comment exhaustion saves an endedWatch. Giving up on host reads fails.
+                    // Only a merge or close ends a watch with a completed or updated notice.
+                    terminal |= entry["endedWatch"].is_null()
+                        && matches!(notice["outcome"].as_str(), Some("completed" | "updated"));
                 }
             }
             stamp
@@ -387,6 +395,7 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
             "messageId": wake["messageId"],
             "text": wake["text"],
             "notification": notification,
+            "activeWake": monitor && terminal,
             "attachments": [],
             "dispatchMode": {"type": "queue_after_active"},
             "createdBy": "agent",

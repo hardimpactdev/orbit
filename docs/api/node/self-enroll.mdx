@@ -15,7 +15,7 @@ response=$(mktemp)
 curl -fsS -X POST "https://hub.orbit/api/v1/nodes/whoami/enroll" -o "$response"
 ```
 
-The request must originate at the node's WireGuard address. The private response file holds `credentials.nats_seed` once. Remove it after saving the seed.
+The request must originate at the node's WireGuard address. The private response file holds the node's seed once, as `credentials.nats_seed` and as `credentials.node_seed`. Both are the same value. Remove it after saving the seed.
 
 ## Behavior
 
@@ -25,7 +25,8 @@ The request must originate at the node's WireGuard address. The private response
 - **Platform**: `linux` and `macos` are admitted. Any other platform, including `ipados`, returns `422` (`validation.failed`).
 - **What stays on the node record**: name, `host`, `wireguard_ip`, WireGuard public key, `lan_ip`, a stored `login_user`, roles, `node_access` grants, `conn_node_environments` (including `is_primary_agent`), held sessions, and `metrics_exporters`. Orbit does not SSH, does not run `node.setup`, and does not change WireGuard or VPN peers.
 - **What changes**: `agent` becomes `true`, a fresh public `nats_key` is stored, a Mac without a `login_user` takes a valid `primary_user`, `seal_key` is cleared so the next presence put binds the running agent's seal, and the core `orbit-agent` Tool row is inserted if missing.
-- **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NODE_ID` (the answer's `id`), `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_HUB_PUBLIC_KEY` (the answer's `hub_public_key`, which the agent pins to check what the Hub signs), and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
+- **Hub origin**: `hub_url` is the [HTTP origin](/concepts/nodes-and-roles#hub-http-origin) the node reaches the Hub at. `GET /api/v1/nodes/whoami` returns it too, but never a seed. Both leave it out while the Hub has none configured.
+- **After you install the seed**: start `orbit-agent` with `ORBIT_NODE`, `ORBIT_NODE_ID` (the answer's `id`), `ORBIT_NATS_URL`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_HUB_PUBLIC_KEY` (the answer's `hub_public_key`, which the agent pins to check what the Hub signs), `ORBIT_HUB_URL` (the answer's `hub_url`, when it has one), and `ORBIT_NATS_CREDENTIALS` pointing at the seed file (root, mode `0600`). The first presence put marks the node online. Host Conn session issue (`conn.host_session_issue`) then works for clients that hold a grant to this node.
 
 ## Adopt Orbit Agent on an existing agentless Linux node
 
@@ -108,7 +109,8 @@ if [[ $action == enroll ]]; then
     "ORBIT_NODE=\(.node)",
     "ORBIT_NODE_ID=\(.id)",
     "ORBIT_SUBJECT_PREFIX=\(.subject_prefix)",
-    "ORBIT_HUB_PUBLIC_KEY=\(.hub_public_key)"' "$tmp/response" > "$tmp/agent.env"
+    "ORBIT_HUB_PUBLIC_KEY=\(.hub_public_key)",
+    (.hub_url // empty | "ORBIT_HUB_URL=\(.)")' "$tmp/response" > "$tmp/agent.env"
   cat >> "$tmp/agent.env" <<'EOF'
 ORBIT_NATS_CREDENTIALS=/etc/orbit/nats.nkey
 ORBIT_NAME_PREFIX=orbit

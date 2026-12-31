@@ -5,6 +5,7 @@ use orbit_proto::dashboard::Omission;
 use super::*;
 
 const TASKS: &str = "orbit_task_results_total";
+const DELIVERIES: &str = "orbit_merge_to_production_seconds_bucket";
 const SECONDS: &str = "orbit_operation_duration_seconds_bucket";
 const TOKENS: &str = "orbit_task_tokens_total";
 const UNATTRIBUTED: &str = "orbit_task_unattributed_tokens_total";
@@ -29,6 +30,19 @@ fn every(pace: i64) -> impl Fn(i64) -> Option<f64> {
     move |t| Some(((t - at(START)) / pace) as f64)
 }
 
+/// The histogram of the merges of `project`: `count` gives the samples of a bucket by how many of ten merges it has.
+fn merges<F: Fn(i64) -> Option<f64>>(
+    mut world: World,
+    project: i64,
+    count: impl Fn(i32) -> F,
+) -> World {
+    for (bound, of_ten) in [("300", 0), ("600", 5), ("3600", 10), ("+Inf", 10)] {
+        let labels = format!("epoch=\"e2\",project_id=\"{project}\",le=\"{bound}\"");
+        world = world.with(DELIVERIES, &labels, count(of_ten));
+    }
+    world
+}
+
 /// Two Projects, two nodes and an Operation on both, each at its own pace.
 fn fleet() -> World {
     let mut world = World::new(START, |_| false).one_epoch();
@@ -42,7 +56,13 @@ fn fleet() -> World {
             let labels = format!("epoch=\"e2\",project_id=\"{project}\",result=\"{result}\"");
             world = world.with(name, &labels, every(pace * times));
         }
+        // Of ten merges five took up to 10 minutes and all of them an hour at most. Project 9 has the series and no merge.
+        world = merges(world, project, move |of_ten| {
+            let tens = every(pace * 10);
+            move |t| Some(tens(t)? * f64::from(of_ten))
+        });
     }
+    world = merges(world, 9, |_| |_| Some(0.0));
     let (own, other) = (
         Uuid::from_u128(9).to_string(),
         Uuid::from_u128(10).to_string(),
@@ -104,6 +124,7 @@ async fn outcomes(backend: Backend) {
     for (metric, group, times) in [
         (Metric::ProductionDeploys, "succeeded", 1),
         (Metric::ProductionDeploys, "failed", 2),
+        (Metric::DeliveredMerges, "matched", 1),
         (Metric::TaskResults, "completed", 1),
         (Metric::TaskResults, "cancelled", 4),
     ] {
@@ -126,7 +147,7 @@ async fn outcomes(backend: Backend) {
             Omission::Tokens
         ]
     );
-    assert_eq!(part.series.len(), 7);
+    assert_eq!(part.series.len(), 10);
     assert_eq!(part.models, None);
     let models = whole.models.as_ref().unwrap();
     assert_eq!(models.reasons, BTreeSet::new());
@@ -144,13 +165,38 @@ async fn outcomes(backend: Backend) {
     }
 
     // Half of them took 5 seconds at most. The slowest ones are above the last bound that is known.
-    for (group, expected) in [("p50", 5.0), ("p95", 15.0)] {
-        let found = whole.series.iter().find(|one| one.group == group).unwrap();
-        assert_eq!(found.metric, Metric::OperationSeconds);
+    // Half of the merges took 10 minutes at most, for the fleet and for one Project of it.
+    for (reply, metric, group, expected) in [
+        (&whole, Metric::OperationSeconds, "p50", 5.0),
+        (&whole, Metric::OperationSeconds, "p95", 15.0),
+        (&whole, Metric::MergeToProductionSeconds, "p50", 600.0),
+        (&part, Metric::MergeToProductionSeconds, "p50", 600.0),
+        (&part, Metric::MergeToProductionSeconds, "p95", 3300.0),
+    ] {
+        let mut found = reply.series.iter();
+        let found = found.find(|one| (one.metric, &*one.group) == (metric, group));
+        let found = found.unwrap();
         for count in [&found.current, &found.previous] {
             assert!(near(count.value, expected), "{found:?}");
         }
     }
+
+    // A Project without a matched merge has none, and no time at all rather than a time of zero.
+    let mut without = granted(false);
+    without.reach.projects = vec![9];
+    let reply = source.ask(&without).await;
+    assert_eq!(reply.fault(&without), None);
+    let of = |metric| reply.series.iter().filter(move |one| one.metric == metric);
+    for one in of(Metric::DeliveredMerges) {
+        assert_eq!(one.current, Count::new(Some(0.0), BTreeSet::new()));
+    }
+    let nothing = Count::new(None, BTreeSet::from([Reason::NoEvents]));
+    for one in of(Metric::MergeToProductionSeconds) {
+        assert_eq!((&one.current, &one.previous), (&nothing, &nothing));
+        assert!(one.buckets.iter().all(|bucket| bucket.count == nothing));
+        assert_eq!(one.change, None);
+    }
+    assert_eq!(of(Metric::MergeToProductionSeconds).count(), 2);
 }
 
 #[tokio::test]
@@ -202,7 +248,7 @@ async fn dashboard_keeps_what_it_could_read_beside_what_it_could_not() {
         let labels = format!("epoch=\"e2\",kind=\"k{kind}\",node=\"*\",status=\"failed\"");
         world.series.push((
             format!("{OPERATIONS}{{job=\"event-counters\",instance=\"hub\",{labels}}}"),
-            Vec::new(),
+            vec![(at(NOW) - 60, 0.0)],
         ));
     }
     let source = Backend::StandIn.store(world).await;
@@ -242,8 +288,10 @@ async fn dashboard_answers_the_rest_while_a_large_counter_takes_too_long() {
     for series in &reply.series {
         match series.metric {
             Metric::Operations => assert_eq!(series.current, late),
-            // It is large too, and waits for the same slots.
-            Metric::OperationSeconds => {}
+            // These are large too, and wait for the same slots.
+            Metric::OperationSeconds
+            | Metric::DeliveredMerges
+            | Metric::MergeToProductionSeconds => {}
             _ => assert_eq!(series.current.coverage, Coverage::Complete, "{series:?}"),
         }
     }

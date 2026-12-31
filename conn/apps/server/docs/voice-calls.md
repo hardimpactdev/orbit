@@ -42,6 +42,9 @@ reason. A call that is stopped while it starts ends without an answer.
 After `ended` the thread takes a new call or message at once. When Codex is still completing the call
 ([What is said](#what-is-said)), the message queues and the call waits.
 
+A call right after a turn is not `busy` either. While Conn still finishes that turn's start, a rollback
+or the close of the thread's session, the call waits. After 30 seconds it is refused as `timed-out`.
+
 ## Context
 
 The call knows what the thread's conversation said before it. Conn sends the newest visible messages
@@ -155,7 +158,7 @@ A start that fails ends the stream with this error in place of an item:
 | `thread-not-found` | no | The thread does not exist or is archived. |
 | `busy` | yes | A turn (a spoken request's too), an active goal or another call runs on the thread. It is left alone. |
 | `not-owner` | no | Only for a stop: another connection owns the call. |
-| `timed-out` | yes | Codex sent no answer within 30 seconds, or has not confirmed the end of the thread's last call. |
+| `timed-out` | yes | Codex sent no answer within 30 seconds, or has not confirmed the end of the thread's last call, or Conn could not finish the thread's last turn, rollback or session close in that time. |
 | `failed` | yes | Codex or its session refused the call. |
 
 `message` is safe to show. Treat an unknown `reason` as `failed`.
@@ -194,4 +197,6 @@ Clients must not log SDP: `conn-client` and the contract types leave it out of `
 `stop`. Without a connection, also while one is being set up, a call fails at once as
 `Disconnected` and is not kept for later. `stop` returns at once when the call or its connection is
 gone. Dropping the `VoiceCall`
-hangs up. `conn-ffi` does not expose it yet.
+hangs up. `conn-ffi` has the same as `ConnCore.startVoiceCall(threadId:sdp:)` and `VoiceCall`, which
+Swift can read and stop at the same time. The iPhone app's side is in its
+[guide](../../ios/README.md#voice-calls).

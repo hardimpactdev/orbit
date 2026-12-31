@@ -91,9 +91,9 @@
 //! not credential-locked.
 //!
 //! Document identity is decided **before** a document exists: the registry arms each page's next
-//! main-frame document with its [`DocumentId`] and its token-carrying document-start scripts
-//! ([`PageBackend::arm_document`]), and the backend injects them before the document's first
-//! script. A commit that claimed the current arm takes its id and the tokens of the scripts that
+//! main-frame document with its [`DocumentId`] and its document-start scripts, the page policy's
+//! own and the token-carrying templates ([`PageBackend::arm_document`]), and the backend injects
+//! them before the document's first script. A commit that claimed the current arm takes its id and the tokens of the scripts that
 //! ran; any other commit gets a fresh id and no tokens. Each commit re-arms the page.
 //!
 //! `ExecuteJs` and CDP commands never block the registry loop: each carries a [`Ticket`], and a
@@ -149,7 +149,7 @@ use conn_web_proto::{
     InputSeq, JsOutcome, LoadingState, MAX_CREDENTIAL_SELECTOR_BYTES, MAX_DOCUMENT_BLOB_BYTES,
     MAX_FRAME_RATE, MenuId, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
     PickerMode, PickerReply, PickerRequest, ProfileSelector, RejectReason, ReplayId, RequestId,
-    Role, ScriptOrigins, ScriptTokenTemplate,
+    Role, ScriptOrigins, ScriptRunAt, ScriptTokenTemplate,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
@@ -1151,6 +1151,8 @@ impl<B: PageBackend> Registry<B> {
                         if let Some(p) = self.pages.get_mut(&page) {
                             p.policy = policy;
                         }
+                        // The next document runs the new policy's scripts, not the old one's.
+                        self.arm(page);
                     }
                     Err(err) => self.backend_failed(conn, None, page, &err),
                 }
@@ -1958,7 +1960,8 @@ impl<B: PageBackend> Registry<B> {
         ticket
     }
 
-    /// Arms the page's next document with a fresh id and fresh tokens for its templates.
+    /// Arms the page's next document with a fresh id, its policy's document-start scripts and
+    /// fresh tokens for its templates. A template replaces a policy script of its id.
     fn arm(&mut self, page: PageId) {
         let Some(p) = self.pages.get(&page) else {
             return;
@@ -1966,7 +1969,23 @@ impl<B: PageBackend> Registry<B> {
         let templates: Vec<ScriptTokenTemplate> = p.templates.values().cloned().collect();
         let document = DocumentId(self.next_document);
         self.next_document += 1;
-        let mut scripts = Vec::new();
+        let mut scripts: Vec<ArmedScript> = p
+            .policy
+            .scripts
+            .iter()
+            .filter(|script| {
+                script.run_at == ScriptRunAt::DocumentStart && !p.templates.contains_key(&script.id)
+            })
+            .map(|script| ArmedScript {
+                id: script.id.clone(),
+                source: script.source.clone(),
+                world: script.world.clone(),
+                origins: ScriptOrigins::Exact {
+                    origins: script.origins.clone(),
+                },
+                all_frames: script.all_frames,
+            })
+            .collect();
         let mut tokens = Vec::new();
         for template in templates {
             let Some(token) = (self.tokens)() else {

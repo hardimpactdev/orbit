@@ -45,8 +45,9 @@ interface ThreadHoverCardProps {
 }
 
 const ROW_SELECTOR = "[data-hover-thread-id]";
+// A menu that is a popover is in the page while it is closed too.
 const OPEN_OVERLAY_SELECTOR =
-  '.desktop .menu, .desktop .model-picker, .desktop [popover="auto"]:popover-open, .desktop dialog[open]';
+  '.desktop .menu:not([popover]), .desktop .model-picker, .desktop :is([popover="auto"], [role="menu"]):popover-open, .desktop dialog[open]';
 
 function findRow(target: EventTarget | null): HTMLElement | null {
   return target instanceof Element ? target.closest<HTMLElement>(ROW_SELECTOR) : null;

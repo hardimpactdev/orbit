@@ -278,4 +278,31 @@ impl Tx<'_> {
         }
         Ok(taken)
     }
+
+    /// Records an accepted command's receipt inside an already-open write (for internal
+    /// follow-up commands committed atomically alongside another transition).
+    pub(crate) fn record_accepted_receipt(&self, key: &ReceiptKey<'_>) -> StoreResult<()> {
+        let sequence = latest_sequence(&self.tx, key.owner)?;
+        self.tx
+            .execute(
+                "INSERT OR IGNORE INTO receipts
+                   (command_id, command_type, sequence, owner_kind, owner_id, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    key.command_id,
+                    key.command_type,
+                    sequence as i64,
+                    key.owner.kind(),
+                    key.owner.id(),
+                    self.now_ms as i64
+                ],
+            )
+            .map(drop)
+            .map_err(err)
+    }
+
+    /// Records a refused command's receipt inside an already-open write.
+    pub(crate) fn record_refusal(&self, key: &ReceiptKey<'_>, refusal: &str) -> StoreResult<()> {
+        refuse(&self.tx, key, refusal, self.now_ms)
+    }
 }

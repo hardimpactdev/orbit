@@ -1498,7 +1498,7 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
     let uses = EXPORTER.lock().unwrap().exposures.clone();
     let op = crate::operations::record("watched", "proof.path", json!({})).await;
     let replaced = crate::operations::run_and_wait(&state, op.unwrap(), move |state| async move {
-        crate::firewall::paths::open_extension(&state, &uses).await?;
+        drop(crate::firewall::paths::open_extension(&state, &uses).await?);
         declare(Some(&[]));
         assert_eq!(only(open(&state, "watched").await, "exporter"), host);
         Ok(json!({}))

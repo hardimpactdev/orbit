@@ -1052,11 +1052,52 @@ pub trait Engine: Send + Sync {
         unsupported("Orbit task wakes")
     }
 
+    /// Bound completions whose after-run watchers must be restored on restart.
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(OrbitCompletion, String)>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
     /// What a finished task chain waits for before it settles its thread. `None`: nothing more.
     fn orbit_settle_target(
         &self,
         _completion: &OrbitCompletion,
     ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Waits while the wake of `completion` still has an unsettled steer outbox row, then returns
+    /// its current settle target. Returns `Ok(None)` if the completion is over or the engine is
+    /// shutting down.
+    fn await_orbit_settle_target(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// The run the wake of `completion` first started or steered into, before any rebind.
+    fn orbit_wake_origin_run(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Ends a declined settlement without settling. False means the watcher must
+    /// recheck the target because a steer or rebind may have moved the wake.
+    fn keep_orbit_completion(
+        &self,
+        _completion: &OrbitCompletion,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(std::future::ready(Err(
             "Orbit tasks are not supported.".into()
         )))

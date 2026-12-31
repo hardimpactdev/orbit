@@ -106,6 +106,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
     let host = crate::executor::providers::Host::live(s);
     conn_server_observation.provider_cli_pending = host.needs_work();
     conn_server_observation.host = host.observe_conn_server();
+    conn_server_observation.problem = orbit_agent::conn_guest::register::problem();
     // A run can stop after writing the role mark but before reclaiming downloads.
     // Without a host Conn service only an app role can request that cleanup.
     let apps = ["app-dev", "app-prod"];
@@ -380,6 +381,7 @@ fn observe_conn_server_at(
         digest,
         ConnServerObservation {
             host: None,
+            problem: None,
             provider_cli_pending: false,
             install,
             active,
@@ -1934,6 +1936,7 @@ mod tests {
             seal_key: "seal-pub".into(),
             ai_router_direct_ready: false,
             hub_public_key: None,
+            hub_url: None,
         });
         let baseline = content(&state);
 

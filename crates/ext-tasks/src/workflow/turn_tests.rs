@@ -67,6 +67,24 @@ async fn turn_failure_roundtrip_never_shows_untrusted_error_details(_app: Applic
         failed_turn(Some("provider\rerror\u{2028}"), Some(&code)).await,
         TURN_FAILED_MESSAGE
     );
+    let task = tasks_store::sql("SELECT task_id FROM task_turn_failures WHERE run_id = 'run-1'")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    // A row written by an older Hub must also be safe when read back through task:show.
+    tasks_store::sql(
+        "UPDATE task_turn_failures SET error_code = 'invalid provider text' WHERE run_id = 'run-1'",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let shown = tasks::show(task).await.unwrap();
+    let failure = &shown["attention"]["failure"];
+    assert_eq!(failure["run_id"], "run-1");
+    assert!(failure["error_code"].is_null());
 }
 
 /// `turn_failure_reconciles_real_state`: what each answer of Conn means for the run Orbit asked about.
@@ -832,7 +850,8 @@ async fn turn_failure_reconciles_real_state_keeps_a_lost_failures_own_time(_app:
     assert_eq!(history(task, "run-1").await.unwrap().1, "waiting");
     let later = now + TimeDelta::seconds(15);
     crate::retries::tick_at(&host, later).await.unwrap();
-    assert_eq!(history(task, "run-1").await.unwrap().1, "retried");
+    let (_, outcome, retries, _, _) = history(task, "run-1").await.unwrap();
+    assert_eq!((outcome.as_str(), retries), ("retried", 1));
 
     let failed_at = "2026-12-27T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
     let mut answer = run_answer("run-2", "failed", Some(TurnFailureReason::TransportLost));

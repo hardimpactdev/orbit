@@ -301,11 +301,21 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
         under_way,
     )
     .await?;
-    if load_step(STEP_PATHS_OPEN).await?.is_none() {
-        let (server, to) = (plan.server_id, &plan.destination);
-        Box::pin(paths::open_moving_server(state, server, to, &plan.address)).await?;
-        record_step(STEP_PATHS_OPEN, &json!({})).await?;
-    }
+    let to = (plan.destination.as_str(), plan.address.as_str());
+    let admission = paths::open_moving_server(state, STEP_PATHS_OPEN, plan.server_id, to);
+    // The source stops for the export, so nothing waits for a switch to strict access from here until the destination has the server.
+    let moved = move_server(state, plan, receipt, asked);
+    let admission = Box::pin(admission).await?;
+    paths::during(state, Some(admission), Box::pin(moved)).await
+}
+
+/// The rest of [`before_switch`], once the destination admits everyone.
+async fn move_server(
+    state: &AppState,
+    plan: &Plan,
+    receipt: Option<Value>,
+    asked: crate::bulk::Ask,
+) -> Result<(), JobError> {
     let exported = match receipt {
         Some(done) => done,
         None => {

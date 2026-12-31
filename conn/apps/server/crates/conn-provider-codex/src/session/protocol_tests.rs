@@ -488,6 +488,97 @@ async fn live_steer_updates_tier_and_thread_name_only_after_codex_accepts_it() {
     f.finish().await;
 }
 
+/// Hold the RPC reply until the mapper has actually recorded the echo. The next
+/// steer must omit the recorded app note even though the first RPC returned an error.
+#[tokio::test]
+async fn recorded_steer_survives_an_rpc_error_without_resending_notes() {
+    use conn_provider::{AppContextEntry, SteerInput, TurnMessage};
+
+    let cases = r#"    *'"method":"turn/start"'*) emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"active\"}}}" ;;
+    *'"method":"turn/steer"'*'"clientUserMessageId":"recorded"'*)
+      steer_id=$id
+      emit '{"method":"item/started","params":{"threadId":"th1","turnId":"active","item":{"type":"userMessage","id":"um","clientId":"recorded","content":[]}}}' ;;
+    *'"method":"thread/name/set"'*'echo received'*)
+      emit "{\"id\":$steer_id,\"error\":{\"code\":-32600,\"message\":\"turn ended\"}}"
+      emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/name/set"'*'check cleanup'*)
+      emit '{"method":"item/completed","params":{"threadId":"th1","turnId":"active","item":{"type":"userMessage","id":"um2","clientId":"unrecorded","content":[]}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"active","status":"completed"}}}'
+      emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"turn/steer"'*) emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"turn ended\"}}" ;;"#;
+    let mut f = Fixture::open(
+        "recorded-error",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    let input = turn(&f.thread, 1, "Work.");
+    f.session.start_turn(input.clone()).await.unwrap();
+    let steer = |id: &str| SteerInput {
+        thread_id: input.thread_id.clone(),
+        run_id: input.run_id.clone(),
+        provider_thread: f.thread.clone(),
+        provider_turn_id: ids::provider_turn_id("codex", "active").into(),
+        message: TurnMessage::user(id.into(), "Update".into(), vec![]),
+        model_selection: None,
+        app_context: vec![AppContextEntry {
+            key: "note".into(),
+            text: "Ready".into(),
+        }],
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(f.session.steer_turn(steer("recorded")), async {
+            // The scripted server answers only after this barrier, independent of task scheduling.
+            for status in ["pending", "completed"] {
+                let events = crate::session::tests::until(&mut f.events, "steer.updated").await;
+                let update = events.last().unwrap();
+                assert_eq!(update["messageId"], "recorded");
+                assert_eq!(update["status"], status);
+            }
+            f.session
+                .rename_thread("echo received".into())
+                .await
+                .unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(f.session.steer_turn(steer("unrecorded")).await.is_err());
+    let frames = all_frames(&f);
+    let inputs: Vec<_> = frames
+        .iter()
+        .filter(|v| v["method"] == "turn/steer")
+        .map(|v| v["params"]["input"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(inputs, [2, 1]);
+    // A later echo cannot complete a registration that the RPC error already cleared.
+    f.session
+        .rename_thread("check cleanup".into())
+        .await
+        .unwrap();
+    let events = f.until_terminal().await;
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "steer.updated")
+        .map(|e| {
+            (
+                e["messageId"].as_str(),
+                e["status"].as_str(),
+                e["atPromptStart"].as_bool(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            (Some("unrecorded"), Some("pending"), None),
+            (Some("unrecorded"), Some("completed"), None),
+        ]
+    );
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn steer_stays_pending_until_codex_records_it() {
     use conn_provider::{ProviderEvent, SteerInput, SteerStatus};

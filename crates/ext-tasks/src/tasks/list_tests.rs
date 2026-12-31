@@ -491,6 +491,260 @@ async fn approved_summaries_reuse_page_records(_app: Application) {
     assert_eq!(next["data"][1]["hub"], rows[1]["hub"]);
 }
 
+async fn ended(project: i64, status: &str, at: &str) -> i64 {
+    let task = seed(project, status, None, TaskMode::Autopilot).await;
+    store::sql("UPDATE tasks SET ended_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(at.to_owned())
+        .statement()
+        .await
+        .unwrap();
+    task
+}
+
+/// Stored text and the UTC instant it must represent, independent of the database parser.
+fn end_times() -> Vec<(Option<String>, Option<DateTime<Utc>>)> {
+    let base = "2026-12-30T08:36:00Z".parse::<DateTime<Utc>>().unwrap();
+    let millis = base + chrono::Duration::milliseconds(123);
+    let nanos = base + chrono::Duration::nanoseconds(123_456_789);
+    let mut cases = vec![
+        (Some(store::ts(base)), Some(base)),
+        (Some(store::ts(millis)), Some(millis)),
+        (None, None),
+    ];
+    for (text, expected) in [
+        ("2026-12-30 08:36:00.123 +00:00", millis),
+        ("2026-12-30 08:36:00+0000", base),
+        ("2026-12-30 14:06:00.123  +0530", millis),
+        ("2026-12-30 04:36:00-0400", base),
+        ("2026-12-30 03:06:00-0530", base),
+        ("2026-12-30T08:36:00Z", base),
+        ("2026-12-30t08:36:00z", base),
+        ("2026-12-30T08:36:00.1234567890Z", nanos),
+        ("2026-12-30 08:36:00.123456789987Z", nanos),
+        ("2026-12-30T08:36:00.123z", millis),
+        ("2026-12-30T09:36:00+01:00", base),
+        ("2026-12-30T03:36:00.123-05:00", millis),
+        (
+            "2026-12-30T00:15:00+02:00",
+            "2026-12-29T22:15:00Z".parse().unwrap(),
+        ),
+        ("2026-12-30 08:36:00", base),
+        (
+            "2026-12-30 08:36:00.5",
+            base + chrono::Duration::milliseconds(500),
+        ),
+        ("2026-12-30T08:36:00.123", millis),
+        ("2026-12-30T08:36:00\tZ", base),
+    ] {
+        cases.push((Some(text.to_owned()), Some(expected)));
+    }
+    for digits in 1..=9 {
+        let fraction = &"987654321"[..digits];
+        let nanos = format!("{fraction:0<9}").parse().unwrap();
+        cases.push((
+            Some(format!("2026-12-30T08:36:00.{fraction}Z")),
+            Some(base + chrono::Duration::nanoseconds(nanos)),
+        ));
+    }
+    for bad in [
+        "",
+        "   \t",
+        "broken",
+        "2026-02-29 08:36:00Z",
+        "2026-12-30 24:00:00",
+        "2026-12-30 08:36:00.Z",
+        "2026-12-30 08:36:00.12a+00:00",
+        "2026-12-30T08:36:00.123456789xZ",
+        "2026-12-30T08:36:00+24:00",
+        "2026-12-30 08:36:00-0160",
+        "2026-12-30 08:36:00.5oops",
+        "0000-01-01 00:00:00+01:00",
+        "9999-12-31 23:59:59-01:00",
+    ] {
+        cases.push((Some(bad.to_owned()), None));
+    }
+    cases
+}
+
+async fn seed_end_times() -> Vec<(Option<DateTime<Utc>>, i64)> {
+    projects().await;
+    let mut expected = Vec::new();
+    for (text, instant) in end_times() {
+        let id = seed(1, "completed", None, TaskMode::Autopilot).await;
+        store::sql("UPDATE tasks SET ended_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(text)
+            .statement()
+            .await
+            .unwrap();
+        expected.push((instant, id));
+    }
+    expected.sort_unstable_by(|a, b| b.cmp(a));
+    expected
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn done_keys_and_decoded_ends_agree_for_every_timestamp_form(_app: Application) {
+    for (expected, id) in seed_end_times().await {
+        let stored = store::sql("SELECT ended_at, done_key FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+        let raw: Option<String> = stored.try_get(0).unwrap();
+        let key: String = stored.try_get(1).unwrap();
+        let row = store::get(id).await.unwrap().unwrap();
+        assert_eq!(row.ended_at, expected, "{raw:?}");
+        assert_eq!(key.is_empty(), row.ended_at.is_none(), "{raw:?}");
+        if let Some(at) = row.ended_at {
+            assert_eq!(key, at.format(DONE_TIME).to_string(), "{raw:?}");
+        }
+    }
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn done_pages_include_every_legacy_end_even_in_lookahead(_app: Application) {
+    let expected = seed_end_times().await;
+    let host: std::sync::Arc<dyn Host> = fake("asleep").await;
+    for limit in [1, 2] {
+        for view in ["", "&view=summary"] {
+            let mut cursor = String::new();
+            let mut chunks = expected.chunks(limit).peekable();
+            while let Some(chunk) = chunks.next() {
+                let uri = format!("/api/v1/tasks?lane=done&limit={limit}{view}{cursor}")
+                    .parse()
+                    .unwrap();
+                let axum::Json(result) = crate::list_route(
+                    axum::Extension(orbit_extension::testing::caller("operator")),
+                    std::sync::Arc::clone(&host).into(),
+                    axum::extract::Query::try_from_uri(&uri),
+                )
+                .await
+                .unwrap();
+                let rows = result["data"].as_array().unwrap();
+                assert_eq!(rows.len(), chunk.len(), "{uri}");
+                for (row, (at, id)) in rows.iter().zip(chunk) {
+                    assert_eq!(row["id"], *id, "{uri}");
+                    assert_eq!(row["ended_at"], json!(at), "{uri}");
+                }
+                let next = &result["meta"]["next_cursor"];
+                if chunks.peek().is_none() {
+                    assert!(next.is_null(), "{uri}");
+                } else {
+                    let next = next.as_str().unwrap();
+                    let (at, id) = chunk.last().unwrap();
+                    let key = at.map_or_default(|at| at.format(DONE_TIME).to_string());
+                    assert_eq!(cursor_text(next).unwrap(), format!("done|{key}|{id}"));
+                    cursor = format!("&cursor={next}");
+                }
+            }
+        }
+    }
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn done_pages_follow_finish_time_across_projects_and_statuses(_app: Application) {
+    projects().await;
+    let host = fake("asleep").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    let middle = ended(2, "failed", "2026-12-30T09:24:00+01:00").await;
+    let latest = ended(1, "completed", "2026-12-30 08:36:00.000000001+00:00").await;
+    let tie = ended(2, "cancelled", "2026-12-30T08:36:00Z").await;
+    let higher = ended(1, "failed", "2026-12-30 08:36:00.000+00:00").await;
+    let oldest = ended(1, "completed", "2026-12-30 08:07:00+00:00").await;
+    let mut expected = vec![latest, higher, tie, middle, oldest];
+    let mut missing = Vec::new();
+    for status in ["completed", "failed", "cancelled", "completed", "failed"] {
+        missing.push(seed(2, status, None, TaskMode::Manual).await);
+    }
+    expected.extend(missing.into_iter().rev());
+    let todo = seed(1, "todo", None, TaskMode::Autopilot).await;
+    let newer = seed(1, "todo", None, TaskMode::Autopilot).await;
+    seed(1, "completed", Some((todo, 1)), TaskMode::Autopilot).await;
+    let counts = json!({"backlog":0, "todo":2, "in_progress":0, "done":10});
+    for mut query in [
+        json!({"lane":"done"}),
+        json!({"view":"summary","lane":"done"}),
+    ] {
+        for limit in [2, 1, 3, 5, 200] {
+            query["limit"] = json!(limit);
+            let mut query = query.clone();
+            for chunk in expected.chunks(limit) {
+                let result = page(reader, query.clone()).await;
+                assert_eq!(result["meta"]["lane_counts"], counts);
+                let ids: Vec<_> = result["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["id"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(ids, chunk, "{query}");
+                query["cursor"] = result["meta"]["next_cursor"].clone();
+            }
+            assert!(query["cursor"].is_null());
+        }
+    }
+
+    let filtered = page(
+        reader,
+        json!({"project_id":1,"lane":"done","mode":"autopilot","needs_attention":false}),
+    )
+    .await;
+    assert_eq!(filtered["meta"]["lane_counts"]["done"], 3);
+    assert_eq!(filtered["data"][0]["id"], latest);
+    let status = page(
+        reader,
+        json!({"project_id":1,"status":"completed","limit":1}),
+    )
+    .await;
+    assert_eq!(status["data"][0]["id"], oldest);
+    assert_eq!(status["meta"]["next_cursor"], encode_cursor(oldest));
+    let open = page(reader, json!({"lane":"open","limit":1})).await;
+    assert_eq!(open["data"][0]["id"], newer);
+    let next = page(
+        reader,
+        json!({"lane":"open","cursor":open["meta"]["next_cursor"]}),
+    )
+    .await;
+    assert_eq!(next["data"][0]["id"], todo);
+    assert_eq!(next["meta"]["lane_counts"], counts);
+}
+
+#[test]
+fn done_cursors_are_valid_only_for_the_done_order() {
+    let done = encode_text("done|2026-12-30 08:36:00.000000001|42");
+    let span = encode_text("2026-12-30 08:36:00+00:00|42");
+    let parse = |query: Value| ListArgs::parse(query.as_object().unwrap());
+    assert!(parse(json!({"lane":"done","cursor":done})).is_ok());
+    for cursor in [
+        "zz".to_owned(),
+        encode_cursor(42),
+        span,
+        encode_text("done|bad|1"),
+        encode_text("done||0"),
+        encode_text("done||1|2"),
+    ] {
+        let err = parse(json!({"lane":"done","cursor":cursor})).unwrap_err();
+        assert!(err.details.unwrap()["fields"]["cursor"].is_array());
+    }
+    for query in [
+        json!({"cursor":done}),
+        json!({"lane":"todo","cursor":done}),
+        json!({"status":"failed","finished_from":"2026-12-30T08:00:00Z",
+            "finished_before":"2026-12-30T09:00:00Z","cursor":done}),
+    ] {
+        assert!(parse(query).is_err());
+    }
+}
+
 /// Tasks that ended at once are ordered by ID, so every page goes on where the last one stopped. The start of the span is in it
 /// and its end is not.
 #[laravel::test(app = crate::workflow::wake_tests::app)]
@@ -500,13 +754,6 @@ async fn tasks_that_ended_in_a_span_are_paged_by_their_end(_app: Application) {
     let reader = Reader {
         host: &*host,
         caller: &orbit_extension::testing::caller("operator"),
-    };
-    let ended = async |project, status, at: &str| {
-        let task = seed(project, status, None, TaskMode::Autopilot).await;
-        let update = store::sql("UPDATE tasks SET ended_at = ?2 WHERE id = ?1").unwrap();
-        let update = update.bind(task).bind(at.to_owned());
-        update.statement().await.unwrap();
-        task
     };
     let start = ended(1, "cancelled", "2026-12-30 08:00:00+00:00").await;
     let mut expected = Vec::new();
@@ -592,6 +839,12 @@ async fn tasks_that_ended_in_a_span_are_paged_by_their_end(_app: Application) {
         .scope(std::cell::RefCell::default(), async {
             use orbit_extension::insights::TaskItemsSource as _;
             page(reader, span.clone()).await;
+            let first = page(reader, json!({"lane":"done","limit":1})).await;
+            page(
+                reader,
+                json!({"lane":"done","limit":1,"cursor":first["meta"]["next_cursor"]}),
+            )
+            .await;
             let read = crate::dashboard::Source
                 .cancelled(&*host, window, 2)
                 .await
@@ -607,6 +860,7 @@ async fn tasks_that_ended_in_a_span_are_paged_by_their_end(_app: Application) {
         .await;
     for (own, index) in [
         ("ended_at >= ?", "tasks_ended"),
+        ("ORDER BY done_key", "tasks_done"),
         ("ORDER BY t.attention_since", "tasks_attention"),
     ] {
         let mut some = false;

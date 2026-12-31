@@ -159,7 +159,24 @@ pub(crate) struct Deploy {
     pub outcome: Option<String>,
 }
 
+pub(crate) const DONE_TIME: &str = "%F %T%.9f";
+
 fn row(r: &SqlRow) -> Result<Row> {
+    row_with_key(r).map(|(_, row)| row)
+}
+
+/// The generated key is the only interpretation of `ended_at`. Empty means missing or invalid.
+fn row_with_key(r: &SqlRow) -> Result<(String, Row)> {
+    let key: String = r.try_get("done_key")?;
+    let ended_at = if key.is_empty() {
+        None
+    } else {
+        Some(
+            chrono::NaiveDateTime::parse_from_str(&key, DONE_TIME)
+                .map_err(|e| laravel::Error::msg(format!("invalid task end key: {e}")))?
+                .and_utc(),
+        )
+    };
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Box::new(Attention {
             reason: AttentionReason::stored(&reason),
@@ -172,7 +189,7 @@ fn row(r: &SqlRow) -> Result<Row> {
     let mode = mode
         .parse::<TaskMode>()
         .map_err(|error| laravel::Error::msg(format!("stored task mode {mode:?}: {error}")))?;
-    Ok(Row {
+    let task = Row {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
         number: r.try_get(29)?,
@@ -201,7 +218,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         ready_at: opt_time(r, 12)?,
         todo_since: opt_time(r, 30)?,
         started_at: opt_time(r, 13)?,
-        ended_at: opt_time(r, 14)?,
+        ended_at,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
         merged_at: opt_time(r, 20)?,
@@ -226,7 +243,8 @@ fn row(r: &SqlRow) -> Result<Row> {
             release_id: r.try_get(26)?,
             outcome: r.try_get(27)?,
         }),
-    })
+    };
+    Ok((key, task))
 }
 
 /// Keep both list projections in the column order [`row`] reads.
@@ -240,7 +258,7 @@ macro_rules! select {
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, \
              COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, task_mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
-             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node, owner_environment_id, owner_thread_id FROM tasks ",
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node, owner_environment_id, owner_thread_id, done_key FROM tasks ",
             $tail
         ))
     };
@@ -354,6 +372,45 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
         .iter()
         .map(row)
         .collect()
+}
+
+/// The Done lane combines all terminal statuses, ordered by the UTC instant and then ID.
+/// The indexed key is empty for a missing end, including when a page ends on such a row.
+pub(crate) async fn list_done(
+    filter: &Filter,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    macro_rules! page {
+        ($seek:literal) => {
+            select!(
+                concat!(
+                    "INDEXED BY tasks_done ",
+                    board_filter!(),
+                    "AND ",
+                    task_lane!(),
+                    " = 'done' ",
+                    $seek,
+                    " ORDER BY done_key DESC, id DESC LIMIT ?4"
+                ),
+                "CASE WHEN ?5 THEN '' ELSE brief END",
+                "CASE WHEN ?5 THEN NULL ELSE deliverables END",
+                "CASE WHEN ?5 THEN NULL ELSE objectives END"
+            )
+        };
+    }
+    let query = match after {
+        None => page!("")?,
+        Some(_) => page!("AND (done_key, id) < (?6, ?7)")?,
+    };
+    let mut query = filter
+        .board(query)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary);
+    if let Some((at, id)) = after {
+        query = query.bind(at.clone()).bind(*id);
+    }
+    query.select().await?.iter().map(row_with_key).collect()
 }
 
 /// The tasks that `filter` finds in `ended`, the last end first, after the place `after`. Ends that are the same are ordered by ID,

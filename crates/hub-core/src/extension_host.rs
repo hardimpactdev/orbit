@@ -16,7 +16,7 @@ use orbit_extension::{
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
     TaskSlots, TaskTurnStatus, Transactions,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -602,6 +602,12 @@ pub trait Resources: Send + Sync + 'static {
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
@@ -761,6 +767,17 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async {
             outside_transaction()?;
             db::deployments::recent_settled().await.map_err(db_error)
+        })
+    }
+
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        Box::pin(async move {
+            db::deployments::production_releases(project)
+                .await
+                .map_err(db_error)
         })
     }
 
@@ -1548,6 +1565,14 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.process_reconcile_docker(id, process)
     }
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.process_reconcile_starts(id, process)
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         self.resources.process_destroy(id)
     }
@@ -1593,11 +1618,12 @@ impl<S: Resources> Host for HubHost<S> {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
+                .map(orbit_extension::OpenPorts::new)
                 .map_err(path_refusal)
         })
     }
@@ -1620,6 +1646,9 @@ impl<S: Resources> Host for HubHost<S> {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
         Box::pin(async move {
+            let _admission = crate::firewall::paths::before_extension_order(&self.state, node)
+                .await
+                .map_err(path_refusal)?;
             let result = self
                 .metrics_order(
                     node,
@@ -1825,6 +1854,14 @@ impl<S: Resources> Host for HubHost<S> {
         node_id: &'a str,
         query: &'a orbit_proto::task_insights::Query,
     ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::Reply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::RollingReply>> {
         Box::pin(task_insights(&self.state, node_id, query))
     }
 
@@ -2160,6 +2197,42 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_delivery(project, delay)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_merge(project, cycle_ms)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_review(project, verdict)
+                .await
+                .map_err(db_error)
+        })
     }
 
     fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>> {

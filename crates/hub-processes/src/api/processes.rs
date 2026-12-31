@@ -927,6 +927,40 @@ pub async fn update_docker_image(
     update_operation(state, id, body).await
 }
 
+/// The spec that [`reconcile_docker`] gives `held` for `process`. None when the node needs no order for it.
+fn reconciled(
+    held: &Process,
+    process: &orbit_extension::DockerProcess,
+    candidate: Map<String, Value>,
+) -> ApiResult<Option<Map<String, Value>>> {
+    if held.runtime != "docker"
+        || held.instance_id.is_some()
+        || held.node != process.node
+        || held.name != process.name
+    {
+        return Err(ApiError::conflict(
+            "process.invalid",
+            "Expected a matching node-owned Docker Process.",
+        ));
+    }
+    let spec = retire_secrets(&held.spec, candidate);
+    let next = Process {
+        spec: spec.clone(),
+        ..held.clone()
+    };
+    Ok(jobs::contacts_node(held, &next).then_some(spec))
+}
+
+/// Whether [`reconcile_docker`] would start a container now: it replaces one that is to run, or makes that again.
+pub async fn reconcile_starts(
+    id: i64,
+    process: &orbit_extension::DockerProcess,
+) -> ApiResult<bool> {
+    let candidate = build_docker_spec(process)?;
+    let held = find(id).await?;
+    Ok(held.desired_state == jobs::RUNNING && reconciled(&held, process, candidate)?.is_some())
+}
+
 /// Reconciles an existing node-owned Docker Process against the owning extension's typed spec.
 /// Returns `Ok(None)` when the active Process already matches the desired agent spec.
 pub async fn reconcile_docker(
@@ -941,25 +975,11 @@ pub async fn reconcile_docker(
     }
     let next = crate::api::transaction(async move || {
         let p = find(id).await?;
-        if p.runtime != "docker"
-            || p.instance_id.is_some()
-            || p.node != process.node
-            || p.name != process.name
-        {
-            return Err(ApiError::conflict(
-                "process.invalid",
-                "Expected a matching node-owned Docker Process.",
-            ));
-        }
+        let next = reconciled(&p, &process, candidate_spec)?;
         require_linux_node(&p.node).await?;
-        let spec = retire_secrets(&p.spec, candidate_spec);
-        let candidate = Process {
-            spec: spec.clone(),
-            ..p.clone()
-        };
-        if !jobs::contacts_node(&p, &candidate) {
+        let Some(spec) = next else {
             return Ok(None);
-        }
+        };
         require_docker_support(state, &p.node, &spec)?;
         guard_process(&p, Some(&spec), false).await?;
         if jobs::busy(state, id) {

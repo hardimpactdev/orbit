@@ -1,9 +1,9 @@
 //! What a sidebar thread row says about its thread, as Conn derives it (`SidebarThreadRow.tsx`,
 //! `presentThreadShell` in `packages/client-runtime/src/state/models.ts`): what it asks of the
-//! user and its goal's state ([`row_attention`]), whether background work parks the thread at
-//! idle, whether its latest completion is unseen, the time the row shows, and its linked-issue
-//! badge. Plain data in and out, so desktop and the iPhone app share one rule; each client keeps
-//! only its own labels, glyphs and colours.
+//! user, its goal's state and its Orbit tasks ([`row_attention`]), whether background work parks
+//! the thread at idle, whether its latest completion is unseen, the time the row shows, and its
+//! linked-issue badge. Plain data in and out, so desktop and the iPhone app share one rule; each
+//! client keeps only its own labels, glyphs and colours.
 
 use conn_contract::{
     OrchestrationV2PendingBackgroundTask as BackgroundTask,
@@ -12,6 +12,7 @@ use conn_contract::{
     OrchestrationV2ShellThreadStatus as Status,
 };
 
+use crate::orbit_tasks::orbit_task_attention;
 use crate::thread::parse_iso8601_epoch_ms;
 use crate::thread_details::{ThreadRecord, shell_thread_live};
 use crate::{PendingSubagentRequest, RunStatus, ThreadShell, ThreadState, TimelineEntry};
@@ -65,8 +66,9 @@ pub fn has_unseen_completion(thread: &ThreadShell) -> bool {
 
 /// What a sidebar row shows over its mark, highest priority first (Nick, 2026-12-06):
 /// what the user owes (an approval, then a question), the goal's state, then a failure, the
-/// waits, work and an unseen completion. A lost connection is no property of the thread; each
-/// client puts it first.
+/// waits, work and an unseen completion. While the thread itself is quiet, the Orbit tasks it owns
+/// speak in these same states, ahead of the unseen completion. A lost connection is no property of
+/// the thread; each client puts it first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowAttention {
     /// The thread or a child waits on the user's approval.
@@ -99,7 +101,8 @@ pub enum GoalState {
     RunFailed,
 }
 
-/// `resolveSidebarThreadStatus` plus the goal's state and the unseen-completion Done.
+/// `resolveSidebarThreadStatus` plus the goal's state, the owned Orbit tasks' and the
+/// unseen-completion Done.
 ///
 /// `child` is what a subagent, side chat or delegated task asks of the user
 /// (`pendingSubagentRequest`, [`crate::ShellState::subagent_request`]); it counts as the
@@ -137,7 +140,8 @@ pub fn row_attention(
     if shell_thread_live(thread) {
         return Some(RowAttention::Working);
     }
-    has_unseen_completion(thread).then_some(RowAttention::Done)
+    orbit_task_attention(thread)
+        .or_else(|| has_unseen_completion(thread).then_some(RowAttention::Done))
 }
 
 /// The goal's state on the row, as the strip above the composer reads it: `None` without a goal,

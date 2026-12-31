@@ -52,6 +52,8 @@ NATS_CONF=/etc/nats/nats.conf
 NATS_AUTH=/etc/nats/nats-auth.conf
 BUS_UNIT=/etc/systemd/system/orbit-bus.service
 API=http://10.232.2.11:8080/api/v1
+# The HTTP origin the inner Hub tells its nodes, as INNER_HUB_URL in fanout-common.sh.
+HUB_URL=${API%/api/v1}
 # What the outer orbit-agent proved last (crates/agent, instance/fleet/runtime.rs `Record`; none in a base or clone), and
 # the publish that is not proved yet (`Pending`, which this script writes itself where that agent did not).
 RECORD=/var/lib/orbit/nested-fleet-runtime
@@ -944,6 +946,9 @@ publish "$RT" "$rt_stage" "$rt"
 publish "$AG" "$ag_stage" "$ag"
 echo "runtime current -> $rt, agent current -> $ag ($commit)"
 
+# Give a fleet that was seeded before its Hub told nodes an HTTP origin the setting: an outer orbit-agent publishes with this
+# script alone, so nothing else would. An origin that is set stays. The Hub restarts unless it runs with one, which also
+# finishes a publish that was cut off between the two.
 # Re-render the inner broker auth config with the new current orbit-hub (before restarting services),
 # then restart the services that run from the runtime folder, where they exist: each one that does not run the file in
 # current itself. An unchanged nats-server moves too, so it never holds the predecessor. `agents` restarts the nodes.
@@ -951,11 +956,29 @@ incus exec gateway -- sh -eu -c '
   gw_env=$1
   nats_conf=$2
   nats_auth=$3
+  hub_url=$4
   nats_changed=0
   gw_bin=/opt/orbit-runtime/current/bin/orbit-hub
   nats_bin=/opt/orbit-runtime/current/bin/nats-server
   sq="'\''"
   include_re="^[[:space:]]*include[[:space:]]+[\"$sq]?(.*/)?nats-auth\\.conf[\"$sq]?[[:space:]]*;?[[:space:]]*\$"
+
+  if [ -f "$gw_env" ] && ! grep -q "^ORBIT_HUB_URL=." "$gw_env"; then
+    # Whole or not at all, with the owner and mode of the file: it holds the secrets of the Hub.
+    (
+      next=$(mktemp "$gw_env.XXXXXX")
+      trap '\''rm -f "$next"'\'' EXIT
+      cp -p "$gw_env" "$next"
+      [ -z "$(tail -c 1 "$gw_env")" ] || echo >>"$next"
+      printf "ORBIT_HUB_URL=%s\n" "$hub_url" >>"$next"
+      mv -f "$next" "$gw_env"
+    )
+    echo "ORBIT_HUB_URL=$hub_url in $gw_env"
+  fi
+  # Whether process $1 started with an origin. Nothing of its environment is printed.
+  has_origin() {
+    [ ! -f "$gw_env" ] || { tr "\0" "\n" <"/proc/$1/environ" | grep -q "^ORBIT_HUB_URL=."; } 2>/dev/null
+  }
 
   if LC_ALL=C grep -aqF nats-config "$gw_bin" \
      && [ -f "$nats_conf" ] \
@@ -1048,13 +1071,13 @@ incus exec gateway -- sh -eu -c '
         case "${link% (deleted)}" in */bin/"$u") break ;; esac
         i=$((i + 1)); sleep 0.1
       done
-      if [ "$link" = "$(readlink -f "/opt/orbit-runtime/current/bin/$u")" ]; then
+      if [ "$link" = "$(readlink -f "/opt/orbit-runtime/current/bin/$u")" ] && { [ "$u" != orbit-hub ] || has_origin "$pid"; }; then
         continue
       fi
     fi
     systemctl restart "$u"
   done
-' sh "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null
+' sh "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" "$HUB_URL" </dev/null
 
 # The candidate Hub is up beside NATS. The rest follows once its database is ready: here, or in the `commit` of the caller.
 [ "$guarded" = 0 ] || [ "$mode" = candidate ] || builds commit "$@"

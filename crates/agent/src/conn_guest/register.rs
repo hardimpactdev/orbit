@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::conn_server::HostConnServerProblem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -44,7 +45,7 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// The first retry delay after a failed attempt; each further failure doubles it up to [`MAX_RETRY_DELAY`].
 pub const FIRST_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// The longest delay between failed attempts.
-pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 /// A session is renewed at the latest this long before it ends.
 const RENEW_BEFORE: TimeDelta = TimeDelta::hours(24);
 /// A registration whose session names no end is renewed after this long.
@@ -468,6 +469,28 @@ pub fn next_delay(failures: u32) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
+// One host registration loop per agent. Observers read its last result without probing or issuing a session.
+static PROBLEM: std::sync::Mutex<Option<HostConnServerProblem>> = std::sync::Mutex::new(None);
+
+/// Last known host registration problem, if any.
+#[must_use]
+pub fn problem() -> Option<HostConnServerProblem> {
+    *PROBLEM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn registration_problem(
+    result: &Result<Outcome, String>,
+    state_path: &Path,
+) -> Option<HostConnServerProblem> {
+    match result {
+        Err(error) => Some(super::host::problem(error)),
+        Ok(Outcome::Absent) if state_path.exists() => Some(HostConnServerProblem::Missing),
+        Ok(_) => None,
+    }
+}
+
 /// The periodic registration an Orbit Agent runs: one [`register`] per tick, its state file kept current, and failures
 /// retried with a bounded back-off.
 pub struct Registrar {
@@ -539,10 +562,8 @@ impl Registrar {
                 );
             }
             Err(error) => {
-                if error.starts_with("conn.unready:") {
-                    self.conn_server_unavailable = true;
-                }
-                tracing::warn!(%error, "host Conn Server registration failed");
+                self.conn_server_unavailable = true;
+                tracing::warn!(problem = ?super::host::problem(error), error = %orbit_redact::redact_credentials(error), "host Conn Server registration failed");
             }
         }
         self.failures = if result.is_ok() {
@@ -600,7 +621,12 @@ impl<H: ConnServerSource> Daemon<H> {
         };
         let run = |conn_server: &HostConnServer, args: &[&str]| conn_server.cli(args);
         let fetch = |at: SocketAddrV4| super::environment(at);
-        let (_, delay) = runtime.block_on(registrar.tick(&self.host, &run, &fetch, Utc::now()));
+        let (result, delay) =
+            runtime.block_on(registrar.tick(&self.host, &run, &fetch, Utc::now()));
+        let problem = registration_problem(&result, &self.state_path);
+        *PROBLEM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = problem;
         delay
     }
 }

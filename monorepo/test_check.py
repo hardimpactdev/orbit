@@ -2285,7 +2285,7 @@ esac
             with self.subTest(tools=tools), tempfile.TemporaryDirectory() as folder, \
                     patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
                 for name in tools:
-                    (Path(folder) / name).symlink_to("/bin/true")
+                    (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
                 server, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
                                        graphs=GRAPHS, workspace=WORKSPACE)
                 fixture, _ = check.plan(["conn/apps/server/fixtures/decode-check/src/lib.rs"],
@@ -2321,7 +2321,7 @@ esac
         }
         with tempfile.TemporaryDirectory() as folder:
             for name in ("mold", "ld.mold"):
-                (Path(folder) / name).symlink_to("/bin/true")
+                (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
             expected = f"-C link-arg=-fuse-ld=mold -C link-arg=-B{folder}"
             for arch, var in (
                 ("x86_64", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),

@@ -1,5 +1,5 @@
-//! What an ended task adds to the Hub's durable event counters ([`orbit_extension::counters`]): one result, and the final
-//! tokens of its conversations by the model their usage names.
+//! What an ended task adds to the Hub's durable event counters ([`orbit_extension::counters`]): one result, how long a
+//! completed one took, and the final tokens of its conversations by the model their usage names.
 //!
 //! Every conversation of the task's agents counts once, by its latest snapshot, also one that a retry left behind. One with a
 //! turn whose usage is missing counts nothing, as in task insights.
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use orbit_extension::{
     HostResult,
-    counters::{EndedTask, ModelLabel, TaskResult, TokenCounts},
+    counters::{CycleEnd, EndedTask, ModelLabel, TaskResult, TokenCounts},
 };
 use orbit_proto::conn::{ModelUsage, Tokens, Usage};
 
@@ -37,12 +37,44 @@ pub(crate) async fn ended(task: i64, project: i64, result: TaskResult) -> HostRe
             add(&usage, &mut tokens, &mut unattributed);
         }
     }
+    let cycle_ms = match result {
+        TaskResult::Completed => cycle_ms(task, CycleEnd::Completion).await?,
+        TaskResult::Cancelled => None,
+    };
     Ok(EndedTask {
         project_id: project,
         result,
+        cycle_ms,
         tokens: tokens.into_iter().collect(),
         unattributed,
     })
+}
+
+/// The milliseconds from the start of `task` to `end`. `None` when either is not on record or they are reversed, as in the
+/// cycle times of task insights.
+pub(crate) async fn cycle_ms(task: i64, end: CycleEnd) -> HostResult<Option<u64>> {
+    let row = sql(
+        "SELECT CAST(round(unixepoch(started_at, 'subsec') * 1000) AS INTEGER),
+                CAST(round(unixepoch(merged_at, 'subsec') * 1000) AS INTEGER),
+                CAST(round(unixepoch(ended_at, 'subsec') * 1000) AS INTEGER)
+         FROM tasks WHERE id = ?1",
+    )?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?;
+    let Some(row) = row else { return Ok(None) };
+    let time = |column| {
+        row.try_get::<Option<i64>>(column)
+            .map_err(crate::database_error)
+    };
+    let ended = match end {
+        CycleEnd::Merge => time(1)?,
+        CycleEnd::Completion => time(2)?,
+    };
+    Ok(time(0)?
+        .zip(ended)
+        .and_then(|(started, ended)| u64::try_from(ended - started).ok()))
 }
 
 /// The provider and model pairs that `usage` names.

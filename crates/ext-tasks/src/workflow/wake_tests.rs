@@ -316,6 +316,10 @@ pub(crate) struct Fake {
     pub(crate) delivery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
+    /// What `production_releases` answers.
+    pub(super) production: Mutex<orbit_extension::ProductionReleases>,
+    /// Each merge that was counted: its Project and how long it took.
+    pub(super) delivered: Mutex<Vec<(i64, Duration)>>,
 }
 
 /// Conn Server's unsaved-work answer with `rows`, in `state`, every checkout read.
@@ -813,6 +817,14 @@ impl Host for Fake {
     ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::DeploymentSettled>>> {
         let settled = self.settled_deployments.lock().unwrap().clone();
         Box::pin(async move { Ok(settled) })
+    }
+
+    fn production_releases(
+        &self,
+        _project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        let releases = self.production.lock().unwrap().clone();
+        Box::pin(async move { Ok(releases) })
     }
 
     fn github_runner_remove<'a>(
@@ -1529,6 +1541,14 @@ impl Host for Fake {
         unreachable!("process_reconcile_docker")
     }
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("process_reconcile_starts")
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         unreachable!("process_destroy")
     }
@@ -1547,7 +1567,7 @@ impl Host for Fake {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         unreachable!("open_node_exposures")
     }
 
@@ -1631,6 +1651,14 @@ impl Host for Fake {
         query: &'a orbit_extension::task_insights::Query,
     ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Reply>> {
         unreachable!("metrics_task_report")
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::RollingReply>> {
+        unreachable!("metrics_task_rolling")
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
@@ -1929,6 +1957,31 @@ impl Host for Fake {
         ended: &'a orbit_extension::counters::EndedTask,
     ) -> BoxFuture<'a, HostResult<()>> {
         // The counters are the Hub's, and its own tests prove them.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.delivered.lock().unwrap().push((project, delay));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: orbit_extension::counters::ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

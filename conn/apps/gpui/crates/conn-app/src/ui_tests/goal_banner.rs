@@ -58,6 +58,11 @@ fn codex_goal(status: &str) -> Value {
     })
 }
 
+/// Antigravity's goal row (`conn-provider-acp`'s mapper): no checks, tokens or time.
+fn antigravity_goal() -> Value {
+    json!({"objective": OBJECTIVE, "status": "active"})
+}
+
 struct Mounted {
     window: AnyWindowHandle,
     app: Entity<ConnMacApp>,
@@ -90,6 +95,17 @@ impl Mounted {
             thread.goal = Some(from_json(goal).expect("a goal row"));
             app.set_shell(shell, cx);
             app.set_thread_for_test(THREAD.to_owned(), kitchen_sink_thread(), cx);
+        });
+        settle_timeline(cx, self.window);
+    }
+
+    /// The open thread's timeline says a run works on it, or that none does.
+    fn set_working(&self, cx: &mut TestAppContext, thread_id: &str, working: bool) {
+        self.app.update(cx, |app, cx| {
+            let mut thread = conn_state::ThreadState::new(thread_id);
+            thread.synchronized = true;
+            thread.working = working;
+            app.set_thread_for_test(thread_id.to_owned(), thread, cx);
         });
         settle_timeline(cx, self.window);
     }
@@ -252,9 +268,18 @@ fn a_met_goal_settles_and_a_dismissal_hides_it(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_cleared_goal_shows_cleared_then_goes_away(cx: &mut TestAppContext) {
+    clears_then_goes_away(cx, "codex", codex_goal("active"));
+}
+
+#[gpui_kit::test]
+fn a_cleared_antigravity_goal_shows_cleared_then_goes_away(cx: &mut TestAppContext) {
+    clears_then_goes_away(cx, "antigravity", antigravity_goal());
+}
+
+fn clears_then_goes_away(cx: &mut TestAppContext, provider: &str, goal: Value) {
     let mounted = mount(cx);
-    mounted.set_goal_in_shell(cx, "codex", codex_goal("active"));
-    mounted.set_goal_in_shell(cx, "codex", Value::Null);
+    mounted.set_goal_in_shell(cx, provider, goal);
+    mounted.set_goal_in_shell(cx, provider, Value::Null);
     let banner = mounted.banner(cx).expect("a cleared marker");
     assert_eq!(banner.status.label(), "Cleared");
     for action in ["Clear goal", "Edit goal", "Pause goal", "Resume goal"] {
@@ -331,14 +356,27 @@ fn click_and_dispatch(
     }
 }
 
+/// `command` is the tray's `text` for `thread`, on the wire as the engine takes a goal command
+/// that may stop the goal's run (`conn-engine`'s `a_goal_clear_stops_the_running_goal_turn`):
+/// without the intent it would only queue behind that run.
+#[track_caller]
+fn assert_goal_command(command: &Value, thread: &str, text: &str) {
+    assert_eq!(command["threadId"], thread);
+    assert_eq!(command["text"], text);
+    assert_eq!(
+        (&command["dispatchMode"], &command["deliveryIntent"]),
+        (&json!({"type": "start_immediately"}), &json!("auto")),
+        "{text}: the engine decides whether it stops the goal's run"
+    );
+}
+
 #[gpui_kit::test]
 async fn the_bin_sends_goal_clear_to_the_goals_thread(cx: &mut TestAppContext) {
     let (mounted, dispatched) =
         mount_with_server(cx, "claudeAgent", claude_goal(1, Some("Tests fail")));
     assert!(!mounted.shows(cx, "Pause goal"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal clear");
+    assert_goal_command(&command, THREAD, "/goal clear");
     assert_eq!(command["attachments"], json!([]));
     let draft = mounted.app.read_with(cx, |app, cx| {
         app.chat_for_test()
@@ -354,16 +392,15 @@ async fn the_bin_sends_goal_clear_to_the_goals_thread(cx: &mut TestAppContext) {
 async fn pause_and_resume_send_their_goal_commands_on_codex(cx: &mut TestAppContext) {
     let (mut mounted, dispatched) = mount_with_server(cx, "codex", codex_goal("active"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-pause");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal pause");
+    assert_goal_command(&command, THREAD, "/goal pause");
 
     mounted.push(cx, "codex", codex_goal("paused"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-resume");
-    assert_eq!(command["text"], "/goal resume");
+    assert_goal_command(&command, THREAD, "/goal resume");
 
     mounted.push(cx, "codex", codex_goal("active"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
-    assert_eq!(command["text"], "/goal clear");
+    assert_goal_command(&command, THREAD, "/goal clear");
 }
 
 /// [`shell_update`] with the thread's shell status set to `thread_status`.
@@ -426,6 +463,20 @@ fn each_status_shows_its_chip_and_only_checking_turns(cx: &mut TestAppContext) {
             true,
         ),
         (
+            "antigravity",
+            antigravity_goal(),
+            "completed",
+            "Active",
+            false,
+        ),
+        (
+            "antigravity",
+            antigravity_goal(),
+            "running",
+            "Checking",
+            true,
+        ),
+        (
             "claudeAgent",
             claude_goal(1, None),
             "failed",
@@ -472,13 +523,22 @@ fn each_status_shows_its_chip_and_only_checking_turns(cx: &mut TestAppContext) {
     }
 }
 
-/// Pause and Resume are Codex's alone: a Claude goal never shows them, in any state.
+/// Pause and Resume are Codex's alone: a Claude or Antigravity goal never shows them, in any state.
 #[gpui_kit::test]
 fn pause_and_resume_show_only_on_codex(cx: &mut TestAppContext) {
     let mut mounted = mount(cx);
     for status in ["completed", "running"] {
-        mounted.push_on(cx, "claudeAgent", claude_goal(1, None), status);
-        assert!(!mounted.shows(cx, "Pause goal") && !mounted.shows(cx, "Resume goal"));
+        for (provider, goal) in [
+            ("claudeAgent", claude_goal(1, None)),
+            ("antigravity", antigravity_goal()),
+        ] {
+            mounted.push_on(cx, provider, goal, status);
+            assert!(mounted.shows(cx, "Edit goal") && mounted.shows(cx, "Clear goal"));
+            assert!(
+                !mounted.shows(cx, "Pause goal") && !mounted.shows(cx, "Resume goal"),
+                "{provider} on {status}"
+            );
+        }
         mounted.push_on(cx, "codex", codex_goal("active"), status);
         assert!(mounted.shows(cx, "Pause goal"), "Codex on {status}");
     }
@@ -548,8 +608,7 @@ async fn edit_then_enter_sends_the_new_goal_to_its_thread(cx: &mut TestAppContex
 
     type_and_press(cx, &mounted, "Ship the goal tray", "enter");
     let command = next_dispatch(cx, &dispatched);
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal Ship the goal tray");
+    assert_goal_command(&command, THREAD, "/goal Ship the goal tray");
     assert!(!mounted.shows(cx, "Save goal"), "saving closes the field");
     assert!(mounted.shows(cx, "Edit goal"));
     let draft = mounted.app.read_with(cx, |app, cx| {
@@ -572,8 +631,7 @@ async fn the_save_button_sends_the_new_goal(cx: &mut TestAppContext) {
     })
     .expect("mounted window");
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-save");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal Port search");
+    assert_goal_command(&command, THREAD, "/goal Port search");
 }
 
 /// Esc, or ×, leaves the edit and sends nothing; the objective stays as it was.
@@ -677,7 +735,7 @@ async fn enter_in_the_goal_field_saves_the_goal_and_never_sends_the_composer(
     click(cx, &mounted, "chat-goal-banner-edit");
     type_and_press(cx, &mounted, "Ship the tray", "enter");
     let command = next_dispatch(cx, &dispatched);
-    assert_eq!(command["text"], "/goal Ship the tray");
+    assert_goal_command(&command, THREAD, "/goal Ship the tray");
     assert_no_dispatch(cx, &dispatched);
     assert_eq!(draft(cx, &mounted), "a draft that stays");
 
@@ -824,4 +882,303 @@ fn clicking_the_tray_outside_its_controls_keeps_the_composer_focused(cx: &mut Te
             "a click on {name} kept the focus"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tray in the dock, idle and running, on this server and on a linked one.
+// ---------------------------------------------------------------------------------------------
+
+/// The linked environment, and its thread.
+const LINKED: &str = "studio";
+const LINKED_THREAD: &str = "thread-studio";
+/// A provider instance whose id is not its driver's: only its server's catalog names the driver.
+const CUSTOM_INSTANCE: &str = "agy_work";
+
+/// The tray and each of its `controls` are drawn whole under the composer card: below its bottom
+/// edge, inside the tray and inside the window.
+fn assert_tray_under_the_card(
+    cx: &mut TestAppContext,
+    mounted: &Mounted,
+    status: &str,
+    controls: &[&str],
+) {
+    let banner = mounted.banner(cx).expect("a goal tray");
+    assert_eq!(banner.status.label(), status);
+    let label = banner.a11y_label();
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        let card = window.find_by_label("Message input card").bounds();
+        let tray = window.find_by_label(&label).bounds();
+        let height = window.viewport_size().height;
+        assert!(
+            tray.top() < card.bottom() && tray.bottom() >= card.bottom() + gpui_kit::px(34.0),
+            "{status}: a whole line shows under the card: {tray:?} under {card:?}"
+        );
+        assert!(
+            tray.left() > card.left() && tray.right() < card.right(),
+            "{status}: the tray is inset from the card: {tray:?} in {card:?}"
+        );
+        assert!(
+            tray.bottom() <= height,
+            "{status}: the window cuts off nothing: {tray:?} in {height:?}"
+        );
+        for control in controls {
+            let at = window.find_by_label(control).bounds();
+            assert!(
+                at.size.width > gpui_kit::px(0.0) && at.size.height > gpui_kit::px(0.0),
+                "{status}: {control} has a size: {at:?}"
+            );
+            assert!(
+                at.top() >= card.bottom()
+                    && at.bottom() <= tray.bottom()
+                    && at.left() >= tray.left()
+                    && at.right() <= tray.right(),
+                "{status}: {control} shows whole in the tray: {at:?} in {tray:?}"
+            );
+        }
+    })
+    .expect("mounted window");
+}
+
+/// A config snapshot of the server `environment_id` that lists [`CUSTOM_INSTANCE`], an
+/// Antigravity instance.
+fn custom_instance_config(environment_id: &str) -> ClientEvent {
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+    ))
+    .expect("the server config fixture is JSON");
+    snapshot["config"]["environment"]["environmentId"] = json!(environment_id);
+    let providers = snapshot["config"]["providers"]
+        .as_array_mut()
+        .expect("providers");
+    let mut custom = providers
+        .iter()
+        .find(|p| p["driver"] == "antigravity")
+        .expect("the fixture lists Antigravity")
+        .clone();
+    custom["instanceId"] = json!(CUSTOM_INSTANCE);
+    custom["enabled"] = json!(true);
+    providers.push(custom);
+    ClientEvent::ServerConfig(Box::new(
+        from_json(snapshot).expect("the server config fixture decodes"),
+    ))
+}
+
+/// The linked thread's shell row on `instance`, with `goal` and the shell status `status`.
+fn linked_row(instance: &str, goal: &Value, status: &str) -> Value {
+    json!({
+        "createdBy": "user", "creationSource": "web", "id": LINKED_THREAD,
+        "projectId": "proj-studio", "title": "Studio thread", "providerInstanceId": instance,
+        "modelSelection": { "instanceId": instance, "model": "gemini" },
+        "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+        "worktreePath": null,
+        "lineage": { "rootThreadId": LINKED_THREAD, "parentThreadId": null,
+                     "relationshipToParent": null },
+        "forkedFrom": null, "activeProviderThreadId": null, "latestRunId": null,
+        "activeRunId": null, "status": status, "pendingRuntimeRequest": null,
+        "latestVisibleMessage": null, "latestUserMessageAt": null,
+        "hasActionableProposedPlan": false, "itemCount": 0, "visibleItemCount": 0,
+        "createdAt": "2026-12-13T09:00:00.000Z", "updatedAt": "2026-12-13T09:00:00.000Z",
+        "archivedAt": null, "settledOverride": null, "settledAt": null, "deletedAt": null,
+        "goal": goal
+    })
+}
+
+/// Opens the linked environment's thread on `instance`, next to the primary server the app is
+/// connected to. Returns the commands each server hears: the primary's, then the linked one's.
+fn mount_linked(
+    cx: &mut TestAppContext,
+    instance: &str,
+    goal: &Value,
+    status: &str,
+) -> (
+    Mounted,
+    std::sync::mpsc::Receiver<Value>,
+    std::sync::mpsc::Receiver<Value>,
+) {
+    let (mounted, primary) = mount_with_server(cx, "claudeAgent", Value::Null);
+    let (http_base_url, tags, linked) = super::queue_tray::spawn_dispatch_server();
+    let project: conn_state::ProjectShell = from_json(json!({
+        "id": "proj-studio", "title": "Studio", "workspaceRoot": "/srv/studio/app",
+        "defaultModelSelection": null, "scripts": [],
+        "createdAt": "2026-12-10T09:00:00.000Z", "updatedAt": "2026-12-12T15:00:00.000Z"
+    }))
+    .expect("the project decodes");
+    let row = from_json(linked_row(instance, goal, status)).expect("the thread decodes");
+    let mut shell = conn_state::ShellState::from_parts(vec![project], vec![row], vec![], Some(9));
+    shell.synchronized = true;
+    mounted.app.update(cx, |app, cx| {
+        app.add_linked_shell_for_test(LINKED, LINKED, shell, cx);
+        app.connect_linked_for_test(
+            LINKED,
+            ServerConfig {
+                http_base_url,
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            cx,
+        );
+    });
+    super::wait_for_tag(&tags, "subscribeServerConfig");
+    mounted.app.update(cx, |app, cx| {
+        let mut thread = conn_state::ThreadState::new(LINKED_THREAD);
+        thread.synchronized = true;
+        thread.working = status == "running";
+        app.set_thread_for_test(LINKED_THREAD.to_owned(), thread, cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted
+            .app
+            .read_with(cx, |app, _| app.thread_environment_for_test(LINKED_THREAD))
+            .as_deref(),
+        Some(LINKED)
+    );
+    (mounted, primary, linked)
+}
+
+impl Mounted {
+    /// The linked server's next row of its thread.
+    fn push_linked(&self, cx: &mut TestAppContext, instance: &str, goal: &Value, status: &str) {
+        let item = from_json(json!({
+            "kind": "thread.updated", "sequence": 10, "location": "active",
+            "thread": linked_row(instance, goal, status),
+        }))
+        .expect("a thread.updated item");
+        self.app.update(cx, |app, cx| {
+            app.apply_linked_shell_batch_for_test(LINKED, vec![item], cx);
+        });
+        settle_timeline(cx, self.window);
+    }
+}
+
+/// The tray shows whole under the composer for every provider with native goals, while its goal
+/// is set and while a run works toward it.
+#[gpui_kit::test]
+fn the_tray_shows_whole_under_the_composer_idle_and_running(cx: &mut TestAppContext) {
+    let mut mounted = mount(cx);
+    for (provider, goal) in [
+        ("antigravity", antigravity_goal()),
+        ("claudeAgent", claude_goal(1, None)),
+        ("codex", codex_goal("active")),
+    ] {
+        for (thread_status, chip) in [("completed", "Active"), ("running", "Checking")] {
+            mounted.push_on(cx, provider, goal.clone(), thread_status);
+            assert_tray_under_the_card(cx, &mounted, chip, &["Edit goal", "Clear goal"]);
+        }
+    }
+}
+
+/// Antigravity, idle and while a run works toward the goal: ✓ sends `/goal <text>`, the bin sends
+/// `/goal clear`, and once the server drops the goal the tray says so with only its ×.
+#[gpui_kit::test]
+async fn an_antigravity_goal_edits_and_clears_idle_and_running(cx: &mut TestAppContext) {
+    let (mut mounted, dispatched) = mount_with_server(cx, "antigravity", antigravity_goal());
+    for (thread_status, chip) in [("completed", "Active"), ("running", "Checking")] {
+        mounted.set_working(cx, THREAD, thread_status == "running");
+        mounted.push_on(cx, "antigravity", antigravity_goal(), thread_status);
+        assert_tray_under_the_card(cx, &mounted, chip, &["Edit goal", "Clear goal"]);
+
+        click(cx, &mounted, "chat-goal-banner-edit");
+        assert_tray_under_the_card(cx, &mounted, chip, &["Cancel editing goal", "Save goal"]);
+        cx.update_window(mounted.window, |_, window, cx| {
+            window.input("Ship the goal tray", cx);
+        })
+        .expect("mounted window");
+        let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-save");
+        assert_goal_command(&command, THREAD, "/goal Ship the goal tray");
+
+        let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
+        assert_goal_command(&command, THREAD, "/goal clear");
+
+        mounted.push_on(cx, "antigravity", Value::Null, thread_status);
+        assert_tray_under_the_card(cx, &mounted, "Cleared", &["Dismiss goal"]);
+        assert!(!mounted.shows(cx, "Clear goal") && !mounted.shows(cx, "Edit goal"));
+    }
+}
+
+/// Claude and Codex, while a run works toward the goal: every action reaches the engine as a goal
+/// command that may stop that run.
+#[gpui_kit::test]
+async fn a_running_goals_actions_can_stop_its_run(cx: &mut TestAppContext) {
+    let (mut mounted, dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    mounted.set_working(cx, THREAD, true);
+    for (provider, goal) in [
+        ("claudeAgent", claude_goal(1, None)),
+        ("codex", codex_goal("active")),
+    ] {
+        mounted.push_on(cx, provider, goal, "running");
+        click(cx, &mounted, "chat-goal-banner-edit");
+        type_and_press(cx, &mounted, "Ship it", "enter");
+        let command = next_dispatch(cx, &dispatched);
+        assert_goal_command(&command, THREAD, "/goal Ship it");
+        let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
+        assert_goal_command(&command, THREAD, "/goal clear");
+    }
+    let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-pause");
+    assert_goal_command(&command, THREAD, "/goal pause");
+}
+
+/// A custom instance's goal shows once this server's catalog names its driver, also when the
+/// catalog arrives after the thread opened.
+#[gpui_kit::test]
+fn a_custom_instances_goal_shows_once_the_catalog_names_its_driver(cx: &mut TestAppContext) {
+    let mut mounted = mount(cx);
+    mounted.push_on(cx, CUSTOM_INSTANCE, antigravity_goal(), "running");
+    assert_eq!(mounted.banner(cx), None, "no server named the driver yet");
+    mounted.app.update(cx, |app, cx| {
+        app.apply_batch_for_test(vec![custom_instance_config("primary-server")], cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_tray_under_the_card(cx, &mounted, "Checking", &["Edit goal", "Clear goal"]);
+}
+
+/// A linked environment's thread shows its goal from that server's shell and names the driver
+/// from that server's catalog, never the primary's. Its controls send to that server alone, idle
+/// and while a run works toward the goal.
+#[gpui_kit::test]
+async fn a_linked_threads_goal_shows_and_sends_to_its_own_server(cx: &mut TestAppContext) {
+    let goal = antigravity_goal();
+    let (mounted, primary, linked) = mount_linked(cx, CUSTOM_INSTANCE, &goal, "running");
+    mounted.app.update(cx, |app, cx| {
+        app.apply_batch_for_test(vec![custom_instance_config("primary-server")], cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted.banner(cx),
+        None,
+        "the primary's catalog says nothing about the linked server's instance"
+    );
+    mounted.app.update(cx, |app, cx| {
+        app.apply_linked_event_for_test(LINKED, custom_instance_config("studio-server"), cx);
+    });
+    settle_timeline(cx, mounted.window);
+
+    for (thread_status, chip) in [("running", "Checking"), ("completed", "Active")] {
+        mounted.set_working(cx, LINKED_THREAD, thread_status == "running");
+        mounted.push_linked(cx, CUSTOM_INSTANCE, &goal, thread_status);
+        assert_tray_under_the_card(cx, &mounted, chip, &["Edit goal", "Clear goal"]);
+        assert!(!mounted.shows(cx, "Pause goal") && !mounted.shows(cx, "Resume goal"));
+
+        click(cx, &mounted, "chat-goal-banner-edit");
+        type_and_press(cx, &mounted, "Ship it on studio", "enter");
+        let command = next_dispatch(cx, &linked);
+        assert_goal_command(&command, LINKED_THREAD, "/goal Ship it on studio");
+
+        let command = click_and_dispatch(cx, &mounted, &linked, "chat-goal-banner-clear");
+        assert_goal_command(&command, LINKED_THREAD, "/goal clear");
+    }
+    mounted.push_linked(cx, CUSTOM_INSTANCE, &Value::Null, "completed");
+    assert_tray_under_the_card(cx, &mounted, "Cleared", &["Dismiss goal"]);
+    assert_no_dispatch(cx, &primary);
+}
+
+/// A linked thread on a provider's own instance needs no catalog: the tray shows as soon as its
+/// row does.
+#[gpui_kit::test]
+async fn a_linked_threads_goal_shows_before_its_catalog_arrives(cx: &mut TestAppContext) {
+    let (mounted, _primary, linked) =
+        mount_linked(cx, "antigravity", &antigravity_goal(), "running");
+    assert_tray_under_the_card(cx, &mounted, "Checking", &["Edit goal", "Clear goal"]);
+    let command = click_and_dispatch(cx, &mounted, &linked, "chat-goal-banner-clear");
+    assert_goal_command(&command, LINKED_THREAD, "/goal clear");
 }

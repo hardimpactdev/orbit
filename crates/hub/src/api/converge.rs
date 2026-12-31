@@ -301,7 +301,7 @@ async fn admit_operation(
 const MAC_BUSY_RETRY: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
-/// Starts one converge of the managed Mac `name` when it has yet to pin the Hub's key, or its host settings or its device
+/// Starts one converge of the managed Mac `name` when it has yet to keep the Hub's key or origin, or its host settings or its device
 /// Tools are not in place ([`crate::converge::mac_pending`]). While another Operation holds the Mac it waits and looks
 /// again, so a switch that moves during a converge gets the next one. It ends once a converge started, nothing is pending,
 /// or the Mac is away: its return starts this again. A failed converge is not repeated here.
@@ -344,10 +344,14 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let known = state.node_states.known_roles(name);
     let agent = state.presence.online_agent(name);
     let hub_key = db::hub_key::public_key().await?;
-    // The key and the settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome
+    let hub = crate::converge::HubFacts {
+        key: &hub_key,
+        url: state.hub_url.as_deref(),
+    };
+    // What it keeps of the Hub and the settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome
     // decides what is missing.
     let devices = state.nats_keys.devices_order(&node);
-    if !crate::converge::hub_key_pending(&hub_key, agent.as_ref(), &known)
+    if !hub.pending(agent.as_ref(), &known)
         && !crate::converge::mac_screen_pending(&node, report.as_ref())
         && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &known)
     {
@@ -363,7 +367,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
         }
         if !crate::converge::mac_pending(
             &node,
-            &hub_key,
+            hub,
             devices.as_ref(),
             &records,
             report.as_ref(),
@@ -373,7 +377,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
             return Ok(());
         }
     }
-    // A Mac nobody configured takes host work only: the Hub's key, and the provider CLIs it runs.
+    // A Mac nobody configured takes host work only: the Hub's key and origin, and the provider CLIs it runs.
     let scope = (!node.settings.configures_mac_host()).then_some(&[][..]);
     super::transaction(async || admit_node(state, name, scope, false).await)
         .await?
@@ -381,7 +385,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Has Macs pin the Hub's key, and applies the settings they missed while the Hub was down and a new release's device Tool
+/// Has Macs keep the Hub's key and origin, and applies the settings they missed while the Hub was down and a new release's device Tool
 /// pins. Call it once the
 /// interrupted Operations resumed, so none runs twice.
 pub(crate) async fn reconcile_macs(state: &AppState) -> db::Result<()> {
@@ -2714,6 +2718,150 @@ mod tests {
         let orders = settled_orders(&state, "mini", 1).await;
         assert!(orders[0].params["hub_public_key"].is_string());
         assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
+    }
+
+    const HUB_URL: &str = "https://hub.example.com:8443";
+
+    fn with_hub_url() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+            state.hub_url = Some(HUB_URL.into());
+        })
+    }
+
+    /// `node` is online with the capabilities of this release's agents, and `more`. It holds the Hub's key, and `url` as the
+    /// Hub's origin.
+    async fn keeps_of_the_hub(state: &TestState, node: &str, more: &[&str], url: Option<&str>) {
+        let agent = state.bus.agent().unwrap();
+        let mut facts = crate::presence::test_agent_state(agent.seal_key(node));
+        facts.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
+        facts.hub_url = url.map(str::to_owned);
+        state.presence.test_put_agent(node, facts, Utc::now());
+        let capabilities = orbit_proto::CAPABILITIES.iter().chain(more);
+        state.node_states.record_known_roles(
+            node,
+            orbit_proto::state::KnownRoles {
+                capabilities: capabilities.map(|&c| c.to_owned()).collect(),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// An installed Linux node learns the origin at its next converge, over the connection it has, once its agent takes it.
+    /// This release's agents take none and get no order for it. One that reports it gets no other order.
+    #[laravel::test(app = with_hub_url)]
+    async fn an_installed_node_gets_the_hub_url_once_its_agent_takes_it(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        report(&state, "prod1", &[]).await;
+        // Its firewall reports no snapshot, which is work of its own for an agent that takes one.
+        let settled = orbit_proto::state::KnownRoles::default();
+        let converge = async || {
+            let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            agent.runs()
+        };
+        let able = |capabilities: &[&str]| {
+            let known = orbit_proto::state::KnownRoles {
+                capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+                ..settled.clone()
+            };
+            state.node_states.record_known_roles("prod1", known);
+        };
+
+        keeps_of_the_hub(&state, "prod1", &[], None).await;
+        able(&[orbit_proto::HUB_KEY_PIN_CAPABILITY]);
+        assert!(converge().await.is_empty(), "its agent takes no origin");
+
+        able(ABLE);
+        let runs = converge().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, orbit_proto::action::NODE_CONVERGE);
+        assert_eq!(runs[0].params["roles"], json!([]));
+        assert_eq!(runs[0].params["hub_url"], HUB_URL);
+        assert_eq!(converge().await.len(), 2, "it has yet to report it");
+
+        keeps_of_the_hub(&state, "prod1", ABLE, Some(HUB_URL)).await;
+        able(ABLE);
+        assert_eq!(converge().await.len(), 2, "the node keeps the origin");
+
+        // Another origin than the configured one, from before the Hub moved, is replaced.
+        keeps_of_the_hub(&state, "prod1", ABLE, Some("https://former.example.com")).await;
+        able(ABLE);
+        assert_eq!(converge().await[2].params["hub_url"], HUB_URL);
+    }
+
+    /// Every order that configures an agent of this release goes without the origin, also a full one.
+    #[laravel::test(app = with_hub_url)]
+    async fn a_node_that_takes_no_hub_url_is_configured_without_it(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[("database", "active")]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        report(&state, "prod1", &[("database", true)]).await;
+        keeps_of_the_hub(&state, "prod1", &[], None).await;
+        let body = json!({"full": true});
+        let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        let runs = agent.runs();
+        let order = runs
+            .iter()
+            .find(|run| run.kind == orbit_proto::action::NODE_CONVERGE)
+            .unwrap();
+        assert!(order.params["hub_public_key"].is_string());
+        assert!(order.params.get("hub_url").is_none());
+    }
+
+    /// `reconcile_mac` brings a Mac the origin in one order. A Mac of this release is asked for nothing, and one that
+    /// reports the origin starts no other converge.
+    #[laravel::test(app = with_hub_url)]
+    async fn a_mac_gets_the_hub_url_in_one_order_once_its_agent_takes_it(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        for (name, ip) in [("mini", "10.44.0.9"), ("studio", "10.44.0.10")] {
+            managed_mac(&state, name, ip).await;
+        }
+        keeps_of_the_hub(&state, "mini", ABLE, None).await;
+        keeps_of_the_hub(&state, "studio", &[], None).await;
+
+        super::reconcile_macs(&state).await.unwrap();
+        let orders = settled_orders(&state, "mini", 1).await;
+        assert_eq!(orders[0].kind, orbit_proto::action::NODE_CONVERGE);
+        assert_eq!(orders[0].params["hub_url"], HUB_URL);
+        assert_eq!(orders[0].params["roles"], json!([]));
+        assert!(orders[0].params.get("settings").is_none(), "{orders:?}");
+        super::converge_pending_mac(&state, "studio").await.unwrap();
+        settled_orders(&state, "studio", 0).await;
+
+        keeps_of_the_hub(&state, "mini", ABLE, Some(HUB_URL)).await;
+        super::reconcile_macs(&state).await.unwrap();
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 1).await;
+        settled_orders(&state, "studio", 0).await;
+    }
+
+    /// Without a configured origin nobody is asked to keep one, and nothing else is told in its place.
+    #[laravel::test(app = with_converge_agent)]
+    async fn a_hub_without_an_origin_sends_none(app: Application) {
+        const ABLE: &[&str] = &[orbit_proto::HUB_URL_CAPABILITY];
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        keeps_of_the_hub(&state, "mini", ABLE, None).await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 0).await;
     }
 
     #[laravel::test(app = with_converge_agent)]

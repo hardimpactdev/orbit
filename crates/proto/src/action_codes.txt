@@ -518,6 +518,7 @@ hub.pub
 hub.public_key
 hub.request_denied
 hub.request_invalid
+hub.url
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin
@@ -784,6 +785,7 @@ metrics.input_invalid
 metrics.task_facts
 metrics.task_facts_failed
 metrics.task_report
+metrics.task_rolling
 mini_sign_chromium_runtime.py
 model_catalog.deliver
 names.present

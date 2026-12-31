@@ -285,6 +285,7 @@ impl AgentFacts {
             seal_key: seal_key.to_owned(),
             ai_router_direct_ready: settled && ai_forwarder::direct_ready(),
             hub_public_key: hub_key.text(),
+            hub_url: None,
         }
     }
 

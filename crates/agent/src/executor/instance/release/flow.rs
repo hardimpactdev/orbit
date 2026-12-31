@@ -829,6 +829,38 @@ fn release_unused(
     save(m, j)
 }
 
+/// The worker side of `instance.release_read`: `{live, old, artifact, exposed_services, old_exposed_services}` from the inventory, the live
+/// link and the releases' records, without checking Caddy upstreams.
+pub fn worker_readback<R: Releases>(r: &mut R) -> Result<Value, ActionError> {
+    let inventory = r.inventory()?;
+    if r.live_link()?.as_deref() != inventory.live.as_deref().map(short) {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "the node's live link changed",
+        ));
+    }
+    let mut recorded = |sha: &Option<String>| -> Result<_, ActionError> {
+        let record = sha.as_deref().map(|sha| r.record(sha)).transpose()?;
+        Ok(record.flatten())
+    };
+    let live = recorded(&inventory.live)?;
+    // What a rollback has the web node reach.
+    let old = recorded(&inventory.old)?;
+    let artifact = match (&live, &inventory.live) {
+        (Some(record), _) => Some(record.artifact.clone()),
+        (None, Some(live)) => Some(r.artifact(live)?),
+        (None, None) => None,
+    };
+    let services = |record: Option<Record>| record.map(|r| r.exposed_services).unwrap_or_default();
+    Ok(json!({
+        "live": inventory.live,
+        "old": inventory.old,
+        "artifact": artifact,
+        "exposed_services": services(live),
+        "old_exposed_services": services(old),
+    }))
+}
+
 /// Reports the live release after checking its link and the upstream read through Caddy's admin socket.
 pub fn readback(m: &mut impl Releases) -> Result<Value, ActionError> {
     let inventory = m.inventory()?;

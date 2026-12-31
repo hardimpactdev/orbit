@@ -1731,6 +1731,70 @@ async fn ingress_relocate_opens_strict_backends_for_the_new_proxy(app: Applicati
     assert_eq!(shop_admits(&state), ["10.44.0.11"]);
 }
 
+/// The target of an ingress relocation can be switched to strict access. A switch that was first is over before the target gets the role.
+/// One that somebody asks for while the visitors come over waits until the relocation ended.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_and_the_switch_of_its_target_come_one_after_the_other(app: Application) {
+    use orbit_hub_core::firewall::fake::{
+        ask_for_strict, make_switchable, queue_strict, until_waiting,
+    };
+    use orbit_hub_core::firewall::snapshot::switch;
+    use orbit_proto::{action, firewall::exposure::Access};
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    ingress_fleet(&state, "shop.example.test").await;
+    strict_node(&state, "target", "10.44.0.11").await;
+    db::set_nats_key("target", "synthetic-target")
+        .await
+        .unwrap();
+    db::record_seal_key("target", &agent.seal_key("target"))
+        .await
+        .unwrap();
+    make_switchable(&state, "target").await;
+    let back = async || {
+        let back = switch::start(&state, "target", Access::Legacy).await;
+        let back = back.unwrap().unwrap().id;
+        let done = finished(&state, &back.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    };
+    back().await;
+    let request = async || {
+        let body = json!({"force": true});
+        let (status, reply) = relocate(&state, "target", "ingress", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        reply["data"]["id"].as_str().unwrap().to_owned()
+    };
+    let installed = || {
+        let runs = agent.runs();
+        runs.iter().any(|run| run.kind == action::ROLE_ADD)
+    };
+
+    let deny = held_rule("target", "deny", ("443", "tcp"), "any").await;
+    let first = queue_strict(&state, "target").await;
+    let refused = request().await;
+    until_waiting(1).await;
+    assert!(!installed(), "{:?}", agent.runs());
+    assert_eq!(first.ends(&state).await.status, db::Status::Succeeded);
+    let done = finished(&state, &refused).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let source = db::get_role("source", "ingress").await.unwrap().unwrap();
+    assert_eq!(source.status, "active");
+    db::firewall::delete(deny).await.unwrap();
+    back().await;
+
+    agent.hold_kind(action::ROUTE_INGRESS_WATCH);
+    let moves = request().await;
+    agent.wait_for_held_receipt().await;
+    let later = ask_for_strict(&state, "target").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!later.began(), "the visitors are on their way");
+    state.bus.release_held();
+    let done = finished(&state, &moves).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(later.ends(&state).await.status, db::Status::Succeeded);
+}
+
 /// The target serves the public Routes itself, so its web ports have to be open to everyone before it gets one.
 #[laravel::test(app = relocation_app::<false, false>)]
 async fn ingress_relocate_opens_the_web_ports_of_a_strict_target_first(app: Application) {

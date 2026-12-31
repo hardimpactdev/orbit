@@ -336,6 +336,15 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .filter_map(|a| a["id"].as_str().map(str::to_owned))
             .collect()
     };
+    let edited_wake = crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?
+        || (message["activeWake"] == true && message["creationSource"] == "server");
+    if edited_wake {
+        message["creationSource"] = json!("web");
+        message["createdBy"] = json!("user");
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("activeWake");
+        }
+    }
     let before = ids(&message["attachments"]);
     message["text"] = json!(c.text);
     if let Some(attachments) = c.attachments {
@@ -348,6 +357,10 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let kept = ids(&message["attachments"]);
     // A declined steer already has its timeline item; the run reuses it when it starts.
     if let Some(mut item) = message_turn_item(tx, &c.thread_id, message_id, &c.run_id)? {
+        if edited_wake {
+            item["creationSource"] = message["creationSource"].clone();
+            item["createdBy"] = message["createdBy"].clone();
+        }
         item["text"] = message["text"].clone();
         item["attachments"] = message["attachments"].clone();
         if message["context"].is_object() {
@@ -574,6 +587,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             .cloned(),
         title_seed: None,
         target_capabilities: None,
+        active_wake: message["activeWake"] == true,
         notification: message
             .get("notification")
             .filter(|v| v.is_object())
@@ -582,7 +596,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         fresh_context: None,
         idle_compaction: None,
     };
-    let mut effects = steer_into(tx, &dispatch, &target)?;
+    let mut effects = steer_into(tx, &dispatch, &target, None)?;
     // The item records that it came from the queue.
     let item_id = format!("turn-item:{}", dispatch.message_id);
     if let Some(mut item) = tx.entity(&c.thread_id, "turnItems", &item_id)? {

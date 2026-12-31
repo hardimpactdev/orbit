@@ -721,6 +721,7 @@ pub enum TaskEventKind {
     ReviewFinished,
     PostPublishAttention,
     TurnStalled,
+    TurnFailed,
     PrPublished,
     StartFailed,
     CheckFailed,
@@ -741,6 +742,7 @@ impl TaskEventKind {
             Self::ReviewFinished => "review_finished",
             Self::PostPublishAttention => "post_publish_attention",
             Self::TurnStalled => "turn_stalled",
+            Self::TurnFailed => "turn_failed",
             Self::PrPublished => "pr_published",
             Self::StartFailed => "start_failed",
             Self::CheckFailed => "check_failed",
@@ -750,7 +752,29 @@ impl TaskEventKind {
         }
     }
 
-    /// Whether the owner has something to do or to report. The other events only keep Conn's copy of the task current.
+    /// Keep the agent RPC readable during rolling upgrades. Older agents decode a closed enum
+    /// and forward the wake bit and attention reason independently of the kind.
+    #[must_use]
+    pub fn for_agent(self) -> Self {
+        match self {
+            Self::TurnFailed => Self::StateChanged,
+            Self::StateChanged
+            | Self::OwnerUnbound
+            | Self::InstanceReady
+            | Self::ImplementFinished
+            | Self::ReviewFinished
+            | Self::PostPublishAttention
+            | Self::TurnStalled
+            | Self::PrPublished
+            | Self::StartFailed
+            | Self::CheckFailed
+            | Self::PublishFailed
+            | Self::Merged
+            | Self::Cancelled => self,
+        }
+    }
+
+    /// Whether the outbox event wakes the owner. Receivers use [`TaskDelivery::wake`] directly.
     #[must_use]
     pub fn wakes(self) -> bool {
         !matches!(self, Self::StateChanged | Self::OwnerUnbound)
@@ -923,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn only_state_and_owner_events_are_silent_and_every_kind_has_its_wire_word() {
+    fn outbox_kinds_keep_their_wake_policy_and_agent_vocabulary() {
         use TaskEventKind as Kind;
         for (kind, wakes) in [
             (Kind::StateChanged, false),
@@ -933,6 +957,7 @@ mod tests {
             (Kind::ReviewFinished, true),
             (Kind::PostPublishAttention, true),
             (Kind::TurnStalled, true),
+            (Kind::TurnFailed, true),
             (Kind::PrPublished, true),
             (Kind::StartFailed, true),
             (Kind::CheckFailed, true),
@@ -942,6 +967,12 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
             assert_eq!(kind.wakes(), wakes, "{kind:?}");
+            let agent_kind = if kind == Kind::TurnFailed {
+                Kind::StateChanged
+            } else {
+                kind
+            };
+            assert_eq!(kind.for_agent(), agent_kind);
         }
     }
 }

@@ -194,7 +194,8 @@ pub struct FfiThreadSummary {
     pub model: Option<String>,
     pub effort: Option<String>,
     /// The badge on the row's icon: what the thread itself or a child asks of the user, its
-    /// goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+    /// goal's state, a failure or its work, else what its Orbit tasks say (desktop
+    /// `sidebar/row_status.rs`). `None` draws none.
     /// A lost connection is no property of the thread; the client puts it first.
     pub row_status: Option<FfiRowStatus>,
     /// Direct subagents that work or wait on a subagent of their own, in shell order, listed
@@ -204,9 +205,6 @@ pub struct FfiThreadSummary {
     /// settled or pinned.
     #[uniffi(default = [])]
     pub orbit_tasks: Vec<FfiThreadOrbitTask>,
-    /// The pill the row shows for them, worded by the core; `None` when the thread owns none.
-    #[uniffi(default = None)]
-    pub orbit_task_pill: Option<FfiOrbitTaskPill>,
     /// The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
     /// the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
     /// when the thread is not filed.
@@ -286,24 +284,6 @@ impl From<&conn_contract::ThreadOrbitTask> for FfiThreadOrbitTask {
             pull_request_number: task.pull_request_number,
             pull_request_url: task.pull_request_url.clone(),
             updated_at: task.updated_at.clone(),
-        }
-    }
-}
-
-/// The compact pill on the row of a thread that owns Orbit tasks (mirrors
-/// [`conn_state::OrbitTaskPill`]).
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiOrbitTaskPill {
-    pub label: String,
-    /// One of the thread's tasks waits on the user.
-    pub attention: bool,
-}
-
-impl From<conn_state::OrbitTaskPill> for FfiOrbitTaskPill {
-    fn from(pill: conn_state::OrbitTaskPill) -> Self {
-        Self {
-            label: pill.label,
-            attention: pill.attention,
         }
     }
 }
@@ -1114,7 +1094,6 @@ fn map_thread_summary(
             .iter()
             .map(FfiThreadOrbitTask::from)
             .collect(),
-        orbit_task_pill: conn_state::OrbitTaskPill::for_thread(thread).map(FfiOrbitTaskPill::from),
     }
 }
 
@@ -3150,7 +3129,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_summary_carries_the_orbit_tasks_and_their_pill() {
+    fn thread_summary_carries_the_orbit_tasks_and_shows_them_on_its_badge() {
         let full = json!({
             "taskId": i64::MAX,
             "taskKey": "ACME-3",
@@ -3167,13 +3146,20 @@ mod tests {
             "pullRequestUrl": "https://example.test/pull/42",
             "updatedAt": "2026-12-30T09:00:00.000Z"
         });
-        let thread = |id: &str, tasks: Option<serde_json::Value>| {
+        let in_stage = |stage: &str| {
+            let mut task = full.clone();
+            task["stage"] = json!(stage);
+            task["gate"] = json!(null);
+            task["needsAttention"] = json!(false);
+            Some(json!([task]))
+        };
+        let thread_with = |id: &str, status: &str, tasks: Option<serde_json::Value>| {
             let mut json = thread_shell_json(
                 id,
                 "p-active",
                 id,
                 "2026-11-22T12:00:00Z",
-                "idle",
+                status,
                 None,
                 None,
                 None,
@@ -3185,12 +3171,19 @@ mod tests {
             }
             conn_contract::from_json::<ThreadShell>(json).expect("shell thread")
         };
+        let thread = |id: &str, tasks| thread_with(id, "idle", tasks);
         let shell = ShellState::from_parts(
             Vec::new(),
             vec![
                 thread("owner", Some(json!([full]))),
                 thread("none", None),
                 thread("empty", Some(json!([]))),
+                thread("implementing", in_stage("implementing")),
+                thread("queued", in_stage("queued")),
+                thread("task-failed", in_stage("failed")),
+                thread("merged", in_stage("merged")),
+                thread_with("own-failure", "failed", Some(json!([full]))),
+                thread_with("own-work", "running", Some(json!([full]))),
             ],
             Vec::new(),
             Some(1),
@@ -3223,16 +3216,22 @@ mod tests {
                 updated_at: "2026-12-30T09:00:00.000Z".to_owned(),
             }]
         );
-        assert_eq!(
-            owner.orbit_task_pill,
-            Some(FfiOrbitTaskPill {
-                label: "Gate · PR #42 · 2/5".to_owned(),
-                attention: true,
-            })
-        );
         for id in ["none", "empty"] {
             assert!(row(id).orbit_tasks.is_empty(), "{id}");
-            assert_eq!(row(id).orbit_task_pill, None, "{id}");
+            assert_eq!(row(id).row_status, None, "{id}");
+        }
+        for (id, expected) in [
+            ("owner", Some(FfiRowStatus::Question)),
+            ("implementing", Some(FfiRowStatus::Working)),
+            ("queued", Some(FfiRowStatus::Waiting)),
+            ("task-failed", Some(FfiRowStatus::Failed)),
+            ("merged", None),
+            // The thread's own status beats its task's gate.
+            ("own-failure", Some(FfiRowStatus::Failed)),
+            ("own-work", Some(FfiRowStatus::Working)),
+        ] {
+            assert_eq!(row(id).orbit_tasks.len(), 1, "{id}");
+            assert_eq!(row(id).row_status, expected, "{id}");
         }
     }
 

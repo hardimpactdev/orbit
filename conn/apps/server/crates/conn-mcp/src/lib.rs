@@ -620,6 +620,15 @@ impl McpService {
         }
     }
 
+    /// The server may already have acknowledged these deliveries. Restore the same
+    /// watcher used for live delivery, including its target and steer rechecks.
+    pub async fn restore_orbit_settlements(self: &Arc<Self>) -> Result<(), String> {
+        for (completion, run_id) in self.config.engine.pending_orbit_settlements().await? {
+            self.settle_completion_after_run(completion, run_id);
+        }
+        Ok(())
+    }
+
     /// Settles the thread of a finished Orbit task chain once `run_id` completes, unless a person
     /// writes after it, it fails, or the thread may not settle by itself any more.
     pub fn settle_completion_after_run(

@@ -262,9 +262,9 @@ async fn outside_an_operation_only_a_strict_node_refuses(app: Application) {
     let strict = || vec![way("legacy", "dev", 3000), way("strict", "dev", 3000)];
     let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 3000}]});
     for refused in [
-        open(&state, strict()).await,
+        open(&state, strict()).await.map(drop),
         keep(&state, strict()).await,
-        open_access(&state, "dev", &access, &[]).await,
+        open_access(&state, "dev", &access, &[]).await.map(drop),
     ] {
         assert_eq!(refused.unwrap_err().code(), NO_OPERATION);
     }
@@ -398,13 +398,13 @@ async fn a_recorded_path_on_a_settled_node_is_judged_while_it_is_away(app: Appli
             let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
             let used = open_access(&state, consumer, &access, &[]).await;
             assert_eq!(paths().await, []);
-            used.map(|()| json!({}))
+            used.map(|_| json!({}))
         })
         .await;
         let opened = run(&state, move |state| async move {
             let used = open(&state, vec![server(consumer)]).await;
             assert_eq!(paths().await, []);
-            used.map(|()| json!({}))
+            used.map(|_| json!({}))
         })
         .await;
         assert_eq!(
@@ -1371,7 +1371,7 @@ async fn a_moved_server_admits_each_consumer_on_its_own_network(app: Application
     refresh(&state).await;
     let moves = async |to: &'static str, address: &'static str| {
         run(&state, move |state| async move {
-            open_moving_server(&state, server, to, address).await?;
+            open_moving_server(&state, "moving", server, (to, address)).await?;
             let lan = admitted(&state, "strict", [192, 168, 6, 12]);
             let wireguard = [DEV, OTHER].map(|ip| admitted(&state, "strict", ip));
             Ok(json!([lan, wireguard]))
@@ -1399,3 +1399,6 @@ async fn a_moved_server_admits_each_consumer_on_its_own_network(app: Application
     succeeded(&moves("strict", "10.44.0.10").await, "legacy");
     assert_eq!(orders(&state), sent);
 }
+
+#[path = "paths_order_tests.rs"]
+mod order;

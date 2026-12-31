@@ -254,9 +254,9 @@ pub fn call_timeout(kind: &str) -> Duration {
         | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
         // The agent stops by itself before that, and then says so.
         rpc::kind::METRICS_DASHBOARD => orbit_proto::dashboard::BUDGET + Duration::from_secs(5),
-        rpc::kind::METRICS_TASK_FACTS | rpc::kind::METRICS_TASK_REPORT => {
-            orbit_proto::task_insights::TIMEOUT
-        }
+        rpc::kind::METRICS_TASK_FACTS
+        | rpc::kind::METRICS_TASK_REPORT
+        | rpc::kind::METRICS_TASK_ROLLING => orbit_proto::task_insights::TIMEOUT,
         // The agent asks Docker for up to three seconds.
         rpc::kind::DOCKER_AVAILABLE | <rpc::DependencyScan as rpc::Call>::KIND => {
             Duration::from_secs(10)
@@ -1330,6 +1330,9 @@ pub async fn resume(
         } else if !resource_keys.is_empty() {
             state.locks.hold(op.id, &op.kind, &resource_keys);
         }
+        // The same for the paths it was in the middle of using: a switch to strict access still comes after it.
+        let admitted = db::firewall::admitted_paths(op.id).await?;
+        state.locks.restore_paths(op.id, admitted);
     }
     for (_, mut op) in running {
         // A default's manual deploy queued behind copies stays queued: the copies resumed above hold the seed again,
@@ -1688,7 +1691,7 @@ async fn send_order_to(
     state
         .firewall_ports
         .configure_order(kind, &mut params.0, snapshot)?;
-    crate::bulk::configure_order(kind, &mut params.0).await?;
+    crate::bulk::configure_order(state, node, kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
