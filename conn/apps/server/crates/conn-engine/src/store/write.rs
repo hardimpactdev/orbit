@@ -677,6 +677,19 @@ impl Tx<'_> {
                         [&thread_id],
                     )
                     .map_err(err)?;
+                for table in [
+                    "orbit_tasks",
+                    "orbit_task_completions",
+                    "orbit_task_pr_links",
+                    "orbit_task_wake_deliveries",
+                ] {
+                    self.tx
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+                            [&thread_id],
+                        )
+                        .map_err(err)?;
+                }
                 self.tx
                     .execute(
                         "DELETE FROM mcp_app_model_context WHERE thread_id=?1",

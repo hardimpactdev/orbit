@@ -1787,6 +1787,14 @@ impl Inner {
             Some(crate::families::cancel_task as commands::Handler)
         } else if command_type == "thread.pull-request-watch.sync" {
             Some(commands::pull_request_watch_sync as commands::Handler)
+        } else if command_type == crate::orbit_tasks::COMMAND {
+            Some(crate::orbit_tasks::sync as commands::Handler)
+        } else if command_type == crate::orbit_tasks::LINK_COMMAND {
+            Some(crate::orbit_tasks::link_pull_request as commands::Handler)
+        } else if command_type == "thread.auto-settle"
+            && !command[crate::orbit_tasks::COMPLETION].is_null()
+        {
+            Some(crate::orbit_tasks::settle_completion as commands::Handler)
         } else if command_type == "thread.pull-request-watch.checks-reopen" {
             Some(commands::pull_request_watch_checks_reopen as commands::Handler)
         } else {
@@ -1844,7 +1852,9 @@ impl Inner {
                     }
                     // A launch's admission, under the thread lock and before the decision: its
                     // refusal is not recorded, so the launch id stays usable.
-                    if let Err(error) = commands::admit_launch(&tx, &command)
+                    // An Orbit delivery's wake or link is admitted here for the same reason.
+                    if let Err(error) = crate::orbit_tasks::admit(&tx, &command)
+                        .and_then(|()| commands::admit_launch(&tx, &command))
                         .and_then(|()| commands::admit_beside_call(&tx, &command))
                     {
                         tx.rollback();
@@ -3287,6 +3297,99 @@ impl Engine for SqliteEngine {
                 return Err("Invalid pull request watch sync.".into());
             };
             fields.insert("type".into(), json!("thread.pull-request-watch.sync"));
+            self.inner
+                .dispatch_value(command)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn sync_orbit_task(
+        &self,
+        thread_id: &str,
+        sync: crate::OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitTasksSynced>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let outcome = self.inner.dispatch_value(sync.command(&thread_id)).await;
+            let synced = self
+                .inner
+                .read(move |store| store.orbit_task_synced(&thread_id, &sync))
+                .await?;
+            match (synced, outcome) {
+                (None, _) => Ok(None),
+                (Some(_), Err(error)) => Err(error.to_string()),
+                (synced, Ok(_)) => Ok(synced),
+            }
+        })
+    }
+
+    fn link_orbit_pull_request(
+        &self,
+        thread_id: &str,
+        key: &conn_source_control_core::registry::thread_keys::ThreadPullRequestKey,
+        url: &str,
+        sync: &crate::OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let command = crate::orbit_tasks::link_command(thread_id, key, url, sync);
+        Box::pin(async move {
+            match self.inner.dispatch_value(command).await {
+                Ok(_) => Ok(true),
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    Ok(false)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
+
+    fn post_orbit_wake(
+        &self,
+        command: Command,
+        sync: &crate::OrbitTaskSync,
+        event_key: &str,
+    ) -> BoxFuture<'_, Result<crate::OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
+        let is_message = matches!(command, Command::MessageDispatch(_));
+        let mut message = to_json(&command);
+        crate::orbit_tasks::mark_wake(&mut message, sync, event_key);
+        Box::pin(async move {
+            if !is_message {
+                return Err(EngineError::Internal("expected message.dispatch".into()));
+            }
+            match self.inner.dispatch_value(message.clone()).await {
+                Ok((_, false)) => Ok(crate::OrbitWakeOutcome::Posted),
+                Ok((_, true)) => Ok(crate::OrbitWakeOutcome::AlreadyDelivered),
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::DELIVERED => {
+                    Ok(crate::OrbitWakeOutcome::AlreadyDelivered)
+                }
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    Ok(crate::OrbitWakeOutcome::Superseded)
+                }
+                Err(error) => Err(dispatch_refusal(&message, error)),
+            }
+        })
+    }
+
+    fn orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitSettleTarget>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.orbit_settle_target(&completion))
+                .await
+        })
+    }
+
+    fn settle_orbit_completion(
+        &self,
+        completion: &crate::OrbitCompletion,
+        latest_run_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let command = completion.command(latest_run_id);
+        Box::pin(async move {
             self.inner
                 .dispatch_value(command)
                 .await

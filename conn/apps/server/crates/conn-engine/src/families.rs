@@ -130,6 +130,8 @@ pub(crate) fn delegated_task_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
     }
     if let Some(map) = child.as_object_mut() {
         map.remove("tags");
+        // A task has one owner thread, and it stays the parent.
+        map.remove(crate::orbit_tasks::FIELD);
         // The parent's own remote parent is not the child's: this child is the parent's.
         map.remove("delegatedFrom");
     }

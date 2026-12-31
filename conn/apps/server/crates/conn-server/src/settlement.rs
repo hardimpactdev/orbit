@@ -2,7 +2,8 @@
 //! settings change and after a settlement settles the threads the user configured to settle
 //! after days without activity, and the delegates whose parent is gone, archived or settled.
 //! Each decision reads the settings again and sends `thread.auto-settle` with the thread's
-//! `updatedAt` as its snapshot, so the engine refuses it when the thread changed since.
+//! `updatedAt` as its snapshot, so the engine refuses it when the thread changed since. The engine
+//! also refuses it for a thread that is pinned, opted out or owns an Orbit task by then.
 //!
 //! Not built: settling on a pull request found by a branch lookup on the host (the second half
 //! of upstream's sweep). A merged or closed pull request already stored on the thread's links counts.

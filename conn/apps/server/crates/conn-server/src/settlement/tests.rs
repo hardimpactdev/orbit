@@ -620,6 +620,71 @@ async fn activity_between_the_sweeps_read_and_its_command_keeps_the_thread() {
     assert!(h.thread("busy").await["settledOverride"].is_null());
 }
 
+/// A merged pull request settles its thread, unless an Orbit task was bound to it after the
+/// sweep's read. That moves no `updatedAt`, so only the engine's own check sees it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_bound_after_the_merge_sweeps_read_keeps_the_thread() {
+    use conn_engine::{OrbitTaskChange, OrbitTaskSync};
+    let h = harness("orbit-task");
+    h.environment
+        .settings
+        .update(json!({"sidebarAutoSettleOnMerge": true}), None)
+        .unwrap();
+    h.launch("owner", "baseline").await;
+    let pull = json!({"threadId": "owner", "host": "github.com", "repository": "acme/app",
+        "number": 7, "url": "https://github.com/acme/app/pull/7"});
+    let with = |extra: Value| {
+        let mut command = pull.clone();
+        let extra = extra.as_object().unwrap().clone();
+        command.as_object_mut().unwrap().extend(extra);
+        command
+    };
+    let link = json!({"type": "thread.pull-request.link", "commandId": "link", "source": "agent"});
+    assert!(h.dispatch(with(link)).await);
+    h.clock.advance(std::time::Duration::from_secs(60 * 60));
+    let merged_at = conn_support::time::iso_from_millis(h.now());
+    let merged = json!({"type": "thread.pull-request-link.sync", "commandId": "merged",
+        "snapshot": {"state": "merged", "title": "Menu", "headBranch": "menu",
+            "baseBranch": "main", "isDraft": false, "updatedAt": merged_at,
+            "mergedAt": merged_at, "syncedAt": merged_at},
+        "stack": null});
+    assert!(h.dispatch(with(merged)).await);
+
+    let read = async || {
+        let candidates = h.engine.settlement_candidates(None).await.unwrap();
+        let settings = h.environment.settings.raw();
+        let decided = candidates
+            .iter()
+            .filter_map(|thread| decide(thread, &settings, h.now()));
+        decided.collect::<Vec<_>>()
+    };
+    let commands = read().await;
+    assert_eq!(commands.len(), 1, "the merge settles it when read");
+    let change = |sequence: u64, change: OrbitTaskChange| OrbitTaskSync {
+        task_id: 1,
+        sequence,
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        change,
+        completes: None,
+    };
+    let task = conn_contract::from_json(json!({"taskId": 1, "taskKey": "ACME-1",
+        "projectSlug": "acme", "title": "Next", "stage": "todo", "needsAttention": false,
+        "updatedAt": "2026-01-01T00:00:00Z"}))
+    .unwrap();
+    let bound = change(1, OrbitTaskChange::Upsert(Box::new(task)));
+    h.engine.sync_orbit_task("owner", bound).await.unwrap();
+    for command in commands {
+        assert!(!h.dispatch(command).await, "it owns a task now");
+    }
+    assert!(read().await.is_empty(), "the next sweep does not ask again");
+    assert!(h.thread("owner").await["settledOverride"].is_null());
+
+    let ended = change(2, OrbitTaskChange::Ended);
+    h.engine.sync_orbit_task("owner", ended).await.unwrap();
+    sweep(&h.engine, &h.environment).await;
+    assert_eq!(h.thread("owner").await["settledOverride"], "settled");
+}
+
 /// The production loop (`start`): it sweeps every minute and at once on a settings change,
 /// as upstream's `forkParked` sweep and its settings stream.
 #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -83,14 +83,15 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 183 rows, 158 give 176 call records and 25 make no call. Ten of those 25 track the `api.send` capability in bridge code and panel manifests.
+Of the 185 rows, 159 give 177 call records and 26 make no call. Ten of those 26 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (56)** describe calls that conn-orbit may send.
-- **Shipped uses (120)** reach 80 distinct served operation IDs. Conn reaches 68 and Orbit's own clients reach 15. Three of those 15 (`hub-status`, `node-show` and `realtime-show`) go to a nested fleet's local Hub. There are 299 served IDs without an in-tree client.
+- **Shipped uses (121)** reach 81 distinct served operation IDs. Conn reaches 69 and Orbit's own clients reach 15. Three of those 15 (`hub-status`, `node-show` and `realtime-show`) go to a nested fleet's local Hub. There are 302 served IDs without an in-tree client.
 
 ### Caller history
 
 - **Conn Server thread filings (3H-5a):** `conn-server thread_filings` sends `GET`, `PUT` and `DELETE` under `/api/v1/conn/environments/{env}/thread-filings` (`conn-thread-filing-list`, `-put`, `-delete`), all served. With them Conn Server's shipped calls reach 54 served ids, 50 of them Conn's.
+- **Conn Server task owners:** `conn-server thread_filings` sends `PATCH /api/v1/tasks/{task}` (`task-update`) to set the Conn thread that owns a task, for `bind_orbit_task`.
 - **Tasks panel actions (2E-26):** the Desktop tasks panel sends Hub's six task actions: `PATCH /api/v1/tasks/{task}` (`task-update`) and `POST` `/start`, `/complete`, `/cancel`, `/wake` and `/request-changes` under `/api/v1/tasks/{task}` (`task-start`, `task-complete`, `task-cancel`, `task-wake`, `task-request-changes`), all served.
 - **Tasks panel history availability (4D-5):** the Desktop tasks panel reads `GET /api/v1/tasks/{task}/history` (`task-history`) for each open task that has no `archived_at`, and keeps only each attempt's availability (`status`, `reason`, `omitted`), never its messages or tool activity. Shipped calls now reach 62 served ids, 58 of them Conn's, and 274 served ids have no in-tree client.
 - **Hub Project icon edit (6A-4):** conn-orbit's `write_project_icon` sends `PATCH /api/v1/projects/{project}` (`project-update`) with only `icon` and `expected_icon_revision`, through its own allowlist arm that admits `PATCH` of one Project and nothing deeper. Shipped calls now reach 63 served ids, 59 of them Conn's, across 47 allowlist arms, and 274 served ids have no in-tree client.

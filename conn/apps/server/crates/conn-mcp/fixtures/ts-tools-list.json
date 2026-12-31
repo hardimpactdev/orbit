@@ -3661,7 +3661,7 @@
       {
         "name": "conn_thread_organize",
         "title": "Organize a thread",
-        "description": "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. For file_project, pass orbitProject with the id and slug from Orbit; unfile_project clears it. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
+        "description": "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. For file_project, pass orbitProject with the id and slug from Orbit; unfile_project clears it. bind_orbit_task makes this thread the owner that steers the Orbit task in `orbitTask`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -3684,7 +3684,8 @@
                 "unarchive",
                 "mark_unread",
                 "file_project",
-                "unfile_project"
+                "unfile_project",
+                "bind_orbit_task"
               ]
             },
             "snoozedUntil": {
@@ -3704,6 +3705,18 @@
               "required": [
                 "id",
                 "slug"
+              ]
+            },
+            "orbitTask": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "taskId"
               ]
             }
           },

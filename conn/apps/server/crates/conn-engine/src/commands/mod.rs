@@ -22,7 +22,10 @@ mod thread;
 
 pub(crate) use message::{admit_launch, is_native_maintenance};
 pub(crate) use organize::is_delegated_completion;
-pub(crate) use pull_requests::{pull_request_watch_checks_reopen, pull_request_watch_sync};
+pub(crate) use organize::settle;
+pub(crate) use pull_requests::{
+    pull_request_watch_checks_reopen, pull_request_watch_sync, thread_pull_request_link,
+};
 pub(crate) use queue::{
     Held, cancel_buffered_notifications, hold_queue, hold_queued, referenced_attachment_ids,
     release_unattended_holds,
@@ -46,8 +49,8 @@ use organize::{
 };
 use preparation::{prepared_run_fail, prepared_run_release};
 use pull_requests::{
-    thread_issue_link, thread_pull_request_link, thread_pull_request_link_sync,
-    thread_pull_request_sync, thread_pull_request_unlink, thread_pull_request_watch,
+    thread_issue_link, thread_pull_request_link_sync, thread_pull_request_sync,
+    thread_pull_request_unlink, thread_pull_request_watch,
 };
 use queue::{
     queue_resume, queued_message_promote_to_steer, queued_run_cancel, queued_run_edit,

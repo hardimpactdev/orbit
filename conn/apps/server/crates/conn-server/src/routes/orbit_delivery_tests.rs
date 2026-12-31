@@ -726,3 +726,468 @@ async fn model_family_concurrent_updates_and_failed_write_keep_one_snapshot() {
         (200, json!({"revision":13,"applied":false}))
     );
 }
+
+/// `POST /api/orbit/tasks/deliver` on the same rig.
+mod tasks {
+    use super::*;
+
+    impl Rig {
+        fn event(&self, key: &str, kind: &str, wake: bool) -> Value {
+            json!({
+                "environmentId": self.body["environmentId"], "threadId": "t1",
+                "eventKey": key, "eventKind": kind, "wake": wake, "sequence": 1,
+                "task": {
+                    "taskId": 987_654, "taskKey": "ACME-3", "projectSlug": "acme",
+                    "title": "Fix the menu", "mode": "manual", "status": "reviewing",
+                    "stage": "reviewing", "gate": "review_finished", "chainIndex": 1,
+                    "chainTotal": 2, "chainComplete": false, "needsAttention": false,
+                    "taskInstanceEnvironmentId": "env-task",
+                    "taskInstanceProjectId": "project:697001a97dde0d09",
+                    "pullRequest": {"number": 7, "url": "https://github.com/acme/app/pull/7", "head": "abc123"},
+                    "nextTaskKey": "ACME-4", "summary": "The review approved it.",
+                    "updatedAt": "2026-01-01T00:00:00Z"
+                }
+            })
+        }
+
+        fn merged(&self, key: &str, wake: bool) -> Value {
+            let mut event = self.event(key, "merged", wake);
+            event["task"]["chainComplete"] = json!(true);
+            event["task"]["gate"] = Value::Null;
+            event
+        }
+
+        async fn on_thread(&self, kind: &str, id: &str, extra: Value) {
+            let mut command = json!({"type": kind, "commandId": id, "threadId": "t1"});
+            let fields = extra.as_object().unwrap().clone();
+            command.as_object_mut().unwrap().extend(fields);
+            let command = from_json(command).unwrap();
+            self.engine().dispatch(command).await.unwrap();
+        }
+
+        async fn deliver(&self, event: &Value) -> (u16, Value) {
+            self.post_body("/api/orbit/tasks/deliver", SUBJECT, OPERATE, event)
+                .await
+        }
+
+        async fn shell_tasks(&self) -> Value {
+            let mut shell = self
+                .engine()
+                .subscribe_shell(from_json(json!({})).unwrap())
+                .await
+                .unwrap();
+            let snapshot = conn_contract::to_json(&shell.recv().await.unwrap().unwrap());
+            snapshot["snapshot"]["threads"][0]["orbitTasks"].clone()
+        }
+
+        async fn settled(&self) -> bool {
+            self.projection().await["thread"]["settledOverride"] == "settled"
+        }
+
+        async fn wait_settled(&self) {
+            for _ in 0..200 {
+                if self.settled().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the thread did not settle: {}", self.projection().await);
+        }
+
+        fn with_mcp(mut self) -> Self {
+            self.state.deps.engine = self.state.engine.clone();
+            self.state.deps.mcp =
+                crate::routes::mcp::service(&self.state.deps, "127.0.0.1:4711".parse().unwrap());
+            assert!(self.state.deps.mcp.is_some());
+            self
+        }
+    }
+
+    fn sequenced(mut event: Value, sequence: u64) -> Value {
+        event["sequence"] = json!(sequence);
+        event
+    }
+
+    const DROPPED: &str = r#"{"posted":false,"synced":false}"#;
+
+    fn answer(posted: bool) -> (u16, Value) {
+        (200, json!({"posted": posted, "synced": true}))
+    }
+
+    #[tokio::test]
+    async fn a_wake_posts_once_and_names_the_task_by_key() {
+        let rig = Rig::new().await;
+        let event = rig.event("gate:1", "gate_reached", true);
+        assert_eq!(rig.deliver(&event).await, answer(true));
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        let messages = rig.messages().await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["createdBy"], "user");
+        let text = messages[0]["text"].as_str().unwrap();
+        for part in [
+            "ACME-3",
+            "gate_reached",
+            "The review approved it.",
+            "https://github.com/acme/app/pull/7",
+            "env-task",
+            "project:697001a97dde0d09",
+            "ACME-4",
+            "task:step",
+            "task:park",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("987654"), "{text}");
+
+        let stalled = rig.event("stall:1", "turn_stalled", true);
+        assert_eq!(rig.deliver(&stalled).await, answer(true));
+        let text = rig.messages().await[1]["text"].to_string();
+        assert!(text.contains("conn_thread_read"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_shell_follows_the_task_and_keeps_it_over_a_restart() {
+        let rig = Rig::new().await;
+        let mut shell = rig
+            .engine()
+            .subscribe_shell(from_json(json!({})).unwrap())
+            .await
+            .unwrap();
+        shell.recv().await.unwrap().unwrap();
+        let before = rig.projection().await["thread"]["updatedAt"].clone();
+        let mut event = rig.event("s:1", "state_changed", false);
+        event["task"]["needsAttention"] = json!(true);
+        event["task"]["attentionReason"] = json!("check_failed");
+        event["task"]["pullRequest"] = Value::Null;
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        let live = tokio::time::timeout(Duration::from_secs(5), shell.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let expected = json!([{
+            "taskId": 987_654, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+            "stage": "reviewing", "gate": "review_finished", "chainIndex": 1, "chainTotal": 2,
+            "needsAttention": true, "attentionReason": "check_failed",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }]);
+        assert_eq!(
+            conn_contract::to_json(&live)["thread"]["orbitTasks"],
+            expected
+        );
+        assert!(rig.messages().await.is_empty());
+        assert_eq!(rig.projection().await["thread"]["updatedAt"], before);
+
+        drop((shell, rig.state));
+        let rig = Rig::open(rig.dir, false).await;
+        assert_eq!(rig.shell_tasks().await, expected);
+        for (n, kind) in ["owner_unbound", "merged", "cancelled"]
+            .into_iter()
+            .enumerate()
+        {
+            let sequence = 10 * (n as u64 + 1);
+            rig.deliver(&sequenced(event.clone(), sequence)).await;
+            assert_eq!(rig.shell_tasks().await, expected, "{kind}");
+            let removed = sequenced(rig.event(kind, kind, false), sequence + 1);
+            assert_eq!(rig.deliver(&removed).await, answer(false));
+            assert!(rig.shell_tasks().await.is_null(), "{kind}");
+            // An older delivery that comes late brings nothing back and wakes nobody.
+            let mut late = sequenced(rig.event("late", "gate_reached", true), sequence);
+            late["task"]["updatedAt"] = json!("2030-01-01T00:00:00Z");
+            let dropped = serde_json::from_str(DROPPED).unwrap();
+            assert_eq!(rig.deliver(&late).await, (200, dropped));
+            assert!(rig.shell_tasks().await.is_null(), "{kind}");
+        }
+        assert!(rig.messages().await.is_empty());
+        assert!(!rig.settled().await, "the chain is not complete");
+    }
+
+    /// Both events removed the task, and the older one comes last.
+    #[tokio::test]
+    async fn a_late_merge_after_the_owner_was_unbound_wakes_nobody() {
+        let rig = Rig::new().await.with_mcp();
+        let mut unbound = sequenced(rig.event("u:1", "owner_unbound", false), 2);
+        unbound["task"]["pullRequest"] = Value::Null;
+        assert_eq!(rig.deliver(&unbound).await, answer(false));
+        let dropped = (200, serde_json::from_str(DROPPED).unwrap());
+        assert_eq!(rig.deliver(&rig.merged("m:1", true)).await, dropped);
+        assert!(rig.messages().await.is_empty());
+        let thread = rig.projection().await["thread"].clone();
+        assert_eq!(thread["pullRequests"], json!([]));
+        assert!(!rig.settled().await);
+    }
+
+    #[tokio::test]
+    async fn a_wake_posts_once_also_after_every_receipt_expired() {
+        let rig = Rig::new().await;
+        let event = rig.event("gate:1", "gate_reached", true);
+        assert_eq!(rig.deliver(&event).await, answer(true));
+        let db = rusqlite::Connection::open(rig.dir.0.join("engine.sqlite")).unwrap();
+        assert!(db.execute("DELETE FROM receipts", []).unwrap() > 0);
+        drop(db);
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        assert_eq!(rig.messages().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pull_request_is_linked_once_and_a_bad_url_is_ignored() {
+        let rig = Rig::new().await;
+        let links = async || rig.projection().await["thread"]["pullRequests"].clone();
+        let mut bad = rig.event("pr:0", "pr_published", false);
+        bad["task"]["pullRequest"]["url"] = json!("not a url");
+        assert_eq!(rig.deliver(&bad).await, answer(false));
+        assert_eq!(links().await, json!([]));
+
+        let event = rig.event("pr:1", "pr_published", false);
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        let linked = links().await;
+        assert_eq!(linked.as_array().unwrap().len(), 1);
+        assert_eq!(linked[0]["repository"], "acme/app");
+        assert_eq!(linked[0]["number"], 7);
+
+        // A link the user removes stays removed.
+        rig.engine()
+            .dispatch(
+                from_json(json!({
+                    "type": "thread.pull-request.unlink", "commandId": "unlink", "threadId": "t1",
+                    "host": "github.com", "repository": "acme/app", "number": 7
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        rig.deliver(&rig.event("s:2", "state_changed", false)).await;
+        assert_eq!(links().await, json!([]));
+
+        // Also once every command receipt has expired.
+        let db = rusqlite::Connection::open(rig.dir.0.join("engine.sqlite")).unwrap();
+        assert!(db.execute("DELETE FROM receipts", []).unwrap() > 0);
+        drop(db);
+        let late = sequenced(rig.event("s:3", "state_changed", false), 2);
+        assert_eq!(rig.deliver(&late).await, answer(false));
+        assert_eq!(links().await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_wake_never_shows_the_task_id_in_a_generated_branch_name() {
+        let rig = Rig::new().await;
+        let mut event = rig.event("gate:1", "gate_reached", true);
+        event["task"]["taskId"] = json!(42);
+        event["task"]["branch"] = json!("task-42-abcd1234");
+        assert_eq!(rig.deliver(&event).await, answer(true));
+        let messages = rig.messages().await;
+        let text = messages[0]["text"].as_str().unwrap();
+        assert!(text.contains("ACME-3"), "{text}");
+        assert!(!text.contains("42"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_chain_settles_after_its_wake_ran() {
+        let rig = Rig::new().await.with_mcp();
+        rig.deliver(&rig.event("s:1", "state_changed", false)).await;
+        assert_eq!(rig.deliver(&rig.merged("m:1", true)).await, answer(true));
+        rig.wait_settled().await;
+        let projection = rig.projection().await;
+        assert_eq!(projection["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(projection["runs"][0]["status"], "completed");
+        assert!(projection["thread"].get("orbitTasks").is_none());
+
+        // A repeat does not settle a thread the user took up again.
+        rig.engine()
+            .dispatch(
+                from_json(json!({"type": "thread.unsettle", "commandId": "back", "threadId": "t1", "reason": "user"}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rig.deliver(&rig.merged("m:1", true)).await, answer(false));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!rig.settled().await);
+    }
+
+    #[tokio::test]
+    async fn a_finished_chain_settles_an_idle_thread_at_once() {
+        let rig = Rig::new().await;
+        assert_eq!(rig.deliver(&rig.merged("m:1", false)).await, answer(false));
+        assert!(rig.settled().await);
+    }
+
+    /// Receipts share one key space: a task that moves to another thread, and an event key that
+    /// ends as an internal id once did, each still wake their thread.
+    #[tokio::test]
+    async fn the_same_event_wakes_another_thread_and_a_settle_suffix_is_only_a_key() {
+        let rig = Rig::new().await;
+        let root = rig.dir.0.join("project").to_string_lossy().into_owned();
+        let create = json!({
+            "type": "thread.create", "commandId": "create-2", "threadId": "t2",
+            "projectId": SqliteEngine::project_id_for(&root), "title": "Other",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+            "worktreePath": null, "createdBy": "user", "creationSource": "web"
+        });
+        let create = from_json(create).unwrap();
+        rig.engine().dispatch(create).await.unwrap();
+        // This settles t1 at once, under an id of its own.
+        assert_eq!(rig.deliver(&rig.merged("m", false)).await, answer(false));
+        assert!(rig.settled().await);
+        let event = sequenced(rig.event("m:settle", "gate_reached", true), 2);
+        assert_eq!(rig.deliver(&event).await, answer(true));
+        let mut moved = event.clone();
+        moved["threadId"] = json!("t2");
+        assert_eq!(rig.deliver(&moved).await, answer(true));
+        assert_eq!(rig.deliver(&moved).await, answer(false));
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        assert_eq!(rig.messages().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_merge_without_a_wake_leaves_later_work_alone() {
+        let rig = Rig::new().await.with_mcp();
+        let merged = rig.merged("m:1", false);
+        assert_eq!(rig.deliver(&merged).await, answer(false));
+        assert!(rig.settled().await);
+        rig.on_thread("thread.unsettle", "back", json!({"reason": "user"}))
+            .await;
+        assert_eq!(rig.deliver(&merged).await, answer(false));
+        rig.send_user_message("later", "hello").await;
+        assert_eq!(rig.deliver(&merged).await, answer(false));
+        for _ in 0..200 {
+            if rig.projection().await["runs"][0]["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rig.projection().await["runs"][0]["status"], "completed");
+        assert_eq!(rig.deliver(&merged).await, answer(false));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!rig.settled().await);
+    }
+
+    /// The pin lands while the wake still waits for its turn.
+    #[tokio::test]
+    async fn a_pin_during_the_wakes_turn_keeps_the_thread_but_not_from_its_user() {
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        assert_eq!(rig.deliver(&rig.merged("m:1", true)).await, answer(true));
+        rig.on_thread("thread.pin", "pin", json!({})).await;
+        rig.on_thread("run.interrupt", "stop", json!({"runId": "run:t1:1"}))
+            .await;
+        rig.on_thread("queue.resume", "go", json!({})).await;
+        for _ in 0..200 {
+            if rig.projection().await["runs"][1]["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rig.projection().await["runs"][1]["status"], "completed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!rig.settled().await);
+        rig.on_thread("thread.settle", "mine", json!({})).await;
+        assert!(rig.settled().await);
+    }
+
+    #[tokio::test]
+    async fn another_task_a_running_turn_or_a_pin_keeps_the_thread() {
+        let rig = Rig::new().await;
+        let mut other = rig.event("o:1", "state_changed", false);
+        other["task"]["taskId"] = json!(5);
+        rig.deliver(&other).await;
+        rig.deliver(&rig.merged("m:1", false)).await;
+        assert!(!rig.settled().await, "it owns another task");
+
+        let rig = Rig::new().await;
+        rig.engine()
+            .dispatch(
+                from_json(json!({"type": "thread.pin", "commandId": "pin", "threadId": "t1"}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        rig.deliver(&rig.merged("m:1", false)).await;
+        assert!(!rig.settled().await, "it is pinned");
+
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        assert_eq!(rig.deliver(&rig.merged("m:1", true)).await, answer(true));
+        let runs = rig.projection().await["runs"].clone();
+        assert_eq!(runs[1]["status"], "queued", "the wake is not cancelled");
+        assert!(!rig.settled().await);
+    }
+
+    #[tokio::test]
+    async fn refusals_name_their_reason() {
+        let rig = Rig::new().await;
+        let event = rig.event("e", "state_changed", true);
+        let with = |path: &str, value: Value| {
+            let mut event = event.clone();
+            event[path] = value;
+            event
+        };
+        for (body, status, reason) in [
+            (
+                with("threadId", json!("no-thread")),
+                404,
+                "thread_not_found",
+            ),
+            (
+                with("environmentId", json!("elsewhere")),
+                409,
+                "environment_mismatch",
+            ),
+            (with("eventKey", json!("")), 400, "invalid_event"),
+            (with("sequence", json!(0)), 400, "invalid_event"),
+            (with("sequence", json!(u64::MAX)), 400, "invalid_event"),
+        ] {
+            assert_eq!(
+                rig.deliver(&body).await,
+                (status, json!({ "reason": reason }))
+            );
+        }
+        for at in [
+            "",
+            "yesterday",
+            "2026-01-01 00:00:00Z",
+            "2026-13-01T00:00:00Z",
+        ] {
+            let mut body = event.clone();
+            body["task"]["updatedAt"] = json!(at);
+            let refusal = (400, json!({"reason": "invalid_event"}));
+            assert_eq!(rig.deliver(&body).await, refusal, "{at}");
+        }
+        let path = "/api/orbit/tasks/deliver";
+        let mut unsequenced = event.clone();
+        unsequenced.as_object_mut().unwrap().remove("sequence");
+        assert_eq!(rig.deliver(&unsequenced).await.0, 422);
+        assert_eq!(
+            rig.post_body(path, "orbit-agent-conn-observe", OPERATE, &event)
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            rig.post_body(path, SUBJECT, "orchestration:read", &event)
+                .await
+                .0,
+            403
+        );
+        assert!(rig.shell_tasks().await.is_null());
+
+        rig.engine()
+            .dispatch(
+                from_json(json!({"type": "thread.archive", "commandId": "a", "threadId": "t1"}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.deliver(&event).await,
+            (409, json!({"reason": "thread_archived"}))
+        );
+        assert!(rig.messages().await.is_empty());
+        let tasks = rig.projection().await["thread"]["orbitTasks"].clone();
+        assert_eq!(tasks[0]["taskKey"], "ACME-3", "the state is synced");
+        rig.on_thread("thread.unarchive", "b", json!({})).await;
+        assert_eq!(rig.deliver(&event).await, answer(true));
+    }
+}

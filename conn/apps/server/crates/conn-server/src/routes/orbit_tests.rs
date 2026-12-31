@@ -642,7 +642,7 @@ fn work_checkouts_skip_malformed_folder_bindings() {
         let shell = json!({
             "projects": [],
             "threads": [{"id": "t1", "projectId": null, "worktreePath": null,
-                "folderPath": binding.clone()}],
+                "folderPath": binding}],
         });
         assert_eq!(listed(&shell), [], "{binding}");
     }

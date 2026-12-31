@@ -709,7 +709,7 @@ mod tests {
             let body = json!({ "data": hub_row(subtasks) });
             for raw in [
                 body.clone(),
-                json!({ "structuredContent": body.clone() }),
+                json!({ "structuredContent": body }),
                 json!([{ "type": "text", "text": body.to_string() }]),
             ] {
                 let compact = compact_dynamic_tool_output(&raw).expect("compact receipt");
