@@ -649,10 +649,10 @@ async fn dashboard_tells_kinds_it_could_not_read_from_none() {
         assert_eq!(kinds.mean == unknown, times);
         for one in &kinds.found {
             assert_eq!(
-                [&one.finished == &unknown, &one.failed == &unknown],
+                [one.finished == unknown, one.failed == unknown],
                 [numbers; 2]
             );
-            assert_eq!([&one.p50 == &unknown, &one.p95 == &unknown], [times; 2]);
+            assert_eq!([one.p50 == unknown, one.p95 == unknown], [times; 2]);
         }
         if expected > 0 {
             assert_eq!(kinds.found.last().unwrap().kind, "other");

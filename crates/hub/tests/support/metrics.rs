@@ -1514,7 +1514,8 @@ async fn keeps_an_older_answer(app: &Application, recorded: &'static str) {
     .await
     .unwrap();
     add_project(7, "Shop", NODE).await;
-    add_project(8, "Newsletter", NODE).await;
+    // It is on no node, so only the fleet has it.
+    add_project(8, "Newsletter", "none").await;
     let state = (*state(app).await).clone();
     let bus = crate::live_bus::LiveBus::serving(&state).await;
     let agent = bus.join(&state, NODE).await;
