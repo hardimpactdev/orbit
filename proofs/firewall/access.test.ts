@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { get } from "../lib/api";
+import { get, request } from "../lib/api";
 import { protect, withCleanup } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { reported, unchanged, type Reported } from "../lib/firewall";
@@ -192,11 +192,15 @@ systemd-run --quiet --unit=proof-listen-${denied} socat TCP4-LISTEN:${denied},re
           ],
           () => [policy(), preview().access.applied_revision],
         );
-        // A grant to the Node alone is not enough, as the refusal says, and gives no SSH there under strict access either. One to the Hub does.
+        // A grant to the Node alone is not enough, and gives no SSH there under strict access either. One to the node that the refusal names,
+        // which runs the Hub, does both.
+        const refused = JSON.parse(request(w, path, "PUT", { access: "strict" }, { as: consumer }).text).error;
+        const serving: string = refused.details.serving_node.name;
+        expect(serving).not.toBe(node);
         const admins = () => preview().admin;
         const admin = { node: consumer, address: w.ips[consumer] };
         expect(admins()).not.toContainEqual(admin);
-        ok("PUT", `/nodes/gateway/access/${consumer}`);
+        ok("PUT", `/nodes/${serving}/access/${consumer}`);
         expect(admins()).toContainEqual(admin);
         expect(admins().map((one: any) => one.node)).not.toContain(stranger);
         await unchanged(read);
