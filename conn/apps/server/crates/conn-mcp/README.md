@@ -144,6 +144,8 @@ Where they differ, because the engine does not do it yet:
 - `conn_thread_organize`: the own agent's settle mid-turn waits in the background for the run
   (`settleAfterRun`, 24 h, at most one wait per thread). It does not check upstream's "a watch
   started after the request keeps the thread active".
+  `bind_orbit_task` sets the target thread as the task's owner in the Hub and shows it in the
+  thread's `orbitTasks`, until the Hub's own delivery replaces it.
 - Delegation: `delegate_task` dispatches the engine's `delegated_task.request`, which makes the
   child (lineage `subagent`) and wakes the parent (`always`; `settled_only` for `mode: wait`,
   upgraded when the wait gives up). Task ids are `node:delegated-task:<commandId>`.

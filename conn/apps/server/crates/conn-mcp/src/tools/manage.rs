@@ -4,13 +4,14 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use conn_contract::from_json;
+use conn_engine::{OrbitCompletion, OrbitTaskSync};
 use serde_json::{Value, json};
 
 use super::{
     Args, Cx, SelectionRefused, ToolError, ToolResult, fail, has_active_run, str_arg, threads,
     u64_arg,
 };
-use crate::{FilingError, McpService, view};
+use crate::{FilingError, McpService, TaskOwner, TaskOwnerError, view};
 
 /// `readThread`: the target (`threadId`, else the caller's own thread) and its projection.
 async fn read_thread(cx: &Cx<'_>, args: &Args) -> Result<(String, Value), ToolError> {
@@ -47,7 +48,8 @@ fn required<'a>(args: &'a Args, name: &str) -> Result<&'a Value, ToolError> {
 /// `conn_thread_organize`: `writesThreads([threadId])`, then one engine command. A thread's own
 /// agent that settles its thread mid-turn gets `settlesWhenTurnEnds` and the thread settles
 /// after the run completes (`ThreadManagementService.settleThread`). `file_project` and
-/// `unfile_project` write the Hub's filing instead ([`file_thread`]) and answer `filing`.
+/// `unfile_project` write the Hub's filing instead ([`file_thread`]) and answer `filing`;
+/// `bind_orbit_task` writes a task's owner there ([`bind_task`]).
 pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
     let (id, projection) = read_thread(cx, args).await?;
@@ -59,6 +61,10 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
             let thread_id = projection["thread"]["id"].as_str().unwrap_or(id.as_str());
             return file_thread(cx, thread_id, action == "file_project", args).await;
         }
+        "bind_orbit_task" => {
+            let thread_id = projection["thread"]["id"].as_str().unwrap_or(id.as_str());
+            return bind_task(cx, thread_id, args).await;
+        }
         "settle" => {
             let by_own_agent = cx.caller_thread_id() == Some(id.as_str());
             if by_own_agent
@@ -66,7 +72,7 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 && let Some(run) = view::active_run(&projection)
             {
                 let run_id = run["id"].as_str().unwrap_or_default().to_owned();
-                settle_after_run(cx.service, id, run_id);
+                settle_after_run(cx.service, id, run_id, None);
                 return Ok(json!({"settlesWhenTurnEnds": true}));
             }
             json!({"type": "thread.settle", "commandId": command_id, "threadId": id})
@@ -181,6 +187,73 @@ async fn file_thread(cx: &Cx<'_>, thread_id: &str, filing: bool, args: &Args) ->
     Ok(json!({"filing": {"threadId": thread_id, "orbitProject": project}}))
 }
 
+/// A Hub task refusal in words an agent can act on.
+fn task_owner_failure(error: TaskOwnerError) -> ToolError {
+    let (code, text) = match error {
+        TaskOwnerError::Unavailable => (
+            "orchestration_error",
+            "The Orbit Hub did not answer, so the task's owner may be unchanged. Try again later.",
+        ),
+        TaskOwnerError::Invalid => (
+            "orchestration_error",
+            "The Orbit Hub answered with a task this version cannot read.",
+        ),
+        TaskOwnerError::Denied => (
+            "capability_denied",
+            "Orbit refused: this machine's Node needs access to the task's Orbit project.",
+        ),
+        TaskOwnerError::UnknownTask => (
+            "invalid_request",
+            "Orbit knows no such task. Pass the task's id from Orbit, not the number in its key.",
+        ),
+        TaskOwnerError::Ended => (
+            "invalid_request",
+            "The task has ended, so Orbit keeps its owner.",
+        ),
+        TaskOwnerError::OwnerBusy => (
+            "invalid_request",
+            "This thread already owns a running Orbit task, so it cannot take another running one. Finish or park that task first.",
+        ),
+        TaskOwnerError::Rejected => ("invalid_request", "Orbit refused the owner change."),
+    };
+    fail(code, text)
+}
+
+/// `bind_orbit_task`: makes this thread the owner of an Orbit task. The owner is always the
+/// target thread in this environment, as for a filing. The thread's `orbitTasks` shows the task
+/// at once, unless a delivery of the Hub already said more about it: then the next one does.
+async fn bind_task(cx: &Cx<'_>, thread_id: &str, args: &Args) -> ToolResult {
+    let task_id = required(args, "orbitTask")?["taskId"]
+        .as_i64()
+        .filter(|id| (1..=MAX_ORBIT_PROJECT_ID).contains(id))
+        .ok_or_else(|| fail("invalid_request", "Invalid Orbit task id."))?;
+    let config = cx.config();
+    let Some(hub) = config.thread_filings.as_ref() else {
+        return Err(fail(
+            "orchestration_error",
+            "Task owners live in Orbit, and this server does not reach Orbit.",
+        ));
+    };
+    let owner = TaskOwner {
+        environment_id: config.environment_id.clone(),
+        thread_id: thread_id.to_owned(),
+    };
+    let bound = hub
+        .set_task_owner(task_id, owner.clone())
+        .await
+        .map_err(task_owner_failure)?;
+    if bound.owner.as_ref() != Some(&owner) || bound.task.task_id != task_id {
+        return Err(task_owner_failure(TaskOwnerError::Invalid));
+    }
+    let task = json!(bound.task);
+    let sync = OrbitTaskSync::bound(bound.task);
+    if let Err(error) = config.engine.sync_orbit_task(thread_id, sync).await {
+        // The Hub holds the change; its next delivery brings the thread up to date.
+        eprintln!("mcp: orbit task {task_id} on {thread_id}: {error}");
+    }
+    Ok(json!({"taskOwner": {"threadId": thread_id, "orbitTask": task}}))
+}
+
 /// `SETTLE_AFTER_RUN_WAIT_MS`.
 const SETTLE_AFTER_RUN_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -191,20 +264,31 @@ fn is_terminal(run: &Value) -> bool {
     TERMINAL_RUN_STATUSES.contains(&run["status"].as_str().unwrap_or_default())
 }
 
-/// `settleAfterRun`, in the background. At most one waits per thread: a second request for
-/// the same thread while one waits adds nothing. Each waiting task holds one engine
-/// subscription, so their number is bounded by the threads with an active run.
-fn settle_after_run(service: &Arc<McpService>, thread_id: String, run_id: String) {
-    if !crate::lock(&service.settling).insert(thread_id.clone()) {
+/// `settleAfterRun`, in the background: for the thread's own agent, or for `completion`, whose
+/// settle the engine checks again. At most one of each waits per thread: a second request while
+/// it waits adds nothing, and a completion never stands in for the agent's explicit settle. Each
+/// waiting task holds one engine subscription, so their number is bounded by the threads with an
+/// active run and the completions they wait for.
+pub(crate) fn settle_after_run(
+    service: &Arc<McpService>,
+    thread_id: String,
+    run_id: String,
+    completion: Option<OrbitCompletion>,
+) {
+    let key = (thread_id, completion);
+    if !crate::lock(&service.settling).insert(key.clone()) {
         return;
     }
     let service = Arc::clone(service);
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + SETTLE_AFTER_RUN_WAIT;
-        if let Err(message) = settle_when_run_ends(&service, &thread_id, &run_id, deadline).await {
+        let (thread_id, completion) = &key;
+        if let Err(message) =
+            settle_when_run_ends(&service, thread_id, &run_id, completion.as_ref(), deadline).await
+        {
             eprintln!("mcp: settle after run {run_id}: {message}");
         }
-        crate::lock(&service.settling).remove(&thread_id);
+        crate::lock(&service.settling).remove(&key);
     });
 }
 
@@ -215,6 +299,7 @@ async fn settle_when_run_ends(
     service: &McpService,
     thread_id: &str,
     run_id: &str,
+    completion: Option<&OrbitCompletion>,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let engine = service.config.engine.as_ref();
@@ -240,7 +325,8 @@ async fn settle_when_run_ends(
             waiting_for_end = false;
         }
         if !waiting_for_end
-            && let Some(done) = try_settle(service, thread_id, run, &projection, sequence).await
+            && let Some(done) =
+                try_settle(service, thread_id, run, completion, &projection, sequence).await
             && done
         {
             return Ok(());
@@ -268,6 +354,7 @@ async fn try_settle(
     service: &McpService,
     thread_id: &str,
     run: &Value,
+    completion: Option<&OrbitCompletion>,
     projection: &Value,
     sequence: u64,
 ) -> Option<bool> {
@@ -324,6 +411,14 @@ async fn try_settle(
     let Some(latest) = view::latest_run(projection) else {
         return Some(true);
     };
+    if let Some(completion) = completion {
+        let latest = latest["id"].as_str();
+        let settled = service
+            .config
+            .engine
+            .settle_orbit_completion(completion, latest);
+        return Some(settled.await.is_ok());
+    }
     let command = json!({
         "type": "thread.settle",
         "commandId": format!("server:settle-after-run:{}:{sequence}", run["id"].as_str().unwrap_or_default()),
@@ -582,6 +677,7 @@ mod tests {
             json!({"settlesWhenTurnEnds": true}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": "acme"}}}),
             json!({"filing": {"threadId": "t", "orbitProject": null}}),
+            json!({"taskOwner": {"threadId": "t", "orbitTask": {"taskId": 7, "taskKey": "A-1"}}}),
         ] {
             assert!(
                 crate::tool_result_matches("conn_thread_organize", &good),
@@ -591,6 +687,8 @@ mod tests {
         for bad in [
             json!({}),
             json!({"filing": {"threadId": "t"}}),
+            json!({"taskOwner": {"threadId": "t"}}),
+            json!({"taskOwner": {"threadId": "t", "orbitTask": {"taskKey": "A-1"}}}),
             json!({"filing": {"orbitProject": null}}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 0, "slug": "a"}}}),
             json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": ""}}}),
@@ -740,6 +838,92 @@ mod tests {
             )
             .await;
         assert!(pinned["sequence"].as_u64().unwrap() > 0);
+    }
+
+    /// Binding names the target thread in this environment, whatever the caller, and the thread
+    /// shows the task at once. Any delivery of the Hub replaces what the bind wrote, and a bind
+    /// never brings back a task the Hub took away. There is no unbind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bind_orbit_task_names_the_target_thread_and_yields_to_the_hub() {
+        use conn_engine::{OrbitTaskChange, OrbitTaskSync};
+        let f = fixture("organize-task-owner");
+        let mut swamp = Client::open(&f.service, client(true)).await;
+        let thread = launch_as_swamp(&mut swamp, "Owner", "hang", "full-access", "default").await;
+        let task = crate::OwnedTask {
+            owner: None,
+            task: conn_contract::from_json(json!({
+                "taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Menu",
+                "stage": "todo", "needsAttention": false, "updatedAt": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap(),
+        };
+        f.filings.state.lock().unwrap().tasks = [(41, task.clone())].into();
+        let args = |action: &str, id: i64| json!({"threadId": thread, "action": action, "orbitTask": {"taskId": id}});
+
+        let bound = swamp
+            .ok("conn_thread_organize", args("bind_orbit_task", 41))
+            .await;
+        assert_eq!(bound["taskOwner"]["orbitTask"]["taskKey"], "ACME-3");
+        let owner = f.filings.state.lock().unwrap().tasks[&41].owner.clone();
+        assert_eq!(
+            owner,
+            Some(crate::TaskOwner {
+                environment_id: "env-test".into(),
+                thread_id: thread.clone(),
+            })
+        );
+        assert_eq!(
+            thread_field(&f, &thread, "orbitTasks").await[0]["taskId"],
+            41
+        );
+        let read = swamp
+            .ok("conn_thread_read", json!({"threadId": thread}))
+            .await;
+        assert_eq!(read["thread"]["orbitTasks"][0]["taskKey"], "ACME-3");
+
+        // The Hub's first delivery wins, though its task is older than the bind's answer.
+        let deliver = async |sequence: u64, change: OrbitTaskChange| {
+            let sync = OrbitTaskSync {
+                task_id: 41,
+                sequence,
+                updated_at: "2025-12-31T00:00:00Z".into(),
+                change,
+                completes: None,
+            };
+            let engine = &f.service.config.engine;
+            engine.sync_orbit_task(&thread, sync).await.unwrap();
+        };
+        let mut reviewing = task.task.clone();
+        reviewing.stage = "reviewing".into();
+        deliver(1, OrbitTaskChange::Upsert(Box::new(reviewing))).await;
+        assert_eq!(
+            thread_field(&f, &thread, "orbitTasks").await[0]["stage"],
+            "reviewing"
+        );
+        deliver(2, OrbitTaskChange::Unbound).await;
+        assert!(thread_field(&f, &thread, "orbitTasks").await.is_null());
+        swamp
+            .ok("conn_thread_organize", args("bind_orbit_task", 41))
+            .await;
+        assert!(thread_field(&f, &thread, "orbitTasks").await.is_null());
+
+        for (failure, expected) in [
+            (crate::TaskOwnerError::Denied, "capability_denied"),
+            (crate::TaskOwnerError::Unavailable, "orchestration_error"),
+            (crate::TaskOwnerError::OwnerBusy, "invalid_request"),
+        ] {
+            f.filings.state.lock().unwrap().owner_failure = Some(failure);
+            let (code, _) = swamp
+                .failure("conn_thread_organize", args("bind_orbit_task", 41))
+                .await;
+            assert_eq!(code, expected);
+        }
+        let (code, _) = swamp
+            .failure("conn_thread_organize", args("bind_orbit_task", 0))
+            .await;
+        assert_eq!(code, "invalid_request");
+        let catalog = include_str!("../catalog.jsonl");
+        assert!(!catalog.contains("unbind_orbit_task"));
     }
 
     /// A server that does not reach Orbit refuses a filing and never writes it locally.

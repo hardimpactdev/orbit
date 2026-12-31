@@ -110,6 +110,23 @@ pub fn millis_from_iso(text: &str) -> Option<i64> {
     minutes.checked_mul(60_000)?.checked_add(s * 1000 + ms)
 }
 
+/// An RFC 3339 time as UTC text with nine fraction digits, so two of them compare as the times
+/// they name, to the nanosecond. `None` for a finer fraction, a signed or out-of-range year, and
+/// what [`millis_from_iso`] refuses.
+pub fn utc_nanos_from_iso(text: &str) -> Option<String> {
+    if !text.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let millis = millis_from_iso(text)?;
+    let fraction = text.get(19..)?.strip_prefix('.').map_or("", |rest| {
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        end.and_then(|end| rest.get(..end)).unwrap_or(rest)
+    });
+    let second = iso_from_millis(millis.div_euclid(1000) * 1000);
+    let second = second.strip_suffix(".000Z")?;
+    (fraction.len() <= 9 && second.len() == 19).then(|| format!("{second}.{fraction:0<9}Z"))
+}
+
 fn days_in_month(y: i64, m: i64) -> i64 {
     match m {
         2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
@@ -171,7 +188,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mark, iso_from_millis, iso_from_ms, millis_from_iso, now_iso, now_ms};
+    use super::{
+        Mark, iso_from_millis, iso_from_ms, millis_from_iso, now_iso, now_ms, utc_nanos_from_iso,
+    };
     use std::time::Duration;
 
     /// A jump of the wall clock with the monotonic clock still (a frozen container), a
@@ -196,6 +215,39 @@ mod tests {
             mono: start.mono + Duration::from_secs(5),
         };
         assert_eq!(start.elapsed_to(&stepped_back), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn nanoseconds_survive_and_sort_as_text() {
+        for (text, expected) in [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000000000Z"),
+            ("2026-01-01T00:00:00.1Z", "2026-01-01T00:00:00.100000000Z"),
+            (
+                "2026-01-01T01:30:00.123456789+01:30",
+                "2026-01-01T00:00:00.123456789Z",
+            ),
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31T23:59:59.999999999Z",
+            ),
+        ] {
+            assert_eq!(utc_nanos_from_iso(text).as_deref(), Some(expected));
+        }
+        for text in [
+            "",
+            "yesterday",
+            "2026-01-01",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00:00:00",
+            "2026-02-30T00:00:00Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.1234567890Z",
+            "2026-01-01T00:00:00Zx",
+            "+002026-01-01T00:00:00Z",
+            "9999-12-31T23:59:59-01:00",
+        ] {
+            assert_eq!(utc_nanos_from_iso(text), None, "{text}");
+        }
     }
 
     #[test]

@@ -314,6 +314,9 @@ fn thread_detail_with(
     if let Some(project) = filings.and_then(|index| index.project(id)) {
         detail["orbitProject"] = project.clone();
     }
+    if let Some(tasks) = thread.get("orbitTasks").filter(|tasks| tasks.is_array()) {
+        detail["orbitTasks"] = tasks.clone();
+    }
     if let Some(run) = summary.active {
         detail["executedModel"] = executed_model_from_turns(summary.turns, run);
     }

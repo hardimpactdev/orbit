@@ -27,7 +27,7 @@ The engine applies `readOnly` and `never` after resolving the provider. Claude u
 - Answers hold IDs, counts, times, model and provider names, error classes and codes, branch
   names, paths and commit subjects. They never hold message text, thread titles, error
   messages or credentials, except as the next two points say. The server logs no token.
-- **Config and provider refresh** (section 7) answer what `server.getConfig` and
+- **Config and provider refresh** (section 8) answer what `server.getConfig` and
   `server.refreshProviders` answer the same scope: settings redacted for clients, and provider
   status messages. Any session subject may call them.
 - **Observer session only:** the task history export (section 4) holds the text of user
@@ -357,7 +357,56 @@ so the Orbit Agent can retry after a timeout or restart.
 | 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
 | 502 | `{"reason":"hub_unavailable"}` | The Conn Server could not read from Hub. |
 
-## 6. Rollout message
+## 6. Task delivery
+
+The Orbit Agent sends `POST /api/orbit/tasks/deliver` with the same session and scope for each event of a task that a
+Conn thread owns. `eventKey` names the event. `sequence` is the Hub's own rising delivery number, from 1. A retry sends
+both again. Optional fields can be left out or null.
+
+```json
+{"environmentId":"env-1","threadId":"t1","eventKey":"gate:9","sequence":812,"eventKind":"gate_reached","wake":true,
+ "task":{"taskId":41,"taskKey":"ACME-3","projectSlug":"acme","title":"Fix the menu","mode":"manual",
+  "status":"reviewing","stage":"reviewing","gate":"review_finished","queuePosition":null,"chainIndex":1,
+  "chainTotal":2,"chainComplete":false,"needsAttention":false,"attentionReason":null,
+  "taskInstanceEnvironmentId":"env-2","taskInstanceProjectId":"project:697001a97dde0d09",
+  "branch":"menu","commit":"abc123","pullRequest":{"number":7,"url":"https://github.com/acme/app/pull/7","head":"abc123"},
+  "nextTaskKey":"ACME-4","summary":"The review approved the change.","updatedAt":"2026-01-01T00:00:00Z"}}
+```
+
+- The engine keeps one record per thread and task, also after `owner_unbound`, `merged` or `cancelled` removed the
+  task. A delivery changes it only when `sequence`, then `updatedAt` to the nanosecond, then being `merged` or
+  `cancelled` is higher, so a late retry never brings a task back.
+- An older delivery is dropped when it or the newer record removed the task. The writes that link the pull request and
+  admit the wake check this again, so a removal that lands in between stops them too. An older state of a task the
+  thread still owns changes no record but still wakes the thread once.
+- `bind_orbit_task` writes the record with `sequence` 0. Any delivery replaces it, and it changes no record that a
+  delivery wrote: the thread then shows the task again with the Hub's next delivery.
+- `orbitTasks` shows the 100 owned tasks that changed last. Every decision reads all the records.
+- The pull request is linked to the thread once. The engine records that per thread and pull request for as long as the
+  thread exists, so a link the user removed stays removed. An unreadable URL is logged and ignored.
+- With `wake`, one user message waits behind the active turn. Its id is `orbit-task-wake:` and a SHA-256 of the thread,
+  task and `eventKey`. The write that admits it records the thread, `eventKey` and run for as long as the thread exists,
+  so an event posts once per thread, also after the command's receipt expired. Two events for one thread, also of
+  different tasks, therefore need different keys. The message leaves out `branch` and `taskId`: Orbit's
+  branch names hold the numeric task id.
+- `merged` with `chainComplete` settles a thread that owns no other task, once the turn of its wake completes. Without
+  `wake` it waits for the last turn still open at the event, or settles an idle thread at once. The event's first
+  delivery records that choice and its end, so a repeat never settles later work.
+- Automatic settlement, here and in the sweep, never settles a thread that is pinned, opted out, or owns an Orbit task.
+  The write that settles checks this. An explicit settle is not limited.
+
+| HTTP status | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"posted":true,"synced":true}` | The engine accepted the message. |
+| 200 | `{"posted":false,"synced":true}` | No wake was asked for, or the engine already accepted it. |
+| 200 | `{"posted":false,"synced":false}` | A newer delivery is recorded and one of the two removed the task, so this one was dropped. |
+| 400 | `{"reason":"invalid_event"}` | `eventKey` or `eventKind` is empty or longer than 200 bytes, `sequence` is 0 or above 2^63-1, or `updatedAt` is not RFC 3339 with at most nine fraction digits. |
+| 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. Do not retry. |
+| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
+| 409 | `{"reason":"thread_archived"}` | The task was synced, but an archived thread takes no new wake. |
+| 500 | `task_delivery_failed` | The store failed. Retry. |
+
+## 7. Rollout message
 
 Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Orbit Agent sends
 `POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
@@ -384,7 +433,7 @@ profile, sends nothing either.
 | 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
 | 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |
 
-## 7. Config and provider refresh
+## 8. Config and provider refresh
 
 Two RPC methods over HTTP, for a process that holds no socket. Both need a bearer session with
 `orchestration:read`, from any subject.

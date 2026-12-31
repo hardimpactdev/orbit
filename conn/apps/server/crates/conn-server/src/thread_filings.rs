@@ -5,6 +5,8 @@
 //! - `PUT .../thread-filings/{thread}` with `{"project_id": n}` files or moves a thread;
 //! - `DELETE .../thread-filings/{thread}` unfiles it.
 //!
+//! It also sets the thread that owns an Orbit task (`PATCH /api/v1/tasks/{task}`).
+//!
 //! Requests go through [`crate::orbit_link::send_json`]: `laravel::http::client::Client`,
 //! trusting the OS/Orbit CA store natively, with a bounded response body. Orbit knows this
 //! machine by its WireGuard address, so a request carries no credential. The Hub address
@@ -23,8 +25,11 @@ use std::{
     time::Duration,
 };
 
+use conn_contract::ThreadOrbitTask;
 use conn_engine::BoxFuture;
-use conn_mcp::{FilingError, OrbitProject, ThreadFiling, ThreadFilings};
+use conn_mcp::{
+    FilingError, OrbitProject, OwnedTask, TaskOwner, TaskOwnerError, ThreadFiling, ThreadFilings,
+};
 use conn_support::ids::encode_component as encode;
 use serde_json::{Value, json};
 
@@ -159,6 +164,63 @@ impl HubFilings {
             None => Err(FilingError::Invalid),
         }
     }
+
+    /// One change of a task.
+    async fn change_task(&self, task_id: i64, body: Value) -> Result<OwnedTask, TaskOwnerError> {
+        if !self.serving().await {
+            return Err(TaskOwnerError::Unavailable);
+        }
+        let url = format!("{}/api/v1/tasks/{task_id}", self.base);
+        let (status, text) = (self.send)(Method::PATCH, url, Some(body.to_string()), WRITE_TIMEOUT)
+            .await
+            .map_err(|_| TaskOwnerError::Unavailable)?;
+        let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match status {
+            200..300 => owned_task(&answer["data"]).ok_or(TaskOwnerError::Invalid),
+            401 | 403 => Err(TaskOwnerError::Denied),
+            404 => Err(TaskOwnerError::UnknownTask),
+            409 => Err(match answer["error"]["code"].as_str() {
+                Some("tasks.owner_locked") => TaskOwnerError::Ended,
+                Some("tasks.owner_busy") => TaskOwnerError::OwnerBusy,
+                _ => TaskOwnerError::Rejected,
+            }),
+            400 | 422 => Err(TaskOwnerError::Rejected),
+            _ => Err(TaskOwnerError::Unavailable),
+        }
+    }
+}
+
+/// The Hub's `Task` as its owner's `orbitTasks` shows it, until the Hub's next delivery. The
+/// Hub's task has no queue or chain position.
+fn owned_task(row: &Value) -> Option<OwnedTask> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let project = &row["project"];
+    let owner = &row["owner"];
+    Some(OwnedTask {
+        owner: match owner {
+            Value::Null => None,
+            owner => Some(TaskOwner {
+                environment_id: text(&owner["environment_id"])?,
+                thread_id: text(&owner["thread_id"])?,
+            }),
+        },
+        task: ThreadOrbitTask {
+            task_id: row["id"].as_i64()?,
+            task_key: format!("{}-{}", project["code"].as_str()?, row["number"].as_i64()?),
+            project_slug: text(&project["slug"])?,
+            title: text(&row["title"])?,
+            stage: text(&row["status"])?,
+            gate: text(&row["manual_gate"]),
+            queue_position: None,
+            chain_index: None,
+            chain_total: None,
+            needs_attention: row["needs_attention"].as_bool()?,
+            attention_reason: text(&row["attention"]["reason"]),
+            pull_request_number: row["pull_request"]["number"].as_i64(),
+            pull_request_url: text(&row["pull_request"]["url"]),
+            updated_at: text(&row["updated_at"])?,
+        },
+    })
 }
 
 /// A `ConnThreadFiling` row, or `None` when it is not one.
@@ -228,6 +290,15 @@ impl ThreadFilings for HubFilings {
             let data = self.call(Method::DELETE, url, None, WRITE_TIMEOUT).await?;
             data["removed"].as_bool().ok_or(FilingError::Invalid)
         })
+    }
+
+    fn set_task_owner(
+        &self,
+        task_id: i64,
+        owner: TaskOwner,
+    ) -> BoxFuture<'_, Result<OwnedTask, TaskOwnerError>> {
+        let owner = json!({"environment_id": owner.environment_id, "thread_id": owner.thread_id});
+        Box::pin(self.change_task(task_id, json!({ "owner": owner })))
     }
 }
 
@@ -348,6 +419,71 @@ mod tests {
             odd.delete("e".into(), "t".into()).await,
             Err(FilingError::Invalid)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_task_owner_change_patches_the_task_and_reads_its_answer() {
+        let (hub, sent) = hub(
+            |_, _| {
+                let owner = json!({"environment_id": "env 1", "thread_id": "t1"});
+                Ok((
+                    200,
+                    json!({"data": {
+                        "id": 41, "number": 3, "title": "Menu", "status": "reviewing", "owner": owner,
+                        "project": {"id": 7, "slug": "acme", "name": "Acme", "code": "ACME"},
+                        "manual_gate": "review_finished", "needs_attention": true,
+                        "attention": {"reason": "check_failed", "message": null, "since": "x"},
+                        "pull_request": {"number": 9, "url": "https://github.com/acme/app/pull/9"},
+                        "updated_at": "2026-01-01T00:00:00Z",
+                    }}),
+                ))
+            },
+            None,
+        );
+        let owner = TaskOwner {
+            environment_id: "env 1".into(),
+            thread_id: "t1".into(),
+        };
+        let bound = hub.set_task_owner(41, owner.clone()).await.unwrap();
+        assert_eq!(bound.owner, Some(owner));
+        assert_eq!(
+            json!(bound.task),
+            json!({"taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Menu",
+                   "stage": "reviewing", "gate": "review_finished", "needsAttention": true,
+                   "attentionReason": "check_failed", "pullRequestNumber": 9,
+                   "pullRequestUrl": "https://github.com/acme/app/pull/9",
+                   "updatedAt": "2026-01-01T00:00:00Z"})
+        );
+        let url = "https://hub.orbit/api/v1/tasks/41";
+        let bind = r#"{"owner":{"environment_id":"env 1","thread_id":"t1"}}"#;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [("PATCH".into(), url.into(), Some(bind.into()))]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_owner_refusals_are_typed() {
+        for (status, code, expected) in [
+            (403, "node_access.required", TaskOwnerError::Denied),
+            (404, "not_found", TaskOwnerError::UnknownTask),
+            (409, "tasks.owner_locked", TaskOwnerError::Ended),
+            (409, "tasks.owner_busy", TaskOwnerError::OwnerBusy),
+            (409, "extension.busy", TaskOwnerError::Rejected),
+            (422, "validation_failed", TaskOwnerError::Rejected),
+            (503, "x", TaskOwnerError::Unavailable),
+            (200, "x", TaskOwnerError::Invalid),
+        ] {
+            let (hub, _) = hub(
+                move |_, _| Ok((status, json!({"error": {"code": code}}))),
+                None,
+            );
+            let owner = TaskOwner {
+                environment_id: "env 1".into(),
+                thread_id: "t1".into(),
+            };
+            assert_eq!(hub.set_task_owner(1, owner).await, Err(expected));
+        }
     }
 
     /// Outside Orbit nothing is sent: a server that Orbit has not registered fails at once.

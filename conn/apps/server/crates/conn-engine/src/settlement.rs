@@ -1,7 +1,7 @@
 //! `getSettlementCandidates` (`ProjectionStore.ts:8594`): the threads automatic settlement may
 //! consider, each as its shell row with the fields the decision reads. A thread is left out when
 //! it is archived, settled or unsettled by hand, pinned, opted out, running, waiting on a request
-//! or an unanswered link card, or a delegate whose parent still lives unsettled. The server's own
+//! or an unanswered link card, the owner of an Orbit task, or a delegate whose parent still lives unsettled. The server's own
 //! idle compactions do not count as activity.
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -83,6 +83,9 @@ fn candidate(
         && null("pinnedAt")
         && null("autoSettleDisabledAt"))
     {
+        return Ok(None);
+    }
+    if crate::orbit_tasks::owns_tasks(conn, id)? {
         return Ok(None);
     }
     // A delegate settles with its parent, once the parent is gone, archived or settled.

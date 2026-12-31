@@ -1959,6 +1959,35 @@ pub struct OrbitProjectRef {
     pub slug: String,
 }
 
+/// An Orbit task the thread owns, as the thread's `orbitTasks` shows it. The Hub is its source:
+/// deliveries and owner changes replace the whole entry, keyed by `taskId`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrbitTask {
+    pub task_id: i64,
+    /// The short ID people use, such as `ORB-12`.
+    pub task_key: String,
+    pub project_slug: String,
+    pub title: String,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_total: Option<i64>,
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_url: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrchestrationGetWorkflowScriptErrorReason {
     #[serde(rename = "invalid-path")]
@@ -2395,6 +2424,9 @@ pub struct OrchestrationV2AppThread {
         with = "crate::support::double_option"
     )]
     pub orbit_project: Option<Option<OrbitProjectRef>>,
+    /// The Orbit tasks this thread owns. Missing when it owns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_tasks: Option<Vec<ThreadOrbitTask>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2884,6 +2916,9 @@ pub struct OrchestrationV2ThreadShell {
         with = "crate::support::double_option"
     )]
     pub orbit_project: Option<Option<OrbitProjectRef>>,
+    /// The Orbit tasks this thread owns. Missing when it owns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_tasks: Option<Vec<ThreadOrbitTask>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

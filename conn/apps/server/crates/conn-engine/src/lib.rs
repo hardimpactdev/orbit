@@ -60,6 +60,7 @@ mod link_requests;
 mod live_preview;
 mod maintenance;
 mod membership;
+mod orbit_tasks;
 mod outbox;
 mod outline;
 mod output;
@@ -107,6 +108,10 @@ pub use families::{delegated_task_result, held_runs_hold_task, monitor_runs, tas
 pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_query, match_fields};
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
+};
+pub use orbit_tasks::{
+    OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange, OrbitTaskSync,
+    OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id, scoped_id,
 };
 pub use restart::RestartPolicy;
 pub use retention::{
@@ -1005,6 +1010,68 @@ pub trait Engine: Send + Sync {
     fn sync_pull_request_watch(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Err(
             "Pull request watches are not supported.".into(),
+        )))
+    }
+
+    /// Applies one change to the Orbit tasks a thread owns, and answers how the thread stands to
+    /// it. `None` means no live thread. Not a client command: the Hub is the source.
+    fn sync_orbit_task(
+        &self,
+        _thread_id: &str,
+        _sync: OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<Option<OrbitTasksSynced>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Links an Orbit task's pull request to the thread, once ever per thread and pull request: a
+    /// link the user removed stays removed. `false`: `sync`, the delivery that names it, is
+    /// superseded, which the write that links checks.
+    fn link_orbit_pull_request(
+        &self,
+        _thread_id: &str,
+        _key: &conn_source_control_core::registry::thread_keys::ThreadPullRequestKey,
+        _url: &str,
+        _sync: &OrbitTaskSync,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Dispatches the message event `event_key` of delivery `sync` wakes its thread with. The
+    /// write that admits it also records the event, once ever per thread, and refuses it when
+    /// the delivery is superseded or the thread archived.
+    fn post_orbit_wake(
+        &self,
+        _command: Command,
+        _sync: &OrbitTaskSync,
+        _event_key: &str,
+    ) -> BoxFuture<'_, Result<OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
+        unsupported("Orbit task wakes")
+    }
+
+    /// What a finished task chain waits for before it settles its thread. `None`: nothing more.
+    fn orbit_settle_target(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// Settles the thread of a finished task chain, unless it may not settle by itself any more:
+    /// the completion then ends without a settle. An error leaves the completion waiting, as when
+    /// a run after `latest_run_id` started.
+    fn settle_orbit_completion(
+        &self,
+        _completion: &OrbitCompletion,
+        _latest_run_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
         )))
     }
 

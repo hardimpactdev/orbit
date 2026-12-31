@@ -376,6 +376,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             return Ok(vec![]);
         }
     }
+    let orbit_wake = crate::orbit_tasks::wake_event(&command);
     let mut c: MessageDispatch = decode(command)?;
     // `Orchestrator.ts:7283` and `:7300`: only the server queues a notice or a delegated result.
     let agent = c.created_by == "agent";
@@ -387,13 +388,14 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if c.delegated_completion.is_some() && !(agent && c.creation_source == "server") {
         return reject("Delegated completion delivery must be a server-created queued message.");
     }
-    // `sendToThread`'s archive guard for a schedule's, an agent's, or a declined steer's send,
-    // checked again in the write that admits the message: an archive that landed after the
+    // `sendToThread`'s archive guard for a schedule's, an agent's, a declined steer's or an Orbit
+    // task's send, checked again in the write that admits the message: an archive that landed after the
     // caller read the thread still keeps it out. Upstream checks only before dispatch; this closes
     // that window.
     if (c.scheduled_task_id.is_some()
         || (c.created_by == "agent" && c.creation_source == "mcp")
-        || c.steer_follow_up_of_run_id.is_some())
+        || c.steer_follow_up_of_run_id.is_some()
+        || orbit_wake.is_some())
         && let Some(refusal) = crate::send_refusal(&thread)
     {
         return Err(CommandError::ThreadArchived(refusal));
@@ -772,6 +774,9 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         )?;
     }
     tx.append(draft("run.created", run))?;
+    if let Some(event_key) = &orbit_wake {
+        crate::orbit_tasks::bind_wake(tx.sql(), &c.thread_id, event_key, &c.command_id, &run_id)?;
+    }
     tx.append(draft(
         "node.updated",
         json!({
