@@ -74,6 +74,9 @@ pub const SWITCH_WINDOW: Duration = Duration::minutes(30);
 /// The step id every order of the handoff names.
 const STEP_ID: &str = "nats-relocate";
 
+/// The handoff's window ended before the source was fenced.
+const EXPIRED: &str = "broker.handoff_expired";
+
 /// The longest wait for a managed source's fence answer, past the Orbit Agent's own 90-second exit budget.
 const FENCE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -321,6 +324,23 @@ async fn deadline() -> Result<DateTime<Utc>, JobError> {
         .map_err(|_| JobError::from("invalid recorded handoff deadline"))
 }
 
+/// Checks that the staged handoff is still authorized. The destination starts its broker for the first time only before the deadline, and
+/// a wait for a switch to strict access has no end of its own: whoever stops the source's broker after both would leave the fleet without
+/// any. A relocation that continues another one has no window: the source refuses the fence of a stage that is not its own.
+///
+/// # Errors
+///
+/// [`EXPIRED`] from the deadline on.
+async fn still_authorized() -> Result<(), JobError> {
+    if load_step(WINDOW).await?.is_some() && Utc::now() >= deadline().await? {
+        return Err(JobError::coded(
+            EXPIRED,
+            "the broker handoff's window ended with no fence of the source on record; nothing is fenced for it any more",
+        ));
+    }
+    Ok(())
+}
+
 async fn transfer(m: &Movement) -> JobResult {
     let plan = Plan::of(m)?;
     let url = plan
@@ -423,6 +443,8 @@ async fn transfer(m: &Movement) -> JobResult {
         Ok(json!({"switched": switched}))
     })
     .await?;
+    // The role does not move for a handoff that cannot end.
+    still_authorized().await?;
     Ok(json!({"broker_url": url, "deadline": deadline, "agents": plan.agents}))
 }
 
@@ -471,6 +493,7 @@ async fn retire(m: &Movement) -> JobResult {
         // The broker serves until the fence, so whoever goes on without an admission waits for a switch here at the latest.
         if load_step(FENCED).await?.is_none() {
             m.take_turn().await?;
+            still_authorized().await?;
         }
         // This Hub still dials the old broker, which is not fenced yet (or a fence it refused).
         once(FENCED, fence(m)).await?;

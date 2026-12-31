@@ -1118,6 +1118,26 @@ async fn a_continued_relocation_of_the_broker_waits_for_a_switch_before_the_fenc
 /// A relocation from `src` to `dst` as a Hub of an earlier release left it: it recorded how far it got, and no admission to either node.
 /// With `cut_over` the role has moved, and the source is yet to be fenced.
 async fn left_by_an_earlier_hub(cut_over: bool) -> db::Operation {
+    let left = if cut_over {
+        Left::CutOver
+    } else {
+        Left::Installed
+    };
+    left_with(left, super::SWITCH_WINDOW).await
+}
+
+/// How far the earlier Hub got.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Left {
+    Installed,
+    /// The fleet was told to switch.
+    Executed,
+    CutOver,
+    Fenced,
+}
+
+/// [`left_by_an_earlier_hub`] after `left`, with a handoff that stays authorized for `window` from now.
+async fn left_with(left: Left, window: chrono::Duration) -> db::Operation {
     let input = json!({
         "role": "nats", "from": "src", "local_source": false,
         "source_address": "10.6.0.10", "destination_address": DESTINATION,
@@ -1125,30 +1145,33 @@ async fn left_by_an_earlier_hub(cut_over: bool) -> db::Operation {
     });
     let kind = orbit_hub_core::operations::kinds::ROLE_RELOCATE;
     let op = crate::operations::record("dst", kind, input).await.unwrap();
-    let deadline = json!({"deadline": Utc::now() + super::SWITCH_WINDOW});
+    let deadline = json!({"deadline": Utc::now() + window});
     let (none, target) = (json!({}), json!({"changed": true, "running": false}));
     let mut steps = vec![
         ("target.preparing", none.clone()),
         ("broker.installed", target),
     ];
-    if cut_over {
+    if left >= Left::Executed {
         steps.extend([
             ("broker.window", deadline),
             ("broker.source_staged", json!({"certificate_sha256": CERT})),
             ("broker.destination_staged", none.clone()),
             ("broker.switch_prepared", none.clone()),
             ("broker.switch_executed", none),
-            (
-                "cutover",
-                json!({"role": "nats", "from": "src", "to": "dst"}),
-            ),
         ]);
+    }
+    if left >= Left::CutOver {
+        let moved = json!({"role": "nats", "from": "src", "to": "dst"});
+        steps.push(("cutover", moved));
         db::delete_role("src", "nats").await.unwrap();
         db::set_role("dst", "nats", "active", Utc::now())
             .await
             .unwrap();
         let broker = bdb::BrokerSettings::new(bdb::BrokerOwner::External, URL, URL).unwrap();
         bdb::begin_handoff(op.id, &broker).await.unwrap();
+    }
+    if left == Left::Fenced {
+        steps.push(("broker.fenced", json!({"answered": false})));
     }
     for (step, result) in steps {
         db::put_operation_step(op.id, step, &result, Utc::now())
@@ -1271,4 +1294,84 @@ async fn an_earlier_relocation_keeps_its_turn_from_the_staging_on(app: Applicati
 #[laravel::test(app = with_agent::<OK>)]
 async fn an_earlier_relocation_keeps_its_turn_from_the_fence_on(app: Application) {
     an_earlier_relocation_keeps_its_turn(app, action::BROKER_SOURCE_FENCE, true).await;
+}
+
+/// The switch lets everything through, and is over only after the handoff's deadline: no destination may start its broker by then, however
+/// valid the stage was when this Hub went on. The source is not fenced, the passive broker is not promoted, and the fleet keeps the one that
+/// serves.
+async fn a_handoff_that_expired_during_the_wait_fences_nothing(app: Application, left: Left) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let host = FakeHost::managed();
+    set_test_host(&s, host.clone());
+    fleet(&agent, false).await;
+    switchable(&s, "dst").await;
+    let window = chrono::Duration::seconds(2);
+    let ends = Utc::now() + window;
+    let op = left_with(left, window).await;
+    let switch = fake::queue_strict(&s, "dst").await;
+    crate::operations::resume(&s).await.unwrap();
+    fake::until_waiting(1).await;
+    assert!(Utc::now() < ends, "it was valid when the wait began");
+    while Utc::now() <= ends + chrono::Duration::milliseconds(200) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], super::EXPIRED, "{done}");
+
+    assert_eq!(count(&agent, action::BROKER_SOURCE_FENCE), 0);
+    assert_eq!(count(&agent, action::BROKER_RETIRE), 0);
+    let asked = [&host.waits, &host.restarts].map(|asked| asked.load(Ordering::SeqCst));
+    assert_eq!(asked, [0, 0], "nobody turns to the passive broker");
+    assert!(
+        bdb::get().await.unwrap().is_none(),
+        "the stored broker stays"
+    );
+    let holder = if left == Left::CutOver { "dst" } else { "src" };
+    assert_eq!(
+        nats_holders().await,
+        [(holder.to_owned(), "active".to_owned())]
+    );
+    // The source stays on record as the broker that the fleet dials.
+    let former = bdb::handoff_source().await.unwrap();
+    assert_eq!(former, (left == Left::CutOver).then(|| "src".to_owned()));
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn a_handoff_that_expired_during_the_wait_does_not_fence_the_source(app: Application) {
+    a_handoff_that_expired_during_the_wait_fences_nothing(app, Left::CutOver).await;
+}
+
+/// Before the cutover the whole relocation goes back.
+#[laravel::test(app = with_agent::<OK>)]
+async fn a_handoff_that_expired_during_the_wait_does_not_move_the_role(app: Application) {
+    a_handoff_that_expired_during_the_wait_fences_nothing(app, Left::Executed).await;
+}
+
+/// The source was fenced already when its Hub stopped, so only the destination can serve. The next one waits for no switch and looks at no
+/// deadline before it turns to that.
+#[laravel::test(app = with_agent::<OK>)]
+async fn a_relocation_past_its_fence_goes_on_after_the_deadline(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let host = FakeHost::managed();
+    set_test_host(&s, host.clone());
+    fleet(&agent, false).await;
+    switchable(&s, "dst").await;
+    left_with(Left::Fenced, chrono::Duration::seconds(-60)).await;
+    let _switch = fake::queue_strict(&s, "dst").await;
+    crate::operations::resume(&s).await.unwrap();
+    for _ in 0..500 {
+        if host.restarts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let asked = [&host.waits, &host.restarts].map(|asked| asked.load(Ordering::SeqCst));
+    assert_eq!(asked, [1, 1]);
+    assert_eq!(count(&agent, action::BROKER_SOURCE_FENCE), 0, "not again");
+    let stored = bdb::get().await.unwrap().expect("the new broker");
+    assert_eq!(stored.hub_url(), URL);
 }
