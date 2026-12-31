@@ -283,6 +283,20 @@ impl Tx<'_> {
             .map_err(err)
     }
 
+    /// A replay that went back on hold did not start a turn. A succeeded start
+    /// would count as acceptance if a later release were interrupted by shutdown.
+    pub(crate) fn cancel_replay_start(&self, run_id: &str) -> StoreResult<()> {
+        self.sql()
+            .execute(
+                "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?2, updated_at = ?2
+             WHERE effect_type = 'provider-turn.start' AND status = 'running'
+               AND json_extract(payload, '$.runId') = ?1",
+                params![run_id, self.now()],
+            )
+            .map(drop)
+            .map_err(err)
+    }
+
     /// Whether a turn start, a rollback or a close of the thread's session is still to run.
     pub(crate) fn session_effect_pending(&self, thread_id: &str) -> StoreResult<bool> {
         self.sql()

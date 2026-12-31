@@ -302,7 +302,7 @@ impl CodexSession {
     async fn start_turn_inner(&self, input: TurnInput) -> ProviderResult<()> {
         let inner = &self.inner;
         if inner.lock().closed {
-            return Err(ProviderError::SessionStopped);
+            return Err(ProviderError::TurnNotSent);
         }
         if let Some(turn) = input.message.voice_turn().map(str::to_owned) {
             return self.take_voice_turn(turn, input).await;
@@ -349,8 +349,9 @@ impl CodexSession {
                 run_id,
                 inner.loaded_thread(Some(&input.runtime_policy), &model),
             )
-            .await?;
-        inner.check_open()?;
+            .await
+            .map_err(ProviderError::before_prompt)?;
+        inner.check_open().map_err(ProviderError::before_prompt)?;
         // What was said in the last call is in the thread's context only once Codex closed it.
         let over = inner
             .unless_abandoned(run_id, async {
@@ -361,7 +362,7 @@ impl CodexSession {
                 Ok(over)
             })
             .await?;
-        inner.check_open()?;
+        inner.check_open().map_err(ProviderError::before_prompt)?;
         if inner.server.read_realtime(|lines| lines.busy(&native)) {
             return Err(failed("start_turn", "a voice call is active on the thread"));
         }
@@ -409,7 +410,10 @@ impl CodexSession {
             inner.lock().restart_loads.remove(&native);
             return self.run_goal_command(&native, &input, command).await;
         }
-        let continues_restart_goal = inner.continues_restart_load(&input, &native).await?;
+        let continues_restart_goal = inner
+            .continues_restart_load(&input, &native)
+            .await
+            .map_err(ProviderError::before_prompt)?;
         // A restart continuation starts the native turn without input: Codex resumes on
         // its own (`startTurn`, `restartContinuationOfRunId`).
         let codex_input = if input.restart_continuation_of_run_id.is_some() {
@@ -423,7 +427,11 @@ impl CodexSession {
             .await
             .map_err(|detail| ProviderError::Protocol { detail })?
         };
-        let result = if inner.resumes_waiting_goal(&native, run_id).await? {
+        let result = if inner
+            .resumes_waiting_goal(&native, run_id)
+            .await
+            .map_err(ProviderError::before_prompt)?
+        {
             self.activate_goal(&native, &input, codex_input).await
         } else {
             self.start_native_turn(&native, &input, codex_input, continues_restart_goal)
@@ -486,7 +494,8 @@ impl CodexSession {
                     .await
                     .map_err(call_failed("config/read"))
             })
-            .await?;
+            .await
+            .map_err(ProviderError::before_prompt)?;
         let summary = config["config"]["model_reasoning_summary"].as_str();
         let stdio_servers = stdio_mcp_server_names(&config);
         if let Some(current) = &stdio_servers
@@ -518,9 +527,10 @@ impl CodexSession {
                         .await
                         .map(|_| ())
                 })
-                .await?;
+                .await
+                .map_err(ProviderError::before_prompt)?;
         }
-        inner.check_open()?;
+        inner.check_open().map_err(ProviderError::before_prompt)?;
         let conn_tools = inner
             .lock()
             .mcp_servers
@@ -629,14 +639,22 @@ impl CodexSession {
         // Written first, then awaited, so a Stop knows whether the request went out.
         let sent = inner
             .unless_abandoned(run_id, async {
-                Ok(inner.server.send("turn/start", params).await)
+                // Never send to a replacement process that has not loaded this conversation.
+                let generation = inner
+                    .lock()
+                    .thread
+                    .as_ref()
+                    .filter(|(id, _)| id == native)
+                    .and_then(|(_, generation)| *generation)
+                    .ok_or(ProviderError::TurnNotSent)?;
+                Ok(inner.server.send_on(generation, "turn/start", params).await)
             })
             .await;
         let reply = match sent {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => {
                 inner.lock().mapper.abandon_turn(native);
-                return Err(call_failed("start_turn")(e));
+                return Err(call_failed("start_turn")(e).before_prompt());
             }
             Err(abandoned) => {
                 // Not written: Codex never sees it.

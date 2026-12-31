@@ -43,6 +43,7 @@ const FAILURE_CODES: &[&str] = &[
     "run_not_found",
     "thread_not_sendable",
     "thread_not_interruptible",
+    conn_engine::FOLDER_OWNED_BY_OTHER_PROJECT,
     "invalid_request",
     "orchestration_error",
     "thread_credential_required",

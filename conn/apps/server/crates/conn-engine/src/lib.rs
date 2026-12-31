@@ -515,6 +515,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// send was admitted: upstream's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
 
+/// A thread launch named a folder that belongs to another registered project.
+pub const FOLDER_OWNED_BY_OTHER_PROJECT: &str = "folder_owned_by_other_project";
+
 /// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
 /// refused its model selection. `cause.refusal` names the refused part
 /// ([`SelectionRefusalKind::tag`]): `model`, `effort` or `option`.

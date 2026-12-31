@@ -586,8 +586,8 @@ impl SqliteEngine {
         let mut effects = vec![];
         // Upstream holds the prompts queued in a thread the previous process left unfinished, also
         // one whose only unfinished run is queued: the user decides when they go. Before any
-        // replayed effect runs, so a replayed capture cannot start one. A buffered provider
-        // notification is cancelled instead: its output went with the old process.
+        // replayed effect runs, so a replayed capture cannot start one. Only notices with
+        // no durable completion are lost with the old process.
         let mut held = std::collections::HashSet::new();
         for thread_id in unfinished
             .iter()
@@ -1054,12 +1054,11 @@ impl SqliteEngine {
     }
 }
 
-/// A launch that did not go through: its message, whether it is a defect rather than a
-/// refusal, and the part of its selection the provider admission hook refused, if that was why.
+/// A failed launch, with a machine-readable cause for selection and folder refusals.
 struct LaunchFailure {
     message: String,
     internal: bool,
-    refusal: Option<commands::SelectionRefusalKind>,
+    cause: Option<Value>,
 }
 
 impl From<(String, bool)> for LaunchFailure {
@@ -1067,7 +1066,7 @@ impl From<(String, bool)> for LaunchFailure {
         Self {
             message,
             internal,
-            refusal: None,
+            cause: None,
         }
     }
 }
@@ -1077,7 +1076,7 @@ impl From<commands::SelectionRefusal> for LaunchFailure {
         Self {
             message: refusal.message,
             internal: false,
-            refusal: Some(refusal.kind),
+            cause: Some(selection_refused_cause(refusal.kind)),
         }
     }
 }
@@ -1398,11 +1397,11 @@ impl Inner {
         let project = parent["projectId"].as_str().unwrap_or_default();
         self.refuse_other_owner(project, &folder)
             .await
-            .map_err(|(message, internal)| {
-                if internal {
-                    DispatchError::Internal(message)
+            .map_err(|e| {
+                if e.internal {
+                    DispatchError::Internal(e.message)
                 } else {
-                    DispatchError::Rejected(message)
+                    DispatchError::Rejected(e.message)
                 }
             })
     }
@@ -2300,13 +2299,13 @@ impl Inner {
     /// anything is made: the switch is on, the path is an existing, readable directory, and no
     /// other registered project owns it. Returns the canonical path the thread stores. Nothing
     /// here creates, registers or falls back to anything.
-    pub(crate) async fn admit_launch_folder(
+    async fn admit_launch_folder(
         &self,
         project_id: &str,
         folder_path: &str,
-    ) -> Result<String, (String, bool)> {
+    ) -> Result<String, LaunchFailure> {
         if !self.folder_launch {
-            return Err((crate::directory::FOLDER_LAUNCH_OFF.to_owned(), false));
+            return Err((crate::directory::FOLDER_LAUNCH_OFF.to_owned(), false).into());
         }
         let folder = crate::directory::canonical_destination_async(folder_path.to_owned())
             .await
@@ -2322,7 +2321,7 @@ impl Inner {
         &self,
         project_id: &str,
         folder: &str,
-    ) -> Result<(), (String, bool)> {
+    ) -> Result<(), LaunchFailure> {
         let folder = folder.to_owned();
         let project = project_id.to_owned();
         let others = self
@@ -2350,13 +2349,14 @@ impl Inner {
         .await
         .map_err(|_| ("The project folder check stopped.".to_owned(), true))?;
         if let Some(owner) = owner {
-            return Err((
-                format!(
+            return Err(LaunchFailure {
+                message: format!(
                     "The folder {folder} is the folder of project {owner}. Launch the thread \
                      in that project instead; Conn starts no thread here."
                 ),
-                false,
-            ));
+                internal: false,
+                cause: Some(json!({"code": crate::FOLDER_OWNED_BY_OTHER_PROJECT})),
+            });
         }
         Ok(())
     }
@@ -3181,8 +3181,8 @@ impl Engine for SqliteEngine {
             let project = command["projectId"].as_str().unwrap_or_default().to_owned();
             let checked = match self.inner.admit_launch_folder(&project, &folder).await {
                 Ok(checked) => checked,
-                Err((message, true)) => return Err(EngineError::Internal(message)),
-                Err((message, false)) => return refuse(&command, message),
+                Err(e) if e.internal => return Err(EngineError::Internal(e.message)),
+                Err(e) => return refuse(&command, e.message),
             };
             // The child binds the parent's exact folder: one that now resolves elsewhere is
             // not followed.
@@ -3910,8 +3910,8 @@ impl Engine for SqliteEngine {
                     "projectId": input["projectId"],
                     "message": failure.message,
                 });
-                if let Some(kind) = failure.refusal {
-                    error["cause"] = selection_refused_cause(kind);
+                if let Some(cause) = failure.cause {
+                    error["cause"] = cause;
                 }
                 EngineError::Rejected(error)
             })

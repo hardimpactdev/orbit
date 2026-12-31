@@ -189,6 +189,8 @@ pub struct FakeProvider {
     /// Fails the next `start_turn` with an ordinary start error.
     #[cfg(test)]
     pub(crate) fail_start_once: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) stop_before_prompt: Arc<AtomicBool>,
     /// Fails the next `resume_thread` with `ProviderError::Failed { operation: "session/resume", .. }`.
     #[cfg(test)]
     pub(crate) fail_resume_session_load_once: Arc<AtomicBool>,
@@ -290,6 +292,8 @@ impl FakeProvider {
             fail_start_session_load_once: Arc::default(),
             #[cfg(test)]
             fail_start_once: Arc::default(),
+            #[cfg(test)]
+            stop_before_prompt: Arc::default(),
             #[cfg(test)]
             fail_resume_session_load_once: Arc::default(),
             #[cfg(test)]
@@ -513,6 +517,8 @@ struct FakeSession {
     #[cfg(test)]
     fail_start_once: Arc<AtomicBool>,
     #[cfg(test)]
+    stop_before_prompt: Arc<AtomicBool>,
+    #[cfg(test)]
     fail_resume_session_load_once: Arc<AtomicBool>,
     #[cfg(test)]
     fail_ensure_once: Arc<AtomicBool>,
@@ -716,6 +722,8 @@ impl Provider for FakeProvider {
                     fail_start_session_load_once: self.fail_start_session_load_once.clone(),
                     #[cfg(test)]
                     fail_start_once: self.fail_start_once.clone(),
+                    #[cfg(test)]
+                    stop_before_prompt: self.stop_before_prompt.clone(),
                     #[cfg(test)]
                     fail_resume_session_load_once: self.fail_resume_session_load_once.clone(),
                     #[cfg(test)]
@@ -1210,6 +1218,21 @@ impl Session for FakeSession {
         self.resume_thread(input)
     }
 
+    fn replay_continuation(
+        &self,
+        input: TurnInput,
+        generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async move {
+            crate::lock(&self.calls).push(format!("replay {generation}"));
+            if generation != "held" {
+                return Ok(false);
+            }
+            self.continuation(input).await?;
+            Ok(true)
+        })
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         #[cfg(test)]
         if let Some(turn) = input.message.voice_turn().map(str::to_owned) {
@@ -1220,6 +1243,14 @@ impl Session for FakeSession {
         }
         Box::pin(async move {
             let provider_thread = conn_contract::to_json(&input.provider_thread);
+            #[cfg(test)]
+            if self.stop_before_prompt.swap(false, Ordering::SeqCst) {
+                crate::lock(&self.calls).push(format!(
+                    "unsent {} {}",
+                    input.run_id, input.message.message_id
+                ));
+                return Err(ProviderError::TurnNotSent);
+            }
             #[cfg(test)]
             if self.fail_start_once.swap(false, Ordering::SeqCst) {
                 return Err(ProviderError::Failed {
