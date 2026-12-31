@@ -29,14 +29,18 @@
 //! An order that switches the node's access keeps what became of it beside the candidate
 //! ([`orbit_proto::firewall::switch::Progress`]), until the next switch. It is written before anything else of the order, so
 //! an order that left nothing there changed nothing.
+//!
+//! The order that retires `ufw` ([`super::retire`]) marks its attempt there too. While it is marked, the policy from before is
+//! the confirmed one for every reader, and the next turn undoes the attempt before anything else.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::facts::{Moved, Part};
+use super::retire::Attempt;
 use super::revoke::loaded;
 use orbit_firewall::store::Live;
-use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
+use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress, Retirement};
 
 use super::*;
 
@@ -60,6 +64,12 @@ pub(super) struct Candidates {
     /// The last switch of the node's access that an order began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) switch: Option<Progress>,
+    /// The attempt to retire `ufw` that has neither been kept nor undone. Taking it away is what ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt: Option<Box<Attempt>>,
+    /// The last retirement of `ufw` that an order began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retirement: Option<Retirement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,9 +89,19 @@ struct Cleaning {
 }
 
 impl Candidates {
-    /// Whether a table waits for its end, or `ufw` for that of the former one.
+    /// Whether a table waits for its end, or `ufw` for that of the former one or for its own.
     pub(super) const fn is_pending(&self) -> bool {
-        self.waiting.is_some() || self.cleaning.is_some()
+        self.waiting.is_some() || self.cleaning.is_some() || self.attempt.is_some()
+    }
+
+    /// Whether a change of the node's roles is half way.
+    pub(super) const fn is_ordering(&self) -> bool {
+        self.ordering.is_some()
+    }
+
+    /// Says that what the node tries now is confirmed, with the `facts` it was rendered on.
+    pub(super) fn confirm_facts(&mut self, facts: Facts) {
+        self.reverted = Some(facts);
     }
 
     /// Settles the switch that began by what the node `held` in the end: its snapshot, or another one because it `failed`. A
@@ -127,6 +147,14 @@ const KILLED: Duration = Duration::from_millis(500);
 /// The error of a table that was not kept.
 pub(super) fn unconfirmed(why: impl std::fmt::Display) -> String {
     format!("firewall.unconfirmed: the last confirmed firewall stays loaded: {why}")
+}
+
+/// The failure that `error` says, without any secret in it.
+pub(super) fn failure_of(error: &ActionError) -> Failure {
+    Failure {
+        code: error.code().to_owned(),
+        reason: redacted(error.message()),
+    }
 }
 
 /// `error` without any secret: what the Hub's address or a program says of a failure can hold one.
@@ -213,7 +241,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             tracing::warn!(%error, "cannot read the firewall candidates");
             Candidates::default()
         });
-        if candidates.waiting.is_some() || candidates.cleaning.is_some() {
+        if candidates.is_pending() {
             return Some(Unconfirmed::Waiting);
         }
         let node = self.facts(mode);
@@ -252,6 +280,14 @@ impl<N: Copy> HostFirewall<'_, N> {
             && candidates.put_back(&node, &confirmed.facts) != *reverted)
     }
 
+    /// Whether the node still says something that was put back, so that its facts are not those of the `held` policy.
+    pub(super) fn has_put_back(&self, candidates: &Candidates, held: &Stored) -> bool {
+        held.rendered.as_ref().is_some_and(|rendered| {
+            let node = self.facts(rendered.facts.mode());
+            candidates.put_back(&node, &rendered.facts) != rendered.facts
+        })
+    }
+
     /// This change's turn: no other one runs, in this process or another, until the answer is dropped.
     pub(super) fn turn(&self, wait: Duration) -> Result<orbit_host::FileLock, String> {
         let folder = Path::new(&self.roles.state).join("firewall");
@@ -277,6 +313,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first. A node without a
     /// confirmed policy takes the one its facts give once its mode is known: there is nothing to go back to yet.
     pub(super) fn settled(&self, probed: Option<PolicyMode>) -> Result<Stored, String> {
+        self.settle_retirement()?;
         let mut held = self.load()?;
         if held.rendered.is_none() {
             let Some(mode) = held.mode.or(probed) else {
@@ -328,10 +365,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         .map_err(store_failure)
         .map_err(not_started)?;
         let ended = run().map_err(|error| error.map_message(|text| redacted(&text)));
-        let failed = ended.as_ref().err().map(|error| Failure {
-            code: error.code().to_owned(),
-            reason: error.message().to_owned(),
-        });
+        let failed = ended.as_ref().err().map(failure_of);
         let recorded = self.held().and_then(|held| {
             self.record(|candidates| candidates.end_switch(held.applied(), failed))
         });
@@ -571,6 +605,15 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         Ok(changed)
     }
 
+    /// Has the Hub confirm `applied`, whose table is loaded, by `until`.
+    pub(super) fn ask(&self, applied: Applied, until: Instant) -> Result<(), String> {
+        (self.confirm)(applied, until).map_err(unconfirmed)?;
+        if Instant::now() >= until {
+            return Err(unconfirmed("the Hub's answer came too late"));
+        }
+        Ok(())
+    }
+
     /// Loads the table of `next` and keeps it once the Hub confirmed it. Before that it is kept whole or not at all: when
     /// a part fails, the table and the files of `confirmed` come back. A table equal to the confirmed one needs no
     /// confirmation. `tried` is what counts as put back afterwards.
@@ -604,10 +647,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         })?;
         let until = Instant::now() + self.limit;
         let tried_out = self.load_kernel(next).and_then(|changed| {
-            (self.confirm)(applied, until).map_err(unconfirmed)?;
-            if Instant::now() >= until {
-                return Err(unconfirmed("the Hub's answer came too late"));
-            }
+            self.ask(applied, until)?;
             Ok(changed)
         });
         // Nothing but the kernel changed so far.

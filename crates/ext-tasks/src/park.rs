@@ -151,15 +151,33 @@ pub(crate) async fn idle_gates() -> HostResult<()> {
     Ok(())
 }
 
-/// `task:park`, once its admission checked the task: the sleep a park of Orbit's own would order, with its refusal or
-/// failure as the Operation's error.
+pub(crate) fn busy() -> Refusal {
+    Refusal::conflict(
+        "tasks.step_in_flight",
+        "The task moved on before its task instance could park, or the task instance cannot sleep now.",
+    )
+}
+
+/// `task:park` can withdraw a pending gate wake. Only an awake instance needs a snapshot and sleep.
 pub(crate) async fn asked(host: &Arc<dyn Host>, task: i64) -> HostResult<i64> {
-    let busy = || {
-        Refusal::conflict(
-            "tasks.step_in_flight",
-            "The task moved on before its task instance could park, or the task instance cannot sleep now.",
-        )
-    };
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    if store::wake_requested(task).await? {
+        let row = tasks::find(task).await?;
+        let facts = workflow::gate::park_target(&**host, &row).await?;
+        if !facts.restricted
+            || facts.production
+            || facts.status != "active"
+            || !host.extension_enabled(SLUG).await?
+        {
+            return Err(busy());
+        }
+        if crate::wake::cancel_gate_wake(host, task).await? && facts.power == "asleep" {
+            drop(lock);
+            crate::owner::resume_free(host).await?;
+            return Ok(facts.id);
+        }
+    }
+    drop(lock);
     let (instance, operation) = begin(host, task, Cause::Asked).await?.ok_or_else(busy)?;
     if finish(host, task, instance, operation).await? {
         Ok(instance)

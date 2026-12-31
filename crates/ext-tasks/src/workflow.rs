@@ -2174,9 +2174,11 @@ pub(crate) async fn begin_merge_round(
     let mut history = current.review.history;
     let mut draft_rejected = false;
     let mut draft_approved = false;
-    if let Some(draft) = current
+    let draft = current
         .review
         .draft
+        .filter(|_| group.mode == crate::model::TaskMode::Autopilot);
+    if let Some(draft) = draft
         .as_ref()
         .filter(|d| d.reviewed && d.head == round.head)
     {
@@ -2243,7 +2245,7 @@ pub(crate) async fn begin_merge_round(
     next.merge_round = Some(round);
     next.conflict_prior_approved = prior_approved;
     next.conflict_implementer = Some(implementer);
-    next.review.restore = current.review.draft.map(|draft| draft.head);
+    next.review.restore = draft.map(|draft| draft.head);
     next.interactive = current.interactive;
     if next.stepped(&group) {
         // A round no caller asked for pauses first.
@@ -2667,7 +2669,12 @@ async fn queue_fixup(
     );
     let published = base.clone();
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
-    next.review.restore = workflow.review.draft.take().map(|draft| draft.head);
+    next.review.restore = workflow
+        .review
+        .draft
+        .take()
+        .filter(|_| group.mode == crate::model::TaskMode::Autopilot)
+        .map(|draft| draft.head);
     if source == FeedbackSource::Checks(base.clone()).key() {
         next.review.red_ci_approved = Some(base.clone());
     }
@@ -2865,7 +2872,9 @@ fn dispatch_inner<'a>(
                                 if active.candidate.is_none()
                                     && let Some(head) = restore
                                 {
-                                    if work.merged_at.is_none() {
+                                    if work.merged_at.is_none()
+                                        && work.mode == crate::model::TaskMode::Autopilot
+                                    {
                                         restoring = true;
                                         let pr = publish::pull_request(task)
                                             .await?
@@ -4919,7 +4928,8 @@ pub(crate) async fn red_ci_recovery(task: i64) -> HostResult<Option<RedCiRecover
     {
         return Ok(None);
     }
-    let allows_draft = workflow.review.restore.as_ref() != Some(&head);
+    let allows_draft = group.mode == crate::model::TaskMode::Autopilot
+        && workflow.review.restore.as_ref() != Some(&head);
     let recoverable = red_ci_idle_for_recovery(&workflow, &head).await?
         && publish::pull_request(task)
             .await?
@@ -4952,10 +4962,13 @@ pub(crate) async fn recover_green_rerun(
     if red_ci_candidate(&workflow).as_ref() != Some(head) {
         return Ok(false);
     }
-    if draft_state == PullDraftState::Draft && workflow.review.restore.as_ref() == Some(head) {
+    let group = tasks::find(task).await?;
+    if draft_state == PullDraftState::Draft
+        && (group.mode != crate::model::TaskMode::Autopilot
+            || workflow.review.restore.as_ref() == Some(head))
+    {
         return Ok(false);
     }
-    let group = tasks::find(task).await?;
     if !tasks::status_of(&group)?.active()
         || group.ended_at.is_some()
         || group.merged_at.is_some()
@@ -4986,7 +4999,7 @@ pub(crate) async fn recover_green_rerun(
     workflow.setup_recoveries = None;
     complete_merge_round(task, &mut workflow, head).await?;
     workflow.review.restore = None;
-    workflow.review.draft = Some(Draft {
+    workflow.review.draft = (group.mode == crate::model::TaskMode::Autopilot).then(|| Draft {
         head: head.clone(),
         needs_evidence: false,
         ci: Some(CiOutcome::Green),

@@ -196,6 +196,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         // Every Linux agent also carries out `remote_control.drop_peer`: no node serves a Terminal it cannot revoke.
         extra_capabilities: vec![
             orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
+            orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY.to_owned(),
         ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
@@ -934,6 +935,16 @@ mod tests {
         fs::write(format!("{}/hub", s.role_marks()), b"0000").unwrap();
         assert!(!observe(&s, "n1", &key).roles["hub"].in_sync());
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    /// This agent carries out the order and the call that the capability stands for.
+    #[test]
+    fn a_linux_report_announces_that_the_agent_retires_ufw() {
+        let s = settings("ufw");
+        let report = serde_json::to_value(observe(&s, "n1", &SessionKey::new().unwrap())).unwrap();
+        let known: orbit_proto::state::KnownRoles = serde_json::from_value(report).unwrap();
+        assert!(known.supports(orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY));
+        assert!(known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY));
     }
 
     #[test]

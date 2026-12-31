@@ -543,6 +543,17 @@ pub(crate) async fn idle(now: DateTime<Utc>) -> HostResult<Vec<i64>> {
     Ok(idle)
 }
 
+/// Keep the gate and its held step, but stop asking for a wake in the caller's transaction.
+pub(crate) async fn clear_wake(task: i64) -> HostResult<()> {
+    if let Some(mut workflow) = store::workflow(task).await?
+        && let Some(gate) = &mut workflow.gate
+    {
+        gate.wake = false;
+        store::save(task, &workflow).await?;
+    }
+    Ok(())
+}
+
 /// The task instance is awake for the gate now: its idle time starts again.
 pub(crate) async fn touch(task: i64) -> HostResult<()> {
     tasks::transaction(async {
@@ -1090,6 +1101,14 @@ async fn implement(
 
 /// `task:park`: what must hold before its Operation starts.
 pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
+    Ok(park_target(host, task).await?.id)
+}
+
+/// Admission and the park worker check the same conditions under the task lock.
+pub(crate) async fn park_target(
+    host: &dyn Host,
+    task: &Row,
+) -> HostResult<orbit_extension::InstanceFacts> {
     require_manual(task)?;
     let busy = || {
         Refusal::conflict(
@@ -1107,8 +1126,8 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
             "The task has no task instance to park.",
         ));
     };
-    if tasks_store::wake_requested(task.id).await?
-        || wake::running(host, task.id).await?.is_some()
+    if wake::running(host, task.id).await?.is_some()
+        || tasks_store::teardown(task.id).await?.is_some()
         || crate::retries::failed_turn_waits(task.id).await?
         || crate::retries::pending_stalled_turn(task.id).await?
         || task.attention.as_ref().is_some_and(|attention| {
@@ -1121,6 +1140,7 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
     {
         return Err(busy());
     }
+    let wake_requested = tasks_store::wake_requested(task.id).await?;
     let facts = host.instance(instance).await?.ok_or_else(|| {
         Refusal::conflict(
             "tasks.instance_unavailable",
@@ -1130,13 +1150,17 @@ pub(crate) async fn check_park(host: &dyn Host, task: &Row) -> HostResult<i64> {
     if facts.busy {
         return Err(busy());
     }
-    if facts.power != "awake" {
+    if wake_requested {
+        if !paused(task.id).await? || !matches!(facts.power.as_str(), "asleep" | "awake") {
+            return Err(busy());
+        }
+    } else if facts.power != "awake" {
         return Err(Refusal::conflict(
             "tasks.instance_asleep",
             "The task instance is asleep already.",
         ));
     }
-    Ok(instance)
+    Ok(facts)
 }
 
 /// Records that the caller parked the task.
