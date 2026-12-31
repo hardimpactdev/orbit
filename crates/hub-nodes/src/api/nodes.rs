@@ -133,6 +133,9 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "roles": n.roles,
         "online": liveness.is_online(),
         "possibly_outdated": liveness.is_offline(),
+        // The way that reaches the node now: none while it is offline, and none within its disconnect grace, when `online`
+        // is still true.
+        "transport": state.presence.transport(&n.name),
         "health": converge::health(liveness, &items),
         "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
         "kernel": newest.as_ref().and_then(|(report, _)| converge::kernel_observation(&n, report)),
@@ -222,13 +225,14 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     out
 }
 
-/// The answer that carries a node's new NATS credentials: the nkey seed, shown this once. The
+/// The answer that carries a node's new credentials: its nkey seed, shown this once. `node_seed` is its name whatever the
+/// node connects over, and `nats_seed` the same seed under the name earlier agents and apps read. The
 /// Hub keeps only the public key; the operator installs the seed on the node as the file
 /// `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
 fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
     (
         status,
-        Json(json!({"data": data, "credentials": {"nats_seed": seed}})),
+        Json(json!({"data": data, "credentials": {"nats_seed": seed, "node_seed": seed}})),
     )
         .into_response()
 }
@@ -1037,22 +1041,34 @@ fn require_peer_caller(caller: Option<Extension<access::Caller>>) -> ApiResult<a
     })
 }
 
+/// `data`, what the calling node is told of itself, with the Hub's HTTP origin when it is configured
+/// ([`AppState::hub_url`]). Never a guess: a node told none keeps what it has.
+fn with_hub_url(state: &AppState, mut data: Value) -> Value {
+    if let Some(url) = state.hub_url.as_deref() {
+        data["hub_url"] = json!(url);
+    }
+    data
+}
+
 /// Identifies the calling WireGuard peer node and returns its connection parameters.
 async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller>>) -> ApiResult {
     let caller = require_peer_caller(caller)?;
     let n = find_node(&caller.node).await?;
     let ip = n.wireguard_ip.clone().unwrap_or_else(|| n.host.clone());
-    Ok(data(json!({
-        "id": n.id.to_string(),
-        "node": n.name,
-        "ip": ip,
-        "platform": n.platform,
-        "agent": n.agent,
-        "online": state.presence.is_online(&n.name),
-        "nats_url": state.broker.agent_url(),
-        "subject_prefix": state.subject_prefix.as_ref(),
-        "hub_public_key": db::hub_key::public_key().await?,
-    })))
+    Ok(data(with_hub_url(
+        &state,
+        json!({
+            "id": n.id.to_string(),
+            "node": n.name,
+            "ip": ip,
+            "platform": n.platform,
+            "agent": n.agent,
+            "online": state.presence.is_online(&n.name),
+            "nats_url": state.broker.agent_url(),
+            "subject_prefix": state.subject_prefix.as_ref(),
+            "hub_public_key": db::hub_key::public_key().await?,
+        }),
+    )))
 }
 
 /// Linux and macOS peers may self-enroll. iPhone and iPad peers stay operator devices.
@@ -1164,16 +1180,19 @@ async fn self_enroll(
         .unwrap_or_else(|| updated.host.clone());
     Ok(with_credentials(
         StatusCode::OK,
-        json!({
-            "id": updated.id.to_string(),
-            "node": updated.name,
-            "ip": ip,
-            "platform": updated.platform,
-            "agent": updated.agent,
-            "nats_url": state.broker.agent_url(),
-            "subject_prefix": state.subject_prefix.as_ref(),
-            "hub_public_key": db::hub_key::public_key().await?,
-        }),
+        with_hub_url(
+            &state,
+            json!({
+                "id": updated.id.to_string(),
+                "node": updated.name,
+                "ip": ip,
+                "platform": updated.platform,
+                "agent": updated.agent,
+                "nats_url": state.broker.agent_url(),
+                "subject_prefix": state.subject_prefix.as_ref(),
+                "hub_public_key": db::hub_key::public_key().await?,
+            }),
+        ),
         &nats_seed,
     ))
 }
@@ -2720,6 +2739,193 @@ mod tests {
         enrolled.assert_ok();
         let enrolled: serde_json::Value = enrolled.json();
         assert_eq!(enrolled["data"]["nats_url"], "nats://10.8.0.1:4323");
+    }
+
+    const HUB_URL: &str = "https://hub.example.com:8443";
+
+    fn hub_url_app() -> Application {
+        crate::app::testing_with(|state| state.hub_url = Some(HUB_URL.into()))
+    }
+
+    /// The members of `value`, sorted.
+    fn members(value: &serde_json::Value) -> Vec<&str> {
+        let mut names: Vec<_> = value.as_object().unwrap().keys().collect();
+        names.sort_unstable();
+        names.into_iter().map(String::as_str).collect()
+    }
+
+    /// A peer asks who it is and enrolls. `hub_url` is what both answers name; every other member stays as it was.
+    async fn whoami_and_enroll_answer(app: &Application, hub_url: Option<&str>) {
+        use orbit_hub_test_support::HubRequests as _;
+        use std::net::Ipv4Addr;
+
+        let ip = Ipv4Addr::new(10, 44, 0, 42);
+        let now = chrono::Utc::now();
+        crate::db::access::insert_operator_node("nicks-mac", &ip.to_string(), "macos", now)
+            .await
+            .unwrap();
+        let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(ip).await.json();
+        let enrolled = app.post("/api/v1/nodes/whoami/enroll").with_ip(ip).await;
+        enrolled.assert_ok();
+        let enrolled: serde_json::Value = enrolled.json();
+
+        let mut known = vec![
+            "agent",
+            "hub_public_key",
+            "id",
+            "ip",
+            "nats_url",
+            "node",
+            "platform",
+            "subject_prefix",
+        ];
+        known.extend(hub_url.map(|_| "hub_url"));
+        known.sort_unstable();
+        assert_eq!(members(&enrolled["data"]), known);
+        known.push("online");
+        known.sort_unstable();
+        assert_eq!(members(&who["data"]), known);
+        for answer in [&who, &enrolled] {
+            assert_eq!(
+                answer["data"].get("hub_url"),
+                hub_url.map(|url| json!(url)).as_ref()
+            );
+            assert_eq!(answer["data"]["nats_url"], "nats://127.0.0.1:4222");
+        }
+
+        assert_eq!(members(&enrolled), ["credentials", "data"]);
+        assert_eq!(
+            members(&enrolled["credentials"]),
+            ["nats_seed", "node_seed"]
+        );
+        let seed = enrolled["credentials"]["nats_seed"].as_str().unwrap();
+        assert_eq!(enrolled["credentials"]["node_seed"], seed);
+        assert!(seed.starts_with("SU"));
+
+        // No other answer holds a seed, also none that comes after it was issued.
+        assert_eq!(members(&who), ["data"]);
+        for path in [
+            "/api/v1/nodes/whoami",
+            "/api/v1/nodes",
+            "/api/v1/nodes/nicks-mac",
+        ] {
+            let request = app.get(path);
+            let answer = if path.ends_with("whoami") {
+                request.with_ip(ip).await
+            } else {
+                request.await
+            };
+            answer.assert_ok();
+            let answer: serde_json::Value = answer.json();
+            let answer = answer.to_string();
+            assert!(!answer.contains(seed), "{path} holds the seed");
+            assert!(!answer.contains("_seed"), "{path} names a seed");
+        }
+    }
+
+    #[laravel::test(app = hub_url_app)]
+    async fn whoami_and_self_enroll_name_the_configured_hub_url_and_the_seed_twice(
+        app: Application,
+    ) {
+        whoami_and_enroll_answer(&app, Some(HUB_URL)).await;
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn whoami_and_self_enroll_name_no_hub_url_when_none_is_configured(app: Application) {
+        whoami_and_enroll_answer(&app, None).await;
+    }
+
+    #[laravel::test(app = hub_url_app)]
+    async fn new_credentials_add_the_node_seed_alone(app: Application) {
+        use orbit_hub_test_support::HubRequests as _;
+
+        let now = chrono::Utc::now();
+        crate::db::insert_node("a", "10.0.0.2", &[], now)
+            .await
+            .unwrap();
+        let (first, _) = crate::nats_auth::issue_node_key();
+        crate::db::set_nats_key("a", &first).await.unwrap();
+        crate::presence::test_heartbeat("a", now).await.unwrap();
+
+        let shown: serde_json::Value = app.get("/api/v1/nodes").await.json();
+        let issued = app.post("/api/v1/nodes/a/credentials").await;
+        issued.assert_ok();
+        let issued: serde_json::Value = issued.json();
+        assert_eq!(members(&issued["credentials"]), ["nats_seed", "node_seed"]);
+        let seed = issued["credentials"]["nats_seed"].as_str().unwrap();
+        assert_eq!(issued["credentials"]["node_seed"], seed);
+        assert!(seed.starts_with("SU"));
+        assert_ne!(issued["data"]["nats_key"], first);
+        // `data` stays the Node: what a list shows of it, without its drift, and neither the origin nor a seed.
+        let listed = shown["data"].as_array().unwrap();
+        let listed = listed.iter().find(|node| node["name"] == "a").unwrap();
+        let mut known = members(listed);
+        known.retain(|&name| name != "drift");
+        assert_eq!(members(&issued["data"]), known);
+        assert!(!known.contains(&"hub_url"));
+        assert!(!issued["data"].to_string().contains(seed));
+    }
+
+    /// `transport` is the way that reaches the node now, whatever `online` says of it.
+    #[laravel::test(app = crate::app::testing)]
+    async fn node_views_name_the_live_transport_or_none(app: Application) {
+        use orbit_hub_test_support::HubRequests as _;
+
+        let state = laravel::container::resolve::<crate::AppState>()
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let conn = |id| crate::presence::ConnId::new("test", id);
+        let names = ["bus", "both", "nats", "grace", "offline", "unseen"];
+        for (at, name) in names.into_iter().enumerate() {
+            crate::db::insert_node(name, "10.0.0.1", &[], now)
+                .await
+                .unwrap();
+            // The bus is only for a node that holds a key.
+            crate::db::set_nats_key(name, &format!("key-{name}"))
+                .await
+                .unwrap();
+            if !matches!(name, "bus" | "unseen") {
+                crate::presence::test_connect(&state, name, conn(at as u64), now).await;
+            }
+        }
+        crate::db::access::insert_operator_node("agentless", "10.44.0.42", "macos", now)
+            .await
+            .unwrap();
+        crate::presence::test_bus(&state, "bus", Some(1)).await;
+        crate::presence::test_bus(&state, "both", Some(2)).await;
+        crate::presence::test_disconnect(&state, "grace", &conn(3));
+        crate::presence::test_go_offline(&state, "offline", now).await;
+
+        let expect = async |expected: &[(&str, bool, Option<&str>)]| {
+            let listed: serde_json::Value = app.get("/api/v1/nodes").await.json();
+            let listed = listed["data"].as_array().unwrap();
+            for (name, online, transport) in expected {
+                let shown = app.get(format!("/api/v1/nodes/{name}")).await;
+                let shown: serde_json::Value = shown.json();
+                let listed = listed.iter().find(|node| node["name"] == *name).unwrap();
+                for view in [&shown["data"], listed] {
+                    assert_eq!(view["online"], *online, "{name}");
+                    // Null, never absent.
+                    assert_eq!(view.get("transport"), Some(&json!(transport)), "{name}");
+                }
+            }
+        };
+        expect(&[
+            ("bus", true, Some("bus")),
+            ("both", true, Some("bus")),
+            ("nats", true, Some("nats")),
+            ("grace", true, None),
+            ("offline", false, None),
+            ("unseen", false, None),
+            ("agentless", false, None),
+        ])
+        .await;
+
+        // It follows the connections: off the bus the node is on NATS again.
+        crate::presence::test_bus(&state, "both", None).await;
+        crate::presence::test_bus(&state, "bus", None).await;
+        expect(&[("both", true, Some("nats")), ("bus", false, None)]).await;
     }
 
     #[laravel::test(app = crate::app::testing)]

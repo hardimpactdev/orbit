@@ -1934,6 +1934,7 @@ mod tests {
             seal_key: "seal-pub".into(),
             ai_router_direct_ready: false,
             hub_public_key: None,
+            hub_url: None,
         });
         let baseline = content(&state);
 

@@ -123,6 +123,8 @@ INNER_GUESTS=(gateway app-dev app-prod)
 INNER_HUB=gateway
 INNER_HUB_ADDRESS=10.232.2.11
 INNER_WIREGUARD_CIDR=10.232.2.0/24
+# The HTTP origin the inner Hub tells its nodes: where ORBIT_LISTEN of inner-setup.sh serves it.
+INNER_HUB_URL="http://$INNER_HUB_ADDRESS:8080"
 INNER_REALTIME_URL="wss://$INNER_HUB_ADDRESS:8443"
 INNER_NATS_WS_PEM=/etc/nats/ws.pem
 HUB_URL="${FANOUT_HUB_URL:-http://$INNER_HUB_ADDRESS:8080}"
@@ -526,10 +528,10 @@ runtime_publish() { # runtime_publish <ct>
 
 # The inner Hub's environment: APP_KEY, which the laravel-rust Hub needs to start (AES-256-CBC, Laravel's "base64:"
 # form; crates/hub/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
-# key, as they share its database); the private Route suffix; the serving node identity for the inner network; and the
-# NATS WebSocket listener settings when provided. A running Hub restarts when the file changed.
+# key, as they share its database); the private Route suffix; the serving node identity for the inner network; the
+# NATS WebSocket listener settings when provided; and the HTTP origin the Hub tells its nodes. A running Hub restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
-HUB_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; realtime_url=${6:-}; nats_ws_pem=${7:-}; changed=0
+HUB_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; realtime_url=${6:-}; nats_ws_pem=${7:-}; hub_url=${8:-}; changed=0
 if ! grep -q "^APP_KEY=" "$f"; then
   (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
 fi
@@ -544,11 +546,12 @@ set_value ORBIT_SERVING_ADDRESS "$address"
 set_value ORBIT_WIREGUARD_CIDR "$cidr"
 [ -z "$realtime_url" ] || set_value ORBIT_REALTIME_URL "$realtime_url"
 [ -z "$nats_ws_pem" ] || set_value ORBIT_NATS_WS_PEM "$nats_ws_pem"
+[ -z "$hub_url" ] || set_value ORBIT_HUB_URL "$hub_url"
 # Callers are known by their WireGuard address; the Hub reads no bearer token.
 if grep -q "^ORBIT_TOKEN=" "$f"; then sed -i "/^ORBIT_TOKEN=/d" "$f"; echo "ORBIT_TOKEN removed from $f"; changed=1; fi
 [ "$changed" = 0 ] || systemctl try-restart orbit-hub'
 hub_env_ensure() {
-  ig "$1" "$INNER_HUB" sh -c "$HUB_ENV_SH" env /etc/orbit/hub.env "$INNER_DOMAIN_SUFFIX" "$INNER_HUB" "$INNER_HUB_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_HUB" sh -c "$HUB_ENV_SH" env /etc/orbit/hub.env "$INNER_DOMAIN_SUFFIX" "$INNER_HUB" "$INNER_HUB_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" "$INNER_HUB_URL" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,

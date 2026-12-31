@@ -78,7 +78,8 @@ impl ConnId {
 }
 
 /// A way between the Hub and a node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     Nats,
     /// The message bus.
@@ -839,6 +840,7 @@ impl Presence {
             seal_key: heartbeat.seal_key,
             ai_router_direct_ready: heartbeat.ai_router_direct_ready,
             hub_public_key: heartbeat.hub_public_key,
+            hub_url: None,
         };
         self.test_put_agent(&node, agent, at);
     }
@@ -932,6 +934,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         seal_key,
         ai_router_direct_ready: false,
         hub_public_key: None,
+        hub_url: None,
     }
 }
 
@@ -1641,6 +1644,13 @@ fn reconcile_vpn_peers(state: &AppState) {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn test_connect(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     main_connected(state, node, conn, at).await
+}
+
+/// Ends `node`'s main connection `conn` over NATS in tests. When it was the last one the node is within its disconnect grace,
+/// which never ends here.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn test_disconnect(state: &AppState, node: &str, conn: &ConnId) {
+    state.presence.disconnect(node, conn);
 }
 
 /// Marks `node` offline immediately in tests (simulating a disconnected agent after grace expiry)

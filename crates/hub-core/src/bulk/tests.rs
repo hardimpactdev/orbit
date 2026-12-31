@@ -233,17 +233,54 @@ async fn a_staged_ios_archive_opens_for_its_own_mac_until_it_is_taken_back(
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn only_the_orders_that_configure_a_node_carry_the_hub_key(_app: laravel::Application) {
+async fn only_the_orders_that_configure_a_node_carry_the_hub_key(app: laravel::Application) {
+    let state = crate::testing::state(&app).await;
     let key = db::hub_key::public_key().await.unwrap();
     for kind in action::ALL {
         let mut params = json!({"roles": []});
-        configure_order(kind, &mut params).await.unwrap();
+        configure_order(&state, "a", kind, &mut params)
+            .await
+            .unwrap();
         let expected = if matches!(*kind, action::NODE_CONVERGE | action::ROLE_ADD) {
             json!({"roles": [], "hub_public_key": key})
         } else {
             json!({"roles": []})
         };
         assert_eq!(params, expected, "{kind}");
+    }
+}
+
+/// Only a node whose agent says it takes the Hub's origin is sent it, and only what the Hub is configured with.
+#[laravel::test(app = crate::testing::testing)]
+async fn the_orders_that_configure_a_node_carry_the_hub_url_only_to_an_agent_that_takes_it(
+    app: laravel::Application,
+) {
+    const URL: &str = "https://hub.example.com:8443";
+    let mut state = (*crate::testing::state(&app).await).clone();
+    for (node, capabilities) in [
+        ("old", orbit_proto::CAPABILITIES),
+        ("able", &[orbit_proto::HUB_URL_CAPABILITY][..]),
+    ] {
+        let known = orbit_proto::state::KnownRoles {
+            capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+            ..Default::default()
+        };
+        state.node_states.record_known_roles(node, known);
+    }
+    for configured in [None, Some(URL)] {
+        state.hub_url = configured.map(Into::into);
+        for node in ["old", "able", "unheard"] {
+            for kind in action::ALL {
+                let mut params = json!({"roles": []});
+                configure_order(&state, node, kind, &mut params)
+                    .await
+                    .unwrap();
+                let configures = matches!(*kind, action::NODE_CONVERGE | action::ROLE_ADD);
+                let wanted = configured.filter(|_| configures && node == "able");
+                let sent = params.get("hub_url").and_then(serde_json::Value::as_str);
+                assert_eq!(sent, wanted, "{kind} to {node}");
+            }
+        }
     }
 }
 

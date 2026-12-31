@@ -51,6 +51,7 @@ sequenceDiagram
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
       %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from NATS connection liveness (10 s disconnect grace) and the node's latest state (`orbit_node_state` bucket, no max age; stays current while online)
       %%> - uses the same role and health projection as `node:show`
+      %%> - each node carries `transport` as `node:show` does: `bus`, `nats`, or `null` while it is offline or inside the disconnect grace
       %%> - includes the item-by-item drift report for nodes the caller can read with `node:show`
       Note over GW: Include the reported kernel and OS reboot flag
       %%> - Each node can carry the same kernel observation as `node:show`. A missing observation or an unknown security result stays unknown.

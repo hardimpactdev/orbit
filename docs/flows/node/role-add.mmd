@@ -82,6 +82,7 @@ sequenceDiagram
       %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout) with step-keyed order ID `<operation>.role.add.<role>`
       %%> - the order carries the node's role `settings`, its PKI when it serves sites, for an app role the PHP and Bun runtime set and the approved provider CLIs, for `app-dev` the active `mail-dev` holder, and for `bus` the verified `orbit-bus` build (commit, SHA-256 and a download URL only that node can use) with the server's certificate, key and address; a node without an address in the WireGuard network gets no order
       %%> - the order carries `hub_public_key`, the Hub's ed25519 public key
+      %%> - the order carries `hub_url` as in `node:converge`, only to an agent that announces `hub.url`
       B->>N: Pull role.add order
       Note over N: Pin the Hub's public key<br/>ORBIT_HUB_PUBLIC_KEY in agent.env
       %%> What it does:

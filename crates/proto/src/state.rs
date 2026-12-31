@@ -255,6 +255,10 @@ pub struct AgentState {
     /// The Hub's ed25519 public key the agent pinned, unpadded base64url ([`crate::Heartbeat::hub_public_key`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_public_key: Option<String>,
+    /// The Hub's HTTP origin the agent checked and keeps, as [`crate::hub_url::parse`] writes it. `None` from an agent
+    /// that keeps none yet, or cannot ([`crate::HUB_URL_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
 }
 
 impl Serialize for NodeState {
@@ -1141,6 +1145,7 @@ mod tests {
             seal_key: "base64-seal-key".into(),
             ai_router_direct_ready: true,
             hub_public_key: Some("A".repeat(43)),
+            hub_url: Some("https://hub.example.com:8443".into()),
         });
         s.boot_id = Some(boot_id);
         s.seq = 7;
@@ -1152,13 +1157,16 @@ mod tests {
         assert_eq!(report["agent"]["runtime_version"], "v42");
         assert_eq!(report["agent"]["seal_key"], "base64-seal-key");
         assert_eq!(report["agent"]["hub_public_key"], "A".repeat(43));
-        let mut unpinned = report.clone();
-        unpinned["agent"]
-            .as_object_mut()
-            .unwrap()
-            .remove("hub_public_key");
-        let unpinned: NodeState = serde_json::from_value(unpinned).unwrap();
-        assert_eq!(unpinned.agent.unwrap().hub_public_key, None);
+        assert_eq!(report["agent"]["hub_url"], "https://hub.example.com:8443");
+        let mut older = report.clone();
+        let facts = older["agent"].as_object_mut().unwrap();
+        facts.remove("hub_public_key");
+        facts.remove("hub_url");
+        let older: NodeState = serde_json::from_value(older).unwrap();
+        let facts = older.agent.unwrap();
+        assert_eq!((&facts.hub_public_key, &facts.hub_url), (&None, &None));
+        let again = serde_json::to_value(facts).unwrap();
+        assert!(again.get("hub_url").is_none(), "{again}");
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 

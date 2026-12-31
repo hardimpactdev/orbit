@@ -98,6 +98,7 @@ impl Facts {
             seal_key: self.seal_key.clone(),
             ai_router_direct_ready: settled && self.direct.get(),
             hub_public_key: self.hub_key.text(),
+            hub_url: None,
         }
     }
 

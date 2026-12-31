@@ -54,7 +54,7 @@ All target nodes run concurrently (`operations::converge::run`, `join_all`), one
 
 | Action | Params | Answer |
 | --- | --- | --- |
-| `node.converge` | `{"roles": [..], "full": bool, "settings": {..}, "pki"?: {"root", "intermediate", "key"}}` (the PKI only for a node with a serving role; [`crate::pki::for_roles`] issues or reissues the intermediate first) | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
+| `node.converge` | `{"roles": [..], "full": bool, "settings": {..}, "hub_public_key": base64url, "hub_url"?: origin, "pki"?: {"root", "intermediate", "key"}}` (the PKI only for a node with a serving role; [`crate::pki::for_roles`] issues or reissues the intermediate first) | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
 | `tool.converge` | `{"repositories": [{"repository", "packages"}..], "tools": [<tool input>..]}` | the Tool family's answer, stored as `result.nodes.<node>.tools` |
 
 The agent reads the node again and skips a role in sync by now unless `full`, runs the rest in order and stops at the first failure. The Hub records the returned `state` at once.
