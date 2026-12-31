@@ -1718,7 +1718,7 @@ async fn on_end(
             };
             // The start still waits on this query: it returns the recoverable error, and a
             // terminal here would fail the run the engine recovers.
-            let mut outs = if missing && state.mapper.start_pending() {
+            let mut outs = if state.mapper.start_pending() {
                 state.mapper.withdraw_start()
             } else {
                 Vec::new()
@@ -2502,25 +2502,6 @@ impl ClaudeSession {
         Ok(live_change)
     }
 
-    /// The provider's continuation turn: replays the output held for it.
-    async fn start_continuation(&self, mut input: TurnInput) -> ProviderResult<()> {
-        let (outs, query) = {
-            let mut state = self.inner.lock();
-            if state.mapper.turn_active() {
-                return Err(failed_err("start_turn", "a turn is running"));
-            }
-            let Some(live) = &state.live else {
-                return Err(ProviderError::SessionStopped);
-            };
-            let query = live.query.clone();
-            let mode = live.permission_mode.clone();
-            adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
-            (state.mapper.begin_continuation(&input, &mode), query)
-        };
-        self.inner.deliver(Some(&query), outs).await;
-        Ok(())
-    }
-
     async fn start_turn_inner(&self, mut input: TurnInput) -> ProviderResult<()> {
         // Upstream emits the provider turn right after `query()`, which returns at once. Ours opens
         // the query through the SDK host, and on a cold start the host first has to launch
@@ -2622,7 +2603,9 @@ impl ClaudeSession {
                     let outs = if self.inner.start_abandoned(run_id) {
                         // The engine ended the run; the early turn ends as Stop ends a turn.
                         self.inner.lock().mapper.abandon_start()
-                    } else if is_missing_session_err(&error) {
+                    } else if is_missing_session_err(&error)
+                        || error == ProviderError::SessionStopped
+                    {
                         // A terminal here would fail the run the engine recovers.
                         self.inner.lock().mapper.withdraw_start()
                     } else {
@@ -2630,7 +2613,7 @@ impl ClaudeSession {
                     };
                     self.inner.deliver(None, outs).await;
                 }
-                return Err(error);
+                return Err(error.before_prompt());
             }
         };
         self.inner.lock().turn_prompt_effort = effort.clone();
@@ -2647,7 +2630,7 @@ impl ClaudeSession {
                     {
                         missing_session_err(&native)
                     }
-                    _ => ProviderError::SessionStopped,
+                    _ => ProviderError::TurnNotSent,
                 });
             };
             let mode = state
@@ -2668,7 +2651,6 @@ impl ClaudeSession {
             // A reused query may have received init before the turn attached.
             let fallback = state.take_auto_fallback();
             let uuid = SystemEnv.uuid();
-            state.mapper.set_prompt_uuid(&uuid);
             let native = state
                 .live
                 .as_ref()
@@ -2681,6 +2663,9 @@ impl ClaudeSession {
             (outs, fallback, query, uuid, content, offer)
         };
         inner.deliver_with_fallback(&query, outs, fallback).await;
+        // Publishing the early turn can yield while the query exits. Keep the start
+        // pending until we actually hand the prompt to the SDK host.
+        inner.lock().mapper.set_prompt_uuid(&uuid);
         let offered = query
             .input(
                 user_message_value(content, &uuid, Delivery::Turn),
@@ -2698,12 +2683,18 @@ impl ClaudeSession {
                 if state.live.as_ref().is_some_and(left_no_session) {
                     state.mapper.drop_prompt();
                 }
-                state
-                    .mapper
-                    .on_exit(false, "The Claude process stopped before the turn started.")
+                // Query::input reports SessionStopped only before handing anything to the writer.
+                // A failed request after that point has an unknown outcome.
+                if error == ProviderError::SessionStopped {
+                    state.mapper.withdraw_start()
+                } else {
+                    state
+                        .mapper
+                        .on_exit(false, "The Claude process stopped before the turn started.")
+                }
             };
             inner.deliver(None, outs).await;
-            return Err(error);
+            return Err(error.before_prompt());
         }
         if let Some(offer) = offer {
             inner.lock().app_context.accepted(offer);
@@ -3328,14 +3319,44 @@ impl Session for ClaudeSession {
     /// A message the provider asked for (`createdBy: agent`, `creationSource: provider`) starts
     /// a turn that shows the output Claude already holds, and sends no prompt
     /// (`isClaudeProviderContinuationTurn`).
+    fn replay_continuation(
+        &self,
+        mut input: TurnInput,
+        generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async move {
+            let _serial = self.inner.turn_control.lock().await;
+            if self.inner.start_abandoned(input.run_id.as_str()) {
+                return Err(abandoned_error());
+            }
+            let (outs, query) = {
+                let mut state = self.inner.lock();
+                if state.mapper.turn_active() {
+                    return Err(failed_err("start_turn", "a turn is running"));
+                }
+                let Some(live) = state
+                    .live
+                    .as_ref()
+                    .filter(|l| l.query.is_open() && state.mapper.owns_wake(&generation))
+                else {
+                    return Ok(false);
+                };
+                let query = live.query.clone();
+                let mode = live.permission_mode.clone();
+                adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
+                (state.mapper.begin_continuation(&input, &mode), query)
+            };
+            self.inner.deliver(Some(&query), outs).await;
+            Ok(true)
+        })
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let _serial = self.inner.turn_control.lock().await;
             let run_id = input.run_id.as_str().to_owned();
             let result = if self.inner.start_abandoned(&run_id) {
                 Err(abandoned_error())
-            } else if input.message.is_provider_continuation() {
-                self.start_continuation(input).await
             } else {
                 self.start_turn_inner(input).await
             };

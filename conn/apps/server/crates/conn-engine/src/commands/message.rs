@@ -51,6 +51,8 @@ pub(super) struct MessageDispatch {
     pub(super) title_seed: Option<String>,
     /// A wake the server queued (`{ source, outcome, summary }`): shown as a notice.
     pub(super) notification: Option<Value>,
+    /// The originating provider thread and the specific buffer offered for replay.
+    pub(super) provider_continuation: Option<Value>,
     /// Internal only. An Orbit task or terminal PR wake survives an unread steer.
     #[serde(default)]
     pub(super) active_wake: bool,
@@ -1053,6 +1055,9 @@ fn message_metadata(message: &mut Value, c: &MessageDispatch) {
     }
     if let Some(notification) = &c.notification {
         message["notification"] = notification.clone();
+        if let Some(origin) = &c.provider_continuation {
+            message["providerContinuation"] = origin.clone();
+        }
     }
     if let Some(sender) = &c.sender_thread_id {
         message["senderThreadId"] = json!(sender);

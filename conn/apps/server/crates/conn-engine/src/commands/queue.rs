@@ -67,8 +67,8 @@ pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool
     Ok(released)
 }
 
-/// Cancels the queued runs of buffered provider notifications: their output lived in the
-/// provider process that is gone (upstream's `isBufferedProviderNotification` at recovery).
+/// Only discard buffer-only notifications. A saved completion survives process loss
+/// and follows the same restart hold as other queued messages.
 pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
     for run in queued_runs(tx, thread_id)? {
         let message_id = run["userMessageId"].as_str().unwrap_or_default();
@@ -79,6 +79,7 @@ pub(crate) fn cancel_buffered_notifications(tx: &mut Tx<'_>, thread_id: &str) ->
                     && m["creationSource"] == "provider"
                     && !is_null(&m, "notification")
                     && is_null(&m, "delegatedCompletion")
+                    && !m["providerContinuation"]["generation"].is_string()
             });
         if buffered {
             let run_id = run["id"].as_str().unwrap_or_default();
@@ -337,7 +338,8 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .collect()
     };
     let pr_wake = crate::pull_requests::is_watch_wake(&message);
-    let edited_wake = pr_wake
+    let edited_wake = message["providerContinuation"].is_object()
+        || pr_wake
         || crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?
         || (message["activeWake"] == true && message["creationSource"] == "server");
     if edited_wake {
@@ -345,7 +347,7 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
         message["createdBy"] = json!("user");
         if let Some(fields) = message.as_object_mut() {
             fields.remove("activeWake");
-            if pr_wake {
+            if pr_wake || fields.remove("providerContinuation").is_some() {
                 fields.remove("notification");
             }
         }
@@ -528,6 +530,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         for field in [
             "context",
             "notification",
+            "providerContinuation",
             "scheduledTaskId",
             "senderThreadId",
             "linkedSender",
@@ -593,6 +596,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         title_seed: None,
         target_capabilities: None,
         active_wake: message["activeWake"] == true,
+        provider_continuation: message.get("providerContinuation").cloned(),
         notification: message
             .get("notification")
             .filter(|v| v.is_object())

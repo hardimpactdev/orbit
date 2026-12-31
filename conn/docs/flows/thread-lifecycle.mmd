@@ -19,6 +19,7 @@ sequenceDiagram
   Server->>Engine: Append thread.created<br/>SQLite event store
   %%> What it does:
   %%> - `conn-engine` validates project existence, optional worktree setup (`conn-vcs`), and model/runtime/interaction modes
+  %%> - A launch in a folder another project owns fails with `folder_owned_by_other_project` before thread creation
   %%> - Appends `thread.created` atomically to SQLite and updates shell/thread read projections
   Engine-->>Client: Broadcast shell & thread snapshot<br/>FromServer::Chunk + Ack
   %%> Flow control:
@@ -57,6 +58,8 @@ sequenceDiagram
   %%> - Cancel superseded steers still in the outbox. Check again before sending a steer, recovering an unread steer or starting a queued run
   %%> - An edited wake becomes user work. Keep delivery receipts for edited and cancelled wakes so retries cannot queue them again
   par Provider execution
+    %%> - A background wake saves its completion and origin in the queue. Only the owning provider session and buffer generation can replay it. After loss, deliver the saved evidence to the native conversation
+    %%> - Reopen once for a stopped session only when the provider proves the prompt was never sent. Keep the same run and message. A lost reply never authorizes a second prompt
     Engine->>Provider: Start or resume provider turn<br/>Claude SDK · Codex RPC · ACP stdio
     %%> Provider adapters:
     %%> - `conn-provider-claude` drives Claude Code through the Node Agent SDK host (`helpers/sdk-host`)

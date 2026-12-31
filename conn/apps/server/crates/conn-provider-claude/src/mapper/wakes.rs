@@ -51,6 +51,12 @@ pub(crate) struct Report {
     /// `completed`, `failed`, `cancelled`, `updated` or `unknown`.
     pub outcome: &'static str,
     pub child_thread_id: Option<String>,
+    pub summary: Option<String>,
+}
+
+pub(crate) fn summary(text: Option<&str>) -> Option<String> {
+    text.filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(4096).collect())
 }
 
 /// `claudeTaskOutcome`.
@@ -217,6 +223,18 @@ impl Wakes {
         self.detail = None;
     }
 
+    pub(crate) fn completions(&self) -> Vec<conn_provider::BackgroundCompletion> {
+        self.reports
+            .iter()
+            .map(|(id, report, _)| conn_provider::BackgroundCompletion {
+                task_id: id.clone(),
+                outcome: report.outcome.into(),
+                exit_code: None,
+                output: report.summary.clone(),
+            })
+            .collect()
+    }
+
     /// `takeWakeReports`.
     pub(crate) fn take(&mut self) -> Vec<Report> {
         self.reports.drain(..).map(|(_, r, _)| r).collect()
@@ -254,6 +272,7 @@ mod tests {
             label: label.map(str::to_string),
             outcome,
             child_thread_id: None,
+            summary: None,
         }
     }
 

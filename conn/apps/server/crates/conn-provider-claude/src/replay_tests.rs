@@ -2699,6 +2699,37 @@ fn task<'a>(roster: &'a Value, task_id: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn a_command_wake_keeps_evidence_but_loses_replay_ownership_on_exit() {
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("s");
+    mapper.begin_turn(&turn_input(1, &thread, "run", "full-access"), "default");
+    launch(&mut mapper, "bg", Some("toolu-bg"), "Run tests");
+    roster_now(&mut mapper, &thread, "bg");
+    mapper.handle(Inbound::from_value(final_result("waiting")));
+    mapper.handle(Inbound::from_value(finished(
+        "bg",
+        Some("toolu-bg"),
+        "failed",
+    )));
+    let wakes = wake_turn(&mut mapper);
+    let generation = wakes[0]["delivery"]["live_replay"]["generation"]
+        .as_str()
+        .unwrap();
+    assert!(mapper.owns_wake(generation));
+    mapper.on_exit(false, "lost CLI");
+    mapper.new_process(2);
+    assert!(!mapper.owns_wake(generation));
+    assert_eq!(wakes[0]["detail"], "bg failed");
+    assert_eq!(
+        wakes[0]["delivery"]["live_replay"]["completions"],
+        json!([{"taskId":"bg","outcome":"failed","output":"bg failed"}])
+    );
+    let next = wake_turn(&mut mapper);
+    assert_ne!(next[0]["delivery"]["live_replay"]["generation"], generation);
+    assert!(!mapper.owns_wake(generation));
+}
+
+#[test]
 fn idle_process_exit_clears_awaited_commands_and_owed_wakes() {
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     let thread = provider_thread("s");

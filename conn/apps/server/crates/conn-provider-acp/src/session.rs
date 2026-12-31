@@ -1365,20 +1365,6 @@ impl AcpSession {
             let connection = runtime.connection.clone();
             let generation = runtime.generation;
             let session_id = state.session_id.clone().unwrap_or_default();
-            // A provider continuation sends no prompt: it replays the buffered wake turn.
-            if flavor.background.is_some() && input.message.is_provider_continuation() {
-                let outs = state
-                    .mapper
-                    .begin_turn(&input, &session_id, &input.message.text);
-                let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
-                let requests = std::mem::take(&mut state.detached_requests);
-                drop(state);
-                inner.drain_events(false).await;
-                for (id, params) in requests {
-                    handle_permission(inner, generation, id, &params).await;
-                }
-                return Ok(());
-            }
             let instruction_state = InstructionState {
                 plan_mode: serde_json::to_value(input.runtime_policy.interaction_mode)
                     .ok()
@@ -1534,22 +1520,18 @@ impl AcpSession {
             if let Some(request_id) = state.prompt_request {
                 state.set_delivery(request_id, pending_delivery);
             }
-            let outs = state.mapper.begin_turn(&input, &session_id, &user_text);
-            let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
+            // None means the request never entered the writer. Publish no turn or terminal
+            // until the writer owns the prompt.
             if state.prompt_request.is_none() {
                 state.active_prompt = None;
                 state.deliveries.clear();
                 state.retry_prompt = None;
                 state.initial_prompt.clear();
                 state.restart_required = true;
-                let mut outs = state.mapper.prompt_rejected();
-                outs.extend(state.mapper.prompt_settled(PromptOutcome::Failed {
-                    message: "The ACP agent closed before accepting this prompt.".to_owned(),
-                    code: None,
-                }));
-                inner.deliver_and_unlock(state, outs).await;
-                return Err(ProviderError::SessionStopped);
+                return Err(ProviderError::TurnNotSent);
             }
+            let outs = state.mapper.begin_turn(&input, &session_id, &user_text);
+            let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
             inner.arm_inactivity(&mut state);
         }
         inner.drain_events(false).await;
@@ -1997,7 +1979,7 @@ impl Inner {
             state.deliveries.clear();
             state.superseded_requests.clear();
             state.incomplete_turn_usage = false;
-            state.mapper.reset_compaction();
+            state.mapper.reset_runtime();
             state.cleared_compaction_epoch = state.mapper.compaction_epoch();
             state.profile_mcp_log = profile_mcp_log.filter(|_| self.config.profile.is_some());
             let stopper = Stopper::new(stop);
@@ -5240,10 +5222,53 @@ impl Session for AcpSession {
         *crate::lock(&self.inner.goal_stop_check) = Some(check);
     }
 
+    fn replay_continuation(
+        &self,
+        input: TurnInput,
+        generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async move {
+            let inner = &self.inner;
+            let _transition = inner.activation.lock().await;
+            let mut state = inner.state.lock().await;
+            inner.check_abandoned(input.run_id.as_str())?;
+            let Some(runtime) = &state.runtime else {
+                return Ok(false);
+            };
+            let runtime_generation = runtime.generation;
+            let Some(session_id) = state.session_id.clone() else {
+                return Ok(false);
+            };
+            if state.closed
+                || state.restart_required
+                || acp_native_thread_id(&input.provider_thread)? != session_id
+            {
+                return Ok(false);
+            }
+            if state.mapper.has_turn() {
+                return Err(protocol_error("ACP provider turn is still active"));
+            }
+            let Some(outs) = state.mapper.begin_replay(&input, &session_id, &generation) else {
+                return Ok(false);
+            };
+            let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
+            let requests = std::mem::take(&mut state.detached_requests);
+            drop(state);
+            inner.drain_events(false).await;
+            for (id, params) in requests {
+                handle_permission(inner, runtime_generation, id, &params).await;
+            }
+            Ok(true)
+        })
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let run_id = input.run_id.as_str().to_owned();
-            let result = Box::pin(self.start_turn_checked(input)).await;
+            // start_turn_checked has no fallible step after the writer takes session/prompt.
+            let result = Box::pin(self.start_turn_checked(input))
+                .await
+                .map_err(ProviderError::before_prompt);
             let mut abandoned = self
                 .inner
                 .abandoned_run

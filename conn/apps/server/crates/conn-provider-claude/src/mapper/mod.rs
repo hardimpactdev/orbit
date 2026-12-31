@@ -131,7 +131,7 @@ pub struct Mapper<E: Env> {
     last_ctx: Option<ParentCtx>,
     /// Root frames that arrived with no turn running (a background subagent woke Claude).
     wake: VecDeque<Inbound>,
-    continuation_requested: bool,
+    wake_generation: Option<String>,
     /// The last todo list per kind of source, so a new list supersedes it.
     latest_todo: Option<Value>,
     task_list: Option<Vec<TaskEntry>>,
@@ -469,7 +469,7 @@ impl<E: Env> Mapper<E> {
             process_generation: 0,
             last_ctx: None,
             wake: VecDeque::new(),
-            continuation_requested: false,
+            wake_generation: None,
             latest_todo: None,
             task_list: None,
             context_windows: HashMap::new(),
@@ -519,6 +519,9 @@ impl<E: Env> Mapper<E> {
         generation: u64,
         initial_ledger: Option<ModelLedger>,
     ) {
+        self.wake_generation = None;
+        self.wake.clear();
+        self.wakes.clear();
         self.process_generation = generation;
         self.ledger = initial_ledger;
         self.echo_mode = EchoMode::Unknown;
@@ -559,7 +562,7 @@ impl<E: Env> Mapper<E> {
     pub fn has_pending_background_work(&self) -> bool {
         // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
         self.subagents.any_running()
-            || self.continuation_requested
+            || self.wake_generation.is_some()
             || !self.roster.is_empty()
             || self.scheduled.due.is_some()
             || self.has_session_crons
@@ -659,7 +662,7 @@ impl<E: Env> Mapper<E> {
         self.has_session_crons = false;
         self.wakes.clear();
         self.wake.clear();
-        self.continuation_requested = false;
+        self.wake_generation = None;
         if had {
             self.emit_roster(out);
         }
@@ -711,7 +714,7 @@ impl<E: Env> Mapper<E> {
         let now = self.env.now();
         // A user turn retires output held for a continuation that never started.
         self.wake.clear();
-        self.continuation_requested = false;
+        self.wake_generation = None;
         self.subagents.prune_settled();
         self.roster.release_notifications();
         let selection = conn_contract::to_json(&input.model_selection);
@@ -803,10 +806,14 @@ impl<E: Env> Mapper<E> {
         out
     }
 
+    pub(crate) fn owns_wake(&self, generation: &str) -> bool {
+        self.wake_generation.as_deref() == Some(generation)
+    }
+
     /// Opens a continuation turn and replays the output held for it.
     pub fn begin_continuation(&mut self, input: &TurnInput, permission_mode: &str) -> Vec<Out> {
         let held: Vec<Inbound> = self.wake.drain(..).collect();
-        self.continuation_requested = false;
+        self.wake_generation = None;
         self.wakes.detail = None;
         // The continuation takes in the notifications it was asked for.
         self.roster.clear_tombstones();
@@ -1704,12 +1711,13 @@ impl<E: Env> Mapper<E> {
 
     /// A turn is open whose prompt has not gone out: its start is still running.
     pub(super) fn start_pending(&self) -> bool {
-        self.turn.as_ref().is_some_and(|t| t.prompt_uuid.is_none())
+        self.turn
+            .as_ref()
+            .is_some_and(|t| !t.continuation && t.prompt_uuid.is_none())
     }
 
-    /// The start found its native session gone (`session/resume`), and the engine recovers the
-    /// run in a fresh session. The turn opened for it closes without a terminal, which would
-    /// end the run, and its prompt counts as dropped. Upstream opens no turn before the query.
+    /// The query ended before submission or could not resume. Drop the early turn
+    /// without a terminal so the engine can finish or recover the same start.
     pub fn withdraw_start(&mut self) -> Vec<Out> {
         self.drop_prompt();
         let mut out = Vec::new();
@@ -1909,7 +1917,7 @@ impl<E: Env> Mapper<E> {
             return out;
         }
         self.wake.clear();
-        self.continuation_requested = false;
+        self.wake_generation = None;
         self.wakes.clear();
         // An exited process loses its wakeup.
         self.scheduled.clear();
@@ -3989,13 +3997,15 @@ impl<E: Env> Mapper<E> {
     /// `offerWakeContinuation`: asks the engine for a continuation turn, once per wake, with
     /// the wake's notice and the last notification's summary as its text.
     fn request_continuation(&mut self, out: &mut Vec<Out>) {
-        if self.continuation_requested {
+        if self.wake_generation.is_some() {
             return;
         }
         let Some(ctx) = &self.last_ctx else {
             return;
         };
-        self.continuation_requested = true;
+        let generation = self.env.uuid();
+        self.wake_generation = Some(generation.clone());
+        let completions = self.wakes.completions();
         let mut reports = self.wakes.take();
         // A wake with no finished work while a Monitor runs is the Monitor's event.
         if reports.is_empty() && self.roster.has_monitor() {
@@ -4004,15 +4014,39 @@ impl<E: Env> Mapper<E> {
                 label: None,
                 outcome: "updated",
                 child_thread_id: None,
+                summary: None,
             });
         }
         out.push(event(ProviderEvent::ContinuationRequested(
             ContinuationRequest {
                 thread_id: ctx.thread_id.as_str().into(),
                 provider_thread_id: ctx.provider_thread_id.as_str().into(),
-                detail: self.wakes.detail.clone(),
+                detail: self.wakes.detail.clone().or_else(|| {
+                    self.wake.iter().find_map(|frame| {
+                        let text = match frame {
+                            Inbound::Assistant(msg) => {
+                                msg.message.content.iter().find_map(|block| match block {
+                                    Block::Text { text } => Some(text),
+                                    _ => None,
+                                })
+                            }
+                            Inbound::StreamEvent(msg) => match &msg.event {
+                                StreamEvent::ContentBlockDelta {
+                                    delta: Delta::TextDelta { text },
+                                    ..
+                                } => Some(text),
+                                _ => None,
+                            },
+                            _ => None,
+                        }?;
+                        Some(text.chars().take(8192).collect())
+                    })
+                }),
                 notification: wakes::notification(&reports),
-                delivery: None,
+                delivery: Some(conn_provider::ContinuationDelivery::LiveReplay {
+                    generation,
+                    completions,
+                }),
                 voice_turn: None,
             },
         )));
@@ -4034,6 +4068,7 @@ impl<E: Env> Mapper<E> {
                         kind: wakes::Kind::from_task_kind(task["kind"].as_str()),
                         label: task["description"].as_str().map(str::to_string),
                         outcome,
+                        summary: wakes::summary(msg.summary.as_deref()),
                         child_thread_id: task["childThreadId"].as_str().map(str::to_string),
                     },
                 );
@@ -4047,6 +4082,7 @@ impl<E: Env> Mapper<E> {
                     kind: wakes::Kind::Subagent,
                     label: title,
                     outcome,
+                    summary: wakes::summary(msg.summary.as_deref()),
                     child_thread_id: Some(child),
                 },
             );
@@ -4074,6 +4110,7 @@ impl<E: Env> Mapper<E> {
                     kind,
                     label: task["description"].as_str().map(str::to_string),
                     outcome,
+                    summary: wakes::summary(msg.summary.as_deref()),
                     child_thread_id: task["childThreadId"].as_str().map(str::to_string),
                 },
             );
@@ -4087,6 +4124,7 @@ impl<E: Env> Mapper<E> {
                     kind: wakes::Kind::Subagent,
                     label: title,
                     outcome,
+                    summary: wakes::summary(msg.summary.as_deref()),
                     child_thread_id: Some(child),
                 },
             );

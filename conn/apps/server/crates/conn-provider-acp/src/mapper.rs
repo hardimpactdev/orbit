@@ -375,8 +375,9 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    /// A new runtime starts without compaction state (`restartRuntimeAfterTeardownIfRequired`).
-    pub(crate) fn reset_compaction(&mut self) {
+    /// An intentional restart can bypass the exit callback of the discarded process.
+    pub(crate) fn reset_runtime(&mut self) {
+        self.bg.clear_exit_state();
         self.compaction_marker = None;
         self.completed_compactions.clear();
     }
@@ -507,15 +508,34 @@ impl<E: Env> Mapper<E> {
         session_id: &str,
         user_text: &str,
     ) -> Vec<Out> {
+        self.open_turn(input, session_id, user_text, false)
+    }
+
+    /// Only this path may drain frames. A provider author on a stored message alone
+    /// does not establish that this runtime owns a buffered reply.
+    pub(crate) fn begin_replay(
+        &mut self,
+        input: &TurnInput,
+        session_id: &str,
+        generation: &str,
+    ) -> Option<Vec<Out>> {
+        self.owns_wake(generation, session_id)
+            .then(|| self.open_turn(input, session_id, &input.message.text, true))
+    }
+
+    fn open_turn(
+        &mut self,
+        input: &TurnInput,
+        session_id: &str,
+        user_text: &str,
+        continuation: bool,
+    ) -> Vec<Out> {
         let mut out = Vec::new();
         self.context_window = input.context_window;
-        // Continuations consume existing wake traffic without re-prompting the agent.
-        let continuation =
-            self.flavor.background.is_some() && input.message.is_provider_continuation();
         let app_owned = input.message.created_by == conn_contract::OrchestrationV2Actor::Agent
             && input.message.creation_source
                 == conn_contract::OrchestrationV2CreationSource::Server;
-        let was_requested = self.background_turn_start(
+        self.background_turn_start(
             input.thread_id.as_str(),
             input.provider_thread.id.as_str(),
             continuation,
@@ -646,7 +666,7 @@ impl<E: Env> Mapper<E> {
             &mut out,
         );
         if continuation {
-            self.drain_continuation(was_requested, &mut out);
+            self.drain_continuation(&mut out);
         }
         out
     }
@@ -3327,7 +3347,7 @@ mod tests {
         mapper.mark_compacted(None);
         mapper.clear_compaction_marker(seen);
         assert!(mapper.compaction_marker().is_some());
-        mapper.reset_compaction();
+        mapper.reset_runtime();
         assert_eq!(mapper.compaction_marker(), None);
     }
 

@@ -379,6 +379,16 @@ pub trait Session: Send + Sync {
     /// Sends one user message and starts a turn. Ends with [`ProviderEvent::TurnTerminal`].
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>>;
 
+    /// Atomically take this generation's buffered wake without sending a prompt. False
+    /// means no turn was started and the engine must deliver the saved completion as text.
+    fn replay_continuation(
+        &self,
+        _input: TurnInput,
+        _generation: String,
+    ) -> BoxFuture<'_, ProviderResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Adds a message to the running turn.
     fn steer_turn(&self, _input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
         unsupported("steer_turn")
@@ -678,6 +688,29 @@ pub struct ThreadSnapshot {
     pub runtime_requests: Vec<RuntimeRequest>,
 }
 
+/// A live replay is a single offer, invalidated even if the same session later buffers
+/// another wake. Its evidence travels through the same redaction path as message text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationDelivery {
+    MessageText,
+    LiveReplay {
+        generation: String,
+        completions: Vec<BackgroundCompletion>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCompletion {
+    pub task_id: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
 /// What [`ProviderEvent::ContinuationRequested`] carries (`ProviderContinuationRequest`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -689,11 +722,9 @@ pub struct ContinuationRequest {
     /// `source`, `outcome`, `summary`). Absent: the engine's default notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<serde_json::Value>,
-    /// `delivery`: `Some("message_text")` when the detail is the whole wake and the provider
-    /// buffered nothing for it (Codex). The continuation message is then created by the
-    /// server (`creationSource: "server"`), else by the provider.
+    /// Voice turns already run and have no message delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<String>,
+    pub delivery: Option<ContinuationDelivery>,
     /// The native turn the provider already runs for something said in a voice call. The engine
     /// gives it a run at once, also during the call, and [`Session::start_turn`] takes that turn
     /// ([`TurnMessage::voice_turn`]) without a request to the provider.
@@ -1303,6 +1334,8 @@ pub enum ProviderError {
     Unsupported { operation: &'static str },
     /// No running session owns the thread.
     SessionStopped,
+    /// The session ended before submitting the prompt. Never use for a lost reply.
+    TurnNotSent,
     /// The provider needs the user to sign in.
     SignInRequired,
     /// The native protocol sent something unexpected.
@@ -1323,11 +1356,23 @@ pub enum ProviderError {
     },
 }
 
+impl ProviderError {
+    /// Only for operations known to precede prompt submission.
+    pub fn before_prompt(self) -> Self {
+        match self {
+            Self::SessionStopped => Self::TurnNotSent,
+            other => other,
+        }
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported { operation } => write!(f, "provider does not support {operation}"),
-            Self::SessionStopped => f.write_str("no running provider session owns this thread"),
+            Self::SessionStopped | Self::TurnNotSent => {
+                f.write_str("no running provider session owns this thread")
+            }
             Self::SignInRequired => f.write_str("provider requires sign-in"),
             Self::Protocol { detail } => write!(f, "provider protocol error: {detail}"),
             Self::ThreadInUse { detail } => f.write_str(detail),

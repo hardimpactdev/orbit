@@ -1,5 +1,5 @@
 use super::*;
-use conn_provider::ResumeThreadInput;
+use conn_provider::{ProviderError, ResumeThreadInput};
 
 fn all_frames(fixture: &Fixture) -> Vec<Value> {
     std::fs::read_to_string(fixture.dir.join("codex.stdin"))
@@ -935,6 +935,38 @@ async fn a_turn_names_the_model_its_thread_was_started_or_resumed_with() {
             .expect("the completed provider turn");
         assert_eq!(completed["providerTurn"]["model"], model);
     }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn a_lost_turn_start_reply_is_not_proof_the_request_was_unsent() {
+    let cases = r#"    *'"method":"turn/start"'*) exit 0 ;;"#;
+    let f = Fixture::open(
+        "lost-start",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    let error = f
+        .session
+        .start_turn(turn(&f.thread, 1, "one prompt"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, ProviderError::SessionStopped);
+    assert_eq!(
+        all_frames(&f)
+            .iter()
+            .filter(|v| v["method"] == "turn/start")
+            .count(),
+        1
+    );
+    f.session.close().await;
+    let error = f
+        .session
+        .start_turn(turn(&f.thread, 2, "unsent"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, ProviderError::TurnNotSent);
     f.finish().await;
 }
 
