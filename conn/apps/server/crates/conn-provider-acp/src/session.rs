@@ -3168,10 +3168,7 @@ impl Inner {
                 "mcpServers",
                 J::Arr(self.session_mcp_servers(initialize, mcp_servers)),
             )
-            .with_opt(
-                "_meta",
-                setup.and_then(|s| (s.meta)(initialize, mcp_servers)),
-            )
+            .with_opt("_meta", setup.and_then(|s| (s.meta)(initialize)))
     }
 
     /// `sessionMcpServers` over `acpMcpContext`: the HTTP entry when the agent offers HTTP
