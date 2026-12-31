@@ -78,7 +78,8 @@ sequenceDiagram
   %%> - Wait for the target to complete. Ignore withdrawn queue entries. A user message promoted into the turn still counts as later work and keeps the thread open, as does an unsuccessful turn
   %%> - Server wakes and restart continuations are automatic. Wait for them to finish. Guard the final write with the latest run id, including cancelled entries
   %%> - For an Orbit completion, wait for the steer to finish and follow any rebind. Record a permanent refusal as kept. After run recovery, reconcile failed, interrupted or cancelled targets
-  %%> - On startup, restore pending settlement watchers for bound runs, including completed runs. Wakes awaiting admission have no target yet
+  %%> - On startup, keep the thread open if the current target's steer was cancelled or failed. A rebound wake follows its new run
+  %%> - Restore pending settlement watchers for bound runs, including completed runs. Wakes awaiting admission have no target yet
   %%> Refusals:
   %%> - A run is active, or a message the user queued still waits
   Server->>Engine: Commit thread.settled<br/>watches · automatic runs · limit recovery

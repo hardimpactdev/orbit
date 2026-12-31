@@ -672,16 +672,16 @@ pub(crate) fn detach_edited_wake(
             [thread_id, message_id],
         )
         .map_err(err)?;
-    if detached != 0 {
-        tx.sql()
-            .execute(
-                "UPDATE orbit_task_completions SET outcome = 'kept'
-                 WHERE thread_id = ?1 AND wake_id = ?2 AND outcome = 'pending'",
-                [thread_id, message_id],
-            )
-            .map_err(err)?;
-    }
-    Ok(detached != 0)
+    // Older receipts lack wake_id, but their completions already recorded it.
+    let kept = tx
+        .sql()
+        .execute(
+            "UPDATE orbit_task_completions SET outcome = 'kept'
+             WHERE thread_id = ?1 AND wake_id = ?2 AND outcome = 'pending'",
+            [thread_id, message_id],
+        )
+        .map_err(err)?;
+    Ok(detached != 0 || kept != 0)
 }
 
 /// A skipped steer cannot settle its target. A follow-up already carrying the

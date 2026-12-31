@@ -1411,3 +1411,133 @@ async fn editing_a_queued_merge_keeps_its_receipt_and_retires_its_settlement() {
         "Review the results"
     );
 }
+
+#[tokio::test]
+async fn editing_a_merge_with_a_legacy_delivery_retires_its_completion() {
+    let db = TempDb::new("orbit-edit-legacy");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let end = merged(1, 1, "merge", true);
+    deliver(&engine, &end, "merge").await;
+    // A migrated receipt has only the event key and original run.
+    engine
+        .inner()
+        .write(|tx| {
+            tx.sql()
+                .execute_batch(
+                    "UPDATE orbit_task_wake_deliveries SET wake_id = NULL, task_id = NULL,
+               sequence = NULL, updated_at = NULL, is_terminal = NULL;
+             DELETE FROM receipts;",
+                )
+                .map_err(crate::store::err)
+        })
+        .await
+        .unwrap();
+    on_thread(
+        &engine,
+        "queued-run.edit",
+        "edit",
+        json!({"runId":"run:t1:2","text":"Review the results"}),
+    )
+    .await;
+    assert_eq!(completion_outcome(&engine, "merge").await, "kept");
+    let p = projection(&engine, "t1").await;
+    let edited = p["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["runId"] == "run:t1:2")
+        .unwrap();
+    assert_eq!(edited["creationSource"], "web");
+    assert_ne!(edited["activeWake"], true);
+    assert_eq!(
+        post(&engine, &end, "merge").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+}
+
+#[tokio::test]
+async fn orbit_steer_retries_a_locked_final_check_before_sending_once() {
+    let db = TempDb::new("orbit-steer-busy");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+    );
+    start_hanging_turn(&engine).await;
+    let (paused, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).steer_before_turn_pause = Some((paused, resume));
+    deliver(&engine, &merged(1, 1, "merge", true), "merge").await;
+    ready.await.unwrap();
+    engine
+        .inner()
+        .db(|store| store.raw().busy_timeout(Duration::from_millis(1)))
+        .await
+        .unwrap();
+    let locker = rusqlite::Connection::open(db.path()).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).steer_backoff_entered = Some(entered);
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    locker.execute_batch("COMMIT").unwrap();
+    let p = run_to_end(&engine, "t1", "run:t1:1").await;
+    assert_eq!(p["runs"][0]["status"], "completed");
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        settled_statuses(&db, "provider-turn.steer").await,
+        ["succeeded"]
+    );
+}
+
+#[tokio::test]
+async fn restart_keeps_completed_targets_whose_steers_never_reached_the_provider() {
+    let db = TempDb::new("orbit-restart-undelivered");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+    );
+    start_hanging_turn(&engine).await;
+    let (paused, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-turn.steer", paused, resume));
+    deliver(&engine, &merged(1, 1, "running", true), "running").await;
+    ready.await.unwrap();
+    deliver(&engine, &merged(2, 1, "pending", true), "pending").await;
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    assert_eq!(
+        outbox_statuses(&db, "provider-turn.steer"),
+        ["running", "pending"]
+    );
+    assert_eq!(engine.pending_orbit_settlements().await.unwrap().len(), 2);
+    drop(engine);
+    let (engine, _) = open(&db);
+    let _ = release.send(());
+    assert_eq!(
+        outbox_statuses(&db, "provider-turn.steer"),
+        ["cancelled", "cancelled"]
+    );
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    for key in ["running", "pending"] {
+        assert_eq!(completion_outcome(&engine, key).await, "kept");
+    }
+    assert!(engine.pending_orbit_settlements().await.unwrap().is_empty());
+    assert!(!is_settled(&engine).await);
+}

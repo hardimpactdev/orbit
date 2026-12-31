@@ -446,9 +446,7 @@ fn following_work(
     let mut cancelled = HashSet::new();
     let mut following = Vec::new();
     for r in projection["runs"].as_array().into_iter().flatten() {
-        if r["ordinal"].as_u64().unwrap_or(0) <= since_ordinal || r["id"].as_str() == target_id {
-            continue;
-        }
+        // A promotion can move an earlier queued message into a later run after reordering.
         if r["status"] == "cancelled"
             && (r["startedAt"].is_null()
                 || wake_id
@@ -458,7 +456,9 @@ fn following_work(
             if let Some(id) = r["userMessageId"].as_str() {
                 cancelled.insert(id);
             }
-        } else {
+        } else if r["ordinal"].as_u64().unwrap_or(0) > since_ordinal
+            && r["id"].as_str() != target_id
+        {
             following.push(r);
         }
     }
@@ -470,7 +470,9 @@ fn following_work(
     if !cancelled.is_empty()
         && users.clone().any(|m| {
             let run_id = m["runId"].as_str();
+            // A cross-provider promotion reuses the message as the new run's opening prompt.
             (run_id == target_id || (origin_run_id.is_some() && run_id == origin_run_id))
+                && m["id"] != run["userMessageId"]
                 && m["id"].as_str().is_some_and(|id| cancelled.contains(id))
                 && !automatic_message(m)
         })
@@ -800,6 +802,29 @@ mod tests {
         filings::fake::FakeFilings,
         tests::{Client, agent_of, client, fixture, launch_as_swamp, thread_field},
     };
+
+    #[test]
+    fn promotion_from_an_earlier_queue_position_blocks_both_settlements() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"merge","ordinal":3,"status":"completed","userMessageId":"wake"});
+        let mut p = json!({
+            "runs":[{"id":"earlier","ordinal":2,"userMessageId":"m","status":"cancelled","startedAt":null}],
+            "messages":[{"id":"m","runId":"earlier","role":"user","creationSource":"web"}],
+        });
+        let completion = conn_engine::OrbitCompletion {
+            thread_id: "t".into(),
+            task_id: 1,
+            event_key: "merge".into(),
+        };
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Ready);
+        // Reordering let run 3 start first. Promotion moved run 2's message into it.
+        p["messages"][0]["runId"] = json!("merge");
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Keep);
+        assert_eq!(
+            following_work(&run, Some(&completion), Some("merge"), &p),
+            Settlement::Keep
+        );
+    }
 
     #[test]
     fn only_the_restart_continuation_itself_is_automatic() {

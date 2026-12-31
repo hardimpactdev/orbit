@@ -1097,7 +1097,7 @@ impl Inner {
 
     /// Runs `f` on the writer connection and classifies a failed `StoreResult` as
     /// [`DispatchError::StoreBusy`] when SQLite reported `BUSY` or `LOCKED`.
-    async fn db_store<T: Send + 'static>(
+    pub(crate) async fn db_store<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
     ) -> Result<T, DispatchError> {

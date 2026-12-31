@@ -4345,12 +4345,32 @@ impl Inner {
                 // A newer delivery can arrive after this worker claimed its row.
                 // Recheck after resolving app context and the live provider turn.
                 if message["activeWake"] == true || message["creationSource"] == "server" {
-                    let (tid, rid, mid) = (thread_id.clone(), run_id.clone(), message_id.clone());
-                    if self
-                        .write(move |tx| crate::orbit_tasks::skip_stale_steer(tx, &tid, &rid, &mid))
-                        .await?
-                    {
-                        return Ok(());
+                    let mut failures = 0;
+                    loop {
+                        let (tid, rid, mid) =
+                            (thread_id.clone(), run_id.clone(), message_id.clone());
+                        let check = self
+                            .db_store(move |store| {
+                                let tx = store.tx()?;
+                                let skip =
+                                    crate::orbit_tasks::skip_stale_steer(&tx, &tid, &rid, &mid)?;
+                                tx.commit(None)?;
+                                Ok(skip)
+                            })
+                            .await;
+                        match check {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => break,
+                            Err(crate::engine::DispatchError::StoreBusy(error)) => {
+                                failures += 1;
+                                if !self.wait_steer_retry(failures).await {
+                                    return Err(format!(
+                                        "steer aborted during shutdown or ownership loss while checking wake: {error}"
+                                    ));
+                                }
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
                     }
                 }
                 // Atomically verify under the short gate lock after releasing `live.state` that
