@@ -19,8 +19,13 @@ export interface Entry {
   /** It has a line of its own in the chart. */
   readonly drawn?: boolean;
   readonly note?: string;
-  /** The note is there as a whole or not at all: the name has its room first. */
+  /** What the note says further: the first to go. */
+  readonly more?: string;
+  /** The note is there as a whole or not at all: the name has its room first. So is every note with a number, which cut
+   *  short says nothing. `false` is for a name in the note that has a number: an instance's may be cut. */
   readonly fits?: boolean;
+  /** The note is what matters: the name gives way to it. */
+  readonly firm?: boolean;
   /** What the note says is wrong. */
   readonly tone?: "warning";
   readonly value: string;
@@ -382,7 +387,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
               : !late
                 ? { value: "none behind", standing: "quiet" as const }
                 : at === undefined
-                  ? { note: `${count(late)} of ${count(all)} behind`, value: plural(oldest, "day"), standing: "age" as const }
+                  ? { note: `${count(late)} of ${count(all)} behind`, firm: true, value: plural(oldest, "day"), standing: "age" as const }
                   : { value: `${count(late)} behind` }),
             to: { view: UPDATE_PAGES[item.id] },
             tip: `${plural(item.total ?? 0, "update")} of ${item.id} in ${span}. ${late ? `${plural(late, item.id.slice(0, -1))} behind, the oldest for ${plural(oldest, "day")}` : "None is behind"}`,

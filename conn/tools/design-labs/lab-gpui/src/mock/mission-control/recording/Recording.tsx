@@ -80,6 +80,7 @@ export function Names({
   onPoint,
   open,
   label,
+  room = 0,
 }: {
   entries: readonly Entry[];
   hues?: Readonly<Record<string, number>>;
@@ -87,24 +88,31 @@ export function Names({
   onPoint?: (entry: Entry | undefined) => void;
   open: Open;
   label: string;
+  /** How many lines it keeps free for names that are not there yet. */
+  room?: number;
 }) {
   return (
     <ul className="mcx-recording-which" aria-label={label}>
+      {Array.from({ length: room }, (_, index) => (
+        <li key={index} className="mcx-recording-room" aria-hidden="true" />
+      ))}
       {entries.map((entry) => {
         const name = (
           <>
             <span className="mcx-recording-name">{entry.name}</span>
             {entry.note && (
-              <span className="mcx-recording-note" data-tone={entry.tone}>
+              <span className="mcx-recording-note" data-tone={entry.tone} data-firm={entry.firm}>
                 {entry.note}
               </span>
             )}
+            {entry.more && <span className="mcx-recording-note mcx-recording-more">{entry.more}</span>}
           </>
         );
+        const whole = !entry.firm && (entry.fits ?? /\d/.test(entry.note ?? ""));
         const words = (
           <>
             {entry.drawn && <i className="mcx-recording-key" data-hue={hues[entry.key]} />}
-            {entry.fits ? <span className="mcx-recording-fits">{name}</span> : name}
+            {whole ? <span className="mcx-recording-fits">{name}</span> : name}
             <span className="mcx-recording-value" data-standing={entry.standing}>
               {entry.value}
             </span>
@@ -297,7 +305,8 @@ export function Recording({
               {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
               {!quiet && track.whose && <span className="mcx-recording-whose">{track.whose(at)}</span>}
             </StatisticText>
-            {!quiet && <WordsUnder words={track.words(at)} />}
+            {/* While it loads they have their line already */}
+            {waiting ? <WordsUnder words={{ text: "\u00a0" }} /> : !quiet && <WordsUnder words={track.words(at)} />}
           </>
         );
         return (
@@ -326,7 +335,7 @@ export function Recording({
                 {chart}
               </div>
             )}
-            {names && <Names entries={quiet ? [] : (track.entries?.(at, pointed) ?? [])} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />}
+            {names && <Names {...(waiting && { room: track.entries?.().length ?? 0 })} entries={quiet ? [] : (track.entries?.(at, pointed) ?? [])} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />}
           </section>
         );
       })}

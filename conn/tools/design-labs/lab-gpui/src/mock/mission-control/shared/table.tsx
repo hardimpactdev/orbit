@@ -1,6 +1,6 @@
 // A list with columns: as much room over and under a row's words as beside them, and headings in capitals. A column
 // drops out below its `from` width.
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Children, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../Icon";
 import "./shared.css";
 
@@ -52,7 +52,7 @@ export function Table<Row>({
   /** The `rowId` of the row whose detail shows beside the table. */
   selected?: string;
   /** A second, quiet line in the first cell, shown only while a column is left out: `out` has their keys. A row for
-   *  which it is `null` has none. */
+   *  which it says nothing, `null`, an empty list or empty words, has none and is as high as any other. */
   detail?: (row: Row, out: readonly string[]) => ReactNode;
   /** The column and direction at first, for columns with `sort`. */
   sortedBy?: Order;
@@ -122,7 +122,8 @@ export function Table<Row>({
         </thead>
         <tbody>
           {sorted.map((row) => {
-            const more = detail && out.length > 0 ? detail(row, out) : null;
+            const words = detail && out.length > 0 ? detail(row, out) : null;
+            const more = Children.toArray(words).some((part) => part !== "") ? words : null;
             return (
               <tr
                 key={rowId(row)}

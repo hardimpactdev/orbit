@@ -320,6 +320,9 @@
   min-width: 0;
   margin: 0;
 }
+.mcx-recording-room {
+  height: 20px;
+}
 .mcx-recording-entry {
   display: flex;
   align-items: baseline;
@@ -378,6 +381,10 @@ button.mcx-recording-entry {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+/* A name that gives way to its note. */
+.mcx-recording-note[data-firm] {
+  flex: none;
+}
 /* A note that would not fit goes to a second line, which is not seen: whole or not at all. */
 .mcx-recording-fits {
   display: flex;
@@ -394,6 +401,10 @@ button.mcx-recording-entry {
 }
 .mcx-recording-fits > .mcx-recording-note {
   flex: none;
+}
+/* It reads on from the words before it. */
+.mcx-recording-fits > .mcx-recording-more {
+  margin-inline-start: -5px;
 }
 .mcx-recording-note[data-tone="warning"] {
   color: var(--state-warning);

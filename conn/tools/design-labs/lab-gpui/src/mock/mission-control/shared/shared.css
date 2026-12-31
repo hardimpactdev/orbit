@@ -165,7 +165,9 @@
   padding-top: 0;
   scroll-padding-top: var(--mcx-head);
 }
-.mcx .mcx-body:has(> .mcx-table, > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
+.mcx .mcx-body:has(> .mcx-table, > .mcx-list) > :first-child:not(.mcx-table, .mcx-list),
+/* Rows have it from the start, so that they stand still when the list comes. */
+.mcx .mcx-body-rows > :first-child {
   margin-top: var(--control-inset);
 }
 .mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table th {

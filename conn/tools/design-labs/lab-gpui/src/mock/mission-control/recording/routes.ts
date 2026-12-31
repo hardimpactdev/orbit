@@ -108,6 +108,7 @@ export function routeRows({ history, scene, period }: Fleet, routes: readonly Ro
         const [all, wrong] = at === undefined ? [entry.asked.total, entry.failed.total] : [entry.asked.values[at], entry.failed.values[at]];
         return all && wrong ? smallShare(wrong / all) : undefined;
       },
+      firm: true,
       many: "domains",
       summary: `${plural(failed.total!, "request")} failed in ${span}, ${smallShare(asked.total ? failed.total! / asked.total : 0)} of all.`,
     }),

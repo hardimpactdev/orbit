@@ -402,6 +402,9 @@ const own = async (OPENS) => {
           // Where a name says how many went wrong, that stands in place of its count
           const parts = entries.map((entry) => text(entry.querySelector(".mcx-recording-value")));
           if (parts.every((part) => exact(part) !== undefined) && parts.length && sum(parts.map(exact)) !== number) fail("one count", `${parts.join(" + ")} is not ${number}`, `${where}, ${label}`);
+          // One list has one measure: how many went wrong, or how many there were
+          const measures = new Set(parts.map((part) => /failed|crashed/.test(part)));
+          if (measures.size > 1) fail("one measure", parts.join(", "), `${where}, ${label}`);
           if (sum(parts.map(wrong)) !== second && second) fail("one count", `${second} went wrong, but the names say ${sum(parts.map(wrong))}`, `${where}, ${label}`);
         }
         if (track.dataset.form === "lines" && entries[0] && state !== "new") {
@@ -565,6 +568,70 @@ const limits = async () => {
   return problems;
 };
 
+/** The page's widths, from a phone to a large window. Columns drop out in between, and each time a row can change. */
+const WIDTHS = [2100, 1700, 1500, 1300, 1180, 1100, 1000, 900, 800, 700, 560, 440, 360];
+/** Every page whose list is a table. */
+const LISTS = "nodes routes firewall projects instances processes schedules databases operations activity ai-router".split(" ");
+
+/** Runs in the page. All rows of a list are as high: 29px, or 46px with a second line, which then has words. */
+const heights = async (view) => {
+  const problems = [];
+  await go(`panel=mission-control&view=${view}`);
+  for (let i = 0; i < 100 && !document.querySelector(".mc-page .mcx-table tbody tr"); i++) await new Promise((done) => setTimeout(done, 20));
+  await settle();
+  const rows = [...document.querySelectorAll(".mc-page .mcx-table tbody tr")];
+  if (!rows.length) problems.push({ rule: "row height", what: "no rows", where: view });
+  for (const [at, row] of rows.entries()) {
+    const line = row.querySelector(".mcx-row-detail");
+    const height = row.getBoundingClientRect().height;
+    // The last one has no line under it, which shows where its words make it higher
+    const want = !line ? 29 : at === rows.length - 1 ? 45 : 46;
+    if (line && !line.textContent.trim()) problems.push({ rule: "row height", what: "room for a second line that has no words", where: view });
+    else if (Math.abs(height - want) > 0.1) problems.push({ rule: "row height", what: `a row ${height}px high, not ${want}`, where: `${view}: ${row.textContent.slice(0, 40)}` });
+  }
+  return problems;
+};
+
+/**
+ * Runs in the page. In the names of a row no number is cut: it is there as a whole or not at all. Beside a name and at its
+ * end that holds in a font that is wider than the check's own, too. A domain and an instance's name may be cut.
+ */
+const numbers = async (view) => {
+  const problems = [];
+  const font = document.body.style.fontFamily;
+  await go(`panel=mission-control&view=${view}`);
+  for (let i = 0; i < 100 && !document.querySelector(".mc-page .mcx-recording-entry"); i++) await new Promise((done) => setTimeout(done, 20));
+  for (const [name, family] of [["", font], [", wide letters", "'Liberation Mono', 'DejaVu Sans Mono', monospace"]]) {
+    document.body.style.fontFamily = family;
+    await settle();
+    const parts = [...document.querySelectorAll(".mc-page .mcx-recording-which :is(.mcx-recording-name, .mcx-recording-note, .mcx-recording-value)")];
+    if (!parts.length) problems.push({ rule: "cut number", what: "no names", where: view });
+    for (const part of parts) {
+      const words = part.textContent;
+      if (!/\d/.test(words) || words.includes("/") || (part.matches(".mcx-recording-name") && (name || view === "routes"))) continue;
+      if (part.scrollWidth > part.clientWidth && part.clientWidth) problems.push({ rule: "cut number", what: `"${words}" is cut`, where: view + name });
+    }
+  }
+  document.body.style.fontFamily = font;
+  return problems;
+};
+
+/** Runs in the page. The rows and the bar of the list stand where they stand once all is loaded. */
+const still = async (view) => {
+  const problems = [];
+  const places = {};
+  for (const state of ["loading", "ready"]) {
+    await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${state}`);
+    for (let i = 0; i < 100 && !document.querySelector(`.mc-page ${state === "ready" ? ".mcx-recording-entry" : ".mcx-recording-axis"}`); i++) await new Promise((done) => setTimeout(done, 20));
+    await settle();
+    // The week ahead has no place before there is a limit to show, and the bar stands under it
+    const parts = document.querySelectorAll(`.mc-page :is(.mcx-recording-axis, .mcx-recording-track:not(.mcx-recording-ahead)${view === "ai-router" ? "" : ", .mcx-list-bar"})`);
+    places[state] = [...parts].map((part) => Math.round(part.getBoundingClientRect().top)).join(" ");
+  }
+  if (!places.ready || places.ready !== places.loading) problems.push({ rule: "stands still", what: `at ${places.loading} while it loads, then at ${places.ready}`, where: view });
+  return problems;
+};
+
 /**
  * One job for each page. `look` is the main script's own way to add a view to its results, `crashes` what the
  * browser threw or logged.
@@ -607,7 +674,19 @@ export function pageJobs({ results, crashes }) {
     results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
+  /** The same promise of several pages, at every width. */
+  const everywhere = async (page, name, promise, views, widths = WIDTHS) => {
+    for (const width of widths) {
+      await page.size(width);
+      const problems = JSON.parse(await page.evaluate(`(async () => { const found = []; for (const view of ${JSON.stringify(views)}) found.push(...(await (${promise})(view))); return JSON.stringify(found); })()`));
+      results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
+    }
+  };
+
   return {
+    "page row height": (page) => everywhere(page, "one row height", heights, LISTS),
+    "page whole numbers": (page) => everywhere(page, "whole numbers", numbers, ["dashboard", ...Object.keys(OPENS)]),
+    "page still": (page) => everywhere(page, "stands still", still, Object.keys(OPENS), [2100, 1500, 1180, 1000, 700, 440]),
     "page rows": (page) => promised(page, "rows, list and thing", opened, JSON.stringify(OPENS)),
     "page one table": async (page) => {
       await promised(page, "one table", lists);

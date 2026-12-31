@@ -67,7 +67,7 @@ export function scheduleRows({ history, period, scene }: Fleet, schedules: reado
     before: history.hours < HOURS ? undefined : sum(own.map((entry) => which(entry).before ?? 0)),
   });
   const [all, failed] = [together("runs", (entry) => entry.all), together("failed", (entry) => entry.failed)];
-  const named = ({ schedule }: (typeof own)[number]) => ({ key: `schedule:${schedule.id}`, name: schedule.name, note: ownerShort(schedule), to: { view: "schedules", item: schedule.id }, tip: `${schedule.name} of ${ownerName(schedule.owner)}` });
+  const named = ({ schedule }: (typeof own)[number]) => ({ key: `schedule:${schedule.id}`, name: schedule.name, note: ownerShort(schedule), ...(schedule.owner.type === "instance" && { fits: false }), to: { view: "schedules", item: schedule.id }, tip: `${schedule.name} of ${ownerName(schedule.owner)}` });
 
   const long = own.filter(({ took }) => took.total !== undefined).sort((a, b) => b.took.total! - a.took.total!);
   const first = (at?: number) => long.reduce<(typeof own)[number] | undefined>((best, entry) => ((of(entry.took, at) ?? -1) > (best ? (of(best.took, at) ?? -1) : -1) ? entry : best), undefined);
@@ -93,6 +93,7 @@ export function scheduleRows({ history, period, scene }: Fleet, schedules: reado
       },
       sources: own.map((entry) => ({ ...named(entry), all: entry.all, bad: entry.failed })),
       wrong: "failed",
+      each: "run",
       many: "schedules",
       summary: `${plural(all.total, "run")} of ${plural(own.filter((entry) => entry.all.total).length, "schedule")} in ${span}, ${count(failed.total)} of them failed.`,
     }),

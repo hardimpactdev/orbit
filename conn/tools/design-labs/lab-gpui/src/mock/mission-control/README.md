@@ -70,7 +70,7 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 `from` is the table's width below which a column is left out: keep two or three without it. Give a
 column of long text `flex: true`, or it pushes the others out of a narrow panel.
 `detail={(r, out) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow; `out` has
-the keys of those columns, and a row for which it is `null` has no such line. It runs on under all columns;
+the keys of those columns, and a row for which it says nothing has no such line and is as high as any other. It runs on under all columns;
 `across={false}` where another cell has two lines itself.
 Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
@@ -237,7 +237,12 @@ and one opens the page to look something up. How they look and work is
   a machine says what it knows of itself, programs, system and waiting for the disk, and that it is not measured per
   instance; an instance and a process say it in one line in place of their rows. What fills a disk is known by volume
   only.
-- **Words that do not fit:** a note is there as a whole or not at all (`fits`), and the name has its room first.
+- **Words that do not fit:** a note is there as a whole or not at all (`fits`), and the name has its room first. So is
+  every note with a number: cut short it says nothing. `more` is the part of it that goes first, "of 100" after "93", and
+  with `firm` the name gives way instead. Only an instance's name beside another may be cut.
+- **One measure in a list:** where something went wrong all lines say how many did, the last one too ("none failed");
+  else all say how many there were.
+- **Standing still:** while it loads a row keeps the room of its names and words, so nothing moves when they come.
 - **States:** the Dashboard's `dashboardState` is that of the whole fleet, and holds on these pages and their lists too
   (`nodesIn`, `recordsIn`, `operationsIn`). `useRowState` gives a row that did not load its words while the list
   stays; a list that did not load leaves its rows. `state.mission-control.eachInstance` is `measured` or `not measured`.

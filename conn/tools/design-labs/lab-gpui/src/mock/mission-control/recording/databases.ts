@@ -113,7 +113,8 @@ export function databaseRows(fleet: Fleet, databases: readonly Database[]): read
   const { history, period, scene } = fleet;
   const loads = loadsOf(fleet, databases);
   const fullest = (at?: number) => loads.reduce<Load | undefined>((best, load) => ((of(load.whole, at) ?? -1) > (best ? (of(best.whole, at) ?? -1) : -1) ? load : best), undefined);
-  const taken = (load: Load, at?: number) => `${count((of(load.whole, at) ?? 0) * load.server.limit)} of ${count(load.server.limit)}`;
+  const connections = (load: Load, at?: number) => count((of(load.whole, at) ?? 0) * load.server.limit);
+  const taken = (load: Load, at?: number) => `${connections(load, at)} of ${count(load.server.limit)}`;
   const stopped = serversIn(scene).filter(({ status }) => status === "Stopped");
   const top = fullest();
   const share = top?.whole.total ?? 0;
@@ -145,7 +146,7 @@ export function databaseRows(fleet: Fleet, databases: readonly Database[]): read
             loads.map((load) => ({ ...load.whole, load })),
             lines,
             pointed,
-            ({ load }): Entry => ({ key: `server:${load.server.slug}`, name: load.server.slug, drawn: true, note: taken(load, at), value: say(of(load.whole, at)), to: serverPage(load.server.slug), tip: `${load.server.slug}, ${engineOf(load.server)} on ${load.server.nodeId}${at === undefined ? `, was fullest ${when(startOf(load.peak), NOW)}` : ""}` }),
+            ({ load }): Entry => ({ key: `server:${load.server.slug}`, name: load.server.slug, drawn: true, note: connections(load, at), more: `of ${count(load.server.limit)}`, value: say(of(load.whole, at)), to: serverPage(load.server.slug), tip: `${load.server.slug}, ${engineOf(load.server)} on ${load.server.nodeId}: ${taken(load, at)} connections${at === undefined ? `, fullest ${when(startOf(load.peak), NOW)}` : ""}` }),
             (rest) => ({ value: `≤ ${say(highest(rest.map(({ load }) => of(load.whole, at) ?? 0)))}` }),
             "servers",
           ),

@@ -72,7 +72,7 @@ export function processRows(fleet: Fleet, processes: readonly Process[], each: b
           measured,
           lines,
           pointed,
-          (item): Entry => ({ key: keyOf(item.process), name: item.process.name, note: ownerShort(item.process), ...(measured.indexOf(item) < drawn && { drawn: true }), value: written(of(item, at)), to: pageOf(item.process) }),
+          (item): Entry => ({ key: keyOf(item.process), name: item.process.name, note: ownerShort(item.process), ...(item.process.owner.type === "instance" && { fits: false }), ...(measured.indexOf(item) < drawn && { drawn: true }), value: written(of(item, at)), to: pageOf(item.process) }),
           (rest) => ({ value: `≤ ${written(rest.reduce<number | undefined>((most, item) => Math.max(most ?? 0, of(item, at) ?? 0), undefined))}` }),
           "processes",
         ),
@@ -99,6 +99,7 @@ export function processRows(fleet: Fleet, processes: readonly Process[], each: b
         return { key: keyOf(process), name: process.name, note: ownerShort(process), all: counted(process.id, mine), bad: counted(process.id, mine.filter((restart) => restart.crashed)), to: { view: "processes", item: process.id }, tip: `${process.name} of ${ownerName(process.owner)}` };
       }),
       wrong: "crashed",
+      each: "restart",
       many: "processes",
       summary: `${plural(all.total ?? 0, "restart")} in ${span}, ${count(crashed.total ?? 0)} of them after a crash. ${down.length ? `Down now: ${down.map(({ name, owner }) => `${name} of ${ownerName(owner)}`).join(", ")}.` : "None is down."}`,
     }),
