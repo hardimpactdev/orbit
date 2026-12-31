@@ -567,7 +567,7 @@ jobs:
       && github.event.sender.id == 331678173))
       && 'orbit-studio' || 'xcode-27'
       }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
@@ -731,6 +731,35 @@ jobs:
           passed="$(awk '{ gsub(/\033\[[0-9;]*m/, ""); if ($1 == "test" && $2 == "result:" && $3 == "ok.") sum += $4 } END { print sum + 0 }' "$log")"
           echo "Passed macos:: tests: $passed"
           (( passed > 0 )) || { echo "::error::Expected at least one passing macos:: unit test, got $passed"; exit 1; }
+      # These share one process, a real message bus and stand-in VMs, and once failed only now and then. One green run says
+      # little of that, so every one of them runs beside all the others, twenty times, and each has to pass each time.
+      - name: macOS bus tests, run after run
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          runs=20
+          tmp_root="${TMPDIR:-${RUNNER_TEMP:?}}"
+          work="$(mktemp -d "${tmp_root%/}/macos-bus-tests.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          suite() { cargo test --locked --package orbit-agent --bin orbit-agent macos::bus_tests:: -- --color=never "$@"; }
+          listed() { suite --list "$@" | sed -n 's/^\(macos::bus_tests::.*\): test$/\1/p' | sort; }
+          listed > "$work/all"
+          listed --ignored > "$work/ignored"
+          comm -23 "$work/all" "$work/ignored" > "$work/expected"
+          for name in state_goes_over_the_bus_on_each_connection_above_all_before the_startup_pass_asks_the_hub_for_the_instances_over_the_bus; do
+            grep -Fqx "macos::bus_tests::$name" "$work/expected" || { echo "::error::macos::bus_tests::$name is not among the tests"; exit 1; }
+          done
+          count="$(awk 'END { print NR }' "$work/expected")"
+          for run in $(seq 1 "$runs"); do
+            echo "Run $run of $runs: $count tests at once"
+            suite --test-threads="$count" 2>&1 | tee "$work/log" \
+              || { echo "::error::macos::bus_tests failed in run $run of $runs"; exit 1; }
+            sed -n 's/^test \(macos::bus_tests::.*\) \.\.\. ok$/\1/p' "$work/log" | sort > "$work/passed"
+            diff "$work/expected" "$work/passed" \
+              || { echo "::error::not every macos::bus_tests test passed in run $run of $runs"; exit 1; }
+          done
+          echo "Passed all $count macos::bus_tests in each of $runs runs:"
+          cat "$work/expected"
       - name: Clean up self-hosted work and temp directories
         if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
         run: |

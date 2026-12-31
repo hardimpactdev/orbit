@@ -190,11 +190,17 @@ async fn full_state_triggers(
     }
 }
 
-/// Has the Hub take `report`, which proves the agent's health.
-async fn report_state(hub: &Uplink, state: &Path, agent: &AgentFacts, report: &NodeState) {
+/// Has the Hub take `report`, which proves the agent's health. Answers whether it did.
+async fn report_state(hub: &Uplink, state: &Path, agent: &AgentFacts, report: &NodeState) -> bool {
     match hub.report_state(report).await {
-        Ok(()) => write_health(state, agent, report.observed_at),
-        Err(err) => tracing::warn!(%err, "the Hub did not confirm the node state"),
+        Ok(()) => {
+            write_health(state, agent, report.observed_at);
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "the Hub did not confirm the node state");
+            false
+        }
     }
 }
 
