@@ -10,6 +10,7 @@ use orbit_proto::firewall::Report;
 use orbit_proto::rpc::{Answer, Call, kind};
 use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
+use orbit_proto::task_insights;
 use orbit_proto::websocket_apps::App;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -122,6 +123,31 @@ impl rpc::Handler for Desk {
     async fn metrics_dashboard(&self, call: dashboard::Query) -> Result<dashboard::Reply, String> {
         self.note(&call);
         Ok(dashboard::Reply::gap(&call, dashboard::Reason::TimedOut))
+    }
+    fn metrics_task_facts(
+        &self,
+        call: task_insights::FactsCall,
+    ) -> Result<task_insights::Cursor, String> {
+        self.note(&call);
+        let task_insights::FactsCall::Apply(page) = call else {
+            return Err("desk.facts: another call".into());
+        };
+        Ok(task_insights::Cursor {
+            epoch: Some(page.epoch),
+            revision: page.upto,
+            gap: page.tasks.is_empty(),
+        })
+    }
+    fn metrics_task_report(
+        &self,
+        query: task_insights::Query,
+    ) -> Result<task_insights::Reply, String> {
+        self.note(&query);
+        Ok(task_insights::Reply::Behind(task_insights::Cursor {
+            epoch: Some(query.epoch),
+            revision: query.revision,
+            gap: query.deploying.contains(&3),
+        }))
     }
     fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
         if id == "op.long" {
@@ -396,6 +422,41 @@ fn valid_calls() -> Vec<Case> {
         valid(
             &counted,
             Ok(dashboard::Reply::gap(&counted, dashboard::Reason::TimedOut)),
+        ),
+        valid(
+            &task_insights::FactsCall::Apply(task_insights::Changes {
+                format: task_insights::FORMAT,
+                epoch: handoff,
+                fresh: false,
+                after: 4,
+                upto: 9,
+                at: counted.end,
+                tasks: vec![task_insights::Change {
+                    task: 5,
+                    revision: 9,
+                    facts: Some(task_insights::Facts::default()),
+                }],
+            }),
+            Ok(task_insights::Cursor {
+                epoch: Some(handoff),
+                revision: 9,
+                gap: false,
+            }),
+        ),
+        valid(
+            &task_insights::Query {
+                project_id: Some(7),
+                period: task_insights::Period::Week,
+                now: counted.end,
+                epoch: handoff,
+                revision: 9,
+                deploying: [3].into(),
+            },
+            Ok(task_insights::Reply::Behind(task_insights::Cursor {
+                epoch: Some(handoff),
+                revision: 9,
+                gap: true,
+            })),
         ),
         valid(
             &rpc::WebsocketHealth(App {

@@ -13,6 +13,7 @@ use crate::access::{
     self, AccessRemovalHook, HookFuture, Revocation, RevokeFailure, RevokeFailureCode,
     RevokeFuture, RevokeTargetKind, Scope,
 };
+use crate::api::metrics_node_tests::{self as metrics_node, MetricsNode};
 use crate::api::tests::{SERVING_NODE, call, record_serving, state};
 use crate::{AppState, db};
 
@@ -257,7 +258,7 @@ async fn an_operator_node_needs_a_grant_to_the_hub_node(app: Application) {
     assert_eq!(status, StatusCode::OK);
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = metrics_node::app)]
 async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) {
     operator(&app, "mini", "10.44.0.9", "macos").await;
     db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
@@ -320,6 +321,50 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.text().contains("node_access.required"));
+
+    // It gets no Tasks report either, not of all Projects and not of the one there. Another node computes that report, and
+    // nothing of a refused request reaches it, also while the caller has access to that very node.
+    let s = state(&app).await;
+    for slug in ["ai-router", "tasks"] {
+        let uri = format!("/api/v1/extensions/{slug}/enable");
+        assert_eq!(call(&s, Method::POST, &uri, None).await.0, StatusCode::OK);
+    }
+    let metrics = MetricsNode::start(&app, &s).await;
+    let project = crate::db::instances::get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    let asked = || metrics.asked("metrics.task_report").len();
+    let reports = [
+        "/api/v1/task-insights".to_owned(),
+        format!("/api/v1/task-insights?project_id={project}"),
+    ];
+    for reached in ["sabre", metrics_node::NODE] {
+        grant(&app, reached, "mini").await;
+        for uri in &reports {
+            let (status, body) = from(&app, mini, Method::GET, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"]["code"], "node_access.required");
+            assert!(body.get("data").is_none(), "{body}");
+        }
+        let (status, body) =
+            from(&app, Ipv4Addr::new(10, 44, 0, 99), Method::GET, &reports[0]).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::FORBIDDEN, &json!("peer.identity_unknown"))
+        );
+        assert_eq!(asked(), 0);
+    }
+    // With access to the Hub it reads both, and the node is asked for what the caller asked.
+    grant(&app, SERVING_NODE, "mini").await;
+    for (uri, expected) in reports.iter().zip([Value::Null, json!(project)]) {
+        let (status, body) = from(&app, mini, Method::GET, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let question = metrics.asked("metrics.task_report").pop().unwrap();
+        assert_eq!(question["project_id"], expected);
+    }
+    assert_eq!(asked(), 2);
 }
 
 #[laravel::test(app = crate::app::testing)]

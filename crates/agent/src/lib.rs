@@ -49,3 +49,6 @@ pub mod remote_control_terminal;
 pub mod scaleset_runner;
 pub mod stage;
 pub mod task_check;
+/// The Tasks report of the node that runs Metrics, and the facts it computes that from.
+#[cfg(unix)]
+pub mod task_insights;

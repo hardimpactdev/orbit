@@ -779,6 +779,9 @@ metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
+metrics.task_facts
+metrics.task_facts_failed
+metrics.task_report
 mini_sign_chromium_runtime.py
 model_catalog.deliver
 names.present
@@ -1024,6 +1027,7 @@ tasks.head_drift
 tasks.merge_base_changed
 tasks.merge_base_unavailable
 tasks.model_refused
+tasks.pr_merge.not_ready
 tasks.receipt_files_failed
 tasks.review_unavailable
 time.no_reachable_sources

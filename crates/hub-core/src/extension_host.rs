@@ -7,6 +7,7 @@ use laravel::{
     crypt::Encrypted,
     db::{Connection, Row},
 };
+use orbit_extension::task_insights::{Cursor, FactsCall, Unavailable};
 use orbit_extension::{
     CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
@@ -386,6 +387,33 @@ async fn node_called(id: &str) -> HostResult<Option<String>> {
         return Ok(None);
     };
     db::node_ids::name(id).await.map_err(db_error)
+}
+
+/// The answer of the node with the identity `node_id` to one call about the Tasks report. The log names the code of a failure and
+/// nothing else that the node said.
+async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    outside_transaction()?;
+    let unavailable = |code: &str| {
+        tracing::warn!(kind = C::KIND, code, "the Metrics node gave no answer");
+        Err(Unavailable::Node.refusal())
+    };
+    let Some(node) = node_called(node_id).await? else {
+        return unavailable("node.gone");
+    };
+    let Some(callee) = Callee::find(state, &node).await.map_err(db_error)? else {
+        return unavailable("node.no_seal_key");
+    };
+    let retry = crate::operations::call_retry_window(state, &node)
+        .await
+        .map_err(db_error)?;
+    let wait = crate::operations::call_timeout(C::KIND);
+    match callee.answer(state, call, wait, retry).await {
+        Ok(Answer::Ok(reply)) => Ok(reply),
+        Ok(Answer::Error(error)) => unavailable(error.split(':').next().unwrap_or_default()),
+        Err(CallError::NoResponders) => unavailable("rpc.no_responders"),
+        Err(CallError::TimedOut) => unavailable("rpc.timed_out"),
+        Err(CallError::Failed(_)) => unavailable("rpc.failed"),
+    }
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -1770,6 +1798,22 @@ impl<S: Resources> Host for HubHost<S> {
                 Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
             }
         })
+    }
+
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a FactsCall,
+    ) -> BoxFuture<'a, HostResult<Cursor>> {
+        Box::pin(task_insights(&self.state, node_id, call))
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::Reply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {

@@ -254,6 +254,9 @@ pub fn call_timeout(kind: &str) -> Duration {
         | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
         // The agent stops by itself before that, and then says so.
         rpc::kind::METRICS_DASHBOARD => orbit_proto::dashboard::BUDGET + Duration::from_secs(5),
+        rpc::kind::METRICS_TASK_FACTS | rpc::kind::METRICS_TASK_REPORT => {
+            orbit_proto::task_insights::TIMEOUT
+        }
         // The agent asks Docker for up to three seconds.
         rpc::kind::DOCKER_AVAILABLE | <rpc::DependencyScan as rpc::Call>::KIND => {
             Duration::from_secs(10)

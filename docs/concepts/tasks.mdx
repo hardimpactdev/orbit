@@ -480,7 +480,7 @@ CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`
 
 ### Task delivery insights
 
-Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Hub also counts each task and its final tokens once, when it first ends, in the [event counters](/concepts/metrics#event-counters).
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights), which the node that runs [Metrics](/concepts/metrics#tasks-report) computes, or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Hub also counts each task and its final tokens once, when it first ends, in the [event counters](/concepts/metrics#event-counters).
 
 ### Hub-internal Operations
 
@@ -519,7 +519,7 @@ Tasks drives deterministic Git, merge, and maintenance steps through five Hub-in
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
-| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights. |
+| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights; needs the [`metrics`](/concepts/metrics) extension. |
 | [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List CI runners and places. |
 | [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile CI runner places on a node. |
 | [`project:dependencies:show`](/api/task/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |

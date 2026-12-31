@@ -1,12 +1,13 @@
-//! The typed task delivery summary exposed by Tasks to other extensions.
+//! The typed task delivery summary exposed by Tasks to other extensions, and the report that the Metrics node computes.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use serde::{Deserialize, Serialize};
+pub use orbit_proto::task_insights::*;
+use serde_json::json;
 
-use crate::{Host, HostResult};
+use crate::{Host, HostResult, Refusal};
 
 /// Reads task delivery summaries from the Hub's recorded task history.
 pub trait TaskInsights: Send + Sync + 'static {
@@ -24,46 +25,48 @@ pub trait TaskInsights: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Vec<ProjectTaskInsights>>>;
 }
 
-/// Recorded task delivery for a Project over the requested window.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectTaskInsights {
-    /// The stable Project ID.
-    pub project_id: i64,
-    /// Lifecycle outcomes and PR merges recorded in the window.
-    pub throughput: TaskThroughput,
-    /// Elapsed time from task start to merge or completion.
-    pub cycle_time_seconds: TaskCycleTime,
-    /// For each task started in the window, the part of its last wait in `todo` with no unresolved blocker.
-    pub unblocked_queue_wait_seconds: TaskCycleTime,
-    /// For the same tasks, the part of that wait with an unresolved blocker.
-    pub blocked_by_wait_seconds: TaskCycleTime,
-    /// Recorded review receipts for the included task groups, including subtask reviews.
-    pub review_rounds: u64,
-    /// The `needs_attention` flags of the Project's top-level tasks raised in the window, by reason, whether still open
-    /// or cleared since.
-    pub failure_causes: BTreeMap<String, u64>,
+/// Finds the node that computes the Tasks report. Metrics implements it.
+pub trait MetricsNode: Send + Sync + 'static {
+    /// The identity of the node that Metrics runs on. `None` while its switch is off, it is placed on no node, or that node is
+    /// gone or no longer has a role that Metrics runs on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the placement cannot be read.
+    fn find<'a>(&'a self, host: &'a dyn Host) -> BoxFuture<'a, HostResult<Option<String>>>;
 }
 
-/// Counts of top-level task events. A task may both complete and merge in the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TaskThroughput {
-    /// Tasks completed in the window.
-    pub completed: u64,
-    /// Tasks failed in the window.
-    pub failed: u64,
-    /// Tasks whose pull request merged in the window.
-    pub merged: u64,
+/// Why there is no Tasks report now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "each one has its own words")]
+pub enum Unavailable {
+    /// Metrics is off or on no node, and only its node computes the report.
+    Metrics,
+    /// The node did not answer, or not as this Hub asked.
+    Node,
+    /// The node's copy of the task facts is not complete yet.
+    CatchingUp,
 }
 
-/// Nearest-rank percentiles in seconds, with at most one sample per task.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TaskCycleTime {
-    /// Tasks with a recorded, nonnegative elapsed time.
-    pub samples: usize,
-    /// 50th percentile, absent when there are no samples.
-    pub p50: Option<f64>,
-    /// 90th percentile, absent when there are no samples.
-    pub p90: Option<f64>,
-    /// 95th percentile, absent when there are no samples.
-    pub p95: Option<f64>,
+impl Unavailable {
+    /// The refusal of a request for it: a 503 `task_insights.unavailable` whose details name the `reason`.
+    #[must_use]
+    pub fn refusal(self) -> Refusal {
+        let (reason, message) = match self {
+            Self::Metrics => (
+                "metrics_missing",
+                "The Metrics node computes this report. Enable Metrics to use it.",
+            ),
+            Self::Node => (
+                "node_unavailable",
+                "The Metrics node did not answer. Check that it is online and that its agent is up to date.",
+            ),
+            Self::CatchingUp => (
+                "catching_up",
+                "The Metrics node is still copying the task history. Try again in a minute.",
+            ),
+        };
+        Refusal::new(503, "task_insights.unavailable", message)
+            .with_details(json!({"reason": reason}))
+    }
 }

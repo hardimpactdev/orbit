@@ -1308,6 +1308,20 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
+    /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a crate::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Cursor>>;
+    /// Asks that node for the Tasks report, which it computes from its copy. It changes nothing there. Refuses as
+    /// [`Self::metrics_task_facts`] does.
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.

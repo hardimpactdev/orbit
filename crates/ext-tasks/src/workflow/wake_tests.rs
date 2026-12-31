@@ -1591,6 +1591,22 @@ impl Host for Fake {
         unreachable!("metrics_dashboard")
     }
 
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_extension::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Cursor>> {
+        unreachable!("metrics_task_facts")
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Reply>> {
+        unreachable!("metrics_task_report")
+    }
+
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         unreachable!("web_instances")
     }

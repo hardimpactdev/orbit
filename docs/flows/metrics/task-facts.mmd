@@ -1,0 +1,49 @@
+sequenceDiagram
+  %% kind: metrics.task_facts
+  autonumber
+  participant W as Hub · any change of a task
+  participant D as Hub database
+  participant H as Hub · Tasks
+  participant A as Metrics node<br/>orbit-agent
+  Note over W,D: Whether or not Tasks or Metrics is enabled
+  W->>D: Change what the Tasks report reads of a top-level task
+  D->>D: Give the task the next revision in the same transaction
+  %%> - database triggers do it, so it does not matter which statement changes the task, its pull request, agents, usage, reviews, checks, flags, failed runs, interventions or maintenance rounds
+  %%> - each task has only its latest revision. A deleted task keeps its own, which tells that it is gone
+  loop Every 30 seconds while Tasks is enabled
+    H->>H: Find the node that Metrics runs on
+    alt Metrics is disabled, on no node, or its node is gone
+      Note over H: Nothing to do
+    else Found
+      H->>A: metrics.task_facts · how far is your copy?
+      A-->>H: Its epoch and revision, and whether it has a gap
+      opt Another epoch, a revision that the Hub does not have, or a gap that going on does not repair
+        Note over H: Start a new copy with the first page
+        %%> A database restore starts another epoch and turns the revisions back
+      end
+      loop Until the copy has the newest revision
+        H->>D: Read the next 200 changed tasks after the node's revision, by index
+        H->>A: metrics.task_facts · their facts, from which revision and up to which
+        %%> - only a task that is open, or of which something happened in the last 12 weeks, has facts: also an older one whose merge, end, start, flag or failed run is that new. Of any other the page says that it does not count
+        %%> - facts are IDs, states, times, counts, model names and error codes. There is no title, brief, message or conversation, and nothing is added up over tasks
+        %%> - a page has at most 400 KB of facts, unless one task has more
+        alt The copy has the page already
+          Note over A: Nothing changes
+        else The page starts after the copy's revision
+          A->>A: Record the gap
+          Note over A: No report until the missing pages came
+        else The page follows
+          A->>A: Append the page to the file, then count it
+          %%> - a task that no window can reach any more goes
+          %%> - after a crash the copy ends at the last page that is whole, and the Hub goes on from there
+        end
+        A-->>H: How far the copy is now
+      end
+    end
+  end
+  opt The node does not answer, or takes no page
+    Note over H: Go on from the node's revision next time
+  end
+  opt metrics:disable removes Metrics from the node
+    H->>A: metrics.task_facts · forget the copy
+  end

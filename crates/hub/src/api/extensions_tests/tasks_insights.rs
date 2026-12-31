@@ -1,7 +1,14 @@
-use chrono::{DateTime, Datelike, SubsecRound, TimeDelta, Utc};
-use orbit_extension::{Host, task_insights::TaskInsights};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Datelike, DurationRound, SubsecRound, TimeDelta, Utc};
+use orbit_extension::{
+    Host,
+    task_insights::{FactsCall, PAGE, TaskInsights, rfc3339},
+};
+use orbit_proto::rpc::kind;
 
 use super::*;
+use crate::api::metrics_node_tests::{self as metrics_node, MetricsNode};
 use crate::db;
 
 const PATH: &str = "/api/v1/task-insights";
@@ -220,6 +227,33 @@ async fn report(s: &TestState, query: &str) -> Value {
     body["data"].clone()
 }
 
+/// The report is refused over HTTP and MCP because of `reason`.
+async fn unavailable(s: &TestState, reason: &str) {
+    let (status, http) = call(s, Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{http}");
+    let (mcp, is_error) = tool(s, TOOL, json!({})).await;
+    assert!(is_error);
+    assert_eq!(mcp["status"], 503);
+    for body in [http, mcp] {
+        assert_eq!(code(&body), "task_insights.unavailable");
+        assert_eq!(body["error"]["details"], json!({"reason": reason}));
+        assert!(body.get("data").is_none());
+    }
+}
+
+/// Whether the page starts a new copy.
+fn fresh(page: &FactsCall) -> bool {
+    matches!(page, FactsCall::Apply(page) if page.fresh)
+}
+
+/// Up to which revision the page goes.
+fn upto(page: &FactsCall) -> u64 {
+    let FactsCall::Apply(page) = page else {
+        panic!("{page:?} is no page");
+    };
+    page.upto
+}
+
 fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
@@ -253,7 +287,7 @@ fn bucket<'a>(rows: &'a Value, field: &str, key: &str) -> (&'a Value, u64) {
     (found, others)
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application) {
     let s = state(&app).await;
     let host = app.resolve::<dyn Host>().await;
@@ -279,6 +313,12 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
 
     enable_tasks(&s).await;
     assert!(tool_names(&s).await.iter().any(|name| name == TOOL));
+    // Only the Metrics node computes the report, and only once its copy of the task facts is complete.
+    unavailable(&s, "metrics_missing").await;
+    let metrics = MetricsNode::place(&app, &s).await;
+    unavailable(&s, "catching_up").await;
+    assert_eq!(metrics.pages().len(), 0, "a request seeds nothing");
+    metrics_node::tick().await.unwrap();
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let idle = project(&s, "idle").await;
@@ -745,6 +785,25 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     assert_eq!(found["tokens"], Value::Null);
     assert_eq!(report(&s, "").await["period"], "30d");
 
+    // What the node got comes again, all of it and out of order: nothing counts twice. Its next process has the same copy.
+    let pages = metrics.pages();
+    assert!(pages.len() > 1);
+    let repeated = pages
+        .iter()
+        .chain(pages.iter().rev().filter(|page| !fresh(page)));
+    for page in repeated {
+        metrics.sync(page.clone());
+    }
+    for _ in 0..2 {
+        let sent = metrics.pages().len();
+        assert_eq!(
+            timeless(report(&s, "period=24h").await),
+            timeless(data.clone())
+        );
+        assert_eq!(metrics.pages().len(), sent, "nothing was missing");
+        metrics.restart();
+    }
+
     for query in [
         "period=forever",
         "period=2h",
@@ -758,10 +817,11 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let now = Utc::now();
@@ -821,6 +881,65 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
         }
     }
 
+    // At a fixed time of a day of its own: a window holds its first instant and not its end, which the bucket in progress
+    // reaches, and the window before it ends where it starts.
+    let gamma = project(&s, "gamma").await;
+    let day_start = (now - TimeDelta::days(3))
+        .duration_trunc(TimeDelta::days(1))
+        .unwrap();
+    let clock = |hour: i64, minute: i64| day_start + TimeDelta::minutes(hour * 60 + minute);
+    let fixed = clock(10, 42) + TimeDelta::milliseconds(5_500);
+    let millisecond = TimeDelta::milliseconds(1);
+    for (period, before, from, to) in [
+        ("1h", clock(8, 45), clock(9, 45), clock(10, 45)),
+        ("3h", clock(4, 45), clock(7, 45), clock(10, 45)),
+        ("6h", clock(-2, 45), clock(4, 45), clock(10, 45)),
+        ("12h", clock(-13, 0), clock(-1, 0), clock(11, 0)),
+    ] {
+        db::sql("DELETE FROM tasks WHERE project_id = ?1")
+            .unwrap()
+            .bind(gamma)
+            .statement()
+            .await
+            .unwrap();
+        for (at, seconds) in [
+            (before - millisecond, 1),
+            (before, 2),
+            (from - millisecond, 4),
+            (from, 10),
+            (to - millisecond, 30),
+            (to, 99),
+        ] {
+            let start = Some(at - TimeDelta::seconds(seconds));
+            task(gamma, None, "completed", start, Some(at), Some(at), None).await;
+        }
+        report(&s, &format!("period={period}&project_id={gamma}")).await;
+        let report = metrics.report_at(fixed);
+        assert_eq!(
+            (report.from, report.to),
+            (rfc3339(from), rfc3339(to)),
+            "{period}"
+        );
+        // The nearest-rank median of two is the lower one.
+        for (summary, delivery) in [(&report.current, 10_000), (&report.previous, 2_000)] {
+            assert_eq!((summary.tasks, summary.merged), (2, 2), "{period}");
+            assert_eq!(summary.delivery_time_ms, Some(delivery), "{period}");
+            // Nothing to divide by gives none, and a measured zero gives zero.
+            assert_eq!((summary.tokens, summary.wasted_share), (None, None));
+            assert_eq!(
+                (summary.failed_deploy_share, summary.maintenance_share),
+                (None, Some(0.0))
+            );
+        }
+        let tasks: Vec<u64> = report.hourly.iter().map(|one| one.summary.tasks).collect();
+        let last = tasks.len() - 1;
+        assert_eq!(
+            (tasks[0], tasks[last], tasks.iter().sum::<u64>()),
+            (1, 1, 2),
+            "{period}"
+        );
+    }
+
     let (status, body) = call(&s, Method::GET, &format!("{PATH}?period=2h"), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (refused, is_error) = tool(&s, TOOL, json!({"period": "2h"})).await;
@@ -835,10 +954,11 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
     }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_deploys_and_distinct_project_maintenance(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let query = format!("period=24h&project_id={alpha}");
@@ -1179,12 +1299,13 @@ async fn current(s: &TestState, project: i64) -> Value {
     report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_once(
     app: Application,
 ) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     crate::db::insert_node("n", "ssh.example.com", &[], now)
         .await
@@ -1387,15 +1508,121 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
     // A repeated end only cleans up again.
     end_task(&app, &s, group, "complete").await;
     assert_eq!(counted(group_project).await, once);
+
+    // A copy that the agent only began: more tasks than two pages hold, and it is away after the first one.
+    let bulk = project(&s, "bulk").await;
+    instance(bulk, "default", "development", 1).await;
+    let count = i64::try_from(PAGE * 2 + 50).unwrap();
+    db::sql(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+         INSERT INTO tasks (project_id, number, title, brief, status, ready_at, started_at, ended_at, merged_at,
+                            created_at, updated_at)
+         SELECT ?1, i, 't', 'b', 'completed', ?3, ?3, ?4, ?4, ?3, ?4 FROM n",
+    )
+    .unwrap()
+    .bind(bulk)
+    .bind(count)
+    .bind(db::ts(end - TimeDelta::seconds(60)))
+    .bind(db::ts(end))
+    .statement()
+    .await
+    .unwrap();
+    metrics.sync(FactsCall::Forget);
+    metrics.take_pages(Some(1));
+    let away = metrics_node::tick().await.unwrap_err();
+    assert_eq!((away.status, away.code), (503, "task_insights.unavailable"));
+    let begun = metrics.sync(FactsCall::Ask);
+    assert_eq!(
+        begun.revision,
+        metrics.pages().last().map(upto).unwrap() - PAGE as u64
+    );
+    unavailable(&s, "catching_up").await;
+    // Meanwhile a deploy is verified late, one is rolled back and a task is deleted, on both sides of where the copy is.
+    let change = async |sql: &'static str, number: i64| {
+        let done = db::sql(sql)
+            .unwrap()
+            .bind(bulk)
+            .bind(number)
+            .bind(db::ts(end + TimeDelta::seconds(30)));
+        done.statement().await.unwrap();
+    };
+    const VERIFIED: &str = "UPDATE tasks SET deployed_at = ?3, deploy_outcome = 'verified' WHERE project_id = ?1 AND number = ?2";
+    const ROLLED_BACK: &str = "UPDATE tasks SET deployed_at = NULL, deploy_outcome = 'rolled_back'
+                               WHERE project_id = ?1 AND number = ?2 AND ?3 IS NOT NULL";
+    const DELETED: &str =
+        "DELETE FROM tasks WHERE project_id = ?1 AND number = ?2 AND ?3 IS NOT NULL";
+    for number in [1, count] {
+        change(VERIFIED, number).await;
+    }
+    for number in [2, count - 1] {
+        change(VERIFIED, number).await;
+        change(ROLLED_BACK, number).await;
+    }
+    for number in [3, count - 2] {
+        change(DELETED, number).await;
+    }
+    metrics.restart();
+    metrics.take_pages(None);
+    metrics_node::tick().await.unwrap();
+    let settled = async |tasks: i64, settled: i64, failed: i64| {
+        let numbers = current(&s, bulk).await;
+        assert_eq!(
+            (
+                &numbers["tasks"],
+                &numbers["settled_deploys"],
+                &numbers["failed_deploys"]
+            ),
+            (&json!(tasks), &json!(settled), &json!(failed))
+        );
+    };
+    settled(count - 2, 4, 2).await;
+
+    // A verification, a rollback of it and a delete come late, each once. The pages before them come again and are stale.
+    let first = metrics.pages().len();
+    change(VERIFIED, 5).await;
+    settled(count - 2, 5, 2).await;
+    change(ROLLED_BACK, 5).await;
+    settled(count - 2, 5, 3).await;
+    change(DELETED, 5).await;
+    settled(count - 3, 4, 2).await;
+    let late = metrics.pages().split_off(first);
+    let [_, rolled_back, deleted] = &late[..] else {
+        panic!("one page for each: {late:?}");
+    };
+    let whole = metrics.sync(FactsCall::Ask);
+    for page in late.iter().rev().chain(&late) {
+        assert_eq!(metrics.sync(page.clone()), whole);
+    }
+    metrics.restart();
+    settled(count - 3, 4, 2).await;
+    assert_eq!(metrics.pages().len(), first + 3, "nothing was sent again");
+
+    // The rollback never came: the copy answers nothing, whatever the agent does, until it is repaired.
+    let pages = metrics.pages();
+    for page in pages
+        .iter()
+        .filter(|page| *page != rolled_back && *page != deleted)
+    {
+        metrics.sync(page.clone());
+    }
+    let gap = metrics.sync(deleted.clone());
+    assert!(gap.gap && gap.revision < whole.revision, "{gap:?}");
+    metrics.restart();
+    metrics.take_pages(Some(0));
+    unavailable(&s, "node_unavailable").await;
+    metrics.take_pages(None);
+    settled(count - 3, 4, 2).await;
+    assert_eq!(metrics.sync(FactsCall::Ask), whole);
 }
 
 /// A person's touch on the pull request on GitHub keeps a merge from being touchless and leaves its first pass. An open
 /// task is stuck on its attention first, at once while it waits for review on a draft, and once its merge queue refusal
 /// stood an hour; a fresher refusal is the queue still at work.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     let end = now - TimeDelta::hours(2);
     let plain = project(&s, "plain").await;
@@ -1486,12 +1713,13 @@ async fn tasks_insights_count_github_touches_and_stuck_refusals(app: Application
 
 /// A refusal the merge queue records starts the hour it may stand before its task is stuck, however long ago the task
 /// last changed; recording the same refusal again keeps that clock.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_hour(
     app: Application,
 ) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let reviews = app
         .resolve::<dyn orbit_extension::task_merge::TaskReviews>()
         .await;
@@ -1861,10 +2089,11 @@ async fn a_new_project_never_takes_over_the_counts_of_a_destroyed_one(app: Appli
 
 /// Over several agents and conversations, task insights counts complete usage only. The task read also shows what a
 /// conversation with a missing turn reported, so known tokens never disappear while a turn starts.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn a_task_shows_partial_usage_that_task_insights_leaves_out(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let project = project(&s, "alpha").await;
     let end = Utc::now() - TimeDelta::hours(2);
     let task = task(project, None, "completed", Some(end), Some(end), None, None).await;
@@ -1920,10 +2149,11 @@ async fn a_task_shows_partial_usage_that_task_insights_leaves_out(app: Applicati
     }
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_splits_pr_review_ready_and_queue_intervals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let now = Utc::now();
     let end = now - TimeDelta::minutes(5);
     let at = |seconds: i64| end + TimeDelta::seconds(seconds);
@@ -2057,10 +2287,11 @@ async fn failed_run(
 
 /// The typed reasons split the `turn_failed` count and leave every existing number as it was. Runs Orbit retried are
 /// history, never an attention cause.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn turn_failure_insights_preserve_totals(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let now = Utc::now().trunc_subsecs(0);
@@ -2209,10 +2440,11 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
 
 /// A flag no Conn run raised counts under its cause, never as `unknown`. It is no failed run, so neither `runs` nor the task
 /// names one, and a cause a later version stored still reads as `unknown`.
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn turn_failure_insights_count_flags_without_a_run(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let _metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let at = Utc::now().trunc_subsecs(0) - TimeDelta::minutes(5);
     let mut flagged = 0;
@@ -2264,10 +2496,11 @@ async fn started_after(project: i64, started: DateTime<Utc>, wait: i64, blocked:
     id
 }
 
-#[laravel::test(app = crate::app::testing_mcp)]
+#[laravel::test(app = metrics_node::app)]
 async fn tasks_insights_splits_task_queue_wait(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let idle = project(&s, "idle").await;
@@ -2361,6 +2594,15 @@ async fn tasks_insights_splits_task_queue_wait(app: Application) {
         })
     );
 
+    // Asked a week later, this window is the one before, with the same waits. A page that comes again adds no sample.
+    for page in metrics.pages().iter().rev().filter(|page| !fresh(page)) {
+        metrics.sync(page.clone());
+    }
+    let next = metrics.report_at(from + TimeDelta::days(13));
+    assert_eq!(json!(next.from), window["to"]);
+    assert_eq!(waits(&json!(next.previous)), waits(&all["current"]));
+    assert_eq!(waits(&json!(next.current)), (Value::Null, Value::Null));
+
     let one = report(&s, &format!("period=7d&project_id={alpha}")).await;
     assert_eq!(waits(&one["current"]), (json!(10_000), json!(20_000)));
     assert_eq!(one["projects"], json!([projects[0]]));
@@ -2373,4 +2615,109 @@ async fn tasks_insights_splits_task_queue_wait(app: Application) {
     let hours = report(&s, &format!("period=24h&project_id={idle}")).await;
     let (hourly, _) = bucket(&hours["hourly"], "hour", &hour(recent));
     assert_eq!(waits(hourly), (json!(5_000), json!(4_000)));
+}
+
+/// The Hub asks and never computes: a request reads no task history, whether the node answers or not, and what is refused
+/// never reaches the node.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_are_never_computed_on_the_hub(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now();
+    for project in [alpha, beta, beta] {
+        let id = task(project, None, "completed", Some(now), Some(now), None, None).await;
+        agent(id, id, "implementer", "m", Usage::Complete(100)).await;
+    }
+    report(&s, "period=24h").await;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+    let history = || -> Vec<String> {
+        let read = std::mem::take(&mut *log.lock().unwrap());
+        assert!(!read.is_empty(), "the log sees every statement");
+        let facts = |sql: &String| {
+            [
+                "task_handoffs",
+                "task_agents",
+                "task_checks",
+                "task_attention_events",
+                "task_turn_failures",
+                "FROM tasks",
+            ]
+            .iter()
+            .any(|table| sql.contains(table))
+        };
+        read.into_iter().filter(facts).collect()
+    };
+    let asked = || {
+        let of = |kind| metrics.asked(kind).len();
+        (of(kind::METRICS_TASK_FACTS), of(kind::METRICS_TASK_REPORT))
+    };
+
+    // Opened again and again, the page costs one question each time.
+    let (facts, reports) = asked();
+    for time in 1..=3 {
+        for (query, tasks) in [
+            ("period=24h".to_owned(), 3),
+            (format!("period=24h&project_id={beta}"), 2),
+        ] {
+            let data = report(&s, &query).await;
+            assert_eq!(data["current"]["tasks"], tasks);
+        }
+        assert_eq!(asked(), (facts, reports + time * 2));
+        assert_eq!(history(), Vec::<String>::new());
+    }
+    // The node hears of one Project or of all, as the caller asked, and of nobody's name.
+    let questions = metrics.asked(kind::METRICS_TASK_REPORT);
+    assert_eq!(questions[questions.len() - 1]["project_id"], beta);
+    assert_eq!(questions[questions.len() - 2]["project_id"], Value::Null);
+
+    // Away, too old, or in trouble whose words stay on the node: there is no answer, and the Hub makes none up.
+    for error in [
+        "rpc.unknown: no call metrics.task_report",
+        "metrics.task_facts_failed: synthetic-secret-path",
+    ] {
+        metrics.fail(Some(error));
+        unavailable(&s, "node_unavailable").await;
+        let (_, body) = call(&s, Method::GET, PATH, None).await;
+        assert!(!body.to_string().contains("synthetic"), "{body}");
+        assert_eq!(history(), Vec::<String>::new());
+    }
+    metrics.fail(None);
+    let state = crate::api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.fail_next_calls_with_no_responders(1_000);
+    crate::presence::test_go_offline(&state, metrics_node::NODE, Utc::now()).await;
+    log.lock().unwrap().clear();
+    unavailable(&s, "node_unavailable").await;
+    assert_eq!(history(), Vec::<String>::new());
+    agent.fail_next_calls_with_no_responders(0);
+    report(&s, "period=24h").await;
+
+    // What is refused before never reaches the node: a wrong question, and either switch.
+    let before = asked();
+    for query in ["period=2h", "project_id=0"] {
+        let (status, _) = call(&s, Method::GET, &format!("{PATH}?{query}"), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(switch(&s, "metrics", "disable").await.0, StatusCode::OK);
+    unavailable(&s, "metrics_missing").await;
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
+    let (status, body) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "extension.disabled")
+    );
+    assert_eq!(asked(), before);
+
+    // What changed while both were off is there when they are on again.
+    task(alpha, None, "completed", Some(now), Some(now), None, None).await;
+    for slug in ["metrics", "tasks"] {
+        assert_eq!(switch(&s, slug, "enable").await.0, StatusCode::OK);
+    }
+    assert_eq!(report(&s, "period=24h").await["current"]["tasks"], 4);
 }

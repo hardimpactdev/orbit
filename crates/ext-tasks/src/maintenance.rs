@@ -1,7 +1,8 @@
 //! Tasks' upkeep of its Projects and their CI capacity:
 //!
 //! - CI runners: `GET /ci/runners` (`ci:runners`) and `PUT /ci/runners/{node}` (`ci:runners:reconcile`); see [`runners`].
-//! - Delivery insights: `GET /task-insights` (`task:insights`), which Metrics also scrapes; see [`insights`].
+//! - Delivery insights: `GET /task-insights` (`task:insights`), whose summary Metrics also scrapes; see [`insights`]. The
+//!   Metrics node computes the report from the facts that [`facts`] keeps it on.
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
 //! - The hourly observation of every Project with `maintenance` on ([`observe`]) and its weekly maintenance round
@@ -11,6 +12,7 @@
 mod advisories;
 mod dependencies;
 mod dependency;
+pub(crate) mod facts;
 pub(crate) mod insights;
 pub(super) mod observe;
 pub(super) mod routine;

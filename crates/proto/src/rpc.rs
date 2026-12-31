@@ -866,6 +866,19 @@ impl Call for crate::dashboard::Query {
     type Reply = crate::dashboard::Reply;
 }
 
+/// Changes the copy of the task facts on the node that runs Metrics, or asks how far it has come. A page that the node has is
+/// taken again without effect.
+impl Call for crate::task_insights::FactsCall {
+    const KIND: &'static str = kind::METRICS_TASK_FACTS;
+    type Reply = crate::task_insights::Cursor;
+}
+
+/// Computes the Tasks report from that copy. It changes nothing.
+impl Call for crate::task_insights::Query {
+    const KIND: &'static str = kind::METRICS_TASK_REPORT;
+    type Reply = crate::task_insights::Reply;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -883,6 +896,8 @@ pub mod kind {
     pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
+    pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
+    pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
@@ -909,6 +924,8 @@ pub mod kind {
         DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
         METRICS_DASHBOARD,
+        METRICS_TASK_FACTS,
+        METRICS_TASK_REPORT,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
@@ -999,6 +1016,20 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::dashboard::Query,
     ) -> impl Future<Output = Result<crate::dashboard::Reply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no metrics.dashboard handler".into()))
+    }
+
+    fn metrics_task_facts(
+        &self,
+        _: crate::task_insights::FactsCall,
+    ) -> Result<crate::task_insights::Cursor, String> {
+        Err("rpc.unknown: no metrics.task_facts handler".into())
+    }
+
+    fn metrics_task_report(
+        &self,
+        _: crate::task_insights::Query,
+    ) -> Result<crate::task_insights::Reply, String> {
+        Err("rpc.unknown: no metrics.task_report handler".into())
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -1201,6 +1232,8 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             let call = decode!(crate::dashboard::Query);
             encode(&Answer::from(handler.metrics_dashboard(call).await))
         }
+        kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
+        kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
 
         OrderOutcome::KIND => {
             let call = decode!(OrderOutcome);

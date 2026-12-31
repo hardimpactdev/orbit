@@ -1,0 +1,609 @@
+use std::fmt::Write as _;
+
+use chrono::TimeDelta;
+use orbit_agent::task_insights::Store;
+use orbit_extension::task_insights::{Period, Query, Reply, Report};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+use super::*;
+use crate::maintenance::insights::fixture;
+
+/// What the Hub itself answered for the history of seed 1 at [`fixture::NOW`], before the Metrics node computed the report:
+/// the digest of each answer by period and Project, and one of them whole.
+const RECORDED: &str = include_str!("recorded.json");
+
+/// A copy of the facts as the Metrics node has it.
+struct Node {
+    folder: tempfile::TempDir,
+    store: Store,
+    now: DateTime<Utc>,
+}
+
+impl Node {
+    fn new(now: DateTime<Utc>) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().join("facts"));
+        Self { folder, store, now }
+    }
+
+    fn restart(&mut self) {
+        self.store = Store::at(self.folder.path().join("facts"));
+    }
+
+    /// Sends every page there is after the node's cursor, and answers how many tasks each had.
+    async fn follow(&self) -> Vec<usize> {
+        let db = laravel::db::default_connection().unwrap();
+        let mut cursor = self.store.sync(FactsCall::Ask).unwrap();
+        let mut sent = Vec::new();
+        while !head(&db).await.unwrap().reached(cursor) {
+            let page = page(&db, cursor, self.now).await.unwrap();
+            assert!(page.tasks.len() <= PAGE);
+            sent.push(page.tasks.len());
+            // As it travels.
+            let page = serde_json::from_str(&insights::json(&page).unwrap()).unwrap();
+            cursor = self.store.sync(FactsCall::Apply(page)).unwrap();
+        }
+        sent
+    }
+
+    /// The report of what is on record now, which the node has to be up to date for.
+    async fn report(&self, project_id: Option<i64>, period: Period) -> Report {
+        let db = laravel::db::default_connection().unwrap();
+        let head = head(&db).await.unwrap();
+        let mut deploying: BTreeSet<i64> = fixture::RELEASED.into();
+        deploying.extend(automatic(&db).await.unwrap());
+        let query = Query {
+            project_id,
+            period,
+            now: self.now,
+            epoch: head.epoch,
+            revision: head.revision,
+            deploying,
+        };
+        match self.store.answer(&query).unwrap() {
+            Reply::Report(report) => {
+                assert!(report.answers(&query));
+                *report
+            }
+            Reply::Behind(cursor) => panic!("behind at {cursor:?}"),
+        }
+    }
+
+    /// Every answer, by period and Project.
+    async fn answers(&self) -> Vec<(String, Value)> {
+        let mut answers = Vec::new();
+        for name in ["1h", "3h", "6h", "12h", "24h", "7d", "30d"] {
+            let period: Period = serde_json::from_value(name.into()).unwrap();
+            for project in [None, Some(1), Some(2), Some(3), Some(9)] {
+                let of = project.map_or_else(|| "all".to_owned(), |id| id.to_string());
+                // As it travels.
+                let report = insights::json(&self.report(project, period).await).unwrap();
+                answers.push((
+                    format!("{name}/{of}"),
+                    serde_json::from_str(&report).unwrap(),
+                ));
+            }
+        }
+        answers
+    }
+}
+
+/// The digest of `value`, whatever the order of its keys.
+fn digest(value: &Value) -> String {
+    fn write(value: &Value, text: &mut String) {
+        match value {
+            Value::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_unstable_by_key(|(name, _)| *name);
+                for (name, value) in fields {
+                    write!(text, "{name:?}:").unwrap();
+                    write(value, text);
+                    text.push(',');
+                }
+                text.push('}');
+            }
+            Value::Array(items) => {
+                for item in items {
+                    write(item, text);
+                    text.push(',');
+                }
+                text.push(']');
+            }
+            other => text.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    write(value, &mut text);
+    let mut hex = String::new();
+    for byte in &Sha256::digest(text)[..8] {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+fn at(text: &str) -> DateTime<Utc> {
+    text.parse().unwrap()
+}
+
+async fn run(statement: &'static str) {
+    let db = laravel::db::default_connection().unwrap();
+    let done = db.query(statement).statement().await;
+    done.unwrap_or_else(|error| panic!("{statement}: {error}"));
+}
+
+/// The old answers and the new ones are the same number for number: both windows, every bucket and week, medians, shares,
+/// cohorts, waits, open work, flags, failed runs and interventions, for each Project, all of them and one that has none.
+#[laravel::test(app = crate::tests::app)]
+async fn tasks_insights_from_the_metrics_node_equal_the_recorded_answers(
+    _app: laravel::Application,
+) {
+    fixture::seed(1, 220).await;
+    let mut node = Node::new(fixture::now());
+    let recorded: Value = serde_json::from_str(RECORDED).unwrap();
+    let same = |answers: Vec<(String, Value)>| {
+        let whole = answers.iter().find(|(name, _)| name == "24h/1").unwrap();
+        assert_eq!(whole.1, recorded["24h/1"]);
+        let digests: serde_json::Map<String, Value> = answers
+            .iter()
+            .map(|(name, answer)| (name.clone(), digest(answer).into()))
+            .collect();
+        assert_eq!(Value::Object(digests), recorded["digests"]);
+    };
+    // More than one page, and each task once.
+    let sent = node.follow().await;
+    assert_eq!(sent, [PAGE, 220 - PAGE]);
+    same(node.answers().await);
+
+    // Every page again, from the start of the history on, counts nothing twice.
+    let db = laravel::db::default_connection().unwrap();
+    let head = head(&db).await.unwrap();
+    for revision in [0, 1, 100] {
+        let cursor = Cursor {
+            epoch: Some(head.epoch),
+            revision,
+            gap: false,
+        };
+        let again = page(&db, cursor, node.now).await.unwrap();
+        assert!(!again.fresh && !again.tasks.is_empty());
+        let cursor = node.store.sync(FactsCall::Apply(again)).unwrap();
+        assert_eq!((cursor.revision, cursor.gap), (head.revision, false));
+    }
+    same(node.answers().await);
+    node.restart();
+    assert_eq!(node.follow().await, [0; 0]);
+    same(node.answers().await);
+
+    // Nothing that says what a task is about leaves the Hub.
+    let file = std::fs::read_to_string(node.folder.path().join("facts")).unwrap();
+    assert!(file.contains("rate_limited") && !file.contains("secret") && !file.contains("thread"));
+}
+
+/// Whatever statement changes what a report reads, the task gets the next revision with it, and the copy that follows is
+/// the one that a node without any would get.
+#[laravel::test(app = crate::tests::app)]
+async fn every_change_of_a_fact_reaches_the_copy(_app: laravel::Application) {
+    fixture::seed(3, 60).await;
+    let db = laravel::db::default_connection().unwrap();
+    let mut node = Node::new(fixture::now());
+    node.follow().await;
+    // One task with something of everything.
+    for statement in [
+        "INSERT INTO tasks (id, project_id, number, title, brief, status, started_at, created_at, updated_at)
+         VALUES (900, 1, 900, 't', 'b', 'running', '2026-12-26T08:00:00Z', '2026-12-26T07:00:00Z', '2026-12-26T08:00:00Z')",
+        "INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at)
+         VALUES (901, 1, 900, 1, 't', 'b', 'running', '2026-12-26T07:00:00Z', '2026-12-26T08:00:00Z')",
+    ] {
+        run(statement).await;
+    }
+    node.follow().await;
+    for statement in [
+        "INSERT INTO task_publications (task_id, pull_request)
+         VALUES (900, '{\"number\": 900, \"url\": \"https://github.com/acme/alpha/pull/900\"}')",
+        "UPDATE task_publications SET published_at = '2026-12-26T08:30:00Z' WHERE task_id = 900",
+        "UPDATE task_publications SET pr_ready_at = '2026-12-26T08:40:00Z' WHERE task_id = 900",
+        "UPDATE task_publications SET pr_enqueued_at = '2026-12-26T08:50:00Z' WHERE task_id = 900",
+        "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+         VALUES (900, 'c', 900, 'u', '2026-12-26T08:30:00Z')",
+        "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         VALUES (900, 900, 901, 'implementer', 's', 'p', 'sol', 'high', 'done', 't')",
+        "UPDATE task_agents SET model = 'opus' WHERE id = 900",
+        "INSERT INTO task_agent_conversations (id, agent_id, environment_id, conversation_id, provider, model)
+         VALUES (900, 900, 'e', 'c', 'p', 'opus')",
+        "UPDATE task_agent_conversations SET usage = (SELECT usage FROM task_agents
+             WHERE json_extract(usage, '$.turnsWithoutUsage') = 0 AND json_extract(usage, '$.totals.turns') > 0 LIMIT 1)
+         WHERE id = 900",
+        "INSERT INTO task_handoffs (id, task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (900, 900, 901, 900, 'r', 'review', 'c', '{}', '2026-12-26T08:45:00Z')",
+        "UPDATE task_handoffs SET receipt = '{\"verdict\": \"changes_requested\"}' WHERE id = 900",
+        "INSERT INTO task_feedback_fixups (task_id, source) VALUES (900, 'ci:1')",
+        "UPDATE task_feedback_fixups SET subtask_id = 901 WHERE task_id = 900",
+        "INSERT INTO task_corrections (task_id, round, request_id, feedback, feedback_sha256, prior_candidate_commit,
+             operation_id, created_at) VALUES (900, 1, 'r', 'f', 's', 'c', 'o', 't')",
+        "INSERT INTO task_checks (id, task_id, work_id, handoff_id, kind, commit_sha, status, safe_summary, created_at)
+         VALUES (900, 900, 901, 1, 'command', 'c', 'error', 's', 't')",
+        "UPDATE task_checks SET status = 'passed' WHERE id = 900",
+        "UPDATE tasks SET attention_reason = 'turn_failed', attention_since = '2026-12-26T09:00:00Z',
+             updated_at = '2026-12-26T09:00:00Z' WHERE id = 900",
+        "INSERT INTO task_turn_failures (id, task_id, agent_id, run_id, reason, outcome, failed_at)
+         VALUES (900, 900, 900, 'run:900', 'rate_limited', 'observed', '2026-12-26T09:00:00Z')",
+        "UPDATE task_turn_failures SET attention_event_id = (SELECT max(id) FROM task_attention_events WHERE task_id = 900)
+         WHERE id = 900",
+        "UPDATE task_turn_failures SET outcome = 'retried', recovered_at = '2026-12-26T09:10:00Z' WHERE id = 900",
+        "UPDATE tasks SET attention_reason = NULL, updated_at = '2026-12-26T09:10:00Z' WHERE id = 900",
+        "UPDATE task_attention_events SET cleared_at = NULL WHERE task_id = 900",
+        "INSERT INTO task_pull_state (project_id, pull_request, failed_check, failed_at) VALUES (1, 900, 'test', '2026-01-01T00:00:00Z')",
+        "UPDATE task_pull_state SET open = 0 WHERE pull_request = 900",
+        "INSERT INTO pull_requests (project_id, repository_id, number, url, state, created_at)
+         VALUES (1, 101, 900, 'https://github.com/acme/alpha/pull/900', 'open', '2026-12-01T00:00:00Z')",
+        "UPDATE pr_sources SET repository = 'acme/renamed' WHERE project_id = 1",
+        "UPDATE projects SET repository_identity = 'github.com/acme/renamed' WHERE id = 1",
+        "UPDATE pull_requests SET state = 'closed' WHERE number = 900",
+        "UPDATE tasks SET mode = 'interactive' WHERE id = 900",
+        // Merged, then finished, deployed and rolled back, each later than the one before.
+        "UPDATE tasks SET merged_at = '2026-12-26T10:00:00Z', ready_at = '2026-12-26T07:30:00Z' WHERE id = 900",
+        "UPDATE tasks SET status = 'completed', ended_at = '2026-12-26T10:01:00Z' WHERE id = 900",
+        "INSERT INTO task_interventions (id, task_id, kind, created_at) VALUES (900, 900, 'turn', 't')",
+        "INSERT INTO task_main_repairs (id, project_id, base_branch, base_sha, check_name, task_id, created_at)
+         VALUES (900, 1, 'main', 'b', 'c', 900, 't')",
+        "UPDATE tasks SET deploy_outcome = 'verified', deployed_at = '2026-12-26T10:20:00Z' WHERE id = 900",
+        "UPDATE tasks SET deploy_outcome = 'rolled_back', deployed_at = NULL WHERE id = 900",
+        "UPDATE tasks SET deploy_outcome = 'untracked', external_commit = 0, external_touch = 0 WHERE id = 900",
+        "INSERT INTO activities (command, method, http_status, target_type, target_id, created_at)
+         VALUES ('task:wake', 'POST', 202, 'task', '900', '2026-12-26T09:00:00Z')",
+        "DELETE FROM task_main_repairs WHERE id = 900",
+        "UPDATE task_maintenance_rounds SET task_ids = json_insert(task_ids, '$[#]', 900) WHERE project_id = 1",
+        "DELETE FROM task_maintenance_rounds WHERE project_id = 1",
+        "DELETE FROM task_interventions WHERE id = 900",
+        "DELETE FROM task_checks WHERE id = 900",
+        "DELETE FROM task_handoffs WHERE id = 900",
+        "DELETE FROM task_agent_conversations WHERE id = 900",
+        "DELETE FROM task_agents WHERE id = 900",
+        "DELETE FROM task_turn_failures WHERE id = 900",
+        // A subtask is no row of its own.
+        "UPDATE tasks SET number = NULL, position = 9, parent_id = 1 WHERE id = 900",
+        "UPDATE tasks SET number = 900, position = NULL, parent_id = NULL WHERE id = 900",
+        // The Project's other tasks go with it, and one that takes a free ID is another task.
+        "DELETE FROM tasks WHERE id = 900",
+        "INSERT INTO tasks (id, project_id, number, title, brief, status, ended_at, created_at, updated_at)
+         VALUES (900, 2, 900, 't', 'b', 'failed', '2026-12-26T10:00:00Z', '2026-12-26T07:00:00Z', '2026-12-26T08:00:00Z')",
+        "DELETE FROM projects WHERE id = 1",
+    ] {
+        let before = head(&db).await.unwrap();
+        run(statement).await;
+        let after = head(&db).await.unwrap();
+        assert!(after.revision > before.revision, "no revision: {statement}");
+        assert!(!node.follow().await.is_empty(), "{statement}");
+        let anew = Node::new(node.now);
+        anew.follow().await;
+        for period in [Period::SixHours, Period::Month] {
+            assert_eq!(node.report(None, period).await, anew.report(None, period).await, "{statement}");
+        }
+    }
+    node.restart();
+    assert_eq!(node.follow().await, [0; 0]);
+    let report = node.report(None, Period::Month).await;
+    assert!(
+        report
+            .projects
+            .iter()
+            .all(|project| project.project_id != 1)
+    );
+
+    // What no report reads, and a change that changes nothing, sends nothing.
+    let before = head(&db).await.unwrap();
+    for statement in [
+        "UPDATE tasks SET title = 'another', brief = 'another'",
+        "UPDATE tasks SET status = status, updated_at = updated_at",
+        "UPDATE pull_requests SET additions = 9, state = state",
+        "UPDATE task_agents SET state = 'idle'",
+        "INSERT INTO activities (command, method, http_status, target_type, target_id, created_at)
+         VALUES ('instance:wake', 'POST', 202, 'instance', '2', 't')",
+    ] {
+        run(statement).await;
+        assert_eq!(head(&db).await.unwrap(), before, "{statement}");
+    }
+}
+
+/// A restored database turns the revisions back and has another epoch. The copy of the time before is made anew, also when
+/// the restored history has come further by now.
+#[laravel::test(app = crate::tests::app)]
+async fn a_restored_history_is_copied_anew(_app: laravel::Application) {
+    fixture::seed(4, 40).await;
+    let node = Node::new(fixture::now());
+    node.follow().await;
+    run("UPDATE counter_epoch SET epoch = '000000000000000000000000000000e2'").await;
+    run("DELETE FROM tasks WHERE id > 30 AND parent_id IS NULL").await;
+    assert_ne!(node.follow().await, [0; 0]);
+    let anew = Node::new(node.now);
+    anew.follow().await;
+    assert_eq!(
+        node.report(None, Period::Month).await,
+        anew.report(None, Period::Month).await
+    );
+}
+
+#[laravel::test(app = crate::tests::app)]
+async fn first_pass_excludes_publications_before_revision_history_cutoff(
+    _app: laravel::Application,
+) {
+    let db = laravel::db::default_connection().unwrap();
+    let merged_at = "2026-12-24T12:00:00Z";
+
+    db.query(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+    )
+    .statement()
+    .await
+    .unwrap();
+
+    let seed = async |task_id: i64, pr_number: i64, published_at: &str, revisions: usize| {
+        let url = format!("https://github.com/acme/alpha/pull/{pr_number}");
+        db.query(
+            "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+             VALUES (?1, 1, ?2, 't', 'b', 'completed', ?3, ?4, ?3)",
+        )
+        .bind(task_id)
+        .bind(pr_number)
+        .bind(merged_at)
+        .bind(published_at)
+        .statement()
+        .await
+        .unwrap();
+        db.query(
+            "INSERT INTO task_publications (task_id, pull_request, published_at)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(task_id)
+        .bind(
+            serde_json::json!({"number": pr_number, "url": url, "commit": "a".repeat(40)})
+                .to_string(),
+        )
+        .bind(published_at)
+        .statement()
+        .await
+        .unwrap();
+        for rev in 0..revisions {
+            let sha = format!("{rev:040x}");
+            db.query(
+                "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(task_id)
+            .bind(sha)
+            .bind(pr_number)
+            .bind(&url)
+            .bind(published_at)
+            .statement()
+            .await
+            .unwrap();
+        }
+    };
+
+    // Published before 2026-12-23T00:00:00Z with 1 backfilled revision: excluded from denominator.
+    seed(1, 10, "2026-12-22T23:59:59Z", 1).await;
+    // Published at/after 2026-12-23T00:00:00Z with 1 revision: counted as pass.
+    seed(2, 11, "2026-12-23T00:00:00Z", 1).await;
+    // Published after cutoff with 2 revisions: counted as fail.
+    seed(3, 12, "2026-12-23T01:00:00Z", 2).await;
+
+    let node = Node::new(at("2026-12-24T18:00:00Z"));
+    node.follow().await;
+    // Of the two that count, one passed.
+    let report = node.report(Some(1), Period::Day).await;
+    assert_eq!(
+        (report.current.merged, report.current.pr_first_pass),
+        (3, Some(0.5))
+    );
+}
+
+#[laravel::test(app = crate::tests::app)]
+async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Application) {
+    let db = laravel::db::default_connection().unwrap();
+    let merged_at = "2026-12-24T12:00:00Z";
+
+    db.query(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+    )
+    .statement()
+    .await
+    .unwrap();
+
+    let seed_task = async |task_id: i64| {
+        db.query(
+            "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+             VALUES (?1, 1, ?1, 't', 'b', 'completed', ?2, ?2, ?2)",
+        )
+        .bind(task_id)
+        .bind(merged_at)
+        .statement()
+        .await
+        .unwrap();
+    };
+    let seed_check = async |task_id: i64, op_id: &str, status: &str| {
+        db.query(
+            "INSERT INTO task_checks (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, safe_summary, created_at)
+             VALUES (?1, ?1, 1, ?2, 'command', ?3, ?4, 's', ?5)",
+        )
+        .bind(task_id)
+        .bind(op_id)
+        .bind("a".repeat(40))
+        .bind(status)
+        .bind(merged_at)
+        .statement()
+        .await
+        .unwrap();
+    };
+
+    // Task 1: error, refused, unverified settlements never executed; followed by 1 passed run -> 0 reruns.
+    seed_task(1).await;
+    seed_check(1, "op-1", "error").await;
+    seed_check(1, "op-2", "refused").await;
+    seed_check(1, "op-3", "unverified").await;
+    seed_check(1, "op-4", "passed").await;
+
+    // Task 2: error followed by failed then passed -> 2 executed runs -> 1 rerun.
+    seed_task(2).await;
+    seed_check(2, "op-5", "error").await;
+    seed_check(2, "op-6", "failed").await;
+    seed_check(2, "op-7", "passed").await;
+
+    let node = Node::new(at("2026-12-24T18:00:00Z"));
+    node.follow().await;
+    let report = node.report(Some(1), Period::Day).await;
+    assert_eq!(
+        (report.current.merged, report.current.checks_reruns),
+        (2, Some(0.5))
+    );
+}
+
+#[laravel::test(app = crate::tests::app)]
+async fn stuck_prs_counts_open_prs_older_than_two_hours(_app: laravel::Application) {
+    let db = laravel::db::default_connection().unwrap();
+    let now = at("2026-12-27T12:00:00Z");
+    let ts = |time: DateTime<Utc>| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    db.query(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'Alpha', 'alpha', 'ALP', 'github_app', 'github.com/acme/alpha')",
+    )
+    .statement()
+    .await
+    .unwrap();
+    db.query(
+        "INSERT INTO pr_sources (project_id, repository_id, repository)
+         VALUES (1, 100, 'acme/alpha')",
+    )
+    .statement()
+    .await
+    .unwrap();
+
+    let seed = async |task_id: i64,
+                      number: i64,
+                      state: &str,
+                      created: DateTime<Utc>,
+                      merged: Option<DateTime<Utc>>| {
+        let url = format!("https://github.com/acme/alpha/pull/{number}");
+        let status = if merged.is_some() {
+            "completed"
+        } else {
+            "waiting_for_review"
+        };
+        db.query(
+            "INSERT INTO tasks (id, project_id, number, title, brief, status, merged_at, created_at, updated_at)
+             VALUES (?1, 1, ?2, 't', 'b', ?3, ?4, ?5, ?5)",
+        )
+        .bind(task_id)
+        .bind(number)
+        .bind(status)
+        .bind(merged.map(ts))
+        .bind(ts(created))
+        .statement()
+        .await
+        .unwrap();
+        db.query(
+            "INSERT INTO task_publications (task_id, pull_request, published_at)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(task_id)
+        .bind(
+            serde_json::json!({"number": number, "url": url, "commit": "a".repeat(40)}).to_string(),
+        )
+        .bind(ts(created))
+        .statement()
+        .await
+        .unwrap();
+        db.query(
+            "INSERT INTO pull_requests (project_id, repository_id, number, url, state, created_at)
+             VALUES (1, 100, ?1, ?2, ?3, ?4)",
+        )
+        .bind(number)
+        .bind(url)
+        .bind(state)
+        .bind(ts(created))
+        .statement()
+        .await
+        .unwrap();
+    };
+
+    // Open and older than 2h: counted.
+    seed(
+        1,
+        10,
+        "open",
+        now - TimeDelta::hours(2) - TimeDelta::seconds(1),
+        None,
+    )
+    .await;
+    // Open and newer than 2h (and exactly 2h): ignored.
+    seed(2, 11, "open", now - TimeDelta::minutes(30), None).await;
+    seed(3, 12, "open", now - TimeDelta::hours(2), None).await;
+    // Merged and older than 2h: ignored.
+    seed(
+        4,
+        13,
+        "merged",
+        now - TimeDelta::hours(5),
+        Some(now - TimeDelta::hours(1)),
+    )
+    .await;
+    // Closed and older than 2h: ignored.
+    seed(5, 14, "closed", now - TimeDelta::hours(5), None).await;
+
+    // The open pull request of a task that failed long ago is as stuck as any.
+    seed(6, 15, "open", now - TimeDelta::days(200), None).await;
+    db.query("UPDATE tasks SET status = 'failed', ended_at = created_at WHERE id = 6")
+        .statement()
+        .await
+        .unwrap();
+
+    let node = Node::new(now);
+    node.follow().await;
+    for (project, stuck) in [(None, 2), (Some(1), 2), (Some(999), 0)] {
+        let report = node.report(project, Period::OneHour).await;
+        assert_eq!(report.current.stuck_prs, Some(stuck));
+        assert_eq!(report.previous.stuck_prs, None);
+        assert!(
+            report
+                .hourly
+                .iter()
+                .all(|hour| hour.summary.stuck_prs.is_none())
+        );
+    }
+}
+
+#[test]
+fn a_conversation_reports_every_token_and_the_turns_that_miss_theirs() {
+    let usage = |turns: u64, without: u64| {
+        serde_json::json!({
+            "threadId": "t",
+            "totals": {
+                "inputTokens": 1000, "cachedInputTokens": 600, "cacheCreationTokens": 100,
+                "outputTokens": 200, "reasoningTokens": 50,
+                "otherInputTokens": 30, "otherOutputTokens": 7, "turns": turns
+            },
+            "models": [],
+            "turnsWithoutUsage": without,
+            "costUsd": null,
+            "costSource": "unreported"
+        })
+        .to_string()
+    };
+    let fact = |tokens, turns, missing| {
+        Some(Usage {
+            tokens,
+            turns,
+            missing,
+        })
+    };
+    assert_eq!(reported(&usage(2, 0)), fact(1237, 2, 0));
+    assert_eq!(reported(&usage(2, 1)), fact(1237, 2, 1));
+    assert_eq!(reported(&usage(0, 0)), fact(0, 0, 0));
+    assert_eq!(reported("{}"), None);
+    // A live card shows what the finished turns reported, also while one is missing.
+    let live = |text: String| insights::reported_tokens(&serde_json::from_str(&text).unwrap());
+    assert_eq!(live(usage(2, 1)), Some(1237));
+    assert_eq!(live(usage(0, 1)), None);
+}

@@ -14,6 +14,7 @@ use super::webhook::{
     red_ci_node_order, red_ci_task, repairs,
 };
 use super::*;
+use crate::api::metrics_node_tests::MetricsNode;
 
 const MAIN_RED: &str = "tasks.pr_merge.main_red";
 
@@ -1260,6 +1261,7 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
+        let _metrics = MetricsNode::start(&app, &s).await;
         github.lock().unwrap().actions = vec![failure("lint")];
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
         rounds_settled(&app, &[task]).await;
