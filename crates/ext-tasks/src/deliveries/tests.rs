@@ -416,6 +416,234 @@ async fn a_failed_turn_wakes_through_the_original_agent_wire_format(_app: Applic
 }
 
 #[laravel::test(app = app)]
+async fn stopped_attention_wakes_once_and_only_for_the_current_reason(_app: Application) {
+    use AttentionReason::*;
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    // The last snapshot can predate retry and hold tracking.
+    run("UPDATE task_delivery_states SET seen = json_remove(seen, '$.attention_retried', '$.hold_reason', '$.hold_head', '$.hold_since') WHERE task_id = ?1", task).await;
+    for reason in [
+        NodeOffline,
+        MissingReceipt,
+        WakeFailed,
+        ReviewLimit,
+        UnsavedWork,
+        BlockerEnded,
+        MergeRefused,
+        PullRequestMerged,
+        CleanupFailed,
+    ] {
+        flag(task, reason).await;
+        changed(workflow::changed(task)).await;
+        let events = sent(&fake).await;
+        assert_eq!(told(&events), ["a state_changed ACME-1042"]);
+        let event = &events[0];
+        assert!(event.wake && event.event_key.ends_with(":needs_attention"));
+        assert_eq!(
+            event.task.attention_reason.as_deref(),
+            Some(reason.as_str())
+        );
+        let summary = event.task.summary.as_deref().unwrap();
+        assert!(
+            summary.starts_with("ACME-1042 ")
+                && !summary.contains('#')
+                && !summary.contains("task-")
+        );
+    }
+    replay(task, "needs_attention").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+}
+
+#[laravel::test(app = app)]
+async fn a_retry_invalidates_an_older_failure_wake(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    flag(task, AttentionReason::TurnFailed).await;
+    assert!(sent(&fake).await[0].wake);
+    retries::record(task, RetryKind::TurnDispatch, "No answer.", None)
+        .await
+        .unwrap();
+    replay(task, "turn_failed").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    assert!(rows().await.iter().all(|row| row.1 != "pending"));
+}
+
+#[laravel::test(app = app)]
+async fn a_merge_hold_wakes_during_a_retry_and_exhaustion_still_wakes(_app: Application) {
+    use crate::{
+        model::HoldReason,
+        problem,
+        retries::{self, RetryKind},
+    };
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let pull = orbit_extension::TaskPullRequest {
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        commit: orbit_proto::instance_check::Commit::parse(&"a".repeat(40)).unwrap(),
+    };
+    changed(async {
+        crate::publish::moved(task, &pull).await?;
+        workflow::changed(task).await
+    })
+    .await;
+    sent(&fake).await;
+    retries::record(task, RetryKind::Wake, "Wake refused.", None)
+        .await
+        .unwrap();
+    flag(task, AttentionReason::WakeFailed).await;
+    assert!(sent(&fake).await.iter().all(|event| !event.wake));
+    let hold = HoldReason::ConflictRepeated;
+    problem::settle(task, hold.decision(), Some(hold))
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":merge_held"));
+
+    sql("UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'wake'")
+        .unwrap()
+        .bind(task)
+        .bind(i64::from(RetryKind::Wake.policy().max_attempts))
+        .statement()
+        .await
+        .unwrap();
+    retries::tick_at(&fake.host(), Utc::now() + chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":needs_attention"));
+    assert_eq!(
+        events[0].task.attention_reason.as_deref(),
+        Some("wake_failed")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_stale_wake_operation_does_not_suppress_failure_wakes(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    // Simulate an interrupted wake operation left behind after a Hub restart.
+    store::set_wake_operation(task, Some(&uuid::Uuid::new_v4().to_string()))
+        .await
+        .unwrap();
+
+    flag(task, AttentionReason::PublishFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":publish_failed"));
+
+    flag(task, AttentionReason::TurnFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":turn_failed"));
+}
+
+#[laravel::test(app = app)]
+async fn only_an_immediate_merge_hold_on_the_published_head_wakes(_app: Application) {
+    use crate::{model::HoldReason, problem};
+    use orbit_extension::task_merge::TaskReviews as _;
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let publish = async |head: &str| {
+        let pull = orbit_extension::TaskPullRequest {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+            commit: orbit_proto::instance_check::Commit::parse(&head.repeat(40)).unwrap(),
+        };
+        changed(async {
+            crate::publish::moved(task, &pull).await?;
+            workflow::changed(task).await
+        })
+        .await;
+        sent(&fake).await;
+    };
+    publish("a").await;
+    for reason in [
+        HoldReason::Redrafted,
+        HoldReason::DraftMoved,
+        HoldReason::PolicyUnread,
+        HoldReason::BaseRepairSpent,
+    ] {
+        problem::settle(task, reason.decision(), Some(reason))
+            .await
+            .unwrap();
+        problem::settle(task, reason.decision(), None)
+            .await
+            .unwrap();
+        quiet(&sent(&fake).await);
+    }
+    // A base repair holds this head only until the base is healthy again.
+    crate::merge::Reviews
+        .set_admission_refusal(task, Some(crate::pulls::MAIN_RED.to_owned()))
+        .await
+        .unwrap();
+    problem::settle(
+        task,
+        problem::Decision::BaseRepair,
+        Some(HoldReason::BaseRepairSpent),
+    )
+    .await
+    .unwrap();
+    let base = sent(&fake).await;
+    assert!(
+        base.iter()
+            .any(|event| event.wake && event.event_key.ends_with(":merge_held"))
+    );
+    crate::merge::Reviews
+        .set_admission_refusal(task, None)
+        .await
+        .unwrap();
+    sent(&fake).await;
+    replay(task, "merge_held").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    for reason in [HoldReason::ConflictRepeated, HoldReason::DraftInstance] {
+        for _ in 0..2 {
+            problem::settle(task, reason.decision(), Some(reason))
+                .await
+                .unwrap();
+        }
+        let events = sent(&fake).await;
+        assert_eq!(told(&events), ["a state_changed ACME-1042"]);
+        let event = &events[0];
+        assert!(event.wake && event.event_key.ends_with(":merge_held"));
+        let summary = event.task.summary.as_deref().unwrap();
+        assert!(summary.starts_with("ACME-1042 ") && !summary.contains('#'));
+        assert!(summary.contains(if reason == HoldReason::ConflictRepeated {
+            "merge conflict"
+        } else {
+            "machine no longer exists"
+        }));
+    }
+    replay(task, "merge_held").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    publish("b").await;
+    replay(task, "merge_held").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    problem::settle(
+        task,
+        problem::Decision::Conflict,
+        Some(HoldReason::ConflictRepeated),
+    )
+    .await
+    .unwrap();
+    assert!(sent(&fake).await[0].event_key.ends_with(":merge_held"));
+}
+
+#[laravel::test(app = app)]
 async fn a_stale_instance_wake_keeps_the_offline_owners_gate_snapshot(_app: Application) {
     let fake = hub().await;
     let task = create(json!({"mode": "manual"})).await;
@@ -1042,6 +1270,47 @@ async fn a_late_refusal_says_nothing_about_a_task_its_owner_took_again(_app: App
     park::settled().await;
     assert!(fake.operation_inputs().is_empty(), "the task is not parked");
     assert_eq!(*fake.power.lock().unwrap(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn node_offline_discards_a_pending_stall_and_leaves_the_run_eligible(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let start = Utc::now() - chrono::TimeDelta::minutes(20);
+    at_turn(task, "run-1", start).await;
+    sent(&fake).await;
+    answer(&fake, [unavailable()]);
+    long_turns(Utc::now(), LONG_TURN).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a turn_stalled ACME-1042"]);
+    flag(task, AttentionReason::NodeOffline).await;
+    assert!(sent(&fake).await[0].event_key.ends_with(":needs_attention"));
+    long_turns(Utc::now(), LONG_TURN).await.unwrap();
+    quiet(&sent(&fake).await);
+    assert!(
+        sql("SELECT run_id FROM task_stalled_runs WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    crate::clear_attention(task).await.unwrap();
+    sent(&fake).await;
+    long_turns(Utc::now(), LONG_TURN).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a turn_stalled ACME-1042"]);
+    // An older queue still has a stall when the sender sees the offline flag.
+    store::flag(task, AttentionReason::NodeOffline, None, Utc::now())
+        .await
+        .unwrap();
+    replay(task, "turn_stalled").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    crate::clear_attention(task).await.unwrap();
+    sent(&fake).await;
+    long_turns(Utc::now(), LONG_TURN).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a turn_stalled ACME-1042"]);
 }
 
 #[laravel::test(app = app)]

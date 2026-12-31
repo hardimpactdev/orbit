@@ -351,6 +351,91 @@ fn classify_metrics_reply(
     }
 }
 
+async fn task_turn_status(
+    state: &AppState,
+    instance_id: i64,
+    environment_id: &str,
+    thread_id: &str,
+    run_id: &str,
+    base_commit: Option<&str>,
+) -> HostResult<TaskTurnStatus> {
+    outside_transaction()?;
+    let Some(instance) = instances::get(instance_id).await.map_err(db_error)? else {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance no longer exists.".into(),
+        });
+    };
+    if instance.is_production() || instance.status != instances::status::ACTIVE {
+        return Ok(TaskTurnStatus::Failed {
+            message: format!(
+                "The task Instance is no longer active (status: {}).",
+                instance.status
+            ),
+        });
+    }
+    if !instances::restricted_guest(instance_id)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance is no longer a restricted guest.".into(),
+        });
+    }
+    // Relay errors and rejected metric bodies can contain credentials or provider text.
+    let unknown = |reason: &'static str, error: Option<&Refusal>| {
+        tracing::warn!(
+            instance_id,
+            node = %instance.node,
+            environment_id,
+            thread_id,
+            run_id,
+            reason,
+            code = error.map(|error| error.code),
+            http_status_class = error.map(|error| error.status / 100),
+            "Could not determine task turn status"
+        );
+        TaskTurnStatus::Unknown
+    };
+    if instance.power != instances::power::AWAKE {
+        return Ok(unknown("instance_not_awake", None));
+    }
+    if !state.presence.is_online(&instance.node) {
+        return Ok(unknown("node_offline", None));
+    }
+    let Some(env) = db::conn::get(instance_id).await.map_err(db_error)? else {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance has no registered Conn environment.".into(),
+        });
+    };
+    if env.environment_id.as_deref() != Some(environment_id) {
+        return Ok(TaskTurnStatus::Failed {
+            message: "The task Instance's Conn environment changed while the turn was running."
+                .into(),
+        });
+    }
+    let Ok(uid) = u64::try_from(instance_id) else {
+        return Ok(unknown("invalid_instance_id", None));
+    };
+    match crate::conn_relay::metrics(
+        state,
+        environment_id,
+        &orbit_proto::rpc::TaskMetrics {
+            instance_id: uid,
+            thread_id: thread_id.to_owned(),
+            run_id: Some(run_id.to_owned()),
+            base_commit: base_commit.map(str::to_owned),
+        },
+    )
+    .await
+    {
+        Ok(reply) => Ok(match classify_metrics_reply(thread_id, run_id, reply) {
+            TaskTurnStatus::Unknown => unknown("metrics_rejected", None),
+            status => status,
+        }),
+        Err(error) => Ok(unknown("metrics_failed", Some(&error))),
+    }
+}
+
 /// The slots of its node that the wake of Linux task Instance `instance` needs, beside those taken without it.
 async fn wake_task_slots(instance: i64) -> HostResult<TaskSlots> {
     let copy = instances::get(instance)
@@ -1320,66 +1405,14 @@ impl<S: Resources> Host for HubHost<S> {
         run_id: &'a str,
         base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let Some(instance) = instances::get(instance_id).await.map_err(db_error)? else {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance no longer exists.".into(),
-                });
-            };
-            if instance.is_production() || instance.status != instances::status::ACTIVE {
-                return Ok(TaskTurnStatus::Failed {
-                    message: format!(
-                        "The task Instance is no longer active (status: {}).",
-                        instance.status
-                    ),
-                });
-            }
-            if !instances::restricted_guest(instance_id)
-                .await
-                .map_err(db_error)?
-            {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance is no longer a restricted guest.".into(),
-                });
-            }
-            if instance.power != instances::power::AWAKE {
-                return Ok(TaskTurnStatus::Unknown);
-            }
-            if !self.state.presence.is_online(&instance.node) {
-                return Ok(TaskTurnStatus::Unknown);
-            }
-            let Some(env) = db::conn::get(instance_id).await.map_err(db_error)? else {
-                return Ok(TaskTurnStatus::Failed {
-                    message: "The task Instance has no registered Conn environment.".into(),
-                });
-            };
-            if env.environment_id.as_deref() != Some(environment_id) {
-                return Ok(TaskTurnStatus::Failed {
-                    message:
-                        "The task Instance's Conn environment changed while the turn was running."
-                            .into(),
-                });
-            }
-            let Ok(uid) = u64::try_from(instance_id) else {
-                return Ok(TaskTurnStatus::Unknown);
-            };
-            match crate::conn_relay::metrics(
-                &self.state,
-                environment_id,
-                &orbit_proto::rpc::TaskMetrics {
-                    instance_id: uid,
-                    thread_id: thread_id.to_owned(),
-                    run_id: Some(run_id.to_owned()),
-                    base_commit: base_commit.map(str::to_owned),
-                },
-            )
-            .await
-            {
-                Ok(reply) => Ok(classify_metrics_reply(thread_id, run_id, reply)),
-                Err(_) => Ok(TaskTurnStatus::Unknown),
-            }
-        })
+        Box::pin(task_turn_status(
+            &self.state,
+            instance_id,
+            environment_id,
+            thread_id,
+            run_id,
+            base_commit,
+        ))
     }
 
     fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
@@ -2424,6 +2457,103 @@ mod tests {
             ),
             TaskTurnStatus::Unknown
         ));
+    }
+
+    #[test]
+    fn task_turn_status_logs_unknown_probes_without_relay_text() {
+        const PRIVATE: &str = "synthetic-private-body";
+        let log = crate::operations::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let ran = crate::operations::tests::with_captured(
+            "extension_host::tests::task_turn_status_logs_unknown_probes_without_relay_text",
+            subscriber,
+            || {
+                let app = crate::testing::testing_with(|state| {
+                    let agent = crate::bus::fake::Agent::new(|_, params| {
+                        if params["thread_id"] == "rejected" {
+                            Ok(serde_json::json!(TaskMetricsReply {
+                                usage: Err(PRIVATE.into()),
+                                line_diff: Err(PRIVATE.into()),
+                                activity: None,
+                            }))
+                        } else {
+                            Err(orbit_proto::ActionError::coded(
+                                "conn.metrics_failed",
+                                PRIVATE,
+                            ))
+                        }
+                    });
+                    state.bus = Arc::new(
+                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                            .with_agent(agent),
+                    );
+                });
+                laravel::testing::__run(app.scope(async || {
+                    let state = crate::testing::state(&app).await;
+                    let now = chrono::Utc::now();
+                    db::insert_node("probe", "10.44.0.5", &[], now)
+                        .await
+                        .unwrap();
+                    let id = crate::testing::instance_on(
+                        "probe",
+                        "probe-test",
+                        "laravel-app",
+                        instances::status::ACTIVE,
+                    )
+                    .await;
+                    instances::restrict_guest(id, instances::RestrictedGuestOwner::Task)
+                        .await
+                        .unwrap();
+                    let probe = async |thread: &str| {
+                        assert!(matches!(
+                            task_turn_status(&state, id, "env", thread, "run", None)
+                                .await
+                                .unwrap(),
+                            TaskTurnStatus::Unknown
+                        ));
+                    };
+                    instances::set_power(id, instances::power::ASLEEP, now)
+                        .await
+                        .unwrap();
+                    probe("sleeping").await;
+                    instances::set_power(id, instances::power::AWAKE, now)
+                        .await
+                        .unwrap();
+                    probe("offline").await;
+                    db::record_seal_key("probe", &state.bus.agent().unwrap().seal_key("probe"))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen("probe", "0.1.0", now)
+                        .await
+                        .unwrap();
+                    db::conn::reserve(id, "probe", "10.44.0.5", (3800, 3999), now)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    db::conn::set_environment_id(id, "env", now).await.unwrap();
+                    probe("failed").await;
+                    probe("rejected").await;
+                }));
+            },
+        );
+        if ran {
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            for reason in [
+                "instance_not_awake",
+                "node_offline",
+                "metrics_rejected",
+                "metrics_failed",
+                "conn.metrics_failed",
+                "http_status_class=5",
+            ] {
+                assert!(log.contains(reason), "{log}");
+            }
+            assert!(!log.contains(PRIVATE), "{log}");
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

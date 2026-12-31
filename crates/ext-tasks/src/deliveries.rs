@@ -17,9 +17,10 @@ use futures::future::BoxFuture;
 use orbit_extension::HostResult;
 use orbit_proto::conn::{DeliveredTask, TaskEventKind};
 
+use self::dispatch::is_recovering;
 #[cfg(test)]
 pub(crate) use self::dispatch::settled;
-pub(crate) use self::dispatch::{Dispatcher, retry_due, returned};
+pub(crate) use self::dispatch::{Dispatcher, recovering, retry_due, returned};
 use self::facts::{Facts, Seen};
 use crate::{
     owner::Owner,
@@ -183,6 +184,13 @@ async fn enqueue_at(
     task: DeliveredTask,
     created_at: DateTime<Utc>,
 ) -> HostResult<()> {
+    // A node_offline wake replaces a pending stall here, before the sender can discard it.
+    if row.node_offline()
+        && kind == TaskEventKind::NeedsAttention
+        && let Some(queued) = pending_stall(owner, row).await?
+    {
+        release_obsolete_stall(row, queued).await?;
+    }
     sql("DELETE FROM task_deliveries
          WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 AND task_id = ?3 AND created_at >= ?4
            AND (?5 OR kind = 'state_changed')")?
@@ -268,13 +276,13 @@ pub(super) fn stall_still_live(
         .is_ok_and(|elapsed| elapsed > limit)
 }
 
-/// Clears the stall marker for a run whose undelivered `turn_stalled` wake became obsolete
-/// because the run resumed progress before delivery, so a later genuine stall still wakes.
-pub(super) async fn release_obsolete_stall(task: i64, queued: DateTime<Utc>) -> HostResult<()> {
+/// An undelivered stall no longer counts after progress resumes or the node goes offline.
+pub(super) async fn release_obsolete_stall(row: &Row, queued: DateTime<Utc>) -> HostResult<()> {
+    let task = row.id;
     let Some(turn) = workflow::gate::standing(task).await?.turn else {
         return Ok(());
     };
-    if stall_still_live(queued, turn.last_progress_at, LONG_TURN) {
+    if !row.node_offline() && stall_still_live(queued, turn.last_progress_at, LONG_TURN) {
         return Ok(());
     }
     sql("DELETE FROM task_stalled_runs WHERE task_id = ?1 AND run_id = ?2")?
@@ -286,13 +294,8 @@ pub(super) async fn release_obsolete_stall(task: i64, queued: DateTime<Utc>) -> 
     Ok(())
 }
 
-async fn has_obsolete_pending_stall(
-    owner: &Owner,
-    row: &Row,
-    last_progress_at: DateTime<Utc>,
-    limit: Duration,
-) -> HostResult<bool> {
-    let Some(created_at) = sql("SELECT created_at FROM task_deliveries
+async fn pending_stall(owner: &Owner, row: &Row) -> HostResult<Option<DateTime<Utc>>> {
+    let created_at = sql("SELECT created_at FROM task_deliveries
          WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
            AND task_id = ?3 AND kind = 'turn_stalled' AND created_at >= ?4
          ORDER BY sequence DESC LIMIT 1")?
@@ -302,18 +305,17 @@ async fn has_obsolete_pending_stall(
     .bind(store::ts(row.created_at))
     .scalar::<String>()
     .await
-    .map_err(store::Error::from)?
-    else {
-        return Ok(false);
-    };
-    let queued = store::parse_time(&created_at)?;
-    Ok(!stall_still_live(queued, last_progress_at, limit))
+    .map_err(store::Error::from)?;
+    Ok(created_at.as_deref().map(store::parse_time).transpose()?)
 }
 
 async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult<()> {
     let Some(row) = store::get(task).await? else {
         return Ok(());
     };
+    if row.node_offline() {
+        return Ok(());
+    }
     let Some(turn) = workflow::gate::standing(task).await?.turn else {
         return Ok(());
     };
@@ -341,7 +343,11 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
     .update()
     .await
     .map_err(store::Error::from)?;
-    if first == 0 && !has_obsolete_pending_stall(owner, &row, turn.last_progress_at, limit).await? {
+    if first == 0
+        && pending_stall(owner, &row)
+            .await?
+            .is_none_or(|queued| stall_still_live(queued, turn.last_progress_at, limit))
+    {
         return Ok(());
     }
     let mut event = Facts::read(&row).await?.told(TaskEventKind::TurnStalled);

@@ -425,6 +425,352 @@ async fn unanswered_probes_flag_node_offline_and_an_answer_clears_their_count(_a
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 }
 
+async fn observe_owner(fake: &Fake, task: i64) {
+    tasks_store::sql(
+        "UPDATE tasks SET owner_environment_id = 'env-1', owner_thread_id = 'owner' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .statement()
+    .await
+    .unwrap();
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::settled().await;
+    fake.deliveries.lock().unwrap().clear();
+}
+
+async fn no_failure_wake(fake: &Fake, task: i64) {
+    crate::deliveries::settled().await;
+    let count = tasks_store::sql(
+        "SELECT COUNT(*) FROM task_deliveries WHERE task_id = ?1
+         AND kind IN ('start_failed', 'turn_failed', 'publish_failed', 'needs_attention')",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<i64>()
+    .await
+    .unwrap();
+    assert_eq!(count, Some(0));
+    assert!(
+        fake.deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| !event.wake || !event.task.needs_attention)
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_spent_stall_resend_wakes_on_permanent_refusal(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    observe_owner(&fake, task).await;
+    let (agent, _) = active_turn(task).await;
+    fail_active_turn(
+        task,
+        agent,
+        "The turn stalled.",
+        StallRecovery::RetryOnce,
+        Found::Ended(TurnFailureReason::Stalled),
+    )
+    .await
+    .unwrap();
+    no_failure_wake(&fake, task).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        422,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        "The model is not available.",
+    ));
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    let spent = retry(task, RetryKind::StalledTurn).await.unwrap();
+    assert_eq!((spent.attempts, spent.last_error), (1, None));
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_none());
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    let wakes: Vec<_> = events.iter().filter(|event| event.wake).collect();
+    assert_eq!(wakes.len(), 1);
+    assert!(wakes[0].event_key.ends_with(":turn_failed"));
+}
+
+#[laravel::test(app = app)]
+async fn manual_start_takes_over_a_start_retry_while_provisioning(_app: Application) {
+    let task = waiting_start().await;
+    tasks_store::end_request(task).await.unwrap();
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    tasks::transaction(async {
+        retries::record(task, RetryKind::Start, "No answer.", None).await?;
+        tasks_store::flag(task, AttentionReason::StartFailed, None, Utc::now()).await?;
+        changed(task).await
+    })
+    .await
+    .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.clone_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    fake.clone_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fake.clone_entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(rows(task).await, 0);
+    tasks::transaction(changed(task)).await.unwrap();
+    no_failure_wake(&fake, task).await;
+    gate.notify_one();
+    let done = fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    no_failure_wake(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn manual_start_takes_over_a_dispatch_retry_without_a_failure_wake(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
+    start_claimed(&fake.host(), task).await.unwrap();
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
+    *fake.turn_refusal.lock().unwrap() = None;
+    *fake.power.lock().unwrap() = "asleep";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let index = fake.operation_inputs().len();
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let done = fake.settle(fake.operation_inputs()[index].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded);
+    assert_eq!(rows(task).await, 0);
+    assert!(tasks_store::wake_requested(task).await.unwrap());
+    tasks::transaction(changed(task)).await.unwrap();
+    no_failure_wake(&fake, task).await;
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(task).await.unwrap().unwrap()
+    ));
+    no_failure_wake(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn manual_wake_takes_over_a_publish_retry_without_a_failure_wake(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    approved_unpublished(&group, None).await;
+    let fake = fake("asleep").await;
+    observe_owner(&fake, task).await;
+    tasks::transaction(async {
+        retries::record(task, RetryKind::Publish, "Publication refused.", None).await?;
+        tasks_store::flag(task, AttentionReason::PublishFailed, None, Utc::now()).await?;
+        changed(task).await
+    })
+    .await
+    .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let id = explicit_request(&fake.host(), task, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert_eq!(rows(task).await, 0);
+    assert!(tasks_store::wake_operation(task).await.unwrap().is_some());
+    no_failure_wake(&fake, task).await;
+    gate.notify_one();
+    assert_eq!(
+        fake.settle(id).await.unwrap().status,
+        OperationStatus::Succeeded
+    );
+    assert!(
+        publish::already_published(task, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    no_failure_wake(&fake, task).await;
+}
+
+async fn todo_task(title: &str) -> i64 {
+    tasks_store::insert(
+        &tasks_store::New {
+            parent: None,
+            objectives: Some(&[crate::objective::review("look", "Check totals.")]),
+            project_id: 1,
+            title,
+            brief: "## Problem\n- Fix checkout\n## Expected outcome\n- Works\n## Guardrails\n- Keep cart\n## Proof\n- Check totals",
+            status: "todo",
+            issue: None,
+            runner: None,
+            mode: None,
+            owner: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn manual_start_held_by_dependency_clears_retries_without_a_failure_wake(_app: Application) {
+    let task = waiting_start().await;
+    tasks_store::end_request(task).await.unwrap();
+    let blocker = todo_task("Blocker").await;
+    tasks_store::sql(
+        "INSERT INTO task_dependencies (task_id, blocker_id, position) VALUES (?1, ?2, 1)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(blocker)
+    .statement()
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    tasks::transaction(async {
+        retries::record(task, RetryKind::Start, "No answer.", None).await?;
+        tasks_store::sql(
+            "UPDATE task_retries SET attempts = 3 WHERE task_id = ?1 AND kind = 'start'",
+        )?
+        .bind(task)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+        tasks_store::flag(task, AttentionReason::StartFailed, None, Utc::now()).await?;
+        changed(task).await
+    })
+    .await
+    .unwrap();
+
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let done = fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(rows(task).await, 0);
+    assert!(
+        tasks_store::start_record(task)
+            .await
+            .unwrap()
+            .is_some_and(|start| start.requested)
+    );
+    no_failure_wake(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn manual_start_on_awake_instance_keeps_sibling_observation_silent_until_dispatch_settles(
+    _app: Application,
+) {
+    let task = task_with_instance().await.id;
+    let sibling = todo_task("Sibling").await;
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    observe_owner(&fake, sibling).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
+    start_claimed(&fake.host(), task).await.unwrap();
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
+
+    *fake.turn_refusal.lock().unwrap() = None;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.turn_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let index = fake.operation_inputs().len();
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fake.turn_entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(rows(task).await, 0);
+
+    // A sibling task owned by the same thread observes `task` while its dispatch RPC is in flight.
+    tasks::transaction(changed(sibling)).await.unwrap();
+    no_failure_wake(&fake, task).await;
+
+    gate.notify_one();
+    let done = fake.settle(fake.operation_inputs()[index].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(task).await.unwrap().unwrap()
+    ));
+    no_failure_wake(&fake, task).await;
+}
+
+#[laravel::test(app = app)]
+async fn manual_start_permanent_failure_after_clearing_retry_wakes_owner_once(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
+    start_claimed(&fake.host(), task).await.unwrap();
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
+    no_failure_wake(&fake, task).await;
+
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        422,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        "The model is not available.",
+    ));
+    let index = fake.operation_inputs().len();
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let done = fake.settle(fake.operation_inputs()[index].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(rows(task).await, 0);
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    let wakes: Vec<_> = events.iter().filter(|event| event.wake).collect();
+    assert_eq!(wakes.len(), 1);
+    assert!(wakes[0].event_key.ends_with(":turn_failed"));
+}
+
+#[laravel::test(app = app)]
+async fn a_turn_dispatch_retry_wakes_the_owner_only_on_exhaustion(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    observe_owner(&fake, task).await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
+    let _ = start_claimed(&fake.host(), task).await;
+    let since = tasks::find(task).await.unwrap().attention.unwrap().since;
+    crate::deliveries::settled().await;
+    let events = std::mem::take(&mut *fake.deliveries.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.task.attention_reason.as_deref() == Some("turn_failed"))
+    );
+    assert!(events.iter().all(|e| !e.wake));
+    let kind = RetryKind::TurnDispatch;
+    tasks_store::sql(
+        "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(i64::from(kind.policy().max_attempts))
+    .statement()
+    .await
+    .unwrap();
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    assert!(retry(task, kind).await.is_none());
+    assert_eq!(
+        tasks::find(task).await.unwrap().attention.unwrap().since,
+        since
+    );
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":turn_failed"));
+}
+
 #[laravel::test(app = app)]
 async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) {
     let group = task_with_instance().await;
@@ -604,8 +950,9 @@ async fn task_start_and_the_end_of_a_task_clear_its_retries(_app: Application) {
     lifecycle::start(fake.host(), group.id, lifecycle::Start::default())
         .await
         .unwrap();
+    let done = fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded);
     assert_eq!(rows(group.id).await, 0);
-    woken(&fake).await;
 
     retries::record(group.id, RetryKind::Cleanup, "x", None)
         .await
