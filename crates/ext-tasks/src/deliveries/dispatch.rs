@@ -188,13 +188,15 @@ async fn send_all(owner: &Owner) -> HostResult<()> {
     }
     // Read the event and the facts that justify it together. Release the database before contacting Conn.
     while let Some((event, attempts)) = tasks::transaction(next(owner)).await? {
-        let reply = host
-            .task_deliver(event.clone())
-            .await
-            .unwrap_or_else(|error| TaskDeliverReply::Retryable {
-                code: error.code.to_owned(),
-                message: error.message,
-            });
+        let mut delivery = event.clone();
+        delivery.event_kind = event.event_kind.for_agent();
+        let reply =
+            host.task_deliver(delivery)
+                .await
+                .unwrap_or_else(|error| TaskDeliverReply::Retryable {
+                    code: error.code.to_owned(),
+                    message: error.message,
+                });
         if !settle(owner, &event, attempts, &reply).await? {
             break;
         }
@@ -232,13 +234,14 @@ async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
 }
 
 /// Older queues can repeat the same wake. Only the last stall can name the current run.
-/// Check different kinds independently: a stale instance wake may follow a still-open gate.
+/// A stale wake can follow the only ownership snapshot or a still-open gate. Only a
+/// settlement supersedes a different kind without checking that the successor is live.
 async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<Utc>, bool)>> {
     let Some(row) = sql("SELECT sequence, kind, task, attempts, created_at,
          EXISTS (SELECT 1 FROM task_deliveries n WHERE n.state = 'pending'
              AND n.environment_id = d.environment_id AND n.thread_id = d.thread_id
              AND n.task_id = d.task_id AND n.sequence > d.sequence
-             AND (d.kind = 'state_changed' OR n.kind = d.kind OR n.kind = 'owner_unbound'))
+             AND (n.kind = d.kind OR n.kind IN ('merged', 'cancelled', 'owner_unbound')))
          FROM task_deliveries d WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
          ORDER BY sequence LIMIT 1")?
     .bind(&owner.environment_id)

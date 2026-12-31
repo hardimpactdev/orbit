@@ -34350,7 +34350,12 @@
           },
           "conn_server_problem": {
             "type": "string",
-            "enum": ["permission_denied", "missing", "unavailable", "unknown"],
+            "enum": [
+              "permission_denied",
+              "missing",
+              "unavailable",
+              "unknown"
+            ],
             "description": "Latest host Conn Server registration problem. Check the agent's Full Disk Access on macOS for permission_denied. Omitted when clear or unreported."
           },
           "reboot_required": {

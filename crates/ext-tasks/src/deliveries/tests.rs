@@ -342,7 +342,7 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
 
     for (reason, kind) in [
         (AttentionReason::StartFailed, "start_failed"),
-        (AttentionReason::TurnFailed, "turn_failed"),
+        (AttentionReason::TurnFailed, "state_changed"),
         (AttentionReason::CheckFailed, "check_failed"),
         (AttentionReason::PublishFailed, "publish_failed"),
         (AttentionReason::AgentQuestion, "state_changed"),
@@ -351,6 +351,7 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
         flag(task, reason).await;
         let events = sent(&fake).await;
         assert_eq!(told(&events), [format!("a {kind} ACME-1042")]);
+        assert_eq!(events[0].wake, reason != AttentionReason::AgentQuestion);
         assert_eq!(
             events[0].task.attention_reason.as_deref(),
             Some(reason.as_str())
@@ -385,6 +386,59 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
     replay(task, "pr_published").await;
     returned(&["env-1".into()]).await.unwrap();
     quiet(&sent(&fake).await); // the first head was replaced
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_turn_wakes_through_the_original_agent_wire_format(_app: Application) {
+    use orbit_proto::rpc::TaskDeliver;
+
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    flag(task, AttentionReason::TurnFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    let wire = json!(TaskDeliver {
+        instance_id: None,
+        event: events[0].clone()
+    });
+    // The deployed agent only accepts the original enum words. It forwards the explicit wake bit.
+    assert_eq!(wire["event"]["eventKind"], "state_changed");
+    let received = serde_json::from_value::<TaskDeliver>(wire).unwrap().event;
+    assert!(received.wake && received.task.needs_attention);
+    assert_eq!(
+        received.task.attention_reason.as_deref(),
+        Some("turn_failed")
+    );
+    assert!(received.task.summary.unwrap().contains("turn failed"));
+    assert!(received.event_key.ends_with(":turn_failed"));
+    assert_eq!(rows().await.last().unwrap().0, "turn_failed");
+}
+
+#[laravel::test(app = app)]
+async fn a_stale_instance_wake_keeps_the_offline_owners_gate_snapshot(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"mode": "manual"})).await;
+    running(task, 91).await;
+    at_gate(task, gate("implement_finished", "passed")).await;
+    answer(&fake, [unavailable()]);
+    update(task, json!({"owner": thread("a")})).await;
+    let binding = sent(&fake).await;
+    assert_eq!(told(&binding), ["a state_changed ACME-1042"]);
+
+    // Before coalescing, waking a paused task appended a readiness wake after the binding.
+    sql("INSERT INTO task_deliveries (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
+         SELECT task_id, environment_id, thread_id, 'instance_ready', task, next_attempt_at, created_at, updated_at
+         FROM task_deliveries WHERE task_id = ?1 AND state = 'pending'")
+        .unwrap().bind(task).statement().await.unwrap();
+    assert_eq!(rows().await.len(), 2);
+    returned(&["env-1".into()]).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events, binding);
+    assert!(!events[0].wake);
+    assert_eq!(events[0].task.gate.as_deref(), Some("implement_finished"));
+    assert_eq!(rows().await.len(), 1);
+    assert_eq!(rows().await[0].1, "delivered");
 }
 
 #[laravel::test(app = app)]

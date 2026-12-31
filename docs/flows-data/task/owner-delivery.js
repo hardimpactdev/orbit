@@ -22,6 +22,8 @@
       "  %%> - an event keeps its own copy of the task, a number that rises over the whole Hub and is never given again, and a key made of the task, that number and the event. A retry sends all of them again",
       "  %%> - events that wake the thread: `instance_ready`, `implement_finished`, `review_finished`, `post_publish_attention`, `turn_stalled`, `turn_failed`, `pr_published` for each published commit, `start_failed`, `check_failed`, `publish_failed`, `merged` and `cancelled`",
       "  %%> - silent events: `state_changed` for any other change, such as the status, attention, queue or chain position, and `owner_unbound`",
+      "  %%> - the Hub sends a `turn_failed` wake as `state_changed` with `wake: true` so older agents can read it. The event key and attention reason retain `turn_failed`",
+      "  %%> - in older queues, a later wake can itself be stale. Keep the silent ownership snapshot until another silent snapshot or a settlement replaces it",
       "  %%> - a wake or ownership settlement replaces all pending events for that task and thread. A silent state update replaces only earlier silent state updates",
       "  %%> - before sending, discard obsolete events and continue in order. Only settlement survives an ended, deleted or reassigned task. Check the current gate, attention, published head or stalled run. Send `instance_ready` only for the same awake instance while running outside a gate",
       "  %%> - the owner's other open tasks are compared too, because their place in the queue or chain moves with this one. A start leaves the queue in the transaction that reserves its task instance, before the copy is made",
