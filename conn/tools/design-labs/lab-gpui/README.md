@@ -268,7 +268,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Unlike the app:** its box has 16px corners and stands 48px from the sides (16px in a narrow thread) and 16px from the bottom; its messages keep those 48px too. Its buttons are round, send and stop 32px; the queue, the goal and the requests have the box's 16px. What the lab does not draw stays: the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
 
-**Not part of this:** the messages themselves, their cards and the space between them stay as they are in the app, also where the lab spaces them differently. Only their column changes, and the corners of their cards: 10px, as the box, and 7px for what is in them, 3px further in. A message of your own keeps its 20px, and a card in it 17px.
+**Not part of this:** the messages themselves, their cards and the space between them stay as they are in the app, also where the lab spaces them differently. Only their column changes, and the corners of their cards: 10px, as the box, and 7px for what is in them, 3px further in. A message of your own has them too, and a card or an image in it the 7px.
 
 ### Thread details
 

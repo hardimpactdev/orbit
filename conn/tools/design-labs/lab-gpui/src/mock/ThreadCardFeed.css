@@ -14,9 +14,12 @@
   /* A card's corners are the composer's; what is in it runs parallel, less the 3px between them. */
   --thread-card-radius: var(--composer-radius);
 }
-/* In a message of one's own a card follows the bubble's corners. */
-.desktop-card-feed .m-user-bubble {
-  --thread-card-radius: 20px;
+/* A message of one's own has a card's corners, and so has what is in it. */
+.desktop-card-feed .m-thread .m-feed .m-user-bubble {
+  border-radius: var(--thread-card-radius);
+}
+.desktop-card-feed .m-thread .m-feed .m-user-gallery {
+  border-radius: calc(var(--thread-card-radius) - var(--thread-card-inset));
 }
 .desktop-card-feed .m-user-bubble .m-code-body {
   border-radius: calc(var(--thread-card-radius) - 2 * var(--thread-card-inset));
