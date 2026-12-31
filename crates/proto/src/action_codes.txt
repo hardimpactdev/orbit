@@ -518,6 +518,7 @@ hub.pub
 hub.public_key
 hub.request_denied
 hub.request_invalid
+hub.url
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin

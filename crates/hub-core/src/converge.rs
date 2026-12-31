@@ -729,19 +729,45 @@ pub fn hub_key_pending(key: &str, agent: Option<&AgentState>, known: &KnownRoles
         && agent.is_some_and(|agent| agent.hub_public_key.as_deref() != Some(key))
 }
 
-/// Whether the Mac `node` needs a converge: to pin the Hub's key `hub_key` ([`hub_key_pending`]), which every Mac does, for
+/// Whether an agent that keeps the Hub's HTTP origin ([`orbit_proto::HUB_URL_CAPABILITY`]) reports in `agent` another one
+/// than `url`, or none. A Hub without a configured origin asks nobody, and as for the key ([`hub_key_pending`]) neither an
+/// agent that cannot keep it nor one that is not online gets an order for it.
+pub fn hub_url_pending(url: Option<&str>, agent: Option<&AgentState>, known: &KnownRoles) -> bool {
+    known.supports(orbit_proto::HUB_URL_CAPABILITY)
+        && url.is_some()
+        && agent.is_some_and(|agent| agent.hub_url.as_deref() != url)
+}
+
+/// What every node keeps of its Hub, as the orders that configure it carry it ([`crate::bulk::configure_order`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HubFacts<'a> {
+    /// The Hub's public key ([`db::hub_key`]).
+    pub key: &'a str,
+    /// The Hub's HTTP origin ([`crate::AppState::hub_url`]).
+    pub url: Option<&'a str>,
+}
+
+impl HubFacts<'_> {
+    /// Whether `agent` has yet to report one of them ([`hub_key_pending`], [`hub_url_pending`]).
+    #[must_use]
+    pub fn pending(self, agent: Option<&AgentState>, known: &KnownRoles) -> bool {
+        hub_key_pending(self.key, agent, known) || hub_url_pending(self.url, agent, known)
+    }
+}
+
+/// Whether the Mac `node` needs a converge: to keep what it lacks of `hub` ([`HubFacts::pending`]), which every Mac does, for
 /// its host settings, or for the Tools its devices run on. A Tool that is installed but not recorded as wanted
 /// ([`device_tool_recorded`]) needs one too, which adopts it without an install.
 pub fn mac_pending(
     node: &db::Node,
-    hub_key: &str,
+    hub: HubFacts<'_>,
     devices: Option<&DevicesOrder>,
     records: &[db::tools::Tool],
     report: Option<&NodeState>,
     agent: Option<&AgentState>,
     known: &KnownRoles,
 ) -> bool {
-    hub_key_pending(hub_key, agent, known)
+    hub.pending(agent, known)
         || mac_screen_pending(node, report)
         || mac_devices_pending(devices, report, known)
         || (node.settings.offers_devices()
@@ -1229,6 +1255,9 @@ pub struct Desired {
     /// The Hub's public key the node should have pinned ([`db::hub_key`]), when planning a converge. `None` compares
     /// nothing, and neither does an agent that pins none ([`orbit_proto::HUB_KEY_PIN_CAPABILITY`]).
     pub hub_key: Option<String>,
+    /// The Hub's HTTP origin the node should keep ([`crate::AppState::hub_url`]), when planning a converge. `None` compares
+    /// nothing, and neither does an agent that keeps none ([`orbit_proto::HUB_URL_CAPABILITY`]).
+    pub hub_url: Option<String>,
     /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
     /// The last firewall snapshot the Hub numbered for the node ([`crate::firewall::snapshot`]), which it should report.
@@ -1255,6 +1284,7 @@ impl Default for Desired {
             provider_clis: None,
             fleet_root_ca: None,
             hub_key: None,
+            hub_url: None,
             transport_ports: None,
             firewall: None,
             firewall_stale: false,
@@ -1533,6 +1563,7 @@ pub fn desired(
         provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         hub_key: None,
+        hub_url: None,
         transport_ports: None,
         firewall: node.firewall.wanted,
         firewall_stale: node.firewall.stale,
@@ -1865,6 +1896,9 @@ pub struct Plan {
     /// Whether the node has yet to pin the Hub's public key, which every `node.converge` order carries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hub_key: bool,
+    /// Whether the node has yet to keep the Hub's HTTP origin, which every `node.converge` order to it carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hub_url: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
     /// Owned Tools already at an accepted version, to settle from the observation.
@@ -1915,6 +1949,7 @@ impl Plan {
             || self.unattended_apt
             || self.fleet_root_ca.is_some()
             || self.hub_key
+            || self.hub_url
     }
 }
 
@@ -1935,6 +1970,7 @@ pub fn plan(
         .hub_key
         .as_deref()
         .is_some_and(|key| hub_key_pending(key, agent, &desired.agent_roles));
+    let hub_url = hub_url_pending(desired.hub_url.as_deref(), agent, &desired.agent_roles);
     let reported = observed;
     let observed = observed.filter(|_| !full);
     let agent = agent.filter(|_| !full);
@@ -1969,6 +2005,7 @@ pub fn plan(
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
         hub_key,
+        hub_url,
         firewall,
         ..Plan::default()
     };
@@ -2761,6 +2798,46 @@ mod tests {
         }
         // Nothing is known of an agent that is not online.
         assert!(plan(&desired, Some(&state), None, false).is_empty());
+    }
+
+    #[test]
+    fn a_hub_url_plans_work_only_for_an_agent_that_takes_it_until_it_reports_it() {
+        const URL: &str = "https://hub.example.com:8443";
+        let mut desired = Desired {
+            hub_url: Some(URL.into()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let mut agent = crate::presence::test_agent_state("seal".into());
+        desired.agent_roles.capabilities = orbit_proto::CAPABILITIES
+            .iter()
+            .map(|&c| c.to_owned())
+            .collect();
+        for full in [false, true] {
+            let work = plan(&desired, Some(&state), Some(&agent), full);
+            assert!(!work.hub_url && !work.has_node_work(), "{work:?}");
+        }
+
+        desired.agent_roles.capabilities = vec![orbit_proto::HUB_URL_CAPABILITY.into()];
+        for (kept, due) in [
+            (None, true),
+            (Some("https://hub.example.com"), true),
+            (Some(URL), false),
+        ] {
+            agent.hub_url = kept.map(str::to_owned);
+            let work = plan(&desired, Some(&state), Some(&agent), false);
+            assert_eq!(
+                (work.hub_url, work.has_node_work(), work.is_empty()),
+                (due, due, !due)
+            );
+            assert!(work.roles.is_empty() && work.tools.is_empty() && !work.hub_key);
+        }
+        agent.hub_url = None;
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        // A Hub that is told no origin asks for none.
+        desired.hub_url = None;
+        assert!(plan(&desired, Some(&state), Some(&agent), false).is_empty());
     }
 
     #[test]
@@ -3567,9 +3644,13 @@ mod tests {
     ) -> bool {
         let mut agent = crate::presence::test_agent_state("seal".into());
         agent.hub_public_key = Some("KEY".into());
+        let hub = HubFacts {
+            key: "KEY",
+            url: None,
+        };
         mac_pending(
             node,
-            "KEY",
+            hub,
             devices,
             records,
             Some(report),
@@ -3590,7 +3671,11 @@ mod tests {
         let report = observed();
         let mut agent = crate::presence::test_agent_state("seal".into());
         let pending = |agent: Option<&AgentState>, known: &KnownRoles| {
-            mac_pending(&bare, &key, None, &[], Some(&report), agent, known)
+            let hub = HubFacts {
+                key: &key,
+                url: None,
+            };
+            mac_pending(&bare, hub, None, &[], Some(&report), agent, known)
         };
         let former = KnownRoles {
             capabilities: vec![orbit_proto::PRESENT_NAMES_CAPABILITY.into()],

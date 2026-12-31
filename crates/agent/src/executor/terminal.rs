@@ -275,6 +275,18 @@ pub(crate) mod tests {
         assert_eq!(machine.starts(), 0);
     }
 
+    /// The Hub sends its origin to an agent that announces it. This one cannot keep it yet, so every converge would ask it
+    /// again.
+    #[test]
+    fn a_linux_node_does_not_announce_that_it_takes_the_hub_url() {
+        let ctx = ctx();
+        let state = calls::doctor_report(&ctx, crate::executor::instance::running_since);
+        let known: KnownRoles =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert!(known.supports(orbit_proto::HUB_KEY_PIN_CAPABILITY));
+        assert!(!known.supports(orbit_proto::HUB_URL_CAPABILITY));
+    }
+
     #[test]
     fn terminal_orders_refuse_malformed_params_without_repeating_them() {
         let ctx = ctx();

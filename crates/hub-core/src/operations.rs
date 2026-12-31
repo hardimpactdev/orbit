@@ -1688,7 +1688,7 @@ async fn send_order_to(
     state
         .firewall_ports
         .configure_order(kind, &mut params.0, snapshot)?;
-    crate::bulk::configure_order(kind, &mut params.0).await?;
+    crate::bulk::configure_order(state, node, kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
