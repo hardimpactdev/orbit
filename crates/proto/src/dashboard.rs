@@ -471,6 +471,13 @@ impl Series {
         }
     }
 
+    /// Every count of it: each bucket of both windows, and the windows.
+    fn counts(&self) -> impl Iterator<Item = &Count> {
+        let buckets = self.buckets.iter().map(|bucket| &bucket.count);
+        let windows = [&self.current, &self.previous];
+        buckets.chain(&self.earlier).chain(windows)
+    }
+
     /// What it is about and the spans it has, without what was found in them.
     fn shape(&self) -> (Metric, &str, Vec<(Window, bool)>, usize) {
         let buckets = self.buckets.iter().map(|b| (b.window, b.partial));
@@ -483,10 +490,7 @@ impl Series {
     }
 
     fn sound(&self) -> bool {
-        self.buckets.iter().all(|bucket| bucket.count.sound())
-            && self.earlier.iter().all(Count::sound)
-            && self.current.sound()
-            && self.previous.sound()
+        self.counts().all(Count::sound)
             && compares_fairly(self.change, &self.previous, &self.current)
     }
 }
@@ -716,6 +720,14 @@ impl Reply {
         let machines = self.machines.iter();
         let machines = machines.flat_map(|machine| [&machine.cpu, &machine.memory]);
         self.series.iter().chain(machines)
+    }
+
+    /// Every count of it, in both windows: those of all series, with the machines', and those of each model. Whoever says how
+    /// much of the answer is known looks at all of these, at [`Models::reasons`] and at each [`Disk`].
+    pub fn counts(&self) -> impl Iterator<Item = &Count> {
+        let models = self.models.iter().flat_map(|models| &models.found);
+        let models = models.flat_map(|model| [&model.current, &model.previous]);
+        self.every_series().flat_map(Series::counts).chain(models)
     }
 
     /// Why this is no answer to `query`, if so: it has more than one may have, is about something else, or contradicts itself.

@@ -548,34 +548,33 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
         Ok(reply) => reply,
         Err(gap) => return SourceState::unavailable(*gap),
     };
-    let machines = reply.machines.iter();
-    let machines = machines.flat_map(|one| [&one.cpu, &one.memory]);
-    let counts = reply.series.iter().chain(machines);
-    let counts: Vec<_> = counts
-        .flat_map(|one| [&one.current, &one.previous])
-        .collect();
-    let numbers = counts.iter().map(|one| {
+    let numbers = reply.counts().map(|one| {
         // That nothing finished, so that nothing took any time, is all there is to know.
         let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
         let whole = one.coverage == Coverage::Complete || nothing;
         (one.value.is_some() || nothing, whole)
     });
-    let models = reply.models.iter().map(|models| models.reasons.is_empty());
+    // Models that were read have their own counts, also when some have no past.
+    let unread = reply.models.iter().filter(|all| !all.reasons.is_empty());
+    let unread = unread.map(|_| (false, false));
     let disks = reply.machines.iter().map(|one| one.disk.fullest.is_some());
-    let others = models.chain(disks).map(|known| (known, known));
-    let state = SourceState::of_parts(numbers.chain(others), reply.newest_scrape);
+    let disks = disks.map(|known| (known, known));
+    // The counters are one target, and each machine is another.
+    let scrapes = reply.machines.iter().map(|one| one.newest_scrape);
+    let newest = scrapes.chain([reply.newest_scrape]).flatten().max();
+    let state = SourceState::of_parts(numbers.chain(unread).chain(disks), newest);
     if state.status != Availability::Unavailable {
         return state;
     }
-    // It answered, and has no number yet. When it last scraped is still known.
-    let late = |one: &&Count| one.reasons.contains(&Reason::TimedOut);
-    let reason = if counts.iter().all(late) {
+    // It answered, and has no number. When it last scraped can still be known.
+    let late = |one: &Count| one.reasons.contains(&Reason::TimedOut);
+    let reason = if reply.counts().all(late) {
         Gap::TimedOut
     } else {
         Gap::Unavailable
     };
     SourceState {
-        observed_at: reply.newest_scrape,
+        observed_at: newest,
         ..SourceState::unavailable(reason)
     }
 }
@@ -614,7 +613,11 @@ fn limits_state(limits: &AiLimits) -> SourceState {
         let whole = windows.all(|window| window.covered_accounts == window.total_accounts);
         (known, known && whole)
     });
-    SourceState::of_parts(providers, Some(limits.collected_at))
+    // The collection took place, also when none of its limits still holds.
+    SourceState {
+        observed_at: Some(limits.collected_at),
+        ..SourceState::of_parts(providers, None)
+    }
 }
 
 fn unread(error: &laravel::Error) -> Gap {
@@ -712,7 +715,10 @@ fn finished_path(path: &str, span: &Range<DateTime<Utc>>) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use orbit_extension::insights::AiWindow;
     use serde_json::Value;
+
+    use super::{AiLimits, AiProviderLimits, Availability, Reference, limits_state};
 
     /// Fails unless `data` is what `docs/openapi.json` says that the Dashboard is: every field is documented and none is missing.
     pub(crate) fn assert_documented(data: &Value) {
@@ -792,6 +798,41 @@ pub(crate) mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Limits that all started again since are not known now. When they were collected still is.
+    #[test]
+    fn limits_that_no_account_reports_keep_the_time_of_the_collection() {
+        let collected_at = "2026-12-30T10:40:00Z".parse().unwrap();
+        let window = |covered_accounts| AiWindow {
+            id: "5h".into(),
+            used_percent: 10.0,
+            resets_at: None,
+            covered_accounts,
+            total_accounts: 2,
+        };
+        for (providers, status) in [
+            (vec![vec![window(2)]], Availability::Available),
+            (vec![vec![window(1)]], Availability::Partial),
+            (vec![vec![window(2)], vec![]], Availability::Partial),
+            (vec![vec![]], Availability::Unavailable),
+        ] {
+            let providers = providers.into_iter().map(|windows| AiProviderLimits {
+                reference: Reference::AiProvider("claude".into()),
+                name: "Claude".into(),
+                active_accounts: 2,
+                disabled_accounts: 0,
+                windows,
+                path: String::new(),
+            });
+            let state = limits_state(&AiLimits {
+                collected_at,
+                providers: providers.collect(),
+            });
+            assert_eq!(state.status, status);
+            assert_eq!(state.observed_at, Some(collected_at), "{status:?}");
+            assert_eq!(state.reason.is_some(), status == Availability::Unavailable);
+        }
     }
 
     #[test]

@@ -780,58 +780,128 @@ async fn assert_dashboard_keeps_what_a_late_source_leaves(app: &Application) {
     assert_eq!(over_mcp["data"]["buckets"], 56);
 }
 
-/// An agent that knows all about one window and nothing about the other: over a day the current one, and over a month the previous.
-fn testing_one_window() -> Application {
-    use dashboard::{
-        Count, Disk, Forecast, Models, NoForecast, Period, Query, Reason, Series, Volume,
-    };
+type Change = fn(&dashboard::Query, &mut dashboard::Reply);
 
-    crate::app::testing_mcp_with(|state| {
-        let agent = Agent::new(|kind, params| {
+/// What the agent of [`testing_known`] leaves out of an answer that has everything.
+struct Left(Arc<Mutex<Change>>);
+
+/// An agent that knows everything about both windows, but for what [`Left`] takes away.
+fn testing_known() -> Application {
+    let left: Arc<Mutex<Change>> = Arc::new(Mutex::new(|_, _| {}));
+    let change = Arc::clone(&left);
+    let builder = crate::app::testing_builder(move |state| {
+        let change = Arc::clone(&change);
+        let agent = Agent::new(move |kind, params| {
             if kind != rpc::kind::METRICS_DASHBOARD {
                 return Ok(json!({}));
             }
-            let query: Query = serde_json::from_value(params.clone()).unwrap();
-            let start = query.current().start;
-            let count = |window: dashboard::Window| {
-                if (window.start >= start) == (query.period == Period::Day) {
-                    Count::new(Some(0.5), BTreeSet::new())
-                } else {
-                    Count::new(None, BTreeSet::from([Reason::MissedScrapes]))
-                }
-            };
-            let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
-            let mut reply =
-                dashboard::Reply::assemble(&query, Some(scraped), |_, _, window| count(window));
-            reply.models = Some(Models {
-                found: Vec::new(),
-                reasons: BTreeSet::new(),
-            });
-            for machine in &mut reply.machines {
-                machine.cpu = Series::build(&query, dashboard::Metric::Cpu, "busy", count);
-                machine.memory = Series::build(&query, dashboard::Metric::Memory, "used", count);
-                machine.disk = Disk {
-                    fullest: Some(Volume {
-                        mountpoint: "/".into(),
-                        size_bytes: 100.0,
-                        available_bytes: 50.0,
-                        used: 0.5,
-                        forecast: Forecast::None {
-                            reason: NoForecast::NotGrowing,
-                        },
-                    }),
-                    reasons: BTreeSet::new(),
-                };
-            }
+            let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+            let mut reply = known(&query);
+            (*change.lock().unwrap())(&query, &mut reply);
             Ok(serde_json::to_value(reply).unwrap())
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
-    })
+    });
+    crate::app::testing_mcp_from(builder.with_services(move |services| {
+        services.instance(Left(Arc::clone(&left)));
+    }))
 }
 
-/// Metrics is partly known when it knows one of the two windows, whichever that is, and what it knows stays.
-#[laravel::test(app = testing_one_window)]
-async fn dashboard_metrics_are_partial_while_only_one_window_is_known(app: Application) {
+fn whole(value: f64) -> dashboard::Count {
+    dashboard::Count::new(Some(value), BTreeSet::new())
+}
+
+fn missing(reason: dashboard::Reason) -> dashboard::Count {
+    dashboard::Count::new(None, BTreeSet::from([reason]))
+}
+
+/// An answer without any gap: every series, one model, and each machine with its volume.
+fn known(query: &dashboard::Query) -> dashboard::Reply {
+    use dashboard::{
+        Change, Disk, Forecast, Metric, ModelTokens, Models, NoForecast, Reply, Series, Volume,
+    };
+
+    let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
+    let mut reply = Reply::assemble(query, Some(scraped), |_, _, _| whole(0.5));
+    reply.models = query.reach.fleet.then(|| Models {
+        found: vec![ModelTokens {
+            provider: "synthetic".into(),
+            model: "old".into(),
+            current: whole(4.0),
+            previous: whole(2.0),
+            change: Change::between(&whole(2.0), &whole(4.0)),
+        }],
+        reasons: BTreeSet::new(),
+    });
+    for machine in &mut reply.machines {
+        machine.newest_scrape = Some(scraped);
+        machine.cpu = Series::build(query, Metric::Cpu, "busy", |_| whole(0.5));
+        machine.memory = Series::build(query, Metric::Memory, "used", |_| whole(0.5));
+        machine.disk = Disk {
+            fullest: Some(Volume {
+                mountpoint: "/".into(),
+                size_bytes: 100.0,
+                available_bytes: 50.0,
+                used: 0.5,
+                // That there is no forecast yet is no gap: the volume itself is known.
+                forecast: Forecast::None {
+                    reason: NoForecast::MissingHistory,
+                },
+            }),
+            reasons: BTreeSet::new(),
+        };
+    }
+    reply
+}
+
+/// Takes one window of every series, of the machines too.
+fn one_window(reply: &mut dashboard::Reply, current: bool) {
+    let gap = || missing(dashboard::Reason::MissedScrapes);
+    let machines = reply.machines.iter_mut();
+    let machines = machines.flat_map(|one| [&mut one.cpu, &mut one.memory]);
+    for series in reply.series.iter_mut().chain(machines) {
+        series.change = None;
+        if current {
+            series.current = gap();
+            series.buckets.iter_mut().for_each(|one| one.count = gap());
+        } else {
+            series.previous = gap();
+            series.earlier.iter_mut().for_each(|one| *one = gap());
+        }
+    }
+}
+
+/// Takes all that was read, for `reason`.
+fn nothing(query: &dashboard::Query, reply: &mut dashboard::Reply, reason: dashboard::Reason) {
+    let scraped = reply.newest_scrape;
+    *reply = dashboard::Reply::gap(query, reason);
+    reply.newest_scrape = scraped;
+}
+
+/// A model that was first used after the previous window ended, or not since.
+fn model(reply: &mut dashboard::Reply, current: dashboard::Count, previous: dashboard::Count) {
+    reply
+        .models
+        .as_mut()
+        .unwrap()
+        .found
+        .push(dashboard::ModelTokens {
+            provider: "synthetic".into(),
+            model: "other".into(),
+            change: dashboard::Change::between(&previous, &current),
+            current,
+            previous,
+        });
+}
+
+/// Metrics is available only when every number it can have is there in both windows, of every series, model and machine. What it
+/// does know stays, with its gaps and the time of the last scrape.
+#[laravel::test(app = testing_known)]
+async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_missing(
+    app: Application,
+) {
+    use dashboard::{Period, Reason};
+
     seed_metrics_node(&app).await;
     db::sql(
         "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
@@ -844,31 +914,169 @@ async fn dashboard_metrics_are_partial_while_only_one_window_is_known(app: Appli
     .unwrap();
     let state = state(&app).await;
     let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
     let caller = crate::access::caller(SERVING_IP.into())
         .await
         .unwrap()
         .unwrap();
     let now = "2026-12-30T10:42:05Z".parse().unwrap();
-    for (period, known, missing) in [
-        (dashboard::Period::Day, "current", "previous"),
-        (dashboard::Period::Month, "previous", "current"),
-    ] {
+    let show = async |period: Period, change: Change| {
+        *left.0.lock().unwrap() = change;
         let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
         let shown = serde_json::to_value(read.unwrap()).unwrap();
         crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let scraped = "2026-12-30T10:41:31Z";
+    let is = |status: &str, reason: Value| json!({"status": status, "reason": reason, "observed_at": scraped});
+    let (available, partial) = (is("available", json!(null)), is("partial", json!(null)));
+
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, shown: &Value, expected: &Value| {
+        let found = &shown["sources"]["metrics"];
+        if found != expected {
+            wrong.push(format!("{name}: {found}, not {expected}"));
+        }
+    };
+    for period in [Period::Day, Period::Week, Period::Month] {
+        let shown = show(period, |_, _| {}).await;
+        check("everything", &shown, &available);
+    }
+
+    // The case of a fleet that starts to use another model: its tokens by type are complete, and the model has no past.
+    let shown = show(Period::Day, |_, reply| {
+        model(reply, whole(7.0), missing(Reason::Absent));
+    })
+    .await;
+    check("a new model", &shown, &partial);
+    let new = &shown["models"]["found"][1];
+    assert_eq!(
+        new["current"],
+        json!({"value": 7.0, "coverage": "complete", "reasons": []})
+    );
+    assert_eq!(
+        new["previous"],
+        json!({"value": null, "coverage": "gap", "reasons": ["absent"]})
+    );
+    assert_eq!(new["change"], Value::Null);
+    assert_eq!(shown["models"]["reasons"], json!([]));
+    let tokens = shown["series"].as_array().unwrap().iter();
+    let mut tokens = tokens.filter(|one| one["metric"] == "tokens");
+    assert!(tokens.all(|one| one["previous"]["coverage"] == "complete"));
+
+    let partly: [(&str, Change); 10] = [
+        ("a model that is used no more", |_, reply| {
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+        ("a model that is partly observed", |_, reply| {
+            let short = dashboard::Count::new(Some(3.0), BTreeSet::from([Reason::UnknownStart]));
+            model(reply, whole(7.0), short);
+        }),
+        ("no model could be read", |_, reply| {
+            reply.models = Some(dashboard::Models::gap(Reason::TimedOut));
+        }),
+        ("one bucket of the current window", |_, reply| {
+            reply.series[0].buckets[3].count = missing(Reason::MissedScrapes);
+        }),
+        ("one bucket of the previous window", |_, reply| {
+            reply.machines[0].cpu.earlier[3] = missing(Reason::MissedScrapes);
+        }),
+        ("no volume of a machine", |_, reply| {
+            reply.machines[0].disk = dashboard::Disk::gap(Reason::Absent);
+        }),
+        ("only the current window", |_, reply| {
+            one_window(reply, false)
+        }),
+        ("only the previous window", |_, reply| {
+            one_window(reply, true)
+        }),
+        ("only a volume", |query, reply| {
+            let disk = reply.machines[0].disk.clone();
+            nothing(query, reply, Reason::TimedOut);
+            reply.machines[0].disk = disk;
+        }),
+        ("only the past of a model", |query, reply| {
+            nothing(query, reply, Reason::TimedOut);
+            reply.models.as_mut().unwrap().reasons.clear();
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+    ];
+    for (name, change) in partly {
+        let shown = show(Period::Day, change).await;
+        check(name, &shown, &partial);
         let machine = &shown["machines"][0];
         for series in [&shown["series"][0], &machine["cpu"], &machine["memory"]] {
-            assert_eq!(series[known]["value"], 0.5, "{known}");
-            assert_eq!(series[known]["values"][0], 0.5);
-            assert_eq!(series[missing]["value"], Value::Null, "{missing}");
-            assert_eq!(series[missing]["reasons"], json!(["missed_scrapes"]));
+            let (current, previous) = (&series["current"], &series["previous"]);
+            match name {
+                "only the current window" => {
+                    assert_eq!(
+                        json!([current["value"], current["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(previous["value"], Value::Null);
+                    assert_eq!(previous["reasons"], json!(["missed_scrapes"]));
+                }
+                "only the previous window" => {
+                    assert_eq!(
+                        json!([previous["value"], previous["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(current["value"], Value::Null);
+                    assert_eq!(current["reasons"], json!(["missed_scrapes"]));
+                }
+                _ => {}
+            }
         }
-        assert_eq!(
-            shown["sources"]["metrics"],
-            json!({"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:31Z"}),
-            "only the {known} window is known"
-        );
     }
+
+    // That nothing finished is all there is to know about how long it took.
+    let shown = show(Period::Day, |_, reply| {
+        for series in &mut reply.series {
+            if series.metric == dashboard::Metric::OperationSeconds {
+                series.change = None;
+                series.previous = missing(Reason::NoEvents);
+                series.earlier.fill(missing(Reason::NoEvents));
+            }
+        }
+    })
+    .await;
+    check("nothing finished", &shown, &available);
+
+    // Without any number the reason says why, and the last scrape is still known.
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::TimedOut)
+    })
+    .await;
+    check(
+        "all of it is late",
+        &shown,
+        &is("unavailable", json!("timed_out")),
+    );
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::MissedScrapes)
+    })
+    .await;
+    check(
+        "nothing was scraped long enough",
+        &shown,
+        &is("unavailable", json!("unavailable")),
+    );
+
+    // The machines have exporters of their own. When only the counters were not scraped of late, the newest scrape is one of those.
+    let shown = show(Period::Day, |_, reply| {
+        reply.newest_scrape = None;
+        one_window(reply, true);
+        let first = &mut reply.machines[0];
+        first.cpu = dashboard::Series {
+            change: None,
+            ..first.memory.clone()
+        };
+        first.cpu.metric = dashboard::Metric::Cpu;
+        first.cpu.group = "busy".into();
+    })
+    .await;
+    check("only a machine was scraped", &shown, &partial);
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only

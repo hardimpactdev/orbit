@@ -193,7 +193,8 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 - What is not known is `null`, never `0`. Counted numbers say how much of their window they cover (`coverage`), why (`reasons`) and in which buckets (`incomplete`).
 - A list in `items` that could not be read is `null`. An empty list with an `available` source means that there is none. Do not take a missing series of failures for success: read its `coverage`.
-- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. Buckets with `unsupported_granularity` are not missing, as no read could have them.
+- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. So a model that the fleet has just started to use makes `metrics` partial: it has no previous value, though the tokens by type are complete. Three things are no missing number: buckets with `unsupported_granularity`, which no read could have, a time with `no_events`, as nothing finished, and a volume without a `forecast`, which says why itself.
+- `observed_at` is how new the source is, also when it is `partial` or has no number: the newest scrape of the counters or of a machine, the collection of the AI limits, or `end`. It is `null` when that is not known, such as without a scrape in the five minutes before `end`.
 
 ## Numbers
 

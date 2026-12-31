@@ -537,6 +537,34 @@ async fn dashboard_visitors_are_partial_while_any_supported_number_is_missing(ap
         show(Period::Day).await["sources"]["visitors"],
         state_of("available")
     );
+
+    // One number of any kind is enough, in either window, and also where the buckets are not to be had.
+    let failed = || Reply::Error(StatusCode::BAD_GATEWAY);
+    for (period, total, buckets) in [
+        (Period::Day, Reply::Stats, failed()),
+        (Period::Day, failed(), Reply::Stats),
+        (Period::Day, failed(), failed()),
+        (Period::Week, failed(), Reply::Stats),
+        (Period::Month, Reply::Stats, failed()),
+    ] {
+        {
+            let mut api = api.lock().unwrap();
+            (api.total, api.buckets) = (total, buckets);
+        }
+        let shown = show(period).await;
+        assert_eq!(
+            shown["sources"]["visitors"],
+            state_of("partial"),
+            "{period:?}"
+        );
+    }
+    // When none is there, it is not partly known, whatever the buckets of the week are.
+    app.request(Method::DELETE, CREDENTIALS).await.assert_ok();
+    for period in [Period::Day, Period::Week] {
+        let shown = show(period).await;
+        let gone = json!({"status": "unavailable", "reason": "key_missing", "observed_at": null});
+        assert_eq!(shown["sources"]["visitors"], gone, "{period:?}");
+    }
     server.abort();
 }
 

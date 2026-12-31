@@ -52,7 +52,8 @@ sequenceDiagram
     end
     opt A number that the source can have is missing in either window
       Note over G: Its state says partial, and the numbers that are known stay
-      %%> `unsupported_granularity` is not missing: no read could have these buckets
+      %%> - for Metrics that is each bucket and window of every series, model and machine, and each volume. A model that was not used before has no previous value, so it makes Metrics partial
+      %%> - `unsupported_granularity` is not missing: no read could have these buckets. Neither is a time when nothing finished, nor a forecast
     end
     G-->>C: 200 OK<br/>sources · series · machines · sites · items · now
     %%> Each item has a typed reference and the path of its own read, which checks access again. An Operation has no path for a caller without Hub access, which its read needs. A caller who lost it since gets `403`, as for a record that does not exist

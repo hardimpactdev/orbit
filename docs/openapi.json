@@ -49406,7 +49406,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. Buckets with `unsupported_granularity` are not missing. `unavailable` when all of it is missing.",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
             "enum": [
               "available",
               "partial",
@@ -49428,7 +49428,7 @@
               "string",
               "null"
             ],
-            "description": "How new what it says is. The newest scrape for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. Null when that is not known.",
+            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. Null when that is not known.",
             "format": "date-time"
           }
         }
