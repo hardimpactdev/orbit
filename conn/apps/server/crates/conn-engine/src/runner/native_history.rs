@@ -17,6 +17,13 @@ pub(super) fn native_session_load_failed(error: &conn_provider::ProviderError) -
     )
 }
 
+#[test]
+fn transport_loss_does_not_imply_lost_native_history() {
+    use conn_provider::ProviderError;
+    assert!(!native_session_load_failed(&ProviderError::SessionStopped));
+    assert!(!native_session_load_failed(&ProviderError::TurnNotSent));
+}
+
 /// A native session abandoned during an earlier failed recovery (or broken ACP session)
 /// stays marked `error` so retries open a fresh native session instead of prompting it again.
 pub(super) fn abandoned_native_session(

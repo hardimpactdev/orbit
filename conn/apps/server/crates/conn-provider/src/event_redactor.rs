@@ -288,7 +288,16 @@ mod tests {
                 provider_thread_id: "p".into(),
                 detail: Some(format!("ended:\n{text}")),
                 notification: Some(json!({ "summary": [text], text: 1 })),
-                delivery: None,
+                delivery: Some(crate::ContinuationDelivery::LiveReplay {
+                    generation: "offer".into(),
+                    output: Some(text.into()),
+                    completions: vec![crate::BackgroundCompletion {
+                        task_id: "command".into(),
+                        outcome: "completed".into(),
+                        exit_code: Some(0),
+                        output: Some(text.into()),
+                    }],
+                }),
                 voice_turn: None,
             })
         };

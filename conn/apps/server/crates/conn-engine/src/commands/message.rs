@@ -51,6 +51,8 @@ pub(super) struct MessageDispatch {
     pub(super) title_seed: Option<String>,
     /// A wake the server queued (`{ source, outcome, summary }`): shown as a notice.
     pub(super) notification: Option<Value>,
+    /// The originating provider thread and the specific buffer offered for replay.
+    pub(super) provider_continuation: Option<Value>,
     /// Internal only. An Orbit task or terminal PR wake survives an unread steer.
     #[serde(default)]
     pub(super) active_wake: bool,
@@ -432,6 +434,9 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
         }
     }
     let orbit_wake = crate::orbit_tasks::wake_event(&command)?;
+    if super::queue::stale_continuation(&command, &thread) {
+        return Ok(vec![]);
+    }
     let buffered = super::queue::is_buffered_provider_notification(&command);
     let mut c: MessageDispatch = decode(command)?;
     c.active_wake |= orbit_wake.is_some();
@@ -580,7 +585,7 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
                         && super::run::failed_run_holds_follow_up(
                             tx,
                             &c.thread_id,
-                            source,
+                            Some(source),
                             &instance,
                         )?)
             }
@@ -780,16 +785,14 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
             }
             None => false,
         };
-    let held = worktree_missing
-        || hold_follow_up
-        || (queued
-            && !wake_skips_hold
+    let queue_held = queued
             && !spoken
             // Without the call it would have started past the held ones.
             && !tx.voice_call_withholds(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?
                 .iter()
-                .any(|r| r["queueHeld"] == true));
+                .any(|r| r["queueHeld"] == true);
+    let held = worktree_missing || hold_follow_up || (queue_held && !wake_skips_hold);
     let mut run = json!({
         "id": run_id,
         "threadId": c.thread_id,
@@ -820,6 +823,12 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
     });
     if held {
         run["queueHeld"] = json!(true);
+    } else if buffered
+        && c.provider_continuation.is_some()
+        && (queue_held
+            || super::run::failed_run_holds_follow_up(tx, &c.thread_id, None, &instance)?)
+    {
+        run["replayOnly"] = json!(true);
     }
     if let Some(strategy) = &preparation {
         run["workspacePreparation"] = strategy.clone();
@@ -1053,6 +1062,9 @@ fn message_metadata(message: &mut Value, c: &MessageDispatch) {
     }
     if let Some(notification) = &c.notification {
         message["notification"] = notification.clone();
+        if let Some(origin) = &c.provider_continuation {
+            message["providerContinuation"] = origin.clone();
+        }
     }
     if let Some(sender) = &c.sender_thread_id {
         message["senderThreadId"] = json!(sender);

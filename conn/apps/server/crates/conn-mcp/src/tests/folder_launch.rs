@@ -569,12 +569,13 @@ async fn conflicting_choices_are_refused_and_make_nothing() {
         let (_, message) = c.failure("conn_thread_launch", args).await;
         assert!(message.contains("cannot also name"), "{name}: {message}");
     }
-    let (_, message) = c
+    let (code, message) = c
         .failure(
             "conn_thread_launch",
             launch_args(&text(&other), "other", Some("write never.txt no")),
         )
         .await;
+    assert_eq!(code, "folder_owned_by_other_project");
     assert!(message.contains("is the folder of project"), "{message}");
 
     assert_eq!(thread_count(f).await, before);
@@ -1068,7 +1069,15 @@ async fn a_supported_peer_refuses_a_folder_its_own_host_cannot_use() {
         }
         let start = bridge.count();
         let (code, message) = agent.failure("conn_thread_launch", args).await;
-        assert_eq!(code, "invalid_request", "{key}: {message}");
+        assert_eq!(
+            code,
+            if key == "project" {
+                "folder_owned_by_other_project"
+            } else {
+                "invalid_request"
+            },
+            "{key}: {message}"
+        );
         assert!(message.contains(expected), "{key}: {message}");
         assert_eq!(
             bridge.tools_since(start),

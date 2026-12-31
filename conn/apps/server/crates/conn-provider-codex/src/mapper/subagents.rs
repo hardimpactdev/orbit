@@ -1284,7 +1284,7 @@ impl<E: Env> Mapper<E> {
                 provider_thread_id: parent.provider_thread_id.as_str().into(),
                 detail: Some(detail),
                 notification: notice,
-                delivery: Some("message_text".into()),
+                delivery: Some(conn_provider::ContinuationDelivery::MessageText),
                 voice_turn: None,
             },
         )));

@@ -743,7 +743,11 @@ pub(super) async fn launch_thread(cx: &Cx<'_>, input: Value) -> ToolResult {
         Err(EngineError::Rejected(error)) => Err(match SelectionRefused::from_error(&error) {
             Some(refused) => launch_refusal(&refused),
             None => fail(
-                "invalid_request",
+                if error["cause"]["code"] == conn_engine::FOLDER_OWNED_BY_OTHER_PROJECT {
+                    conn_engine::FOLDER_OWNED_BY_OTHER_PROJECT
+                } else {
+                    "invalid_request"
+                },
                 error["message"]
                     .as_str()
                     .unwrap_or("The thread could not start.")
