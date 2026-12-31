@@ -47,6 +47,9 @@ fn at(text: &str) -> f64 {
     f64::from(u32::try_from(at).unwrap())
 }
 
+/// What only the query about exporters that moved has.
+const AGAIN: &str = "sum_over_time(increase(";
+
 /// The labels and value of each series that answers `query`, the same at any time.
 fn answer(query: &str) -> Vec<(Value, f64)> {
     // How many milliseconds the first range of the query has.
@@ -118,6 +121,7 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
 fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
     let has = |text: &str| query.contains(text);
     // Whether the query reads file systems of a type.
+    let again = has(AGAIN);
     let types = Regex::new("fstype=~\"([^\"]+)\"").unwrap();
     let types = types
         .captures(query)
@@ -144,16 +148,7 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                     .extend(more.as_object().unwrap().clone());
                 labels
             };
-            if has("_over_time((timestamp(") || has("_over_time(timestamp(") {
-                // When each port was first and last seen, which only has to be in order.
-                let (first, last) = match (name, port) {
-                    ("moved", 19100) => (0.0, 1.0),
-                    ("moved", _) => (2.0, 3.0),
-                    ("returned", 9100) => (1.0, 2.0),
-                    _ => (0.0, 3.0),
-                };
-                found.push((own, if has("min_over_time(") { first } else { last }));
-            } else if has("node_exporter_build_info") {
+            if has("node_exporter_build_info") {
                 let scrapes = if has("timestamp(") {
                     at(END) - 30.0
                 } else {
@@ -167,13 +162,13 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                 // In use for a quarter of the time on the first machine, and for a tenth on the others.
                 let busy = match (name, port) {
                     ("linux", _) => 0.25,
-                    ("moved", 19100) => 0.2,
                     ("moved" | "returned", 9100) => 0.8,
-                    // The CPU time that this port shows at the end has that at the other one in it.
-                    ("returned", _) => 0.4,
+                    // At the end the CPU time at this port spans that at the other one. From scrape to scrape it does not.
+                    ("returned", _) if !again => 0.4,
+                    ("moved" | "returned", _) => 0.2,
                     _ => 0.1,
                 };
-                let time = if (name, port) == ("returned", 19100) {
+                let time = if (name, port) == ("returned", 19100) && !again {
                     1.0
                 } else {
                     part
@@ -423,11 +418,22 @@ pub(super) async fn assert_answers_the_dashboard() {
 
     // One query is about every machine: all of them take as many as one.
     let about_machines = |asked: &[String]| {
-        let own = asked.iter().filter(|asked| asked.contains("node_exporter"));
+        let own = asked
+            .iter()
+            .filter(|asked| asked.contains("node_exporter") && !asked.contains(AGAIN));
         own.count()
     };
     assert!(about_machines(&all) > 0);
     assert_eq!(about_machines(&all), about_machines(&some));
+    // Two of them moved in every hour. One query for each window reads the CPU time of both again, and of no other.
+    let again: Vec<_> = all.iter().filter(|asked| asked.contains(AGAIN)).collect();
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert!(
+        again
+            .iter()
+            .all(|asked| asked.contains("node=~\"moved|returned\""))
+    );
+    assert!(!some.iter().any(|asked| asked.contains(AGAIN)));
     let machine = |name: &str| -> &MachineUse {
         let place = MACHINES.iter().position(|one| *one == name);
         &fleet.machines[place.unwrap()]
@@ -446,7 +452,7 @@ pub(super) async fn assert_answers_the_dashboard() {
         assert_eq!(series.current.reasons, BTreeSet::from([Reason::Moved]));
         assert_eq!(series.change, None);
     }
-    // Back at its first port, whose CPU time went on, the time at the second one is in it already.
+    // Back at its first port, whose CPU time went on, each port counts for the time that it was used.
     let returned = machine("returned");
     for series in [&returned.cpu, &returned.memory] {
         assert!(near(series.current.value, 0.4), "{series:?}");

@@ -37,7 +37,7 @@ sequenceDiagram
       A->>P: Read CPU time, memory, the samples of each and the scrapes of all machines at once
       %%> - no query is made for each machine. A series counts for a machine when it has both its name and its address, and only from when the machine was added
       %%> - busy CPU is the share of CPU time that is neither `idle` nor `iowait`
-      %%> - an exporter that moved to another port in a bucket counts at each: the memory of each port counts by its samples, and the CPU times add up. Between two scrapes at one port its CPU time goes on, so a port that was only used in between has nothing to add. When two ports show a part of the same time each, it cannot be told apart, and the CPU of the bucket is a gap. Any such bucket has the reason `moved`, because what passed between two ports is not known
+      %%> - an exporter that moved to another port in a bucket counts at each: the memory of each port counts by its samples, and the CPU time of each is read again for these machines and buckets alone, from one scrape to the next. So a port that is used again later has nothing of the time in between, and a restart takes away no more than itself. The bucket has the reason `moved`, because what passed between two ports is not known
       %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
     and Their volumes, at the end of the period
       A->>P: Read size, free and available space, and a week of both
