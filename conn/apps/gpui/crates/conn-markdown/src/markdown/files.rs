@@ -24,6 +24,11 @@ use conn_ui::a11y::ConnA11yExt as _;
 pub(super) const BODY_SIZE_PX: (f32, f32) = (14.0, 20.0);
 /// The code card's language name: 12px on a 16px line.
 pub(super) const CODE_LABEL_PX: f32 = 12.0;
+/// The code card's code: its line, and its distance from the sides of the card's body.
+pub(super) const CODE_LINE_HEIGHT_PX: f32 = 13.0 * 1.625;
+pub(super) const CODE_PAD_X_PX: f32 = 14.4;
+/// Code in a sentence, as a share of the text's size.
+pub(super) const INLINE_CODE_EM: f32 = 0.85;
 /// Space between blocks.
 const BLOCK_GAP_PX: f32 = 12.0;
 /// Space above a heading: H1, H2, then H3 to H6.

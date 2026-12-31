@@ -27,7 +27,9 @@ use gpui_kit::{
 };
 
 use super::ChatView;
-use super::card_face::{CARD_ICON_GAP_PX, CARD_ICON_PX, CARD_META_LINE_PX, CARD_TEXT_PX};
+use super::card_face::{
+    CARD_HEADER_PAD_PX, CARD_ICON_GAP_PX, CARD_ICON_PX, CARD_META_LINE_PX, CARD_TEXT_PX,
+};
 use super::color::hsla;
 use super::markdown::{self, DiffFenceBlock, DiffFencePreview};
 use crate::a11y::ConnA11yExt as _;
@@ -248,7 +250,7 @@ fn rows(
             section = section.child(
                 div()
                     .w_full()
-                    .px(px(12.0))
+                    .px(px(CARD_HEADER_PAD_PX))
                     .py(px(5.0))
                     .when(index > 0, |el| el.border_t_1().border_color(pal.divider()))
                     .child(if file.named {
@@ -270,6 +272,7 @@ fn rows(
                 hunk_index > 0 || titled,
                 pal,
                 &mono,
+                markdown::CODE_LINE_HEIGHT_PX,
             ));
             let mut markers = file
                 .no_newline
@@ -278,7 +281,14 @@ fn rows(
                 .peekable();
             for (line_index, line) in hunk.lines.iter().enumerate() {
                 let spans = highlight.and_then(|h| h.spans(hunk_index, line_index));
-                section = section.child(unified_line_row(line, spans, pal, &mono, wrapped));
+                section = section.child(unified_line_row(
+                    line,
+                    spans,
+                    pal,
+                    &mono,
+                    wrapped,
+                    markdown::CODE_LINE_HEIGHT_PX,
+                ));
                 while let Some((_, _, text)) =
                     markers.next_if(|(_, before, _)| *before == line_index + 1)
                 {
@@ -288,6 +298,7 @@ fn rows(
                         pal,
                         &mono,
                         wrapped,
+                        markdown::CODE_LINE_HEIGHT_PX,
                     ));
                 }
             }

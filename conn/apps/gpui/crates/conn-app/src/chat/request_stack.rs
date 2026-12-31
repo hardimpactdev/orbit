@@ -1,7 +1,9 @@
 //! The request stack above the composer: every request that waits for an answer (approvals of the
 //! thread and of its children, questions, secret requests) as one card, with up to two cards
 //! showing behind it for the requests that wait their turn. Styled after the mobile composer
-//! panels of the approved desktop lab, with the composer's corners.
+//! panels of the approved desktop lab, with the composer's corners, its buttons and the left line of
+//! its text: the drawn icon, the words, an answer's mark and the words Cancel, Skip or Back all
+//! start on it.
 //!
 //! Approvals come before questions, as on the server's shell row: an approval of the thread or of
 //! a child shows on top, and questions and secret requests wait behind every approval. Within each
@@ -22,28 +24,48 @@ use gpui_kit::{
 };
 
 use super::approval_state::ApprovalView;
+use super::card_face::{CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX};
 use super::child_approvals::{ApprovalChoice, ChildApprovalCard, GONE_NOTE};
 use super::color::{chat_page, composite_over, hsla, hsla_alpha};
+use super::markdown::{CODE_FONT_PX, CODE_LINE_HEIGHT_PX};
 use super::{ChatEvent, ChatView, MONO_FONT_FAMILY, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons};
 use crate::a11y::ConnA11yExt as _;
 
 /// The desktop composer's corner radius, which the panels share.
 const PANEL_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// Space between the panel's edge and its header, body and actions.
-const PANEL_INSET_PX: f32 = 3.0;
+const PANEL_INSET_PX: f32 = super::card_face::CARD_INSET_PX;
+/// From the sides of a panel's header and body to what stands in them: the composer's text starts
+/// and ends there too.
+pub(super) const REQUEST_PAD_X_PX: f32 = super::COMPOSER_TEXT_PX - PANEL_INSET_PX;
+/// Over and under a command, and over and under a question, a secret or a sign-in.
+const COMMAND_PAD_Y_PX: f32 = 13.0;
+pub(super) const REQUEST_PAD_Y_PX: f32 = 12.0;
+const HEADER_HEIGHT_PX: f32 = 34.0;
+const HEADER_ICON_PX: f32 = super::card_face::CARD_ICON_PX;
+/// The buttons under the body, with the corners of the composer's.
+const ACTION_HEIGHT_PX: f32 = 28.0;
+pub(super) const ACTION_RADIUS_PX: f32 = conn_ui::chrome::BAR_BUTTON_RADIUS_PX;
+/// From the buttons to the body and to the card's edges, and from one to the next.
+const ACTION_ROOM_PX: f32 = 6.0;
+const ACTION_GAP_PX: f32 = 4.0;
+/// From the words of a button without a fill, and from an answer, to the edge of its hover fill.
+pub(super) const HOVER_PAD_PX: f32 = 8.0;
 /// How far each card behind the current one shows above it.
 const LAYER_STEP_PX: f32 = 6.0;
 /// Most cards that show behind the current one.
 const MAX_BACK_LAYERS: usize = 2;
-/// Height a panel's header, footer and padding take from its share of the window.
-const PANEL_CHROME_PX: f32 = 120.0;
-/// What a panel draws around its scrolling body: its padding and line, the 36px header, the 52px
-/// row of actions, the gaps between them and the body's own line.
-const PANEL_FRAME_PX: f32 = 2.0 * PANEL_INSET_PX + 1.0 + 36.0 + 52.0 + 2.0 * PANEL_INSET_PX + 1.0;
+/// What a panel draws around its scrolling body: its line and padding, the header and the space
+/// under it, the body's own line, and the buttons with the room around them.
+const PANEL_FRAME_PX: f32 =
+    1.0 + 2.0 * PANEL_INSET_PX + HEADER_HEIGHT_PX + 1.0 + ACTION_HEIGHT_PX + 2.0 * ACTION_ROOM_PX;
 /// The least of a body that shows, in a thread too short for more. It scrolls.
 const LEAST_BODY_PX: f32 = 40.0;
 /// From the panel to what it stands on: the queue, or the composer.
 const STACK_GAP_PX: f32 = 8.0;
+/// What the stack takes from its share of the window beside the body: the panel around it, the
+/// cards behind it and the space under it.
+const PANEL_CHROME_PX: f32 = PANEL_FRAME_PX + LAYER_STEP_PX * MAX_BACK_LAYERS as f32 + STACK_GAP_PX;
 
 /// The least height of the stack for `total` waiting requests, with the space under it.
 pub(super) fn min_height_px(total: usize) -> f32 {
@@ -201,9 +223,13 @@ impl ChatView {
     }
 }
 
-/// The fill and label colour of a decision pill. A disabled `accept` pill is the primary
+/// The fill and label colour of a decision button. A disabled `accept` is the primary
 /// button muted (`theme::disabled_primary`), never a grey ghost.
-pub(super) fn request_pill_colors(tokens: &Tokens, decision: &str, enabled: bool) -> (Hsla, Hsla) {
+pub(super) fn request_button_colors(
+    tokens: &Tokens,
+    decision: &str,
+    enabled: bool,
+) -> (Hsla, Hsla) {
     match decision {
         "decline" => (
             hsla(composite_over(
@@ -453,32 +479,19 @@ impl ChatView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let colors = panel_colors(&self.tokens);
         let muted = hsla(self.tokens.muted_foreground);
-        let header = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .min_h(px(30.0))
-            .px(px(17.0))
-            .py(px(10.0))
-            .text_size(px(13.0))
-            .line_height(px(16.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(muted)
-            .child(icons::icon(icon, 14.0, muted))
-            .child(div().flex_none().child(title.to_owned()))
-            .when_some(trailing, |header, trailing| {
-                header.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .min_w_0()
-                        .justify_end()
-                        .child(trailing),
-                )
-            });
+        let header =
+            self.request_header(icon, muted, title)
+                .when_some(trailing, |header, trailing| {
+                    header.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_end()
+                            .child(trailing),
+                    )
+                });
         div()
             .id(id)
             .a11y_group(ax_id, ax_label)
@@ -510,20 +523,81 @@ impl ChatView {
             .child(actions)
     }
 
-    /// The row of buttons under a panel's body.
-    pub(super) fn request_actions() -> gpui_kit::Div {
+    /// A request's header: its icon, drawn from the text line, and `title`. What follows stands at
+    /// the right.
+    pub(super) fn request_header(
+        &self,
+        icon: &'static str,
+        icon_color: Hsla,
+        title: &str,
+    ) -> gpui_kit::Div {
         div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
             .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(10.0))
+            .h(px(HEADER_HEIGHT_PX))
+            .min_w_0()
+            .pl(px(
+                REQUEST_PAD_X_PX - icons::drawn_inset_px(icon, HEADER_ICON_PX)
+            ))
+            .pr(px(REQUEST_PAD_X_PX))
+            .text_size(px(UI_FONT_PX))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(self.tokens.muted_foreground))
+            .child(icons::icon(icon, HEADER_ICON_PX, icon_color))
+            .child(div().min_w_0().truncate().child(title.to_owned()))
     }
 
-    /// A decision button of a panel: a pill, 32px high, with 13px text.
-    pub(super) fn request_pill(
+    /// The row of buttons under a request's body: `left` starts on the text line, `right` ends at
+    /// the card's edge.
+    pub(super) fn request_actions(
+        left: impl IntoIterator<Item = AnyElement>,
+        right: impl IntoIterator<Item = AnyElement>,
+    ) -> gpui_kit::Div {
+        // The panel's inset and the gap over the row are part of the room around the buttons.
+        let room = ACTION_ROOM_PX - PANEL_INSET_PX;
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(ACTION_GAP_PX))
+            .h(px(ACTION_HEIGHT_PX))
+            .my(px(room))
+            .ml(px(REQUEST_PAD_X_PX - HOVER_PAD_PX))
+            .mr(px(room))
+            .children(left)
+            .child(div().flex_1())
+            .children(right)
+    }
+
+    /// A button of a request without a fill until the pointer is on it: Cancel, Skip, Back, More.
+    pub(super) fn request_text_action(
+        &self,
+        key: String,
+        ax_id: String,
+        ax_label: &str,
+        label: &str,
+        enabled: bool,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let fg = hsla(self.tokens.foreground);
+        let hover_bg = hsla(self.tokens.shell_highlight);
+        request_action(key, ax_id, ax_label, label)
+            .px(px(HOVER_PAD_PX))
+            .text_color(hsla(self.tokens.muted_foreground))
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg).text_color(fg))
+            })
+            .when(!enabled, |button| button.opacity(0.5))
+    }
+
+    /// A decision button of a request.
+    pub(super) fn request_button(
         &self,
         key: String,
         ax_id: String,
@@ -531,30 +605,17 @@ impl ChatView {
         decision: &str,
         enabled: bool,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let (bg, text) = request_pill_colors(&self.tokens, decision, enabled);
-        div()
-            .id(SharedString::from(key))
-            .a11y_button(SharedString::from(ax_id), label.to_owned())
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .h(px(32.0))
+        let (bg, text) = request_button_colors(&self.tokens, decision, enabled);
+        request_action(key, ax_id, label, label)
             .px(px(12.0))
-            .rounded_full()
             .bg(bg)
             .text_color(text)
-            .text_size(px(13.0))
-            .line_height(px(18.0))
-            .font_weight(FontWeight::MEDIUM)
-            .whitespace_nowrap()
-            .when(enabled, |pill| {
-                pill.cursor_pointer().hover(|style| style.opacity(0.88))
+            .when(enabled, |button| {
+                button.cursor_pointer().hover(|style| style.opacity(0.88))
             })
-            .when(!enabled && decision != "accept", |pill| pill.opacity(0.5))
-            .child(label.to_owned())
+            .when(!enabled && decision != "accept", |button| {
+                button.opacity(0.5)
+            })
     }
 
     /// Whether an answer to `card` is on its way, and why the last one failed.
@@ -638,8 +699,8 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .px(px(21.0))
-            .py(px(13.0));
+            .px(px(REQUEST_PAD_X_PX))
+            .py(px(COMMAND_PAD_Y_PX));
         if is_child || view.command.is_none() {
             content = content.child(
                 div()
@@ -658,8 +719,8 @@ impl ChatView {
                 .flex_1()
                 .min_w_0()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(12.0))
-                .line_height(px(18.0));
+                .text_size(px(CODE_FONT_PX))
+                .line_height(px(CODE_LINE_HEIGHT_PX));
             if let Some(wrapper) = view.wrapper.as_deref() {
                 code = code.child(div().text_color(muted).child(wrapper.to_owned()));
             }
@@ -678,12 +739,22 @@ impl ChatView {
                     .w_full()
                     .min_w_0()
                     .child(code)
-                    .child(self.render_copy_button(
-                        &format!("approval-{request}"),
-                        "Copy command",
-                        command.to_owned(),
-                        cx,
-                    )),
+                    .child(
+                        // Its glyph ends where the header's does, and stands on the first line
+                        // without making it higher.
+                        div()
+                            .flex_none()
+                            .my(px((CODE_LINE_HEIGHT_PX - CARD_ACTION_BOX_PX) / 2.0))
+                            .mr(px((CARD_ACTION_ICON_PX - CARD_ACTION_BOX_PX) / 2.0
+                                - icons::drawn_inset_px(icons::COPY, CARD_ACTION_ICON_PX)))
+                            .child(self.render_copy_button(
+                                &format!("approval-{request}"),
+                                "Copy command",
+                                command.to_owned(),
+                                cx,
+                            )),
+                    )
+                    .test_support(),
             );
         }
         if let Some(text) = view.note.clone() {
@@ -730,35 +801,23 @@ impl ChatView {
             .child(content)
             .into_any_element();
 
-        let mut actions = Self::request_actions();
+        let mut left = None;
         let more = card.more();
         if !more.is_empty() {
             let key = format!("{APPROVAL_MORE_PREFIX}{request}");
             let open = self.expanded_ids.contains(&key) && enabled;
             let toggle = cx.listener(move |view, _, _, cx| view.toggle_expanded(&key, cx));
             let mut anchor = div().relative().flex_none().child(
-                div()
-                    .id(SharedString::from(format!("approval-more-{request}")))
-                    .a11y_button(format!("chat.approval.{request}.more"), "More")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .h(px(32.0))
-                    .px(px(8.0))
-                    .rounded_full()
-                    .text_size(px(13.0))
-                    .line_height(px(18.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .when(enabled, move |d| {
-                        d.cursor_pointer()
-                            .hover(move |s| s.text_color(fg))
-                            .on_click(toggle)
-                    })
-                    .when(!enabled, |d| d.opacity(0.5))
-                    .child("More")
-                    .child(icons::icon(icons::CARET_DOWN, 12.0, muted)),
+                self.request_text_action(
+                    format!("approval-more-{request}"),
+                    format!("chat.approval.{request}.more"),
+                    "More",
+                    "More",
+                    enabled,
+                )
+                .when(enabled, move |button| button.on_click(toggle))
+                .child(icons::icon(icons::CARET_DOWN, 12.0, muted))
+                .test_support(),
             );
             if open {
                 anchor = anchor.child(
@@ -773,29 +832,29 @@ impl ChatView {
                     .with_priority(2),
                 );
             }
-            actions = actions.child(anchor);
+            left = Some(anchor.into_any_element());
         }
-        actions = actions.child(div().flex_1());
+        let mut right = Vec::new();
         for choice in card.primary() {
             let listener = Self::approval_listener(card, choice.decision, cx);
-            let mut pill = self
-                .request_pill(
+            let mut button = self
+                .request_button(
                     format!("approval-{}-{request}", choice.decision),
                     format!("chat.approval.{request}.{}", choice.decision),
                     &choice.label,
                     choice.decision,
                     enabled,
                 )
-                .when(enabled, move |pill| pill.on_click(listener));
+                .when(enabled, move |button| button.on_click(listener));
             if choice.warning.is_some() {
-                pill = pill.child(icons::icon(
+                button = button.child(icons::icon(
                     icons::SHIELD_WARNING,
                     12.0,
                     hsla(self.tokens.warning_foreground),
                 ));
             }
             // Observed for tests; the type is the observed element, so it ends the chain.
-            actions = actions.child(pill.test_support());
+            right.push(button.test_support().into_any_element());
         }
 
         let origin: Option<AnyElement> = if is_child {
@@ -808,7 +867,12 @@ impl ChatView {
                     .into_any_element(),
             )
         } else if view.command.is_some() {
-            Some(icons::icon(icons::TERMINAL, 16.0, muted).into_any_element())
+            Some(
+                div()
+                    .mr(px(-icons::drawn_inset_px(icons::TERMINAL, 16.0)))
+                    .child(icons::icon(icons::TERMINAL, 16.0, muted))
+                    .into_any_element(),
+            )
         } else {
             None
         };
@@ -825,7 +889,7 @@ impl ChatView {
             "Approval needed",
             origin,
             body,
-            actions.into_any_element(),
+            Self::request_actions(left, right).into_any_element(),
             hsla(self.tokens.code_background),
         )
         .into_any_element()
@@ -893,6 +957,31 @@ impl ChatView {
     }
 }
 
+/// The shape a request's buttons share.
+fn request_action(
+    key: String,
+    ax_id: String,
+    ax_label: &str,
+    label: &str,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(SharedString::from(key))
+        .a11y_button(SharedString::from(ax_id), ax_label.to_owned())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(ACTION_HEIGHT_PX))
+        .rounded(px(ACTION_RADIUS_PX))
+        .text_size(px(UI_FONT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .child(label.to_owned())
+}
+
 /// Prefix of the `expanded_ids` key that holds an approval's More menu open.
 const APPROVAL_MORE_PREFIX: &str = "approval-more:";
 
@@ -920,12 +1009,12 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_accept_pill_keeps_a_muted_primary_fill() {
+    fn a_disabled_accept_button_keeps_a_muted_primary_fill() {
         for theme_id in ["dark-ocean", "conn-light"] {
             let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
             let tokens = Tokens::derive(&theme);
-            let (on_bg, on_text) = request_pill_colors(&tokens, "accept", true);
-            let (off_bg, off_text) = request_pill_colors(&tokens, "accept", false);
+            let (on_bg, on_text) = request_button_colors(&tokens, "accept", true);
+            let (off_bg, off_text) = request_button_colors(&tokens, "accept", false);
             assert_eq!(on_bg, hsla(tokens.primary), "{theme_id}: enabled fill");
             assert_eq!(on_text, hsla(tokens.primary_foreground));
             // Same hue and saturation as the primary colour, lower opacity, never transparent.

@@ -9,17 +9,17 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, px,
 };
 
-use super::card_face::{
-    CARD_ICON_PX, CARD_LINE_PX, CARD_TEXT_PX, CardFace, card_body, card_colors, card_header,
-    card_shell,
-};
+use super::card_face::{CARD_LINE_PX, CARD_TEXT_PX, CardFace, card_body, card_colors, card_shell};
 use super::color::hsla;
-use super::{ChatView, UI_FONT_PX, UI_LINE_HEIGHT_PX, ax_snippet, icons, now_epoch_ms};
+use super::request_stack::{HOVER_PAD_PX, REQUEST_PAD_X_PX, REQUEST_PAD_Y_PX};
+use super::{
+    COMPOSER_TEXT_PX, ChatView, UI_FONT_PX, UI_LINE_HEIGHT_PX, ax_snippet, icons, now_epoch_ms,
+};
 use crate::a11y::ConnA11yExt as _;
 
 const CALLBACK_PLACEHOLDER: &str = "http://localhost:…/callback?code=…";
@@ -375,24 +375,11 @@ impl ChatView {
 
         let fg = hsla(self.tokens.foreground);
         let colors = card_colors(&self.tokens, CardFace::Tinted);
-        let header = card_header(false)
-            .child(icons::icon(
-                icons::ERROR_CIRCLE,
-                CARD_ICON_PX,
-                hsla(self.tokens.warning),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(CARD_TEXT_PX))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .child(format!("{server} needs sign-in")),
-            );
+        let header = self.request_header(
+            icons::ERROR_CIRCLE,
+            hsla(self.tokens.warning),
+            &format!("{server} needs sign-in"),
+        );
 
         let text = |content: String, color| {
             div()
@@ -409,69 +396,63 @@ impl ChatView {
                 .text_color(hsla(self.tokens.destructive))
                 .child(content.to_owned())
         };
-        let row = || {
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-        };
 
         let can_start = self.connected && provider_thread_id.is_some();
         let mut body = card_body(colors)
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .px(px(REQUEST_PAD_X_PX))
+            .py(px(REQUEST_PAD_Y_PX))
             .child(text(message.to_owned(), muted));
 
-        let pill = |key: &str, label: &str, decision: &str, enabled: bool| {
-            self.request_pill(
+        let button = |key: &str, label: &str, enabled: bool| {
+            self.request_button(
                 format!("mcp-{key}-{id}"),
                 format!("chat.mcp-sign-in.{id}.{key}"),
                 label,
-                decision,
+                "accept",
                 enabled,
             )
             .test_support()
         };
         let cancel = {
             let entry = id.to_owned();
-            pill("cancel", "Cancel", "secondary", true)
-                .on_click(cx.listener(move |view, _, _, cx| view.cancel_mcp_sign_in(&entry, cx)))
+            self.request_text_action(
+                format!("mcp-cancel-{id}"),
+                format!("chat.mcp-sign-in.{id}.cancel"),
+                "Cancel",
+                "Cancel",
+                true,
+            )
+            .test_support()
+            .on_click(cx.listener(move |view, _, _, cx| view.cancel_mcp_sign_in(&entry, cx)))
+            .into_any_element()
         };
 
-        match self.mcp_sign_in_cards.get(id).map(|card| &card.phase) {
+        let actions = match self.mcp_sign_in_cards.get(id).map(|card| &card.phase) {
             None => {
                 let entry = id.to_owned();
-                body = body.child(
-                    row().child(pill("start", "Sign in", "accept", can_start).when(
-                        can_start,
-                        |pill| {
-                            pill.on_click(cx.listener(move |view, _, window, cx| {
-                                view.start_mcp_sign_in(&entry, window, cx);
-                            }))
-                        },
-                    )),
-                );
+                let start = button("start", "Sign in", can_start).when(can_start, |button| {
+                    button.on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_mcp_sign_in(&entry, window, cx);
+                    }))
+                });
+                Self::request_actions(None, Some(start.into_any_element()))
             }
             Some(McpSignInPhase::Starting) => {
-                body = body
-                    .child(text("Starting sign-in…".to_owned(), muted))
-                    .child(row().child(cancel));
+                body = body.child(text("Starting sign-in…".to_owned(), muted));
+                Self::request_actions(Some(cancel), None)
             }
             Some(McpSignInPhase::StartFailed(message)) => {
                 let entry = id.to_owned();
-                body = body
-                    .child(error_text(message))
-                    .child(row().child(cancel).child(
-                        pill("retry", "Try again", "accept", can_start).when(can_start, |pill| {
-                            pill.on_click(cx.listener(move |view, _, window, cx| {
-                                view.start_mcp_sign_in(&entry, window, cx);
-                            }))
-                        }),
-                    ));
+                body = body.child(error_text(message));
+                let retry = button("retry", "Try again", can_start).when(can_start, |button| {
+                    button.on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_mcp_sign_in(&entry, window, cx);
+                    }))
+                });
+                Self::request_actions(Some(cancel), Some(retry.into_any_element()))
             }
             Some(McpSignInPhase::Ready {
                 url,
@@ -484,7 +465,15 @@ impl ChatView {
                     .get(id)
                     .is_some_and(|card| !card.input.read(cx).value().trim().is_empty());
                 let open_url = url.clone();
-                let links = row()
+                let links = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    // The button's words start on the text line.
+                    .ml(px(-HOVER_PAD_PX))
                     .child(
                         self.ghost_button(&format!("mcp-open-{id}"), "Open sign-in page", true, cx)
                             .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
@@ -522,27 +511,19 @@ impl ChatView {
                 }
                 let entry = id.to_owned();
                 let ready = has_value && !finishing;
-                body = body.child(
-                    row().child(cancel).child(
-                        pill(
-                            "finish",
-                            if finishing {
-                                "Finishing…"
-                            } else {
-                                "Finish sign-in"
-                            },
-                            "accept",
-                            ready,
-                        )
-                        .when(ready, |pill| {
-                            pill.on_click(cx.listener(move |view, _, _, cx| {
-                                view.finish_mcp_sign_in(&entry, cx);
-                            }))
-                        }),
-                    ),
-                );
+                let label = if finishing {
+                    "Finishing…"
+                } else {
+                    "Finish sign-in"
+                };
+                let finish = button("finish", label, ready).when(ready, |button| {
+                    button.on_click(cx.listener(move |view, _, _, cx| {
+                        view.finish_mcp_sign_in(&entry, cx);
+                    }))
+                });
+                Self::request_actions(Some(cancel), Some(finish.into_any_element()))
             }
-        }
+        };
 
         let card = div()
             .id(SharedString::from(format!("mcp-sign-in-{id}")))
@@ -554,9 +535,31 @@ impl ChatView {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(card_shell(colors).child(header).child(body))
+            .child(
+                // As wide as the composer, so its text line is the composer's and the messages'.
+                card_shell(colors)
+                    .mx(px(-COMPOSER_TEXT_PX))
+                    .child(header)
+                    .child(body)
+                    .child(actions),
+            )
             .test_support();
         card.into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl ChatView {
+    /// Starts the sign-in of `entry_id` and lets its start fail, so the card offers a retry.
+    pub(super) fn fail_mcp_start_for_test(
+        &mut self,
+        entry_id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let attempt = self.begin_mcp_sign_in(entry_id, window, cx);
+        let failed = Err("Couldn't start the sign-in.".to_owned());
+        self.apply_mcp_start(entry_id, attempt, "linear", failed, cx);
     }
 }
 

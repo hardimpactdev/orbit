@@ -23,7 +23,9 @@ use super::question_logic::{
     carry_displaced_into_prompt, clamp_context, every_question_answered, markdown_preview_text,
     question_primary, shortcut_option_index, split_recommended_label,
 };
-use super::request_stack::panel_colors;
+use super::request_stack::{
+    ACTION_RADIUS_PX, HOVER_PAD_PX, REQUEST_PAD_X_PX, REQUEST_PAD_Y_PX, panel_colors,
+};
 use super::{BODY_FONT_PX, ChatView, THREAD_COLUMN_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons};
 use crate::a11y::ConnA11yExt as _;
 
@@ -33,8 +35,6 @@ const FADE_PX: f32 = 24.0;
 const CONTEXT_FONT_PX: f32 = 14.0;
 const CONTEXT_LINE_PX: f32 = 20.0;
 const CONTEXT_MAX_LINES: usize = 3;
-/// The question text and the context sit 17px inside the panel body (`--composer-panel-content-padding`).
-const TEXT_INSET_PX: f32 = 17.0;
 /// Longest typed answer the "Your answer" row shows before it cuts the text.
 const TYPED_PREVIEW_CHARS: usize = 400;
 const SHOW_MORE: &str = "Show more";
@@ -72,7 +72,7 @@ impl QuestionPanelState {
             can_respond: true,
             context: None,
             scroll: ScrollHandle::new(),
-            content_width: THREAD_COLUMN_PX - 6.0 - 8.0,
+            content_width: THREAD_COLUMN_PX - 6.0,
             clamp: None,
             focus_claimed: None,
             displaced: DisplacedAnswers::default(),
@@ -220,7 +220,7 @@ impl ChatView {
             .map(|(id, questions, _)| (id, questions))
     }
 
-    fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {
+    pub(super) fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {
         let id = self.pending_question_id.as_deref()?;
         self.cache.rows().iter().find_map(|row| match &row.entry {
             TimelineEntry::UserInputRequest {
@@ -340,7 +340,7 @@ impl ChatView {
         });
     }
 
-    /// The Next / Send pill: through the composer when it takes typed answers, so the typed text
+    /// The Next / Send button: through the composer when it takes typed answers, so the typed text
     /// (or the dictation in progress) becomes the answer, else straight from the card. A queued
     /// message being edited is not the answer and stays as it is.
     pub(super) fn answer_question_from_panel(
@@ -396,7 +396,7 @@ impl ChatView {
         let muted = hsla(self.tokens.muted_foreground);
         let fg = hsla(self.tokens.foreground);
         let preview = markdown_preview_text(text);
-        let width = self.question_panel.content_width - 2.0 * TEXT_INSET_PX;
+        let width = self.question_panel.content_width - 2.0 * REQUEST_PAD_X_PX;
         let clamped = self.context_clamp(window, &preview, width);
 
         let whole = |this: &Self, with_less: bool, cx: &mut Context<'_, Self>| {
@@ -572,7 +572,7 @@ impl ChatView {
             .flex_col()
             .gap(px(2.0))
             .mt(px(4.0))
-            .mx(px(TEXT_INSET_PX - 6.0));
+            .mx(px(REQUEST_PAD_X_PX - HOVER_PAD_PX));
         for (opt_idx, option) in question.options.iter().enumerate() {
             let value = option.answer_value().to_owned();
             let selected = !typed_active && question.is_option_selected(draft.as_ref(), &value);
@@ -643,9 +643,8 @@ impl ChatView {
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .rounded(px(conn_ui::chrome::BAR_BUTTON_RADIUS_PX))
-                .px(px(12.0))
-                .py(px(14.0))
+                .rounded(px(ACTION_RADIUS_PX))
+                .p(px(HOVER_PAD_PX))
                 .when(selected, |d| d.bg(hsla_alpha(tokens.foreground, 0.06)))
                 .when(recommended, |d| {
                     // On its own line above the title, so the mark lines up with the title.
@@ -676,29 +675,30 @@ impl ChatView {
                         view.select_user_input_option(&select_id, &picked, &value, window, cx);
                     }));
             }
-            let preview =
-                option
-                    .preview
-                    .as_deref()
-                    .filter(|preview| !preview.trim().is_empty())
-                    .map(|preview| {
-                        // `ps-9.5 pe-3 pb-1.5 text-xs text-foreground/70`, under the button.
-                        let options = MarkdownOptions {
-                            prose: Some(ProseStyle {
-                                color: hsla_alpha(tokens.foreground, 0.70),
-                                size: Some((12.0, 16.0)),
-                            }),
-                            ..MarkdownOptions::default()
-                        };
-                        div().pl(px(38.0)).pr(px(12.0)).pb(px(6.0)).child(
-                            markdown::render_markdown(
-                                &format!("question-preview-{entry_id}-{opt_idx}"),
-                                preview,
-                                tokens,
-                                &options,
-                            ),
-                        )
-                    });
+            let preview = option
+                .preview
+                .as_deref()
+                .filter(|preview| !preview.trim().is_empty())
+                .map(|preview| {
+                    // `pb-1.5 text-xs text-foreground/70`, under the answer's own words.
+                    let options = MarkdownOptions {
+                        prose: Some(ProseStyle {
+                            color: hsla_alpha(tokens.foreground, 0.70),
+                            size: Some((12.0, 16.0)),
+                        }),
+                        ..MarkdownOptions::default()
+                    };
+                    div()
+                        .pl(px(HOVER_PAD_PX + 26.0))
+                        .pr(px(HOVER_PAD_PX))
+                        .pb(px(6.0))
+                        .child(markdown::render_markdown(
+                            &format!("question-preview-{entry_id}-{opt_idx}"),
+                            preview,
+                            tokens,
+                            &options,
+                        ))
+                });
             options = options.child(div().child(row).when_some(preview, |d, p| d.child(p)));
         }
         if typed_active {
@@ -725,39 +725,36 @@ impl ChatView {
         )
         .absolute()
         .inset_0();
-        let content = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .pt(px(16.0))
-            .pb(px(12.0))
-            .child(measure)
-            .child(
-                div()
-                    .px(px(TEXT_INSET_PX))
-                    .text_color(fg)
-                    .child(markdown::render_markdown(
+        let content =
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .py(px(REQUEST_PAD_Y_PX))
+                .child(measure)
+                .child(div().px(px(REQUEST_PAD_X_PX)).text_color(fg).child(
+                    markdown::render_markdown(
                         &format!("question-{entry_id}-{}", question.id),
                         &question.question,
                         tokens,
                         &MarkdownOptions::default(),
-                    )),
-            )
-            .when_some(context, |d, context| {
-                d.child(div().px(px(TEXT_INSET_PX)).child(context))
-            })
-            .child(options)
-            .when_some(error, |d, error| {
-                d.child(
-                    div()
-                        .px(px(TEXT_INSET_PX))
-                        .text_size(px(UI_FONT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .text_color(hsla(tokens.destructive))
-                        .child(error),
-                )
-            });
+                    ),
+                ))
+                .when_some(context, |d, context| {
+                    d.child(div().px(px(REQUEST_PAD_X_PX)).child(context))
+                })
+                .child(options)
+                .when_some(error, |d, error| {
+                    d.child(
+                        div()
+                            .px(px(REQUEST_PAD_X_PX))
+                            .text_size(px(UI_FONT_PX))
+                            .line_height(px(UI_LINE_HEIGHT_PX))
+                            .text_color(hsla(tokens.destructive))
+                            .child(error),
+                    )
+                });
 
         // `ComposerBanner.Scroll`: capped height, faded where more waits beyond the edge.
         let scroll = &self.question_panel.scroll;
@@ -794,7 +791,7 @@ impl ChatView {
                     .track_scroll(scroll)
                     .max_h(px(body_max))
                     .overflow_y_scroll()
-                    .child(div().when(overflows, |d| d.pr(px(8.0))).child(content)),
+                    .child(content),
             )
             .when(overflows && offset < -0.5, |d| d.child(fade(true)))
             .when(overflows && -offset < reach - 0.5, |d| d.child(fade(false)));
@@ -864,9 +861,8 @@ impl ChatView {
             .items_start()
             .gap(px(10.0))
             .w_full()
-            .rounded(px(conn_ui::chrome::BAR_BUTTON_RADIUS_PX))
-            .px(px(12.0))
-            .py(px(14.0))
+            .rounded(px(ACTION_RADIUS_PX))
+            .p(px(HOVER_PAD_PX))
             .bg(hsla_alpha(self.tokens.foreground, 0.06))
             .child(div().flex().items_center().h(px(20.0)).child(indicator))
             .child(
@@ -895,8 +891,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// The bottom row: `Back` at the left, `Skip` in the middle and the Next / Send pill at the
-    /// right. `N of M` sits in the panel's header.
+    /// The bottom row: `Back` and `Skip` at the left and the Next / Send button at the right. `N of M` sits in the panel's header.
     #[expect(
         clippy::too_many_arguments,
         reason = "the row's inputs are the panel's own values"
@@ -912,62 +907,48 @@ impl ChatView {
         primary: super::question_logic::QuestionPrimary,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let tokens = &self.tokens;
         let is_last = index + 1 >= total;
         let via_composer = question.allow_custom_answer;
-        let mut back = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .items_center()
-            .justify_start()
-            .pl(px(8.0));
+        let mut left = Vec::new();
         if index > 0 {
             let back_id = entry_id.to_owned();
-            back = back.child(
-                super::cards::question_text_action(
-                    tokens,
+            left.push(
+                self.request_text_action(
                     format!("question-back-{entry_id}"),
                     format!("chat.question-back-{entry_id}"),
                     "Back",
                     "Back",
                     !responding,
-                    false,
                 )
                 .when(!responding, |d| {
                     d.on_click(cx.listener(move |view, _, _, cx| {
                         view.go_back_user_input(&back_id, cx);
                     }))
-                }),
+                })
+                .test_support()
+                .into_any_element(),
             );
         }
-        let mut skip = div().flex().flex_row().flex_none().items_center();
         if dismissible {
             let dismiss_id = entry_id.to_owned();
-            skip = skip.child(
-                super::cards::question_text_action(
-                    tokens,
+            left.push(
+                self.request_text_action(
                     format!("question-dismiss-{entry_id}"),
                     format!("chat.question.dismiss.{entry_id}"),
                     "Skip question",
                     "Skip",
                     !responding,
-                    false,
                 )
                 .when(!responding, |d| {
                     d.on_click(cx.listener(move |view, _, _, cx| {
                         view.dismiss_user_input(&dismiss_id, cx);
                     }))
-                }),
+                })
+                .test_support()
+                .into_any_element(),
             );
         }
-        let mut next = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .items_center()
-            .justify_end();
-        if primary.show {
+        let next = primary.show.then(|| {
             let text = if responding {
                 "Submitting..."
             } else if is_last {
@@ -976,26 +957,21 @@ impl ChatView {
                 "Next"
             };
             let primary_id = entry_id.to_owned();
-            next = next.child(
-                self.request_pill(
-                    format!("question-submit-{entry_id}"),
-                    format!("chat.question-submit-{entry_id}"),
-                    text,
-                    "accept",
-                    primary.enabled,
-                )
-                .when(primary.enabled, |pill| {
-                    pill.on_click(cx.listener(move |view, _, window, cx| {
-                        view.answer_question_from_panel(&primary_id, via_composer, window, cx);
-                    }))
-                })
-                .test_support(),
-            );
-        }
-        Self::request_actions()
-            .child(back)
-            .child(skip)
-            .child(next)
+            self.request_button(
+                format!("question-submit-{entry_id}"),
+                format!("chat.question-submit-{entry_id}"),
+                text,
+                "accept",
+                primary.enabled,
+            )
+            .when(primary.enabled, |button| {
+                button.on_click(cx.listener(move |view, _, window, cx| {
+                    view.answer_question_from_panel(&primary_id, via_composer, window, cx);
+                }))
+            })
+            .test_support()
             .into_any_element()
+        });
+        Self::request_actions(left, next).into_any_element()
     }
 }

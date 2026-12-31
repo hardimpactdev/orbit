@@ -21,7 +21,7 @@ use super::{
     CodeCardParts, MarkdownOptions, SyntaxSpan, md_ax_id, quick_hash, render_code_block,
     render_code_card,
 };
-use crate::card_face::{CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_RADIUS_PX};
+use crate::card_face::{CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX};
 use crate::color::{hsla, hsla_alpha};
 use crate::icons;
 use conn_ui::a11y::ConnA11yExt as _;
@@ -215,7 +215,7 @@ pub(super) fn render_diagram_block(
             let chart = div()
                 .w_full()
                 .min_w_0()
-                .rounded(px(CARD_BODY_RADIUS_PX))
+                .rounded(px(options.card_body_radius()))
                 .overflow_hidden()
                 .child((diagrams.mount)(&block))
                 .into_any_element();

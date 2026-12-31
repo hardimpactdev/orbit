@@ -1699,9 +1699,14 @@ fn rounded_strips(
 
 /// The padding between a timeline card's edge and its body.
 pub const CARD_INSET_PX: f32 = 3.0;
-/// A timeline card's corner radius; its body's is this less the inset.
-pub const CARD_RADIUS_PX: f32 = 14.0;
+/// The corners of a thread's cards and of the user's own messages: the composer's. A card's body is
+/// concentric with them.
+pub const CARD_RADIUS_PX: f32 = BAR_CONTROL_RADIUS_PX;
 pub const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
+/// The corners of the same cards where a panel or a viewer draws them (a code block in the Files
+/// preview, the diagram viewer's page).
+pub const PANEL_CARD_RADIUS_PX: f32 = 14.0;
+pub const PANEL_CARD_BODY_RADIUS_PX: f32 = PANEL_CARD_RADIUS_PX - CARD_INSET_PX;
 
 /// `menu.tsx` popup geometry (`rounded-xl`, `p-1`, `min-w-[10rem]`), rows
 /// `min-h-7 rounded-lg px-2 py-1 gap-2 text-sm`.

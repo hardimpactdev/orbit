@@ -1955,7 +1955,7 @@ impl DiffPanel {
                     .and_then(|f| f.hunks.get(hunk))
                     .map(|h| h.header.clone())
                     .unwrap_or_default();
-                hunk_header_row(header, hunk > 0, &pal, &mono)
+                hunk_header_row(header, hunk > 0, &pal, &mono, UI_LINE_HEIGHT_PX)
             }
             DiffRow::Line { file, hunk, line } => {
                 let Some(diff_file) = files.get(file) else {
@@ -1977,7 +1977,15 @@ impl DiffPanel {
                     ReviewSide::Right
                 };
                 let comment = self.gutter_comment(file, hunk, line, side, cx);
-                unified_line_row_with(diff_line, code, &pal, &mono, self.word_wrap, comment)
+                unified_line_row_with(
+                    diff_line,
+                    code,
+                    &pal,
+                    &mono,
+                    self.word_wrap,
+                    UI_LINE_HEIGHT_PX,
+                    comment,
+                )
             }
             DiffRow::Split {
                 file,
@@ -2286,12 +2294,14 @@ fn counts(additions: usize, deletions: usize, gap: f32, pal: &DiffPalette) -> An
         .into_any_element()
 }
 
-/// A hunk's `@@ -a,b +c,d @@` row as written. Every hunk after a file's first has a line above.
+/// A hunk's `@@ -a,b +c,d @@` row as written, on a line of `line_px`. Every hunk after a file's first
+/// has a line above.
 pub fn hunk_header_row(
     header: impl Into<SharedString>,
     after_another: bool,
     pal: &DiffPalette,
     mono: &SharedString,
+    line_px: f32,
 ) -> AnyElement {
     div()
         .w_full()
@@ -2305,22 +2315,23 @@ pub fn hunk_header_row(
         .border_color(pal.divider)
         .font_family(mono.clone())
         .text_size(px(UI_TEXT_PX))
-        .line_height(px(UI_LINE_HEIGHT_PX))
+        .line_height(px(line_px))
         .text_color(pal.muted)
         .child(header.into())
         .into_any_element()
 }
 
-/// One unified diff line: old and new line numbers, change sign and syntax-colored text.
+/// One unified diff line of `line_px`: old and new line numbers, change sign and syntax-colored text.
 pub fn unified_line_row(
     line: &DiffLine,
     spans: Option<&[HighlightSpan]>,
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
+    line_px: f32,
 ) -> AnyElement {
     let code = styled_diff_line(&line.text, spans).into_any_element();
-    unified_line_row_with(line, code, pal, mono, word_wrap, None)
+    unified_line_row_with(line, code, pal, mono, word_wrap, line_px, None)
 }
 
 /// A line-number gutter that starts an inline review comment on its line when clicked.
@@ -2355,6 +2366,7 @@ fn unified_line_row_with(
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
+    line_px: f32,
     comment: Option<GutterComment>,
 ) -> AnyElement {
     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
@@ -2405,7 +2417,7 @@ fn unified_line_row_with(
         .w_full()
         .font_family(mono.clone())
         .text_size(px(UI_TEXT_PX))
-        .line_height(px(UI_LINE_HEIGHT_PX));
+        .line_height(px(line_px));
     if let Some(bg) = row_bg {
         row = row.bg(bg);
     }

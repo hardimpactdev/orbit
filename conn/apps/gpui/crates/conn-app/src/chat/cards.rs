@@ -33,13 +33,15 @@ use gpui_kit::{
 };
 
 use super::card_face::{
-    CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_RADIUS_PX, CARD_CHEVRON_ROOM_PX,
-    CARD_ICON_PX, CARD_INSET_PX, CARD_LINE_PX, CARD_META_LINE_PX, CARD_PREVIEW_LINES, CARD_TEXT_PX,
-    CHECKLIST, CardFace, DOWNLOAD, card_body, card_body_hover, card_colors, card_header,
-    card_hover_surface, card_shell, disclosure_chevron, one_line_preview,
+    CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_PAD_X_PX, CARD_BODY_RADIUS_PX,
+    CARD_CHEVRON_ROOM_PX, CARD_ICON_PX, CARD_INSET_PX, CARD_LINE_PX, CARD_META_LINE_PX,
+    CARD_PREVIEW_LINES, CARD_RADIUS_PX, CARD_TEXT_PX, CHECKLIST, CardFace, DOWNLOAD, card_body,
+    card_body_hover, card_colors, card_header, card_hover_surface, card_shell, disclosure_chevron,
+    one_line_preview,
 };
 use super::color::{hsla, hsla_alpha, muted_icon, prose_foreground};
 use super::composer_state::{ComposerPendingRequest, PendingQuestion};
+use super::request_stack::{REQUEST_PAD_X_PX, REQUEST_PAD_Y_PX, panel_colors};
 use super::{
     BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatEvent, ChatView, MONO_FONT_FAMILY, UI_FONT_PX,
     UI_LINE_HEIGHT_PX, icons, markdown,
@@ -842,6 +844,7 @@ impl ChatView {
         comment: &conn_state::ReviewComment,
     ) -> AnyElement {
         use super::attachment_thumb::GALLERY_INSET_PX;
+        use gpui_kit::TestSupportExt as _;
         let muted = hsla(self.tokens.muted_foreground);
         let code_fg = hsla(self.tokens.code_foreground);
         let added = hsla(self.tokens.diff_added);
@@ -853,13 +856,13 @@ impl ChatView {
             .flex_col()
             .min_w_0()
             .overflow_hidden()
-            .rounded(px(super::BUBBLE_RADIUS_PX - 2.0 * GALLERY_INSET_PX))
+            .rounded(px(CARD_BODY_RADIUS_PX - GALLERY_INSET_PX))
             .bg(hsla(self.tokens.code_background))
-            .px(px(14.0))
+            .px(px(CARD_BODY_PAD_X_PX))
             .py(px(12.0))
             .font_family(MONO_FONT_FAMILY)
-            .text_size(px(13.0))
-            .line_height(px(13.0 * 1.625))
+            .text_size(px(markdown::CODE_FONT_PX))
+            .line_height(px(markdown::CODE_LINE_HEIGHT_PX))
             .text_color(code_fg);
         for line in comment.diff.lines() {
             let color = match line.chars().next() {
@@ -884,7 +887,7 @@ impl ChatView {
             .min_w_0()
             .gap(px(GALLERY_INSET_PX))
             .p(px(GALLERY_INSET_PX))
-            .rounded(px(super::BUBBLE_RADIUS_PX - GALLERY_INSET_PX))
+            .rounded(px(CARD_BODY_RADIUS_PX))
             .bg(super::color::message_inset_surface(&self.tokens))
             .child(
                 div()
@@ -901,6 +904,7 @@ impl ChatView {
                     .child(div().min_w_0().truncate().child(label)),
             )
             .when(!comment.diff.is_empty(), |card| card.child(body))
+            .test_support()
             .into_any_element()
     }
 
@@ -1887,8 +1891,8 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .px(px(17.0))
-            .py(px(16.0))
+            .px(px(REQUEST_PAD_X_PX))
+            .py(px(REQUEST_PAD_Y_PX))
             .child(
                 div()
                     .flex()
@@ -1943,6 +1947,7 @@ impl ChatView {
                 .text_size(px(UI_FONT_PX))
                 .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
+                .ml(px(-icons::drawn_inset_px(icons::SHIELD_CHECK, 14.0)))
                 .child(icons::icon(icons::SHIELD_CHECK, 14.0, muted))
                 .child(div().min_w_0().child(note)),
         );
@@ -1954,49 +1959,54 @@ impl ChatView {
             .into_any_element();
 
         use gpui_kit::TestSupportExt as _;
-        let mut actions = Self::request_actions();
         // Only a web page goes to the system browser; a request names any URL it likes.
-        if let Some(url) = url.filter(|url| conn_desktop::control::is_web_url(url)) {
-            actions = actions.child(
-                self.ghost_button(&format!("secret-url-{id}"), "Open sign-in page", true, cx)
-                    .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
-        actions = actions.child(div().flex_1());
+        let open_page = url
+            .filter(|url| conn_desktop::control::is_web_url(url))
+            .map(|url| {
+                self.request_text_action(
+                    format!("secret-url-{id}"),
+                    format!("chat.secret-url-{id}"),
+                    "Open sign-in page",
+                    "Open sign-in page",
+                    true,
+                )
+                .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .test_support()
+                .into_any_element()
+            });
         let decline_id = id.to_owned();
         let save_id = id.to_owned();
-        actions = actions
-            .child(
-                self.request_pill(
-                    format!("secret-decline-{id}"),
-                    format!("chat.secret-decline-{id}"),
-                    "Decline",
-                    "secondary",
-                    !submitting,
-                )
-                .when(!submitting, |pill| {
-                    pill.on_click(cx.listener(move |view, _, _, cx| {
-                        view.submit_secret(&decline_id, true, cx);
-                    }))
-                })
-                .test_support(),
+        let answers = [
+            self.request_button(
+                format!("secret-decline-{id}"),
+                format!("chat.secret-decline-{id}"),
+                "Decline",
+                "secondary",
+                !submitting,
             )
-            .child(
-                self.request_pill(
-                    format!("secret-save-{id}"),
-                    format!("chat.secret-save-{id}"),
-                    "Save",
-                    "accept",
-                    !submitting && has_value,
-                )
-                .when(!submitting && has_value, |pill| {
-                    pill.on_click(cx.listener(move |view, _, _, cx| {
-                        view.submit_secret(&save_id, false, cx);
-                    }))
-                })
-                .test_support(),
-            );
+            .when(!submitting, |button| {
+                button.on_click(cx.listener(move |view, _, _, cx| {
+                    view.submit_secret(&decline_id, true, cx);
+                }))
+            })
+            .test_support()
+            .into_any_element(),
+            self.request_button(
+                format!("secret-save-{id}"),
+                format!("chat.secret-save-{id}"),
+                "Save",
+                "accept",
+                !submitting && has_value,
+            )
+            .when(!submitting && has_value, |button| {
+                button.on_click(cx.listener(move |view, _, _, cx| {
+                    view.submit_secret(&save_id, false, cx);
+                }))
+            })
+            .test_support()
+            .into_any_element(),
+        ];
 
         Some(
             self.request_panel(
@@ -2007,8 +2017,8 @@ impl ChatView {
                 "Secret request",
                 None,
                 body,
-                actions.into_any_element(),
-                hsla(super::request_stack::panel_colors(&self.tokens).inner),
+                Self::request_actions(open_page, answers).into_any_element(),
+                hsla(panel_colors(&self.tokens).inner),
             )
             .into_any_element(),
         )
@@ -2143,6 +2153,8 @@ impl ChatView {
             )
             .child(header)
             .child(body);
+        #[cfg(test)]
+        let card = gpui_kit::TestSupportExt::test_support(card);
         card.into_any_element()
     }
 
@@ -2634,7 +2646,7 @@ impl ChatView {
             .min_w_0()
             .gap(px(CARD_INSET_PX))
             .p(px(CARD_INSET_PX))
-            .rounded(px(14.0))
+            .rounded(px(CARD_RADIUS_PX))
             .bg(surface)
             .child(
                 div()
@@ -2650,11 +2662,13 @@ impl ChatView {
                     .child(header_right),
             );
 
+        /// Between the list's edge and its rows.
+        const ROW_INSET_PX: f32 = 3.0;
         let mut list = div()
             .flex()
             .flex_col()
-            .p(px(3.0))
-            .rounded(px(11.0))
+            .p(px(ROW_INSET_PX))
+            .rounded(px(CARD_BODY_RADIUS_PX))
             .bg(panel);
         for (row_idx, row) in rows.iter().enumerate() {
             let left = 9.0 + row.depth as f32 * TREE_INDENT_PX;
@@ -2670,11 +2684,12 @@ impl ChatView {
                 .min_w_0()
                 .pl(px(left))
                 .pr(px(8.0))
-                .rounded(px(8.0))
+                // Concentric with the list's corners.
+                .rounded(px(CARD_BODY_RADIUS_PX - ROW_INSET_PX))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .text_size(px(UI_FONT_PX))
-                .line_height(px(18.0));
+                .text_size(px(markdown::CODE_FONT_PX))
+                .line_height(px(markdown::CODE_LINE_HEIGHT_PX));
             if row.is_directory {
                 let dir_run = run_id.clone();
                 let dir_path = row.path.clone();
@@ -2792,6 +2807,8 @@ impl ChatView {
             );
         }
 
+        #[cfg(test)]
+        let card = card.test_support();
         card.into_any_element()
     }
 
@@ -2937,34 +2954,6 @@ impl ChatView {
         .text_size(px(UI_FONT_PX))
         .child(label.to_owned())
     }
-}
-
-/// A quiet text button of the question card (`TextAction`): `text-sm font-medium`, muted until
-/// hovered. The last action ends in line with the question text, not at the pill edge.
-pub(super) fn question_text_action(
-    tokens: &conn_theme::Tokens,
-    key: String,
-    ax_id: String,
-    ax_label: &'static str,
-    text: &'static str,
-    enabled: bool,
-    last: bool,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let fg = hsla(tokens.foreground);
-    div()
-        .id(SharedString::from(key))
-        .a11y_button(SharedString::from(ax_id), ax_label)
-        .flex_none()
-        .text_size(px(BODY_FONT_PX))
-        .line_height(px(20.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(hsla(tokens.muted_foreground))
-        .when(last, |d| d.mr(px(12.0)))
-        .when(enabled, move |d| {
-            d.cursor_pointer().hover(move |s| s.text_color(fg))
-        })
-        .when(!enabled, |d| d.opacity(0.5))
-        .child(text)
 }
 
 /// Colors and behavior of Conn `Button variant="outline"`: `border-input`, `bg-popover`

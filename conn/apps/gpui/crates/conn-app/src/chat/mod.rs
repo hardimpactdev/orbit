@@ -21,6 +21,8 @@ mod bottom_gap_tests;
 mod cache;
 pub(crate) use conn_markdown::card_face;
 #[cfg(all(test, target_os = "macos"))]
+mod card_shape_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod card_shots;
 #[cfg(all(test, target_os = "macos"))]
 mod card_tests;
@@ -80,6 +82,8 @@ pub(crate) use self::queue_tray::{
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
 mod render;
+#[cfg(all(test, target_os = "macos"))]
+mod request_shape_tests;
 mod request_stack;
 pub(crate) use conn_markdown::selection;
 #[cfg(test)]
@@ -219,10 +223,6 @@ const WORK_ICON_PX: f32 = 16.0;
 const WORK_ICON_GAP_PX: f32 = 10.0;
 /// Where a work-log label starts, from the row's left edge; expanded details line up under it.
 const WORK_LABEL_INDENT_PX: f32 = WORK_ICON_PX + WORK_ICON_GAP_PX;
-/// User bubble radius matching Conn's `--radius-bubble: calc(var(--radius) + 6px)` (`8px + 6px`).
-const BUBBLE_RADIUS_PX: f32 = 14.0;
-/// Tight corner radius where consecutive user bubbles meet (`rounded-tr-md` / `rounded-br-md`).
-const BUBBLE_GROUPED_RADIUS_PX: f32 = 6.0;
 /// Overdraw distance past the viewport for GPUI's virtualized `ListState` (matches Threadbear).
 const LIST_OVERDRAW_PX: f32 = 600.0;
 /// Body text typography matching Conn's `text-sm leading-relaxed` (`14px` / `22.75px`).
@@ -231,6 +231,9 @@ const BODY_LINE_HEIGHT_PX: f32 = 22.75;
 /// Standard panel chrome typography (`text-ui`: `13px` / `20px`).
 const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
+/// What a tool, a script or a background command printed, in its own box under the row.
+const OUTPUT_FONT_PX: f32 = 12.0;
+const OUTPUT_LINE_HEIGHT_PX: f32 = 18.0;
 const MONO_FONT_FAMILY: &str = crate::theme::MONO_FONT;
 
 /// The fixed-size icon column of a work-log row. It is exactly the icon wide, so the icon sits

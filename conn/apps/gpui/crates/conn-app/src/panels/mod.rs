@@ -253,6 +253,7 @@ fn files_markdown(preview: files::MarkdownPreview<'_>) -> gpui_kit::AnyElement {
         scope: format!("files-diagram-{}", preview.diagrams.generation()),
         tokens: preview.tokens.clone(),
         scroll: Some(preview.scroll.clone()),
+        corner_radius_px: conn_ui::chrome::PANEL_CARD_BODY_RADIUS_PX,
         on_toggle_source: Rc::new(move |key, cx| {
             let _ = toggle_panel.update(cx, |files, cx| files.toggle_diagram_source(key, cx));
         }),

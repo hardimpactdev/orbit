@@ -356,7 +356,7 @@ pub(crate) fn kitchen_sink_shell() -> ShellState {
     ShellState::from_parts(vec![project], threads, Vec::new(), Some(100))
 }
 
-fn kitchen_sink_thread() -> ThreadState {
+pub(crate) fn kitchen_sink_thread() -> ThreadState {
     let mut thread = ThreadState::new("thread-selected");
     thread.synchronized = true;
     thread.entries = vec![
