@@ -1829,12 +1829,39 @@ async fn antigravity_resume_copies_a_legacy_conversation_into_the_thread_folder(
     std::fs::remove_dir_all(&profile).unwrap();
 }
 
-/// agy 1.5.26 loads client MCP servers lazily unless `session/new` names them in
-/// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there. Its entry is
-/// the stdio bridge without a bearer even though agy offers HTTP (Conn's divergence from upstream:
-/// agy resumes other threads' conversations, and their persisted `conn` entries, in-process).
+/// `session/new` leaves Conn's tools to load on demand in every version: with nothing else to
+/// say it carries no `_meta`. Its entry is the stdio bridge without a bearer even though agy
+/// offers HTTP (Conn's divergence from upstream: agy resumes other threads' conversations, and
+/// their persisted `conn` entries, in-process).
 #[tokio::test]
-async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
+async fn antigravity_session_loads_the_conn_mcp_server_on_demand() {
+    for version in [Some("1.5.25"), Some("1.5.26"), Some("1.6.6"), None] {
+        for append in [false, true] {
+            let params = antigravity_session_new(version, append).await;
+            let meta = append.then(|| {
+                json!({"antigravity": {"systemPrompt": {
+                    "append": crate::instructions::PULL_REQUEST_LINKING}}})
+            });
+            assert_eq!(params.get("_meta"), meta.as_ref(), "{version:?}");
+            assert_eq!(params["mcpServers"].as_array().unwrap().len(), 1);
+            let server = &params["mcpServers"][0];
+            assert_eq!(server["name"], "conn");
+            assert_eq!(
+                server["env"],
+                json!([
+                    {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
+                    {"name": "CONN_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
+                ])
+            );
+            assert_eq!(server["args"], json!(["acp-mcp-bridge"]));
+            assert!(server.get("type").is_none());
+            assert!(!params.to_string().contains("Bearer"), "{params}");
+        }
+    }
+}
+
+/// The `session/new` params Conn writes to an agy of this version that offers MCP over HTTP.
+async fn antigravity_session_new(version: Option<&str>, append: bool) -> Value {
     let mut fixture = antigravity_turn_with_thinking_level();
     fixture["mcpServers"] = json!([{"name": "conn", "url": "http://127.0.0.1:1/mcp",
         "headers": [["Authorization", "Bearer t"]]}]);
@@ -1843,8 +1870,16 @@ async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
         .iter_mut()
         .find(|r| r["frame"]["method"] == "initialize" && r["frame"]["kind"] == "response")
         .unwrap();
-    init["frame"]["result"]["agentInfo"]["version"] = json!("1.5.26");
-    init["frame"]["result"]["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
+    let result = &mut init["frame"]["result"];
+    match version {
+        Some(version) => result["agentInfo"]["version"] = json!(version),
+        None => {
+            result.as_object_mut().unwrap().remove("agentInfo");
+        }
+    }
+    result["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
+    result["agentCapabilities"]["_meta"] =
+        json!({"antigravity": {"systemPrompt": {"append": append}}});
     let new = script
         .iter_mut()
         .find(|r| r["frame"]["method"] == "session/new" && r["frame"]["kind"] == "request")
@@ -1854,25 +1889,12 @@ async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
     assert!(run.errors.is_empty(), "{:?}", run.errors);
     let script = crate::lock(&run.script);
     assert!(script.complete(), "{:?}", script.failure);
-    let params = &script
+    script
         .written
         .iter()
         .find(|f| f["method"] == "session/new")
-        .unwrap()["params"];
-    assert_eq!(
-        params["_meta"]["antigravity"]["eagerMcpServers"],
-        json!(["conn"])
-    );
-    assert_eq!(
-        params["mcpServers"][0]["env"],
-        json!([
-            {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-            {"name": "CONN_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
-        ])
-    );
-    assert_eq!(params["mcpServers"][0]["args"], json!(["acp-mcp-bridge"]));
-    assert!(params["mcpServers"][0].get("type").is_none());
-    assert!(!params.to_string().contains("Bearer"), "{params}");
+        .unwrap()["params"]
+        .clone()
 }
 
 #[tokio::test]

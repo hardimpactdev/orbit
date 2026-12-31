@@ -44,7 +44,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   record({
     stdio: server.name === "conn" && server.command === "/conn-server" &&
       server.args.join(" ") === "acp-mcp-bridge" && !server.type,
-    eager: params._meta?.antigravity?.eagerMcpServers,
+    meta: params._meta,
     hasBearer: server.env.some(e => e.name === "CONN_ACP_MCP_AUTHORIZATION" &&
       e.value === "Bearer synthetic-thread"),
     leakedThread: agy && line.includes("synthetic-thread"),
@@ -132,7 +132,7 @@ async fn launch(agent: Agent, name: &str, mut instance: Value, succeeds: bool) -
 }
 
 #[tokio::test]
-async fn provider_pin_agy_uses_private_profile_and_eager_bearer_free_bridge() {
+async fn provider_pin_agy_uses_private_profile_and_bearer_free_bridge() {
     let instance = json!({"enabled":true, "config":{
         "authMethod":"gemini-api-key", "apiKey":"synthetic-router"
     }, "environment":[
@@ -148,7 +148,7 @@ async fn provider_pin_agy_uses_private_profile_and_eager_bearer_free_bridge() {
             {"method":"initialize"},
             {"method":"authenticate","methodId":"gemini-api-key"},
             {"method":"session/new"},
-            {"stdio":true,"eager":["conn"],"hasBearer":false,"leakedRouter":false,"leakedThread":false}
+            {"stdio":true,"hasBearer":false,"leakedRouter":false,"leakedThread":false}
         ])
     );
 }

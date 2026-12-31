@@ -1484,6 +1484,13 @@ mod tests {
         }
     }
 
+    /// A monitor becomes a Conn scheduled task, never a provider's own timer.
+    #[test]
+    fn orchestration_text_schedules_monitors_with_conn() {
+        assert!(AGENT_INSTRUCTIONS.lines().any(|line| line
+            == "- Asked for a monitor, reminder or recurring check, other than watching a pull request: use Conn's `schedule_task`, not a provider-native schedule, cron or timer tool."));
+    }
+
     /// The polling rule names both thread tools, and a running delegate is no thread to read.
     #[test]
     fn orchestration_text_forbids_polling_delegates_with_thread_tools() {

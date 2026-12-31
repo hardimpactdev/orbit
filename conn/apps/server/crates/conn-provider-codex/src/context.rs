@@ -140,6 +140,11 @@ mod tests {
             );
             edit(
                 &mut expected["conn_orchestration_02"],
+                "Asked only to schedule: `schedule_task` without running its prompt.",
+                "Asked only to schedule: `schedule_task` without running its prompt.\n- Asked for a monitor, reminder or recurring check, other than watching a pull request: use Conn's `schedule_task`, not a provider-native schedule, cron or timer tool.",
+            );
+            edit(
+                &mut expected["conn_orchestration_02"],
                 "Try the name once before you call it absent.",
                 "Try the name once before you call it absent.\n- To wait for a background command you started (tests, a build), call `conn_background_wait` with its session ID before you end your turn. Do not mark work you leave running, or PRs.",
             );
@@ -270,6 +275,33 @@ mod tests {
                 "{desktop:?}: {text}"
             );
             assert!(text.contains("Do not mark work you leave running"));
+            assert!(text.len() <= 4000);
+        }
+    }
+
+    /// Every Codex agent, a child too, gets the monitor rule Claude gets.
+    #[test]
+    fn codex_agents_schedule_monitors_with_conn() {
+        let rule = conn_provider::AGENT_INSTRUCTIONS
+            .lines()
+            .find(|line| line.starts_with("- Asked for a monitor"))
+            .unwrap();
+        assert!(rule.contains("`schedule_task`"));
+        for desktop in [
+            DesktopAccess::WithBrowser,
+            DesktopAccess::WithoutBrowser,
+            DesktopAccess::Unavailable,
+        ] {
+            let context = additional_context(
+                "gpt-6-astra",
+                None,
+                ToolAvailability {
+                    desktop,
+                    device: false,
+                },
+            );
+            let text = context["conn_orchestration_02"]["value"].as_str().unwrap();
+            assert!(text.lines().any(|line| line == rule), "{desktop:?}: {text}");
             assert!(text.len() <= 4000);
         }
     }
