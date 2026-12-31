@@ -960,7 +960,6 @@ impl IsolatedSurface {
         }
 
         self.creating_view.set(true);
-        let page_url = self.page_url.clone();
         let prefix = self.prefix.clone();
         let view_slot = self.view.clone();
         let hit_tester_slot = self.hit_tester.clone();
@@ -994,6 +993,11 @@ impl IsolatedSurface {
                 creating_flag.set(false);
                 return;
             }
+            // Read now, not when the view was asked for: the owner may send it elsewhere after.
+            let page_url = entity
+                .upgrade()
+                .map(|surface| surface.read(cx).page_url.clone())
+                .unwrap_or_default();
             // Only consume the record once the deferred open can actually run.
             let reattach = reattach.take();
             if reattach.is_some() {

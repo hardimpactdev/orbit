@@ -1238,13 +1238,14 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
 
 /// `page` and its session outlive the Conn that shows them, as in an update. The next Conn finds them
 /// by the ledger that Conn wrote at `ledger`. One from before typed text was recorded `says` nothing
-/// of it.
+/// of it. A session can be there without a page, when none was ever made for it.
 fn leave_running(
     cx: &mut TestAppContext,
     service: &conn_panel_browser::panel_session::AutoService,
     ledger: &std::path::Path,
     page: &Entity<WebPanelHost>,
     says: bool,
+    has_page: bool,
 ) -> conn_panel_browser::panel_service::BridgeSessionId {
     use conn_panel_browser::panel_service::{CefHostIncarnation, SessionLedger};
     use conn_panel_browser::panel_session::{AutoService, PanelSessions};
@@ -1253,8 +1254,8 @@ fn leave_running(
         .read(|cx| page.read(cx).session_id())
         .expect("its session");
     service.edit_session(session, |session| {
-        session.config.cef_page_id = Some(7);
-        session.config.cef_host_incarnation = Some(CefHostIncarnation {
+        session.config.cef_page_id = has_page.then_some(7);
+        session.config.cef_host_incarnation = has_page.then_some(CefHostIncarnation {
             pid: 1,
             start_time_us: 1,
         });
@@ -1277,22 +1278,17 @@ fn leave_running(
     session
 }
 
-std::thread_local! {
-    /// Whether the documents of pages mounted from now on hold text that is not sent.
-    static HOLDS_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// How often a [`FilledPage`] was asked anything.
+static QUESTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A document that says whether text is in its fields.
-struct FormPage(bool);
+/// A document with filled-in fields, as a panel with saved headers has. To a script they look like
+/// typed text, so Conn has nothing to ask it.
+struct FilledPage;
 
-impl Cdp for FormPage {
-    fn send(&self, method: &str, params: Value) -> CdpFuture {
-        let script = params["expression"].as_str().unwrap_or_default();
-        if !script.contains("connHoldsText") {
-            return AnsweringPage.send(method, params);
-        }
-        let holds = self.0;
-        Box::pin(async move { Ok(json!({"result": {"value": holds}})) })
+impl Cdp for FilledPage {
+    fn send(&self, _: &str, _: Value) -> CdpFuture {
+        QUESTIONS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(json!({"result": {"value": true}})) })
     }
 
     fn on_event(&self, _: EventListener) -> Subscription {
@@ -1300,12 +1296,10 @@ impl Cdp for FormPage {
     }
 }
 
-fn script_forms(cx: &mut TestAppContext, typed: bool) {
-    cx.executor().allow_parking();
-    HOLDS_TEXT.with(|holds| holds.set(typed));
+fn fill_pages(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
-            make_page: |_| Arc::new(FormPage(HOLDS_TEXT.with(std::cell::Cell::get))),
+            make_page: |_| Arc::new(FilledPage),
             loaded: false,
         });
     });
@@ -1318,14 +1312,21 @@ fn takes_over(cx: &mut TestAppContext, page: &Entity<WebPanelHost>, address: &st
 }
 
 /// An update finds Mission Control's live page on a task, and an older app's pull request tab in front
-/// of it. Nobody typed in the page, so the one tab shows the pull request.
+/// of it. Nobody typed in the page, so the one tab shows the pull request. So does one whose session
+/// never had a page, on its first display.
 #[gpui_kit::test]
 fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
     use conn_panel_browser::panel_session::{AutoService, PanelSessions};
 
-    for (typed, says) in [(false, true), (true, true), (false, false), (true, false)] {
-        let case = format!("typed: {typed}, the earlier Conn says so: {says}");
-        script_forms(cx, typed);
+    for (typed, says, has_page) in [
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let case = format!("typed: {typed}, recorded: {says}, has a page: {has_page}");
+        fill_pages(cx);
         let folder = tempfile::tempdir().expect("a folder");
         let ledger = folder.path().join("panel-sessions.json");
         let service = AutoService::new();
@@ -1343,7 +1344,7 @@ fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
         if typed {
             types(cx, &before);
         }
-        let session = leave_running(cx, &service, &ledger, &before, says);
+        let session = leave_running(cx, &service, &ledger, &before, says, has_page);
 
         // What the older app saved: the pull request tab shows, in front of the task.
         let path = folder.path().join("thread-panels.json");
@@ -1378,7 +1379,11 @@ fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
         let page = mission_control(cx, &studio, &owner);
         let now = cx.read(|cx| page.read(cx).session_id());
         assert_eq!(now, Some(session), "the page that was there");
-        takes_over(cx, &page, &format!("{ORBIT_URL}/#/tasks/42"));
+        QUESTIONS.store(0, Ordering::SeqCst);
+        if has_page {
+            takes_over(cx, &page, &format!("{ORBIT_URL}/#/tasks/42"));
+        }
+        assert_eq!(QUESTIONS.load(Ordering::SeqCst), 0, "{case}");
         let route = "/#/pull-requests/github.com/acme/app/7";
         assert_eq!(place(cx, &studio, &owner), Destination::route(route));
         assert_eq!(route_of(cx, &page) == route, !typed, "{case}");
@@ -1416,12 +1421,12 @@ fn pages_an_earlier_conn_left(cx: &mut TestAppContext, closed: bool) {
     const URL: &str = "https://radar.test/app";
     // Whether the move is heard before the page is taken over.
     let cases = [false, true].into_iter().flat_map(|early| {
-        let ways = [(false, true), (true, true), (false, false), (true, false)];
+        let ways = [(false, true), (true, true), (false, false)];
         ways.map(|(typed, says)| (typed, says, early))
     });
     for (typed, says, early) in cases {
         let case = format!("typed: {typed}, says: {says}, closed: {closed}, early: {early}");
-        script_forms(cx, typed);
+        fill_pages(cx);
         let folder = tempfile::tempdir().expect("a folder");
         let ledger = folder.path().join("panel-sessions.json");
         let service = AutoService::new();
@@ -1447,7 +1452,7 @@ fn pages_an_earlier_conn_left(cx: &mut TestAppContext, closed: bool) {
             types(cx, &before);
         }
         settle(cx);
-        leave_running(cx, &service, &ledger, &before, says);
+        leave_running(cx, &service, &ledger, &before, says, true);
         let studio = studio.restart(cx, folder.path());
         studio.hear(cx);
         studio.update(cx, |app, cx| {
@@ -1684,7 +1689,7 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         settle(cx);
 
         // The service and the document outlive this Conn.
-        let session = leave_running(cx, &service, &ledger, &before, true);
+        let session = leave_running(cx, &service, &ledger, &before, true, true);
         nick.hear(cx);
         if closed {
             nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));

@@ -490,32 +490,6 @@ impl ConnMacApp {
         cx.notify();
     }
 
-    /// Add-on `id`'s page of thread `owner`, which an earlier Conn left, turned out to hold no text. If
-    /// its tab is closed everywhere else and stayed only because that was not known, it goes now.
-    pub(super) fn release_kept_tab(
-        &mut self,
-        owner: &PanelOwner,
-        id: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let surface = PanelSurface::Kind(RightPanelTab::Addon(id.to_owned()));
-        let panel = self.right_panel.read(cx);
-        if panel.has_unsaved_work(owner, &surface, cx) {
-            return;
-        }
-        let next = self
-            .tab_sync
-            .sync
-            .selected(&owner.environment, &owner.thread);
-        let shown = &mut self.right_panel_tabs;
-        if !self.thread_panels.release(owner, &surface, next, shown) {
-            return;
-        }
-        let shown = self.thread_panels.owner() == Some(owner);
-        self.close_adopted_tabs(owner, std::slice::from_ref(&surface), cx);
-        self.show_adopted_tabs(shown, cx);
-    }
-
     /// Closes the pages of tabs that are gone from thread `owner`.
     fn close_adopted_tabs(
         &mut self,
@@ -559,7 +533,7 @@ impl ConnMacApp {
             .into_iter()
             .filter(|id| {
                 let key = crate::panels::addon_page_key(&owner, scope, id);
-                conn_panel_browser::panel_session::PanelSessions::may_hold_text(&key, cx)
+                conn_panel_browser::panel_session::PanelSessions::holds_text(&key, cx)
             })
             .collect();
         let panel = self.right_panel.clone();

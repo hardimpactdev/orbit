@@ -308,24 +308,29 @@ impl PanelSessions {
     }
 
     /// Records whether the page of `session_id` holds typed text, for the Conn that takes it over.
-    pub(crate) fn note_text(session_id: BridgeSessionId, holds: bool, cx: &mut App) {
+    pub(crate) fn note_typed(session_id: BridgeSessionId, typed: bool, cx: &mut App) {
         Self::with(cx, |hub| {
-            if hub.ledger.text.insert(session_id, holds) != Some(holds) {
+            let changed = if typed {
+                hub.ledger.typed.insert(session_id)
+            } else {
+                hub.ledger.typed.remove(&session_id)
+            };
+            if changed {
                 hub.save_ledger();
             }
         });
     }
 
-    /// Whether the page of `session_id` holds typed text, as this Conn or an earlier one recorded.
-    pub(crate) fn text_of(session_id: BridgeSessionId, cx: &mut App) -> Option<bool> {
-        Self::with(cx, |hub| hub.ledger.text.get(&session_id).copied())
+    /// Whether text was typed into the page of `session_id`, by this Conn or an earlier one.
+    pub(crate) fn typed(session_id: BridgeSessionId, cx: &mut App) -> bool {
+        Self::with(cx, |hub| hub.ledger.typed.contains(&session_id))
     }
 
-    /// Whether the page recorded for `owner`, taken over yet or not, may hold typed text.
-    pub fn may_hold_text(owner: &str, cx: &mut App) -> bool {
+    /// Whether the page recorded for `owner` holds typed text, taken over yet or not.
+    pub fn holds_text(owner: &str, cx: &mut App) -> bool {
         Self::with(cx, |hub| {
             let session = hub.ledger.sessions.get(owner);
-            session.is_some_and(|session| hub.ledger.text.get(session) != Some(&false))
+            session.is_some_and(|session| hub.ledger.typed.contains(session))
         })
     }
 
@@ -518,7 +523,6 @@ impl PanelSessions {
                         hub.hosts.insert(snapshot.session_id, host);
                         if let Some(owner) = snapshot.config.owner_panel_key.clone() {
                             hub.ledger.sessions.insert(owner, snapshot.session_id);
-                            hub.ledger.text.insert(snapshot.session_id, false);
                             hub.save_ledger();
                         }
                     });
@@ -624,8 +628,7 @@ impl PanelSessions {
             hub.hosts.remove(&session_id);
             let before = hub.ledger.sessions.len();
             hub.ledger.sessions.retain(|_, id| *id != session_id);
-            if hub.ledger.text.remove(&session_id).is_some() || hub.ledger.sessions.len() != before
-            {
+            if hub.ledger.typed.remove(&session_id) || hub.ledger.sessions.len() != before {
                 hub.save_ledger();
             }
         });
@@ -634,7 +637,7 @@ impl PanelSessions {
     fn forget_owner(owner: &str, cx: &mut App) {
         Self::with(cx, |hub| {
             if let Some(session) = hub.ledger.sessions.remove(owner) {
-                hub.ledger.text.remove(&session);
+                hub.ledger.typed.remove(&session);
                 hub.save_ledger();
             }
             hub.unclaimed.remove(owner);
@@ -650,11 +653,11 @@ impl PanelSessions {
         }
         if self.ledger.service != current || current.is_none() {
             self.ledger.sessions.clear();
-            self.ledger.text.clear();
+            self.ledger.typed.clear();
             self.unclaimed.clear();
         } else if let Some(path) = &self.ledger_path {
             // The Conn before this one had the service until now, and wrote what was typed last.
-            self.ledger.text = SessionLedger::load(path).text;
+            self.ledger.typed = SessionLedger::load(path).typed;
         }
         self.ledger.service = current;
         self.save_ledger();

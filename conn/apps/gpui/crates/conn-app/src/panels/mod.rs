@@ -363,11 +363,6 @@ pub(crate) enum RightPanelEvent {
         call: Result<PullRequestCall, PullRequestFailure>,
         answer: Option<web_panel::HostActionAnswer>,
     },
-    /// Add-on `addon_id`'s page of thread `owner`, which an earlier Conn left, holds no text.
-    PageHoldsNoText {
-        owner: conn_state::PanelOwner,
-        addon_id: String,
-    },
     /// A page of the shown thread asked for the list of pull requests.
     OpenPullRequestsOverview,
 }
@@ -2447,12 +2442,6 @@ impl RightPanel {
                 // Another profile is bound: what this page does is not for its tabs.
                 _ if this.page_scope != scope => {}
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
-                web_panel::WebPanelEvent::HoldsNoText => {
-                    if let Some(owner) = owner.clone() {
-                        let addon_id = addon_id.clone();
-                        cx.emit(RightPanelEvent::PageHoldsNoText { owner, addon_id });
-                    }
-                }
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
                 }

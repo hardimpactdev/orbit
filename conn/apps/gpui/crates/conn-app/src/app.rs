@@ -1155,9 +1155,6 @@ impl ConnMacApp {
                         cx,
                     );
                 }
-                crate::panels::RightPanelEvent::PageHoldsNoText { owner, addon_id } => {
-                    app.release_kept_tab(owner, addon_id, cx);
-                }
                 crate::panels::RightPanelEvent::OpenPullRequestsOverview => {
                     app.open_pull_requests_overview(window, cx);
                 }

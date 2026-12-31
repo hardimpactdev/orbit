@@ -9,9 +9,6 @@ pub(crate) struct PageUse {
     used: bool,
     /// Text went into the page since its document started: a form that may not be sent yet.
     typed: bool,
-    /// An earlier Conn left the page and did not say whether text went into it. Until the page says so
-    /// itself, it counts as holding some, and is sent nowhere.
-    unknown: bool,
     /// Another Mac moved the tab on while this page had typed text, so the page stayed.
     left_behind: bool,
     /// The user went on using the page that stayed behind.
@@ -48,23 +45,6 @@ impl PageUse {
         self.typed = true;
     }
 
-    /// The page is one an earlier Conn left, which said nothing of text in it.
-    pub(crate) fn typing_unknown(&mut self) {
-        self.unknown = true;
-    }
-
-    /// Whether only the page itself can tell if it holds text.
-    #[must_use]
-    pub(crate) fn is_unknown(self) -> bool {
-        self.unknown
-    }
-
-    /// The page said whether it holds text. What was typed here meanwhile counts all the same.
-    pub(crate) fn settle(&mut self, holds_text: bool) {
-        self.unknown = false;
-        self.typed |= holds_text;
-    }
-
     /// The page shows the address another Mac moved the tab to.
     pub(crate) fn follow(&mut self) {
         self.used = false;
@@ -88,7 +68,6 @@ impl PageUse {
         self.left_behind = false;
         self.carried_on = false;
         self.typed = false;
-        self.unknown = false;
         by_itself
     }
 
@@ -107,7 +86,7 @@ impl PageUse {
     /// Whether closing the page or loading another address in it could lose typed text.
     #[must_use]
     pub(crate) fn is_unsaved(self) -> bool {
-        self.typed || self.unknown
+        self.typed
     }
 }
 
