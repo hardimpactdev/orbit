@@ -34,6 +34,7 @@ import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
+import { isPanelGroupPage, PanelGroupLab, PanelGroupWindows, ThreadPanelGroupScenes, useThreadPanelGroups } from "./PanelGroup";
 import { LabProjectContext } from "./LabProjectContext";
 import { ThreadDetails } from "./ThreadDetails";
 import {
@@ -52,6 +53,7 @@ import {
   filesThread,
   imageGallery,
   panels,
+  panelSlug,
   queueThread,
   backgroundThread,
   layoutShiftDraft,
@@ -109,8 +111,6 @@ const threadListChoice: LabChoice = {
 };
 const useChoice = ({ section, key, label, options, fallback }: LabChoice) =>
   useLabChoice(section, key, label, options, fallback);
-
-const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");
 
 const allThreads = [...comparisonThreads, ...subagentThreads];
 
@@ -229,6 +229,8 @@ function DesktopLab() {
   const maxPanel =
     useLabChoice(panelSize.section, panelSize.key, panelSize.label, panelSize.options, panelSize.fallback, !!panel) ===
     "maximized";
+  // Panel groups with panels opened from this thread. Their windows lie over this one.
+  const panelGroups = useThreadPanelGroups();
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
@@ -1039,6 +1041,7 @@ function DesktopLab() {
       )}
       {panel && (
         <LabProjectContext.Provider value={thread.project}>
+          <ThreadPanelGroupScenes />
           <SidePanel
             panel={panel}
             maximized={maxPanel}
@@ -1075,6 +1078,8 @@ function DesktopLab() {
               />
             }
             onPanel={(p) => navigate(thread.id, p)}
+            windows={panelGroups.windows}
+            onWindow={panelGroups.open}
             onClose={() => {
               writeChoice(panelSize, panelSize.fallback);
               navigate(thread.id, null);
@@ -1083,6 +1088,7 @@ function DesktopLab() {
         </LabProjectContext.Provider>
       )}
     </div>
+    <PanelGroupWindows over="thread" appearance={theme.appearance} groups={panelGroups} />
     </div>
     <LabInspector appearance={theme.appearance} panel={panel} />
     </div>
@@ -1195,5 +1201,5 @@ function Seam({
     />
   );
 }
-createRoot(document.getElementById("root")!).render(<DesktopLab />);
+createRoot(document.getElementById("root")!).render(isPanelGroupPage() ? <PanelGroupLab /> : <DesktopLab />);
 

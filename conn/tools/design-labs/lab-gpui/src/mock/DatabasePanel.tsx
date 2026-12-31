@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useId, useRef, useState } from "react";
 import {
   browseTableSql,
   connectionTarget,
@@ -15,7 +15,7 @@ import {
   vaultDatabase,
   type LabQueryReply,
 } from "./databaseFixture";
-import { LabProjectContext } from "./LabProjectContext";
+import { type DraftStorage, DraftStorageContext, LabProjectContext } from "./LabProjectContext";
 import { Icon } from "./Icon";
 import { TextBox } from "./TextBox";
 import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
@@ -36,9 +36,9 @@ const emptyState = (env: boolean): ProjectDatabaseState => ({
 });
 const storageKeyFor = (project: string, { env, vault }: Scenario) =>
   "conn.lab.database.v2:" + (env ? "env" : "noenv") + (vault ? "+vault" : "") + ":" + project;
-function loadProject(key: string, env: boolean): ProjectDatabaseState {
+function loadProject(storage: DraftStorage, key: string, env: boolean): ProjectDatabaseState {
   try {
-    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as ProjectDatabaseState | null;
+    const saved = JSON.parse(storage.getItem(key) ?? "null") as ProjectDatabaseState | null;
     if (saved && Array.isArray(saved.saved) && typeof saved.selected === "string" && saved.drafts)
       return saved;
   } catch {
@@ -59,6 +59,7 @@ function ConnectionEditor({
 }) {
   const [draft, setDraft] = useState(initial);
   const driverMenu = useRef<HTMLDivElement>(null);
+  const driverMenuId = useId();
   function field(
     key: "name" | "host" | "database" | "username" | "password",
     label: string,
@@ -92,7 +93,7 @@ function ConnectionEditor({
         <button
           type="button"
           className="lab-db-select"
-          popoverTarget="lab-db-driver-menu"
+          popoverTarget={driverMenuId}
           aria-haspopup="listbox"
         >
           <span>{DRIVER_LABELS[draft.driver]}</span>
@@ -102,7 +103,7 @@ function ConnectionEditor({
       <div
         popover="auto"
         ref={driverMenu}
-        id="lab-db-driver-menu"
+        id={driverMenuId}
         className="lab-db-menu lab-db-driver-menu"
         role="listbox"
         aria-label="Driver"
@@ -163,11 +164,13 @@ function ConnectionEditor({
 function ProjectDatabase({ project, scenario }: { project: string; scenario: Scenario }) {
   const noEnv = !scenario.env;
   const vaultList = scenario.vault ? [vaultDatabase] : [];
+  const storage = useContext(DraftStorageContext);
   const storageKey = storageKeyFor(project, scenario);
-  const [state, setState] = useState(() => loadProject(storageKey, scenario.env));
+  const [state, setState] = useState(() => loadProject(storage, storageKey, scenario.env));
   const [editing, setEditing] = useState<DatabaseConnection | null>(null);
   const [tables, setTables] = useState(() => tableNames(envDatabase));
   const menu = useRef<HTMLDivElement>(null);
+  const menuId = useId();
   // The menu filters by name and target, and the arrows move a highlight.
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
@@ -180,7 +183,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
     : null;
   function update(next: ProjectDatabaseState) {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
+      storage.setItem(storageKey, JSON.stringify(next));
     } catch {
       /* Keep the current draft in memory. */
     }
@@ -235,7 +238,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
   const selector = (
     <PanelBarSelector
       className="lab-db-picker"
-      popoverTarget="lab-db-connections"
+      popoverTarget={menuId}
       label="Database connection"
       icon={connection?.source === "vault" ? <img src={vaultIcon} alt="Vault" /> : "database"}
       name={connection?.name ?? "Choose a connection"}
@@ -244,7 +247,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
       <div
         popover="auto"
         ref={menu}
-        id="lab-db-connections"
+        id={menuId}
         className="lab-db-menu"
         onToggle={(event) => {
           if (!event.currentTarget.matches(":popover-open")) return;
@@ -610,6 +613,7 @@ function DatabaseWorkspace({
 }
 export function DatabasePanel() {
   const project = useContext(LabProjectContext);
+  const storage = useContext(DraftStorageContext);
   const env = useLabChoice("Database", "env", ".env database", ["on", "off"]) === "on";
   const vault = useLabChoice("Database", "vault", "Vault", ["databases", "none"]) === "databases";
   const [generation, setGeneration] = useState(0);
@@ -621,7 +625,7 @@ export function DatabasePanel() {
     "Forget saved connections",
     () => {
       try {
-        localStorage.removeItem(key);
+        storage.removeItem(key);
       } catch {
         /* Nothing was stored. */
       }

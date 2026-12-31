@@ -3,7 +3,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { Icon } from "./Icon";
-import { LabProjectContext } from "./LabProjectContext";
+import { type DraftStorage, DraftStorageContext, LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { Menu, type MenuEntry } from "./Menu";
 import { NameValueRows, type NameValueRowsHandle } from "./NameValueRows";
@@ -455,9 +455,9 @@ interface Drafts {
   selectedId: string;
 }
 
-function loadDrafts(storageKey: string): Drafts {
+function loadDrafts(storage: DraftStorage, storageKey: string): Drafts {
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) ?? "null") as Drafts | null;
+    const saved = JSON.parse(storage.getItem(storageKey) ?? "null") as Drafts | null;
     if (saved?.requests?.length && saved.requests.every((r) => r && typeof r.url === "string" && Array.isArray(r.headers)))
       return saved;
   } catch {
@@ -474,7 +474,8 @@ export function ApiPanel() {
 }
 
 function ProjectApiPanel({ storageKey }: { storageKey: string }) {
-  const [drafts, setDrafts] = useState(() => loadDrafts(storageKey));
+  const storage = useContext(DraftStorageContext);
+  const [drafts, setDrafts] = useState(() => loadDrafts(storage, storageKey));
   const { requests, selectedId } = drafts;
   const selected = requests.find((r) => r.id === selectedId) ?? requests[0]!;
   const state = useLabChoice(stateChoice.section, stateChoice.key, stateChoice.label, states, stateChoice.fallback) as State;
@@ -525,11 +526,11 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(drafts));
+      storage.setItem(storageKey, JSON.stringify(drafts));
     } catch {
       // The project's drafts can still be edited and sent from memory.
     }
-  }, [drafts, storageKey]);
+  }, [drafts, storage, storageKey]);
 
   const sending = state === "sending" || (state === "as sent" && own === "sending");
   const canSend = !sending && selected.url.trim() !== "";

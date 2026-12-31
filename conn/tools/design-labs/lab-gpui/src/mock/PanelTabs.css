@@ -65,3 +65,60 @@
 .panel-tab:hover .panel-tab-glyph {
   visibility: hidden;
 }
+
+/* The row scrolls without a scrollbar, and pulling a tab selects no text. */
+.panel-tabs {
+  position: relative;
+  scrollbar-width: none;
+  user-select: none;
+}
+.panel-tabs .panel-tab[data-dragged] {
+  z-index: 1;
+  background: color-mix(in oklab, var(--chrome) 88%, var(--ink));
+}
+/* Icon and name without a tab: nothing in it reacts. */
+.panel-tabs .panel-title,
+.panel-tabs .panel-title:hover {
+  color: var(--ink);
+  background: none;
+  cursor: inherit;
+}
+.panel-tabs .panel-title > .panel-tab-close {
+  background: none;
+  cursor: inherit;
+}
+.panel-tabs .panel-title .panel-tab-glyph {
+  visibility: visible;
+}
+
+/* The add menu hangs from its button. In the top layer, so it lies over every window. */
+.panel > header > .menu:popover-open {
+  position: fixed;
+  position-anchor: --panel-add;
+  position-try-fallbacks: flip-inline;
+  inset: calc(anchor(bottom) + 4px) auto auto anchor(left);
+  margin: 0;
+  color: var(--ink);
+}
+/* What else a panel can do, as buttons at its row's end. */
+.panel > header .panel-add {
+  display: flex;
+}
+.panel > header .panel-add > button {
+  flex: 1;
+  white-space: nowrap;
+}
+.panel > header .panel-add > .panel-add-action {
+  flex: none;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+  color: var(--muted);
+}
+.panel > header .panel-add > .panel-add-action:hover {
+  color: var(--ink);
+}
+.panel > header .panel-add > .panel-add-action > .icon {
+  width: 14px;
+  height: 14px;
+}
