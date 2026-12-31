@@ -170,8 +170,9 @@ export default function AiRouterPage({ item, open }: PageProps) {
       rows={
         <>
           <Recording history={fleet.history} tracks={[row]} open={open} waiting={loading} notes={opening.notes} marked={links.rows.marked ?? later} onPoint={links.rows.onPoint} />
-          {!loading && ahead.length > 0 && (
+          {ahead.length > 0 && (
             <Ahead
+              waiting={loading}
               providers={ahead}
               open={open}
               to={null}

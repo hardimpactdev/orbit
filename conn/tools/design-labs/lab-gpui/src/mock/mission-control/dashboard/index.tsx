@@ -100,7 +100,7 @@ function Overview({ fleet, issues, open }: { fleet: Fleet; issues: Issues; open:
         <Verdict issues={all} history={history} providers={providers} fresh={state === "new"} open={open} />
       )}
       <Recording history={history} tracks={tracks} open={open} waiting={waiting} notes={notes} />
-      {!waiting && providers.length > 0 && <Ahead providers={providers} open={open} />}
+      {providers.length > 0 && <Ahead waiting={waiting} providers={providers} open={open} />}
     </>
   );
 }

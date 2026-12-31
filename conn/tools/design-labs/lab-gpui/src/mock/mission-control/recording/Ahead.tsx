@@ -28,6 +28,7 @@ export function Ahead({
   to = { view: "ai-router" },
   pointed,
   onPoint,
+  waiting,
 }: {
   providers: readonly Outlook[];
   open: PageProps["open"];
@@ -38,6 +39,8 @@ export function Ahead({
   to?: Place | null;
   pointed?: Pointed;
   onPoint?: (keys: Pointed) => void;
+  /** Nothing is loaded yet: it has its name, its days and its place. */
+  waiting?: boolean;
 }) {
   const point = onPoint && ((entry: Entry | undefined) => onPoint(keysOf(entry) ?? []));
   const own = (id: string) => pointed?.includes(`${kind}:${id}`) || undefined;
@@ -56,11 +59,13 @@ export function Ahead({
       .join(". ");
   const what = (
     <>
-      <StatisticText label={label} value={percent(fullest.used)}>
-        <span>{first.name}</span>
+      <StatisticText label={label} value={waiting ? "–" : percent(fullest.used)}>
+        {!waiting && <span>{first.name}</span>}
       </StatisticText>
       <span className="mcx-recording-words">
-        {worst ? (
+        {waiting ? (
+          "\u00a0"
+        ) : worst ? (
           <Status state="attention">
             {worst.provider === first ? "Runs" : `${worst.provider.name} runs`} out {ahead(worst.limit!.out!, NOW)}
           </Status>
@@ -93,7 +98,7 @@ export function Ahead({
         <ul className="mcx-recording-lanes" aria-label="When each limit starts again" data-part={providers.some(({ id }) => own(id)) || undefined}>
           {providers.map((provider) => {
             const limit = worstLimit(provider) ?? provider.limits.at(-1)!;
-            if (!limit.resets) return <li key={provider.id} />;
+            if (waiting || !limit.resets) return <li key={provider.id} />;
             return (
               <li key={provider.id} data-own={own(provider.id)} data-tip={against(limit)} data-full={(1 - (limit.resets - NOW) / SPAN) * width < 104 || undefined} style={{ "--resets": along(limit.resets), "--out": along(limit.out ?? limit.resets) } as CSSProperties}>
                 <i />
@@ -114,7 +119,8 @@ export function Ahead({
         open={open}
         pointed={pointed}
         {...(point && { onPoint: point })}
-        entries={providers.map((provider) => {
+        {...(waiting && { room: providers.length })}
+        entries={(waiting ? [] : providers).map((provider) => {
           const [long, ...short] = [...provider.limits].reverse();
           return {
             key: `${kind}:${provider.id}`,

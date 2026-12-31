@@ -98,8 +98,8 @@ export function ProviderDetail({
       }
     >
       {tokens && <Recording history={fleet.history} tracks={[tokens]} open={open} {...opening} />}
-      {!opening.waiting && ahead.length > 0 && (
-        <Ahead providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
+      {ahead.length > 0 && (
+        <Ahead waiting={opening.waiting} providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
       )}
       <Cards>
         <Properties>
