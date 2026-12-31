@@ -5,10 +5,20 @@
 //! panel reads it itself when it opens, on Refresh and after a switch. A switch moves only once the Hub answered with
 //! the new record, never before.
 //!
+//! After the Hub refused this device ([`DeviceFleet::refused`]) the panel starts nothing by itself: no read, no poll and
+//! no connection. What the user opens or changes is still asked for, with the one read that shows what came of it
+//! ([`FleetState::owed`]): the Hub may refuse a device its notices and still grant it a Mac. The other reads go on once
+//! the app says that access is back.
+//!
+//! Each such request is one attempt: nothing tries again by itself, and no list that comes in connects a device. A stream
+//! starts then only for the thread that shows it, by its own Open, Start or Reconnect ([`FleetState::connects`]).
+//!
 //! A Mac's devices come from its relay, once a platform there is ready. When the Mac goes away its list and stream go at
 //! once. The device a thread has open stays remembered, and streams again when the Mac is back and still runs it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use conn_client::device_hub::{
     DevicePlatform, HttpClient, RelayDevice, launch_app, list_devices, open_device,
@@ -26,6 +36,21 @@ use super::vm_stream::ScreenTarget;
 
 /// How often the Hub's Tool records are read while a Mac on screen sets itself up. They have no event of their own.
 const SETUP_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why something is not read or connected after the Hub refused this device.
+pub(super) const REFUSED: &str = "The Orbit Hub refused this device. Refresh to ask again.";
+/// The same for the open device.
+pub(super) const REFUSED_STREAM: &str =
+    "The Orbit Hub refused this device. Reconnect to ask again.";
+
+/// The first wait before a Mac's list is read again. It grows by as much each time.
+const LIST_RETRY: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(2)
+};
+/// How often it is read again.
+const LIST_RETRIES: u32 = 3;
 
 /// The page of the panel while no device or screen is open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,6 +104,8 @@ type Owner = Option<PanelOwner>;
 
 pub(super) struct FleetState {
     pub(super) fleet: DeviceFleet,
+    /// [`DeviceFleet::refused`] as the connections under way read it.
+    refusal: Arc<AtomicBool>,
     /// The eligible Macs by name. `None` until the registry was read.
     pub(super) macs: Option<Vec<OrbitFleetNode>>,
     /// The newest [`DeviceFleet::read`] applied.
@@ -90,6 +117,12 @@ pub(super) struct FleetState {
     http: Option<HttpClient>,
     pub(super) inventories: HashMap<String, Inventory>,
     inventory_reads: u64,
+    /// The Macs whose devices the user's own action has read again: once, as soon as the panel shows.
+    owed: HashSet<String>,
+    /// The user refreshed, and the registry has not answered since.
+    refreshes: bool,
+    /// The user asked for the shown thread's device, which connects as soon as it can. Unset once they look elsewhere.
+    pub(super) connects: bool,
     pub(super) tools: HashMap<String, Vec<OrbitNodeTool>>,
     polls_tools: bool,
     pub(super) page: Page,
@@ -106,7 +139,7 @@ pub(super) struct FleetState {
     pub(super) stopping: HashSet<(String, String)>,
     /// Why a thread's last device is not open.
     pub(super) notices: HashMap<Owner, String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) relay: Option<url::Url>,
 }
 
@@ -114,6 +147,7 @@ impl Default for FleetState {
     fn default() -> Self {
         Self {
             fleet: DeviceFleet::default(),
+            refusal: Arc::default(),
             macs: None,
             applied: None,
             read: 0,
@@ -122,6 +156,9 @@ impl Default for FleetState {
             http: relay_http_client().ok(),
             inventories: HashMap::new(),
             inventory_reads: 0,
+            owed: HashSet::new(),
+            refreshes: false,
+            connects: false,
             tools: HashMap::new(),
             polls_tools: false,
             page: Page::default(),
@@ -132,7 +169,7 @@ impl Default for FleetState {
             starting: HashMap::new(),
             stopping: HashSet::new(),
             notices: HashMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             relay: None,
         }
     }
@@ -163,7 +200,9 @@ impl FleetState {
             node: node.to_owned(),
             hub: self.fleet.hub.clone()?,
             http: self.http.clone()?,
-            #[cfg(test)]
+            refused: Arc::clone(&self.refusal),
+            lost: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
             relay: self.relay.clone(),
         })
     }
@@ -192,6 +231,12 @@ fn refusal(node: &str, error: &ProfileError) -> String {
 }
 
 impl DevicePanel {
+    /// Every Mac's relay is the one at `relay` from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_relay_for_test(&mut self, relay: url::Url) {
+        self.hub.relay = Some(relay);
+    }
+
     fn owner(&self) -> Owner {
         self.screen_owner().cloned()
     }
@@ -222,7 +267,10 @@ impl DevicePanel {
     pub fn set_fleet(&mut self, mut fleet: DeviceFleet, cx: &mut Context<'_, Self>) {
         let nodes = fleet.nodes.take();
         let read = fleet.read;
+        let resumes = self.hub.fleet.refused && !fleet.refused && self.visible;
+        self.hub.refusal.store(fleet.refused, Ordering::Release);
         self.hub.fleet = fleet;
+        self.vm_set_refused();
         if let Some(nodes) = nodes.filter(|_| self.hub.applied != Some(read)) {
             self.hub.applied = Some(read);
             // A read that started before this answer knows less.
@@ -231,9 +279,17 @@ impl DevicePanel {
             self.apply_nodes(nodes, cx);
         } else {
             self.sync_screens(cx);
-            if self.visible && self.hub.macs.is_none() && !self.hub.reading {
+            if resumes || (self.visible && self.hub.macs.is_none() && !self.hub.reading) {
                 self.read_macs(cx);
             }
+            if resumes {
+                self.load_tools(cx);
+                self.sync_stream_session(cx);
+                self.sync_event_log_stream(cx);
+            }
+        }
+        if resumes {
+            self.load_inventories(true, cx);
         }
         cx.notify();
     }
@@ -244,12 +300,22 @@ impl DevicePanel {
         macs.sort_by_cached_key(|mac| mac.name.to_ascii_lowercase());
         self.hub.read_error = None;
         self.hub.macs = Some(macs);
+        let refreshes = std::mem::take(&mut self.hub.refreshes);
 
         let hub = &mut self.hub;
         let macs = hub.macs.as_deref().unwrap_or_default();
         let find = |name: &str| macs.iter().find(|mac| mac.name == name);
         hub.inventories
             .retain(|name, _| find(name).is_some_and(macs::serves_any));
+        hub.owed.retain(|name| find(name).is_some());
+        if refreshes {
+            let new = |mac: &&OrbitFleetNode| {
+                let known = hub.inventories.get(&mac.name);
+                known.is_none_or(|known| known.platforms != served(mac))
+            };
+            hub.owed
+                .extend(macs.iter().filter(new).map(|mac| mac.name.clone()));
+        }
         hub.refused.retain(|name, _| find(name).is_some());
         hub.tools.retain(|name, _| find(name).is_some());
         if hub.menu.as_deref().is_some_and(|name| find(name).is_none()) {
@@ -279,7 +345,11 @@ impl DevicePanel {
 
         self.sync_screens(cx);
         self.load_inventories(false, cx);
-        self.load_tools(cx);
+        if refreshes && self.hub.fleet.refused {
+            self.read_tools(cx);
+        } else {
+            self.load_tools(cx);
+        }
         // The Mac was away for the stream but not for the registry in between.
         if matches!(self.stream_status, StreamStatus::Offline(_)) {
             self.stop_stream_session(cx);
@@ -320,8 +390,17 @@ impl DevicePanel {
         self.set_screens(screens, &away, cx);
     }
 
-    /// Reads the node registry, which needs neither a connected server nor a VM.
+    /// Reads the node registry, unless the Hub refused this device.
     pub(super) fn read_macs(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.hub.fleet.refused {
+            self.ask_for_macs(cx);
+        } else if self.hub.macs.is_none() {
+            self.hub.read_error = Some(REFUSED.to_owned());
+        }
+    }
+
+    /// Reads the node registry, which needs neither a connected server nor a VM.
+    fn ask_for_macs(&mut self, cx: &mut Context<'_, Self>) {
         let Some(client) = self.hub.fleet.hub.clone() else {
             return;
         };
@@ -349,19 +428,27 @@ impl DevicePanel {
         .detach();
     }
 
-    /// Refresh: the registry, the VMs and every Mac's devices.
+    /// Refresh: the registry, the VMs and every Mac's devices. After a refusal the app reads the registry, as it asks for
+    /// access with it.
     pub(super) fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         cx.emit(super::RefreshVirtualMachines);
+        self.hub.refreshes = true;
+        let hub = &mut self.hub;
+        let reads = |name: &str| hub.inventories.get(name).is_some_and(|known| known.loading);
+        let macs = hub.macs.iter().flatten().map(|mac| &mac.name);
+        hub.owed.extend(macs.filter(|name| !reads(name)).cloned());
         self.read_macs(cx);
         self.load_inventories(true, cx);
         cx.notify();
     }
 
     /// Reads the devices of each Mac that serves some, while the panel shows. `again` also reads those already known.
+    /// After a refusal it reads only what the user's own action is [owed](FleetState::owed).
     pub(super) fn load_inventories(&mut self, again: bool, cx: &mut Context<'_, Self>) {
         if !self.visible {
             return;
         }
+        let refused = self.hub.fleet.refused;
         let wanted: Vec<(String, [bool; 2])> = self
             .hub
             .macs()
@@ -369,9 +456,11 @@ impl DevicePanel {
             .map(|mac| (mac.name.clone(), served(mac)))
             .filter(|(name, platforms)| {
                 platforms.contains(&true)
-                    && self.hub.inventories.get(name).is_none_or(|known| {
-                        known.platforms != *platforms || (again && !known.loading)
-                    })
+                    && (self.hub.owed.contains(name)
+                        || (!refused
+                            && self.hub.inventories.get(name).is_none_or(|known| {
+                                known.platforms != *platforms || (again && !known.loading)
+                            })))
             })
             .collect();
         for (name, platforms) in wanted {
@@ -383,6 +472,7 @@ impl DevicePanel {
         let Some(source) = self.source(&node) else {
             return;
         };
+        self.hub.owed.remove(&node);
         self.hub.inventory_reads += 1;
         let generation = self.hub.inventory_reads;
         let inventory = self.hub.inventories.entry(node.clone()).or_default();
@@ -402,19 +492,64 @@ impl DevicePanel {
                     return;
                 };
                 inventory.loading = false;
-                match devices {
-                    Ok(Ok(devices)) => {
-                        inventory.error = None;
-                        inventory.devices = Some(devices);
-                        panel.confirm_open_devices(&node, cx);
-                    }
-                    Ok(Err(failure)) => inventory.error = Some(failure.into_text()),
-                    Err(_) => inventory.error = Some("The Mac's devices were not read.".to_owned()),
-                }
+                let devices = devices.unwrap_or_else(|_| {
+                    let text = "The Mac's devices were not read.";
+                    Err(Failure::Stop(text.to_owned()))
+                });
+                panel.apply_list(&node, devices, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Shows what a start left on the Mac: from the list it read, else from the one read it is owed now. An older read on
+    /// its way knows less and is dropped.
+    fn settle_start(&mut self, node: &str, listed: Listed, cx: &mut Context<'_, Self>) {
+        let listed = match listed {
+            Listed::Unchanged => return,
+            Listed::Unread => return self.reload_inventory(node, cx),
+            Listed::Read(listed) => listed,
+        };
+        let Some(inventory) = self.hub.inventories.get_mut(node) else {
+            return;
+        };
+        if listed.is_ok() {
+            self.hub.inventory_reads += 1;
+            inventory.generation = self.hub.inventory_reads;
+            inventory.loading = false;
+        } else if inventory.loading {
+            // The other read may still answer.
+            return;
+        }
+        self.apply_list(node, listed, cx);
+        cx.notify();
+    }
+
+    /// Shows what the Mac `node` answered to the newest read of its list.
+    fn apply_list(
+        &mut self,
+        node: &str,
+        listed: Result<Vec<RelayDevice>, Failure>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(inventory) = self.hub.inventories.get_mut(node) else {
+            return;
+        };
+        match listed {
+            Ok(devices) => {
+                inventory.error = None;
+                inventory.devices = Some(devices);
+                self.confirm_open_devices(node, cx);
+            }
+            Err(failure) => {
+                inventory.error = Some(failure.into_text());
+                // A Reconnect that waited for this list is over.
+                if self.open_device().is_some_and(|open| open.node == node) {
+                    self.hub.connects = false;
+                }
+            }
+        }
     }
 
     /// Holds the open devices of `node` against its new list. Only the same device stays open ([`macs::running_as`]): an
@@ -457,19 +592,38 @@ impl DevicePanel {
         if let Some(open) = self.hub.open.get_mut(&owner) {
             open.confirmed = false;
             let node = open.node.clone();
-            self.reload_inventory(&node, cx);
+            if !self.hub.fleet.refused {
+                self.reload_inventory(&node, cx);
+            }
         }
     }
 
-    /// Reads `node`'s devices again now. An older read on its way is not waited for: it may know less.
+    /// Reads `node`'s devices again after the user changed them: now, or once the panel shows. An older read on its way is
+    /// not waited for: it may know less.
     fn reload_inventory(&mut self, node: &str, cx: &mut Context<'_, Self>) {
-        if let Some(platforms) = self.hub.mac(node).map(served).filter(|_| self.visible) {
-            self.load_inventory(node.to_owned(), platforms, cx);
-        }
+        self.hub.owed.insert(node.to_owned());
+        self.load_inventories(false, cx);
     }
 
-    /// Reads the Hub's Tool records of the Macs whose setup or versions show.
+    /// Reads the Hub's Tool records of the Macs whose setup or versions show, and again while one sets itself up.
     pub(super) fn load_tools(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.visible || self.hub.fleet.refused {
+            return;
+        }
+        if self.hub.fleet.hub.is_some()
+            && self
+                .hub
+                .macs()
+                .iter()
+                .any(|mac| macs::setup(mac, None).is_some())
+        {
+            self.poll_tools(cx);
+        }
+        self.read_tools(cx);
+    }
+
+    /// Reads those Tool records once.
+    fn read_tools(&mut self, cx: &mut Context<'_, Self>) {
         if !self.visible {
             return;
         }
@@ -477,9 +631,6 @@ impl DevicePanel {
             return;
         };
         let sets_up = |mac: &&OrbitFleetNode| macs::setup(mac, None).is_some();
-        if self.hub.macs().iter().any(|mac| sets_up(&mac)) {
-            self.poll_tools(cx);
-        }
         let manages = self.hub.page == Page::Manage;
         let names: Vec<String> = self
             .hub
@@ -564,6 +715,7 @@ impl DevicePanel {
                 panel.hub.writing.remove(&node);
                 match answer {
                     Ok(Ok(record)) => {
+                        panel.hub.owed.insert(node.clone());
                         let mut macs = panel.hub.macs().to_vec();
                         if let Some(mac) = macs.iter_mut().find(|mac| mac.name == node) {
                             *mac = record;
@@ -583,7 +735,7 @@ impl DevicePanel {
                     }
                 }
                 // What the Hub holds now, also when its answer was lost.
-                panel.read_macs(cx);
+                panel.ask_for_macs(cx);
                 cx.notify();
             });
         })
@@ -617,6 +769,7 @@ impl DevicePanel {
         };
         if open.confirmed {
             self.hub.open.insert(owner, open);
+            self.hub.connects = true;
             self.sync_stream_session(cx);
             cx.notify();
             return;
@@ -631,30 +784,41 @@ impl DevicePanel {
         cx.spawn(async move |this, cx| {
             let started = started.await;
             let _ = this.update(cx, |panel, cx| {
-                // The thread went back, or started another one.
-                if panel.hub.starting.get(&owner) != Some(&open) {
+                // Unless the thread went back, or started another one. The device may run all the same.
+                let waits = panel.hub.starting.get(&owner) == Some(&open);
+                if waits {
+                    panel.hub.starting.remove(&owner);
+                }
+                let Ok(Started { device, listed }) = started else {
+                    panel.settle_start(&open.node, Listed::Unread, cx);
+                    cx.notify();
+                    return;
+                };
+                if !waits {
+                    panel.settle_start(&open.node, listed, cx);
                     return;
                 }
-                panel.hub.starting.remove(&owner);
-                match started {
-                    Ok(Ok(device)) => {
+                match device {
+                    Ok(device) => {
                         let open = OpenDevice {
                             device,
                             confirmed: true,
                             ..open
                         };
                         let node = open.node.clone();
+                        // Another thread's device is not what was started.
+                        panel.hub.connects |= panel.visible && panel.owner() == owner;
                         panel.hub.open.insert(owner, open);
-                        panel.reload_inventory(&node, cx);
+                        panel.settle_start(&node, listed, cx);
                         panel.sync_stream_session(cx);
                     }
-                    Ok(Err(failure)) => {
+                    Err(failure) => {
                         let text = failure.into_text();
                         let name = &open.device.name;
                         let notice = format!("Could not start {name} on {}: {text}", open.node);
                         panel.hub.notices.insert(owner, notice);
+                        panel.settle_start(&open.node, listed, cx);
                     }
-                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -716,6 +880,7 @@ impl DevicePanel {
         let owner = self.owner();
         self.hub.open.remove(&owner);
         self.hub.starting.remove(&owner);
+        self.hub.connects = false;
         self.workspace_menu = None;
         self.tools_open = false;
         self.sync_stream_session(cx);
@@ -781,13 +946,14 @@ impl DevicePanel {
         if !mac.online {
             return Some(StreamStatus::Offline(offline_text(node)));
         }
-        let error = self
-            .hub
-            .inventories
-            .get(node)
-            .and_then(|inventory| inventory.error.clone());
+        let inventory = self.hub.inventories.get(node);
+        let error = inventory.and_then(|inventory| inventory.error.clone());
+        let reads = inventory.is_some_and(|inventory| inventory.loading);
         Some(match error {
             Some(error) => StreamStatus::Error(error),
+            None if self.hub.fleet.refused && !reads => {
+                StreamStatus::Error(REFUSED_STREAM.to_owned())
+            }
             None if macs::serves(mac, open.device.platform) => {
                 StreamStatus::Connecting(Some(format!("Finding it on {node}…")))
             }
@@ -801,37 +967,78 @@ impl DevicePanel {
     /// Reconnect: the stream, or the Mac's list when the device waits for that.
     pub(super) fn reconnect_device(&mut self, cx: &mut Context<'_, Self>) {
         if self.waits_for_mac().is_some() {
+            let node = self.open_device().map(|open| open.node.clone());
+            self.hub.owed.extend(node);
             self.load_inventories(true, cx);
         }
+        self.hub.connects = true;
         self.stop_stream_session(cx);
         self.sync_stream_session(cx);
         cx.notify();
     }
 }
 
+/// Lists the Mac's devices. After a refusal this is one attempt, also when the refusal comes between two.
 async fn inventory_of(source: &DeviceSource) -> Result<Vec<RelayDevice>, Failure> {
     // The Mac refuses tokens in the first seconds after Simulators went on. Later attempts carry new ones.
     let mut attempts = 0;
     loop {
         let access = source.access(DeviceAccess::Read).await?;
-        match list_devices(access).await.map_err(Failure::from) {
-            Err(Failure::Retry(_)) if attempts < 3 => {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(2 * attempts)).await;
-            }
-            answer => return answer,
+        let answer = list_devices(access).await.map_err(Failure::from);
+        if !matches!(answer, Err(Failure::Retry(_)))
+            || attempts == LIST_RETRIES
+            || source.is_refused()
+        {
+            return answer;
+        }
+        attempts += 1;
+        tokio::time::sleep(LIST_RETRY * attempts).await;
+        if source.is_refused() {
+            return answer;
         }
     }
 }
 
-/// Starts a stopped device and answers it as the Mac lists it then: an emulator runs under another ID.
-pub(super) async fn start_device(
-    source: &DeviceSource,
-    device: &RelayDevice,
-) -> Result<RelayDevice, Failure> {
-    let access = source.access(DeviceAccess::Operate).await?;
-    open_device(access, &device.id, true).await?;
-    let devices = inventory_of(source).await?;
-    let running = macs::running_as(&devices, device.platform, &device.id, &device.name).cloned();
-    running.ok_or_else(|| Failure::Stop("The Mac does not list it as running.".to_owned()))
+/// What came of a start.
+#[derive(Debug)]
+pub(super) struct Started {
+    /// The device as the Mac lists it now: an emulator runs under another ID.
+    pub(super) device: Result<RelayDevice, Failure>,
+    pub(super) listed: Listed,
+}
+
+/// What a start knows of the Mac's list afterwards.
+#[derive(Debug)]
+pub(super) enum Listed {
+    /// The Mac was never asked to start anything.
+    Unchanged,
+    /// The start failed on the Mac, which may be after the boot: only a list can tell.
+    Unread,
+    /// The list from after the boot, or why it did not come. It is not read again.
+    Read(Result<Vec<RelayDevice>, Failure>),
+}
+
+/// Starts a stopped device and reads the Mac's list once it runs.
+pub(super) async fn start_device(source: &DeviceSource, device: &RelayDevice) -> Started {
+    let failed = |failure, listed| Started {
+        device: Err(failure),
+        listed,
+    };
+    let access = match source.access(DeviceAccess::Operate).await {
+        Ok(access) => access,
+        Err(failure) => return failed(failure, Listed::Unchanged),
+    };
+    if let Err(error) = open_device(access, &device.id, true).await {
+        return failed(error.into(), Listed::Unread);
+    }
+    let listed = inventory_of(source).await;
+    let running = listed.as_ref().map_err(Clone::clone).and_then(|devices| {
+        macs::running_as(devices, device.platform, &device.id, &device.name)
+            .cloned()
+            .ok_or_else(|| Failure::Stop("The Mac does not list it as running.".to_owned()))
+    });
+    Started {
+        device: running,
+        listed: Listed::Read(listed),
+    }
 }

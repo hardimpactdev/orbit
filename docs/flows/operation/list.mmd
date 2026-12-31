@@ -14,8 +14,9 @@ sequenceDiagram
   %% not built yet: target_type and target_id filters on operation:list
   C->>G: List Operations<br/>GET /api/v1/operations
   %%> Request:
-  %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `limit`, `cursor`
+  %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `finished_from`, `finished_before`, `limit`, `cursor`
   %%> - `node` finds what the node that has the name now did, also under another name. When no node has it, it finds what the nodes that are gone did under it. `*` finds the fleet converges
+  %%> - `finished_from` (included) and `finished_before` (not included) go together and need a final `status`. They find what finished in that span, on the nodes that the caller reaches: its own, those it has a grant to, or all with Hub access
   %%> - MCP: `tools/call operation-list`
   %% deviation: adds query validation (422 validation.failed)
   Note over G: Check WireGuard peer and query<br/>WireGuard peer · status · limit · cursor
@@ -26,6 +27,7 @@ sequenceDiagram
     G->>D: Read the records<br/>operations · limit + 1
     %%> What it does:
     %%> - reads matching Operation rows from SQLite newest first, fetching one extra row to detect another page
+    %%> - in a span, the last one to finish comes first and those that finished at once are ordered by ID. The cursor is that place, so no page repeats or misses a row. An index by status and time leads to it
     %%> Errors:
     %%> - returns `500` (`internal`) on a database error
     %%> Not included:
@@ -37,5 +39,5 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 422
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
-    %%> - `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`) when `status`, `limit`, `cursor`, or the query string is invalid
+    %%> - `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`) when `status`, `finished_from`, `finished_before`, `limit`, `cursor`, or the query string is invalid
   end

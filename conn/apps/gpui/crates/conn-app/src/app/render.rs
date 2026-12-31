@@ -602,12 +602,7 @@ impl ConnMacApp {
                     settled: drag.settled.clone(),
                 },
             };
-            (
-                drag.id.clone(),
-                drag.from,
-                drag.target.as_ref().map(|t| t.section),
-                projection,
-            )
+            (drag, drag.target.as_ref().map(|t| t.section), projection)
         });
         let draft_rows = self.sidebar_draft_rows(cx);
         let draft_environment_id = self.environment_id();
@@ -687,14 +682,21 @@ impl ConnMacApp {
                         .pending_drop
                         .as_ref()
                         .map(|p| (&p.drop, &p.thread)),
-                    drag: drag_view.as_ref().map(|(held, from, target, projection)| {
+                    drag: drag_view.as_ref().map(|(drag, target, projection)| {
+                        let (tasks, active) = if drag.owns_tasks {
+                            (&projection.active, &drag.resting)
+                        } else {
+                            (&drag.resting, &projection.active)
+                        };
                         crate::sidebar::thread_list::DragMarks {
-                            held,
-                            from: *from,
+                            held: &drag.id,
+                            from: drag.from,
                             target: *target,
                             pinned: &projection.pinned,
-                            active: &projection.active,
+                            tasks,
+                            active,
                             settled: &projection.settled,
+                            owns_tasks: drag.owns_tasks,
                         }
                     }),
                     sweep: self.sidebar.sweep.as_ref().map(|sweep| {

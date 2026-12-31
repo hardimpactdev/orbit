@@ -10,6 +10,8 @@ pub(super) struct Retry {
     pub deadline: Instant,
     pub error: Value,
     row: Value,
+    /// [`Turn::voice`].
+    voice: bool,
 }
 
 impl Retry {
@@ -22,6 +24,7 @@ impl Retry {
         Self {
             deadline: Instant::now() + Duration::from_secs(600),
             error: Value::Null,
+            voice: turn.voice,
             row: json!({
                 "id":ids::turn_item_from_item(DRIVER, &key),"type":"error","status":"running",
                 "threadId":turn.thread_id,"runId":turn.run_id,"nodeId":turn.root_node_id,
@@ -49,6 +52,9 @@ impl Retry {
         );
         self.row["retry"] = json!({"attempt":attempt,"maxAttempts":max,"retryDelayMs":null});
         self.row["failure"] = retry_failure(error, true);
+        if self.voice {
+            super::voice::safe_failure(&mut self.row["failure"]);
+        }
         self.row["updatedAt"] = json!(now);
         push_event(out, json!({"type":"turn_item.updated","turnItem":self.row}));
     }

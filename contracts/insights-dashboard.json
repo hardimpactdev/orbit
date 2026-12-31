@@ -1,0 +1,221 @@
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {
+      "metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"},
+      "visitors": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "failed_deploys": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "failed_operations": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "cancelled_tasks": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null},
+      "ai_limits": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null},
+      "restarts": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "blockers": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null}
+    },
+    "series": [
+      {
+        "metric": "delivered_merges",
+        "group": "matched",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1.0, "ratio": 1.0}
+      },
+      {
+        "metric": "merge_to_production_seconds",
+        "group": "p50",
+        "estimated": true,
+        "current": {
+          "values": [null, null, null, null, 450.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 450.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 3, "coverage": "gap", "reasons": ["no_events"]}, {"first": 5, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "previous": {
+          "values": [null, null, null, null, null, null, null, 240.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 240.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 6, "coverage": "gap", "reasons": ["no_events"]}, {"first": 8, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "change": {"difference": 210.0, "ratio": 0.875}
+      },
+      {
+        "metric": "operations",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 1.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.98, 0.0],
+          "value": 3.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2.0, "ratio": 2.0}
+      }
+    ],
+    "models": null,
+    "machines": [
+      {
+        "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+        "name": "app-1",
+        "path": "/api/v1/nodes/app-1",
+        "observed_at": "2026-12-30T10:41:48Z",
+        "cpu": {
+          "metric": "cpu",
+          "group": "busy",
+          "estimated": true,
+          "current": {
+            "values": [0.18, 0.18, 0.18, 0.18, 0.18, null, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18, 0.18],
+            "value": 0.18,
+            "coverage": "incomplete",
+            "reasons": ["missed_scrapes"],
+            "incomplete": [{"first": 5, "last": 5, "coverage": "gap", "reasons": ["missed_scrapes"]}]
+          },
+          "previous": {
+            "values": [0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12],
+            "value": 0.12,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "change": null
+        },
+        "memory": {
+          "metric": "memory",
+          "group": "used",
+          "estimated": true,
+          "current": {
+            "values": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            "value": 0.5,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "previous": {
+            "values": [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+            "value": 0.4,
+            "coverage": "complete",
+            "reasons": [],
+            "incomplete": []
+          },
+          "change": {"difference": 0.1, "ratio": 0.25}
+        }
+      }
+    ],
+    "sites": {
+      "found": [
+        {
+          "ref": {"type": "instance", "id": 42},
+          "name": "shop.example",
+          "path": "/api/v1/instances/42/analytics/stats",
+          "estimated": false,
+          "current": {
+            "values": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1],
+            "values_reason": null,
+            "value": 2,
+            "value_reason": null
+          },
+          "previous": {"values": null, "values_reason": "timed_out", "value": 1, "value_reason": null}
+        }
+      ],
+      "more": false
+    },
+    "omitted": ["multi_node_operations", "operation_seconds", "tokens"],
+    "items": {
+      "failed_deploys": {
+        "found": [],
+        "more": false,
+        "path": "/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+      },
+      "failed_operations": {
+        "found": [
+          {
+            "ref": {"type": "operation", "id": "2b7c9a04-5d1e-4c86-8f3a-91e0d4b6a752"},
+            "name": "process.start",
+            "place": "app-1",
+            "status": "failed",
+            "code": "process.start_failed",
+            "at": "2026-12-30T09:41:02.500Z",
+            "path": null
+          },
+          {
+            "ref": {"type": "operation", "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"},
+            "name": "tool.update",
+            "place": "app-1",
+            "status": "failed",
+            "code": "tool.update_failed",
+            "at": "2026-12-30T09:12:44.018Z",
+            "path": null
+          },
+          {
+            "ref": {"type": "operation", "id": "c40e8d17-7a2b-4f59-b6c1-3e85f0a9d264"},
+            "name": "tool.update",
+            "place": "app-1",
+            "status": "failed",
+            "code": "tool.update_failed",
+            "at": "2026-12-29T14:20:11.204Z",
+            "path": null
+          }
+        ],
+        "more": false,
+        "path": "/api/v1/operations?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+      },
+      "cancelled_tasks": null
+    },
+    "now": {
+      "ai_limits": null,
+      "restarts": [
+        {
+          "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+          "name": "app-1",
+          "path": "/api/v1/nodes/app-1",
+          "required": true,
+          "observed_at": "2026-12-30T10:41:50Z",
+          "online": true
+        }
+      ],
+      "blockers": null,
+      "disks": [
+        {
+          "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+          "name": "app-1",
+          "fullest": {
+            "mountpoint": "/",
+            "size_bytes": 107374182400.0,
+            "available_bytes": 32212254720.0,
+            "used": 0.7,
+            "forecast": {"type": "full", "at": "2027-02-11T04:00:00Z"}
+          },
+          "reasons": []
+        }
+      ]
+    }
+  }
+}

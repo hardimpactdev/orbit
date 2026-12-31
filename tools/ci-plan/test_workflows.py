@@ -2198,6 +2198,63 @@ class WorkflowTests(unittest.TestCase):
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
+    def test_macos_agent_repeats_the_bus_tests_and_stops_at_any_run_that_is_not_whole(self):
+        steps = [s for s in self.jobs["macos-agent"]["steps"] if s.get("name") == "macOS bus tests, run after run"]
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        state = "state_goes_over_the_bus_on_each_connection_above_all_before"
+        orphans = "the_startup_pass_asks_the_hub_for_the_instances_over_the_bus"
+        for name in (state, orphans):
+            self.assertIn(f"fn {name}()", (ROOT / "crates/agent/src/macos/bus_tests.rs").read_text())
+        # Cargo as the step sees it: `listed` tests, one of them ignored, and what run `bad` prints and exits with.
+        fake = """#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+case " $* " in
+  *" --list --ignored "*) echo "macos::bus_tests::live: test"; exit 0 ;;
+  *" --list "*) for name in $LISTED live; do echo "macos::bus_tests::$name: test"; done; exit 0 ;;
+esac
+run="$(grep -vc -- --list "$CALLS")"
+status=0
+for name in $LISTED; do
+  if [[ "$run" == "$BAD_RUN" && "$name" == "$BAD_TEST" ]]; then
+    [[ "$BAD" == silent ]] || { echo "test macos::bus_tests::$name ... FAILED"; status=101; }
+  else
+    echo "test macos::bus_tests::$name ... ok"
+  fi
+done
+echo "test macos::bus_tests::live ... ignored, requires a server"
+exit "$status"
+"""
+        whole = f"another {state} {orphans}"
+        for label, listed, bad_run, bad, runs, passes in (
+            ("every run is whole", whole, 0, "", 20, True),
+            ("the last run fails", whole, 20, "failed", 20, False),
+            ("an earlier run fails", whole, 3, "failed", 3, False),
+            ("a run leaves a test out", whole, 7, "silent", 7, False),
+            ("an affected test is gone", f"another {state}", 0, "", 0, False),
+            ("nothing matches", "", 0, "", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                cargo, calls = Path(tmp) / "cargo", Path(tmp) / "calls"
+                cargo.write_text(fake)
+                cargo.chmod(0o755)
+                calls.write_text("")
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "RUNNER_TEMP": tmp, "CALLS": str(calls), "LISTED": listed,
+                       "BAD_RUN": str(bad_run), "BAD_TEST": orphans, "BAD": bad}
+                proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+                self.assertEqual("::error::" in proc.stdout, not passes, proc.stdout)
+                ran = [call for call in calls.read_text().splitlines() if "--list" not in call]
+                self.assertEqual(len(ran), runs)
+                for call in ran:
+                    self.assertTrue(call.startswith(
+                        "test --locked --package orbit-agent --bin orbit-agent macos::bus_tests:: -- "), call)
+                    # Every test at once, whatever the runner's number of cores.
+                    self.assertIn("--test-threads=3", call.split())
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["calls", "cargo"])
+
     def test_macos_agent_self_hosted_short_private_work_root(self):
         steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
         iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
@@ -3430,9 +3487,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("contracts", document["on"]["workflow_call"]["inputs"])
         api = {step.get("name"): step for step in jobs["api"]["steps"]}
         checker = api["Hub API contract, served document to generated client"]
-        # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
+        # Plain cargo (CI=true), from the repository root.
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
-        self.assertIn("contracts/check-hub-api.sh --no-negative", checker["run"])
+        self.assertIn("contracts/check-hub-api.sh --keep-routes", checker["run"])
         self.assertIn("pipefail", checker["run"])
         # contracts/ too: step 0 builds the exporter there with that workspace's pin.
         self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
@@ -4894,6 +4951,28 @@ class WorkflowTests(unittest.TestCase):
                     zf.writestr("Conn.app/Info.plist", plistlib.dumps(plist_obj))
                     zf.writestr("Conn.app/Conn", macho)
                     zf.writestr("Conn.app/PkgInfo", b"APPL????")
+                    # The app embeds WebRTC and no other framework.
+                    webrtc = "Conn.app/Frameworks/WebRTC.framework/"
+                    if mutate == "webrtc_file":
+                        zf.writestr(webrtc.rstrip("/"), make_ios_macho(filetype=6))
+                    elif mutate != "webrtc_missing":
+                        for folder in ("Conn.app/Frameworks/", webrtc):
+                            zf.writestr(folder, b"")
+                        zf.writestr(webrtc + "Info.plist", b"plist")
+                        zf.writestr(webrtc + "WebRTC", (
+                            make_ios_macho(filetype=6, platform=7) if mutate == "webrtc_sim"
+                            else make_ios_macho(filetype=6, magic=0xCAFEBABE) if mutate == "webrtc_fat"
+                            else make_ios_macho() if mutate == "webrtc_executable"
+                            else make_ios_macho(filetype=6)
+                        ))
+                    if mutate == "webrtc_stray_macho":
+                        zf.writestr(webrtc + "helper", make_ios_macho(filetype=6))
+                    if mutate == "webrtc_nested_framework":
+                        zf.writestr(webrtc + "Frameworks/Bad.framework/Bad", b"bad")
+                    if mutate == "webrtc_codesig":
+                        zf.writestr(webrtc + "_CodeSignature/CodeResources", b"sig")
+                    if mutate == "frameworks_dylib":
+                        zf.writestr("Conn.app/Frameworks/libbad.dylib", b"bad")
                     if mutate == "codesig":
                         zf.writestr("Conn.app/_CodeSignature/CodeResources", b"sig")
                     if mutate == "mobileprovision":
@@ -4939,6 +5018,15 @@ class WorkflowTests(unittest.TestCase):
             "nested_framework",
             "nested_appex",
             "stray_macho",
+            "webrtc_missing",
+            "webrtc_file",
+            "webrtc_sim",
+            "webrtc_fat",
+            "webrtc_executable",
+            "webrtc_stray_macho",
+            "webrtc_nested_framework",
+            "webrtc_codesig",
+            "frameworks_dylib",
         ):
             with self.subTest(ios_negative=bad):
                 proc, _ = run_ios(bad)

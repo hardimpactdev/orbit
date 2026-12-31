@@ -61,7 +61,7 @@ pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<Data<Statu
     Ok(Data::json(status))
 }
 
-async fn configured(host: &dyn Host) -> HostResult<bool> {
+pub(super) async fn configured(host: &dyn Host) -> HostResult<bool> {
     host.database()?
         .query("SELECT EXISTS (SELECT 1 FROM ai_router_setups WHERE id = 1)")
         .scalar::<i64>()

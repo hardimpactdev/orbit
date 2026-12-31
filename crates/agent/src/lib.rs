@@ -29,6 +29,9 @@ mod test_nats;
 /// The node's way to the Hub, and what the Hub gives notice of there.
 pub use orbit_ai_forwarder::{Notice, Uplink};
 
+/// What the node that runs Metrics answers the Dashboard.
+#[cfg(target_os = "linux")]
+pub mod dashboard;
 pub mod dependencies;
 pub mod hub_calls;
 #[cfg(unix)]
@@ -46,3 +49,6 @@ pub mod remote_control_terminal;
 pub mod scaleset_runner;
 pub mod stage;
 pub mod task_check;
+/// The Tasks report of the node that runs Metrics, and the facts it computes that from.
+#[cfg(unix)]
+pub mod task_insights;

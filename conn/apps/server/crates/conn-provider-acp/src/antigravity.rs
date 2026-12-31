@@ -967,33 +967,19 @@ fn appends_system_prompt(initialize: &Value) -> bool {
 }
 
 /// `antigravitySessionMeta` with the conversational session's append (the pull request
-/// linking text), and Conn's MCP servers loaded eagerly.
-fn session_meta(initialize: &Value, servers: &[conn_provider::McpServer]) -> Option<J> {
-    setup_meta(initialize, true, servers)
+/// linking text).
+fn session_meta(initialize: &Value) -> Option<J> {
+    setup_meta(initialize, true)
 }
 
-/// agy 1.5.26 loads the MCP servers a client passes lazily, behind its `call_mcp_tool`, unless
-/// the session names them in `_meta.antigravity.eagerMcpServers`. Earlier releases load them
-/// eagerly and ignore the key; it is sent from this release on (and to an unknown version).
-const EAGER_MCP_RELEASE: [u64; 3] = [1, 5, 26];
-
-/// `antigravitySessionMeta`. Conn's own deviation from upstream: `eagerMcpServers` names every
-/// server the session passes (they are all Conn's own), so its tools stay in the prompt
-/// rather than behind tool search, as they were before agy 1.5.26.
-pub(crate) fn setup_meta(
-    initialize: &Value,
-    conversational: bool,
-    servers: &[conn_provider::McpServer],
-) -> Option<J> {
+/// `antigravitySessionMeta`. It says nothing about the MCP servers: agy loads their tools on
+/// demand through its `call_mcp_tool`. Conn's whole catalog in the prompt exceeds agy's token
+/// budget, and agy then refuses the tools it drops.
+pub(crate) fn setup_meta(initialize: &Value, conversational: bool) -> Option<J> {
     let version = version_triple(initialize["agentInfo"]["version"].as_str());
     let writes_run_workflow = version.is_some_and(|v| ([1, 4, 2]..=[1, 4, 5]).contains(&v));
     let append = conversational && appends_system_prompt(initialize);
-    let eager: Vec<J> = if version.is_none_or(|v| v >= EAGER_MCP_RELEASE) {
-        servers.iter().map(|s| J::from(s.name.clone())).collect()
-    } else {
-        Vec::new()
-    };
-    if !writes_run_workflow && !append && eager.is_empty() {
+    if !writes_run_workflow && !append {
         return None;
     }
     let mut antigravity = obj();
@@ -1005,9 +991,6 @@ pub(crate) fn setup_meta(
             "systemPrompt",
             obj().with("append", crate::instructions::PULL_REQUEST_LINKING),
         );
-    }
-    if !eager.is_empty() {
-        antigravity = antigravity.with("eagerMcpServers", J::Arr(eager));
     }
     Some(obj().with("antigravity", antigravity))
 }
@@ -3013,69 +2996,43 @@ mod tests {
     fn session_meta_appends_linking_when_offered() {
         let offers = json!({"agentInfo": {"version": "1.5.4"},
             "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": true}}}}});
-        let meta = session_meta(&offers, &[])
+        let meta = session_meta(&offers)
             .map(|m| m.to_line())
             .unwrap_or_default();
         assert!(
             meta.starts_with(r#"{"antigravity":{"systemPrompt":{"append":"<pull_request_linking>"#)
         );
-        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.4"}}), &[]).is_none());
-        let old =
-            session_meta(&json!({"agentInfo": {"version": "1.4.3"}}), &[]).map(|m| m.to_line());
+        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.4"}})).is_none());
+        let old = session_meta(&json!({"agentInfo": {"version": "1.4.3"}})).map(|m| m.to_line());
         assert_eq!(
             old.as_deref(),
             Some(r#"{"antigravity":{"disabledTools":["run_workflow"]}}"#)
         );
     }
 
-    /// agy 1.5.26 loads client MCP servers lazily behind `call_mcp_tool`; the session names
-    /// Conn's own servers in `eagerMcpServers` so their tools stay in the prompt. Earlier
-    /// releases get upstream's meta unchanged.
+    /// No version is asked to load Conn's tools into the prompt, and a session that needs no
+    /// other metadata sends none.
     #[test]
-    fn session_meta_loads_conn_mcp_servers_eagerly_from_1_5_26() {
-        let conn = conn_provider::McpServer {
-            desktop: Default::default(),
-            device_tools: false,
-            name: "conn".into(),
-            url: "http://127.0.0.1:1/mcp".into(),
-            headers: Vec::new(),
-        };
-        let servers = std::slice::from_ref(&conn);
-        let meta = |version: Option<&str>| {
-            let mut init = json!({"agentCapabilities": {"_meta": {"antigravity": {
-                "systemPrompt": {"append": true}}}}});
+    fn session_meta_leaves_conn_tools_on_demand_in_every_version() {
+        for version in [Some("1.5.25"), Some("1.5.26"), Some("1.6.6"), None] {
+            let mut init = json!({});
             if let Some(version) = version {
                 init["agentInfo"] = json!({"version": version});
             }
-            session_meta(&init, servers)
-                .map(|m| serde_json::from_str::<Value>(&m.to_line()).unwrap())
-                .unwrap()
-        };
-        for version in [Some("1.5.26"), Some("1.6.0"), None] {
-            let meta = meta(version);
+            assert!(session_meta(&init).is_none(), "{version:?}");
+            assert!(setup_meta(&init, false).is_none(), "{version:?}");
+
+            init["agentCapabilities"] =
+                json!({"_meta": {"antigravity": {"systemPrompt": {"append": true}}}});
+            let meta: Value =
+                serde_json::from_str(&session_meta(&init).unwrap().to_line()).unwrap();
             assert_eq!(
-                meta["antigravity"]["eagerMcpServers"],
-                json!(["conn"]),
+                meta,
+                json!({"antigravity": {"systemPrompt": {
+                    "append": crate::instructions::PULL_REQUEST_LINKING}}}),
                 "{version:?}"
             );
-            assert!(meta["antigravity"]["systemPrompt"]["append"].is_string());
         }
-        for version in ["1.5.20", "1.5.25"] {
-            assert!(
-                meta(Some(version))["antigravity"]
-                    .get("eagerMcpServers")
-                    .is_none()
-            );
-        }
-        assert_eq!(
-            session_meta(&json!({"agentInfo": {"version": "1.5.26"}}), servers)
-                .map(|m| m.to_line())
-                .as_deref(),
-            Some(r#"{"antigravity":{"eagerMcpServers":["conn"]}}"#)
-        );
-        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.26"}}), &[]).is_none());
-        // The text helper passes no servers, so its meta is unchanged.
-        assert!(setup_meta(&json!({"agentInfo": {"version": "1.5.26"}}), false, &[]).is_none());
     }
 
     /// Upstream #47994 and #48019: the global `mcp_config.json` is linked into the private profile

@@ -181,21 +181,21 @@ class CiResilienceTests(unittest.TestCase):
                 self.assertEqual(self.image_cargo(folder, "sh", "-c", planner).returncode, 0)
                 self.assertEqual(Path(folder, "log").read_text().splitlines(), [attempts[-1]])
 
-    def lanes(self, script, parallel):
+    def lanes(self, script):
         with tempfile.TemporaryDirectory() as folder:
             return subprocess.run(
-                ["bash", "-c", "set -euo pipefail\n. contracts/check-hub-lib.sh\nwork=$1\ntrap stop_lanes EXIT\n"
-                 + script.replace("RUN", f'run_lanes {parallel} "$work"'), "lanes", folder],
-                cwd=ROOT, capture_output=True, text=True, timeout=30)
+                ["bash", "-c", "set -euo pipefail\n. contracts/check-hub-lib.sh\nwork=$1\ntrap stop_lane EXIT\n"
+                 + script.replace("RUN", 'run_lanes "$work"'), "lanes", folder],
+                cwd=ROOT, env={**os.environ, "CI": "true"}, capture_output=True, text=True, timeout=30)
 
-    def test_hub_api_lanes_overlap_and_print_in_order(self):
-        # Each lane waits for the other's file, so they pass only side by side.
+    def test_hub_api_lanes_run_one_at_a_time_in_order(self):
+        # Each lane refuses to start while another runs, in CI too.
         script = """
-        meet() { touch "$work/$1"; for _ in $(seq 100); do [ ! -e "$work/$2" ] || return 0; sleep 0.05; done; return 1; }
-        one() { meet a b; sleep 0.2; echo first; }
-        two() { meet b a; echo second; }
+        alone() { mkdir "$work/busy"; sleep 0.2; rmdir "$work/busy"; }
+        one() { alone; echo first; }
+        two() { alone; echo second; }
         RUN one two; echo after"""
-        done = self.lanes(script, 1)
+        done = self.lanes(script)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertLess(done.stdout.index("first"), done.stdout.index("second"))
         self.assertIn("after", done.stdout)
@@ -207,23 +207,20 @@ class CiResilienceTests(unittest.TestCase):
         bad() { echo bad says why; false; echo never; }
         worse() { fail "worse refused"; }
         RUN bad good worse; echo after"""
-        for parallel in (0, 1):
-            with self.subTest(parallel=parallel):
-                done = self.lanes(script, parallel)
-                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-                for line in ("bad says why", "good ran", "worse refused", "== FAILED bad (exit 1)", "== FAILED worse (exit 1)"):
-                    self.assertIn(line, done.stdout)
-                self.assertNotIn("never", done.stdout)
-                self.assertNotIn("after", done.stdout)
-                self.assertIn("failed: bad worse", done.stderr)
+        done = self.lanes(script)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        for line in ("bad says why", "good ran", "worse refused", "== FAILED bad (exit 1)", "== FAILED worse (exit 1)"):
+            self.assertIn(line, done.stdout)
+        self.assertNotIn("never", done.stdout)
+        self.assertNotIn("after", done.stdout)
+        self.assertIn("failed: bad worse", done.stderr)
 
-    def test_an_interrupted_script_stops_its_lanes(self):
+    def test_an_interrupted_script_stops_its_lane(self):
         script = """
-        long() { sleep 300 & echo $! > "$work/child"; wait; }
-        stop() { while [ ! -s "$work/child" ]; do sleep 0.05; done; kill -TERM $$; }
+        long() { sleep 300 & echo $! > "$work/child"; kill -TERM $$; wait; }
         trap 'cat "$work/child" >&2; exit 143' TERM
-        RUN long stop"""
-        done = self.lanes(script, 1)
+        RUN long"""
+        done = self.lanes(script)
         self.assertEqual(done.returncode, 143, done.stdout + done.stderr)
         child = Path("/proc") / done.stderr.split()[0] / "stat"
         for _ in range(100):
@@ -242,7 +239,7 @@ class CiResilienceTests(unittest.TestCase):
     def test_hub_api_lanes_build_in_folders_of_their_own(self):
         script = (ROOT / "contracts/check-hub-api.sh").read_text()
         bodies = dict(re.findall(r"^(lane_\w+)\(\) \{\n(.*?)^\}", script, re.M | re.S))
-        run = re.search(r'^run_lanes "\$parallel" "\$work" (.*)$', script, re.M)[1].split()
+        run = re.search(r'^run_lanes "\$work" (.*)$', script, re.M)[1].split()
         self.assertEqual(sorted(run), sorted(bodies))
         targets = {name: tuple(sorted(set(re.findall(r'"\$(\w*target)"', body)))) for name, body in bodies.items()}
         self.assertEqual(targets, {

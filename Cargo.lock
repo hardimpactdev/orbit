@@ -3776,6 +3776,7 @@ name = "orbit-ext-analytics"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "futures",
  "laravel-rust",
  "orbit-extension",
@@ -3783,6 +3784,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -3842,6 +3844,7 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-agent",
  "orbit-extension",
  "orbit-http",
  "regex",
@@ -3885,6 +3888,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "laravel-rust-core",
+ "orbit-agent",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",
@@ -3901,6 +3905,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]

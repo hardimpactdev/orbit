@@ -6686,6 +6686,9 @@ mod interactive;
 #[path = "tasks_step_tests.rs"]
 mod step;
 
+#[path = "tasks_owner_delivery_tests.rs"]
+mod owner_delivery;
+
 #[path = "tasks_request_changes_tests.rs"]
 mod tasks_request_changes_tests;
 

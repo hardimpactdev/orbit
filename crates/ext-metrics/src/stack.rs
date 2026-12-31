@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use laravel::db::Connection;
 use orbit_extension::{
     Host, HostResult, OperationFacts, OperationStatus, Refusal, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget,
+    RoutePublication, RouteTarget, task_insights::FactsCall,
 };
 
 use crate::{
@@ -190,7 +190,18 @@ pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> 
             settled(host, host.process_destroy(process.id).await?).await?;
         }
     }
-    store::remove_stack(db).await
+    store::remove_stack(db).await?;
+    // Tasks finds the node no more, so nothing sends the facts again. A node that is away keeps a copy that nobody asks for.
+    if let Err(error) = host
+        .metrics_task_facts(&placement.node_id, &FactsCall::Forget)
+        .await
+    {
+        tracing::warn!(
+            code = error.code,
+            "the node that ran Metrics may still have its copy of the task facts"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn settled(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {

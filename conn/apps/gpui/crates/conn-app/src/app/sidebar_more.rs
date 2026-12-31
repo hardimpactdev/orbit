@@ -20,7 +20,7 @@ use conn_state::thread_search::{
 use conn_state::{
     MoreState, PageStatus, SETTLED_SHELF_ROW, SettledTail, SidebarPrefs, ThreadShell,
 };
-use gpui_kit::{Context, Pixels, Point, px};
+use gpui_kit::{Bounds, Context, Pixels, Point, px};
 
 use super::{ConnMacApp, ThreadUndoKind};
 use crate::sidebar::thread_list::{Excerpt, older_project_scope, settled_shelf, sidebar_lists};
@@ -52,6 +52,7 @@ pub(crate) struct Drag {
     pub(crate) from: Section,
     /// Where the row would land now; none while it is over nothing it may drop on.
     pub(crate) target: Option<DropTarget>,
+    owners: HashMap<String, String>,
     items: Vec<ListItem>,
     extents: Vec<Extent>,
     boundary: Option<Extent>,
@@ -71,7 +72,13 @@ pub(crate) struct Drag {
     pinned_keys: HashMap<String, Option<String>>,
     active_keys: HashMap<String, Option<String>>,
     pub(crate) pinned: Vec<String>,
+    /// The unpinned rows the held one may move among: Tasks when it owns an Orbit task, else
+    /// Active. A drag never moves a row from one to the other.
     pub(crate) active: Vec<String>,
+    /// The rows of the other one, which stay as they are.
+    pub(crate) resting: Vec<String>,
+    /// The held thread owns an Orbit task.
+    pub(crate) owns_tasks: bool,
     pub(crate) settled: Vec<String>,
 }
 
@@ -654,11 +661,7 @@ impl ConnMacApp {
     }
 
     fn row_extent(&self, key: &str) -> Option<Extent> {
-        let bounds = self.sidebar_tree.bounds_of(key)?;
-        Some(Extent {
-            top: f32::from(bounds.top()),
-            bottom: f32::from(bounds.bottom()),
-        })
+        self.sidebar_tree.bounds_of(key).map(extent_of)
     }
 
     fn start_drag(&mut self, press: &Press, cx: &mut Context<'_, Self>) {
@@ -670,28 +673,48 @@ impl ConnMacApp {
             &[],
             None,
         );
-        let pinned: Vec<String> = lists.pinned.iter().map(|t| t.id.clone()).collect();
-        let active: Vec<String> = lists.active.iter().map(|t| t.id.clone()).collect();
-        let settled = self.settled_shelf_rows();
-        let items = sidebar_drag::list_items(&pinned, &active, &settled);
         let Some(held) = self.shell.find_thread(&press.id) else {
             return;
         };
+        let ids = |threads: &[&ThreadShell]| -> Vec<String> {
+            threads.iter().map(|t| t.id.clone()).collect()
+        };
+        let pinned = ids(&lists.pinned);
+        let tasks = ids(&lists.tasks);
+        let others = ids(&lists.active);
+        // The first row under the pinned ones, whichever group it is in.
+        let first_unpinned = tasks.first().or(others.first()).cloned();
+        let owns_tasks = conn_state::has_orbit_tasks(held);
+        let (active, resting) = if owns_tasks {
+            (tasks, others)
+        } else {
+            (others, tasks)
+        };
+        let settled = self.settled_shelf_rows();
+        let items = sidebar_drag::list_items(&pinned, &active, &settled);
+        let owners = self
+            .shell
+            .every_thread()
+            .filter_map(|t| Some((t.id.clone(), self.thread_env(&t.id)?.to_owned())))
+            .collect();
         let from = sidebar_drag::thread_section(held);
         let rows: HashMap<String, Extent> = pinned
             .iter()
             .chain(&active)
+            .chain(&resting)
             .chain(&settled)
             .filter_map(|id| Some((id.clone(), self.row_extent(id)?)))
             .collect();
         let Some(held_extent) = rows.get(&press.id).copied() else {
             return;
         };
-        let first_top = pinned
-            .first()
-            .or(active.first())
-            .and_then(|id| rows.get(id))
-            .map_or(held_extent.top, |extent| extent.top);
+        let extent_at = |id: Option<&String>| id.and_then(|id| rows.get(id)).copied();
+        let first_top = sidebar_drag::list_top(
+            extent_at(pinned.first()),
+            self.sidebar_tree.tasks_heading().get().map(extent_of),
+            extent_at(first_unpinned.as_ref()),
+        )
+        .unwrap_or(held_extent.top);
         let settled_header = self.row_extent(SETTLED_SHELF_ROW);
         let extents = sidebar_drag::item_extents(&items, &rows, first_top, settled_header);
         let divider = items
@@ -716,6 +739,7 @@ impl ConnMacApp {
         let activation_y = f32::from(press.origin.y);
         self.sidebar.drag = Some(Drag {
             id: press.id.clone(),
+            owners,
             from,
             target: None,
             boundary: divider.map(sidebar_drag::boundary_label_extent),
@@ -737,6 +761,8 @@ impl ConnMacApp {
             active_keys,
             pinned,
             active,
+            resting,
+            owns_tasks,
             settled,
             items,
             extents,
@@ -837,6 +863,12 @@ impl ConnMacApp {
         {
             self.sidebar.last_drop = Some(plan.clone());
         }
+        if !plan.owners_match(&drag.id, &drag.owners, |id| {
+            self.shell.find_thread(id)?;
+            self.thread_env(id).filter(|_| self.thread_connected(id))
+        }) {
+            return;
+        }
         let Some(held) = self.shell.find_thread(&drag.id).cloned() else {
             return;
         };
@@ -880,26 +912,22 @@ impl ConnMacApp {
             });
         })
         .detach();
-        self.run_drop_plan(&drag.id, drag.from, plan, cx);
+        self.run_drop_plan(&drag.id, &drag.owners, plan, cx);
     }
 
+    /// Sends the commands of `plan` in order, each to the environment its thread lives on: one
+    /// drop may order rows of several. It sends none when one of them has no connection.
     fn run_drop_plan(
         &mut self,
         id: &str,
-        from: Section,
+        owners: &HashMap<String, String>,
         plan: DropPlan,
         cx: &mut Context<'_, Self>,
     ) {
         use crate::commands;
-        let Some(connection) = self.connection.clone() else {
-            self.sidebar.pending_drop = None;
-            return;
-        };
-        let mut steps: Vec<(
-            &'static str,
-            Result<conn_contract::OrchestrationV2Command, serde_json::Error>,
-        )> = Vec::new();
+        let mut steps: Vec<(_, &str, _)> = Vec::new();
         let mut unpin_undo = None;
+        let mut superseded: &[ThreadUndoKind] = &[];
         match &plan {
             DropPlan::None => {
                 self.sidebar.pending_drop = None;
@@ -920,6 +948,7 @@ impl ConnMacApp {
                 for a in assignments {
                     steps.push((
                         "reorder pinned",
+                        &a.id,
                         commands::reorder_pinned_thread(&a.id, &a.order_key),
                     ));
                 }
@@ -927,11 +956,12 @@ impl ConnMacApp {
             DropPlan::Pin {
                 order_key, extra, ..
             } => {
-                self.forget_thread_undo(id, &[ThreadUndoKind::Pin, ThreadUndoKind::Settle]);
-                steps.push(("pin", commands::pin_thread_at(id, order_key.as_deref())));
+                superseded = &[ThreadUndoKind::Pin, ThreadUndoKind::Settle];
+                steps.push(("pin", id, commands::pin_thread_at(id, order_key.as_deref())));
                 for a in extra {
                     steps.push((
                         "reorder pinned",
+                        &a.id,
                         commands::reorder_pinned_thread(&a.id, &a.order_key),
                     ));
                 }
@@ -946,36 +976,50 @@ impl ConnMacApp {
                     unpin_undo = Some(conn_state::plan_unpin_undo(
                         self.shell.find_thread(id).map(super::settle_facts),
                     ));
-                    steps.push(("unpin", commands::pin_thread(id, false)));
+                    steps.push(("unpin", id, commands::pin_thread(id, false)));
                 }
                 if *unsettle {
-                    self.forget_thread_undo(id, &[ThreadUndoKind::Settle]);
-                    steps.push(("un-settle", commands::settle_thread(id, false)));
+                    superseded = &[ThreadUndoKind::Settle];
+                    steps.push(("un-settle", id, commands::settle_thread(id, false)));
                 }
                 for a in assignments {
                     steps.push((
                         "reorder active",
+                        &a.id,
                         commands::reorder_active_thread(&a.id, &a.order_key),
                     ));
                 }
             }
         }
-        let _ = from;
-        if steps.is_empty() {
+        let mut routed = Vec::with_capacity(steps.len());
+        for (what, thread, command) in steps {
+            let step = command.map_err(|err| err.to_string()).and_then(|command| {
+                let connection = owners
+                    .get(thread)
+                    .and_then(|env| self.connection_for_env(env))
+                    .ok_or("its environment has no connection")?;
+                Ok((what, connection, command))
+            });
+            match step {
+                Ok(step) => routed.push(step),
+                Err(err) => {
+                    eprintln!("sidebar drop: {what} failed: {err}");
+                    self.sidebar.pending_drop = None;
+                    return;
+                }
+            }
+        }
+        if routed.is_empty() {
             self.sidebar.pending_drop = None;
             return;
         }
+        if !superseded.is_empty() {
+            self.forget_thread_undo(id, superseded);
+        }
         let thread_id = id.to_owned();
         cx.spawn(async move |this, cx| {
-            for (what, command) in steps {
-                let outcome = match command {
-                    Ok(command) => connection
-                        .dispatch_command(command)
-                        .await
-                        .map_err(|err| err.to_string()),
-                    Err(err) => Err(err.to_string()),
-                };
-                if let Err(err) = outcome {
+            for (what, connection, command) in routed {
+                if let Err(err) = connection.dispatch_command(command).await {
                     eprintln!("sidebar drop: {what} failed: {err}");
                     let _ = this.update(cx, |app, cx| {
                         app.sidebar.pending_drop = None;
@@ -1012,12 +1056,13 @@ impl ConnMacApp {
             .chain(&self.shell.archived_threads)
             .cloned()
             .collect();
-        if sidebar_drag::drop_released(
-            &pending.drop,
-            &all,
-            &ids(&lists.pinned),
-            &ids(&lists.active),
-        ) {
+        // The rows the drop put in order: the thread's own group.
+        let active = if conn_state::has_orbit_tasks(&pending.thread) {
+            &lists.tasks
+        } else {
+            &lists.active
+        };
+        if sidebar_drag::drop_released(&pending.drop, &all, &ids(&lists.pinned), &ids(active)) {
             self.sidebar.pending_drop = None;
         }
     }
@@ -1124,6 +1169,13 @@ impl ConnMacApp {
         if self.pointer_captured() {
             self.sidebar_pointer_released(true, cx);
         }
+    }
+}
+
+fn extent_of(bounds: Bounds<Pixels>) -> Extent {
+    Extent {
+        top: f32::from(bounds.top()),
+        bottom: f32::from(bounds.bottom()),
     }
 }
 

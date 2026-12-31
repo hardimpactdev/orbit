@@ -18,7 +18,7 @@ sequenceDiagram
   end
   Note over G: Filter FrankenPHP targets to awake routed Instances with effective metrics enabled<br/>Unset defaults to true for production and false for development
   G-->>P: Target groups with job, node and metrics path labels
-  %%> The Hub itself is a target of the jobs `task-insights` and `event-counters`
+  %%> The Hub itself is a target of the jobs `task-insights` and `event-counters`. The Metrics node computes the first one, and is no target for it, so no series comes twice. See `metrics/task-insights`
   opt Linux host exporter and configured Caddy metrics listener
     opt Active edge cache Routes
       A->>A: Count Varnish outcomes by site and bounded page key, omit purges

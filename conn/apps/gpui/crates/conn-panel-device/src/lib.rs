@@ -314,7 +314,10 @@ impl DevicePanel {
             self.tools_open = false;
             self.launch_error = None;
             self.hub.menu = None;
+            self.hub.connects = false;
         }
+        // Coming into view is no request of the user.
+        self.hub.connects &= visible;
         self.vm_set_view(view.owner, view.shown, cx);
         if appears {
             // The app's last read can be old: an update may have failed while nobody looked.
@@ -360,7 +363,9 @@ impl DevicePanel {
 
     fn desired_event_log_target(&self) -> Option<DeviceKey> {
         self.desired_stream_target().filter(|key| {
-            self.tools_open
+            // It follows a stream that runs, and starts none of its own after a refusal.
+            (!self.hub.fleet.refused || self.stream_session.is_some())
+                && self.tools_open
                 && self.tools_inputs.event_log_open
                 && key.platform == DevicePlatform::Ios
         })
@@ -430,8 +435,11 @@ impl DevicePanel {
         .detach();
     }
 
+    /// Runs the stream of the device the shown thread has open, and no other. After the Hub refused this device a new one
+    /// starts only when the user asked for it ([`FleetState::connects`](fleet::FleetState::connects)).
     fn sync_stream_session(&mut self, cx: &mut Context<'_, Self>) {
         let desired = self.desired_stream_target();
+        let asked = desired.is_some() && std::mem::take(&mut self.hub.connects);
         if self.stream_session.as_ref().map(|s| &s.key) == desired.as_ref() {
             return;
         }
@@ -440,6 +448,10 @@ impl DevicePanel {
         let Some(target) = desired else {
             return;
         };
+        if self.hub.fleet.refused && !asked {
+            self.stream_status = StreamStatus::Error(fleet::REFUSED_STREAM.to_owned());
+            return;
+        }
         let Some(source) = self.source(&target.node) else {
             self.stream_status = StreamStatus::Error("Not connected to the Hub.".to_owned());
             return;

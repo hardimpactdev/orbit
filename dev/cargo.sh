@@ -8,8 +8,15 @@
 #   dev/cargo.sh run --locked -p orbit-hub-openapi -- --check
 #   set -o pipefail; dev/cargo.sh test --locked -p orbit-agent <filter> 2>&1 | tee build.log
 #
+# Shared name filters across libraries and binary-only crates such as orbit-hub need --lib --bins.
+#   dev/cargo.sh test --locked -p orbit-hub -p orbit-hub-core --lib --bins -- dashboard insights
+# For different filters per package, Linux task instances include cargo-nextest.
+#   dev/cargo.sh nextest run --locked --test-threads 4 -p orbit-hub -p orbit-ext-tasks -E '(package(orbit-hub) & test(insights)) | (package(orbit-ext-tasks) & test(deploy_tests))'
+# Confirm each intended filter matched at least one test. Reuse the existing CARGO_TARGET_DIR
+# to avoid a cold build, and run only one Cargo build at a time in this checkout.
+#
 # At most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo runs at once per host, shared with dev/fanout
-# (dev/fanout/fanout-slots.sh). Each run gets cores / MIG_CARGO_SLOTS jobs (CARGO_BUILD_JOBS), so builds stay parallel
+# (dev/fanout/fanout-slots.sh). Each run uses CARGO_BUILD_JOBS (default cores / MIG_CARGO_SLOTS), so builds stay parallel
 # without overloading the host. Every agent on Beast and Shark runs compiling cargo commands through this script.
 #
 # Disk & build speed hygiene:

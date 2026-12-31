@@ -920,8 +920,11 @@ async fn wake_and_resume(
         })
     };
     let lock = host.lock(SLUG, &task.to_string()).await?;
-    if woken.is_ok() {
-        workflow::gate::touch(task).await?;
+    match &woken {
+        // The task instance woke only to be read and removed.
+        Ok(()) if teardown => workflow::gate::touch(task).await?,
+        Ok(()) => workflow::gate::woken(task).await?,
+        Err(_) => {}
     }
     if let Err(error) = &woken
         && error.code == INSTANCE_VM_LIMIT_REACHED

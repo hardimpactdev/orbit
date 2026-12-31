@@ -1,7 +1,7 @@
 //! Pure Orbit Nodes, Instances, linked environments, and profile sync status DTOs
 //! displayed inside Settings → Connections.
 
-use conn_desktop::orbit::{OrbitFleet, OrbitProfile, OrbitSyncPrefs};
+use conn_desktop::orbit::{OrbitFleet, OrbitProfile, OrbitSyncPrefs, TasksErrorReason};
 
 /// High-level Orbit Hub sync status shown in Settings → Connections.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum OrbitSyncStatus {
         wireguard_ip: String,
     },
     Offline(String),
+    /// The Hub refused this device. Conn asks nothing more until the user has it try again.
+    Refused(TasksErrorReason),
 }
 
 /// Snapshot of Orbit Nodes, Instances, and profile sync state displayed inside Settings → Connections.

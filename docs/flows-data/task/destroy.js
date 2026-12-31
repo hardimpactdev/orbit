@@ -24,6 +24,8 @@
       "    %%> What it does:",
       "    %%> - for a task that a Project schedule created, the same transaction ends its run (see `project-schedule/run`)",
       "    G-)C: task.deleted after commit",
+      "    %%> What it does:",
+      "    %%> - the deletion's transaction also tells the thread that owned the task (`owner_unbound`, see `task/owner-delivery`)",
       "    G->>D: Recheck dependants and flag blocker_ended even if the ID is reused",
       "    G-->>C: 200 deleted task",
       "  else reserved todo task",

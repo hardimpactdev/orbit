@@ -225,8 +225,8 @@ takes precedence over an outstanding `account/rateLimits/read` response.
 Ignored: `thread/started`, `thread/status/changed`,
 `remoteControl/status/changed`, `configWarning`, `warning`, `deprecationNotice`,
 `item/reasoning/summaryPartAdded`, the fuzzy-search and fs families, and the realtime family
-but for the four notifications under [Voice calls](#voice-calls-conn-only)
-(`thread/realtime/*` transcripts, audio and items are dropped before the session).
+but for the notifications under [Voice calls](#voice-calls-conn-only)
+(the other `thread/realtime/*` transcripts, audio and items are dropped before the session).
 
 ## Subagents
 
@@ -264,8 +264,11 @@ the prompt on stdin and writes the last message, a JSON object, to `--output-las
 holds the WebRTC media; Conn passes the SDP on and holds the call.
 
 - **Start:** `thread/realtime/start` `{"threadId", "version": "v3", "outputModality": "audio",
-  "transport": {"type": "webrtc", "sdp": <offer>}}` on the loaded native thread, when no turn,
+  "transport": {"type": "webrtc", "sdp": <offer>}, "initialItems": [{"role", "text"}]}` on the loaded native thread, when no turn,
   active goal or other call runs there. The answer is `{}` at once.
+- **Seeds:** `initialItems` holds earlier messages, oldest first, and is left out when there are none.
+  Codex refuses more than 128 items, or more than 8,192 estimated tokens in total: the UTF-8 bytes
+  of each item over four, rounded up.
 - **Answer:** `thread/realtime/sdp` `{"threadId", "sdp"}`, before or after that reply. None within
   30 s ends the call.
 - **Error:** `thread/realtime/error` `{"threadId", "message"}`. Nothing closes until a stop, so
@@ -273,13 +276,52 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
 - **Stop:** `thread/realtime/stop` `{"threadId"}`. Each stop gets one `thread/realtime/closed`
   `{"threadId", "reason": "requested"}`, also when no call runs. These frames name no call, so
   Conn sends one stop per call. From then on the thread owes one `closed`: until it comes, or
-  `thread/closed`, every realtime frame on the thread is dropped and the next call, on any
-  session, waits before its offer. The owner is free after 5 s all the same. A stop that fails
+  `thread/closed`, every realtime frame on the thread but finished speech is dropped and the next
+  call, on any session, waits before its offer. The owner is free after 5 s all the same. A `turn/start` and
+  the session's close wait for the `closed` 15 s longer, as Codex completes and saves the last words
+  before it; the thread keeps its route and process until then. A stop that fails
   (`-32603 "failed to stop realtime conversation: …"`) leaves the call running, so Conn sends it
   again until Codex takes it, `thread not found`, or the process ends. Offers and stops go only
   to the process that has the thread loaded, and an offer that still waits for room in its input
   is taken back when the owner gives up.
 - **Closed:** any other reason is Codex ending the call.
+- **Speech:** `thread/realtime/item/completed` `{"threadId", "item": {"id", "realtimeSessionId",
+  "observedAtMs"?, "type": "transcriptSegment", "role": "user" | "assistant", "text"}}`
+  (`src/mapper/speech.rs`). A segment completes when the speaker is done or the call ends, so the
+  last ones come between the stop and its `closed`. Thread, session and item id name it together.
+  `item/started`, `item/transcript/delta`, `transcript/delta` and `transcript/done` repeat its text
+  and are dropped.
+- **Carryover:** at the end Codex saves what no turn has seen yet as input of the thread
+  (`sessionInputSaved`, reason `sessionEnd`), wrapped in `<realtime_delegation>` with instructions.
+  The next `turn/start` sends it to the model. Checked offline with CLI 0.180.0: this needs no
+  request, starts no turn and makes no model call. Conn drops the item where Codex reports it, and
+  does not set `flushTranscriptTailOnSessionEnd`, which routes the tail through Codex.
+- **Handoffs** (`src/mapper/voice.rs`): the voice model hands a request over, and Codex acts on it by
+  itself, as `clientManagedHandoffs` is left out. Checked offline with CLI 0.180.0 against a local
+  realtime and model endpoint:
+  - `thread/realtime/itemAdded` with a `handoff_request` comes first. Then `turn/started` names a turn
+    that no `turn/start` asked for, and the turn's first item is a `userMessage` with the words in
+    `<realtime_delegation>`. A request during that turn joins it: another such `userMessage`, no new turn.
+  - The turn goes on after `thread/realtime/closed`. A request that Codex has not accepted by the stop
+    starts no turn.
+  - A `turn/start` sent while the turn runs adds its text to it and answers with that turn's id.
+  - The turn runs with the thread's settings: those of the last `turn/start`, or what
+    `thread/settings/update` `{"threadId", "cwd", "model", "effort"?, "approvalPolicy",
+    "approvalsReviewer", "sandboxPolicy", "collaborationMode"}` set since. Its `{}` proves nothing: Codex
+    gives it for a folder that does not exist too. A load without permissions brings the last turn's back.
+    So a load for a call takes them along, the update follows, and `thread/resume` `{"threadId",
+    "excludeTurns": true}` on the loaded thread answers with the `approvalPolicy`, `approvalsReviewer` and
+    `sandbox` in force, which must be the wanted ones before the offer goes out.
+  - `turnInputAccepted` `{"turnId", "mode": "start" | "steer", "handoffId", "sourceEventIds",
+    "inputItemId", "input"}` says which turn took which segments: `sourceEventIds` are the item ids of
+    their `transcriptSegment`s. 0.180.0 lists it in `thread/realtime/list` and was not seen to notify
+    it, so a turn is known as a voice turn without it.
+  - The JSON schema names these fields in snake case. The wire and the TypeScript types use camel case.
+
+  Conn parks the turn, holds its frames in order, asks the engine for a run and hands both over to it.
+  While a `turn/start` of Conn's is under way it waits for the answer first: the same id makes the turn
+  the text's. A `handoff_request` alone proves nothing, and is void once the call is closed. It never answers a handoff with `turn/start`, and does not retry such a turn when Codex
+  is overloaded.
 
 ## Exit and errors
 

@@ -4251,7 +4251,7 @@ fn pick_goal_from_slash_menu(
     }
 }
 
-/// `/goal` is offered for Claude and Codex threads, and picking it fills `/goal ` like the
+/// `/goal` is offered for Claude, Codex and Antigravity threads, and picking it fills `/goal ` like the
 /// other `/` entries.
 #[gpui_kit::test]
 fn picking_goal_in_the_slash_menu_fills_the_draft_for_claude(cx: &mut TestAppContext) {
@@ -4265,13 +4265,14 @@ fn picking_goal_in_the_slash_menu_fills_the_draft_for_codex(cx: &mut TestAppCont
     assert_eq!(draft, "/goal ");
 }
 
-/// Grok and Antigravity have no native goals: the menu has no `/goal`, so Enter picks nothing.
 #[gpui_kit::test]
-fn the_slash_menu_has_no_goal_for_antigravity(cx: &mut TestAppContext) {
-    let draft = pick_goal_from_slash_menu("antigravity", None)(cx);
-    assert_eq!(draft, "/goal", "nothing was picked");
+fn picking_goal_in_the_slash_menu_fills_the_draft_for_antigravity(cx: &mut TestAppContext) {
+    // The fixture's Antigravity is switched off, so its driver comes with the selection.
+    let draft = pick_goal_from_slash_menu("antigravity", Some("antigravity"))(cx);
+    assert_eq!(draft, "/goal ");
 }
 
+/// Grok has no native goals: the menu has no `/goal`, so Enter picks nothing.
 #[gpui_kit::test]
 fn the_slash_menu_has_no_goal_for_grok(cx: &mut TestAppContext) {
     let draft = pick_goal_from_slash_menu("grok", Some("grok"))(cx);

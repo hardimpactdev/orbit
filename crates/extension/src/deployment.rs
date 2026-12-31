@@ -57,6 +57,34 @@ pub struct DeploymentSettled {
     pub settled_at: DateTime<Utc>,
 }
 
+/// A deploy of a production Instance that succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the Hub fills in every field from the deployment record"
+)]
+pub struct ProductionRelease {
+    /// `deployment:<id>`, as [`DeploymentSettled::release_id`] names it.
+    pub release_id: String,
+    /// The commit it deployed, when known.
+    pub commit: Option<String>,
+    /// When the deploy finished, as its record says.
+    pub finished_at: DateTime<Utc>,
+}
+
+/// The production releases of a Project that the deployment history still has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the Hub fills in every field from the deployment history"
+)]
+pub struct ProductionReleases {
+    /// The first one that finished comes first.
+    pub found: Vec<ProductionRelease>,
+    /// A production Instance keeps only its newest deployments: earlier ones than this can be gone. `None` when none is.
+    pub complete_since: Option<DateTime<Utc>>,
+}
+
 /// Whether the fleet runs what a merged commit on the Hub's release repository needs besides the Hub itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

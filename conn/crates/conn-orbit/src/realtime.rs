@@ -181,6 +181,8 @@ pub struct TasksFollower {
     profile_id: watch::Sender<Option<i64>>,
     /// Counts the calls of [`Self::retry_after_access_refresh`].
     access: watch::Sender<u64>,
+    /// Counts how often the Hub admitted this device.
+    admitted: watch::Receiver<u64>,
     task: JoinHandle<()>,
 }
 
@@ -222,6 +224,12 @@ impl TasksFollower {
         self.profile_channel.borrow().clone()
     }
 
+    /// Changes each time the Hub admits this device: it answered all that the follower asked, and refused nothing. That
+    /// alone ends a refusal. The follower may still have nothing to follow with, and no connection.
+    pub fn admitted(&self) -> watch::Receiver<u64> {
+        self.admitted.clone()
+    }
+
     /// Asks the Hub again after it refused this device. Call it once the device's access was
     /// refreshed: until then the follower sends nothing and does not poll. Without a refusal it
     /// does nothing.
@@ -258,6 +266,22 @@ pub fn follow_orbit_tasks_with_refusal(
     follow(runtime, client, Box::new(on_refused), Timing::default())
 }
 
+/// [`follow_orbit_tasks_with_refusal`] that waits for each answer of the Hub, however long it takes. The
+/// follower's limit counts real time, so a test that holds an answer back would otherwise see the Hub asked
+/// again once the computer is busy enough.
+#[cfg(any(test, feature = "testkit"))]
+pub fn follow_orbit_tasks_patiently(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    on_refused: impl Fn(TasksErrorReason) + Send + Sync + 'static,
+) -> TasksFollower {
+    let timing = Timing {
+        handshake: Duration::from_secs(60 * 60),
+        ..Timing::default()
+    };
+    follow(runtime, client, Box::new(on_refused), timing)
+}
+
 type OnRefused = Box<dyn Fn(TasksErrorReason) + Send + Sync>;
 
 fn follow(
@@ -271,6 +295,7 @@ fn follow(
     let (profile_channel, _) = watch::channel(None);
     let (profile_id, profile) = watch::channel(None);
     let (access, access_rx) = watch::channel(0);
+    let (admits, admitted) = watch::channel(0);
     let outlet_events = events.clone();
     let task = runtime.spawn(async move {
         let follower = Follower {
@@ -279,6 +304,7 @@ fn follow(
             outlet: Outlet::new(client, outlet_events, timing.poll),
             profile,
             access: access_rx,
+            admits,
             on_refused,
             timing,
         };
@@ -290,6 +316,7 @@ fn follow(
         profile_channel,
         profile_id,
         access,
+        admitted,
         task,
     }
 }
@@ -367,6 +394,8 @@ enum GrantError {
     CursorUnavailable,
     /// It refuses this device until its access is refreshed.
     Refused(TasksErrorReason),
+    /// It admits this device, and what it offers cannot be used.
+    NothingUsable,
     Unavailable,
 }
 
@@ -409,16 +438,16 @@ enum Route {
 async fn discover(transport: &dyn HubTransport) -> Result<Route, GrantError> {
     let config = get_config(transport).await?;
     if config.get("auth_endpoint").and_then(Value::as_str) != Some("/api/v1/realtime/auth") {
-        return Err(GrantError::Unavailable);
+        return Err(GrantError::NothingUsable);
     }
     match config.get("bus") {
         None | Some(Value::Null) => match nats_endpoint(&config) {
             Ok(Some(_)) => Ok(Route::Nats(config)),
-            _ => Err(GrantError::Unavailable),
+            _ => Err(GrantError::NothingUsable),
         },
         Some(offered) => bus::Offer::read(offered).map(Route::Bus).map_err(|why| {
             log::warn!("The Orbit Hub offers a message bus this client cannot use: {why}");
-            GrantError::Unavailable
+            GrantError::NothingUsable
         }),
     }
 }
@@ -478,7 +507,7 @@ async fn open(
     config: &Map<String, Value>,
     cursor: &mut Cursor,
 ) -> Result<Live, GrantError> {
-    let (_, prefix, profile) = subjects(config).ok_or(GrantError::Unavailable)?;
+    let (_, prefix, profile) = subjects(config).ok_or(GrantError::NothingUsable)?;
     let scope = profile.map(|id| (prefix.to_owned(), id));
     if cursor.scope != scope {
         *cursor = Cursor { scope, after: None };
@@ -492,7 +521,7 @@ async fn open(
     };
     connect(config, grant, profile, cursor)
         .await
-        .ok_or(GrantError::Unavailable)
+        .ok_or(GrantError::NothingUsable)
 }
 
 /// The fleet's subject in `config`, its prefix, and the caller's bound profile.
@@ -839,7 +868,7 @@ async fn ask(
     };
     let Some(ticket) = grant.ticket() else {
         log::info!("The Orbit Hub offers a message bus, but gave no ticket for it");
-        return Err(GrantError::Unavailable);
+        return Err(GrantError::NothingUsable);
     };
     let renew_at = grant.renew_at(timing.renew_early);
     let Some((_, client)) = session.filter(|(own, _)| *own == offer) else {
@@ -894,6 +923,7 @@ struct Follower {
     outlet: Outlet,
     profile: watch::Receiver<Option<i64>>,
     access: watch::Receiver<u64>,
+    admits: watch::Sender<u64>,
     on_refused: OnRefused,
     timing: Timing,
 }
@@ -943,6 +973,13 @@ impl Follower {
                     }
                 } => {
                     asking = None;
+                    // Over NATS the grant decides, which comes later.
+                    if matches!(
+                        answer,
+                        Ok(Asked::Bus { .. } | Asked::Renewed { .. }) | Err(GrantError::NothingUsable)
+                    ) {
+                        self.is_admitted();
+                    }
                     match answer {
                         Ok(Asked::Nats(config)) => {
                             let since = *unoffered.get_or_insert_with(Instant::now);
@@ -975,7 +1012,11 @@ impl Follower {
                             link = bus::Link::open(offer, ticket, self.timing.retry);
                             ask_at = backoff.again();
                         }
-                        Err(GrantError::CursorUnavailable | GrantError::Unavailable) => {
+                        Err(
+                            GrantError::CursorUnavailable
+                            | GrantError::Unavailable
+                            | GrantError::NothingUsable,
+                        ) => {
                             if !live {
                                 self.status.send_replace(TasksLiveStatus::Polling);
                             }
@@ -1049,10 +1090,15 @@ impl Follower {
             }
             Ok(()) = self.profile.changed() => return Next::Ask,
         };
+        if matches!(opened, Ok(_) | Err(GrantError::NothingUsable)) {
+            self.is_admitted();
+        }
         let mut live = match opened {
             Ok(live) => Some(live),
             Err(GrantError::Refused(reason)) => return Next::Refused(reason),
-            Err(GrantError::CursorUnavailable | GrantError::Unavailable) => None,
+            Err(
+                GrantError::CursorUnavailable | GrantError::Unavailable | GrantError::NothingUsable,
+            ) => None,
         };
         let polls = if live.is_some() {
             self.status.send_replace(TasksLiveStatus::Live);
@@ -1111,6 +1157,11 @@ impl Follower {
         Next::Ask
     }
 
+    fn is_admitted(&self) {
+        self.admits
+            .send_modify(|admitted| *admitted = admitted.wrapping_add(1));
+    }
+
     /// Reports the refusal and leaves the Hub alone until this device's access is refreshed: no
     /// retry, and no poll that has others ask it.
     async fn wait_for_access(&mut self, reason: TasksErrorReason) {
@@ -1132,6 +1183,36 @@ mod tests {
 
     use super::*;
     use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
+
+    /// A Hub that never answers, and counts how often it was asked.
+    #[derive(Default)]
+    struct Silent(std::sync::atomic::AtomicUsize);
+
+    impl HubTransport for Silent {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Without an answer the follower asks again after its limit and a pause. The patient one keeps to its
+    /// one question.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_patient_follower_keeps_to_one_unanswered_question() {
+        let runtime = tokio::runtime::Handle::current();
+        for (patient, asked) in [(false, 2), (true, 1)] {
+            let hub = Arc::new(Silent::default());
+            let client = OrbitTasksClient::new(hub.clone());
+            let _follower = if patient {
+                follow_orbit_tasks_patiently(&runtime, client, |_| {})
+            } else {
+                follow_orbit_tasks_with_refusal(&runtime, client, |_| {})
+            };
+            tokio::time::sleep(HANDSHAKE + RETRY + Duration::from_secs(5)).await;
+            let count = hub.0.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(count, asked, "patient: {patient}");
+        }
+    }
 
     struct Hub(Mutex<Vec<HubRequest>>);
 

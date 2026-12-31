@@ -6,7 +6,7 @@ use std::{
 use axum::{
     Json, Router, extract::Query as Params, extract::State, http::StatusCode, routing::get,
 };
-use orbit_proto::dashboard::{Coverage, Period, Series};
+use orbit_proto::dashboard::{Coverage, Machine, Period, Reach, Scope, Series};
 use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -27,8 +27,29 @@ fn query(scope: Scope, period: Period) -> Query {
     Query {
         scope,
         epoch: LATER,
+        reach: match scope {
+            Scope::Project { id } => Reach {
+                projects: vec![id],
+                ..Reach::default()
+            },
+            Scope::Node { id } => Reach {
+                machines: vec![machine(id, "app-dev", 9)],
+                ..Reach::default()
+            },
+            Scope::Granted => Reach::default(),
+        },
         end: NOW.parse().unwrap(),
         period,
+    }
+}
+
+/// A machine at `10.44.0.<host>` that was there all along.
+fn machine(id: Uuid, name: &str, host: u8) -> Machine {
+    Machine {
+        id,
+        name: name.into(),
+        address: Some([10, 44, 0, host].into()),
+        since: DateTime::UNIX_EPOCH,
     }
 }
 
@@ -40,6 +61,9 @@ const NODE: Scope = Scope::Node {
 /// The epochs of the Hub's counters before and after a restore.
 const EARLIER: Uuid = Uuid::from_u128(0xe1);
 const LATER: Uuid = Uuid::from_u128(0xe2);
+
+mod machines;
+mod reach;
 
 /// What Prometheus stored: the samples of each series, by time.
 #[derive(Clone, Default)]
@@ -59,13 +83,28 @@ impl World {
     }
 
     /// Adds a series whose samples `value` gives, none where it was not there.
-    fn with(mut self, name: &str, labels: &str, value: impl Fn(i64) -> Option<f64>) -> Self {
+    fn with(self, name: &str, labels: &str, value: impl Fn(i64) -> Option<f64>) -> Self {
+        self.of("event-counters\",instance=\"hub", name, labels, value)
+    }
+
+    /// As [`Self::with`], of the exporter of a machine.
+    fn exports(self, name: &str, labels: &str, value: impl Fn(i64) -> Option<f64>) -> Self {
+        self.of("node_exporter", name, labels, value)
+    }
+
+    fn of(
+        mut self,
+        job: &str,
+        name: &str,
+        labels: &str,
+        value: impl Fn(i64) -> Option<f64>,
+    ) -> Self {
         let samples = self.scrapes.iter().filter_map(|&t| Some((t, value(t)?)));
         // The scenarios call the epochs `e1` and `e2`.
         let labels = labels
             .replace("\"e1\"", &format!("\"{}\"", EARLIER.simple()))
             .replace("\"e2\"", &format!("\"{}\"", LATER.simple()));
-        let name = format!("{name}{{job=\"event-counters\",instance=\"hub\",{labels}}}");
+        let name = format!("{name}{{job=\"{job}\",{labels}}}");
         self.series.push((name, samples.collect()));
         self
     }
@@ -75,14 +114,29 @@ impl World {
         self.with(EPOCH, "epoch=\"e2\"", |_| Some(1.0))
     }
 
-    /// The labels and samples of the series that `selector` finds, as Prometheus matches equal labels.
+    /// The labels and samples of the series that `selector` finds, as Prometheus matches labels: all of a value.
     fn select(&self, selector: &str) -> Vec<&(String, Vec<(i64, f64)>)> {
         let (name, labels) = selector.split_once('{').unwrap();
-        let labels: Vec<_> = labels.trim_end_matches('}').split(',').collect();
+        let labels = labels.trim_end_matches('}').split(',');
+        let labels: Vec<_> = labels
+            .map(|label| match label.split_once("=~") {
+                None => (label, None),
+                Some((name, pattern)) => (name, Some(whole_value(pattern))),
+            })
+            .collect();
         let matches = |series: &str| {
             let (own, rest) = series.split_once('{').unwrap();
+            if own != name {
+                return false;
+            }
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
-            own == name && labels.iter().all(|label| own_labels.contains(label))
+            labels.iter().all(|(label, pattern)| match pattern {
+                None => own_labels.contains(label),
+                Some(pattern) => own_labels.iter().any(|own| {
+                    let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
+                    value.is_some_and(|value| pattern.is_match(value))
+                }),
+            })
         };
         self.series
             .iter()
@@ -104,8 +158,35 @@ impl World {
                 }
             }
         }
+        let mut others: Vec<_> = self.series.iter().collect();
+        others.retain(|(series, _)| {
+            let known = ["orbit_production_deploys", "orbit_operations", EPOCH];
+            !known.iter().any(|name| series.starts_with(name))
+        });
+        others.sort_by_key(|(series, _)| series.split('{').next().unwrap().to_owned());
+        for family in others.chunk_by(|(a, _), (b, _)| a.split('{').next() == b.split('{').next()) {
+            let name = family[0].0.split('{').next().unwrap();
+            writeln!(text, "# TYPE {name} unknown").unwrap();
+            for (series, samples) in family {
+                for (t, value) in samples {
+                    writeln!(text, "{series} {value} {t}").unwrap();
+                }
+            }
+        }
         text + "# EOF\n"
     }
+}
+
+/// Finds a quoted value that is all of `pattern`. Each is read once: a query has many hours.
+fn whole_value(pattern: &str) -> Regex {
+    static READ: Mutex<Option<HashMap<String, Regex>>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    let read = read.get_or_insert_default().entry(pattern.to_owned());
+    let found = read.or_insert_with(|| {
+        let pattern = pattern.trim_matches('"');
+        Regex::new(&format!("^\"(?:{pattern})\"$")).unwrap()
+    });
+    found.clone()
 }
 
 /// The samples in the `range` milliseconds up to `t`, without the one at its start. Prometheus has taken them on whole seconds.
@@ -157,7 +238,7 @@ fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
     let read = read.get_or_insert_default();
     let parse = || {
         let pattern = regex::escape(form)
-            .replace("LABEL", r"(\w+)")
+            .replace("LABEL", r"([\w, ]+)")
             .replace("SERIES", r"(\w+\{[^}]*\})")
             .replace("N", r"(\d+)");
         let found = Regex::new(&format!("^{pattern}$")).unwrap();
@@ -174,11 +255,15 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
     let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
     let label = |series: &str, name: &str| {
-        let mut labels = series
+        let labels = series
             .split(['{', ',', '}'])
             .filter_map(|l| l.split_once('='));
-        let (_, value) = labels.find(|(own, _)| *own == name).unwrap();
-        value.trim_matches('"').to_owned()
+        let mut value = |name: &str| {
+            let (_, value) = labels.clone().find(|(own, _)| *own == name).unwrap();
+            value.trim_matches('"').to_owned()
+        };
+        let values: Vec<_> = name.split(", ").map(&mut value).collect();
+        values.join("\n")
     };
     // Adds up by group what `of` finds in the samples of each series.
     let grouped = |group: &str, selector: &str, of: &Reading| {
@@ -281,7 +366,8 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             .max();
         return Vec::from_iter(newest.map(|at| (String::new(), String::new(), at as f64)));
     }
-    panic!("not one of the fixed queries: {expression}")
+    machines::evaluate(world, expression, t)
+        .unwrap_or_else(|| panic!("not one of the fixed queries: {expression}"))
 }
 
 /// A server that only answers `GET`, and what it was asked.
@@ -325,7 +411,9 @@ async fn stand_in(world: World) -> (String, Asked) {
             let metric = if label.is_empty() {
                 json!({})
             } else {
-                json!({label: group})
+                json!(
+                    Iterator::zip(label.split(", "), group.split('\n')).collect::<HashMap<_, _>>()
+                )
             };
             json!({"metric": metric, "values": values})
         });
@@ -798,9 +886,9 @@ async fn dashboard_filters_on_the_identity_before_it_groups() {
     let asked = asked.lock().unwrap();
     let mut increases = 0;
     for expression in asked.iter().filter(|asked| !asked.contains(EPOCH)) {
-        let selectors = expression.matches("_total{").count();
+        let selectors = expression.matches("{job=\"").count();
         let filters =
-            expression.matches("project_id=\"").count() + expression.matches(",node=\"").count();
+            expression.matches("project_id=\"").count() + expression.matches(",node=").count();
         assert_eq!(selectors, filters, "{expression}");
         if expression.contains("project_id") {
             let epoch = format!("epoch=\"{}\",project_id=\"", LATER.simple());
@@ -847,9 +935,16 @@ async fn dashboard_answers_a_failing_prometheus_with_gaps() {
         ),
         (Router::new(), Reason::Unavailable),
     ] {
+        let stuck = reason == Reason::TimedOut;
         let url = serve(router).await;
         let query = query(PROJECT, Period::Week);
-        let reply = answer(&url, &query, Duration::from_millis(500)).await;
+        // Only what never answers has to run out of time. The others say what is wrong, however busy this machine is.
+        let budget = if stuck {
+            Duration::from_millis(500)
+        } else {
+            PATIENCE
+        };
+        let reply = answer(&url, &query, budget).await;
         assert_eq!(reply, Reply::gap(&query, reason));
         assert!(!serde_json::to_string(&reply).unwrap().contains("hunter"));
     }

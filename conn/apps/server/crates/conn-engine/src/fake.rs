@@ -31,6 +31,10 @@
 //! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
+//! A test speaks in a voice call with [`FakeProvider::speak`]. A spoken request's turn works as soon
+//! as its run takes it; one named `hang…` ends only once `finish_background` says so, and one named
+//! `gone…` is not there any more.
+//!
 //! A voice call is answered with an SDP that names the thread, unless its offer says `silent`:
 //! then it waits for a stop. [`FakeProvider::end_calls`] ends the running ones.
 //!
@@ -95,6 +99,9 @@ pub struct FakeProvider {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub native_controls: Arc<Mutex<Vec<Value>>>,
     voice: Arc<FakeCalls>,
+    /// The newest session's events, for what happens outside every start.
+    #[cfg(test)]
+    spoken: Arc<Mutex<Option<mpsc::Sender<ProviderEvent>>>>,
     /// The `nativeConversationHeadRef` of the provider thread each turn starts on. A rollback
     /// sets it to `rolled-back:<target>`, so a test sees which row a turn continues.
     pub turn_heads: Arc<Mutex<Vec<Value>>>,
@@ -125,8 +132,13 @@ pub struct FakeProvider {
     /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
     /// as Antigravity does when agy refuses a steer it already took.
     declines_steers_late: Arc<AtomicBool>,
+    /// `steer_turn` emits `steer.updated(pending)` and returns `Ok` without reading or ending
+    /// the turn, so the steer remains unread when the turn completes.
+    leaves_steers_unread: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
+    /// Completes a `hang-complete` turn on demand.
+    pub finish_turn: Arc<tokio::sync::Notify>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
     background_wait: bool,
     /// Whether background tasks end with the provider process (`OpenedSession::background_tasks_end_with_process`).
@@ -227,6 +239,8 @@ impl FakeProvider {
             calls: Arc::new(Mutex::new(vec![])),
             native_controls: Arc::default(),
             voice: Arc::default(),
+            #[cfg(test)]
+            spoken: Arc::default(),
             turn_heads: Arc::default(),
             native_has_turns: Arc::default(),
             hub_window: Arc::default(),
@@ -242,7 +256,9 @@ impl FakeProvider {
             control_delay: std::time::Duration::ZERO,
             steering: Arc::new(AtomicBool::new(true)),
             declines_steers_late: Arc::new(AtomicBool::new(false)),
+            leaves_steers_unread: Arc::new(AtomicBool::new(false)),
             steer_calls: Arc::new(AtomicUsize::new(0)),
+            finish_turn: Arc::default(),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
             close_gate: None,
@@ -391,6 +407,19 @@ impl FakeProvider {
     }
 
     /// Ends every running voice call, as Codex does on its own.
+    /// Reports `events` as the newest session's own, in one go.
+    #[cfg(test)]
+    pub(crate) async fn speak(&self, events: impl IntoIterator<Item = ProviderEvent>) {
+        let session = crate::lock(&self.spoken).clone();
+        let session = session.expect("an open session");
+        // All of them wait together, as when Codex writes them at once.
+        let events: Vec<_> = events.into_iter().collect();
+        let mut room = session.reserve_many(events.len()).await.expect("room");
+        for (room, event) in room.by_ref().zip(events) {
+            room.send(event);
+        }
+    }
+
     pub fn end_calls(&self, end: CallEnd) {
         self.voice.end(end, |_, _| true);
     }
@@ -400,15 +429,27 @@ impl FakeProvider {
         self
     }
 
+    /// Sessions report `activeSteeringInterruptsTools: false`, as Antigravity, Claude and Codex
+    /// do, so automated wakes can steer into a running turn.
+    pub fn with_non_interrupting_steering(mut self) -> Self {
+        self.capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
+        self
+    }
+
     pub fn without_steering(self) -> Self {
         self.steering.store(false, Ordering::SeqCst);
         self
     }
 
     /// Sessions take every steer, then decline it with `steer.declined`.
-    #[cfg(test)]
-    pub(crate) fn declining_steers_late(self) -> Self {
+    pub fn declining_steers_late(self) -> Self {
         self.declines_steers_late.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// Sessions accept every steer (`Ok`) while leaving it `pending` (unread).
+    pub fn leaving_steers_unread(self) -> Self {
+        self.leaves_steers_unread.store(true, Ordering::SeqCst);
         self
     }
 
@@ -487,8 +528,10 @@ struct FakeSession {
     /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
     /// as Antigravity does when agy refuses a steer it already took.
     declines_steers_late: Arc<AtomicBool>,
+    leaves_steers_unread: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
+    finish_turn: Arc<tokio::sync::Notify>,
     background: Arc<AtomicBool>,
     background_wait: bool,
     /// The background roster of the `background-task` script: task id and whether it is
@@ -633,6 +676,11 @@ impl Provider for FakeProvider {
             if let Some(native) = self.capabilities["turns"].get("supportsNativeResume") {
                 capabilities["turns"]["supportsNativeResume"] = native.clone();
             }
+            if let Some(interrupts) =
+                self.capabilities["turns"].get("activeSteeringInterruptsTools")
+            {
+                capabilities["turns"]["activeSteeringInterruptsTools"] = interrupts.clone();
+            }
             if !self.steering.load(Ordering::SeqCst) {
                 capabilities["turns"]["supportsActiveSteering"] = json!(false);
             }
@@ -676,11 +724,19 @@ impl Provider for FakeProvider {
                     abandoned: Arc::default(),
                     instance: self.id.as_str().to_owned(),
                     driver: self.driver().to_owned(),
-                    events: Mutex::new(Some(tx)),
+                    events: Mutex::new(Some({
+                        #[cfg(test)]
+                        {
+                            *crate::lock(&self.spoken) = Some(tx.clone());
+                        }
+                        tx
+                    })),
                     turn: Arc::new(Mutex::new(None)),
                     steering: self.steering.clone(),
                     declines_steers_late: self.declines_steers_late.clone(),
+                    leaves_steers_unread: self.leaves_steers_unread.clone(),
                     steer_calls: self.steer_calls.clone(),
+                    finish_turn: self.finish_turn.clone(),
                     background: Arc::new(AtomicBool::new(false)),
                     background_wait: self.background_wait,
                     roster: Arc::default(),
@@ -850,6 +906,64 @@ impl FakeSession {
     }
 
     /// The run of a `continuation.requested` message: shows `continued` and ends the work.
+    /// The run of a turn that already works for something said in a call.
+    #[cfg(test)]
+    fn take_voice_turn(
+        &self,
+        native: String,
+        input: TurnInput,
+    ) -> BoxFuture<'_, ProviderResult<()>> {
+        Box::pin(async move {
+            crate::lock(&self.calls).push(format!("take {native}"));
+            let gate = crate::lock(&self.start_turn_gate).take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            if native.starts_with("gone") {
+                return Err(ProviderError::Failed {
+                    operation: "start_turn",
+                    detail: "Codex no longer runs the spoken request.".into(),
+                });
+            }
+            let provider_thread = conn_contract::to_json(&input.provider_thread);
+            let turn = Turn {
+                thread_id: input.thread_id.0.clone(),
+                run_id: input.run_id.0.clone(),
+                root: input.root_node_id.0.clone(),
+                provider_thread_id: provider_thread["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                ordinal: input.run_ordinal,
+                turn_ordinal: input.provider_turn_ordinal,
+            };
+            *crate::lock(&self.turn) = Some(turn.clone());
+            let now = now_iso();
+            let tool = event(json!({"type": "turn_item.updated", "turnItem": {
+                "id": format!("turn-item:{native}:tool"), "threadId": turn.thread_id,
+                "runId": turn.run_id, "nodeId": null, "providerThreadId": turn.provider_thread_id,
+                "providerTurnId": format!("turn:{}", turn.run_id), "nativeItemRef": null,
+                "parentItemId": null, "ordinal": 0, "status": "completed", "title": null,
+                "startedAt": now, "completedAt": now, "updatedAt": now, "type": "dynamic_tool",
+                "toolName": "orbit.project-show", "input": {}, "output": {"content": [
+                    {"type": "text", "text": "Project synthetic"}]},
+            }}));
+            let (tx, go) = (self.events(), self.finish_background.clone());
+            tokio::spawn(async move {
+                emit(&tx, [provider_turn(&turn, "running"), tool]).await;
+                if native.starts_with("hang") {
+                    go.notified().await;
+                }
+                let answer = assistant(&turn, &format!("{native}:a"), "It is synthetic.", false);
+                emit(&tx, answer).await;
+                let end = terminal(&turn, TurnStatus::Completed, None);
+                emit(&tx, [provider_turn(&turn, "completed"), end]).await;
+            });
+            Ok(())
+        })
+    }
+
     fn continuation(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let provider_thread = conn_contract::to_json(&input.provider_thread);
@@ -952,8 +1066,15 @@ impl Session for FakeSession {
             Ok(StartedCall {
                 answer: Sdp::new(format!("v=0\r\ns=answer {native}\r\n")),
                 ended,
+                // Closed from the start, so nothing is left at the end.
+                tail: tokio::sync::watch::channel(conn_provider::realtime::CallTail::Closed).1,
             })
         })
+    }
+
+    fn refuse_voice_turn(&self, native_turn: String) -> BoxFuture<'_, ()> {
+        crate::lock(&self.calls).push(format!("refuse {native_turn}"));
+        Box::pin(async {})
     }
 
     fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
@@ -1077,7 +1198,23 @@ impl Session for FakeSession {
         })
     }
 
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        let thread = conn_contract::to_json(&input.provider_thread);
+        let native = thread["nativeThreadRef"]["nativeId"]
+            .as_str()
+            .unwrap_or("-");
+        crate::lock(&self.calls).push(format!("load {native} for a call"));
+        self.resume_thread(input)
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
+        #[cfg(test)]
+        if let Some(turn) = input.message.voice_turn().map(str::to_owned) {
+            return self.take_voice_turn(turn, input);
+        }
         if input.message.is_provider_continuation() {
             return self.continuation(input);
         }
@@ -1239,7 +1376,7 @@ impl Session for FakeSession {
                     started.push(provider_turn(&turn,"completed"));
                     started.push(terminal(&turn,TurnStatus::Completed,None));
                 }
-                "hang" | "stuck" | "hook-hang" => {}
+                "hang" | "hang-complete" | "stuck" | "hook-hang" => {}
                 // `silent`: the turn completes without saying anything.
                 "silent" => {
                     started.push(provider_turn(&turn, "completed"));
@@ -1610,6 +1747,15 @@ impl Session for FakeSession {
                     answer.push(terminal(&turn, TurnStatus::Completed, None));
                 }
             }
+            let finish = (text == "hang-complete").then(|| {
+                (
+                    self.finish_turn.clone(),
+                    vec![
+                        provider_turn(&turn, "completed"),
+                        terminal(&turn, TurnStatus::Completed, None),
+                    ],
+                )
+            });
             *crate::lock(&self.turn) = Some(turn);
             if text.starts_with("latestart") {
                 emit(&tx, started).await;
@@ -1617,6 +1763,10 @@ impl Session for FakeSession {
                 let gate = self.answer_gate.clone().filter(|_| !held.is_empty());
                 tokio::spawn(async move {
                     emit(&tx, started).await;
+                    if let Some((notify, done)) = finish {
+                        notify.notified().await;
+                        emit(&tx, done).await;
+                    }
                     if let Some(gate) = gate {
                         // A closed semaphore also lets the answer go.
                         drop(gate.acquire().await);
@@ -1642,8 +1792,23 @@ impl Session for FakeSession {
             let held = crate::lock(&self.steer_receipt).take();
             #[cfg(test)]
             if let Some((entered, release)) = held {
+                if self.leaves_steers_unread.load(Ordering::SeqCst) {
+                    let pending = crate::lock(&self.turn).as_ref().map(|turn| {
+                        event(json!({"type": "steer.updated", "threadId": turn.thread_id,
+                            "runId": turn.run_id, "messageId": input.message.message_id,
+                            "status": "pending"}))
+                    });
+                    if let Some(pending) = pending {
+                        emit(&self.events(), vec![pending]).await;
+                    }
+                }
                 let _ = entered.send(());
                 let _ = release.await;
+                if !self.steering.load(Ordering::SeqCst) {
+                    return Err(ProviderError::Unsupported {
+                        operation: "steer_turn",
+                    });
+                }
                 return Ok(());
             }
             if !self.steering.load(Ordering::SeqCst) {
@@ -1667,6 +1832,8 @@ impl Session for FakeSession {
                         "threadId": turn.thread_id, "runId": turn.run_id,
                         "messageId": input.message.message_id}));
                     vec![steer("pending"), declined]
+                } else if self.leaves_steers_unread.load(Ordering::SeqCst) {
+                    vec![steer("pending")]
                 } else {
                     let mut events = vec![steer("pending"), steer("completed")];
                     events.extend(assistant(

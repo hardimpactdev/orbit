@@ -1784,6 +1784,17 @@ impl AcpSession {
             .map_err(|_| ProviderError::SessionStopped)?
             .map_err(|e| failed(self.inner.config.flavor, "session/set_config_option", &e))?;
         let mut state = self.inner.state.lock().await;
+        // `agy` can send an earlier selection's update only now. One that does not show `value`
+        // is older than the reply, not newer.
+        let shows_value = state.setup["configOptions"]
+            .as_array()
+            .and_then(|options| options.iter().find(|o| o["id"] == config_id))
+            .is_some_and(|option| option["currentValue"] == value);
+        let before = if shows_value {
+            before
+        } else {
+            state.config_updates
+        };
         self.inner
             .apply_config_reply(&mut state, before, config_id, value, &reply);
         Ok(state.setup["configOptions"].clone())
@@ -3157,10 +3168,7 @@ impl Inner {
                 "mcpServers",
                 J::Arr(self.session_mcp_servers(initialize, mcp_servers)),
             )
-            .with_opt(
-                "_meta",
-                setup.and_then(|s| (s.meta)(initialize, mcp_servers)),
-            )
+            .with_opt("_meta", setup.and_then(|s| (s.meta)(initialize)))
     }
 
     /// `sessionMcpServers` over `acpMcpContext`: the HTTP entry when the agent offers HTTP

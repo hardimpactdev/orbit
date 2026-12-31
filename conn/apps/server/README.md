@@ -108,7 +108,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 
 | Check               | Command                                                                                                                         | Proves                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Timeout wrapper     | `bash tools/check-timeout.test.sh` | Each check stops at its time limit |
+| Timeout wrapper     | `bash tools/check-timeout.test.sh` | Each check stops at its time limit, and the shared compiler cache starts outside the canary |
 | Toolchain pin       | `rust-toolchain.toml` against `RUST_TOOLCHAIN` in the monorepo's `.github/workflows/conn-server-*.yml`                          | CI builds with the pinned toolchain                                                                  |
 | Format, lint, tests | `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`           | All crates, offline, under the lint set (`CRATES.md`, "Lint set")                                    |
 | Recordings decode   | `cargo test --manifest-path fixtures/decode-check/Cargo.toml`                                                                   | Every recorded frame decodes with `conn_ws`                                                          |

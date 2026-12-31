@@ -214,6 +214,10 @@ impl OrbitCompletion {
         command
     }
 
+    pub fn wake_id(&self) -> String {
+        self.scoped_id(WAKE)
+    }
+
     fn scoped_id(&self, namespace: &str) -> String {
         let task_id = self.task_id.to_string();
         scoped_id(namespace, &[&self.thread_id, &task_id, &self.event_key])
@@ -464,6 +468,7 @@ fn shown(conn: &Connection, thread_id: &str) -> StoreResult<Vec<Value>> {
 }
 
 struct CompletionRow {
+    wake_id: Option<String>,
     run_id: Option<String>,
     idle: bool,
     outcome: String,
@@ -475,7 +480,7 @@ fn completion_row(
     completion: &OrbitCompletion,
 ) -> StoreResult<Option<CompletionRow>> {
     conn.query_row(
-        "SELECT run_id, idle, outcome, created_ms FROM orbit_task_completions
+        "SELECT wake_id, run_id, idle, outcome, created_ms FROM orbit_task_completions
          WHERE thread_id = ?1 AND task_id = ?2 AND event_key = ?3",
         params![
             completion.thread_id,
@@ -484,10 +489,11 @@ fn completion_row(
         ],
         |row| {
             Ok(CompletionRow {
-                run_id: row.get(0)?,
-                idle: row.get(1)?,
-                outcome: row.get(2)?,
-                created_ms: row.get(3)?,
+                wake_id: row.get(0)?,
+                run_id: row.get(1)?,
+                idle: row.get(2)?,
+                outcome: row.get(3)?,
+                created_ms: row.get(4)?,
             })
         },
     )
@@ -545,7 +551,8 @@ fn newest<'a>(runs: impl Iterator<Item = &'a Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Records the event's wake and the run it started, in the write that admits its message.
+/// Records the event's wake and the run it started or steered into, in the write that admits its
+/// message.
 pub(crate) fn bind_wake(
     conn: &Connection,
     thread_id: &str,
@@ -564,6 +571,42 @@ pub(crate) fn bind_wake(
         params![thread_id, wake_id, run_id],
     )
     .map(drop)
+    .map_err(err)
+}
+
+/// Moves a pending completion bound to `wake_id` onto the run that now carries its wake
+/// (a declined steer's follow-up run, or the active run a queued wake was promoted into).
+pub(crate) fn rebind_wake_run(
+    conn: &Connection,
+    thread_id: &str,
+    wake_id: &str,
+    run_id: &str,
+) -> StoreResult<()> {
+    if !wake_id
+        .strip_prefix(WAKE)
+        .is_some_and(|rest| rest.starts_with(':'))
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE orbit_task_completions SET run_id = ?3
+         WHERE thread_id = ?1 AND wake_id = ?2 AND outcome = ?4",
+        params![thread_id, wake_id, run_id, PENDING],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+fn has_unsettled_steer(conn: &Connection, thread_id: &str, wake_id: &str) -> StoreResult<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM effect_outbox
+         WHERE thread_id = ?1
+           AND effect_type = 'provider-turn.steer'
+           AND status IN ('pending', 'running')
+           AND json_extract(payload, '$.messageId') = ?2
+         LIMIT 1",
+    )
+    .and_then(|mut stmt| stmt.exists(params![thread_id, wake_id]))
     .map_err(err)
 }
 
@@ -597,6 +640,14 @@ pub(crate) fn settle_completion(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if row.idle && crate::is_settled(&thread) {
         end_completion(tx.sql(), &completion, IDLE_SETTLED)?;
         return Ok(vec![]);
+    }
+    if let Some(wake_id) = row.wake_id.as_deref()
+        && has_unsettled_steer(tx.sql(), &completion.thread_id, wake_id)?
+    {
+        return reject(format!(
+            "Orbit wake steer for thread {} is still in flight.",
+            completion.thread_id
+        ));
     }
     let effects = settle(tx, command)?;
     let outcome = if row.idle { IDLE_SETTLED } else { SETTLED };
@@ -652,12 +703,40 @@ pub(crate) fn settle_target(
     conn: &Connection,
     completion: &OrbitCompletion,
 ) -> StoreResult<Option<OrbitSettleTarget>> {
-    let row = completion_row(conn, completion)?.filter(|row| row.outcome == PENDING);
-    Ok(row.and_then(|row| {
-        if row.idle {
-            Some(OrbitSettleTarget::Now)
-        } else {
-            row.run_id.map(OrbitSettleTarget::AfterRun)
-        }
-    }))
+    Ok(settle_state(conn, completion)?.0)
+}
+
+/// The run the wake of `completion` first started or steered into, before any rebind.
+pub(crate) fn wake_origin_run(
+    conn: &Connection,
+    completion: &OrbitCompletion,
+) -> StoreResult<Option<String>> {
+    conn.query_row(
+        "SELECT run_id FROM orbit_task_wake_deliveries
+         WHERE thread_id = ?1 AND event_key = ?2",
+        params![completion.thread_id, completion.event_key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Current settle target and whether its wake still has an unsettled steer outbox row.
+pub(crate) fn settle_state(
+    conn: &Connection,
+    completion: &OrbitCompletion,
+) -> StoreResult<(Option<OrbitSettleTarget>, bool)> {
+    let Some(row) = completion_row(conn, completion)?.filter(|row| row.outcome == PENDING) else {
+        return Ok((None, false));
+    };
+    let steer_pending = match row.wake_id.as_deref() {
+        Some(wake_id) => has_unsettled_steer(conn, &completion.thread_id, wake_id)?,
+        None => false,
+    };
+    let target = if row.idle {
+        Some(OrbitSettleTarget::Now)
+    } else {
+        row.run_id.map(OrbitSettleTarget::AfterRun)
+    };
+    Ok((target, steer_pending))
 }

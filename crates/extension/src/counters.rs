@@ -1,4 +1,5 @@
-//! The Hub's durable event counters: what Tasks counts when a task ends, and what Metrics reads to expose them.
+//! The Hub's durable event counters: what Tasks counts when a task merges, is reviewed, ends or goes live, and what Metrics
+//! reads to expose them.
 //!
 //! The Hub owns the counters, the caps on their labels and the epoch they belong to. It counts whether or not an
 //! extension is on; a switch only hides series.
@@ -28,6 +29,61 @@ impl TaskResult {
         match self {
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What a review of a task decided. One that could not be done decided nothing and is not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the counters have one series for each verdict"
+)]
+pub enum ReviewVerdict {
+    /// The commit is good.
+    Approved,
+    /// The commit needs changes.
+    ChangesRequested,
+}
+
+impl ReviewVerdict {
+    /// Every verdict.
+    pub const ALL: [Self; 2] = [Self::Approved, Self::ChangesRequested];
+
+    /// The value of the `verdict` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+        }
+    }
+}
+
+/// Up to which event the time since the start of a task is measured. A merged task has a time for each of them, and they
+/// can be days apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the counters have one histogram for each event"
+)]
+pub enum CycleEnd {
+    /// Its pull request merged.
+    Merge,
+    /// It ended completed.
+    Completion,
+}
+
+impl CycleEnd {
+    /// Every event.
+    pub const ALL: [Self; 2] = [Self::Merge, Self::Completion];
+
+    /// The value of the `until` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Completion => "completion",
         }
     }
 }
@@ -104,6 +160,8 @@ pub struct EndedTask {
     pub project_id: i64,
     /// Its first result.
     pub result: TaskResult,
+    /// The milliseconds from its start to its end, when it is completed and both are known in that order.
+    pub cycle_ms: Option<u64>,
     /// The final tokens of its complete conversations, by the model their usage names.
     pub tokens: Vec<(ModelLabel, TokenCounts)>,
     /// The final tokens of the same conversations that their usage names no model for.
@@ -138,26 +196,38 @@ pub struct Series<const LABELS: usize> {
     pub baseline: Baseline,
 }
 
-/// The durations of the Operations of one kind.
+/// How many finite buckets a histogram has.
+pub const BOUNDS: usize = 12;
+
+/// The upper bounds of the buckets of [`EventCounters::durations`], in seconds.
+pub const OPERATION_BOUNDS: [u32; BOUNDS] =
+    [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
+
+/// The upper bounds of the buckets of [`EventCounters::cycles`], in seconds: 5 minutes to 7 days.
+pub const CYCLE_BOUNDS: [u32; BOUNDS] = [
+    300, 900, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400, 172_800, 345_600, 604_800,
+];
+
+/// The upper bounds of the buckets of [`EventCounters::deliveries`], in seconds: a minute to 30 days.
+pub const DELIVERY_BOUNDS: [u32; BOUNDS] = [
+    60, 180, 300, 600, 1200, 3600, 7200, 21_600, 86_400, 259_200, 604_800, 2_592_000,
+];
+
+/// One histogram of durations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "Metrics renders every part of the histogram"
 )]
-pub struct Durations {
-    /// The kind.
-    pub kind: String,
-    /// Observations up to each of [`Self::BOUNDS`], and then of every length. Each count includes the ones before it.
-    pub cumulative: [u64; Self::BOUNDS.len() + 1],
+pub struct Durations<const LABELS: usize> {
+    /// The label values, in the order the field of [`EventCounters`] documents.
+    pub labels: [String; LABELS],
+    /// Observations up to each bound, and then of every length. Each count includes the ones before it.
+    pub cumulative: [u64; BOUNDS + 1],
     /// The sum of the observations.
     pub sum_ms: u64,
     /// Where the histogram started.
     pub baseline: Baseline,
-}
-
-impl Durations {
-    /// The upper bounds of the finite buckets, in seconds.
-    pub const BOUNDS: [u32; 12] = [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
 }
 
 /// Every counter as one read of the database found it, each list in the order of its labels.
@@ -174,11 +244,22 @@ pub struct EventCounters {
     /// Finished Operations by kind, node as the Operation recorded it, and status.
     pub operations: Vec<Series<3>>,
     /// The time from an Operation's creation to its finish, by kind.
-    pub durations: Vec<Durations>,
+    pub durations: Vec<Durations<1>>,
     /// Finished production deploys by Project ID and result.
     pub deploys: Vec<Series<2>>,
+    /// The time from a merge to the finish of the first production release that has it, by Project ID. Only a merge whose
+    /// first release is known counts, once.
+    pub deliveries: Vec<Durations<1>>,
     /// Ended top-level tasks by Project ID and result.
     pub tasks: Vec<Series<2>>,
+    /// Merged top-level tasks by Project ID.
+    pub merges: Vec<Series<1>>,
+    /// Reviews that gave a verdict, by Project ID and [`ReviewVerdict`].
+    pub reviews: Vec<Series<2>>,
+    /// Times that a top-level task needed attention, by Project ID and reason.
+    pub attention: Vec<Series<2>>,
+    /// The time from the start of a task, by Project ID and [`CycleEnd`].
+    pub cycles: Vec<Durations<2>>,
     /// Final task tokens by provider, model and type.
     pub tokens: Vec<Series<3>>,
     /// Final task tokens without a known model, by type.

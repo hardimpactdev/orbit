@@ -387,6 +387,9 @@ pub(super) enum SendOrigin {
     Typed,
     /// Made by the app, such as `/compact` from the context meter.
     Generated,
+    /// A goal strip action. The engine decides how it meets a running turn: it stops the run that
+    /// works toward the goal and goes first, or waits its turn.
+    Goal,
 }
 
 impl ConnMacApp {

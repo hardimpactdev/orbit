@@ -87,6 +87,10 @@ impl DevicePanel {
         node: &str,
         cx: &mut Context<'_, Self>,
     ) -> Task<HostScreen> {
+        if !self.screen_visible {
+            // It did not come to be shown, and must not connect whenever Devices is opened next.
+            self.vm.asked = None;
+        }
         let (owner, node) = (owner.clone(), node.to_owned());
         let closed = HostScreen::Failed(CLOSED.to_owned());
         self.wait_until(HOST_SCREEN_WAIT, closed, cx, move |panel, timed_out| {

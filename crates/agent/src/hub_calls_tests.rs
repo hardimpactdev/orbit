@@ -10,6 +10,7 @@ use orbit_proto::firewall::Report;
 use orbit_proto::rpc::{Answer, Call, kind};
 use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
+use orbit_proto::task_insights;
 use orbit_proto::websocket_apps::App;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -71,6 +72,13 @@ impl rpc::Handler for Desk {
             posted: call.annotation_id == 5,
         })
     }
+    async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
+        self.note(&call);
+        Ok(rpc::TaskDeliverReply::Delivered {
+            posted: call.event.wake,
+            synced: call.event.sequence == 9,
+        })
+    }
     async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
         self.note(&call);
         let rpc::TaskTurnTarget::Existing { thread_id } = call.target else {
@@ -122,6 +130,47 @@ impl rpc::Handler for Desk {
     async fn metrics_dashboard(&self, call: dashboard::Query) -> Result<dashboard::Reply, String> {
         self.note(&call);
         Ok(dashboard::Reply::gap(&call, dashboard::Reason::TimedOut))
+    }
+    fn metrics_task_facts(
+        &self,
+        call: task_insights::FactsCall,
+    ) -> Result<task_insights::Cursor, String> {
+        self.note(&call);
+        let task_insights::FactsCall::Apply(page) = call else {
+            return Err("desk.facts: another call".into());
+        };
+        Ok(task_insights::Cursor {
+            epoch: Some(page.epoch),
+            copy: Some(page.copy),
+            seed: page.start.map_or(0, |start| start.seed),
+            revision: page.upto,
+            gap: page.tasks.is_empty(),
+        })
+    }
+    fn metrics_task_report(
+        &self,
+        query: task_insights::Query,
+    ) -> Result<task_insights::Reply, String> {
+        self.note(&query);
+        Ok(task_insights::Reply::Behind(task_insights::Cursor {
+            epoch: Some(query.epoch),
+            copy: None,
+            seed: 0,
+            revision: query.revision,
+            gap: query.deploying.contains(&3),
+        }))
+    }
+    fn metrics_task_rolling(
+        &self,
+        query: task_insights::RollingQuery,
+    ) -> Result<task_insights::RollingReply, String> {
+        self.note(&query);
+        Ok(task_insights::RollingReply::Summary(
+            task_insights::Rolling {
+                until: query.until,
+                projects: Vec::new(),
+            },
+        ))
     }
     fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
         if id == "op.long" {
@@ -309,6 +358,7 @@ fn valid_calls() -> Vec<Case> {
     let counted = dashboard::Query {
         scope: dashboard::Scope::Node { id: handoff },
         epoch: handoff,
+        reach: dashboard::Reach::default(),
         end: "2026-12-30T10:42:00Z".parse().unwrap(),
         period: dashboard::Period::Day,
     };
@@ -333,6 +383,22 @@ fn valid_calls() -> Vec<Case> {
                 revision: 1,
             },
             Ok(rpc::AnnotationDeliverReply { posted: true }),
+        ),
+        valid(
+            &rpc::TaskDeliver {
+                instance_id: Some(7),
+                event: serde_json::from_value(json!({
+                "environmentId": "env", "threadId": "thread", "eventKey": "task:5:seq:9:merged", "sequence": 9,
+                "eventKind": "merged", "wake": true,
+                "task": {"taskId": 5, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+                    "mode": "manual", "status": "completed", "stage": "completed", "chainComplete": true,
+                    "needsAttention": false, "updatedAt": "2026-01-01T00:00:00Z"},
+            })).unwrap(),
+            },
+            Ok(rpc::TaskDeliverReply::Delivered {
+                posted: true,
+                synced: true,
+            }),
         ),
         valid(&rpc::TaskReviewReady {}, Ok(true)),
         valid(
@@ -395,6 +461,62 @@ fn valid_calls() -> Vec<Case> {
         valid(
             &counted,
             Ok(dashboard::Reply::gap(&counted, dashboard::Reason::TimedOut)),
+        ),
+        valid(
+            &task_insights::FactsCall::Apply(task_insights::Changes {
+                format: task_insights::FORMAT,
+                epoch: handoff,
+                copy: handoff,
+                start: Some(task_insights::Start {
+                    replaces: None,
+                    seed: 12,
+                }),
+                after: 4,
+                upto: 9,
+                at: counted.end,
+                tasks: vec![task_insights::Change {
+                    task: 5,
+                    revision: 9,
+                    facts: Some(task_insights::Facts::default()),
+                }],
+            }),
+            Ok(task_insights::Cursor {
+                epoch: Some(handoff),
+                copy: Some(handoff),
+                seed: 12,
+                revision: 9,
+                gap: false,
+            }),
+        ),
+        valid(
+            &task_insights::Query {
+                project_id: Some(7),
+                period: task_insights::Period::Week,
+                now: counted.end,
+                epoch: handoff,
+                revision: 9,
+                deploying: [3].into(),
+            },
+            Ok(task_insights::Reply::Behind(task_insights::Cursor {
+                epoch: Some(handoff),
+                copy: None,
+                seed: 0,
+                revision: 9,
+                gap: true,
+            })),
+        ),
+        valid(
+            &task_insights::RollingQuery {
+                until: counted.end,
+                epoch: handoff,
+                revision: 9,
+            },
+            Ok(task_insights::RollingReply::Summary(
+                task_insights::Rolling {
+                    until: counted.end,
+                    projects: Vec::new(),
+                },
+            )),
         ),
         valid(
             &rpc::WebsocketHealth(App {

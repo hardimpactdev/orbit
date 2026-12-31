@@ -141,7 +141,7 @@ impl Drop for Grafana {
 }
 
 fn testing() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    let builder = crate::app::testing_builder(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
         let agent = Agent::new(|kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
@@ -150,7 +150,10 @@ fn testing() -> Application {
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
-    })
+    });
+    crate::app::testing_mcp_from(builder.with_services(|services| {
+        services.instance(orbit_hub_core::testing::SnapshotFixture::default());
+    }))
 }
 
 async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
@@ -171,6 +174,7 @@ fn pace(scope: dashboard::Scope) -> f64 {
     match scope {
         dashboard::Scope::Project { id } => id as f64 + 0.25,
         dashboard::Scope::Node { id } => f64::from(id.as_fields().0) + 0.5,
+        dashboard::Scope::Granted => 0.75,
     }
 }
 
@@ -219,7 +223,7 @@ fn ask(scope: Option<dashboard::Scope>, period: &str) -> Ask {
 /// A Dashboard question reaches only the node Metrics is placed on, only about one resource its caller has access to, and
 /// brings back only what that resource counted.
 async fn assert_dashboard_stays_in_scope(app: &Application) {
-    use dashboard::{Reason, Reply, Scope};
+    use dashboard::{Metric, Omission, Reach, Reason, Reply, Scope};
 
     let state = state(app).await;
     let agent = state.bus.agent().unwrap();
@@ -324,9 +328,80 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     for run in &sent {
         let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["end", "epoch", "period", "scope"]);
+        assert_eq!(keys, ["end", "epoch", "period", "reach", "scope"]);
         assert_eq!(run.params["epoch"], json!(epoch));
     }
+
+    // One resource reaches itself only, also for a caller with access to the whole fleet.
+    let reach =
+        |params: &Value| -> Reach { serde_json::from_value(params["reach"].clone()).unwrap() };
+    for (run, scope) in sent.iter().zip(expected) {
+        let reach = reach(&run.params);
+        let machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        let (projects, nodes) = match scope {
+            Scope::Project { id } => (vec![id], vec![]),
+            Scope::Node { id } => (vec![], vec![id]),
+            Scope::Granted => unreachable!(),
+        };
+        assert_eq!(
+            (reach.fleet, reach.projects, machines),
+            (false, projects, nodes)
+        );
+    }
+
+    // All that a caller has access to is the fleet with Hub access. Otherwise it is its own node, those it has a grant to and
+    // the Projects on them, without any total that others are in.
+    let granted = async |caller: &Caller| {
+        let ask = ask(Some(Scope::Granted), "24h");
+        let reply = query(&*host, caller, ask).await.unwrap();
+        (reply, reach(&asked().pop().unwrap().params))
+    };
+    let (reply, all) = granted(&hub).await;
+    assert!(all.fleet);
+    let ids: Vec<_> = all.machines.iter().map(|one| one.id).collect();
+    for node in [SERVING_NODE, EXPORTER, NODE] {
+        assert!(ids.contains(&identity(node).await), "{node}");
+    }
+    let shown = |reply: &Reply, metric| reply.series.iter().any(|one| one.metric == metric);
+    let fleet_only = [
+        Metric::OperationSeconds,
+        Metric::Tokens,
+        Metric::UnattributedTokens,
+    ];
+    assert!(fleet_only.iter().all(|&metric| shown(&reply, metric)));
+    assert_eq!(reply.omitted, []);
+    let limited = async |projects: &[i64], nodes: &[&str]| {
+        let (reply, reach) = granted(&exporter).await;
+        let mut expected = Vec::new();
+        for node in nodes {
+            expected.push(identity(node).await);
+        }
+        let mut machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        expected.sort();
+        machines.sort();
+        assert_eq!((reach.fleet, &*reach.projects), (false, projects));
+        assert_eq!(machines, expected);
+        assert_eq!(reply.machines.len(), nodes.len());
+        assert!(!fleet_only.iter().any(|&metric| shown(&reply, metric)));
+        assert_eq!(
+            reply.omitted,
+            [
+                Omission::MultiNodeOperations,
+                Omission::OperationSeconds,
+                Omission::Tokens
+            ]
+        );
+    };
+    limited(&[42], &[EXPORTER]).await;
+    db::access::add_grant(EXPORTER, NODE, Utc::now())
+        .await
+        .unwrap();
+    limited(&[42, 43], &[EXPORTER, NODE]).await;
+    db::access::remove_grant(EXPORTER, NODE).await.unwrap();
+    limited(&[42], &[EXPORTER]).await;
+    let nobody = ask(Some(Scope::Granted), "24h");
+    assert_eq!(refused(&Caller::Unidentified, nobody).await, denied);
+    let sent = asked();
 
     // Asking again, also when the agent was away for a moment, only reads.
     let before = (agent.runs().len(), operation_count().await);
@@ -367,6 +442,10 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
         let asked = dashboard::Query {
             scope: project,
             epoch,
+            reach: Reach {
+                projects: vec![42],
+                ..Reach::default()
+            },
             end: reply.current.end,
             period: reply.period,
         };
@@ -426,21 +505,620 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     let restored = db::counters::epoch().await.unwrap();
     assert_ne!(restored, epoch);
     assert_eq!(asked().pop().unwrap().params["epoch"], json!(restored));
-    for (caller, scope) in [(&successor, successor_scope), (&moved, own)] {
+    // The exporters name a machine by its name and address, and each of the two goes with its own.
+    let address = db::get_node("moved").await.unwrap().unwrap().wireguard_ip;
+    for (caller, scope, name, address) in [
+        (
+            &successor,
+            successor_scope,
+            EXPORTER,
+            Some("10.44.0.12".to_owned()),
+        ),
+        (&moved, own, "moved", address),
+    ] {
         query(&*host, caller, ask(Some(scope), "24h"))
             .await
             .unwrap();
         let last = asked().pop().unwrap();
         assert_eq!(last.params["scope"], json!(scope));
-        assert!(!last.params.to_string().contains(EXPORTER));
+        let Scope::Node { id } = scope else {
+            unreachable!()
+        };
+        let [machine] = &*reach(&last.params).machines else {
+            panic!("{last:?}")
+        };
+        assert_eq!((machine.id, &*machine.name), (id, name));
+        assert_eq!(machine.address.map(|ip| ip.to_string()), address);
     }
+}
+
+/// The Dashboard read has one time and one scope for all of its sources, and one that is late takes nothing from the others. What
+/// it asks for stays the same however much there is.
+async fn assert_dashboard_keeps_what_a_late_source_leaves(app: &Application) {
+    use orbit_hub_core::testing::SnapshotFixture;
+
+    const EMAIL: &str = "synthetic-owner@example.test";
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    let caller = async |node: &str| {
+        let ip = db::get_node(node).await.unwrap().unwrap().wireguard_ip;
+        let ip = ip.unwrap().parse().unwrap();
+        crate::access::caller(ip).await.unwrap().unwrap()
+    };
+    let hub = caller(SERVING_NODE).await;
+    let now: chrono::DateTime<Utc> = "2026-12-30T10:42:05.250Z".parse().unwrap();
+    let show = async |state: &AppState, host: &dyn Host, caller: &crate::access::Caller| {
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(state, host, caller, period, now);
+        let shown = serde_json::to_value(read.await.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+
+    // What is off is a gap of its own, and its numbers are not zero.
+    let off = show(&state, &*host, &hub).await;
+    let gap =
+        |reason: &str| json!({"status": "unavailable", "reason": reason, "observed_at": null});
+    for source in ["visitors", "ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(off["sources"][source], gap("disabled"), "{source}");
+    }
+    assert_eq!(off["sites"], Value::Null);
+    assert_eq!(off["now"]["blockers"], Value::Null);
+    assert_eq!(off["now"]["ai_limits"], Value::Null);
+    assert_eq!(off["items"]["cancelled_tasks"], Value::Null);
+    assert_eq!(off["sources"]["metrics"]["status"], "partial");
+
+    for slug in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{slug}/enable");
+        app.post(&path).await.assert_ok();
+    }
+    let unset = show(&state, &*host, &hub).await;
+    assert_eq!(unset["sources"]["ai_limits"], gap("not_configured"));
+    db::sql(
+        "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
+         VALUES (1, 'http://127.0.0.1:1', ?1, '', '')",
+    )
+    .unwrap()
+    .bind(db::encrypt("synthetic-hunter2".to_owned()).await.unwrap())
+    .statement()
+    .await
+    .unwrap();
+    let windows = |used: f64, resets: &str| {
+        json!([
+            {"label": "5h", "used_percent": used, "remaining_percent": 100.0 - used, "resets_at": resets},
+            {"label": "7d", "used_percent": 99.0, "remaining_percent": 1.0, "resets_at": "2026-12-30T10:00:00Z"},
+        ])
+    };
+    let account = |id: &str, windows: Value| {
+        json!({"id": id, "auth_file": "synthetic.json", "provider": "claude", "label": EMAIL, "disabled": false,
+            "status": "enabled", "windows": windows, "success": 1, "failed": 0})
+    };
+    let accounts = json!([
+        account("a", windows(20.0, "2026-12-30T12:00:00Z")),
+        account("b", windows(40.0, "2026-12-30T11:00:00Z")),
+        account("c", json!([])),
+    ]);
+    let fixture = app.resolve::<SnapshotFixture>().await;
+    *fixture.0.lock().unwrap() = Some(
+        serde_json::to_vec(&json!({
+            "collected_at": "2026-12-30T10:40:00Z", "accounts": accounts, "models": [], "offered": {},
+            "providers": [{"provider": "claude", "accounts": accounts, "windows": []}],
+        }))
+        .unwrap(),
+    );
+    let mut report =
+        json!({"node": NODE, "observed_at": now, "roles": {}, "tools": {}, "settings": ""});
+    report["reboot_required"] = json!(true);
+    let reported = serde_json::from_value(report).unwrap();
+    assert!(state.node_states.record(reported, now));
+
+    let full = show(&state, &*host, &hub).await;
+    assert_eq!(full["scope"], "fleet");
+    // One time for everything, in whole seconds.
+    assert_eq!(full["end"], "2026-12-30T10:42:05Z");
+    assert_eq!(full["start"], "2026-12-29T11:00:00Z");
+    assert_eq!(
+        full["previous"],
+        json!({"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"})
+    );
+    assert_eq!(
+        json!([full["step_seconds"], full["buckets"], full["last_partial"]]),
+        json!([3600, 24, true])
+    );
+    let runs = agent.runs();
+    let asked = runs
+        .iter()
+        .rev()
+        .find(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+    assert_eq!(asked.unwrap().params["end"], full["end"]);
+    let series = |body: &Value, metric: &str, group: &str| {
+        let all = body["series"].as_array().unwrap().iter();
+        let mut own = all.filter(|one| one["metric"] == metric && one["group"] == group);
+        own.next().unwrap_or(&Value::Null).clone()
+    };
+    let failed = series(&full, "operations", "failed");
+    for (window, total) in [("current", 18.0), ("previous", 18.0)] {
+        let window = &failed[window];
+        assert_eq!(window["values"], json!(vec![0.75; 24]));
+        assert_eq!(window["value"], total);
+        assert_eq!(window["coverage"], "complete");
+        assert_eq!(window["incomplete"], json!([]));
+    }
+    assert_eq!(failed["estimated"], true);
+
+    // The limits that still hold, with how many accounts report them, and no account.
+    let limits = json!([{
+        "ref": {"type": "ai_provider", "id": "claude"}, "name": "Claude", "active_accounts": 3, "disabled_accounts": 0,
+        "windows": [{"id": "5h", "used_percent": 30.0, "resets_at": "2026-12-30T11:00:00Z", "covered_accounts": 2, "total_accounts": 3}],
+        "path": "/api/v1/ai-router/providers/claude",
+    }]);
+    assert_eq!(full["now"]["ai_limits"], limits);
+    assert_eq!(
+        full["sources"]["ai_limits"],
+        json!({"status": "partial", "reason": null, "observed_at": "2026-12-30T10:40:00Z"})
+    );
+    let restarts = full["now"]["restarts"].as_array().unwrap();
+    let restart = |name: &str| restarts.iter().find(|one| one["name"] == name).unwrap();
+    assert_eq!(restart(NODE)["required"], true);
+    assert_eq!(
+        restart(EXPORTER)["required"],
+        Value::Null,
+        "no report is no answer"
+    );
+    assert_eq!(full["sources"]["restarts"]["status"], "partial");
+    assert_eq!(full["sources"]["blockers"]["status"], "available");
+    assert_eq!(full["now"]["blockers"]["count"], 0);
+
+    // Metrics answers too late. Its series are there as gaps, and all else is as before.
+    let slow = Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(Arc::clone(agent));
+    let late = AppState {
+        bus: Arc::new(slow.with_call_delay(Duration::from_mins(1))),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late_host = crate::extension_host::host(Arc::new(late), github);
+    let left = show(&state, &late_host, &hub).await;
+    assert_eq!(left["sources"]["metrics"], gap("timed_out"));
+    let failed = series(&left, "operations", "failed");
+    assert_eq!(failed["current"]["values"], json!(vec![Value::Null; 24]));
+    assert_eq!(failed["current"]["value"], Value::Null);
+    assert_eq!(
+        failed["current"]["incomplete"],
+        json!([{"first": 0, "last": 23, "coverage": "gap", "reasons": ["timed_out"]}])
+    );
+    assert_eq!(left["now"]["ai_limits"], limits);
+    for part in ["ai_limits", "restarts", "blockers", "failed_operations"] {
+        assert_eq!(left["sources"][part], full["sources"][part], "{part}");
+    }
+    assert_eq!(left["now"]["restarts"], full["now"]["restarts"]);
+
+    // However many tasks and Operations there are, the node is asked once, and the database as often as before.
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::clone(&statements);
+    laravel::db::listen(move |_| {
+        counting.fetch_add(1, Ordering::Relaxed);
+    });
+    let cost = async || {
+        let (before, asked) = (statements.load(Ordering::Relaxed), agent.runs().len());
+        let shown = show(&state, &*host, &hub).await;
+        let cost = statements.load(Ordering::Relaxed) - before;
+        ((cost, agent.runs().len() - asked), shown)
+    };
+    let (few, _) = cost().await;
+    assert_eq!(few.1, 1);
+    for statement in [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
+         SELECT printf('00000000-0000-4000-8000-%012d', i), (SELECT id FROM nodes WHERE name = 'services'), 'node.action',
+             '{\"secret\": \"synthetic-hunter2\"}', 'failed', '\"synthetic-hunter2\"', 'synthetic-hunter2', 'synthetic.failed',
+             '2026-12-30 09:00:00+00:00', '2026-12-30 09:30:00+00:00' FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at, attention_reason, attention_message, attention_since)
+         SELECT 42, i, 'Task ' || i, 'synthetic-hunter2', CASE WHEN i % 2 THEN 'cancelled' ELSE 'reviewing' END, 't', 't',
+             CASE WHEN i % 2 THEN '2026-12-30 08:00:00+00:00' END, CASE WHEN i % 2 THEN NULL ELSE 'check_failed' END,
+             'synthetic-hunter2', CASE WHEN i % 2 THEN NULL ELSE '2026-12-30 08:00:00+00:00' END FROM n",
+    ] {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+    let (many, shown) = cost().await;
+    assert_eq!(many, few);
+    let names = |list: &Value| -> Vec<_> {
+        let found = list["found"].as_array().unwrap().iter();
+        found
+            .map(|one| {
+                (
+                    one["name"].clone(),
+                    one["ref"]["id"].clone(),
+                    one["code"].clone(),
+                )
+            })
+            .collect()
+    };
+    let blockers = names(&shown["now"]["blockers"]);
+    assert_eq!(shown["now"]["blockers"]["count"], 150);
+    assert_eq!(blockers.len(), 5);
+    assert_eq!(
+        (&blockers[0].0, &blockers[0].2),
+        (&json!("Task 2"), &json!("check_failed"))
+    );
+    let cancelled = names(&shown["items"]["cancelled_tasks"]);
+    assert_eq!((cancelled.len(), &cancelled[0].0), (5, &json!("Task 299")));
+    assert_eq!(shown["items"]["failed_operations"]["more"], true);
+    // No key, account, brief, message or result comes along.
+    for secret in ["hunter2", EMAIL, "synthetic.json"] {
+        assert!(!shown.to_string().contains(secret), "{secret}");
+    }
+
+    // A caller without Hub access is told nothing about the fleet, and these sources are not asked for it.
+    let limited = show(&state, &*host, &caller(EXPORTER).await).await;
+    assert_eq!(limited["scope"], "granted");
+    for source in ["ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(limited["sources"][source], gap("fleet_access_required"));
+    }
+    assert_eq!(limited["now"]["ai_limits"], Value::Null);
+    assert_eq!(series(&limited, "tokens", "input"), Value::Null);
+    assert_eq!(limited["models"], Value::Null);
+    assert_eq!(
+        limited["omitted"],
+        json!(["multi_node_operations", "operation_seconds", "tokens"])
+    );
+    assert_eq!(limited["items"]["failed_operations"]["found"], json!([]));
+
+    for (path, code) in [
+        ("", 422),
+        ("?period=1h", 422),
+        ("?period=24h&scope=fleet", 422),
+        ("?period=24h", 200),
+    ] {
+        let response = app.get(format!("/api/v1/insights/dashboard{path}")).await;
+        response.assert_status(code);
+    }
+    let over_mcp = tool(app, "insights-dashboard", json!({"period": "7d"})).await;
+    // The agent says too much about a week, so nothing of that is shown.
+    assert_eq!(over_mcp["data"]["sources"]["metrics"], gap("unavailable"));
+    assert_eq!(over_mcp["data"]["buckets"], 56);
+}
+
+type Change = fn(&dashboard::Query, &mut dashboard::Reply);
+
+/// What the agent of [`testing_known`] leaves out of an answer that has everything.
+struct Left(Arc<Mutex<Change>>);
+
+/// An agent that knows everything about both windows, but for what [`Left`] takes away.
+fn testing_known() -> Application {
+    let left: Arc<Mutex<Change>> = Arc::new(Mutex::new(|_, _| {}));
+    let change = Arc::clone(&left);
+    let builder = crate::app::testing_builder(move |state| {
+        let change = Arc::clone(&change);
+        let agent = Agent::new(move |kind, params| {
+            if kind != rpc::kind::METRICS_DASHBOARD {
+                return Ok(json!({}));
+            }
+            let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+            let mut reply = known(&query);
+            (*change.lock().unwrap())(&query, &mut reply);
+            Ok(serde_json::to_value(reply).unwrap())
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+    crate::app::testing_mcp_from(builder.with_services(move |services| {
+        services.instance(Left(Arc::clone(&left)));
+    }))
+}
+
+fn whole(value: f64) -> dashboard::Count {
+    dashboard::Count::new(Some(value), BTreeSet::new())
+}
+
+fn missing(reason: dashboard::Reason) -> dashboard::Count {
+    dashboard::Count::new(None, BTreeSet::from([reason]))
+}
+
+/// An answer without any gap: every series, one model, and each machine with its volume.
+fn known(query: &dashboard::Query) -> dashboard::Reply {
+    use dashboard::{
+        Change, Disk, Forecast, Metric, ModelTokens, Models, NoForecast, Reply, Series, Volume,
+    };
+
+    let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
+    let mut reply = Reply::assemble(query, Some(scraped), |_, _, _| whole(0.5));
+    reply.models = query.reach.fleet.then(|| Models {
+        found: vec![ModelTokens {
+            provider: "synthetic".into(),
+            model: "old".into(),
+            current: whole(4.0),
+            previous: whole(2.0),
+            change: Change::between(&whole(2.0), &whole(4.0)),
+        }],
+        reasons: BTreeSet::new(),
+    });
+    for machine in &mut reply.machines {
+        machine.newest_scrape = Some(scraped);
+        machine.cpu = Series::build(query, Metric::Cpu, "busy", |_| whole(0.5));
+        machine.memory = Series::build(query, Metric::Memory, "used", |_| whole(0.5));
+        machine.disk = Disk {
+            fullest: Some(Volume {
+                mountpoint: "/".into(),
+                size_bytes: 100.0,
+                available_bytes: 50.0,
+                used: 0.5,
+                // That there is no forecast yet is no gap: the volume itself is known.
+                forecast: Forecast::None {
+                    reason: NoForecast::MissingHistory,
+                },
+            }),
+            reasons: BTreeSet::new(),
+        };
+    }
+    reply
+}
+
+/// Takes one window of every series, of the machines too.
+fn one_window(reply: &mut dashboard::Reply, current: bool) {
+    let gap = || missing(dashboard::Reason::MissedScrapes);
+    let machines = reply.machines.iter_mut();
+    let machines = machines.flat_map(|one| [&mut one.cpu, &mut one.memory]);
+    for series in reply.series.iter_mut().chain(machines) {
+        series.change = None;
+        if current {
+            series.current = gap();
+            series.buckets.iter_mut().for_each(|one| one.count = gap());
+        } else {
+            series.previous = gap();
+            series.earlier.iter_mut().for_each(|one| *one = gap());
+        }
+    }
+}
+
+/// Takes all that was read, for `reason`.
+fn nothing(query: &dashboard::Query, reply: &mut dashboard::Reply, reason: dashboard::Reason) {
+    let scraped = reply.newest_scrape;
+    *reply = dashboard::Reply::gap(query, reason);
+    reply.newest_scrape = scraped;
+}
+
+/// A model that was first used after the previous window ended, or not since.
+fn model(reply: &mut dashboard::Reply, current: dashboard::Count, previous: dashboard::Count) {
+    reply
+        .models
+        .as_mut()
+        .unwrap()
+        .found
+        .push(dashboard::ModelTokens {
+            provider: "synthetic".into(),
+            model: "other".into(),
+            change: dashboard::Change::between(&previous, &current),
+            current,
+            previous,
+        });
+}
+
+/// Metrics is available only when every number it can have is there in both windows, of every series, model and machine. What it
+/// does know stays, with its gaps and the time of the last scrape.
+#[laravel::test(app = testing_known)]
+async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_missing(
+    app: Application,
+) {
+    use dashboard::{Period, Reason};
+
+    seed_metrics_node(&app).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let left = app.resolve::<Left>().await;
+    let caller = crate::access::caller(SERVING_IP.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |period: Period, change: Change| {
+        *left.0.lock().unwrap() = change;
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let scraped = "2026-12-30T10:41:31Z";
+    let is = |status: &str, reason: Value| json!({"status": status, "reason": reason, "observed_at": scraped});
+    let (available, partial) = (is("available", json!(null)), is("partial", json!(null)));
+
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, shown: &Value, expected: &Value| {
+        let found = &shown["sources"]["metrics"];
+        if found != expected {
+            wrong.push(format!("{name}: {found}, not {expected}"));
+        }
+    };
+    for period in [Period::Day, Period::Week, Period::Month] {
+        let shown = show(period, |_, _| {}).await;
+        check("everything", &shown, &available);
+    }
+
+    // The case of a fleet that starts to use another model: its tokens by type are complete, and the model has no past.
+    let shown = show(Period::Day, |_, reply| {
+        model(reply, whole(7.0), missing(Reason::Absent));
+    })
+    .await;
+    check("a new model", &shown, &partial);
+    let new = &shown["models"]["found"][1];
+    assert_eq!(
+        new["current"],
+        json!({"value": 7.0, "coverage": "complete", "reasons": []})
+    );
+    assert_eq!(
+        new["previous"],
+        json!({"value": null, "coverage": "gap", "reasons": ["absent"]})
+    );
+    assert_eq!(new["change"], Value::Null);
+    assert_eq!(shown["models"]["reasons"], json!([]));
+    let tokens = shown["series"].as_array().unwrap().iter();
+    let mut tokens = tokens.filter(|one| one["metric"] == "tokens");
+    assert!(tokens.all(|one| one["previous"]["coverage"] == "complete"));
+
+    let partly: [(&str, Change); 10] = [
+        ("a model that is used no more", |_, reply| {
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+        ("a model that is partly observed", |_, reply| {
+            let short = dashboard::Count::new(Some(3.0), BTreeSet::from([Reason::UnknownStart]));
+            model(reply, whole(7.0), short);
+        }),
+        ("no model could be read", |_, reply| {
+            reply.models = Some(dashboard::Models::gap(Reason::TimedOut));
+        }),
+        ("one bucket of the current window", |_, reply| {
+            reply.series[0].buckets[3].count = missing(Reason::MissedScrapes);
+        }),
+        ("one bucket of the previous window", |_, reply| {
+            reply.machines[0].cpu.earlier[3] = missing(Reason::MissedScrapes);
+        }),
+        ("no volume of a machine", |_, reply| {
+            reply.machines[0].disk = dashboard::Disk::gap(Reason::Absent);
+        }),
+        ("only the current window", |_, reply| {
+            one_window(reply, false)
+        }),
+        ("only the previous window", |_, reply| {
+            one_window(reply, true)
+        }),
+        ("only a volume", |query, reply| {
+            let disk = reply.machines[0].disk.clone();
+            nothing(query, reply, Reason::TimedOut);
+            reply.machines[0].disk = disk;
+        }),
+        ("only the past of a model", |query, reply| {
+            nothing(query, reply, Reason::TimedOut);
+            reply.models.as_mut().unwrap().reasons.clear();
+            model(reply, missing(Reason::Absent), whole(7.0));
+        }),
+    ];
+    for (name, change) in partly {
+        let shown = show(Period::Day, change).await;
+        check(name, &shown, &partial);
+        let machine = &shown["machines"][0];
+        for series in [&shown["series"][0], &machine["cpu"], &machine["memory"]] {
+            let (current, previous) = (&series["current"], &series["previous"]);
+            match name {
+                "only the current window" => {
+                    assert_eq!(
+                        json!([current["value"], current["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(previous["value"], Value::Null);
+                    assert_eq!(previous["reasons"], json!(["missed_scrapes"]));
+                }
+                "only the previous window" => {
+                    assert_eq!(
+                        json!([previous["value"], previous["values"][0]]),
+                        json!([0.5, 0.5])
+                    );
+                    assert_eq!(current["value"], Value::Null);
+                    assert_eq!(current["reasons"], json!(["missed_scrapes"]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // That nothing finished is all there is to know about how long it took.
+    let shown = show(Period::Day, |_, reply| {
+        for series in &mut reply.series {
+            if series.metric == dashboard::Metric::OperationSeconds {
+                series.change = None;
+                series.previous = missing(Reason::NoEvents);
+                series.earlier.fill(missing(Reason::NoEvents));
+            }
+        }
+    })
+    .await;
+    check("nothing finished", &shown, &available);
+
+    // Deploys succeeded and no merge is known to have come with them: there are none, and no time that they took.
+    let shown = show(Period::Day, |query, reply| {
+        use dashboard::{Metric, Series};
+        for series in &mut reply.series {
+            let count = match series.metric {
+                Metric::DeliveredMerges => whole(0.0),
+                Metric::MergeToProductionSeconds => missing(Reason::NoEvents),
+                _ => continue,
+            };
+            *series = Series::build(query, series.metric, &series.group, |_| count.clone());
+        }
+    })
+    .await;
+    check("no merge was matched", &shown, &available);
+    let one = |metric: &str, group: &str| {
+        let mut all = shown["series"].as_array().unwrap().iter();
+        let own = all.find(|one| one["metric"] == metric && one["group"] == group);
+        own.unwrap().clone()
+    };
+    assert_eq!(
+        one("production_deploys", "succeeded")["current"]["value"],
+        0.5
+    );
+    assert_eq!(one("delivered_merges", "matched")["current"]["value"], 0.0);
+    for quantile in ["p50", "p95"] {
+        let time = one("merge_to_production_seconds", quantile);
+        for window in ["current", "previous"] {
+            assert_eq!(time[window]["value"], Value::Null);
+            assert_eq!(time[window]["values"], json!(vec![Value::Null; 24]));
+            assert_eq!(time[window]["coverage"], "gap");
+            assert_eq!(time[window]["reasons"], json!(["no_events"]));
+        }
+        assert_eq!(time["change"], Value::Null);
+    }
+
+    // Without any number the reason says why, and the last scrape is still known.
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::TimedOut)
+    })
+    .await;
+    check(
+        "all of it is late",
+        &shown,
+        &is("unavailable", json!("timed_out")),
+    );
+    let shown = show(Period::Day, |query, reply| {
+        nothing(query, reply, Reason::MissedScrapes)
+    })
+    .await;
+    check(
+        "nothing was scraped long enough",
+        &shown,
+        &is("unavailable", json!("unavailable")),
+    );
+
+    // The machines have exporters of their own. When only the counters were not scraped of late, the newest scrape is one of those.
+    let shown = show(Period::Day, |_, reply| {
+        reply.newest_scrape = None;
+        one_window(reply, true);
+        let first = &mut reply.machines[0];
+        first.cpu = dashboard::Series {
+            change: None,
+            ..first.memory.clone()
+        };
+        first.cpu.metric = dashboard::Metric::Cpu;
+        first.cpu.group = "busy".into();
+    })
+    .await;
+    check("only a machine was scraped", &shown, &partial);
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
 /// that they answer the question and compare what is complete.
 #[laravel::test(app = testing)]
 async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
-    use dashboard::{Count, Period, Query, Reason, Reply, Scope};
+    use dashboard::{Count, Period, Query, Reach, Reason, Reply, Scope};
     use orbit_bus_proto::fleet;
 
     seed_metrics_node(&app).await;
@@ -472,10 +1150,15 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
         let query = Query {
             scope: Scope::Project { id },
             epoch: uuid::Uuid::from_u128(1),
+            reach: Reach {
+                projects: vec![id],
+                ..Reach::default()
+            },
             end: "2026-12-30T10:42:05Z".parse().unwrap(),
             period: Period::Day,
         };
-        (query, host.metrics_dashboard(&node, &query).await.unwrap())
+        let reply = host.metrics_dashboard(&node, &query).await.unwrap();
+        (query, reply)
     };
     let (_, reply) = ask(1).await;
     for series in &reply.series {
@@ -697,6 +1380,14 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .await
         .assert_forbidden()
         .assert_json_path("error.code", "metrics.scraper_required");
+    // The same holds for the rolling task metrics, which are empty while Tasks is off.
+    app.get(TASK_INSIGHTS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    let rolling = app.get(TASK_INSIGHTS).with_ip(NODE_IP).await;
+    assert_eq!(rolling.assert_ok().text(), "");
     let scraped = app.get(COUNTERS).with_ip(NODE_IP).await;
     scraped
         .assert_ok()
@@ -712,6 +1403,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         "{scraped}"
     );
     assert_dashboard_stays_in_scope(&app).await;
+    assert_dashboard_keeps_what_a_late_source_leaves(&app).await;
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())
@@ -736,10 +1428,13 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         [
             action::ROUTE_CADDY_CONVERGE,
             action::PROCESS_DESTROY,
-            action::PROCESS_DESTROY
+            action::PROCESS_DESTROY,
+            rpc::kind::METRICS_TASK_FACTS
         ]
     );
     assert_eq!(runs[3].params["sites"], json!([]));
+    // Last, the node deletes its copy of the task facts. One that does not answer that keeps nobody from leaving.
+    assert_eq!(runs[6].params, json!("forget"));
     app.get(DISCOVERY)
         .with_ip(NODE_IP)
         .await

@@ -1182,9 +1182,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_the_shape_proofs_run_once_per_lane(self):
         """CI's contracts job runs check-shape.sh after fetching the locked dependencies (it is
-        offline); the api job runs check-hub-api.sh --no-negative, so not again. Locally the full
-        check-hub-api.sh runs it as step 5g, so check.py adds it to the contracts group only
-        when the API contract is not selected."""
+        offline), and check.py's contracts group runs it too, beside the API contract or without it."""
         import yaml
         jobs = yaml.safe_load((ROOT / ".github/workflows/conn-checks.yml").read_text())["jobs"]
         runs = [(job, step.get("run", "")) for job, spec in jobs.items() for step in spec.get("steps", [])]
@@ -1193,15 +1191,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
         script = shape[0][1]
         self.assertLess(script.index("cargo fetch --locked"), script.index("hub-openapi/check-shape.sh"))
         api = " ".join(run for job, run in runs if job == "api")
-        self.assertIn("contracts/check-hub-api.sh --no-negative", api)
+        self.assertIn("contracts/check-hub-api.sh --keep-routes", api)
         label = "exporter shape proofs (hub-openapi/check-shape.sh)"
-        steps, _ = selected("contracts/Cargo.lock")
-        self.assertIn(("contracts", label), steps)
-        self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), steps)
-        steps, _ = selected(f"{EXPORTER}/src/lib.rs")
-        self.assertNotIn(("contracts", label), steps)
-        self.assertTrue(any(g == "api-contract" and "negatives" in l for g, l in steps))
-        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), steps)
+        for path, hub_api in (("contracts/Cargo.lock", False), (f"{EXPORTER}/src/lib.rs", True)):
+            labels = [(s.group, s.label) for s in check.plan([path])[0]]
+            self.assertEqual(any(l.startswith("contracts/check-hub-api.sh") for _, l in labels), hub_api, path)
+            self.assertEqual(labels.count(("contracts", label)), 1, path)
+            self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), labels)
+        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), labels)
 
     def test_the_typescript_contract_runs_its_own_check_only(self):
         """contracts/typescript is no Cargo package: every file in it runs check.sh in the panels lane
@@ -2092,7 +2089,7 @@ class HubInventorySelection(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(check.selection([path])[0].releases, [])
         steps, _ = selected(f"{orbit}/src/held_session.rs")
-        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"),
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client)"),
                       steps)
         # Focused: the rest of conn-orbit runs its own checks, not the API job.
         for path in (f"{orbit}/src/board.rs", f"{orbit}/src/tasks.rs", f"{orbit}/src/lib.rs"):
@@ -2135,13 +2132,12 @@ class LocalSteps(unittest.TestCase):
         # conn-hub-api is its own workspace, but the generator writes the library that
         # conn-orbit and conn-server build: an input change runs the contract and their checks.
         steps, info = selected("conn/apps/server/crates/conn-hub-api/operations.txt")
-        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)"), steps)
+        self.assertIn(("api-contract", "contracts/check-hub-api.sh (served document to generated client)"), steps)
         self.assertIn(("api-contract", "operations against docs/openapi.json"), steps)
         self.assertTrue({"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
                         <= set(info["jobs"]), info["jobs"])
         step = next(s for s in check.plan(["conn/apps/server/crates/conn-hub-api/operations.txt"])[0]
                     if s.label.startswith("contracts/check-hub-api.sh"))
-        # The local run keeps the negative proofs; hosted CI passes --no-negative.
         self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-hub-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
@@ -2197,7 +2193,7 @@ class TaskCheckProfile(unittest.TestCase):
     """--task-check, monorepo/task-check.sh's profile: the steps hosted CI runs on parallel runners are skipped
     with a reason; every other step, and plan and run without the flag, are unchanged."""
 
-    HUB_API = "contracts/check-hub-api.sh (served document to generated client, negatives)"
+    HUB_API = "contracts/check-hub-api.sh (served document to generated client)"
     DOCUMENT_DIFF = ("docs/openapi.json", "crates/hub/src/app.rs")
 
     @classmethod
@@ -2289,7 +2285,7 @@ esac
             with self.subTest(tools=tools), tempfile.TemporaryDirectory() as folder, \
                     patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
                 for name in tools:
-                    (Path(folder) / name).symlink_to("/bin/true")
+                    (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
                 server, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
                                        graphs=GRAPHS, workspace=WORKSPACE)
                 fixture, _ = check.plan(["conn/apps/server/fixtures/decode-check/src/lib.rs"],
@@ -2325,7 +2321,7 @@ esac
         }
         with tempfile.TemporaryDirectory() as folder:
             for name in ("mold", "ld.mold"):
-                (Path(folder) / name).symlink_to("/bin/true")
+                (Path(folder) / name).symlink_to(shutil.which("true", path=os.defpath))
             expected = f"-C link-arg=-fuse-ld=mold -C link-arg=-B{folder}"
             for arch, var in (
                 ("x86_64", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
@@ -2378,7 +2374,6 @@ esac
                 "conn-server-release-tools": ("conn-server-checks", "conn_server"),
                 "conn-ios": ("conn-ios", "conn_ios_rust" if step.label == "UniFFI bindings current" else "conn_ios"),
                 "api-contract": ("conn-checks", "conn_hub_api"),
-                "conn-hub-api": ("conn-checks", "conn_hub_api"),
                 "contracts": ("conn-checks", "conn_contracts"),
                 "remote-control": ("remote-control", None),
                 "orbit-core-yaml-nightly": ("rust", "core_yaml_nightly"),
@@ -2466,26 +2461,23 @@ esac
         self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling", "conn-checks"})
         local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
         deferred = {(s.group, s.label) for s in steps if s.deferred}
-        self.assertTrue({("orbit", "clippy"),
+        self.assertTrue({("orbit", "clippy"), ("api-contract", self.HUB_API),
                          ("api-contract", "operations against docs/openapi.json")} <= local, local)
         self.assertNotIn(("orbit", "fmt"), local)
         self.assertIn(("orbit", "test"), deferred)
-        self.assertIn(("api-contract", self.HUB_API), deferred)
 
-    def test_generated_client_runs_standalone_and_keeps_independent_consumers(self):
+    def test_generated_client_runs_its_contract_and_keeps_independent_consumers(self):
         api = "conn/apps/server/crates/conn-hub-api"
         generated = [f"{api}/{p}" for p in ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")]
-        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
         for paths in (*([p] for p in generated), [*generated, "docs/openapi.json"]):
             with self.subTest(paths=paths):
                 steps, _ = self.cli_steps(*paths)
                 local = [s for s in steps if not s.deferred and not s.needs]
                 self.assertFalse({"conn-core", "conn-server", "conn-ios"} & {s.group for s in local})
                 self.assertTrue(any(s.argv[-1] == "api-drift" for s in local))
-                self.assertEqual([(s.cwd, s.argv) for s in local if s.group == "conn-hub-api"], [
-                    ("conn/apps/server", ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"])])
-                self.assertIn(("conn-hub-api", "test"), {(s.group, s.label) for s in steps if s.deferred})
-                self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci", "conn-checks"})
+                # It checks the generated client and runs the crate's tests.
+                self.assertIn(self.HUB_API, {s.label for s in local})
+                self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"})
         for extra in (f"{api}/src/held_session.rs", f"{api}/Cargo.toml", "conn/crates/conn-ffi/src/lib.rs",
                       "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/hub-shared-operations/src/lib.rs"):
             with self.subTest(extra=extra):
@@ -2526,11 +2518,33 @@ esac
             git("commit", "-qm", "base")
             git("mv", old, new)
             (Path(folder) / other).touch()
-            args = argparse.Namespace(paths=None, worktree=True, diff=None)
+            args = argparse.Namespace(paths=None, worktree=True, since=None, diff=None)
             self.assertEqual(check.changed_paths(args), sorted([old, new, other]))
             git("commit", "-qm", "rename")
             args.diff = "HEAD~1..HEAD"
             self.assertEqual(check.changed_paths(args), sorted([old, new]))
+
+    def test_since_keeps_a_file_whose_edit_the_working_tree_reverts(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
+            def git(*args):
+                return check.git("-c", "user.name=test", "-c", "user.email=t@example.invalid", *args).strip()
+            committed, staged = Path(folder) / "committed", Path(folder) / "staged"
+            git("init", "-q")
+            for path in (committed, staged):
+                path.write_text("base")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            committed.write_text("edited")
+            git("commit", "-qam", "edit")
+            staged.write_text("edited")
+            git("add", ".")
+            for path in (committed, staged):
+                path.write_text("base")
+            self.assertEqual(git("diff", "--name-only", base), "")
+            args = argparse.Namespace(paths=None, worktree=False, since=base, diff=None)
+            self.assertEqual(check.changed_paths(args), ["committed", "staged"])
 
     def test_only_direct_orbit_crates_run_clippy_and_unit_tests(self):
         projects = "crates/hub-projects/src/github/actions/mod.rs"
@@ -2548,7 +2562,8 @@ esac
                 packages = original["orbit_packages"]
                 self.assertIn("orbit-hub", packages)
                 if direct == ["orbit-agent"]:
-                    self.assertEqual(packages, ["orbit-agent", "orbit-hub"])
+                    # orbit-ext-metrics and orbit-ext-tasks test what the agent makes of theirs, so their tests depend on it.
+                    self.assertEqual(packages, ["orbit-agent", "orbit-ext-metrics", "orbit-ext-tasks", "orbit-hub"])
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_clippy_packages"], direct)
                 orbit_local = [s for s in steps if s.group == "orbit" and not s.deferred and not s.needs]
@@ -3399,10 +3414,10 @@ esac
             self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
             self.assertFalse(step.needs)
 
-    def test_an_openapi_diff_defers_hub_api_and_orbit_tests_and_keeps_lint(self):
+    def test_an_openapi_diff_runs_the_hub_api_contract_and_lint_and_defers_orbit_tests(self):
         kept, deferred = self.profiled(*self.DOCUMENT_DIFF)
-        self.assertTrue({("api-contract", self.HUB_API), ("orbit", "test")} <= deferred, deferred)
-        self.assertTrue({("api-contract", "operations against docs/openapi.json"),
+        self.assertIn(("orbit", "test"), deferred)
+        self.assertTrue({("api-contract", self.HUB_API), ("api-contract", "operations against docs/openapi.json"),
                          ("orbit", "fmt"), ("orbit", "clippy")} <= kept, kept)
         # A document-only OpenAPI change selects no Conn Server check to defer.
         self.assertFalse(any(g == "conn-server" for g, _ in kept | deferred))
@@ -3414,10 +3429,16 @@ esac
                          ("conn-server", "musl release build")} <= deferred, deferred)
         self.assertIn(("conn-server", "tools/check.sh --group fast-lint"), kept)
 
-    def test_a_change_to_only_the_deferred_script_still_runs_checks(self):
-        kept, deferred = self.profiled("contracts/check-hub-api.sh")
-        self.assertEqual(deferred, {("api-contract", self.HUB_API)})
-        self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
+    def test_every_hub_api_input_runs_the_contract(self):
+        api = "conn/apps/server/crates/conn-hub-api"
+        for path in ("contracts/check-hub-api.sh", "docs/openapi.json", "contracts/conn-session.json",
+                     "contracts/hub-inventory/callers.json", f"{api}/src/types.rs", f"{api}/src/held_session.rs",
+                     "conn/crates/conn-orbit/src/profile.rs", "contracts/hub-shared-operations/src/wire.rs"):
+            with self.subTest(path):
+                steps, _ = self.cli_steps(path)
+                step, = [s for s in steps if s.argv == ["contracts/check-hub-api.sh"]]
+                self.assertEqual((step.label, step.deferred, step.needs), (self.HUB_API, "", ""))
+                self.assertFalse(check.static_step(step))
 
     def test_plan_and_run_without_the_flag_are_unchanged(self):
         for paths in (self.DOCUMENT_DIFF, ("conn/apps/server/src/main.rs",)):
@@ -3429,7 +3450,8 @@ esac
         self.assertNotIn("deferred", out)
         self.assertIn(f"    [api-contract] {self.HUB_API}", out)
         out = self.cli("plan", "--task-check", "--paths", *self.DOCUMENT_DIFF)
-        self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [api-contract] {self.HUB_API}", out)
+        self.assertIn(f"    [api-contract] {self.HUB_API}", out)
+        self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [orbit] test", out)
         self.assertIn('"deferred": [', out)
 
     def cli(self, *argv):
@@ -3440,11 +3462,10 @@ esac
         return out.getvalue()
 
     def fake_steps(self):
-        # The deferred programs' folder is `monorepo`, where neither script exists: run without the flag, they
+        # The deferred programs' folder is `monorepo`, where that script does not exist: run without the flag, they
         # are missing tools (setup failures), never the real 30-minute scripts.
         return [
             check.Step("api-contract", "drift", ".", ["true"]),
-            check.Step("api-contract", "script", "monorepo", ["contracts/check-hub-api.sh"]),
             check.Step("conn-server", "rust", ".", ["true"]),
             check.Step("conn-server", "flows", "monorepo", ["tools/check.sh", "--group", "flows"]),
             check.Step("conn-server", "musl", "monorepo", ["cargo", "build-musl-release"], needs="musl-gcc"),
@@ -3468,13 +3489,13 @@ esac
         self.assertEqual({k: document[k] for k in ("status", "exit_code", "failures")},
                          {"status": "passed", "exit_code": 0, "failures": {"check": 0, "setup": 0}})
         self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
-            ("plan", "passed", None), ("drift", "passed", None), ("script", "skipped", check.DEFERRED_REASON), ("rust", "passed", None),
+            ("plan", "passed", None), ("drift", "passed", None), ("rust", "passed", None),
             ("flows", "skipped", check.DEFERRED_REASON), ("musl", "skipped", check.DEFERRED_REASON)])
         self.assertIn(f"SKIP  [conn-server] flows: {check.DEFERRED_REASON}", out)
-        self.assertIn("2 passed, 0 inapplicable (platform or live), 3 deferred to hosted CI, 0 failed", out)
-        # Without the flag the same steps are run as before: here, three missing tools.
+        self.assertIn("2 passed, 0 inapplicable (platform or live), 2 deferred to hosted CI, 0 failed", out)
+        # Without the flag the same steps are run as before: here, two missing tools.
         code, out, document = self.strict_run(self.fake_steps(), task_check=False)
-        self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 3}), out)
+        self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 2}), out)
         self.assertFalse(any(r["result"] == "skipped" for r in document["steps"]))
 
     def test_a_task_check_run_that_executes_nothing_fails_without_strict(self):
@@ -3522,13 +3543,13 @@ esac
 
     def test_strict_failures_and_the_zero_executed_guard_hold(self):
         failing = check.Step("orbit", "clippy", ".", ["sh", "-c", "exit 3"])
-        code, out, document = self.strict_run([failing, *self.fake_steps()[1:2]])
+        code, out, document = self.strict_run([failing, *self.fake_steps()[2:3]])
         self.assertEqual((code, document["status"]), (1, "check_failure"), out)
         # Only deferred steps: nothing executed, a setup failure, never a pass.
-        code, out, document = self.strict_run([s for s in self.fake_steps() if s.label in ("script", "flows")])
+        code, out, document = self.strict_run([s for s in self.fake_steps() if s.label == "flows"])
         self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
         self.assertEqual([(r["step"], r["result"]) for r in document["steps"]],
-                         [("plan", "passed"), ("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
+                         [("plan", "passed"), ("flows", "skipped"), ("executed", "failed")])
         self.assertIn("no check step ran", out)
 
     def test_linux_stops_at_first_failure_and_reports_it(self):
@@ -3774,7 +3795,8 @@ exit "$STATUS"
                                   graphs=GRAPHS, workspace=WORKSPACE)
             check.task_check_profile(steps)
             self.assertEqual({(s.group, s.label, s.deferred) for s in steps if s.deferred},
-                             {("api-contract", TaskCheckProfile.HUB_API, check.DEFERRED_REASON),
+                             {("contracts", "fetch (check-shape.sh is offline)", check.DEFERRED_REASON),
+                              ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", check.DEFERRED_REASON),
                               ("orbit", "test", check.DEFERRED_REASON),
                               ("orbit", "live NATS tests", check.DEFERRED_REASON),
                               ("contracts", "test", check.DEFERRED_REASON)})

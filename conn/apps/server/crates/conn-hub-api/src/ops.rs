@@ -659,7 +659,7 @@ impl crate::HubOperation for TaskInsights {
     const PATH_TEMPLATE: &'static str = "/api/v1/task-insights";
     const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
     const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 409, 422];
+    const ERROR_STATUSES: &'static [u16] = &[403, 409, 422, 503];
     type Body = crate::NoBody;
     type Success = crate::types::TaskInsightsResponse;
     type Error = crate::types::ErrorResponse;

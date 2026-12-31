@@ -85,17 +85,26 @@ The Hub counts what happens in the fleet as it happens, and Prometheus reads the
 | `orbit_operations_total` | `kind`, `node`, `status` | Finished [Operations](/concepts/operations). `status` is `succeeded`, `failed` or `cancelled`. |
 | `orbit_operation_duration_seconds` | `kind` | A histogram of the time from an Operation's creation to its finish, with buckets from 1 second to 2 hours. |
 | `orbit_production_deploys_total` | `project_id`, `result` | Finished deploys of production Instances, `succeeded` or `failed`. Rollbacks, development Instances and Hub releases do not count. |
+| `orbit_merge_to_production_seconds` | `project_id` | A histogram of the time from a task's merge to the finish of the first production deploy that contains it, with buckets from 1 minute to 30 days. |
 | `orbit_task_results_total` | `project_id`, `result` | Top-level tasks that were `completed` or `cancelled`. Subtasks do not count. |
+| `orbit_task_merges_total` | `project_id` | Top-level tasks whose pull request merged, counted when the merge is recorded. |
+| `orbit_task_reviews_total` | `project_id`, `verdict` | Reviews that gave a verdict, `approved` or `changes_requested`. |
+| `orbit_task_attention_total` | `project_id`, `cause` | Times a top-level task was flagged `needs_attention`, by reason. The same reason again while it stands does not count. |
+| `orbit_task_delivery_duration_seconds` | `project_id`, `until` | A histogram of the time from a task's start, with buckets from 5 minutes to 7 days. `until` is `merge` or `completion`. |
 | `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
 | `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
 
+`orbit_merge_to_production_seconds` counts merges, not deploys: one deploy can bring several merges or none. Each merge counts once, when Orbit confirms the deploy, with the time at which the deploy finished. A rollback or a later deploy does not count it again. A merge does not count while its first production deploy is not known, for example because GitHub did not say whether an earlier deploy already had it, or while GitHub did not give the time of the merge. It never counts when that deploy finished before the merge. Deploys of a `default` Instance and Hub releases do not count here, also when they verify a task. A merge that was on a `default` Instance first counts at its first production deploy.
+
 The four token types add up to every token. Input includes cached input, output includes reasoning, and the `other` types hold what the provider counted apart for subagents. Every conversation of a task counts, also one that a retry replaced. A conversation with a turn whose usage is missing does not count.
 
-`node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. Later ones share `other`.
+A task can merge days before it ends. `orbit_task_merges_total` and `until="merge"` count at the merge, `orbit_task_results_total` and `until="completion"` at the end. A merged task is in both, so do not add them up. A task without a recorded start has no duration.
+
+`node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. So do the first 64 reasons for attention. Later ones share `other`.
 
 The series of a Project stay when it is destroyed, and no later Project gets its ID.
 
-Counting goes on while the `metrics` or `tasks` extension is off. The switches only hide series: `metrics` all of them, and `tasks` those of tasks and tokens.
+Counting goes on while the `metrics` or `tasks` extension is off, except that no merge is matched to a deploy while `tasks` is. The switches only hide series: `metrics` all of them, and `tasks` those of tasks, their tokens and their way to production.
 
 ### Read increases across gaps
 
@@ -108,6 +117,34 @@ This query shows the failed Operations of the last day by kind:
 ```promql
 sum by (kind) (increase(orbit_operations_total{status="failed"}[1d]))
 ```
+
+## Tasks report
+
+The Metrics node also computes the report of [`task:insights`](/api/task/task-insights), which the Tasks panel in Conn shows. Its medians and trends are exact, so they come from facts about each task and not from Prometheus.
+
+The Hub sends the node the facts of each top-level task that is open or had something happen in the last 12 weeks. Facts are IDs, states, times, counts, model names and error codes. Titles, briefs, messages and conversations stay on the Hub.
+
+The Hub keeps the task history, and the node only has a copy of these facts. The Hub sends what changed every 2 seconds. Until the node has it, the report answers `503` with the reason `catching_up`. When the node was away, the copy continues where it stopped. If you restore a backup of the Hub, Orbit makes a new copy. [`metrics:disable`](/api/metrics/disable) deletes it. A node that is offline then keeps an unused copy.
+
+<div className="flow-at" data-chart="metrics/task-facts"></div>
+
+## Rolling task metrics
+
+Prometheus reads the last 30 days of task delivery from [`metrics:task-insights`](/api/task/metrics-task-insights) as the job `task-insights`. The Metrics node computes them from the same facts for every scrape, and the Hub only passes them on.
+
+| Metric | Labels | What it shows |
+| --- | --- | --- |
+| `orbit_task_throughput` | `project_id`, `outcome` | Tasks that `completed`, `failed` or `merged` |
+| `orbit_task_cycle_time_seconds` | `project_id`, `quantile` | Time from start to merge, or to completion without a merge in the window |
+| `orbit_task_cycle_time_samples` | `project_id` | How many tasks that is taken from |
+| `orbit_task_review_rounds` | `project_id` | Reviews of the tasks that completed, failed or merged |
+| `orbit_task_failures_by_cause` | `project_id`, `cause` | `needs_attention` flags by reason |
+
+These gauges are exact: the window ends at the scrape, and each quantile is the nearest rank of every sample. The [event counters](#event-counters) answer different questions. They show activity as it happens, and also start only with the release that added them. `histogram_quantile` over `orbit_task_delivery_duration_seconds` is an estimate within a bucket, so do not compare it with an exact quantile.
+
+When the Metrics node has no current answer, the scrape fails and the series have a gap. Check `up{job="task-insights"}`. An agent from before this release has no answer either, so update the `orbit-agent` on the Metrics node.
+
+<div className="flow-at" data-chart="metrics/task-insights"></div>
 
 ## Website efficiency
 

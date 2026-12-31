@@ -7,6 +7,7 @@ use laravel::{
     crypt::Encrypted,
     db::{Connection, Row},
 };
+use orbit_extension::task_insights::{Cursor, FactsCall, Unavailable};
 use orbit_extension::{
     CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
@@ -15,11 +16,11 @@ use orbit_extension::{
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
     TaskSlots, TaskTurnStatus, Transactions,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
-use orbit_proto::dashboard::{Query, Reason, Reply, Scope};
+use orbit_proto::dashboard::{Access, Query, Reach, Reason, Reply, Scope};
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use orbit_proto::rpc::{Answer, Call, CallError};
@@ -388,6 +389,33 @@ async fn node_called(id: &str) -> HostResult<Option<String>> {
     db::node_ids::name(id).await.map_err(db_error)
 }
 
+/// The answer of the node with the identity `node_id` to one call about the Tasks report. The log names the code of a failure and
+/// nothing else that the node said.
+async fn task_insights<C: Call>(state: &AppState, node_id: &str, call: &C) -> HostResult<C::Reply> {
+    outside_transaction()?;
+    let unavailable = |code: &str| {
+        tracing::warn!(kind = C::KIND, code, "the Metrics node gave no answer");
+        Err(Unavailable::Node.refusal())
+    };
+    let Some(node) = node_called(node_id).await? else {
+        return unavailable("node.gone");
+    };
+    let Some(callee) = Callee::find(state, &node).await.map_err(db_error)? else {
+        return unavailable("node.no_seal_key");
+    };
+    let retry = crate::operations::call_retry_window(state, &node)
+        .await
+        .map_err(db_error)?;
+    let wait = crate::operations::call_timeout(C::KIND);
+    match callee.answer(state, call, wait, retry).await {
+        Ok(Answer::Ok(reply)) => Ok(reply),
+        Ok(Answer::Error(error)) => unavailable(error.split(':').next().unwrap_or_default()),
+        Err(CallError::NoResponders) => unavailable("rpc.no_responders"),
+        Err(CallError::TimedOut) => unavailable("rpc.timed_out"),
+        Err(CallError::Failed(_)) => unavailable("rpc.failed"),
+    }
+}
+
 pub fn outside_transaction() -> HostResult<()> {
     if locks::in_transaction() {
         return Err(Refusal::new(
@@ -739,6 +767,17 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async {
             outside_transaction()?;
             db::deployments::recent_settled().await.map_err(db_error)
+        })
+    }
+
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        Box::pin(async move {
+            db::deployments::production_releases(project)
+                .await
+                .map_err(db_error)
         })
     }
 
@@ -1121,6 +1160,18 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(async move {
             outside_transaction()?;
             crate::conn_relay::turn(&self.state, &call).await
+        })
+    }
+
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::task_deliver(&self.state, event)
+                .await
+                .map_err(db_error)
         })
     }
 
@@ -1707,7 +1758,7 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         caller: &'a orbit_extension::Caller,
         scope: Scope,
-    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+    ) -> BoxFuture<'a, HostResult<Option<Access>>> {
         Box::pin(async move {
             // The caller is its ID. The name it came with can be another node's by now.
             let Some(consumer) = caller.node_id().and_then(|id| id.parse::<NodeId>().ok()) else {
@@ -1716,24 +1767,44 @@ impl<S: Resources> Host for HubHost<S> {
             let Some(name) = db::node_ids::name(consumer).await.map_err(db_error)? else {
                 return Ok(None);
             };
-            let allowed = match scope {
+            let reach = match scope {
                 Scope::Project { id } => {
-                    self.project_by_id(id).await?.is_some()
+                    let allowed = self.project_by_id(id).await?.is_some()
                         && crate::access::allows_project(&self.state, &name, id)
                             .await
-                            .map_err(db_error)?
+                            .map_err(db_error)?;
+                    allowed.then(|| Reach {
+                        projects: vec![id],
+                        ..Reach::default()
+                    })
                 }
                 Scope::Node { id } => match id.to_string().parse::<NodeId>() {
-                    Ok(serving) => reaches_node(&self.state, consumer, &name, serving)
-                        .await
-                        .map_err(db_error)?,
-                    Err(_) => false,
+                    Ok(serving)
+                        if reaches_node(&self.state, consumer, &name, serving)
+                            .await
+                            .map_err(db_error)? =>
+                    {
+                        let machine = db::access::machine(serving).await.map_err(db_error)?;
+                        machine.map(|machine| Reach {
+                            machines: vec![machine],
+                            ..Reach::default()
+                        })
+                    }
+                    _ => None,
                 },
+                Scope::Granted => {
+                    let fleet = crate::access::has_hub_authority(&self.state, &name)
+                        .await
+                        .map_err(db_error)?;
+                    let reach = db::access::reach(consumer, fleet).await;
+                    Some(reach.map_err(db_error)?)
+                }
             };
-            if !allowed {
+            let Some(reach) = reach else {
                 return Ok(None);
-            }
-            db::counters::epoch().await.map(Some).map_err(db_error)
+            };
+            let epoch = db::counters::epoch().await.map_err(db_error)?;
+            Ok(Some(Access { epoch, reach }))
         })
     }
 
@@ -1768,6 +1839,30 @@ impl<S: Resources> Host for HubHost<S> {
                 Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
             }
         })
+    }
+
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a FactsCall,
+    ) -> BoxFuture<'a, HostResult<Cursor>> {
+        Box::pin(task_insights(&self.state, node_id, call))
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::Reply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::RollingReply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
@@ -2102,6 +2197,42 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_delivery(project, delay)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_merge(project, cycle_ms)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_review(project, verdict)
+                .await
+                .map_err(db_error)
+        })
     }
 
     fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>> {

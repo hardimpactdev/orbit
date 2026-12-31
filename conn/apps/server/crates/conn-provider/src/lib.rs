@@ -354,6 +354,16 @@ pub trait Session: Send + Sync {
         self.resume_thread(input)
     }
 
+    /// Loads an existing native thread for a voice call. The provider starts that call's turns itself
+    /// and some start one as they load, so the load takes the thread's permissions along. Defaults to
+    /// [`Session::resume_thread`].
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        self.resume_thread(input)
+    }
+
     /// Stops what a restart load keeps running for `run_id`, once that run ended for good before
     /// its turn started (`endRestartLoad`). A load for another run is left alone.
     fn end_restart_load(&self, _input: RestartLoadInput) -> BoxFuture<'_, ()> {
@@ -540,6 +550,13 @@ pub trait Session: Send + Sync {
         Box::pin(async {})
     }
 
+    /// No run takes the voice turn `native_turn` ([`ContinuationRequest::voice_turn`]): the
+    /// provider stops it and drops what it held for it. A turn that has its run, or that is
+    /// unknown, stays as it is.
+    fn refuse_voice_turn(&self, _native_turn: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
     /// through the official binary, and answers the vendor's feedback id. Only Codex has it in
     /// Upstream; `Unsupported` means "does not support feedback uploads".
@@ -677,6 +694,11 @@ pub struct ContinuationRequest {
     /// server (`creationSource: "server"`), else by the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    /// The native turn the provider already runs for something said in a voice call. The engine
+    /// gives it a run at once, also during the call, and [`Session::start_turn`] takes that turn
+    /// ([`TurnMessage::voice_turn`]) without a request to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_turn: Option<String>,
 }
 
 /// Evidence from a registered native command's structured completion.
@@ -987,6 +1009,13 @@ impl TurnMessage {
         self.created_by == OrchestrationV2Actor::Agent
             && self.creation_source == OrchestrationV2CreationSource::Provider
     }
+
+    /// The running native turn this message's run takes ([`ContinuationRequest::voice_turn`]).
+    pub fn voice_turn(&self) -> Option<&str> {
+        self.is_provider_continuation()
+            .then(|| realtime::message_turn(self.message_id.as_str()))
+            .flatten()
+    }
 }
 
 /// An `appContext` entry: text an MCP app wrote for the model, keyed by its item.
@@ -1102,6 +1131,15 @@ pub enum ProviderEvent {
         turn_item: TurnItem,
         source: mcp_apps::Source,
     },
+    /// Something said in a voice call outside every turn: its message and its turn item, both
+    /// without a run. The ids name the native thread, call and item, so a repeat has the same
+    /// ones and is stored once.
+    #[serde(rename = "speech")]
+    Speech {
+        /// Boxed: the two together would be the largest payload, and this event is rare.
+        message: Box<ConversationMessage>,
+        turn_item: TurnItem,
+    },
     /// Not persisted; goes only to clients that show the row.
     #[serde(rename = "command_output.delta")]
     CommandOutputDelta {
@@ -1165,6 +1203,14 @@ pub enum ProviderEvent {
     /// shows the held output instead of sending a prompt.
     #[serde(rename = "continuation.requested")]
     ContinuationRequested(ContinuationRequest),
+    /// The voice turn of an earlier [`ContinuationRequest::voice_turn`] became the turn of a text's
+    /// run: the provider put the text into it. The run queued for it has nothing to take, and is
+    /// dropped before it starts.
+    #[serde(rename = "voice_turn.taken")]
+    VoiceTurnTaken {
+        thread_id: ThreadId,
+        voice_turn: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1436,6 +1482,13 @@ mod tests {
         for stale in ["conn-environment-session", "conn-environment-list"] {
             assert!(!AGENT_INSTRUCTIONS.contains(stale), "{stale}");
         }
+    }
+
+    /// A monitor becomes a Conn scheduled task, never a provider's own timer.
+    #[test]
+    fn orchestration_text_schedules_monitors_with_conn() {
+        assert!(AGENT_INSTRUCTIONS.lines().any(|line| line
+            == "- Asked for a monitor, reminder or recurring check, other than watching a pull request: use Conn's `schedule_task`, not a provider-native schedule, cron or timer tool."));
     }
 
     /// The polling rule names both thread tools, and a running delegate is no thread to read.

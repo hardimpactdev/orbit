@@ -157,7 +157,7 @@ mod tests {
         for (name, key, version) in [
             ("claude-code", "CLAUDE_CODE", "2.1.358"),
             ("codex", "CODEX", "0.180.0"),
-            ("agy", "AGY", "1.6.5"),
+            ("agy", "AGY", "1.6.6"),
             ("grok", "GROK", "2.0.31"),
         ] {
             let package = &recipe.packages[name];

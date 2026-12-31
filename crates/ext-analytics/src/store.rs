@@ -214,6 +214,39 @@ pub(super) async fn tracking(db: &Connection, instance: i64) -> HostResult<Optio
         .transpose()
 }
 
+/// The tracked sites by domain: all of them, or those of the Instances that are only on `nodes`.
+pub(super) async fn sites(
+    db: &Connection,
+    nodes: Option<&[Uuid]>,
+    limit: usize,
+) -> HostResult<Vec<(i64, Tracking)>> {
+    let nodes = nodes.map(serde_json::to_string).transpose();
+    let nodes = nodes.map_err(|_| storage_error())?;
+    let rows = db
+        .query(
+            "SELECT t.instance_id, t.domain, t.host FROM analytics_tracking t JOIN instances i ON i.id = t.instance_id
+             WHERE ?1 IS NULL OR (i.node IN (SELECT value FROM json_each(?1))
+                 AND (i.worker_node IS NULL OR i.worker_node IN (SELECT value FROM json_each(?1))))
+             ORDER BY t.domain LIMIT ?2",
+        )
+        .bind(nodes)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .select()
+        .await
+        .map_err(|_| storage_error())?;
+    let site = |row: &Row| {
+        let tracking = Tracking {
+            domain: row.try_get(1)?,
+            host: row.try_get(2)?,
+        };
+        Ok((row.try_get(0)?, tracking))
+    };
+    rows.iter()
+        .map(site)
+        .collect::<laravel::Result<_>>()
+        .map_err(|_| storage_error())
+}
+
 pub(super) async fn record_tracking(
     db: &Connection,
     instance: i64,

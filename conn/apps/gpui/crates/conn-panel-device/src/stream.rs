@@ -23,6 +23,7 @@ use conn_client::device_hub::{
 use conn_orbit::fleet::{DeviceAccess, DeviceGrantError, OrbitFleetClient};
 use gpui_kit::{Bounds, Pixels, Point};
 
+use super::fleet::REFUSED_STREAM;
 use super::macs::running_as;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
@@ -32,8 +33,9 @@ use conn_video::fit::{self, FrameRect};
 pub(super) use conn_video::{DecodedFrame, DecodedFrameSlot};
 use conn_video::{VideoToolboxDecoder, rotate_bgra};
 
-/// The first and the longest wait between two attempts.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The first and the longest wait between two attempts. Short in tests, so a retry leaves most of their
+/// [`PICTURE_TIMEOUT`] to a slow machine.
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// How long the panel waits for a decoded picture, over every attempt made for it. A screen that stands still sends none
@@ -90,14 +92,26 @@ pub(super) struct DeviceSource {
     pub(super) node: String,
     pub(super) hub: OrbitFleetClient,
     pub(super) http: HttpClient,
+    /// The Hub refuses this device now ([`DeviceFleet::refused`](super::macs::DeviceFleet::refused)).
+    pub(super) refused: Arc<AtomicBool>,
+    /// A connection made with this source was lost, so the next one is a retry.
+    pub(super) lost: Arc<AtomicBool>,
     /// A local relay instead of the one the Hub names.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) relay: Option<url::Url>,
 }
 
 impl DeviceSource {
-    /// The permission for one connection, asked for now.
+    /// Whether the Hub refuses this device now. What the user asked for is tried once then, and never again by itself.
+    pub(super) fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+
+    /// The permission for one connection, asked for now. After a refusal there is none for a retry.
     pub(super) async fn access(&self, access: DeviceAccess) -> Result<DeviceHubAccess, Failure> {
+        if self.is_refused() && self.lost.load(Ordering::Acquire) {
+            return Err(Failure::Stop(REFUSED_STREAM.to_owned()));
+        }
         let node = &self.node;
         let grant =
             self.hub
@@ -118,7 +132,7 @@ impl DeviceSource {
                         Failure::Stop("The Hub's answer could not be used.".to_owned())
                     }
                 })?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let grant = conn_orbit::fleet::DeviceGrant {
             url: self.relay.clone().unwrap_or(grant.url),
             token: grant.token,
@@ -157,7 +171,9 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    async fn wait(&mut self) {
+    /// Waits before `source` is used for another attempt.
+    async fn wait(&mut self, source: &DeviceSource) {
+        source.lost.store(true, Ordering::Release);
         tokio::time::sleep(self.0).await;
         self.0 = (self.0 * 2).min(MAX_RETRY_DELAY);
     }
@@ -321,6 +337,8 @@ struct Session {
     source: DeviceSource,
     key: DeviceKey,
     cancel: Arc<AtomicBool>,
+    /// [`PICTURE_TIMEOUT`], except in tests of what else ends a stream.
+    picture_timeout: Duration,
     rotation_deg: Arc<AtomicI16>,
     /// Whether the video connection of now had a picture decoded.
     got_picture: Arc<AtomicBool>,
@@ -357,7 +375,7 @@ impl Session {
         match failure {
             Failure::Retry(text) => {
                 self.status(StreamStatus::Connecting(Some(text))).await;
-                backoff.wait().await;
+                backoff.wait(&self.source).await;
                 None
             }
             Failure::Offline(text) => Some(StreamStatus::Offline(text)),
@@ -366,7 +384,12 @@ impl Session {
         }
     }
 
-    /// Resolves at `deadline`, whatever the attempt of now is doing, unless it had a picture decoded by then.
+    fn picture_deadline(&self) -> Instant {
+        Instant::now() + self.picture_timeout
+    }
+
+    /// Resolves at `deadline`, whatever the attempt of now is doing, unless it had a picture decoded by then. Poll the
+    /// attempt first (`biased`): on a busy Mac both can be ready at once, and an attempt that ended knows the reason.
     async fn no_picture_by(&self, deadline: Instant) {
         tokio::time::sleep_until(deadline).await;
         if self.got_picture.load(Ordering::Relaxed) {
@@ -376,22 +399,41 @@ impl Session {
 
     /// An attempt at the video is over. One that had a picture starts the wait for the next one anew; one that had none
     /// leaves `deadline` as it is, however often and quickly it fails.
-    fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) {
-        if self.got_picture.swap(false, Ordering::Relaxed) {
-            *deadline = picture_deadline();
+    /// Answers whether it had one.
+    fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) -> bool {
+        let had_picture = self.got_picture.swap(false, Ordering::Relaxed);
+        if had_picture {
+            *deadline = self.picture_deadline();
             backoff.reset();
         }
+        had_picture
     }
-}
 
-fn picture_deadline() -> Instant {
-    Instant::now() + PICTURE_TIMEOUT
+    /// The video ended without the picture it was asked for, so another format is another attempt. Answers whether it is
+    /// made: after a refusal the stream ends here, and Reconnect starts over.
+    async fn tries_another_format(&self) -> bool {
+        self.source.lost.store(true, Ordering::Release);
+        if self.source.is_refused() {
+            self.status(StreamStatus::Error(NO_VIDEO.to_owned())).await;
+            return false;
+        }
+        true
+    }
 }
 
 /// Starts the live stream, input socket and foreground app of the running device `key`.
 pub(super) fn start_stream_session(
     source: DeviceSource,
     key: DeviceKey,
+) -> (StreamSessionHandle, StreamSessionReceivers) {
+    start_stream_session_within(source, key, PICTURE_TIMEOUT)
+}
+
+/// [`start_stream_session`] with its own wait for a picture.
+pub(super) fn start_stream_session_within(
+    source: DeviceSource,
+    key: DeviceKey,
+    picture_timeout: Duration,
 ) -> (StreamSessionHandle, StreamSessionReceivers) {
     let cancel = Arc::new(AtomicBool::new(false));
     let decoded_slot = Arc::new(DecodedFrameSlot::default());
@@ -402,6 +444,7 @@ pub(super) fn start_stream_session(
         source,
         key: key.clone(),
         cancel: Arc::clone(&cancel),
+        picture_timeout,
         rotation_deg: Arc::default(),
         got_picture: Arc::default(),
         decoded_slot: Arc::clone(&decoded_slot),
@@ -516,7 +559,7 @@ pub(super) fn start_event_log_stream(
             {
                 return;
             }
-            backoff.wait().await;
+            backoff.wait(&source).await;
         }
     });
     let handle = EventLogHandle {
@@ -554,7 +597,7 @@ async fn fetch_screenshot(source: &DeviceSource, key: &DeviceKey) -> Result<Vec<
             .map_err(Failure::into_text)?;
         match capture_device_screenshot(&source.http, access, key.platform, &key.device_id).await {
             Ok(bytes) => return Ok(bytes),
-            Err(DeviceHubError::Unauthorized) if !retried => {
+            Err(DeviceHubError::Unauthorized) if !retried && !source.is_refused() => {
                 retried = true;
                 tokio::time::sleep(RETRY_DELAY).await;
             }
@@ -695,10 +738,10 @@ fn decode_avcc(
 /// sends no picture.
 async fn run_avcc_loop(session: &Session) -> bool {
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     loop {
         if Instant::now() >= deadline {
-            return true;
+            return session.tries_another_format().await;
         }
         let access = match session.source.access(DeviceAccess::Read).await {
             Ok(access) => access,
@@ -732,9 +775,14 @@ async fn run_avcc_loop(session: &Session) -> bool {
         };
         drop(chunk_tx);
         let _ = decoder.await;
-        session.end_attempt(&mut deadline, &mut backoff);
-        let Some(ended) = ended.filter(|_| !unusable.load(Ordering::Relaxed)) else {
+        let had_picture = session.end_attempt(&mut deadline, &mut backoff);
+        let unusable = unusable.load(Ordering::Relaxed);
+        if unusable && ended.is_some() && !had_picture {
+            // Found out at once, as with an engine that has no such stream: still the same attempt.
             return true;
+        }
+        let Some(ended) = ended.filter(|_| !unusable) else {
+            return session.tries_another_format().await;
         };
         let failure = match ended {
             Ok(()) => Failure::Retry(
@@ -891,7 +939,7 @@ async fn run_input_ws_loop(
 ) -> Option<StreamStatus> {
     let key = &session.key;
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     let gave_up = || StreamStatus::Error(NO_VIDEO.to_owned());
     loop {
         let connected = AtomicBool::new(false);
@@ -936,6 +984,7 @@ async fn run_input_ws_loop(
         };
         let attempt = async {
             tokio::select! {
+                biased;
                 ended = Box::pin(attempt) => ended,
                 () = session.no_picture_by(deadline), if video.is_some() => {
                     Err(Failure::Stop(NO_VIDEO.to_owned()))
@@ -952,6 +1001,8 @@ async fn run_input_ws_loop(
             session.input(false, None).await;
             session.end_attempt(&mut deadline, &mut backoff);
             let ended = tokio::select! {
+                // What ends the stream for good is answered at once, also past the deadline.
+                biased;
                 ended = session.wait_out(failure, &mut backoff) => ended,
                 () = tokio::time::sleep_until(deadline) => Some(gave_up()),
             };
@@ -968,7 +1019,7 @@ async fn run_input_ws_loop(
         if !retry {
             return None;
         }
-        backoff.wait().await;
+        backoff.wait(&session.source).await;
     }
 }
 
@@ -1039,7 +1090,7 @@ async fn run_foreground_loop(session: &Session) {
         if matches!(ended, Err(ref failure) if !matches!(failure, Failure::Retry(_))) {
             return;
         }
-        backoff.wait().await;
+        backoff.wait(&session.source).await;
     }
 }
 
@@ -1070,7 +1121,7 @@ async fn run_jpeg_decoder_loop(session: &Session, raw_slot: &RawFrameSlot) {
 
 async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     loop {
         if Instant::now() >= deadline {
             return session
@@ -1089,6 +1140,7 @@ async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
                     },
                 );
                 tokio::select! {
+                    biased;
                     ended = stream => ended.map_or_else(Failure::from, |()| {
                         Failure::Retry("Connecting video…".to_owned())
                     }),

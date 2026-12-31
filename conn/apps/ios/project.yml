@@ -15,6 +15,11 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     # ConnCore.xcframework ships arm64 slices only (device + Apple silicon simulator).
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+packages:
+  # The voice call's media. The package's own manifest pins the binary's SHA-256.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 159.0.0
 targets:
   Conn:
     type: application
@@ -25,6 +30,7 @@ targets:
     dependencies:
       - framework: build/ConnCore.xcframework
         embed: false
+      - package: WebRTC
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
     info:
@@ -41,7 +47,7 @@ targets:
         # Keeps a dictation the user started recording while the iPhone is locked.
         UIBackgroundModes: [audio]
         NSLocalNetworkUsageDescription: Conn connects to your Orbit devices on the local network.
-        NSMicrophoneUsageDescription: Conn records your voice to dictate messages.
+        NSMicrophoneUsageDescription: Conn uses the microphone to dictate messages and for voice calls with Codex.
         NSSpeechRecognitionUsageDescription: Conn uses speech recognition on this device to turn your dictation into text.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -58,12 +64,15 @@ targets:
   ConnTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [ConnTests]
+    sources:
+      - path: ConnTests
+      - path: Conn/SyntheticAudioDevice.swift
     dependencies:
       - target: Conn
       - framework: build/ConnCore.xcframework
         link: false
         embed: false
+      - package: WebRTC
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -73,8 +82,12 @@ targets:
     platform: iOS
     sources:
       - path: ConnUITests
+      # Codex's end of a voice call, in the test runner.
+      - path: ConnTests/SyntheticVoicePeer.swift
+      - path: Conn/SyntheticAudioDevice.swift
     dependencies:
       - target: Conn
+      - package: WebRTC
     settings:
       base:
         TEST_TARGET_NAME: Conn

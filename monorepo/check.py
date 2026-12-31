@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Practical check entry points for the Orbit + Conn monorepo.
 
-    python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
-    python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
+    python3 monorepo/check.py plan  [--diff A..B | --since A | --paths P... | --worktree]   # which checks a change needs
+    python3 monorepo/check.py run   [--diff A..B | --since A | --paths P... | --worktree] [--report out.json]
                                     # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED;
                                     # on a Mac only local steps, MAC_TASK_CHECK_GROUPS and _STEPS)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
@@ -13,7 +13,8 @@
                                               # (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
-With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
+`--since A` is the commits since A plus uncommitted changes (staged, unstaged and untracked); no selector is `--since`
+the merge base with `main`.
 `run` exits 0 when every check passed, 1 when an executed check failed and 2 on a setup, infrastructure or
 usage failure, a step's setup exit included (step_failure_class); a check failure wins when both occur.
 `--report` is written in every case, early failures included.
@@ -125,8 +126,13 @@ def changed_paths(args: argparse.Namespace) -> list[str]:
         base, _, head = args.diff.partition("..")
         head = head or "HEAD"
         return sorted(names(*diff, base, head, "--"))
-    base = git("merge-base", "HEAD", "main").strip() if not args.worktree else "HEAD"
-    return sorted(names(*diff, base, "--") | names("ls-files", "--others", "--exclude-standard", "-z"))
+    base = args.since or ("HEAD" if args.worktree else git("merge-base", "HEAD", "main").strip())
+    untracked = names("ls-files", "--others", "--exclude-standard", "-z")
+    if report := getattr(args, "report", None):
+        # The run's own report is no change to check.
+        untracked.discard(os.path.relpath(os.path.realpath(report), ROOT))
+    # Each layer on its own: a net diff against the base drops a commit or staged edit that a later layer reverts.
+    return sorted(names(*diff, base, "HEAD", "--") | names(*diff, "--cached", "--") | names(*diff, "--") | untracked)
 
 
 # ---------------------------------------------------------------- selection
@@ -375,7 +381,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps.append(Step("proofs", "proof fixture tests", ".", [sys.executable, "-m", "unittest", "discover", "-s", "proofs/offline"]))
     if orbit.docs:
         steps += [
-            Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
+            Step("orbit-docs", "flows data current", ".", ["python3", "docs/flows/build.py", "--check"]),
             Step("orbit-docs", "flows check", ".", ["python3", "docs/flows/check.py"]),
             Step("orbit-docs", "flows unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "docs/flows"]),
             Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs",
@@ -412,25 +418,19 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
                               needs="linux (x86_64 musl production build)", kind="platform"))
     if sel.hub_api:
-        # The full local check, negative proofs included; hosted CI runs it with --no-negative.
         steps += [
             Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
             # Linux only, as CI runs it (conn-checks.yml `api` on ubuntu): dev/cargo.sh, GNU sed -i, sha256sum.
-            Step("api-contract", "contracts/check-hub-api.sh (served document to generated client, negatives)", ".",
+            Step("api-contract", "contracts/check-hub-api.sh (served document to generated client)", ".",
                  ["contracts/check-hub-api.sh"], {"CARGO_INCREMENTAL": "0"},
                  "" if IS_LINUX else "linux (contracts/check-hub-api.sh, as CI's api job)", "platform"),
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
-        if not sel.hub_api:
-            # CI's contracts job runs the exporter's shape proofs; the full local
-            # check-hub-api.sh (above) already runs them as its step 5g.
-            steps += [
-                Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
-                Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
-                     ["hub-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
-            ]
         steps += [
+            Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
+            Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
+                 ["hub-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
         ]
@@ -841,7 +841,8 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         return result
 
     if task_check and IS_LINUX:
-        # Only independent, read-only checks overlap. pool.map yields results in plan order.
+        # Only static_step's quick, read-only checks overlap. Everything that builds or tests (Cargo, Swift, the Hub API
+        # contract) runs after them, one step at a time. pool.map yields results in plan order.
         stop = Event()
 
         def validate(step):
@@ -917,11 +918,10 @@ def digest(rel: str) -> str:
 
 
 # --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests and changed
-# integration tests of a few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
-# proofs run on Hosted Draft PR CI's parallel runners
+# integration tests of a few directly changed crates (add_direct_tests), and the Hub API contract when its inputs change.
+# Heavy Rust test suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
-    ("api-contract", "contracts/check-hub-api.sh"),
     ("conn-server", "tools/check.sh --group flows"),
     ("conn-server", "cargo build-musl-release"),
 }
@@ -1613,15 +1613,6 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
             for step in steps:
                 if step.group in ("conn-core", "conn-server", "conn-ios") and not step.needs:
                     step.deferred = DEFERRED_REASON
-        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
-        steps += [
-            Step("conn-hub-api", "generated client current", "conn/apps/server",
-                 ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"],
-                 conn_cargo_env()),
-            Step("conn-hub-api", "test", "conn/apps/server",
-                 ["cargo", "test", "--locked", *manifest, "-p", "conn-hub-api"],
-                 conn_cargo_env(), deferred=DEFERRED_REASON),
-        ]
 
     # The hosted bindings job omits UniFFI for Swift-only changes. Indirect Rust changes
     # (crates conn-ffi depends on) defer UniFFI binding checks to hosted conn-ios CI.
@@ -1703,8 +1694,8 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
     """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators and
-    add_direct_tests' steps local and defer heavy Rust test suites, flows, musl release builds, and hub-api
-    negative proofs to Hosted CI.
+    add_direct_tests' steps and the Hub API contract local and defer heavy Rust test suites, flows, musl release builds
+    and the exporter's shape proofs to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     extra_deferred: list[Step] = []
@@ -2013,6 +2004,7 @@ def main() -> int:
         p = sub.add_parser(name)
         g = p.add_mutually_exclusive_group()
         g.add_argument("--diff", help="A..B commit range")
+        g.add_argument("--since", metavar="A", help="commits since A plus uncommitted changes, untracked files included")
         g.add_argument("--paths", nargs="+")
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
         p.add_argument("--task-check", action="store_true",

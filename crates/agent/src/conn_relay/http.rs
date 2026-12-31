@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::ActionError;
-use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, RunState, ThreadActivity, Usage, Work};
+use orbit_proto::conn::{
+    LineDiff, MAX_WORK_BYTES, RunState, TaskDelivery, ThreadActivity, Usage, Work,
+    workspace_project_id,
+};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
-    TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
+    TaskDeliverReply, TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -223,6 +226,52 @@ impl Session {
             }
             (StatusCode::CONFLICT, Some("environment_mismatch")) => Err(ENVIRONMENT_MISMATCH),
             _ => Err(DELIVERY_UNAVAILABLE),
+        }
+    }
+
+    /// Hands one task event to the owner thread's Conn Server. Only a refusal the same event meets again is permanent.
+    pub(super) async fn deliver_task(
+        &self,
+        http: &Client,
+        event: &TaskDelivery,
+    ) -> TaskDeliverReply {
+        use super::{ENVIRONMENT_MISMATCH, TASK_UNAVAILABLE, permanent, retryable};
+        const MAX_REPLY: usize = 64 * 1024;
+        let Ok(response) = http
+            .post(format!("{}/api/orbit/tasks/deliver", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(event)
+            .send()
+            .await
+        else {
+            return retryable(TASK_UNAVAILABLE);
+        };
+        let status = response.status();
+        // A body Conn Server cannot read has no reason: axum refuses it with one of these and its own text.
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return permanent("conn.invalid_event: Conn refused the task event as invalid");
+        }
+        let Ok(reply) =
+            orbit_http::read_bounded_json::<serde_json::Value>(response, MAX_REPLY).await
+        else {
+            return retryable(TASK_UNAVAILABLE);
+        };
+        match (status, reply["reason"].as_str()) {
+            (StatusCode::OK, _) => match (reply["posted"].as_bool(), reply["synced"].as_bool()) {
+                (Some(posted), Some(synced)) => TaskDeliverReply::Delivered { posted, synced },
+                _ => retryable(TASK_UNAVAILABLE),
+            },
+            (StatusCode::NOT_FOUND, Some("thread_not_found")) => {
+                permanent("conn.thread_missing: Conn could not find the thread")
+            }
+            (StatusCode::CONFLICT, Some("thread_archived")) => {
+                permanent("conn.thread_archived: The thread is archived")
+            }
+            (StatusCode::CONFLICT, Some("environment_mismatch")) => permanent(ENVIRONMENT_MISMATCH),
+            _ => retryable(TASK_UNAVAILABLE),
         }
     }
 
@@ -696,10 +745,19 @@ async fn prompt(
             round,
             repair,
             target_branch,
+            evidence,
             supersedes,
         } => (
             *target,
-            Some((commit, base, round, repair, target_branch, supersedes)),
+            Some((
+                commit,
+                base,
+                round,
+                repair,
+                target_branch,
+                evidence,
+                supersedes,
+            )),
         ),
         target => (target, None),
     };
@@ -762,25 +820,29 @@ async fn prompt(
         "mode": "queue",
         "clientRequestId": call.request_id
     });
-    let send = if let Some((commit, base, round, repair, target_branch, supersedes)) = review {
-        let ready: serde_json::Value = tool(
+    let send =
+        if let Some((commit, base, round, repair, target_branch, evidence, supersedes)) = review {
+            let ready: serde_json::Value = tool(
             mcp,
             "orbit_review_ready",
             json!({"threadId":thread_id,"supersedes":supersedes,"clientRequestId":call.request_id}),
         )
         .await?;
-        if ready["readOnly"] != true || ready["threadId"] != thread_id {
-            return Err(review_unavailable());
-        }
-        args["commit"] = json!(commit);
-        args["base"] = json!(base);
-        args["round"] = json!(round);
-        args["repair"] = json!(repair);
-        args["targetBranch"] = json!(target_branch);
-        "orbit_review_send"
-    } else {
-        "conn_thread_send"
-    };
+            if ready["readOnly"] != true || ready["threadId"] != thread_id {
+                return Err(review_unavailable());
+            }
+            args["commit"] = json!(commit);
+            args["base"] = json!(base);
+            args["round"] = json!(round);
+            args["repair"] = json!(repair);
+            args["targetBranch"] = json!(target_branch);
+            if let Some(evidence) = evidence {
+                args["evidence"] = json!(evidence);
+            }
+            "orbit_review_send"
+        } else {
+            "conn_thread_send"
+        };
     let sent: Sent = tool(mcp, send, args).await?;
     if sent.thread_id != thread_id || sent.run_id.is_empty() {
         return Err(MCP_INVALID.into());
@@ -896,19 +958,6 @@ fn selection_applied(
     }
 }
 
-/// The project id of the task checkout at `workspace`, the path Conn Server sees: Conn Server's own id for a
-/// project root (`conn-engine` `project_id`, FNV-1a 64 of the root). It is the id the retired `project add` gave
-/// the checkout's row, so an Instance that still has that row keeps its threads under it, and an Instance without
-/// one names the same id on every launch, as a retried launch must.
-fn workspace_project_id(workspace: &str) -> String {
-    let hash = workspace
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    format!("project:{hash:016x}")
-}
-
 async fn mcp_send(request: RequestBuilder) -> Result<Response, String> {
     let response = request
         .send()
@@ -938,7 +987,7 @@ async fn tool<T: DeserializeOwned>(
         is_error: bool,
         // On refusal it has a different shape. Decode only after success.
         structured_content: Option<Box<serde_json::value::RawValue>>,
-        // Read only on refusal, for a marked model or effort refusal.
+        // Read only on refusal, for a marked model or effort refusal or the failure's code.
         content: Option<Box<serde_json::value::RawValue>>,
     }
 
@@ -967,15 +1016,17 @@ async fn tool<T: DeserializeOwned>(
         serde_json::from_slice(&body).map_err(|_| MCP_INVALID)?
     };
     // Only a refusal releases the frozen selection. A lost send reply must replay unchanged.
-    let refused = || {
+    let refused = |code: Option<String>| {
         if name.starts_with("orbit_review_") {
             review_unavailable()
         } else {
-            format!("conn.prompt_refused: Conn refused {name}")
+            let code = code.map(|code| format!(" ({code})")).unwrap_or_default();
+            format!("conn.prompt_refused: Conn refused {name}{code}")
         }
     };
-    let result = reply.result.ok_or_else(refused)?;
+    let result = reply.result.ok_or_else(|| refused(None))?;
     if result.is_error {
+        let failure = result.content.as_deref().and_then(mcp_failure);
         let marked = matches!(
             name,
             "conn_thread_launch"
@@ -984,9 +1035,9 @@ async fn tool<T: DeserializeOwned>(
                 | "orbit_review_launch"
                 | "orbit_review_send"
         )
-        .then(|| result.content.as_deref().and_then(task_refusal))
+        .then(|| failure.as_ref().and_then(task_refusal))
         .flatten();
-        return Err(marked.unwrap_or_else(refused));
+        return Err(marked.unwrap_or_else(|| refused(failure.as_ref().and_then(refusal_code))));
     }
     serde_json::from_str(result.structured_content.ok_or(MCP_INVALID)?.get())
         .map_err(|_| MCP_INVALID.into())
@@ -995,12 +1046,25 @@ async fn tool<T: DeserializeOwned>(
 /// The longest `task_refusal.message` relayed, in UTF-8 bytes, counted before the code is added.
 const MAX_TASK_REFUSAL: usize = 512;
 
-/// A launch's or first send's marked model or effort refusal as the coded task error
-/// `tasks.model_refused: <text>` or `tasks.effort_refused: <text>`, with the Conn Server's text
-/// unchanged. `content` is the refused tool result's `content`: exactly one text item holding an
-/// `OrchestratorMcpFailure` with a `task_refusal` member. `None` for anything else, which takes
-/// the generic refusal: the legacy `code` and `message` are never read or forwarded.
-fn task_refusal(content: &serde_json::value::RawValue) -> Option<String> {
+/// An `OrchestratorMcpFailure`. Its `message` is free text and is left out, so nothing can forward it.
+#[derive(serde::Deserialize)]
+struct McpFailure {
+    #[serde(rename = "_tag")]
+    tag: String,
+    code: Option<serde_json::Value>,
+    task_refusal: Option<TaskRefusal>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskRefusal {
+    code: String,
+    message: String,
+}
+
+/// The failure in a refused tool result's `content`: exactly one text item holding an
+/// `OrchestratorMcpFailure`. `None` for anything else, a malformed `task_refusal` too.
+fn mcp_failure(content: &serde_json::value::RawValue) -> Option<McpFailure> {
     #[derive(serde::Deserialize)]
     struct Text<'a> {
         #[serde(rename = "type")]
@@ -1008,28 +1072,33 @@ fn task_refusal(content: &serde_json::value::RawValue) -> Option<String> {
         #[serde(borrow)]
         text: std::borrow::Cow<'a, str>,
     }
-    #[derive(serde::Deserialize)]
-    struct Failure {
-        #[serde(rename = "_tag")]
-        tag: String,
-        task_refusal: Option<Marker>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Marker {
-        code: String,
-        message: String,
-    }
 
     let [item]: [Text; 1] = serde_json::from_str(content.get()).ok()?;
     if item.kind != "text" {
         return None;
     }
-    let failure: Failure = serde_json::from_str(&item.text).ok()?;
-    if failure.tag != "OrchestratorMcpFailure" {
+    serde_json::from_str(&item.text)
+        .ok()
+        .filter(|failure: &McpFailure| failure.tag == "OrchestratorMcpFailure")
+}
+
+/// The code of an unmarked failure, for the generic refusal: one plain ASCII word that no redaction
+/// rule touches, exactly as Conn sent it. `invalid_request` is left out, because Conn answers it for
+/// any refused request and it names no cause.
+fn refusal_code(failure: &McpFailure) -> Option<String> {
+    if failure.task_refusal.is_some() {
         return None;
     }
-    let marker = failure.task_refusal?;
+    let code = failure.code.as_ref()?.as_str()?;
+    orbit_redact::plain_word(code).filter(|word| word == code && word != "invalid_request")
+}
+
+/// A launch's or first send's marked model or effort refusal as the coded task error
+/// `tasks.model_refused: <text>` or `tasks.effort_refused: <text>`, with the Conn Server's text
+/// unchanged. `None` for a failure without a known, safe `task_refusal`, which takes the generic
+/// refusal.
+fn task_refusal(failure: &McpFailure) -> Option<String> {
+    let marker = failure.task_refusal.as_ref()?;
     let code = match marker.code.as_str() {
         "model_refused" => orbit_proto::rpc::TASK_MODEL_REFUSED,
         "effort_refused" => orbit_proto::rpc::TASK_EFFORT_REFUSED,
@@ -1204,6 +1273,7 @@ mod tests {
             .build()
             .unwrap();
         let request_id = uuid::Uuid::new_v4();
+        let delivery = uuid::Uuid::new_v4();
         let turn = |target| TaskTurn {
             instance_id: 7,
             request_id,
@@ -1214,6 +1284,10 @@ mod tests {
                 round: Commit::parse(&"3".repeat(40)),
                 repair: Commit::parse(&"4".repeat(40)),
                 target_branch: Some("main".into()),
+                evidence: Some(orbit_proto::rpc::DeliveryEvidence {
+                    delivery,
+                    digest: "5".repeat(64),
+                }),
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
@@ -1286,6 +1360,10 @@ mod tests {
                     assert_eq!(args["round"], "3".repeat(40));
                     assert_eq!(args["repair"], "4".repeat(40));
                     assert_eq!(args["targetBranch"], "main");
+                    assert_eq!(
+                        args["evidence"],
+                        json!({"delivery": delivery, "digest": "5".repeat(64)})
+                    );
                     assert_eq!(args["clientRequestId"], request_id.to_string());
                 }
                 "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),
@@ -1295,18 +1373,5 @@ mod tests {
             }
         }
         assert_eq!(calls.last().unwrap().0, "orbit_review_ready");
-    }
-
-    /// The ids `conn-engine` `project_id` gives these roots, the ids `project add` gave their rows.
-    #[test]
-    fn the_workspace_project_id_is_conn_servers_id_for_the_root() {
-        assert_eq!(
-            workspace_project_id("/srv/workspace"),
-            "project:697001a97dde0d09"
-        );
-        assert_eq!(
-            workspace_project_id("/Users/Shared/srv/workspace"),
-            "project:50f7c518676ca542"
-        );
     }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The combined repository's Orbit task check (a Project's task_check), for Linux and macOS task Instances:
+# Orbit runs this project check automatically at handoff. It always selects the `--task-check` profile.
+# Use `--plan` to inspect the selection.
 #
 #   cd /srv/workspace && monorepo/task-check.sh                     # base: refs/remotes/origin/main
 #   cd /srv/workspace && TASK_CHECK_BASE=<40-hex commit> monorepo/task-check.sh
@@ -19,10 +20,13 @@
 # `~/.cargo/bin`, `~/.bun/bin`), then Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
 # (a Mac's /usr/bin/python3 is older) and puts a private `python3` link to it first on PATH, so every step and nested
 # tool that runs bare python3 uses it. It requires git, cargo, rustup and node, resolves the base with checked
-# assignments, and runs `monorepo/check.py run --strict --task-check` on base's merge base..HEAD. The strict run fails
+# assignments, and runs `monorepo/check.py run --strict --task-check --since <merge base>`: the branch's commits plus
+# staged, unstaged and untracked changes, so nothing has to be committed first. In a clean tree that is merge base..HEAD.
+# It never edits a tracked file, and runs builds and tests one at a time. The strict run fails
 # a missing tool, an empty selection or a run where no step executed, and reports platform and live steps as
-# inapplicable, never as passed. --task-check skips, as `skipped` with its reason, the multi-target, release and
-# negative-proof steps hosted CI runs on its parallel runners (check.py's TASK_CHECK_DEFERRED). A task check never
+# inapplicable, never as passed. --task-check runs contracts/check-hub-api.sh when a Hub API input changed, and skips, as
+# `skipped` with its reason, the multi-target, release and negative-proof steps hosted CI runs on its parallel runners
+# (check.py's TASK_CHECK_DEFERRED). A task check never
 # replaces CI's hosted Required checks.
 set -euo pipefail
 
@@ -115,7 +119,10 @@ else
   source="refs/remotes/origin/main"
 fi
 merge=$(git merge-base "$base" "$head") || fail "HEAD $head shares no history with $source ($base)"
-[ "$merge" != "$head" ] || fail "HEAD $head is already in $source ($base): no commit to check (for uncommitted worktree changes, run: python3 monorepo/check.py plan --task-check --worktree)"
+# Untracked files count whatever the user's status.showUntrackedFiles says.
+changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) || fail "cannot read the working tree's changes"
+[ "$merge" != "$head" ] || [ -n "$changes" ] ||
+  fail "HEAD $head is already in $source ($base) and the working tree is clean: nothing to check"
 
 # Steps and the tools they start call `python3` by name: a private link makes that the selected Python.
 shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX") || fail "cannot create a temporary folder in ${TMPDIR:-/tmp}"
@@ -123,14 +130,14 @@ trap 'rm -rf "$shim"' EXIT
 ln -s "$python" "$shim/python3" || fail "cannot link python3 to $python in $shim"
 export PATH="$shim:$PATH"
 
-printf 'task-check: %s..%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "$source" "$base" "$python"
+printf 'task-check: %s..%s%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "${changes:+ plus uncommitted changes}" "$source" "$base" "$python"
 status=0
 if [ "$mode" = plan ]; then
-  "$python" -I monorepo/check.py plan --task-check --diff "$merge..$head" || status=$?
+  "$python" -I monorepo/check.py plan --task-check --since "$merge" || status=$?
 else
   # A stale report never stands for this run: check.py fills the emptied file.
   if [ -n "$report" ]; then : >"$report" || { r=$report; report=""; fail "cannot write the report $r"; }; fi
-  "$python" -I monorepo/check.py run --strict --task-check --diff "$merge..$head" ${report:+--report "$report"} || status=$?
+  "$python" -I monorepo/check.py run --strict --task-check --since "$merge" ${report:+--report "$report"} || status=$?
 fi
 case "$status" in
   0 | 1 | 2) ;;

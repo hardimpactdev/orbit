@@ -23,5 +23,9 @@ uuid.workspace = true
 [dev-dependencies]
 regex.workspace = true
 
+# What the Metrics node asks the Prometheus that this extension deploys.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+orbit-agent = { path = "../agent" }
+
 [lints]
 workspace = true

@@ -12,6 +12,7 @@
 pub mod ci;
 pub mod counters;
 mod host;
+pub mod insights;
 /// What the Hub tells a node about over the message bus ([`Host::notify`]).
 pub use orbit_bus_proto::fleet::Notice;
 pub use orbit_proto::dashboard;
@@ -24,8 +25,8 @@ pub use orbit_proto::instance::{
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
     EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
-    NODE_EXPORTER_PORT, PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments, page_key,
-    reads_instances,
+    NODE_EXPORTER_JOB, NODE_EXPORTER_PORT, PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments,
+    page_key, reads_instances,
 };
 pub mod live;
 mod rotation;
@@ -117,7 +118,10 @@ pub mod task_publication;
 pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
-pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout};
+pub use deployment::{
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout, ProductionRelease,
+    ProductionReleases,
+};
 pub use host::{
     AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
@@ -550,6 +554,15 @@ pub trait Extension: Send + Sync + 'static {
         _instance_id: i64,
     ) -> BoxFuture<'_, HostResult<Option<AnnotationRootThread>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// The Conn Servers with these environment IDs may answer again: their node connected, or their Instance woke. Sent
+    /// once per such change, never on a timer, in a background task. What could not be delivered to them may go now.
+    fn conn_servers_returned<'a>(
+        &'a self,
+        _environments: &'a [String],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Receives a Conn observation from a node that serves the Instance.

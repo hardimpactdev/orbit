@@ -10,17 +10,16 @@
 # Nothing pins the whole document's sha256: each consumer holds only the operations it uses. With no
 # consumed operation changed it leaves the tree as it was. It does not export the document itself:
 # for an operation defined in Rust, run `cargo run --locked -p orbit-hub-openapi -- --write`
-# from contracts/ first. Then run the checks: contracts/check-hub-api.sh,
-# contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust.
+# from contracts/ first.
 set -euo pipefail
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=contracts/check-hub-lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../contracts/check-hub-lib.sh"
 
 echo "== conn-hub-api: regenerate src/"
-(cd "$repo/conn/apps/server" &&
-  cargo run --locked -q --manifest-path crates/conn-hub-api/Cargo.toml --features gen)
+gen
 
 echo "== TypeScript bridge export"
 (cd "$repo/contracts/typescript" && bun install --frozen-lockfile >/dev/null && node export.mjs)
 
-echo "== regenerated; now run contracts/check-hub-api.sh, contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust"
+echo "== regenerated"

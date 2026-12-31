@@ -145,7 +145,7 @@ impl Helper {
             .with("mcpServers", J::Arr(vec![]))
             .with_opt(
                 "_meta",
-                agy.then(|| crate::antigravity::setup_meta(&init, false, &[]))
+                agy.then(|| crate::antigravity::setup_meta(&init, false))
                     .flatten(),
             );
         // As sessions do: "Authentication required" authenticates with the configured method

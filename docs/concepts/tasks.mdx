@@ -56,6 +56,9 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `unsaved_work` | Work is at risk or could not be verified, so Orbit kept the Instance. If an open task's [handoff](#one-correction-per-handoff) left it, look at the work and use `task:start`. If teardown found it, preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
 | `pull_request_merged` | Orbit [held an early merge](#the-task-instance-lives-until-the-pull-request-merges). Wait for the round to finish or use `task:complete`. |
 | `blocker_ended` | A blocker ended without completing or was deleted. [Update the dependencies](#wait-for-other-tasks) or cancel the waiting task. |
+| `owner_thread_missing` | The Conn thread that [owns the task](#a-conn-thread-that-steers-the-task) no longer exists. Set another `owner`, or null, with [task:update](/api/task/update). |
+| `owner_thread_archived` | The owner thread is archived and cannot be woken. Unarchive it, which clears the flag with the task's next event, or set another `owner`. |
+| `owner_environment_missing` | The Instance or node the owner thread is on was removed. Set another `owner`, or null, with [task:update](/api/task/update). |
 
 ### When an agent run fails
 
@@ -292,6 +295,28 @@ The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, sp
 
 When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. A delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 
+#### Logs and screenshots for the reviewer
+
+An implementer can attach sanitized logs and screenshots to a delivery without committing them. This works in every Project. The receipt names each file in `attachments`:
+
+```json
+{"attachments": [{"path": "logs/cart-tests.log", "source": "/tmp/cart-tests.log"}, {"path": "screenshots/empty-cart.png", "source": "/tmp/empty-cart.png"}]}
+```
+
+The helper copies each file to `<git-common-dir>/orbit/evidence/<handoff-id>/`, under `logs/` or `screenshots/`. The receipt keeps only the path, size and SHA-256 digest, so it stays small and the application diff stays clean.
+
+| Limit | Value |
+| --- | --- |
+| Logs | UTF-8 text, up to 1 MiB each |
+| Screenshots | PNG or JPEG, up to 3 MiB each |
+| One delivery | Up to 64 files and 32 MiB together |
+
+A symbolic link, an empty file or a file outside these limits refuses the whole receipt, and nothing is written.
+
+The review prompt lists the files of the delivery it checks with an ID such as `E1`, and the reviewer passes that ID to `orbit_review_read` to open one. A name that looks like a credential, such as a digest, is redacted in the list, but its ID still opens the file. The review is bound to that delivery's handoff ID, its commit and the digest of its files. A retry of the review reads the same files. A repair is a new delivery, so its reviewer sees only what the repair attached. A file that is missing or was changed after Orbit accepted the delivery is refused, and the review goes on without it.
+
+These files are the implementer's claims. Orbit redacts credentials from a log as the reviewer reads it, but it cannot redact a screenshot, so sanitize files before attaching them. They never count as a verified check. They stay in the task instance and are gone when it is removed.
+
 #### Acceptance proof in the Orbit project
 
 For tasks of the `orbit` Project, the brief's Proof section and each objective's `verify_note` define the proof, and both roles work from it:
@@ -369,7 +394,22 @@ At a gate you can also change the brief and objectives with [`task:update`](/api
 
 A manual task parks after its publication and after ten idle minutes at a gate. [`task:park`](/api/task/park) parks it at once.
 
+### A Conn thread that steers the task
+
 An `owner` names the Conn thread that steers a task. At most one task of an owner holds a task slot, so its other `todo` tasks wait with `tasks.owner_busy`, and a task that holds a slot moves only to an owner without one. When a task of the owner merges, its next task whose blockers all completed starts.
+
+Orbit sends the thread each event of the task. The thread shows the task's current state, and these events also wake it:
+
+- `implement_finished`, `review_finished` and `post_publish_attention`: the task waits at a gate.
+- `instance_ready`: the task instance is ready to look at.
+- `turn_stalled`: an agent turn has run for more than 15 minutes. The thread hears of it once per turn.
+- `pr_published`: a commit reached the pull request.
+- `start_failed`, `check_failed` and `publish_failed`: the task needs attention for that reason.
+- `merged` and `cancelled`: the task ended. The thread hears nothing more about it.
+
+Events wait while the thread's Conn Server is away and arrive in order once it returns. A thread that no longer owns a task is told only that. If the thread is missing or archived, or its Instance or node was removed, Orbit flags the task. The flag holds up no turn, check or retry. Once nothing of the task runs, Orbit parks it, so the owner's next task can start.
+
+<div className="flow-at" data-chart="task/owner-delivery"></div>
 
 ## Edit loop of annotation tasks
 
@@ -458,7 +498,7 @@ CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`
 
 ### Task delivery insights
 
-Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Hub also counts each task and its final tokens once, when it first ends, in the [event counters](/concepts/metrics#event-counters).
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights), which the node that runs [Metrics](/concepts/metrics#tasks-report) computes, or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Metrics node computes those too. The Hub also counts each merge, review, flag, result and the final tokens once, as they happen, in the [event counters](/concepts/metrics#event-counters).
 
 ### Hub-internal Operations
 
@@ -497,7 +537,7 @@ Tasks drives deterministic Git, merge, and maintenance steps through five Hub-in
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
-| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights. |
+| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights; needs the [`metrics`](/concepts/metrics) extension. |
 | [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List CI runners and places. |
 | [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile CI runner places on a node. |
 | [`project:dependencies:show`](/api/task/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |

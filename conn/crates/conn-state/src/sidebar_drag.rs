@@ -6,8 +6,8 @@
 //! share it.
 //!
 //! Conn lists Working and Snoozed shelves too; `docs/scope.md` #9 drops both, so a thread is
-//! pinned, active or settled here. Conn's `reorderableKeys` guards a thread in an environment that
-//! is not connected; this client has one environment per window, so the caller checks it once.
+//! pinned, active or settled here. A drop can reorder threads on several
+//! environments, so each assignment must still belong to its connected owner at pickup.
 
 use std::collections::{HashMap, HashSet};
 
@@ -189,6 +189,32 @@ pub enum DropPlan {
     },
     /// `thread.settle`.
     Settle,
+}
+
+impl DropPlan {
+    /// Check the held row and every assignment before dispatching any part of the drop.
+    pub fn owners_match<'a>(
+        &self,
+        held: &str,
+        pickup: &HashMap<String, String>,
+        connected_owner: impl Fn(&str) -> Option<&'a str>,
+    ) -> bool {
+        let assignments: &[OrderAssignment] = match self {
+            Self::ReorderPinned { assignments, .. } | Self::MoveActive { assignments, .. } => {
+                assignments
+            }
+            Self::Pin { extra, .. } => extra,
+            Self::Settle => &[],
+            Self::None => return false,
+        };
+        std::iter::once(held)
+            .chain(assignments.iter().map(|a| a.id.as_str()))
+            .all(|id| {
+                pickup
+                    .get(id)
+                    .is_some_and(|owner| connected_owner(id) == Some(owner.as_str()))
+            })
+    }
 }
 
 /// What `plan_thread_drop` needs to know about the held row and the lists.
@@ -479,6 +505,21 @@ impl Extent {
     fn center(self) -> f32 {
         f32::midpoint(self.top, self.bottom)
     }
+}
+
+/// Where the list a drag works on begins, and with it the Pinned drop zone: the first pinned row,
+/// else the Tasks heading over the first task row, else the first row there is. The heading stays
+/// outside Tasks, so its first row's slot can be reached without crossing into Pinned.
+#[must_use]
+pub fn list_top(
+    first_pinned: Option<Extent>,
+    tasks_heading: Option<Extent>,
+    first_unpinned: Option<Extent>,
+) -> Option<f32> {
+    first_pinned
+        .or(tasks_heading)
+        .or(first_unpinned)
+        .map(|extent| extent.top)
 }
 
 /// The painted extent of every item of `items` as the list rests, from the rows' painted extents
@@ -857,6 +898,22 @@ mod tests {
     }
 
     #[test]
+    fn losing_a_linked_row_aborts_the_whole_mixed_reorder() {
+        let items = items();
+        let target = resolve_drop_target(&items, "a1", index_of(&items, "a3")).unwrap();
+        let drop = plan(Section::Active, &target, "a1");
+        let pickup = HashMap::from([
+            ("a1".to_owned(), "primary".to_owned()),
+            ("a2".to_owned(), "primary".to_owned()),
+            ("a3".to_owned(), "linked".to_owned()),
+        ]);
+        assert!(drop.owners_match("a1", &pickup, |id| pickup.get(id).map(String::as_str)));
+        // After unlinking, even a primary row with the same id cannot take the assignment.
+        assert!(!drop.owners_match("a1", &pickup, |_| Some("primary")));
+        assert!(!drop.owners_match("a1", &pickup, |id| (id != "a3").then_some("primary")));
+    }
+
+    #[test]
     fn reordering_active_rows_writes_keys_for_the_new_order() {
         let items = items();
         let target = resolve_drop_target(&items, "a1", index_of(&items, "a3")).unwrap();
@@ -1079,6 +1136,65 @@ mod tests {
             resolve_drop_target(&items, "a1", over).unwrap().section,
             Section::Pinned
         );
+    }
+
+    /// Two task rows under their heading and nothing pinned: where `t2` lands when the pointer
+    /// takes it from its centre to `pointer_y`.
+    fn second_task_dragged_to(pointer_y: f32) -> DropTarget {
+        let row = |top: f32| Extent {
+            top,
+            bottom: top + 36.0,
+        };
+        let heading = Extent {
+            top: 10.0,
+            bottom: 10.0 + BOUNDARY_LABEL_HEIGHT_PX,
+        };
+        let rows = HashMap::from([("t1".to_owned(), row(40.0)), ("t2".to_owned(), row(82.0))]);
+        let items = list_items(&[], &ids(&["t1", "t2"]), &[]);
+        let top = list_top(None, Some(heading), Some(rows["t1"])).unwrap();
+        let extents = item_extents(&items, &rows, top, None);
+        let divider = items
+            .iter()
+            .position(|item| *item == ListItem::Marker(Marker::PinnedDivider))
+            .unwrap();
+        let over = Collision::new(rows["t2"].center()).over(&CollisionInput {
+            items: &items,
+            active_id: "t2",
+            extents: &extents,
+            center_y: pointer_y.max(min_held_center(top, 36.0)),
+            pointer_y,
+            boundary: Some(boundary_label_extent(extents[divider])),
+            shelf_top: None,
+            is_valid: &|_| true,
+        });
+        resolve_drop_target(&items, "t2", over).unwrap()
+    }
+
+    #[test]
+    fn with_nothing_pinned_the_first_task_slot_is_reached_below_the_heading_and_pinned_above_it() {
+        // The first task row's centre, then its top edge.
+        for pointer_y in [58.0, 40.0] {
+            let target = second_task_dragged_to(pointer_y);
+            assert_eq!(target.section, Section::Active, "at {pointer_y}");
+            assert_eq!(target.active_order, ids(&["t2", "t1"]), "at {pointer_y}");
+        }
+        let above = second_task_dragged_to(8.0);
+        assert_eq!(above.section, Section::Pinned);
+        assert_eq!(above.pinned_order, ids(&["t2"]));
+    }
+
+    #[test]
+    fn the_list_begins_at_the_pinned_rows_then_the_tasks_heading_then_the_first_row() {
+        let at = |top: f32| {
+            Some(Extent {
+                top,
+                bottom: top + 24.0,
+            })
+        };
+        assert_eq!(list_top(at(1.0), at(2.0), at(3.0)), Some(1.0));
+        assert_eq!(list_top(None, at(2.0), at(3.0)), Some(2.0));
+        assert_eq!(list_top(None, None, at(3.0)), Some(3.0));
+        assert_eq!(list_top(None, None, None), None);
     }
 
     fn drop_for(plan: &DropPlan, held: &str, from: Section, to: Section) -> OptimisticDrop {

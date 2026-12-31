@@ -356,7 +356,8 @@ pub(crate) const GOAL_SLASH_COMMAND: SlashCommand = SlashCommand {
 
 /// Whether `driver` runs native `/goal` commands. Mirrors the server's `native_goal`
 /// (`conn-engine` `commands/message.rs`), which treats `/goal` as a goal command only for
-/// Codex, Claude and Antigravity threads.
+/// Codex, Claude and Antigravity threads. The `/` menu and the goal tray (`chat/goal_banner.rs`)
+/// both ask here.
 #[must_use]
 pub(crate) fn goal_command_supported(driver: Option<&str>) -> bool {
     matches!(driver, Some("codex" | "claudeAgent" | "antigravity"))

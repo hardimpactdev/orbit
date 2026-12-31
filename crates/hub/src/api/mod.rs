@@ -22,6 +22,7 @@ pub use orbit_hub_projects::api::github_oauth;
 pub use orbit_hub_projects::api::github_token;
 pub use orbit_hub_projects::api::scaleset;
 pub(crate) mod idempotency;
+pub(crate) mod insights;
 pub use orbit_hub_instances::api::instances;
 pub use orbit_hub_nodes::api::node_access;
 pub use orbit_hub_nodes::api::node_settings;
@@ -154,6 +155,7 @@ pub fn routes(route: &mut Router) {
             realtime::routes(route);
             hub::routes(route);
             hub_releases::routes(route);
+            insights::routes(route);
             release_pipelines::routes(route);
             release_storage::routes(route);
             github::routes(route);
@@ -579,5 +581,7 @@ mod origin_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod metrics_node_tests;
 #[cfg(test)]
 mod resource_tests;

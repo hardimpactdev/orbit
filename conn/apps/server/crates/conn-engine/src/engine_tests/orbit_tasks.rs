@@ -372,3 +372,514 @@ fn command_ids_differ_for_every_thread_task_event_and_purpose() {
     assert_eq!(distinct.len(), ids.len());
     assert_eq!(orbit_wake_id("t1", 1, "m"), ids[0]);
 }
+
+async fn start_hanging_turn(engine: &SqliteEngine) {
+    dispatch(engine, create("t1", "c1")).await;
+    let mut stream = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut stream).await;
+    dispatch(engine, message("t1", "hang", "hang")).await;
+    until_provider_turn(&mut stream).await;
+}
+
+/// An Orbit wake steers into a running turn only when the live session supports non-interrupting
+/// active steering, records its wake delivery and completion target on that run, and queues
+/// without restarting when steering interrupts tools or crosses a provider switch.
+#[tokio::test(flavor = "current_thread")]
+async fn orbit_wake_steers_into_running_turn_only_when_session_keeps_its_tools() {
+    for interrupts in [false, true] {
+        let db = TempDb::new(&format!("orbit-steer-{interrupts}"));
+        let provider = if interrupts {
+            Arc::new(FakeProvider::new("claudeAgent"))
+        } else {
+            Arc::new(FakeProvider::new("claudeAgent").with_non_interrupting_steering())
+        };
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.providers = vec![provider];
+        config.host = Some(Arc::new(RecordingHost::default()));
+        let engine = SqliteEngine::open(config).unwrap();
+        start_hanging_turn(&engine).await;
+
+        let event = merged(1, 1, "m", true);
+        assert!(apply(&engine, event.clone()).await.settles);
+        assert_eq!(
+            post(&engine, &event, "m").await.unwrap(),
+            OrbitWakeOutcome::Posted
+        );
+
+        if !interrupts {
+            let proj = run_to_end(&engine, "t1", "run:t1:1").await;
+            assert_eq!(
+                engine
+                    .await_orbit_settle_target(&completion(1, "m"))
+                    .await
+                    .unwrap(),
+                Some(OrbitSettleTarget::AfterRun("run:t1:1".into()))
+            );
+            assert_eq!(
+                proj["runs"].as_array().unwrap().len(),
+                1,
+                "wake joins the running turn without creating a queued run"
+            );
+            assert!(
+                proj["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["text"].as_str().is_some_and(
+                        |t| t.starts_with("steered:") && t.contains("The chain merged.")
+                    )),
+                "{proj}"
+            );
+            // Deleting the command receipt still keeps the wake delivered via
+            // `orbit_task_wake_deliveries`.
+            let wake_id = orbit_wake_id("t1", 1, "m");
+            engine
+                .inner()
+                .write(move |tx| {
+                    tx.sql()
+                        .execute("DELETE FROM receipts WHERE command_id = ?1", [&wake_id])
+                        .map_err(crate::store::err)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                post(&engine, &event, "m").await.unwrap(),
+                OrbitWakeOutcome::AlreadyDelivered
+            );
+            assert_eq!(
+                projection(&engine, "t1").await["runs"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        } else {
+            let proj = projection(&engine, "t1").await;
+            assert_eq!(run_of(&proj, "run:t1:1")["status"], "running");
+            assert_eq!(run_of(&proj, "run:t1:2")["status"], "queued");
+            assert_eq!(
+                target(&engine, 1, "m").await,
+                Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+            );
+        }
+    }
+
+    // A thread whose configured provider differs from the running turn's queues the wake behind
+    // the running turn rather than interrupting or restarting it.
+    let db = TempDb::new("orbit-steer-provider-switch");
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![
+        Arc::new(FakeProvider::new("claudeAgent").with_non_interrupting_steering()),
+        Arc::new(FakeProvider::new("codex").with_non_interrupting_steering()),
+    ];
+    config.host = Some(Arc::new(RecordingHost::default()));
+    let engine = SqliteEngine::open(config).unwrap();
+    start_hanging_turn(&engine).await;
+    engine
+        .inner()
+        .write(|tx| {
+            let mut thread = tx.thread("t1")?.unwrap();
+            thread["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-5.4"});
+            tx.append(crate::store::Draft::new(
+                "t1",
+                "thread.metadata-updated",
+                thread,
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let event = change(1, 1, AT, upsert(1, "reviewing"));
+    apply(&engine, event.clone()).await;
+    assert_eq!(
+        post(&engine, &event, "gate").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    let proj = projection(&engine, "t1").await;
+    assert_eq!(run_of(&proj, "run:t1:1")["status"], "running");
+    assert_eq!(run_of(&proj, "run:t1:2")["status"], "queued");
+}
+
+#[tokio::test]
+async fn failed_turn_rebinds_unread_orbit_wake_before_hub_redelivery() {
+    check_failed_orbit_wake(false).await;
+}
+
+#[tokio::test]
+async fn failed_turn_rebinds_provider_cancelled_orbit_wake() {
+    check_failed_orbit_wake(true).await;
+}
+
+async fn check_failed_orbit_wake(cancelled: bool) {
+    let db = TempDb::new(&format!("orbit-wake-failure-{cancelled}"));
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    start_hanging_turn(&engine).await;
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    let id = orbit_wake_id("t1", 1, "m");
+    fail_turn_with_unread_steer(&engine, &provider, &id, cancelled).await;
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    on_thread(&engine, "queue.resume", "resume", json!({})).await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(run_for(&p, &id)["status"], "completed");
+}
+
+/// While a steered wake's outbox row is still in flight, completion settlement waits without
+/// marking the completion kept; if the steer declines and queues a follow-up run (early or late),
+/// the completion rebinds to that follow-up run.
+#[tokio::test(flavor = "current_thread")]
+async fn declined_steered_orbit_wake_rebinds_completion_and_blocks_premature_settle() {
+    // 1. Early decline: target run ends while `provider-turn.steer` is paused in the outbox.
+    let db = TempDb::new("orbit-steer-early-decline");
+    let provider = Arc::new(FakeProvider::new("claudeAgent").with_non_interrupting_steering());
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![provider];
+    config.host = Some(Arc::new(RecordingHost::default()));
+    let engine = Arc::new(SqliteEngine::open(config).unwrap());
+    start_hanging_turn(&engine).await;
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-turn.steer", paused_tx, release_rx));
+
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    paused_rx.await.unwrap();
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:1".into()))
+    );
+
+    // Stop run 1 while the steer effect is paused.
+    on_thread(
+        &engine,
+        "run.interrupt",
+        "stop",
+        json!({"runId": "run:t1:1"}),
+    )
+    .await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+
+    // Direct settlement is rejected while the steer effect is unsettled, and completion stays
+    // pending (not marked kept).
+    let done = completion(1, "m");
+    let err = engine
+        .settle_orbit_completion(&done, Some("run:t1:1"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("still in flight"), "{err}");
+    assert!(!is_settled(&engine).await);
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:1".into()))
+    );
+
+    // `await_orbit_settle_target` waits until the paused steer settles and reports the rebound
+    // follow-up run.
+    let waiter = {
+        let engine = Arc::clone(&engine);
+        let done = done.clone();
+        tokio::spawn(async move { engine.await_orbit_settle_target(&done).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    let _ = release_tx.send(());
+
+    let rebound = waiter.await.unwrap().unwrap();
+    assert_eq!(
+        rebound,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+
+    // 2. Late decline (`steer.declined`): completion rebinds to the queued follow-up run.
+    let db = TempDb::new("orbit-steer-late-decline");
+    let provider = Arc::new(
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .declining_steers_late(),
+    );
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![provider];
+    config.host = Some(Arc::new(RecordingHost::default()));
+    let engine = SqliteEngine::open(config).unwrap();
+    start_hanging_turn(&engine).await;
+
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    for _ in 0..200 {
+        if target(&engine, 1, "m").await == Some(OrbitSettleTarget::AfterRun("run:t1:2".into())) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+    let proj = projection(&engine, "t1").await;
+    assert_eq!(run_of(&proj, "run:t1:2")["status"], "queued");
+}
+
+/// Promoting a queued Orbit wake into an active run moves the completion target onto that run,
+/// both on the same provider and across a provider switch.
+#[tokio::test(flavor = "current_thread")]
+async fn promoting_a_queued_orbit_wake_rebinds_its_completion() {
+    let db = TempDb::new("orbit-promote-rebind");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+    on_thread(
+        &engine,
+        "queued-message.promote-to-steer",
+        "promote",
+        json!({"queuedRunId": "run:t1:2", "targetRunId": "run:t1:1"}),
+    )
+    .await;
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:1".into()))
+    );
+
+    // Cross-provider promotion cancels the queued wake and dispatches a restart run on the
+    // selected provider; the pending completion must rebind to that new run.
+    let db = TempDb::new("orbit-promote-cross-provider-rebind");
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![
+        Arc::new(FakeProvider::new("claudeAgent").with_non_interrupting_steering()),
+        Arc::new(FakeProvider::new("codex").with_non_interrupting_steering()),
+    ];
+    config.host = Some(Arc::new(RecordingHost::default()));
+    let engine = SqliteEngine::open(config).unwrap();
+    start_hanging_turn(&engine).await;
+    engine
+        .inner()
+        .write(|tx| {
+            let mut thread = tx.thread("t1")?.unwrap();
+            thread["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-5.4"});
+            tx.append(crate::store::Draft::new(
+                "t1",
+                "thread.metadata-updated",
+                thread,
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+    on_thread(
+        &engine,
+        "queued-message.promote-to-steer",
+        "promote-cross",
+        json!({"queuedRunId": "run:t1:2", "targetRunId": "run:t1:1"}),
+    )
+    .await;
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:3".into()))
+    );
+    let proj = projection(&engine, "t1").await;
+    assert_eq!(run_of(&proj, "run:t1:2")["status"], "cancelled");
+    assert_eq!(run_of(&proj, "run:t1:3")["providerInstanceId"], "codex");
+}
+
+/// If a turn completes while a steered wake is still pending and `steer_turn` rejects afterwards
+/// (as Codex can when `turn/steer` loses a race against turn completion), `end_run` atomically
+/// rebinds the completion and the late rejection deduplicates on the shared attempt receipt
+/// instead of creating a duplicate run — even if the first follow-up run was cancelled.
+#[tokio::test(flavor = "current_thread")]
+async fn unread_steer_racing_with_late_rejection_delivers_wake_once() {
+    for cancel_follow_up in [false, true] {
+        let db = TempDb::new(if cancel_follow_up {
+            "orbit-steer-race-cancelled"
+        } else {
+            "orbit-steer-race-completed"
+        });
+        let answer_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider = Arc::new(
+            FakeProvider::new("claudeAgent")
+                .with_non_interrupting_steering()
+                .leaving_steers_unread()
+                .with_answer_gate(answer_gate.clone()),
+        );
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.providers = vec![provider.clone()];
+        config.host = Some(Arc::new(RecordingHost::default()));
+        let engine = SqliteEngine::open(config).unwrap();
+        start_hanging_turn(&engine).await;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *crate::lock(&provider.steer_receipt) = Some((entered_tx, release_rx));
+
+        let event = merged(1, 1, "m", true);
+        assert!(apply(&engine, event.clone()).await.settles);
+        assert_eq!(
+            post(&engine, &event, "m").await.unwrap(),
+            OrbitWakeOutcome::Posted
+        );
+        entered_rx.await.unwrap();
+
+        // Wait until the provider's `steer.updated(pending)` event is persisted (matching Codex's
+        // window between emitting `pending` and receiving `turn/steer` rejection).
+        let wake_item_id = format!("turn-item:{}", orbit_wake_id("t1", 1, "m"));
+        for _ in 0..200 {
+            let proj = projection(&engine, "t1").await;
+            if proj["turnItems"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["id"] == wake_item_id))
+                .is_some_and(|item| item["status"] == "pending")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        if cancel_follow_up {
+            // Queue a message ahead of `end_run` so the unread steer requeues as queued `run:t1:3`
+            // behind `run:t1:2`, allowing us to cancel `run:t1:3` before `steer_turn` rejects.
+            dispatch(
+                &engine,
+                json!({
+                    "type": "message.dispatch",
+                    "commandId": "other-queued",
+                    "threadId": "t1",
+                    "messageId": "other-queued",
+                    "text": "hold-me",
+                    "attachments": [],
+                    "dispatchMode": {"type": "queue_after_active"},
+                    "createdBy": "user",
+                    "creationSource": "web",
+                }),
+            )
+            .await;
+        }
+
+        // Turn 1 completes while `steer_turn` is still in flight and the steer item is pending.
+        engine
+            .inner()
+            .end_run_for_test("t1", "run:t1:1", "completed")
+            .await;
+
+        let expected_follow_up = if cancel_follow_up {
+            "run:t1:3"
+        } else {
+            "run:t1:2"
+        };
+        let expected_runs = if cancel_follow_up { 3 } else { 2 };
+
+        // Rebind happened atomically inside `end_run`.
+        assert_eq!(
+            target(&engine, 1, "m").await,
+            Some(OrbitSettleTarget::AfterRun(expected_follow_up.into()))
+        );
+
+        if cancel_follow_up {
+            on_thread(
+                &engine,
+                "queued-run.cancel",
+                "cancel-follow-up",
+                json!({"runId": expected_follow_up}),
+            )
+            .await;
+            assert_eq!(
+                run_of(&projection(&engine, "t1").await, expected_follow_up)["status"],
+                "cancelled"
+            );
+        }
+
+        // Now `steer_turn` rejects late: the shared attempt receipt must suppress a duplicate run
+        // even when `expected_follow_up` is already cancelled, and then the lane drains cleanly.
+        provider.set_steering(false);
+        let _ = release_tx.send(());
+        assert_eq!(
+            engine
+                .await_orbit_settle_target(&completion(1, "m"))
+                .await
+                .unwrap(),
+            Some(OrbitSettleTarget::AfterRun(expected_follow_up.into()))
+        );
+        if !cancel_follow_up {
+            answer_gate.add_permits(1);
+            run_to_end(&engine, "t1", expected_follow_up).await;
+        }
+
+        let proj = projection(&engine, "t1").await;
+        assert_eq!(
+            proj["runs"].as_array().unwrap().len(),
+            expected_runs,
+            "late steer rejection must not create a duplicate wake run: {proj}"
+        );
+    }
+}

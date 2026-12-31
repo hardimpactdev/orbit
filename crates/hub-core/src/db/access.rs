@@ -1,6 +1,7 @@
 //! Caller identity and access grants: the node at a WireGuard address, operator node records, and `node_access`.
 
 use chrono::{DateTime, Utc};
+use orbit_proto::dashboard::{Machine, Reach};
 
 use super::{Result, node_ids, sql, ts};
 use crate::node_id::NodeId;
@@ -127,6 +128,75 @@ pub async fn holds_any_grant(consumer: NodeId) -> Result<bool> {
             .await?
             .is_some(),
     )
+}
+
+fn machine_of(row: &laravel::db::Row) -> Result<Machine> {
+    let id: String = row.try_get(0)?;
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| laravel::Error::msg("the identity of a node is unreadable"))?;
+    let address: Option<String> = row.try_get(2)?;
+    Ok(Machine {
+        id,
+        name: row.try_get(1)?,
+        address: address.and_then(|address| address.parse().ok()),
+        since: super::time(row, 3)?,
+    })
+}
+
+/// Node `id` as its exporter's series name it, unless it is gone.
+pub async fn machine(id: NodeId) -> Result<Option<Machine>> {
+    let row = sql("SELECT id, name, wireguard_ip, created_at FROM nodes WHERE id = ?1")?
+        .bind(id.to_string())
+        .select_one()
+        .await?;
+    row.as_ref().map(machine_of).transpose()
+}
+
+/// The nodes that `consumer` has a grant to. Its own is one of them only when it has a grant to itself, which being that node is
+/// not: this decides who reads an Instance ([`crate::access::Scope::Instance`]).
+pub async fn granted(consumer: NodeId) -> Result<Vec<uuid::Uuid>> {
+    sql("SELECT serving FROM node_access WHERE consumer = ?1")?
+        .bind(consumer.to_string())
+        .select()
+        .await?
+        .iter()
+        .map(|row| {
+            let id: String = row.try_get(0)?;
+            uuid::Uuid::parse_str(&id)
+                .map_err(|_| laravel::Error::msg("a granted node's ID is unreadable"))
+        })
+        .collect()
+}
+
+/// All that node `consumer` reaches, for the Dashboard: the whole `fleet`, or else itself, the nodes it has a grant to and the
+/// Projects on them. An iPad runs no exporter, so it is no machine there.
+pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {
+    let machines = sql("SELECT id, name, wireguard_ip, created_at FROM nodes
+         WHERE platform <> 'ipados'
+           AND (?2 OR id = ?1 OR id IN (SELECT serving FROM node_access WHERE consumer = ?1))
+         ORDER BY name")?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let mut projects = Vec::new();
+    if !fleet {
+        let rows = sql("SELECT DISTINCT p.id FROM projects p
+             JOIN (SELECT id, node FROM projects UNION SELECT project_id, node FROM instances) n ON n.id = p.id
+             WHERE n.node = ?1 OR n.node IN (SELECT serving FROM node_access WHERE consumer = ?1)
+             ORDER BY p.id")?
+        .bind(consumer.to_string())
+        .select()
+        .await?;
+        for row in rows {
+            projects.push(row.try_get(0)?);
+        }
+    }
+    Ok(Reach {
+        fleet,
+        projects,
+        machines: machines.iter().map(machine_of).collect::<Result<_>>()?,
+    })
 }
 
 /// [`holds_grant`] for the nodes called `consumer` and `serving` now.

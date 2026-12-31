@@ -6,7 +6,9 @@ use crate::store::{Draft, StoreResult, Tx};
 
 use super::message::{as_notice, queued_provider_thread};
 use super::organize::is_delegated_completion;
-use super::queue::{hold_queue, is_buffered_provider_notification, message_turn_item};
+use super::queue::{
+    hold_queue, is_buffered_provider_notification, message_turn_item, queued_voice_run,
+};
 use super::stop::write_interrupt_result;
 use super::{Effect, active_run, is_live, is_null, queued_runs_in_delivery_order};
 
@@ -97,6 +99,35 @@ pub(crate) fn worktree_setup_pending(tx: &Tx<'_>, thread_id: &str) -> StoreResul
             .entities(thread_id, "runs")?
             .iter()
             .any(failed_worktree_setup))
+}
+
+/// Usage limits are checked at turn start, so they do not hold other providers.
+pub(crate) fn failure_holds_queue(failure: &Value) -> bool {
+    !matches!(
+        failure["class"].as_str(),
+        Some("validation_error" | "usage_limit")
+    )
+}
+
+/// A steer can be declined after the queue was held. Only the last executed run can
+/// still impose its failure hold, and only on work returning to its provider.
+pub(super) fn failed_run_holds_follow_up(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    source: &str,
+    instance: &str,
+) -> StoreResult<bool> {
+    if active_run(tx, thread_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(run) = latest_executed_run(tx, thread_id)? else {
+        return Ok(false);
+    };
+    Ok(run["id"] == source
+        && run["providerInstanceId"] == instance
+        && crate::shell::latest_root_failure(tx, thread_id, Some(&run))?
+            .as_ref()
+            .is_some_and(failure_holds_queue))
 }
 
 /// `usageLimitHoldsQueue`: the provider instance's last run failed on its usage limit, and
@@ -224,16 +255,22 @@ pub(super) fn start_next_queued_as(
     only: Option<&str>,
     user_started: bool,
 ) -> StoreResult<Option<Effect>> {
-    if active_run(tx, thread_id)?.is_some() || tx.in_voice_call(thread_id) {
+    if active_run(tx, thread_id)?.is_some() {
         return Ok(None);
     }
+    // Its turn works already, also during the call, so nothing else can go first.
+    let voice = queued_voice_run(tx, thread_id)?;
+    if voice.is_none() && tx.voice_call_withholds(thread_id) {
+        return Ok(None);
+    }
+    let voice = voice.and_then(|run| run["id"].as_str().map(str::to_owned));
     let Some(thread) = tx.thread(thread_id)? else {
         return Ok(None);
     };
     if !thread["archivedAt"].is_null() {
         return Ok(None);
     }
-    let mut only = only;
+    let mut only = voice.as_deref().or(only);
     let mut run = loop {
         let next = queued_runs_in_delivery_order(tx, thread_id)?
             .into_iter()
@@ -293,14 +330,14 @@ pub(super) fn start_next_queued_as(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    if usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
+    if voice.is_none() && usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
         return Ok(None);
     }
     run["modelSelection"] = selection;
     run["providerInstanceId"] = json!(instance);
     // A provider turned off for the project holds the queue for the user instead of starting
     // it (`startNextQueuedRun`).
-    if !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
+    if voice.is_none() && !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
         hold_queue(tx, thread_id)?;
         return Ok(None);
     }
@@ -329,7 +366,7 @@ pub(super) fn start_next_queued_as(
     };
     let message = tx.entity(thread_id, "messages", &message_id)?;
     // A run queued for another instance than the last run carries the history there.
-    let switch = if run["freshContext"] == true {
+    let switch = if run["freshContext"] == true || voice.is_some() {
         None
     } else {
         crate::provider_handoff::prepare(

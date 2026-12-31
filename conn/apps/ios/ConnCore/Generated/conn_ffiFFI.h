@@ -786,6 +786,11 @@ void uniffi_conn_ffi_fn_method_conncore_set_history_anchor(uint64_t ptr, RustBuf
 uint64_t uniffi_conn_ffi_fn_method_conncore_settle_thread(uint64_t ptr, RustBuffer thread_id, int8_t settled
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_START_VOICE_CALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_START_VOICE_CALL
+uint64_t uniffi_conn_ffi_fn_method_conncore_start_voice_call(uint64_t ptr, RustBuffer thread_id, RustBuffer sdp, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_STOP_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_STOP_THREAD
 uint64_t uniffi_conn_ffi_fn_method_conncore_stop_thread(uint64_t ptr, RustBuffer thread_id
@@ -1469,6 +1474,26 @@ void uniffi_conn_ffi_fn_method_sessionlistener_on_providers_changed(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 void uniffi_conn_ffi_fn_method_sessionlistener_on_thread_deleted(uint64_t ptr, uint64_t connection_id, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_VOICECALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_VOICECALL
+uint64_t uniffi_conn_ffi_fn_clone_voicecall(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FREE_VOICECALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FREE_VOICECALL
+void uniffi_conn_ffi_fn_free_voicecall(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_NEXT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_NEXT
+uint64_t uniffi_conn_ffi_fn_method_voicecall_next(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_STOP
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_VOICECALL_STOP
+void uniffi_conn_ffi_fn_method_voicecall_stop(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PERF_MARK
@@ -2395,6 +2420,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_settle_thread(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_START_VOICE_CALL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_START_VOICE_CALL
+uint16_t uniffi_conn_ffi_checksum_method_conncore_start_voice_call(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_STOP_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_STOP_THREAD
 uint16_t uniffi_conn_ffi_checksum_method_conncore_stop_thread(void
@@ -3070,6 +3101,18 @@ uint16_t uniffi_conn_ffi_checksum_method_sessionlistener_on_providers_changed(vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_SESSIONLISTENER_ON_THREAD_DELETED
 uint16_t uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_NEXT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_NEXT
+uint16_t uniffi_conn_ffi_checksum_method_voicecall_next(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_STOP
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_VOICECALL_STOP
+uint16_t uniffi_conn_ffi_checksum_method_voicecall_stop(void
     
 );
 #endif

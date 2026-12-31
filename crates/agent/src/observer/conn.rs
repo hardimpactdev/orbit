@@ -170,6 +170,7 @@ mod tests {
             round: None,
             repair: None,
             target_branch: None,
+            evidence: None,
             supersedes: None,
         };
         let configure = TaskTurnTarget::Configure {

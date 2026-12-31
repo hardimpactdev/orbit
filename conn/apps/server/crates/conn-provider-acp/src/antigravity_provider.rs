@@ -1445,6 +1445,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `agy` 1.6.5 can send a selection's update after its reply, so during the next selection.
+    /// It shows the previous model, so the reply still counts: each model keeps its own levels
+    /// and the original one stays the default.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_update_about_the_previous_model_leaves_the_reply_in_force() {
+        let a = || options("gemini-a", &["low", "high"]);
+        let b = || options("gemini-b", &["minimal", "max"]);
+        let late = |options: Value| {
+            json!({"type": "emit_inbound", "frame": {"kind": "notification", "method": "session/update",
+                "params": {"sessionId": "s1", "update": {"sessionUpdate": "config_option_update",
+                                                          "configOptions": options}}}})
+        };
+        let mut script = handshake(a());
+        script.extend([
+            select("gemini-a"),
+            reply("session/set_config_option", json!({"configOptions": a()})),
+            select("gemini-b"),
+            late(a()),
+            reply("session/set_config_option", json!({"configOptions": b()})),
+            select("gemini-a"),
+            late(b()),
+            reply("session/set_config_option", json!({"configOptions": a()})),
+        ]);
+        let (provider, scripts, dir) = provider(vec![script]);
+        provider.refresh_models().unwrap().await.unwrap();
+        complete(&scripts[0]);
+        let entry = entry_of(&provider);
+        assert_eq!(
+            levels(&entry, "gemini-b"),
+            (
+                vec!["minimal".to_owned(), "max".to_owned()],
+                json!("minimal")
+            )
+        );
+        let defaults: Vec<_> = entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["isDefault"] == true)
+            .map(|m| m["slug"].clone())
+            .collect();
+        assert_eq!(defaults, [json!("gemini-a")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Upstream consumes `AvailableCommandsUpdated` and drains the events before it closes the
     /// session, also when no model switch runs.
     #[tokio::test(flavor = "current_thread")]

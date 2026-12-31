@@ -4,6 +4,8 @@
 pub(crate) mod card;
 pub(crate) mod summary;
 
+use std::ops::Range;
+
 use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
@@ -110,6 +112,21 @@ pub(crate) struct Row {
     pub deploy: Box<Deploy>,
 }
 
+impl Row {
+    /// The attention that holds the task's work: any but one that is only about its owner
+    /// ([`AttentionReason::owner_unreachable`]). Whatever decides if work goes on asks this, never `attention` itself.
+    pub(crate) fn hold(&self) -> Option<&Attention> {
+        self.attention
+            .as_deref()
+            .filter(|attention| !attention.reason.owner_unreachable())
+    }
+
+    /// Whether the task's attention is only about its owner, whom no event reaches.
+    pub(crate) fn owner_unreachable(&self) -> bool {
+        self.attention.is_some() && self.hold().is_none()
+    }
+}
+
 /// When and for which published commit the merge queue last refused the task's pull request, and what only a person can
 /// end (`crate::problem`).
 #[derive(Debug, Clone, Default)]
@@ -142,7 +159,24 @@ pub(crate) struct Deploy {
     pub outcome: Option<String>,
 }
 
+pub(crate) const DONE_TIME: &str = "%F %T%.9f";
+
 fn row(r: &SqlRow) -> Result<Row> {
+    row_with_key(r).map(|(_, row)| row)
+}
+
+/// The generated key is the only interpretation of `ended_at`. Empty means missing or invalid.
+fn row_with_key(r: &SqlRow) -> Result<(String, Row)> {
+    let key: String = r.try_get("done_key")?;
+    let ended_at = if key.is_empty() {
+        None
+    } else {
+        Some(
+            chrono::NaiveDateTime::parse_from_str(&key, DONE_TIME)
+                .map_err(|e| laravel::Error::msg(format!("invalid task end key: {e}")))?
+                .and_utc(),
+        )
+    };
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Box::new(Attention {
             reason: AttentionReason::stored(&reason),
@@ -155,7 +189,7 @@ fn row(r: &SqlRow) -> Result<Row> {
     let mode = mode
         .parse::<TaskMode>()
         .map_err(|error| laravel::Error::msg(format!("stored task mode {mode:?}: {error}")))?;
-    Ok(Row {
+    let task = Row {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
         number: r.try_get(29)?,
@@ -184,7 +218,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         ready_at: opt_time(r, 12)?,
         todo_since: opt_time(r, 30)?,
         started_at: opt_time(r, 13)?,
-        ended_at: opt_time(r, 14)?,
+        ended_at,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
         merged_at: opt_time(r, 20)?,
@@ -209,7 +243,8 @@ fn row(r: &SqlRow) -> Result<Row> {
             release_id: r.try_get(26)?,
             outcome: r.try_get(27)?,
         }),
-    })
+    };
+    Ok((key, task))
 }
 
 /// Keep both list projections in the column order [`row`] reads.
@@ -223,7 +258,7 @@ macro_rules! select {
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, \
              COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, task_mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
-             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node, owner_environment_id, owner_thread_id FROM tasks ",
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node, owner_environment_id, owner_thread_id, done_key FROM tasks ",
             $tail
         ))
     };
@@ -276,6 +311,8 @@ pub(crate) struct Filter {
     pub lane: Option<String>,
     pub needs_attention: Option<bool>,
     pub mode: Option<TaskMode>,
+    /// Only tasks that ended in this half-open span, the last one first. [`Self::status`] is one that ends a task then.
+    pub ended: Option<Range<DateTime<Utc>>>,
 }
 
 // Keep the SQL mapping shared by page selection and counts. Reserved and settling are
@@ -334,6 +371,83 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
         .await?
         .iter()
         .map(row)
+        .collect()
+}
+
+/// The Done lane combines all terminal statuses, ordered by the UTC instant and then ID.
+/// The indexed key is empty for a missing end, including when a page ends on such a row.
+pub(crate) async fn list_done(
+    filter: &Filter,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    macro_rules! page {
+        ($seek:literal) => {
+            select!(
+                concat!(
+                    "INDEXED BY tasks_done ",
+                    board_filter!(),
+                    "AND ",
+                    task_lane!(),
+                    " = 'done' ",
+                    $seek,
+                    " ORDER BY done_key DESC, id DESC LIMIT ?4"
+                ),
+                "CASE WHEN ?5 THEN '' ELSE brief END",
+                "CASE WHEN ?5 THEN NULL ELSE deliverables END",
+                "CASE WHEN ?5 THEN NULL ELSE objectives END"
+            )
+        };
+    }
+    let query = match after {
+        None => page!("")?,
+        Some(_) => page!("AND (done_key, id) < (?6, ?7)")?,
+    };
+    let mut query = filter
+        .board(query)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary);
+    if let Some((at, id)) = after {
+        query = query.bind(at.clone()).bind(*id);
+    }
+    query.select().await?.iter().map(row_with_key).collect()
+}
+
+/// The tasks that `filter` finds in `ended`, the last end first, after the place `after`. Ends that are the same are ordered by ID,
+/// so no page misses or repeats a task. Each comes with its end exactly as it is stored, which a place has to
+/// name: the same time can be written in more than one way. `tasks_ended` leads right to the first one, and only `limit` rows are read when no
+/// other filter leaves some out.
+pub(crate) async fn list_ended(
+    filter: &Filter,
+    ended: &Range<DateTime<Utc>>,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    // The end of the span is no end of a task in it, and no task has an ID below 1.
+    let (at, id) = after.cloned().unwrap_or_else(|| (ts(ended.end), 0));
+    let query = select!(
+        concat!(
+            "INDEXED BY tasks_ended ",
+            board_filter!(),
+            "AND status = ?4 AND ended_at >= ?5 AND ended_at <= ?6 AND (ended_at < ?6 OR id < ?7)
+             ORDER BY ended_at DESC, id DESC LIMIT ?8"
+        ),
+        "CASE WHEN ?9 THEN '' ELSE brief END",
+        "CASE WHEN ?9 THEN NULL ELSE deliverables END",
+        "CASE WHEN ?9 THEN NULL ELSE objectives END"
+    )?;
+    filter
+        .board(query)
+        .bind(filter.status.clone())
+        .bind(ts(ended.start))
+        .bind(at)
+        .bind(id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(14)?, row(r)?)))
         .collect()
 }
 
@@ -1407,12 +1521,15 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 }
 
 /// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
-/// and no Instance. A flagged task waits for its operator's `task:start`, and a task with a blocker that has not
-/// completed waits for it ([`crate::dependencies::recover`] holds it).
+/// and no Instance. A flagged task waits for its operator's `task:start`, unless the flag is only about its owner
+/// ([`Row::hold`]), and a task with a blocker that has not completed waits for it ([`crate::dependencies::recover`] holds
+/// it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
     sql(
         "SELECT t.id FROM tasks t LEFT JOIN task_starts b ON b.task_id = t.id
-         WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
+         WHERE t.parent_id IS NULL AND t.status = 'todo'
+            AND (t.attention_reason IS NULL OR t.attention_reason IN
+                ('owner_thread_missing', 'owner_thread_archived', 'owner_environment_missing'))
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
                 WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))

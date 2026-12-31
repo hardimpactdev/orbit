@@ -18,6 +18,7 @@ sequenceDiagram
   %%> - writes a JSON delivery receipt into `.git/orbit/receipts/<turn>.json` using the receipt skill and `orbit-receipt` helper installed outside the repository
   %%> - names the candidate commit and the implementer's check results
   %%> - stays inside `.git`, so receipts never enter commits or reach GitHub
+  %%> - may add sanitized logs and screenshots: the helper copies them to `.git/orbit/evidence/<handoff-id>/` and the receipt holds only their paths, sizes and digests
   Agent->>TI: Read delivery receipt<br/>on turn_finished
   %%> What it does:
   %%> - reads the implementer's receipt file from the task instance when the Conn Server emits `turn_finished`

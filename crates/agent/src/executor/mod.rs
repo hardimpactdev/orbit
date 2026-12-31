@@ -11,7 +11,6 @@ mod cadvisor;
 pub mod calls;
 mod cancellation;
 mod converge;
-mod dashboard;
 mod database;
 pub mod firewall;
 pub(crate) mod hub_switch;
@@ -116,6 +115,13 @@ pub struct Context {
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
     /// The Remote Control Terminal. The bus connection's events reach it before anything else.
     pub terminal: std::sync::Arc<terminal::Terminal>,
+    /// The task facts of the Hub, while this node runs Metrics.
+    pub task_insights: orbit_agent::task_insights::Store,
+}
+
+/// Where [`Context::task_insights`] is in the agent's `state` folder.
+pub(crate) fn task_insights(state: &str) -> orbit_agent::task_insights::Store {
+    orbit_agent::task_insights::Store::at(std::path::Path::new(state).join("task-insights.jsonl"))
 }
 
 impl Context {
@@ -522,6 +528,7 @@ pub(crate) mod tests {
             hub_key: Default::default(),
             lane: None,
             terminal: terminal::tests::Machine::new().terminal(),
+            task_insights: task_insights(&state),
         }
     }
 

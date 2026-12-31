@@ -273,7 +273,7 @@ async fn merged_again(fake: &Fake, group: &Row) {
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -301,7 +301,7 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -489,6 +489,79 @@ async fn holds_and_judgment_calls_are_never_retried(_app: Application) {
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+/// The flags that only say that the task's owner cannot be told of its events.
+const OWNER_UNREACHABLE: [AttentionReason; 3] = [
+    AttentionReason::OwnerThreadMissing,
+    AttentionReason::OwnerThreadArchived,
+    AttentionReason::OwnerEnvironmentMissing,
+];
+
+async fn owner_unreachable(task: i64, reason: AttentionReason) {
+    tasks_store::flag(task, reason, Some("nobody hears"), Utc::now())
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_that_cannot_be_told_holds_up_no_check_or_dispatch_retry(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        let mut workflow = queue(&group, Role::Implementer, None, "Fix it.")
+            .await
+            .unwrap();
+        workflow.step = Step::Checking {
+            handoff: 1,
+            commit: commit(HEAD),
+            operation: None,
+            corrected: false,
+        };
+        workflow.feedback_base = Some(commit(BASE));
+        workflow.feedback_source = Some("correction:1".into());
+        store::save(group.id, &workflow).await.unwrap();
+        retries::record(group.id, RetryKind::CheckStart, "x", None)
+            .await
+            .unwrap();
+        owner_unreachable(group.id, reason).await;
+        retries::tick_at(&host, later()).await.unwrap();
+        assert_eq!(fake.check_operations().len(), n + 1, "{reason}");
+        assert_eq!(rows(group.id).await, 0, "{reason}");
+    }
+
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        let workflow = queue(&group, Role::Implementer, None, "Fix it.")
+            .await
+            .unwrap();
+        store::save(group.id, &workflow).await.unwrap();
+        retries::record(group.id, RetryKind::TurnDispatch, "x", None)
+            .await
+            .unwrap();
+        owner_unreachable(group.id, reason).await;
+        retries::tick_at(&host, later()).await.unwrap();
+        assert_eq!(prompts(&fake).len(), n + 1, "{reason}");
+        assert_eq!(rows(group.id).await, 0, "{reason}");
+    }
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_that_cannot_be_told_holds_up_no_retry_of_a_failed_turn(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let mut now = Utc::now();
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+        owner_unreachable(task, reason).await;
+        let (_, run, due) = streak(task).await.unwrap();
+        assert!(run.is_some());
+        retries::tick_at(&host, due).await.unwrap();
+        assert_eq!(prompts(&fake).len(), n + 2, "{reason}");
+        now = due + TimeDelta::minutes(2);
+    }
 }
 
 #[laravel::test(app = app)]
@@ -695,6 +768,85 @@ async fn turn_failure_causes_follow_each_refused_dispatch(_app: Application) {
     // No run failed, so no streak of failed runs starts and no retry but the prompt's own waits.
     assert_eq!(streak(task).await, None);
     assert_eq!(rows(task).await, 1);
+}
+
+/// Everything `work` logs.
+async fn logged(work: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber as _;
+
+    // With a single subscriber alive, a line first written by another test's thread counts as one nobody wants, for good.
+    // A second one that stays makes `tracing` ask them all.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| tracing_subscriber::registry().into());
+    std::sync::LazyLock::force(&ANOTHER);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen().unwrap()))
+        .finish();
+    work.with_subscriber(subscriber).await;
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+/// The warning of a turn that did not start names the refused Conn tool and its code beside the Hub's own code. A message
+/// that is not exactly that text is left out, and none of it reaches the log or the task's attention.
+#[laravel::test(app = app)]
+async fn a_refused_dispatch_logs_the_conn_tool_and_code_and_no_free_text(_app: Application) {
+    const TOOL: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
+    const SECRET: &str = "synthetic-test-value";
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut first = true;
+    for (message, refusal) in [
+        (
+            format!("{TOOL} (folder_owned_by_other_project)"),
+            Some("conn_thread_launch (folder_owned_by_other_project)"),
+        ),
+        (TOOL.to_owned(), Some("conn_thread_launch")),
+        (format!("{TOOL} (folder_owned) TOKEN={SECRET}"), None),
+        (format!("{TOOL} (TOKEN={SECRET})"), None),
+        (format!("{TOOL} ({})", "x".repeat(65)), None),
+        (format!("{TOOL} (folder\nowned)"), None),
+        (format!("{TOOL} (földer)"), None),
+        (format!("{TOOL} ()"), None),
+        (format!("{TOOL}: {SECRET}"), None),
+        (format!("conn.unavailable: {TOOL} {SECRET}"), None),
+        (format!("TOKEN={SECRET}"), None),
+    ] {
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(502, "conn.prompt_failed", message.clone()));
+        let logs = logged(Box::pin(async {
+            if std::mem::take(&mut first) {
+                let _ = start_claimed(&host, task).await;
+            } else {
+                let _ = dispatch_with_host(&host, task).await;
+            }
+        }))
+        .await;
+        let warnings: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Could not start task agent turn"))
+            .collect();
+        let [warning] = warnings[..] else {
+            panic!("expected one warning for {message:?}: {logs}");
+        };
+        assert!(warning.contains("code=\"conn.prompt_failed\""), "{warning}");
+        match refusal {
+            Some(refusal) => assert!(
+                warning.contains(&format!("refusal=\"{refusal}\"")),
+                "{warning}"
+            ),
+            None => assert!(!warning.contains("refusal="), "{warning}"),
+        }
+        assert!(!logs.contains(SECRET), "{logs}");
+        let shown = tasks::find(task).await.unwrap().attention.unwrap();
+        assert_eq!(
+            shown.message.unwrap(),
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it."
+        );
+    }
 }
 
 #[laravel::test(app = app)]

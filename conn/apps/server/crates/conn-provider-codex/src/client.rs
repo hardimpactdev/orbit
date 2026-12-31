@@ -62,7 +62,7 @@ const UNROUTED_KEPT: usize = 32;
 
 /// The child threads a frame names (`withCodexReplayChildMetadata` reads the same fields): a
 /// `subAgentActivity` item's agent thread, a `collabAgentToolCall` item's receivers.
-fn named_children(params: &Value) -> Vec<String> {
+pub(crate) fn named_children(params: &Value) -> Vec<String> {
     let item = &params["item"];
     match item["type"].as_str() {
         Some("subAgentActivity") => item["agentThreadId"]
@@ -96,6 +96,17 @@ pub enum SessionMsg {
     /// Marks of awaited background commands changed: publish the roster in order with the
     /// frames ([`crate::mapper::Mapper::publish_background`]).
     PublishBackground,
+    /// Answered once the session has sent what came before it.
+    Drained(oneshot::Sender<()>),
+    /// A run takes the voice turn Codex already runs, in order with the turn's frames
+    /// ([`crate::mapper::Mapper::take_voice_turn`]). Answers whether that turn was there.
+    TakeVoiceTurn {
+        turn: String,
+        input: Box<conn_provider::TurnInput>,
+        taken: oneshot::Sender<bool>,
+    },
+    /// No run takes it ([`crate::mapper::Mapper::refuse_voice_turn`]).
+    RefuseVoiceTurn(String),
     /// The answer to a child thread's metadata read (`Value::Null` when none came).
     ChildMetadata {
         thread: String,
@@ -847,7 +858,13 @@ impl AppServer {
                 return;
             }
             Inbound::Notification { method, params } => {
-                if method.starts_with("thread/realtime/") {
+                // What was said goes to the thread's session like its other items, also after the
+                // call's stop: Codex completes the last segments only then. So does which turn
+                // a request started or joined.
+                if method.starts_with("thread/realtime/")
+                    && !realtime::is_speech(method, params)
+                    && !crate::mapper::is_handoff(method, params)
+                {
                     realtime::on_notification(self, method, params);
                     return;
                 }
@@ -973,7 +990,7 @@ impl AppServer {
         }
     }
 
-    fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
+    pub(crate) fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
         let mut state = self.lock();
         let relay = state
             .relays
@@ -1080,6 +1097,7 @@ impl AppServer {
     }
 
     async fn on_exit(self: &Arc<Self>, generation: u64, info: &ExitInfo) {
+        let mut had_call = false;
         let inboxes: Vec<mpsc::Sender<SessionMsg>> = {
             let mut state = self.lock();
             let current = state
@@ -1088,7 +1106,7 @@ impl AppServer {
                 .is_some_and(|l| l.generation == generation);
             if current {
                 state.live = None;
-                state.realtime.process_ended();
+                had_call = state.realtime.process_ended();
                 state.limits = Value::Null;
             }
             // Requests waiting on the dead process fail with `Stopped`.
@@ -1123,10 +1141,13 @@ impl AppServer {
         };
         self.process_ended.notify_waiters();
         self.realtime_changed.notify_waiters();
-        let detail = format!(
-            "The Codex app-server exited unexpectedly ({}).",
+        // After a call its stderr may quote SDP, and every thread on the process gets this.
+        let ended = if had_call {
+            info.status()
+        } else {
             info.describe()
-        );
+        };
+        let detail = format!("The Codex app-server exited unexpectedly ({ended}).");
         for inbox in inboxes {
             self.deliver(&inbox, SessionMsg::Exited(detail.clone()));
         }
@@ -1134,7 +1155,7 @@ impl AppServer {
 }
 
 /// Pure streaming notifications whose content the item's `item/completed` repeats.
-fn is_delta(frame: &Inbound) -> bool {
+pub(crate) fn is_delta(frame: &Inbound) -> bool {
     matches!(
         frame,
         Inbound::Notification { method, .. } if matches!(

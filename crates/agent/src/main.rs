@@ -715,6 +715,7 @@ async fn serve() -> anyhow::Result<()> {
             executor::roles::ai_forwarder::initially_enabled(&config.roles),
         ),
         model_access: std::sync::Arc::default(),
+        task_insights: executor::task_insights(&config.roles.state),
         roles: config.roles,
         link: Some(executor::Link {
             uplink: uplink.clone(),

@@ -27,6 +27,8 @@ tokio = { workspace = true, features = ["sync", "process", "io-util", "time", "r
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 conn-support = { workspace = true, features = ["test-util"] }
+# The stored history a voice call starts from (`realtime_initial_items`). Dev only.
+conn-engine.workspace = true
 
 [lints]
 workspace = true

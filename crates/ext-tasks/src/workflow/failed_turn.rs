@@ -338,7 +338,7 @@ pub(crate) async fn retry_failed_turn(
     // Only the retry and the turn that were read: another tick, a start or a cancel can have come between.
     let group = tasks::find(task).await?;
     if retries::get(task, RetryKind::TurnFailure).await?.as_ref() != Some(retry)
-        || group.attention.is_some()
+        || group.hold().is_some()
         || !tasks::status_of(&group)?.active()
         || !failed_turn_matches(task).await?
     {

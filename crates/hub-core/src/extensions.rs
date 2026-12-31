@@ -423,6 +423,24 @@ async fn tell_deployment_settled(event: &orbit_extension::DeploymentSettled) {
     }
 }
 
+/// Tells enabled extensions that the Conn Servers of `environments` may answer again
+/// ([`orbit_extension::Extension::conn_servers_returned`]).
+pub(crate) async fn tell_conn_servers_returned(environments: &[String]) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!("could not read enabled extensions for a Conn Server signal");
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.conn_servers_returned(environments).await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "Conn Server hook failed"
+            );
+        }
+    }
+}
+
 async fn tell_node_agent_returned(node: &str) {
     let Ok(enabled) = crate::db::extensions::enabled().await else {
         tracing::warn!(

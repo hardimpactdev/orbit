@@ -199,9 +199,21 @@ impl Tx<'_> {
             .is_none_or(|host| host.provider_instance_enabled(project, instance))
     }
 
-    /// Whether the thread is in a voice call: no turn starts on it until the call ends.
+    /// Whether the thread is in a voice call.
     pub(crate) fn in_voice_call(&self, thread_id: &str) -> bool {
         self.voice_calls.holds(thread_id)
+    }
+
+    /// Whether the provider may still start a turn for the thread's voice call: it runs, or is not
+    /// closed yet, however long that takes.
+    pub(crate) fn voice_call_may_start_turns(&self, thread_id: &str) -> bool {
+        self.voice_calls.may_start_turns(thread_id)
+    }
+
+    /// Whether no turn starts on the thread yet: it is in a voice call, or the provider still
+    /// completes what was said in one.
+    pub(crate) fn voice_call_withholds(&self, thread_id: &str) -> bool {
+        self.voice_calls.withholds(thread_id)
     }
 
     /// Milliseconds since the epoch of a command's time string, as upstream's `DateTime.make`.

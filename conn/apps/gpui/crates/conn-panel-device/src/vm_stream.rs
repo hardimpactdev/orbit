@@ -99,6 +99,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 pub(super) const STABLE_SESSION: Duration = Duration::from_secs(10);
 /// How long a hidden viewer keeps its session parked before it disconnects.
 pub(super) const PARK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Why a screen waits for the user after the Hub refused this device.
+pub(super) const ORBIT_REFUSED: &str = "Orbit refused this device";
 /// Why a parked session ended without a terminal close: it does not reconnect while hidden.
 pub(super) const PARKED_CLOSE: &str = "The connection closed while the screen was hidden.";
 /// Whether a session that ended with `detail` ended for the Mac's absence alone: its socket closed while hidden, or the Hub
@@ -550,6 +552,8 @@ pub(super) struct VmStreamHandle {
     park: Arc<Park>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
+    /// The Hub refuses this device now: a lost connection waits for the user.
+    refused: Arc<AtomicBool>,
     wake: Arc<Notify>,
     abort: AbortHandle,
     #[cfg(test)]
@@ -652,6 +656,11 @@ impl VmStreamHandle {
         self.cancel.load(Ordering::Acquire)
     }
 
+    /// Whether the Hub refuses this device from now on.
+    pub(super) fn set_refused(&self, refused: bool) {
+        self.refused.store(refused, Ordering::Release);
+    }
+
     /// Skips the rest of the reconnect wait.
     pub(super) fn reconnect_now(&self) {
         self.wake.notify_one();
@@ -710,6 +719,7 @@ pub(super) fn start_vm_stream(
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let commands = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
+    let refused = Arc::<AtomicBool>::default();
     let wake = Arc::new(Notify::new());
     let session = Session {
         target,
@@ -718,6 +728,7 @@ pub(super) fn start_vm_stream(
         park: Arc::clone(&park),
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
+        refused: Arc::clone(&refused),
         wake: Arc::clone(&wake),
         surface_slot: Arc::clone(&surface_slot),
         frame_wake_tx,
@@ -732,6 +743,7 @@ pub(super) fn start_vm_stream(
             park,
             commands,
             cancel,
+            refused,
             wake,
             abort: task.abort_handle(),
             #[cfg(test)]
@@ -752,6 +764,7 @@ struct Session {
     park: Arc<Park>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
+    refused: Arc<AtomicBool>,
     wake: Arc<Notify>,
     surface_slot: Arc<VmFrameSlot>,
     frame_wake_tx: mpsc::Sender<()>,
@@ -866,6 +879,11 @@ impl Session {
         }
     }
 
+    /// Whether the Hub refuses this device now. Another grant is asked for only when the user reconnects then.
+    fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+
     async fn disconnected(&self, detail: String) {
         // A terminal message must reach the viewer even if the status queue is full.
         let _ = self
@@ -925,6 +943,10 @@ impl Session {
                         self.disconnected(PARKED_CLOSE.to_owned()).await;
                         return;
                     }
+                    if self.is_refused() {
+                        self.disconnected(ORBIT_REFUSED.to_owned()).await;
+                        return;
+                    }
                     match next_attempt(attempt, reason.code, lived) {
                         // One new grant both rechecks access and authorizes the next socket.
                         0 => {
@@ -945,7 +967,7 @@ impl Session {
                         failure.retry,
                         started.elapsed().as_millis()
                     ));
-                    if !failure.retry {
+                    if !failure.retry || self.is_refused() {
                         self.disconnected(failure.detail).await;
                         return;
                     }
@@ -955,7 +977,12 @@ impl Session {
                 }
             }
             tokio::select! {
-                () = tokio::time::sleep(backoff(attempt)) => {}
+                () = tokio::time::sleep(backoff(attempt)) => {
+                    if self.is_refused() {
+                        self.disconnected(ORBIT_REFUSED.to_owned()).await;
+                        return;
+                    }
+                }
                 () = self.wake.notified() => {}
             }
         }

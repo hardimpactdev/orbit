@@ -320,6 +320,35 @@ mod tests {
         assert_eq!(carried, 4);
     }
 
+    /// Every prompt with the Conn server carries the monitor rule Claude gets, and the delegate
+    /// polling rule beside it. A prompt without the server names no tool it cannot call.
+    #[test]
+    fn prompts_schedule_monitors_with_conn_only_when_it_is_there() {
+        let line = |start: &str| {
+            conn_provider::AGENT_INSTRUCTIONS
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap()
+        };
+        let rule = line("- Asked for a monitor");
+        assert!(rule.contains("`schedule_task`"));
+        let polling = line("- Follow a running delegate's `next`.");
+        let mut with_conn = 0;
+        let mut without_conn = 0;
+        for (_, has_conn_mcp, _, prefix) in PROMPT_PREFIXES {
+            if *has_conn_mcp {
+                assert!(prefix.lines().any(|line| line == rule), "{prefix}");
+                assert!(prefix.lines().any(|line| line == polling), "{prefix}");
+                with_conn += 1;
+            } else {
+                assert!(!prefix.contains("Asked for a monitor"), "{prefix}");
+                assert!(!prefix.contains("schedule_task"), "{prefix}");
+                without_conn += 1;
+            }
+        }
+        assert_eq!((with_conn, without_conn), (4, 2));
+    }
+
     /// What `agy` 1.6.4 does with each text (its `[Slash Command]` note in the transcript).
     #[test]
     fn slash_commands_agy_would_run_are_hidden_and_nothing_else_changes() {

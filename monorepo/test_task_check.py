@@ -4,6 +4,7 @@ account's tool folders and Homebrew ahead of the system). Both launchers' shell 
 sources, so a change there runs here. Scratch repositories hold a copy of the script and a stub check.py that
 records its arguments and environment; HOME holds stub cargo, rustup and node."""
 
+import argparse
 import contextlib
 import io
 import json
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -431,7 +433,7 @@ class StaticLaneTests(unittest.TestCase):
                              ("hub-inventory", "inventory (no catalogue)"),
                              ("hub-inventory", "gate test names"), ("tooling", "actionlint")):
             self.assertTrue(check.static_step(check.Step(group, label, ".", ["true"])))
-        self.assertFalse(check.static_step(check.Step("orbit-docs", "flows build", ".", ["true"])))
+        self.assertFalse(check.static_step(check.Step("orbit-docs", "flows data current", ".", ["true"])))
 
     def test_static_failure_cancels_pending_work_and_keeps_exit_class(self):
         build = check.Step("orbit", "test", ".", ["true"])
@@ -464,6 +466,149 @@ class StaticLaneTests(unittest.TestCase):
         self.assertEqual([s["failure"] for s in report["steps"]], ["setup", "check"])
 
 
+class ChangedPathsTests(unittest.TestCase):
+    """What `--since`, task-check.sh's selector, reads in a scratch repository, and what it makes a task check run."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.git("init", "-q", "-b", "work")
+        for path in ("docs/openapi.json", "gone.md", "kept.md"):
+            self.write(path, "base")
+        (self.root / ".gitignore").write_text("ignored\n")
+        self.base = self.commit()
+        self.write("contracts/conn-me.json", "branch")
+        self.commit()
+        patcher = patch.object(check, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, env=GIT_ENV, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def write(self, path, text):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def paths(self, **selector):
+        return check.changed_paths(argparse.Namespace(**{"paths": None, "diff": None, "since": None,
+                                                         "worktree": False, "report": None, **selector}))
+
+    def test_a_clean_tree_is_the_commit_range(self):
+        self.assertEqual(self.paths(since=self.base), ["contracts/conn-me.json"])
+        self.assertEqual(self.paths(since=self.base), self.paths(diff=f"{self.base}..HEAD"))
+
+    def test_commits_and_every_uncommitted_change_count(self):
+        self.write("docs/openapi.json", "unstaged")
+        self.write("kept.md", "staged")
+        self.git("add", "kept.md")
+        (self.root / "gone.md").unlink()
+        self.write("new folder/untracked.rs", "new")
+        self.write("ignored", "never")
+        self.write("report.json", "")
+        dirty = ["contracts/conn-me.json", "docs/openapi.json", "gone.md", "kept.md", "new folder/untracked.rs"]
+        self.assertEqual(self.paths(since=self.base, report=str(self.root / "report.json")), dirty)
+        self.assertEqual(self.paths(since=self.base), sorted([*dirty, "report.json"]))
+        # Committed, the same change is the same selection.
+        (self.root / "report.json").unlink()
+        self.commit()
+        self.assertEqual(self.paths(since=self.base), dirty)
+
+    def test_an_uncommitted_hub_api_change_runs_its_contract_check(self):
+        for path in ("docs/openapi.json", "contracts/new-fixture.json"):  # modified, untracked
+            with self.subTest(path):
+                self.git("reset", "-q", "--hard", self.base)
+                self.write(path, "{}")
+                paths = self.paths(since=self.base)
+                self.assertEqual(paths, [path])
+                with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as out, \
+                        patch.object(check, "ROOT", ROOT), patch.object(check, "changed_paths", return_value=paths), \
+                        patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False), \
+                        patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}), \
+                        patch.object(check, "missing_tool", return_value=""), \
+                        patch.object(check, "run_program", return_value=(0, [])) as run, \
+                        patch.object(sys, "argv", ["check.py", "run", "--strict", "--task-check", "--since", self.base,
+                                                   "--report", f"{folder}/r.json"]):
+                    # The plan asks `node` for its version: a stub answers, whatever this machine has.
+                    node = Path(folder) / "node"
+                    node.write_text("#!/bin/sh\necho 24\n")
+                    node.chmod(0o755)
+                    self.assertEqual(check.main(), 0, out.getvalue())
+                    steps = json.loads(Path(f"{folder}/r.json").read_text())["steps"]
+                self.assertEqual(sum(c.args[1] == ["contracts/check-hub-api.sh"] for c in run.call_args_list), 1)
+                self.assertEqual([s["result"] for s in steps if s["step"].startswith("contracts/check-hub-api.sh")],
+                                 ["passed"])
+                self.git("clean", "-qfd")
+
+
+class HubContractTests(unittest.TestCase):
+    def test_generator_reuses_the_workspace_target_and_job_budget(self):
+        # Record Cargo's inputs without compiling. The negative copy's override must stay local.
+        script = r"""
+        set -euo pipefail
+        . contracts/check-hub-lib.sh
+        [[ ${cargo_cmd[0]} == "$repo/dev/cargo.sh" ]]
+        record() { echo "${PWD#"$repo"/}|${CARGO_TARGET_DIR-unset}|$CARGO_BUILD_JOBS|$CARGO_INCREMENTAL|$*"; }
+        cargo_cmd=(record)
+        gen
+        run_in "$repo/conn" /negative test --locked
+        gen --check --document served.json
+        run_in "$repo/conn" "" test --locked
+        """
+        for overrides, inherited, client in (
+            ({}, "unset", "unset"),
+            ({"CARGO_TARGET_DIR": "/warm"}, "/warm", "/warm"),
+            ({"CARGO_TARGET_DIR": "/warm", "CONN_HUB_API_TARGET": "/client"}, "/warm", "/client"),
+        ):
+            with self.subTest(overrides=overrides):
+                env = {"PATH": os.environ["PATH"], "CARGO_BUILD_JOBS": "5", **overrides}
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                generator = f"conn/apps/server/crates/conn-hub-api|{client}|5|0|run --locked -q --features gen --"
+                self.assertEqual(result.stdout.splitlines(), [
+                    generator, "conn|/negative|5|0|test --locked",
+                    generator + " --check --document served.json", f"conn|{inherited}|5|0|test --locked",
+                ])
+
+
+class SerialStepsTests(unittest.TestCase):
+    def test_no_two_builds_or_tests_overlap(self):
+        """Every step of a wide change that is not a quick static check runs alone, the static ones done."""
+        with patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False):
+            steps, _ = check.plan(["docs/openapi.json", "contracts/hub-shared-operations/src/wire.rs",
+                                   "conn/apps/server/src/main.rs", "crates/hub/src/app.rs"])
+            steps = [s for s in check.task_check_profile(steps) if not s.deferred and not s.needs]
+            static = [s for s in steps if check.static_step(s)]
+            for s in static:
+                self.assertFalse({"clippy", "test", "build", "run", "nextest", "swift"} & set(s.argv), s.argv)
+                self.assertFalse(s.argv[0].endswith((".sh", "cargo-nextest")), s.argv)
+            heavy = [s for s in steps if not check.static_step(s)]
+            self.assertIn(["contracts/check-hub-api.sh"], [s.argv for s in heavy])
+            running, order, overlaps = set(), [], []
+
+            def run(step, argv, timings):
+                running.add(id(step))
+                if not check.static_step(step) and len(running) > 1:
+                    overlaps.append(step.label)
+                time.sleep(0.002)
+                order.append(id(step))
+                running.discard(id(step))
+                return 0, []
+
+            with patch.object(check, "run_program", side_effect=run), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(check, "missing_tool", return_value=""):
+                self.assertEqual(check.run_steps(steps, None, strict=True, task_check=True), 0)
+        self.assertEqual(overlaps, [])
+        self.assertEqual(order[len(static):], [id(s) for s in heavy])
+
+
 class TaskCheckTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -479,6 +624,8 @@ class TaskCheckTests(unittest.TestCase):
         self.runtime.mkdir(parents=True)
         self.tools(["cargo", "rustup", "node"])
         self.git("init", "-q", "-b", "work")
+        # The script, the stub and its records are not the change under test.
+        (self.repo / ".git/info/exclude").write_text("/monorepo/\n")
         self.first = self.commit("docs/a.md", "a")
         self.second = self.commit("docs/b.md", "b")
 
@@ -565,7 +712,7 @@ class TaskCheckTests(unittest.TestCase):
             for mode, expected in (((), "run --strict --task-check"), (("--plan",), "plan --task-check")):
                 with self.subTest(launcher=name, mode=expected):
                     code, out, seen = self.run_check(*mode, mac=name == "mac", nats="nats://127.0.0.1:4222")
-                    self.assertEqual((code, seen), (0, f"{expected} --diff {self.first}..{self.second}"), out)
+                    self.assertEqual((code, seen), (0, f"{expected} --since {self.first}"), out)
                     path, nats, jobs = self.seen_env()
                     # The private python3 link, the launcher's PATH in its order, the user's tool folders it
                     # lacks, then the fallbacks not already there; each folder once, no relative entry.
@@ -593,9 +740,9 @@ class TaskCheckTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", self.first)
         code, out, seen = self.run_check()
         self.assertEqual(code, 0, out)
-        self.assertEqual(seen, f"run --strict --task-check --diff {self.first}..{self.second}")
+        self.assertEqual(seen, f"run --strict --task-check --since {self.first}")
         code, out, seen = self.run_check("--plan")
-        self.assertEqual((code, seen), (0, f"plan --task-check --diff {self.first}..{self.second}"), out)
+        self.assertEqual((code, seen), (0, f"plan --task-check --since {self.first}"), out)
 
     def test_a_missing_remote_main_fails_even_with_a_local_branch_of_that_name(self):
         # A resumed task branch has only its own remote branch; neither it nor a local `origin/main`
@@ -607,20 +754,44 @@ class TaskCheckTests(unittest.TestCase):
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("no refs/remotes/origin/main in this clone", out)
 
+    def test_uncommitted_changes_are_checked_without_a_commit(self):
+        for main in (self.first, self.second):  # beside the branch's own commit, and with none yet
+            self.git("update-ref", "refs/remotes/origin/main", main)
+            for path in ("docs/a.md", "docs/new.md"):  # modified, then untracked
+                with self.subTest(main=main, path=path):
+                    (self.repo / path).write_text("edited")
+                    before = self.git("status", "--porcelain"), self.git("rev-parse", "HEAD")
+                    code, out, seen = self.run_check()
+                    self.assertEqual((code, seen), (0, f"run --strict --task-check --since {main}"), out)
+                    self.assertIn("plus uncommitted changes", out)
+                    self.assertEqual((self.git("status", "--porcelain"), self.git("rev-parse", "HEAD")), before)
+                    self.assertEqual((self.repo / path).read_text(), "edited")
+                    self.git("checkout", "-q", ".")
+                    self.git("clean", "-qfd", "docs")
+
+    def test_untracked_only_work_counts_when_git_status_hides_it(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.second)
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.repo / "docs/new.md").write_text("new")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        code, out, seen = self.run_check()
+        self.assertEqual((code, seen), (0, f"run --strict --task-check --since {self.second}"), out)
+        self.assertIn("plus uncommitted changes", out)
+
     def test_head_already_in_the_base_fails(self):
         self.git("update-ref", "refs/remotes/origin/main", self.second)
         code, out, seen = self.run_check()
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in refs/remotes/origin/main", out)
-        self.assertIn("python3 monorepo/check.py plan --task-check --worktree", out)
+        self.assertIn("the working tree is clean: nothing to check", out)
         code, out, seen = self.run_check(base=self.second)
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in TASK_CHECK_BASE", out)
-        self.assertIn("python3 monorepo/check.py plan --task-check --worktree", out)
+        self.assertIn("the working tree is clean: nothing to check", out)
 
     def test_a_pinned_base_must_be_a_full_known_commit_id(self):
         code, out, seen = self.run_check(base=self.first)
-        self.assertEqual((code, seen), (0, f"run --strict --task-check --diff {self.first}..{self.second}"), out)
+        self.assertEqual((code, seen), (0, f"run --strict --task-check --since {self.first}"), out)
         for base, message in ((self.first[:12], "full 40-character commit id"), ("main", "full 40-character"),
                               ("f" * 40, "is not a commit in this clone"),
                               (self.first + "\nrm -rf /", "full 40-character")):
@@ -661,7 +832,7 @@ class TaskCheckTests(unittest.TestCase):
                  if any((Path(d) / n).exists() for d in ("/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"))]
         if newer:
             code, out, seen = self.run_check(mac=True)
-            self.assertEqual((code, seen), (0, f"run --strict --task-check --diff {self.first}..{self.second}"), out)
+            self.assertEqual((code, seen), (0, f"run --strict --task-check --since {self.first}"), out)
             nested, selected, shim, mode = (self.repo / "monorepo/check.py.python").read_text().splitlines()
             self.assertEqual(nested, f"True {selected}")
             self.assertNotEqual(Path(selected).parent, self.home / ".cargo/bin")
@@ -704,13 +875,13 @@ class TaskCheckTests(unittest.TestCase):
             with self.subTest(mac=mac):
                 code, out, seen = self.run_check("--report", str(report), mac=mac)
                 self.assertEqual((code, seen),
-                                 (0, f"run --strict --task-check --diff {self.first}..{self.second} --report {report}"), out)
+                                 (0, f"run --strict --task-check --since {self.first} --report {report}"), out)
                 self.assertEqual(json.loads(report.read_text()), {"stub": 0})
         # A relative path is the caller's: the launcher starts in the `docs` application folder, and the
         # documented command changes to the checkout first.
         code, out, seen = self.run_check("--report", "rel.json")
         self.assertEqual((code, seen),
-                         (0, f"run --strict --task-check --diff {self.first}..{self.second} --report {self.repo / 'rel.json'}"), out)
+                         (0, f"run --strict --task-check --since {self.first} --report {self.repo.resolve() / 'rel.json'}"), out)
 
     def test_environment_report_is_used_unless_explicit(self):
         default = self.tmp / "environment report.json"
@@ -720,7 +891,7 @@ class TaskCheckTests(unittest.TestCase):
                 with self.subTest(mac=mac, args=args):
                     code, out, seen = self.run_check(*args, base=self.first, mac=mac, report_path=str(default))
                     self.assertEqual(code, 0, out)
-                    self.assertEqual(seen, f"run --strict --task-check --diff {self.first}..{self.second} --report {target}")
+                    self.assertEqual(seen, f"run --strict --task-check --since {self.first} --report {target}")
                     self.assertEqual(json.loads(target.read_text()), {"stub": 0})
                     target.unlink()
                     self.assertFalse(default.exists())

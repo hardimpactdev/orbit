@@ -5,7 +5,7 @@
 //! gave up on the pull request ([`settle`]) and the merge queue's last refusal. It only reads: no retry, admission or
 //! parking depends on it. The texts are fixed per reason and never hold a stored message, check name, path or code.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use orbit_extension::HostResult;
 use orbit_proto::instance_check::Commit;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// How long a merge refusal stands, with nothing else changing on the task, before the task is stuck.
-pub(crate) const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
+pub(crate) use orbit_proto::task_insights::STALE_REFUSAL;
 
 /// What is wrong with a task and since when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -221,6 +221,18 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
         AttentionReason::MergeRefused => text(
             "GitHub refused the merge",
             "GitHub refused to merge or enqueue the pull request. Read the task's attention message, fix the repository or app permission, then push a new commit, reopen the pull request or merge it by hand.",
+        ),
+        AttentionReason::OwnerThreadMissing => text(
+            "Owner thread is gone",
+            "The conversation that steers this task no longer exists. Give the task another owner, or remove its owner.",
+        ),
+        AttentionReason::OwnerThreadArchived => text(
+            "Owner thread is archived",
+            "The conversation that steers this task is archived and cannot be woken. Unarchive it, or give the task another owner.",
+        ),
+        AttentionReason::OwnerEnvironmentMissing => text(
+            "Owner's Conn is gone",
+            "The machine whose conversation steers this task was removed. Give the task another owner, or remove its owner.",
         ),
         AttentionReason::Unknown => text(
             "Needs a person",

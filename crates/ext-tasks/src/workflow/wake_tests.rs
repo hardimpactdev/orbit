@@ -153,7 +153,7 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
-    pub(super) power: Mutex<&'static str>,
+    pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
     /// While set, a wake waits for it, as one the node is still carrying out.
@@ -205,6 +205,7 @@ pub(crate) struct Fake {
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
     pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
+    pub(super) review_evidence: Mutex<Vec<Option<rpc::DeliveryEvidence>>>,
     /// The `wake:{task}` locks, held as the Hub holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -307,8 +308,18 @@ pub(crate) struct Fake {
     pub(super) untracked: Mutex<std::collections::HashSet<String>>,
     /// How many `hub_release_rolled_out` lookups reached the host.
     pub(super) rollout_reads: std::sync::atomic::AtomicUsize,
+    /// The task events sent to an owner's Conn Server, in order, and how it answers each: an event with no answer left
+    /// is delivered.
+    pub(crate) deliveries: Mutex<Vec<orbit_proto::conn::TaskDelivery>>,
+    pub(crate) delivery_replies: Mutex<std::collections::VecDeque<rpc::TaskDeliverReply>>,
+    /// While set, the answer to the next event waits for it, as one still on its way.
+    pub(crate) delivery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
+    /// What `production_releases` answers.
+    pub(super) production: Mutex<orbit_extension::ProductionReleases>,
+    /// Each merge that was counted: its Project and how long it took.
+    pub(super) delivered: Mutex<Vec<(i64, Duration)>>,
 }
 
 /// Conn Server's unsaved-work answer with `rows`, in `state`, every checkout read.
@@ -808,6 +819,14 @@ impl Host for Fake {
         Box::pin(async move { Ok(settled) })
     }
 
+    fn production_releases(
+        &self,
+        _project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        let releases = self.production.lock().unwrap().clone();
+        Box::pin(async move { Ok(releases) })
+    }
+
     fn github_runner_remove<'a>(
         &'a self,
         repository: &'a str,
@@ -927,6 +946,7 @@ impl Host for Fake {
                     base,
                     round,
                     repair,
+                    evidence,
                     ..
                 } => {
                     self.review_scopes.lock().unwrap().push(ReviewScopes {
@@ -935,6 +955,7 @@ impl Host for Fake {
                         round,
                         repair,
                     });
+                    self.review_evidence.lock().unwrap().push(evidence);
                     *target
                 }
                 target => target,
@@ -964,6 +985,26 @@ impl Host for Fake {
                 thread_id,
                 run_id: format!("run-{turn}"),
             })
+        })
+    }
+
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<rpc::TaskDeliverReply>> {
+        let posted = event.wake;
+        self.deliveries.lock().unwrap().push(event);
+        let reply = self.delivery_replies.lock().unwrap().pop_front();
+        let reply = reply.unwrap_or(rpc::TaskDeliverReply::Delivered {
+            posted,
+            synced: true,
+        });
+        let gate = self.delivery_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(reply)
         })
     }
 
@@ -1584,7 +1625,7 @@ impl Host for Fake {
         &'a self,
         caller: &'a orbit_extension::Caller,
         scope: orbit_extension::dashboard::Scope,
-    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+    ) -> BoxFuture<'a, HostResult<Option<orbit_extension::dashboard::Access>>> {
         unreachable!("dashboard_access")
     }
 
@@ -1594,6 +1635,30 @@ impl Host for Fake {
         query: &'a orbit_extension::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::Reply>> {
         unreachable!("metrics_dashboard")
+    }
+
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a orbit_extension::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Cursor>> {
+        unreachable!("metrics_task_facts")
+    }
+
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::Reply>> {
+        unreachable!("metrics_task_report")
+    }
+
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::RollingReply>> {
+        unreachable!("metrics_task_rolling")
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
@@ -1895,6 +1960,31 @@ impl Host for Fake {
         Box::pin(async { Ok(()) })
     }
 
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.delivered.lock().unwrap().push((project, delay));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: orbit_extension::counters::ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn expect_task_models<'a>(
         &'a self,
         models: &'a [orbit_extension::counters::ModelLabel],
@@ -2078,6 +2168,7 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
         services.instance(orbit_ext_ai_router::SnapshotFixture::default());
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
+        services.instance(crate::deliveries::Dispatcher::default());
         // Each test app has its own start workers: tests that run at once and share task IDs never skip a resume.
         services.instance(crate::lifecycle::Starts::default());
         services.singleton(|_| async { Ok(Fake::default()) });

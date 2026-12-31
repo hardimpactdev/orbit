@@ -347,7 +347,9 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   refused here, so an old agent's own error reaches the user; `authenticate` with the configured
   method before `session/new`; `session/new` with `additionalDirectories: [attachments]` and the
   pull request linking text as `_meta.antigravity.systemPrompt.append` when the agent offers it
-  (then the runtime notes leave it out); the model through `session/set_config_option` on the
+  (then the runtime notes leave it out). `_meta` does not name Conn's MCP server: `agy` loads its
+  tools on demand through `call_mcp_tool`, because the whole catalog exceeds its token budget and it
+  then refuses the tools it drops; the model through `session/set_config_option` on the
   `model` option and the thinking level after it (every admitted choice goes out, offered by the
   session or not, and a refusal fails the turn); Stop as `session/cancel`, waiting for the
   prompt's reply; a restarted agent gets `session/resume`. `fs/read_text_file` is served inside

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
     ExporterConverged, Refusal,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -1035,6 +1035,12 @@ pub trait Host: Transactions {
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
+    /// The successful deploys of the production Instances of Project `project` that the deployment history still has. A
+    /// default Instance is none, also when the Project has no production Instance, and neither is a rollback or a Hub release.
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<crate::ProductionReleases>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,
@@ -1081,6 +1087,13 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Sends one task event to the Conn Server that serves its environment, on a node or in a running Instance. Never
+    /// starts an Instance. A node that is unknown, offline or too old answers
+    /// [`orbit_proto::rpc::TaskDeliverReply::Retryable`].
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>>;
     /// Runs a candidate check on the node owning an active restricted Instance. With `order_operation`, the order is the
     /// first `instance.check` that Operation sent, so a node still running it, or that already ran it, answers it from its
     /// journal instead of checking twice; without it, the current Operation's next order.
@@ -1323,14 +1336,15 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
-    /// The epoch of the event counters in which `scope` is the resource that `caller` may see: it is that node or has access to
-    /// it, or has access to the Project. `None` without access, and for a resource that does not exist. The caller counts by its
-    /// identity, whatever name it came with.
+    /// What `scope` reaches for `caller`, and the epoch of the event counters in which that holds. One node or Project reaches
+    /// itself when the caller is that node or has access to it. All that is granted is the whole fleet with Hub access, and
+    /// otherwise the caller's own node, those it has a grant to and their Projects. `None` without access, and for a resource
+    /// that does not exist. The caller counts by its identity, whatever name it came with.
     fn dashboard_access<'a>(
         &'a self,
         caller: &'a crate::Caller,
         scope: crate::dashboard::Scope,
-    ) -> BoxFuture<'a, HostResult<Option<Uuid>>>;
+    ) -> BoxFuture<'a, HostResult<Option<crate::dashboard::Access>>>;
     /// Asks the node with the identity `node_id` a Dashboard question that its Metrics answers. It changes nothing there. When
     /// the node gives no answer to it, the answer is a gap that says why.
     fn metrics_dashboard<'a>(
@@ -1338,6 +1352,27 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
+    /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a crate::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Cursor>>;
+    /// Asks that node for the Tasks report, which it computes from its copy. It changes nothing there. Refuses as
+    /// [`Self::metrics_task_facts`] does.
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
+    /// Asks that node for the rolling summary that Metrics scrapes, which it computes from the same copy. It changes nothing
+    /// there. Refuses as [`Self::metrics_task_facts`] does.
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::RollingReply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
@@ -1541,6 +1576,40 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>>;
+    /// Counts the merge of a top-level task of `project` in the same counters, with the milliseconds from its start to the
+    /// merge when both are known in that order. Joins the caller's transaction: call it in the one that records the merge
+    /// first, and never for a repeated one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a merge of Project `project` that went live `delay` after it, in its first production release. Joins the
+    /// caller's transaction: call it last in the one that records the release of the merge, and once for each merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a review of a task of `project` that gave `verdict`. Joins the caller's transaction: call it in the one that
+    /// records the review, which a repeated receipt cannot commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Records the token counters of `models` at zero, so that a scrape can see them before a task that used them ends.
     /// Joins the caller's transaction. One that has counters keeps them.
     ///

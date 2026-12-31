@@ -199,9 +199,25 @@ fn async_reply(
     Ok(replies.join("\n\n"))
 }
 
-/// A child completion may join a running turn only while it can do so without
-/// restarting, interrupting a tool, or attaching to a different attempt.
-pub(crate) fn can_steer_delegated_wake(
+/// A runtime request of the run still waits for an answer (`unstartedRuns`).
+pub(crate) fn request_pending(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<bool> {
+    let run_id = run["id"].as_str().unwrap_or_default();
+    for request in tx.entities_where(thread_id, "runtimeRequests", "status", "pending")? {
+        let node = request["nodeId"]
+            .as_str()
+            .map(|id| tx.entity(thread_id, "nodes", id))
+            .transpose()?
+            .flatten();
+        if node.is_some_and(|n| n["runId"] == run_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An automated wake may join a running turn only while it can do so
+/// without restarting, interrupting a tool, or attaching to a different attempt.
+pub(crate) fn can_steer_active_wake(
     tx: &Tx<'_>,
     thread_id: &str,
     run: &Value,
@@ -210,6 +226,7 @@ pub(crate) fn can_steer_delegated_wake(
         || run["activeAttemptId"].is_null()
         || !session_steering(tx, thread_id, run, true)?
         || interrupt_request(tx, thread_id, run["id"].as_str().unwrap_or_default())?.is_some()
+        || request_pending(tx, thread_id, run)?
     {
         return Ok(false);
     }

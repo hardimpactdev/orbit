@@ -860,7 +860,7 @@ async fn waits_for_settled_ci(
     pull: super::retry::Pull,
     head: &Commit,
 ) -> HostResult<bool> {
-    Ok(crate::tasks::find(task).await?.attention.is_some()
+    Ok(crate::tasks::find(task).await?.hold().is_some()
         || matches!(
             reviews.admission_refusal(task).await?.as_deref(),
             Some(
@@ -918,6 +918,9 @@ async fn candidate(
             undecided_ci(repository, pull.number, &pull.base.name, head).await?;
             return Ok(None);
         }
+    }
+    if pull.mergeable == Some(true) {
+        crate::merge::clear_successor_conflict(task, head).await?;
     }
     // The review runs alongside CI. A reviewer may already be in Conn after an interrupted
     // dispatch. Reconcile that request ID so its receipt can settle.
@@ -1117,7 +1120,7 @@ async fn candidate(
     if !crate::workflow::draft(task)
         .await?
         .is_some_and(|d| d.head == *head && !d.ready)
-        || crate::tasks::find(task).await?.attention.is_some()
+        || crate::tasks::find(task).await?.hold().is_some()
         || !reviews.approved(task, head).await?
     {
         return Ok(None);
@@ -1443,16 +1446,11 @@ async fn reconcile_task(
     {
         undecided_ci(repository, number, &pull.base.name, &head).await?;
     }
-    match conflict? {
-        ConflictCheck::Started => {
-            refuse(&**reviews, task, conflicted(number).code).await?;
-            return Ok(true);
+    if let check @ (ConflictCheck::Started | ConflictCheck::Repairing) = conflict? {
+        if mergeable == Some(false) {
+            crate::merge::record_conflict(task, &head).await?;
         }
-        ConflictCheck::Repairing => {
-            refuse(&**reviews, task, conflicted(number).code).await?;
-            return Ok(false);
-        }
-        _ => {}
+        return Ok(check == ConflictCheck::Started);
     }
 
     // Their choice replaces every hold and says that nothing the pull request waits for is a problem.
@@ -1636,7 +1634,7 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
             Some(default),
             Commit::parse(&pull.head.sha),
             pull.merge_commit_sha.clone(),
-            merged_at,
+            Some(merged_at),
         )
         .await?;
     Ok(())

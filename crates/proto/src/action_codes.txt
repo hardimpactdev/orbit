@@ -206,6 +206,7 @@ conn.host_session_issue
 conn.host_url_invalid
 conn.invalid_base
 conn.invalid_cursor
+conn.invalid_event
 conn.invalid_limit
 conn.invalid_run
 conn.invalid_thread
@@ -235,6 +236,7 @@ conn.revocation_failed
 conn.session_failed
 conn.session_issue
 conn.session_revoke
+conn.thread_archived
 conn.thread_missing
 conn.thread_not_found
 conn.timed_out
@@ -779,6 +781,10 @@ metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
+metrics.task_facts
+metrics.task_facts_failed
+metrics.task_report
+metrics.task_rolling
 mini_sign_chromium_runtime.py
 model_catalog.deliver
 names.present
@@ -1012,6 +1018,7 @@ stream.mjpeg
 surfaces.py
 system.posix_acl_access
 system.posix_acl_default
+task.deliver
 task.history
 task.metrics
 task.receipt
@@ -1024,6 +1031,7 @@ tasks.head_drift
 tasks.merge_base_changed
 tasks.merge_base_unavailable
 tasks.model_refused
+tasks.pr_merge.not_ready
 tasks.receipt_files_failed
 tasks.review_unavailable
 time.no_reachable_sources

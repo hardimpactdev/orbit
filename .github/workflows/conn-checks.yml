@@ -165,8 +165,8 @@ jobs:
           shared-key: conn-hub-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Steps 0-4 and the 2b join of the router's catalogue, which it keeps for the next step.
-      # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-hub-api.sh
-      # without --no-negative); 5g runs in the contracts job.
+      # The negative proofs run on their own: 5l below, the rest of 5j-5o in `api-negative`, and 5g in
+      # the contracts job.
       - name: Hub API contract, served document to generated client
         if: inputs.hub_api
         working-directory: .
@@ -174,7 +174,7 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          contracts/check-hub-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json" |
+          contracts/check-hub-api.sh --keep-routes "$RUNNER_TEMP/routes.json" |
             tee -a "$GITHUB_STEP_SUMMARY"
       # Negative proof 5l (live route removed from the exported catalogue): Python-only and reads
       # the routes file emitted by the step above. Heavy Rust negative proofs 5j, 5k, 5m, 5n, 5o
@@ -332,8 +332,7 @@ jobs:
       # The exporter's offline negative proofs (a retyped or added wire field changes exactly its
       # slots; a removed definition stops the export). check-shape.sh sets CARGO_NET_OFFLINE, so
       # the locked dependencies are fetched first: a cold runner has none. It builds the exporter
-      # alone in contracts/target/check-shape, not the Hub. The api job runs
-      # check-hub-api.sh --no-negative, so this is the only hosted run of these proofs.
+      # alone in contracts/target/check-shape, not the Hub. This is the only hosted run of these proofs.
       - name: Exporter shape proofs (contracts/hub-openapi/check-shape.sh)
         working-directory: contracts
         env:
