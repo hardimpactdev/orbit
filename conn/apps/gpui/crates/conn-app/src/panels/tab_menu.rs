@@ -1,5 +1,7 @@
-//! The menu a right click on a panel's tab opens, over a thread and in a window of its own.
+//! The menu a right click on a panel's tab opens, over a thread and in a window of its own, and
+//! how a press beside an open menu closes it ([`MenuPlace`]).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use conn_theme::Tokens;
@@ -9,7 +11,10 @@ use conn_ui::chrome::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, MouseButton, Pixels, Point, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Bounds, DispatchPhase, Div, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Window, canvas, div, px,
+};
 
 use super::color::to_hsla;
 use super::header::superhero_icon;
@@ -18,6 +23,59 @@ use crate::a11y::ConnA11yExt as _;
 const MIN_WIDTH_PX: f32 = 184.0;
 const MAX_WIDTH_PX: f32 = 320.0;
 const ICON_PX: f32 = 16.0;
+
+/// Where a window's open menu is, and the button that opens it. The window's root asks it about each
+/// press ([`Self::closed_by_press_beside`]).
+#[derive(Clone, Default)]
+pub(crate) struct MenuPlace {
+    menu: Rc<Cell<Bounds<Pixels>>>,
+    trigger: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl MenuPlace {
+    /// `menu`, and it is known where it is.
+    pub(crate) fn menu(&self, menu: impl IntoElement) -> Div {
+        holding(&self.menu, menu)
+    }
+
+    /// `trigger`, which opens and closes the menu itself, and it is known where it is.
+    pub(crate) fn trigger(&self, trigger: impl IntoElement) -> Div {
+        holding(&self.trigger, trigger)
+    }
+
+    /// For the root of the window, while a menu is open: a press beside the menu and its trigger
+    /// calls `close`. It is seen before any content, which may keep it or cover the root, and goes
+    /// on to that content.
+    pub(crate) fn closed_by_press_beside(&self, close: impl Fn(&mut App) + 'static) -> AnyElement {
+        let place = self.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    let on = |bounds: &Cell<Bounds<Pixels>>| bounds.get().contains(&event.position);
+                    if phase == DispatchPhase::Capture && !on(&place.menu) && !on(&place.trigger) {
+                        close(cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+}
+
+fn holding(place: &Rc<Cell<Bounds<Pixels>>>, child: impl IntoElement) -> Div {
+    let place = Rc::clone(place);
+    div()
+        .flex_shrink_0()
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.first() {
+                place.set(*bounds);
+            }
+        })
+        .child(child)
+}
 
 /// One row of the menu.
 pub(crate) struct TabMenuItem {
@@ -32,11 +90,12 @@ pub(crate) struct TabMenuItem {
 }
 
 /// Renders the menu at `at`, in the window that shows the tab. `on_dismiss` closes it, for a choice
-/// and a press on a sheet; the window's root closes it for every other press beside it.
+/// and a press on a sheet; for a press beside it, the window's root does ([`MenuPlace`]).
 pub(crate) fn render_tab_menu(
     items: Vec<TabMenuItem>,
     at: Point<Pixels>,
     tokens: &Tokens,
+    place: &MenuPlace,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_dismiss = Rc::new(on_dismiss);
@@ -99,7 +158,7 @@ pub(crate) fn render_tab_menu(
         gpui_kit::anchored()
             .position(at)
             .snap_to_window_with_margin(px(8.0))
-            .child(list),
+            .child(place.menu(list)),
     )
     .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY)
     .into_any_element()

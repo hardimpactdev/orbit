@@ -466,7 +466,6 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.dismiss_panel_tab_menu(cx);
                             this.select_open_tab(&tab, cx);
                         });
                     })
@@ -491,7 +490,6 @@ impl ConnMacApp {
                     Rc::new(move |window, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
-                            this.dismiss_panel_tab_menu(cx);
                             this.right_panel_add_menu_open = !this.right_panel_add_menu_open;
                             if this.right_panel_add_menu_open {
                                 this.reload_panel_addons(cx);
@@ -1035,6 +1033,7 @@ impl Render for ConnMacApp {
         // Every pointer press, release, move and scroll anywhere in the window is user activity
         // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
         root = root.child(input_activity_probe());
+        root = root.children(self.render_panel_tab_menu_closer(cx));
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.

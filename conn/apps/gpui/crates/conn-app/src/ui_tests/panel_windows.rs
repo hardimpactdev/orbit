@@ -1148,11 +1148,20 @@ impl World {
 
 /// Presses the left button at `at`.
 fn press_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: gpui_kit::Point<Pixels>) {
+    press_with(cx, window, at, gpui_kit::MouseButton::Left);
+}
+
+fn press_with(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    at: gpui_kit::Point<Pixels>,
+    button: gpui_kit::MouseButton,
+) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.pointer_move(at, None, cx);
-        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
-        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_down(at, button, cx);
+        window.pointer_up(at, button, cx);
     })
     .expect("the window");
 }
@@ -1447,6 +1456,102 @@ fn a_press_beside_a_menu_closes_it(cx: &mut TestAppContext) {
     world.tab_menu(cx);
     world.click(cx, world.main, "right-panel-add-btn");
     assert!(!menu_open(cx, world.main, tab), "the add menu's trigger");
+}
+
+/// Content that keeps a press for itself, or covers the window's root, closes an open menu too, and
+/// still does its one thing.
+#[gpui_kit::test]
+fn a_press_that_content_keeps_closes_a_menu(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    world.update(cx, |app, _| app.run_terminals_on_servers_for_test());
+    let group = world.open(cx, RightPanelTab::Browser);
+    world.add(cx, &group, RightPanelTab::Database);
+    let (handle, view) = world.window(cx, &group).expect("its window");
+    let (add, tab) = ("right-panel-add-menu", "panel-tab-menu");
+    let (trigger, picker) = ("db-connection-trigger", "db-connection-menu");
+    let shown = |cx: &mut TestAppContext, window, id: &str| world.bounds(cx, window, id).is_some();
+    let open = |cx: &mut TestAppContext, menu: &str, place: usize| {
+        if menu == add {
+            world.click(cx, handle, "right-panel-add-btn");
+        } else {
+            let tab = format!("right-panel-tab-{place}-");
+            let at = world.bounds(cx, handle, &tab).expect("a tab").center();
+            press_with(cx, handle, at, gpui_kit::MouseButton::Right);
+            world.settle(cx);
+        }
+        world.bounds(cx, handle, menu).expect("the menu is open")
+    };
+    // The end of Database's trigger that `menu` leaves free.
+    let free_end = |cx: &mut TestAppContext, window, menu: Bounds<Pixels>| {
+        let trigger = world.bounds(cx, window, trigger).expect("the trigger");
+        let y = trigger.center().y;
+        [trigger.left() + px(4.0), trigger.right() - px(4.0)]
+            .map(|x| point(x, y))
+            .into_iter()
+            .find(|at| !menu.contains(at))
+            .expect("an end beside the menu")
+    };
+    let opens_the_picker = |cx: &mut TestAppContext, window, menu: &str, at| {
+        assert!(!shown(cx, window, picker));
+        press_at(cx, window, at);
+        world.settle(cx);
+        assert!(!shown(cx, window, menu), "{menu}: closed");
+        assert!(shown(cx, window, picker), "{menu}: the picker opened once");
+        press_at(cx, window, at);
+        world.settle(cx);
+        assert!(!shown(cx, window, picker), "and closes as without a menu");
+    };
+
+    for menu in [add, tab] {
+        let over = open(cx, menu, 1);
+        let at = free_end(cx, handle, over);
+        opens_the_picker(cx, handle, menu, at);
+    }
+
+    // The Browser's error page covers the root, and its new page keeps every button.
+    world.click_tab(cx, handle, 0);
+    let (panels, _) = world.panels(cx, &group);
+    let browser = cx
+        .read(|cx| view.read(cx).browser_for_test(&panels[0].0))
+        .expect("the browser");
+    let page = point(px(500.0), px(600.0));
+    for failed in [false, true] {
+        if failed {
+            let error = conn_web::LoadError {
+                url: "https://gone.example/".to_owned(),
+                code: -105,
+                text: "ERR_NAME_NOT_RESOLVED".to_owned(),
+            };
+            cx.update(|cx| {
+                browser.update(cx, |browser, cx| {
+                    browser.commit_url_for_test("https://gone.example/", cx);
+                    browser.set_load_error_for_test(Some(error), cx);
+                });
+            });
+            world.settle(cx);
+        }
+        for menu in [add, tab] {
+            for button in [gpui_kit::MouseButton::Left, gpui_kit::MouseButton::Right] {
+                assert!(!open(cx, menu, 0).contains(&page));
+                press_with(cx, handle, page, button);
+                world.settle(cx);
+                assert!(!shown(cx, handle, menu), "{menu} {button:?} {failed}");
+            }
+        }
+    }
+
+    // The menu of a tab over the thread.
+    world.select_tab(cx, RightPanelTab::Database);
+    world.tab_menu(cx);
+    let over = world.bounds(cx, world.main, tab).expect("the menu is open");
+    let at = free_end(cx, world.main, over);
+    opens_the_picker(cx, world.main, tab, at);
+    // Its own item acts once.
+    let windows = world.groups(cx).len();
+    world.tab_menu(cx);
+    world.click(cx, world.main, "panel-tab-menu-new-window");
+    assert_eq!(world.groups(cx).len(), windows + 1);
+    assert!(!shown(cx, world.main, tab));
 }
 
 /// Every row of the "+" menu can be reached in the smallest window, however many panels there are.

@@ -39,7 +39,7 @@ use super::pull_request_open::{
     AskedPage, PullRequestCall, PullRequestError, PullRequestFailure, PullRequestOpens,
     PullRequestTarget,
 };
-use super::tab_menu::{TabMenuItem, render_tab_menu};
+use super::tab_menu::{MenuPlace, TabMenuItem, render_tab_menu};
 use super::web_host_bridge::HostPanelAction;
 use super::web_panel::{
     HostActionAnswer, HostActionFailure, TOOL_CALL_TIMEOUT, ToolCallContextScope, WebPanelContext,
@@ -258,6 +258,8 @@ pub(crate) struct PanelWindow {
     tab_bar: TabBarScroll,
     add_menu_open: bool,
     tab_menu: Option<(WindowPanelId, Point<Pixels>)>,
+    /// Where the open one of the two is, and the "+".
+    menu_place: MenuPlace,
     focus: FocusHandle,
     retry_focus: FocusHandle,
     _subscriptions: [gpui_kit::Subscription; 4],
@@ -315,6 +317,7 @@ impl PanelWindow {
             tab_bar: TabBarScroll::default(),
             add_menu_open: false,
             tab_menu: None,
+            menu_place: MenuPlace::default(),
             focus,
             retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             _subscriptions: subscriptions,
@@ -414,7 +417,6 @@ impl PanelWindow {
     }
 
     fn select(&mut self, id: &WindowPanelId, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.dismiss_menus(cx);
         if self.group(cx).is_none_or(|group| group.active().id() == id) {
             return;
         }
@@ -1138,19 +1140,23 @@ impl PanelWindow {
                 });
             })
         };
+        let closing = view.clone();
         let menu = self.add_menu_open.then(|| {
             render_add_menu(AddMenu {
                 tokens,
                 items: window_menu_items(&self.links.addons),
                 addons: &self.links.addons,
                 window_height: Some(window_height),
+                place: Some(self.menu_place.clone()),
                 top: look.add_button + look.menu_gap,
                 on_add_tab: Rc::new(move |kind, _, cx| {
                     view.update(cx, |this, cx| {
                         let _ = this.open(kind, None, false, cx);
                     });
                 }),
-                on_dismiss: toggle_menu.clone(),
+                on_dismiss: Rc::new(move |_, cx| {
+                    closing.update(cx, |this, cx| this.dismiss_menus(cx));
+                }),
                 windows: None,
             })
             .into_any_element()
@@ -1171,7 +1177,9 @@ impl PanelWindow {
             .pr(px(BAR_BARE_PX))
             .gap(px(BAR_GAP_PX))
             .items_center();
-        window_drag_area(bar).child(strip).child(add)
+        window_drag_area(bar)
+            .child(strip)
+            .child(self.menu_place.trigger(add))
     }
 
     /// Moves tab `tab` to the place of `onto`.
@@ -1307,11 +1315,9 @@ impl PanelWindow {
             vec![close],
             at,
             &self.links.tokens,
+            &self.menu_place,
             move |_, cx| {
-                view.update(cx, |this, cx| {
-                    this.tab_menu = None;
-                    cx.notify();
-                });
+                view.update(cx, |this, cx| this.dismiss_menus(cx));
             },
         ))
     }
@@ -1387,10 +1393,6 @@ impl Render for PanelWindow {
                 this.focus_address(window, cx);
             }))
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
-            // A press beside an open menu closes it. The menus and their triggers keep theirs.
-            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
-                this.dismiss_menus(cx);
-            }))
             .relative()
             .flex()
             .flex_col()
@@ -1441,6 +1443,12 @@ impl Render for PanelWindow {
                     .overflow_hidden()
                     .child(content),
             );
+        let view = cx.weak_entity();
+        let closes_menu = (self.add_menu_open || self.tab_menu.is_some()).then(|| {
+            self.menu_place.closed_by_press_beside(move |cx| {
+                let _ = view.update(cx, |this, cx| this.dismiss_menus(cx));
+            })
+        });
         let bar = (!group.bar_hidden())
             .then(|| self.render_bar(&group, window.viewport_size().height, cx));
         let handle = group.bar_hidden().then(|| {
@@ -1460,6 +1468,7 @@ impl Render for PanelWindow {
             .child(card)
             .children(handle)
             .children(self.render_menu(cx))
+            .children(closes_menu)
             // Work in this window is activity too: the idle auto-reload waits for it.
             .child(crate::app::input_activity_probe())
     }

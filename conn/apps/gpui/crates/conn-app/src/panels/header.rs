@@ -20,6 +20,7 @@ use gpui_kit::{
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
 use super::color::to_hsla;
+use super::tab_menu::MenuPlace;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{muted_on_outer_shell, window_drag_area};
@@ -1028,6 +1029,7 @@ pub(crate) fn render_panel_header_with(
             items: panel_menu_items(props.available_tabs, props.addons, props.has_project),
             addons: props.addons,
             window_height: props.room.map(|(_, window)| window.viewport_size().height),
+            place: None,
             top: look.add_button + look.menu_gap,
             on_add_tab: callbacks.on_add_tab,
             on_dismiss: callbacks.on_toggle_add_menu.clone(),
@@ -1602,6 +1604,8 @@ pub(crate) struct AddMenu<'a> {
     pub(crate) addons: &'a [PanelAddon],
     /// The window's height: a menu that does not fit in it scrolls.
     pub(crate) window_height: Option<Pixels>,
+    /// Told where the menu is, for a root that closes it for a press beside it.
+    pub(crate) place: Option<MenuPlace>,
     /// How far under the top of the "+" the menu starts.
     pub(crate) top: f32,
     pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
@@ -1624,6 +1628,7 @@ pub(crate) fn render_add_panel_menu(
         items: panel_menu_items(available_tabs, addons, has_project),
         addons,
         window_height: None,
+        place: None,
         top: ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX,
         on_add_tab,
         on_dismiss,
@@ -1676,6 +1681,7 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement + use<> {
         items,
         addons,
         window_height,
+        place,
         top,
         on_add_tab,
         on_dismiss,
@@ -1815,7 +1821,10 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement + use<> {
         conn_ui::overlay::deferred(
             gpui_kit::anchored()
                 .snap_to_window_with_margin(px(MENU_WINDOW_MARGIN_PX))
-                .child(list),
+                .child(match place {
+                    Some(place) => place.menu(list).into_any_element(),
+                    None => list.into_any_element(),
+                }),
         )
         .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),
     )

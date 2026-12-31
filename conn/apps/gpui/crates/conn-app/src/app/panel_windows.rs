@@ -25,7 +25,7 @@ use crate::panels::header::{
     AddMenuWindows, HeaderWindows, NEW_WINDOW_ICON, OPEN_IN_NEW_WINDOW, WINDOW_ICON, WindowTarget,
     open_in_window_label,
 };
-use crate::panels::tab_menu::{TabMenuItem, render_tab_menu};
+use crate::panels::tab_menu::{MenuPlace, TabMenuItem, render_tab_menu};
 use crate::panels::window::{
     MIN_SIZE_PX, PanelGroups, PanelWindow, PanelWindowEvent, TRAFFIC_LIGHT_PX, WindowLinks,
     offered_in_window, window_view,
@@ -58,6 +58,8 @@ pub(super) struct PanelWindows {
     open: HashMap<WindowGroupId, OpenWindow>,
     /// The menu of a tab over the thread, and where it was opened.
     pub(super) tab_menu: Option<(TabId, Point<Pixels>)>,
+    /// Where that menu is.
+    menu_place: MenuPlace,
     path: Option<PathBuf>,
     /// The saved groups were read: until then nothing may be written over them.
     loaded: bool,
@@ -81,6 +83,7 @@ impl PanelWindows {
             groups,
             open: HashMap::new(),
             tab_menu: None,
+            menu_place: MenuPlace::default(),
             path: session.map(|path| path.with_file_name(PANEL_WINDOWS_FILE_NAME)),
             loaded: false,
             written: None,
@@ -441,10 +444,28 @@ impl ConnMacApp {
                 Rc::new(move |_, cx| app.update(cx, |app, cx| app.close_open_tab(&tab, cx)))
             },
         });
-        Some(render_tab_menu(items, at, &self.tokens, move |_, cx| {
-            app.update(cx, |app, cx| {
-                app.dismiss_panel_tab_menu(cx);
-            });
+        let place = &self.panel_windows.menu_place;
+        Some(render_tab_menu(
+            items,
+            at,
+            &self.tokens,
+            place,
+            move |_, cx| {
+                app.update(cx, |app, cx| app.dismiss_panel_tab_menu(cx));
+            },
+        ))
+    }
+
+    /// For the root, while that menu is open: a press beside it closes it.
+    pub(super) fn render_panel_tab_menu_closer(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        self.panel_windows.tab_menu.as_ref()?;
+        let app = cx.weak_entity();
+        let place = &self.panel_windows.menu_place;
+        Some(place.closed_by_press_beside(move |cx| {
+            let _ = app.update(cx, |app, cx| app.dismiss_panel_tab_menu(cx));
         }))
     }
 

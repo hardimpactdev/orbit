@@ -255,8 +255,6 @@ impl BrowserPanel {
                     .background(to_hsla(conn_ui::chrome::card_solid_fill(&self.tokens))),
             )
             .child(page)
-            // The page keeps its presses, so a menu open over it is closed from here.
-            .child(conn_ui::overlay::sheet_guard())
             .into_any_element()
     }
 
