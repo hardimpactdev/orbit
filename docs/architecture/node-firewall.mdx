@@ -93,11 +93,11 @@ The check proves that the node reaches the Hub, not that each of its services ca
 
 ## Switch a node's access
 
-<Note>No endpoint starts a switch yet.</Note>
+[`node:firewall-access:set`](/api/node/firewall-access-set) switches one node between [legacy and strict access](/architecture/firewall-access) with a `firewall.access` Operation. Read [Switch a node's firewall access](/guides/switch-firewall-access) before you use it. The node gets a snapshot that differs in the access alone and keeps it only when [the Hub confirms it](#keep-a-changed-table-only-when-the-hub-confirms-it). If it doesn't, the node keeps the access it had and the Operation fails with the reason.
 
-The Hub switches one node between [legacy and strict access](/architecture/firewall-access) with a `firewall.access` Operation. The node gets a snapshot that differs in the access alone and keeps it only when [the Hub confirms it](#keep-a-changed-table-only-when-the-hub-confirms-it). If it doesn't, the node keeps the access it had and the Operation fails with the reason.
-
-- **One order, settled by the node.** The Hub saves the switch and its revision with the Operation and sends the order once. After the answer, after a lost answer or after a restart, it asks the node what became of that order. Only an answer about this order and revision counts, and only while no other change runs on the node. Holding the right snapshot isn't enough: the node has to say it kept the switch.
+- **Judged twice.** The request refuses a node that isn't settled, and nothing is recorded then. The Operation waits for the node's turn and judges it again. For strict access it looks for unresolved websocket listeners a last time in the write that gives the strict snapshot its revision. Legacy access needs none of this: it's available whenever the node is online and no other firewall Operation of it is open.
+- **A way back from a table the node can't load.** A strict node can become unable to take a new snapshot, for example because the interface of a zone is gone. The switch to legacy access then starts from the snapshot the node does hold.
+- **One order, settled by the node.** The Hub saves the switch and its revision as the Operation starts and sends the order once. After the answer, after a lost answer or after a restart, it asks the node what became of that order. Only an answer about this order and revision counts, and only while no other change runs on the node. Holding the right snapshot isn't enough: the node has to say it kept the switch.
 - **While nobody can tell.** If the node says nothing about the order or contradicts itself, the switch stays open. Until it's settled, the node gets no other snapshot, and rule changes and orders that would carry one fail with `firewall.switch_unsettled`. Each state report is another try. If you cancel the Operation, a later report still settles the switch. A new switch can replace it while the node is at rest and knows nothing of the open one. If the new one can't start, the open one stays. If it starts and fails, the Operation reports the access the node kept.
 - **Revisions are never reused.** A switch that was put back keeps its revision, and the Hub no longer confirms it. A Hub restored from a backup learns that revision from the node. An order that arrives late undoes itself.
 - **What the node keeps.** `candidates.json` in `/var/lib/orbit/agent/firewall` holds the last switch: its order, revision, access, how it ended and why it failed. Secrets are redacted before the reason is stored or reported.
@@ -144,6 +144,9 @@ Run `orbit-agent firewall render` on a node to preview the `inet orbit_firewall`
 | `firewall.rule_limit` | The snapshot holds more than 512 rules. |
 | `firewall.allow_unavailable` | An external active firewall owns inbound access on this shared host, so operator `allow` rules are refused. |
 | `firewall.protected_port` | An added `deny` overlaps a WireGuard listen port the node protects. |
+| `firewall.listener_unresolved` | The Hub refuses strict access: nobody can tell which websocket listener an Instance uses, and it can be one of this node. |
+| `firewall.rules_unfinished` | The Hub refuses strict access: an operator rule failed or is not finished. |
+| `firewall.ufw_active` | The Hub refuses strict access: an active `ufw` decides on this shared host. |
 | `firewall.unconfirmed` | The Hub did not confirm the changed table over a new connection, so the last confirmed one is loaded again. |
 | `firewall.busy` | Another firewall change on the node did not end within 60 seconds. |
 | `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |

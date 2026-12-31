@@ -41,7 +41,8 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
                 Box::pin(orbit_hub_nodes::operations::firewall::resume(s, op.clone())) as Job,
             )
         }
-        kinds::firewall::ACCESS => Resumed::from(Box::pin(
+        // A queued one claims itself together with its switch.
+        kinds::firewall::ACCESS => Resumed::claiming(Box::pin(
             orbit_hub_core::firewall::snapshot::switch::resume(s, op.clone()),
         ) as Job),
         kinds::tools::UPDATE

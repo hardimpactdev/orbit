@@ -4,12 +4,14 @@ use std::time::Duration;
 use chrono::Utc;
 use laravel::Application;
 use orbit_proto::firewall::switch::Progress;
+use orbit_proto::firewall::{BootUnit, BootUnitState, FirewallState, Unconfirmed};
 
 use super::super::tests::{
     adds, app, ended, held, lose_answer, numbered, orders, reports, restarted, revision,
 };
 use super::*;
 use crate::db::Status;
+use crate::db::websockets::{self, Binding, Side};
 use crate::firewall::fake::{self, Node, announce_access};
 use crate::operations::{Job, Resumed};
 use crate::presence;
@@ -41,6 +43,15 @@ async fn node(state: &AppState, name: &str) {
         .unwrap();
     deliver(state, name).await.unwrap();
     reports(state, name).await;
+}
+
+/// Switches `name` as somebody does who asks for it, and waits until that is on record.
+async fn start(
+    state: &AppState,
+    name: &str,
+    access: Access,
+) -> Result<Option<Operation>, JobError> {
+    fake::switch(state, name, access).await
 }
 
 /// Reads or changes what `n1` keeps.
@@ -215,7 +226,7 @@ async fn strict_and_back(app: Application) {
         assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
         assert_eq!(
             ended.result.unwrap(),
-            json!({"access": wanted, "revision": before + 1})
+            json!({"access": wanted, "revision": before + 1, "changed": true})
         );
         let row = numbered("n1").await;
         assert_eq!((row.access, row.switch.clone()), (wanted, None));
@@ -862,7 +873,7 @@ async fn an_earlier_agent_gets_a_legacy_snapshot_only_on_evidence_that_it_is_leg
     fdb::lan_changed(fdb::Lan::Node("n1")).await.unwrap();
     let rule = adds("n1", "deny", "26").await;
     ended(&rule).await;
-    db::sql("UPDATE firewall_rules SET held = 1")
+    db::sql("UPDATE firewall_rules SET held = 1, status = 'active'")
         .unwrap()
         .statement()
         .await
@@ -949,6 +960,7 @@ async fn an_earlier_agent_gets_a_legacy_snapshot_only_on_evidence_that_it_is_leg
     assert_eq!(orders(state), sent + 1);
 
     // One that lost its record of being strict is never sent a legacy table by an agent that renders no other.
+    announce_access(state, "n1");
     switched_to(state, Access::Strict).await;
     let (sent, strict) = (orders(state), applied(state));
     fake::announce(state, "n1");
@@ -961,7 +973,7 @@ async fn only_a_node_that_can_be_switched_is(app: Application) {
     let state = &*crate::testing::state(&app).await;
     node(state, "n1").await;
     let refusal = async |access| {
-        let refused = start(state, "n1", access).await.unwrap_err();
+        let refused = fake::begin(state, "n1", access).await.unwrap_err();
         assert!(numbered("n1").await.switch.is_none());
         assert!(!fdb::change_running("n1").await.unwrap());
         refused.code().to_owned()
@@ -975,7 +987,7 @@ async fn only_a_node_that_can_be_switched_is(app: Application) {
     presence::test_report(state, report, Utc::now())
         .await
         .unwrap();
-    assert_eq!(refusal(Access::Strict).await, UNAVAILABLE);
+    assert_eq!(refusal(Access::Strict).await, UFW_ACTIVE);
     reports(state, "n1").await;
     presence::test_go_offline(state, "n1", Utc::now()).await;
     assert_eq!(refusal(Access::Strict).await, "node.offline");
@@ -1567,4 +1579,324 @@ async fn a_replacement_that_is_not_recorded_records_nothing_of_the_open_one(app:
     let row = numbered("n1").await;
     assert_eq!((row.access, row.wanted), (Access::Strict, Some(kept)));
     assert_eq!(row.switch.unwrap().operation, next.operation);
+}
+
+/// Changes what a node reports.
+type Says = Box<dyn Fn(&mut FirewallState)>;
+
+/// `n1` reports what it holds, changed by `with`.
+fn says(state: &AppState, with: impl FnOnce(&mut FirewallState)) {
+    let mut report = fake::report(state, "n1");
+    with(report.firewall.as_mut().unwrap());
+    state.node_states.record(report, Utc::now());
+}
+
+/// `n1` may have the listener of an Instance on `dev`, and nobody can tell.
+async fn in_doubt() -> i64 {
+    db::insert_node("dev", "10.0.0.11", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("n1", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    crate::testing::instance_on("dev", "shop", "laravel-app", "active").await
+}
+
+async fn doubts(instance: i64) {
+    websockets::bind(instance, Side::Web, &Binding::Unresolved)
+        .await
+        .unwrap();
+}
+
+async fn operations() -> i64 {
+    let count = db::sql("SELECT COUNT(*) FROM operations").unwrap();
+    count.scalar().await.unwrap().unwrap()
+}
+
+/// Each reason alone refuses strict access before anything is recorded, numbered or sent. None of them keeps a strict node from going back.
+#[laravel::test(app = app)]
+async fn strict_access_needs_a_settled_node_and_the_way_back_does_not(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let instance = in_doubt().await;
+    deliver(state, "n1").await.unwrap();
+    let failed = BootUnit {
+        state: BootUnitState::Enabled,
+        failure: Some("firewall.store_failed: synthetic".into()),
+    };
+    let said: Vec<(&str, Says)> = vec![
+        (UNKNOWN, Box::new(|f| f.access = None)),
+        (UFW_ACTIVE, Box::new(|f| f.mode = PolicyMode::Coexist)),
+        ("firewall.boot_unit_missing", Box::new(|f| f.boot = None)),
+        (
+            "firewall.boot_unit_missing",
+            Box::new(|f| f.boot = Some(BootUnitState::Missing.into())),
+        ),
+        (
+            "firewall.boot_unit_disabled",
+            Box::new(|f| f.boot = Some(BootUnitState::Disabled.into())),
+        ),
+        (
+            "firewall.boot_unit_unknown",
+            Box::new(|f| f.boot = Some(BootUnitState::Unknown.into())),
+        ),
+        (
+            "firewall.boot_unit_failed",
+            Box::new(move |f| f.boot = Some(failed.clone())),
+        ),
+        (
+            "firewall.table_drifted",
+            Box::new(|f| f.in_sync = Some(false)),
+        ),
+        (TABLE_UNKNOWN, Box::new(|f| f.in_sync = None)),
+        (
+            "firewall.unconfirmed",
+            Box::new(|f| f.unconfirmed = Some(Unconfirmed::Waiting)),
+        ),
+        ("firewall.revoking", Box::new(|f| f.revoking = true)),
+        (REVISION_MISMATCH, Box::new(|f| f.applied = None)),
+        (
+            REVISION_CONFLICT,
+            Box::new(|f| f.applied.as_mut().unwrap().revision += 7),
+        ),
+    ];
+    state.firewall_attempts.take("n1", None);
+    let before = (numbered("n1").await, orders(state), operations().await);
+    let refusal = async || {
+        let refused = fake::begin(state, "n1", Access::Strict).await.unwrap_err();
+        let after = (numbered("n1").await, orders(state), operations().await);
+        assert_eq!(after, before, "{refused}");
+        refused
+    };
+    for (code, with) in &said {
+        says(state, with);
+        assert_eq!(refusal().await.code(), *code);
+    }
+    says(state, |_| ());
+    // Each capability alone.
+    let all = state.node_states.known_roles("n1");
+    for missing in &all.capabilities {
+        let mut known = all.clone();
+        known.capabilities.retain(|name| name != missing);
+        state.node_states.record_known_roles("n1", known);
+        assert_eq!(refusal().await.code(), UNSUPPORTED, "{missing}");
+    }
+    state.node_states.record_known_roles("n1", all.clone());
+    doubts(instance).await;
+    let refused = refusal().await;
+    assert_eq!(refused.code(), LISTENER_UNRESOLVED);
+    let named = format!("Instance {instance} (web side on dev)");
+    assert!(refused.message().contains(&named), "{refused}");
+    let sides = json!([{"instance_id": instance, "side": "web", "node": "dev"}]);
+    assert_eq!(refused.details().unwrap()["unresolved_listeners"], sides);
+    websockets::bind(instance, Side::Web, &Binding::None)
+        .await
+        .unwrap();
+
+    // A rule that failed, and one that the node does not hold.
+    let kept = held(state, "n1", "deny", "25").await;
+    says(state, |_| ());
+    let set = async |sets: &'static str| {
+        db::sql(sets).unwrap().statement().await.unwrap();
+    };
+    let before = (numbered("n1").await, orders(state), operations().await);
+    for broken in [
+        "UPDATE firewall_rules SET status = 'failed'",
+        "UPDATE firewall_rules SET held = 0",
+        "UPDATE firewall_rules SET held = NULL",
+    ] {
+        set(broken).await;
+        let refused = fake::begin(state, "n1", Access::Strict).await.unwrap_err();
+        assert_eq!(refused.code(), RULES_UNFINISHED, "{broken}");
+        assert_eq!(
+            refused.details().unwrap()["firewall_rules"],
+            json!([kept.rule])
+        );
+        let after = (numbered("n1").await, orders(state), operations().await);
+        assert_eq!(after, before);
+        set("UPDATE firewall_rules SET status = 'active', held = 1").await;
+    }
+
+    // Any of it alone, and a strict node goes back all the same.
+    for (code, with) in &said {
+        // What it holds is asked of the node itself, which tells the truth here.
+        assert_eq!(
+            switched_to(state, Access::Strict).await.status,
+            Status::Succeeded
+        );
+        says(state, with);
+        let back = fake::begin(state, "n1", Access::Legacy).await.unwrap();
+        assert_eq!(
+            over(&back.unwrap()).await.status,
+            Status::Succeeded,
+            "{code}"
+        );
+    }
+    switched_to(state, Access::Strict).await;
+    doubts(instance).await;
+    let broken = adds("n1", "allow", "9000").await;
+    ended(&broken).await;
+    fdb::fail(broken.rule, "firewall_rule.apply_failed")
+        .await
+        .unwrap();
+    presence::test_go_offline(state, "n1", Utc::now()).await;
+    for access in [Access::Legacy, Access::Strict] {
+        let refused = fake::begin(state, "n1", access).await.unwrap_err();
+        assert_eq!(refused.code(), "node.offline");
+    }
+    presence::test_come_online(state, "n1", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        switched_to(state, Access::Legacy).await.status,
+        Status::Succeeded
+    );
+    // The operator's deny was there all the time. The rule that failed never was.
+    let rules = last_sent(state).rules;
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert_eq!((rules[0].action, &*rules[0].port), (Verdict::Deny, "25"));
+}
+
+/// Everything was fine when somebody asked. What changed while the switch waited for its turn ends it, and the node keeps its access.
+#[laravel::test(app = app)]
+async fn a_queued_switch_is_judged_again_when_it_has_its_turn(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let instance = in_doubt().await;
+    deliver(state, "n1").await.unwrap();
+    let row = numbered("n1").await;
+    for (code, breaks) in [
+        (LISTENER_UNRESOLVED, true),
+        ("firewall.boot_unit_disabled", false),
+    ] {
+        let queued = fake::queue_strict(state, "n1").await;
+        assert!(fdb::change_running("n1").await.unwrap());
+        let busy = fake::begin(state, "n1", Access::Legacy).await.unwrap_err();
+        assert_eq!(busy.code(), "operation.target_busy", "one at a time");
+        if breaks {
+            doubts(instance).await;
+        } else {
+            says(state, |f| f.boot = Some(BootUnitState::Disabled.into()));
+        }
+        assert_eq!(queued.refused().await.code(), code);
+        websockets::bind(instance, Side::Web, &Binding::None)
+            .await
+            .unwrap();
+        assert!(!fdb::change_running("n1").await.unwrap());
+        assert_eq!((numbered("n1").await, switches(state)), (row.clone(), 0));
+    }
+}
+
+/// The listener comes into doubt after the last look at the records, while the node still takes an ordinary snapshot. The write that would
+/// number the strict one finds out.
+#[laravel::test(app = app)]
+async fn no_strict_snapshot_gets_a_number_while_a_listener_is_in_doubt(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let instance = in_doubt().await;
+    deliver(state, "n1").await.unwrap();
+    let queued = fake::queue_strict(state, "n1").await;
+    let lan = "UPDATE nodes SET lan_ip = '192.168.6.10' WHERE name = 'n1'";
+    db::sql(lan).unwrap().statement().await.unwrap();
+    let agent = state.bus.agent().unwrap();
+    agent.hold_kind(action::FIREWALL_APPLY);
+    let refused = laravel::task::spawn(queued.refused());
+    agent.wait_for_held_receipt().await;
+    doubts(instance).await;
+    agent.hold(false);
+    state.bus.release_held();
+    assert_eq!(refused.await.unwrap().code(), LISTENER_UNRESOLVED);
+    let row = numbered("n1").await;
+    let given = row.wanted.unwrap().revision;
+    assert_eq!((row.access, row.switch), (Access::Legacy, None));
+    assert_eq!((row.highest, switches(state)), (given, 0));
+}
+
+/// A strict node lost the interface of a zone, so it takes no strict snapshot any more. Legacy access is its way out: the switch begins from
+/// what the node holds, and when it is put back the Hub still wants the last strict one.
+#[laravel::test(app = app)]
+async fn a_strict_node_that_takes_no_snapshot_can_still_go_back(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    switched_to(state, Access::Strict).await;
+    let holds = applied(state).unwrap();
+    on(state, |f| f.fails_strict = Some("firewall.zone_unresolved"));
+    let lan = "UPDATE nodes SET lan_ip = '192.168.6.10' WHERE name = 'n1'";
+    db::sql(lan).unwrap().statement().await.unwrap();
+    let error = deliver(state, "n1").await.unwrap_err();
+    assert_eq!(error.code(), "firewall.zone_unresolved");
+    let wanted = numbered("n1").await.wanted.unwrap();
+    assert!(wanted.revision > holds.revision);
+
+    on(state, |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    let ended = switched_to(state, Access::Legacy).await;
+    assert_eq!(ended.error_code.as_deref(), Some("firewall.unconfirmed"));
+    let row = numbered("n1").await;
+    assert_eq!((row.access, row.switch), (Access::Strict, None));
+    assert_eq!((row.wanted, applied(state)), (Some(wanted), Some(holds)));
+
+    on(state, |f| f.reverts = None);
+    let ended = switched_to(state, Access::Legacy).await;
+    assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
+    let row = numbered("n1").await;
+    assert_eq!((row.access, row.wanted), (Access::Legacy, applied(state)));
+    assert_eq!(last_sent(state).lan_address, Some([192, 168, 6, 10].into()));
+
+    // The other way there is no such exception.
+    on(state, |f| f.fails = Some("firewall.apply_failed"));
+    let lan = "UPDATE nodes SET lan_ip = '192.168.6.11' WHERE name = 'n1'";
+    db::sql(lan).unwrap().statement().await.unwrap();
+    let refused = fake::switch(state, "n1", Access::Strict).await.unwrap_err();
+    assert_eq!(refused.code(), "firewall.apply_failed");
+    assert_eq!(access().await, Access::Legacy);
+}
+
+/// A queued switch has done nothing yet: a cancel ends it, and a restart of the Hub only makes it wait again, for the node's first report too.
+#[laravel::test(app = app)]
+async fn a_queued_switch_can_be_cancelled_and_waits_again_after_a_restart(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let row = numbered("n1").await;
+    let turn = Queue::enter(state, "n1").await.unwrap();
+    let asks = async || {
+        says(state, |_| ());
+        let node = db::get_node("n1").await.unwrap().unwrap();
+        super::start(state, &node, Access::Strict).await.unwrap()
+    };
+    let queued = asks().await;
+    assert_eq!(queued.status, Status::Queued);
+    while state.locks.strict_switches() == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(state.operation_runs.request(queued.id));
+    let ended = over(&queued).await;
+    assert_eq!(ended.status, Status::Cancelled, "{ended:?}");
+    assert_eq!((numbered("n1").await, switches(state)), (row, 0));
+
+    let queued = asks().await;
+    let hub = AppState {
+        node_states: crate::converge::NodeStates::with_transport_ports(
+            state.firewall_ports.transport(),
+        ),
+        operation_runs: Arc::default(),
+        ..restarted(state)
+    };
+    // The job of the Hub that stopped never gets its turn.
+    std::mem::forget(turn);
+    announce_access(&hub, "n1");
+    operations::resume(&hub, |state, operation| {
+        let job: Job = Box::pin(resume(state.clone(), operation.clone()));
+        Some(Resumed::claiming(job))
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waits = db::get_operation(queued.id).await.unwrap().unwrap();
+    assert_eq!(waits.status, Status::Queued, "{waits:?}");
+    hub.node_states.record(fake::report(&hub, "n1"), Utc::now());
+    let ended = over(&queued).await;
+    assert_eq!(ended.status, Status::Succeeded, "{ended:?}");
+    assert_eq!((access().await, switches(state)), (Access::Strict, 1));
 }

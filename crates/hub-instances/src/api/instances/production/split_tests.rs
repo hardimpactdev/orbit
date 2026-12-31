@@ -2174,7 +2174,7 @@ fn switched_at(agent: &Agent) -> usize {
 async fn back_to_legacy(s: &orbit_hub_core::testing::TestState, node: &str) {
     use orbit_proto::firewall::exposure::Access;
 
-    let back = orbit_hub_core::firewall::snapshot::switch::start(s, node, Access::Legacy).await;
+    let back = orbit_hub_core::firewall::fake::switch(s, node, Access::Legacy).await;
     let back = back.unwrap().expect("it was strict").id;
     let done = finished(s, &back.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");

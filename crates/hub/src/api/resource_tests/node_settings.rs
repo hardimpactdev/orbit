@@ -1736,9 +1736,8 @@ async fn ingress_relocate_opens_strict_backends_for_the_new_proxy(app: Applicati
 #[laravel::test(app = relocation_app::<false, false>)]
 async fn ingress_relocate_and_the_switch_of_its_target_come_one_after_the_other(app: Application) {
     use orbit_hub_core::firewall::fake::{
-        ask_for_strict, make_switchable, queue_strict, until_waiting,
+        self, ask_for_strict, make_switchable, queue_strict, until_waiting,
     };
-    use orbit_hub_core::firewall::snapshot::switch;
     use orbit_proto::{action, firewall::exposure::Access};
 
     let state = state(&app).await;
@@ -1753,7 +1752,7 @@ async fn ingress_relocate_and_the_switch_of_its_target_come_one_after_the_other(
         .unwrap();
     make_switchable(&state, "target").await;
     let back = async || {
-        let back = switch::start(&state, "target", Access::Legacy).await;
+        let back = fake::switch(&state, "target", Access::Legacy).await;
         let back = back.unwrap().unwrap().id;
         let done = finished(&state, &back.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");

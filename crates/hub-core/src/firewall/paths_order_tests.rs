@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::firewall::fake::{ask_for_strict, make_switchable, queue_strict, until_waiting};
+use crate::firewall::fake::{self, ask_for_strict, make_switchable, queue_strict, until_waiting};
 use crate::locks::{Key, ResourceKind};
 use crate::operations::kinds;
 
@@ -358,7 +358,7 @@ async fn an_extension_order_is_judged_by_a_switch_since_its_port_was_opened(app:
                 Access::Strict
             };
             for access in [access, Access::Strict] {
-                if let Some(op) = switch::start(&hub, "legacy", access).await? {
+                if let Some(op) = fake::switch(&hub, "legacy", access).await? {
                     let wait = Duration::from_secs(10);
                     let ended = operations::wait_settled(&hub, op.id, wait).await;
                     assert_eq!(ended.unwrap().status, Status::Succeeded);

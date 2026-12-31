@@ -12,14 +12,14 @@ use orbit_proto::firewall::{
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
-    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY,
-    FIREWALL_STRICT_CAPABILITY, action, rpc,
+    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_GRANTS_CAPABILITY,
+    FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::db::Operation;
+use crate::db::{Operation, Status};
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::operations::{self, JobError};
 
@@ -36,6 +36,8 @@ pub struct Node {
     pub protects: bool,
     /// It fails every snapshot with this code.
     pub fails: Option<&'static str>,
+    /// It fails every snapshot with strict access with this code, as one that lost the interface of a zone.
+    pub fails_strict: Option<&'static str>,
     /// It cannot read its table, so no one learns what it holds.
     pub unreadable: bool,
     /// Its agent is one from before snapshots: it names no revision, takes none, and holds the rules it was left.
@@ -154,7 +156,8 @@ impl Node {
         if let Some(other) = self.overtaken_by.take() {
             self.held = Some(other);
         }
-        if let Some(code) = self.fails {
+        let strict = snapshot.access == Some(Access::Strict);
+        if let Some(code) = self.fails.or(self.fails_strict.filter(|_| strict)) {
             return refuse(code);
         }
         if let Some(held) = self.applied() {
@@ -259,6 +262,7 @@ pub fn announce_access(state: &AppState, node: &str) {
         FIREWALL_SNAPSHOT_CAPABILITY,
         FIREWALL_STRICT_CAPABILITY,
         FIREWALL_ACCESS_CAPABILITY,
+        FIREWALL_GRANTS_CAPABILITY,
     ];
     state.node_states.record_known_roles(
         node,
@@ -310,8 +314,62 @@ pub async fn make_switchable(state: &AppState, node: &str) {
         .expect("the node takes its snapshot");
 }
 
-/// A switch to strict access that somebody asked for while another sender has its turn on the node's firewall. Nothing of it is on
-/// record yet.
+/// Asks for `access` to `node`, which reports what it holds first, and waits until the switch is on record. None when the node has that
+/// access already.
+///
+/// # Errors
+///
+/// Why the switch did not begin, whether the request or its queued Operation says so.
+pub async fn switch(
+    state: &AppState,
+    node: &str,
+    access: Access,
+) -> Result<Option<Operation>, JobError> {
+    state.node_states.record(report(state, node), Utc::now());
+    begin(state, node, access).await
+}
+
+/// [`switch`] of a node that reports nothing first.
+///
+/// # Errors
+///
+/// As [`switch`].
+pub async fn begin(
+    state: &AppState,
+    node: &str,
+    access: Access,
+) -> Result<Option<Operation>, JobError> {
+    let record = crate::db::get_node(node).await.expect("the nodes read");
+    let record = record.expect("the node is on record");
+    let started = super::snapshot::switch::start(state, &record, access).await?;
+    loop {
+        let now = crate::db::get_operation(started.id).await;
+        let now = now.expect("the Operations read").expect("the switch");
+        match now.status {
+            Status::Queued => tokio::time::sleep(Duration::from_millis(1)).await,
+            Status::Running => return Ok(Some(now)),
+            Status::Succeeded => {
+                let changed = now.result.as_ref().is_some_and(|r| r["changed"] == true);
+                return Ok(changed.then_some(now));
+            }
+            // Only a switch that began says which access the node kept.
+            _ if now
+                .result
+                .as_ref()
+                .is_some_and(|r| !r["requested"].is_null()) =>
+            {
+                return Ok(Some(now));
+            }
+            _ => {
+                let error = now.error.unwrap_or_default();
+                return Err(JobError::from_parts(error, now.error_code, None));
+            }
+        }
+    }
+}
+
+/// A switch to strict access that somebody asked for while another sender has its turn on the node's firewall. Only its queued
+/// Operation is on record yet.
 pub struct Queued {
     turn: Option<Claim>,
     started: tokio::task::JoinHandle<Result<Option<Operation>, JobError>>,
@@ -331,10 +389,13 @@ pub async fn queue_strict(state: &AppState, node: &str) -> Queued {
 pub async fn ask_for_strict(state: &AppState, node: &str) -> Queued {
     let before = state.locks.strict_switches();
     let (hub, name) = (state.clone(), node.to_owned());
-    let started = laravel::task::spawn(async move {
-        super::snapshot::switch::start(&hub, &name, Access::Strict).await
-    });
+    let started = laravel::task::spawn(async move { switch(&hub, &name, Access::Strict).await });
     while state.locks.strict_switches() == before {
+        assert!(
+            !started.is_finished(),
+            "the switch was never announced: {:?}",
+            started.await
+        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     Queued {
@@ -351,6 +412,13 @@ impl Queued {
         let operation = started.expect("the switch began").expect("a switch");
         let ended = operations::wait_settled(state, operation.id, Duration::from_secs(20)).await;
         ended.expect("the switch ended")
+    }
+
+    /// Lets the switch go on, and answers why it did not begin.
+    pub async fn refused(self) -> JobError {
+        drop(self.turn);
+        let started = self.started.await.expect("the switch did not panic");
+        started.expect_err("the switch did not begin")
     }
 
     /// Whether it is on record, or came to nothing.

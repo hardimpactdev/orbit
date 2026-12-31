@@ -2350,6 +2350,33 @@ async fn a_firewall_preview_needs_a_grant_to_its_node(app: Application) {
     assert_eq!(body["data"]["closed_flows"]["error_code"], "node.offline");
 }
 
+/// A grant to the node shows its preview. Who gets into it at all is for whoever has Hub authority to decide.
+#[laravel::test(app = crate::app::testing)]
+async fn a_switch_of_the_firewall_access_needs_hub_authority(app: Application) {
+    let now = Utc::now();
+    db::insert_node("sabre", "10.0.0.7", &[], now)
+        .await
+        .unwrap();
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let asks = async || {
+        let path = "/api/v1/nodes/sabre/firewall-access";
+        let request = app.request(Method::PUT, path).with_ip(MAC);
+        let reply = request.json(json!({"access": "strict"})).await;
+        (reply.status(), reply.json())
+    };
+    let (status, body) = asks().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "node_access.required");
+    let serving = &body["error"]["details"]["serving_node"]["name"];
+    assert_eq!(serving, SERVING_NODE);
+    grant(&app, SERVING_NODE, "nick").await;
+    // It gets as far as the node, which never checked in.
+    let (status, body) = asks().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.offline");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
     let now = Utc::now();
