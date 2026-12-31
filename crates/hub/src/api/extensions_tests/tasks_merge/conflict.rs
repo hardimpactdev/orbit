@@ -770,6 +770,164 @@ async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_ho
     .await;
 }
 
+/// The callback confirmed a conflict on A, then paused to refresh A's recorded CI failure.
+/// Its refusal must not follow the publication to B.
+#[tokio::test]
+async fn delayed_conflict_callback_cannot_stamp_a_new_publication() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+            gh.pause_checks = Some((Arc::clone(&started), Arc::clone(&resume)));
+        }
+        let mut event = webhook::check_run(HEAD, "failure");
+        event["check_run"]["name"] = json!("lint");
+        let advance = async {
+            started.notified().await;
+            let first = operations(KIND).await[0].id;
+            assert_eq!(
+                settled(&app, first, task).await.status,
+                db::Status::Succeeded
+            );
+            publication(task, 61, MOVED).await;
+            managed_draft(task, MOVED, DraftReview::Pending).await;
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["draft"] = json!(true);
+            pull["mergeable"] = json!(true);
+            resume.notify_one();
+        };
+        let (late, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(webhook::deliver_signed(&s, "check_run", &event), advance)
+        })
+        .await
+        .unwrap();
+        assert_eq!(late["data"]["handled"], "scheduled");
+        assert_eq!(webhook::admission_refusal(&s, task).await, Value::Null);
+        assert_eq!(round_bases(task).await, [BASE]);
+    })
+    .await;
+}
+
+fn ci_repair_node(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_CHECK if params["candidate_commit"] == PENDING => {
+            assert_eq!(params["merge_round"]["head"], HEAD);
+            assert_eq!(params["merge_round"]["base"], BASE);
+            Ok(json!({"exit_code":0,"output":""}))
+        }
+        rpc::kind::TASK_TURN if params["target"]["commit"] == PENDING => {
+            Ok(json!({"thread_id":"mcp:review:ci","run_id":params["request_id"]}))
+        }
+        rpc::kind::TASK_TURN if params["prompt"].as_str().unwrap().contains("lint") => {
+            Ok(json!({"thread_id":"implementer","run_id":params["request_id"]}))
+        }
+        _ => conflict_node_order(kind, params),
+    }
+}
+
+/// A conflicts, B resolves it but fails CI, and C repairs CI under A's original pins.
+#[tokio::test]
+async fn conflict_round_holds_admission_without_blocking_a_clean_ci_successor() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), ci_repair_node, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        db::sql("INSERT INTO task_published_revisions (task_id,commit_sha,pr_number,pr_url,published_at)
+                 SELECT task_id,?2,61,json_extract(pull_request,'$.url'),?3 FROM task_publications WHERE task_id=?1")
+            .unwrap().bind(task).bind(HEAD).bind(db::ts(Utc::now())).statement().await.unwrap();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
+        let first = operations(KIND).await[0].id;
+        assert_eq!(settled(&app, first, task).await.status, db::Status::Succeeded);
+
+        let publish = async |head: &str| {
+            webhook::checked_publication(&app, &s, task, instance, head).await;
+            {
+                let mut gh = github.lock().unwrap();
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["head"]["sha"] = json!(head);
+                pull["draft"] = json!(true);
+                pull["mergeable"] = json!(true);
+            }
+            let (status, body) = call(&s, Method::POST, &path(task), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
+            assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
+            crate::extensions::settle_background().await;
+            crate::api::tests::task_settled(&app, task).await;
+        };
+        let approve = async |head: &str, reviewer: &str| {
+            observe(&s, instance, reviewer, json!({
+                "commit":head, "verdict":"approved", "blocking_findings":[], "title":"Repair", "body":"Reviewed",
+                "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]
+            })).await;
+            crate::extensions::settle_background().await;
+            crate::api::tests::task_settled(&app, task).await;
+        };
+        {
+            let mut gh = github.lock().unwrap();
+            gh.moved_green = true;
+            gh.actions = vec![("lint", "completed", Some("failure"))];
+            gh.logs.insert("lint", Ok("lint error".into()));
+        }
+        publish(MOVED).await;
+        approve(MOVED, "mcp:review:reviewer").await;
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 3);
+        assert!(turns[2]["prompt"].as_str().unwrap().contains("lint"));
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        assert_eq!(webhook::admission_refusal(&s, task).await, Value::Null);
+
+        github.lock().unwrap().actions.clear();
+        publish(PENDING).await;
+        let refresh = async |mergeable: Option<bool>| {
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(mergeable);
+            assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+            webhook::admission_refusal(&s, task).await
+        };
+        assert_eq!(refresh(None).await, Value::Null);
+        let reviews = app.resolve::<dyn orbit_extension::task_merge::TaskReviews>().await;
+        reviews.set_admission_refusal(task, Some("tasks.pr_merge.ci_not_green".into())).await.unwrap();
+        assert_eq!(refresh(Some(true)).await, "tasks.pr_merge.ci_not_green");
+        // A conflict during review must wait for the verdict before it can replace the pins.
+        assert_eq!(refresh(Some(false)).await, "tasks.pr_merge.conflict");
+        assert_eq!(refresh(None).await, "tasks.pr_merge.conflict");
+        assert_eq!(refresh(Some(true)).await, Value::Null);
+        approve(PENDING, "mcp:review:ci").await;
+        for old in [HEAD, MOVED] {
+            let event = webhook::check_run(old, "failure");
+            assert_eq!(webhook::deliver_signed(&s, "check_run", &event).await["data"]["handled"], "ignored");
+        }
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        let task_view = &shown["data"];
+        assert_eq!(task_view["last_admission_refusal"], Value::Null);
+        let revision = &task_view["delivery_revisions"][2];
+        assert_eq!(revision["commit"], PENDING, "{shown}");
+        assert_eq!(revision["stages"]["queue"]["state"], "pending");
+        assert_eq!(revision["stages"]["queue"]["detail"], Value::Null);
+        assert_eq!(round_bases(task).await, [BASE]);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        assert!(github.lock().unwrap().enqueues.is_empty());
+
+        github.lock().unwrap().known.insert(PENDING, "success");
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
+        let admission = operations("tasks.pr_merge").await[0].id;
+        assert_eq!(settled(&app, admission, task).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().enqueues, [61]);
+        assert_eq!(round_bases(task).await, [BASE]);
+        assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+    }).await;
+}
+
 fn repeated_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         action::INSTANCE_TASK_MERGE_BASE if params["commit"] == MOVED => {
