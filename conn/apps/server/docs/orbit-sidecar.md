@@ -360,6 +360,50 @@ so the Orbit Agent can retry after a timeout or restart.
 
 ## 6. Task delivery
 
+### Create an idle owner
+
+The Orbit Agent sends `POST /api/orbit/tasks/owner-thread` with an `orbit-agent-conn-prompt`
+bearer session and the `orchestration:operate` scope. The session must serve `environmentId`.
+
+```json
+{
+  "environmentId": "env-1",
+  "requestId": "550e8400-e29b-41d4-a716-446655440000",
+  "title": "ACME-3: Fix the menu",
+  "model": {"instanceId": "codex", "model": "gpt-5.4", "effort": "high"},
+  "runtimeMode": "full-access",
+  "interactionMode": "default"
+}
+```
+
+- Send a hyphenated RFC 4122 UUID as `requestId`. Conn trims the title to 1–256 characters and rejects ASCII controls.
+- `model.instanceId` and `model.model` must be nonempty and free of outer whitespace and control characters.
+  Conn resolves the selection against the enabled instance’s live catalog. Optional `effort` selects a listed
+  reasoning option. Omit it to keep the model default.
+- Optional `runtimeMode` accepts `approval-required`, `auto-accept-edits`, `auto` or `full-access` (default).
+  Optional `interactionMode` accepts `default` (the default) or `plan`.
+
+Conn creates the thread in General (`No project`, the Scratch project) without a message or run.
+The Hub records ownership and project filing before sending the first wake through `/api/orbit/tasks/deliver`.
+The command and thread share the ID `orbit-task-owner:<lowercase requestId>`. Retry the same request after
+a lost response. An existing, active, undeleted Scratch thread replays even if the catalog has changed; an
+archived one answers `409` with `"reason": "thread_archived"`.
+
+A successful response is HTTP 200 with `{"threadId":"orbit-task-owner:550e8400-e29b-41d4-a716-446655440000","created":true}`.
+On replay `created` is false. All responses carry `Cache-Control: no-store`.
+
+| HTTP | Reason | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Invalid JSON, fields or modes. All 400 replies include a `message`. |
+| 400 | `model_refused` | Unavailable provider instance or model, including a project-level restriction. |
+| 400 | `effort_refused` | The model does not offer the requested effort. |
+| 401 / 403 | Authentication or scope failure | The bearer session is missing, invalid or lacks the required subject or scope. |
+| 409 | `environment_mismatch` | The request names another environment. |
+| 409 | `thread_archived` | The existing owner thread for `requestId` is archived and cannot take wakes. |
+| 500 | `owner_thread_failed` | Conn could not read settings or read/create the owner thread. Retry. |
+
+### Deliver a task event
+
 The Orbit Agent sends `POST /api/orbit/tasks/deliver` with the same session and scope for each event of a task that a
 Conn thread owns. `eventKey` names the event. `sequence` is the Hub's own rising delivery number, from 1. A retry sends
 both again. Optional fields can be left out or null.

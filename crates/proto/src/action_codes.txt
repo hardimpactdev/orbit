@@ -208,6 +208,7 @@ conn.invalid_base
 conn.invalid_cursor
 conn.invalid_event
 conn.invalid_limit
+conn.invalid_request
 conn.invalid_run
 conn.invalid_thread
 conn.listen_conflict
@@ -1022,6 +1023,7 @@ system.posix_acl_default
 task.deliver
 task.history
 task.metrics
+task.owner_thread
 task.receipt
 task.review.ready
 task.work

@@ -714,6 +714,11 @@ fn mac_calls() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            kind::TASK_OWNER_THREAD,
+            json!({"instance_id":7,"environment_id":"env","request_id":uuid::Uuid::from_u128(9),
+                "title":"ACME-3: Fix the menu","model":{"instance_id":"codex","model":"gpt-5.4"}}),
+        ),
+        (
             kind::TASK_DELIVER,
             json!({"instance_id": 7, "event": {
                 "environmentId": "env", "threadId": "thread", "eventKey": "task:5:seq:9:merged", "sequence": 9,

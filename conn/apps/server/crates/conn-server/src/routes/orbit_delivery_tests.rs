@@ -99,7 +99,7 @@ impl Rig {
     async fn open_with_providers(
         dir: TempDir,
         create: bool,
-        providers: Vec<Arc<conn_engine::fake::FakeProvider>>,
+        providers: Vec<Arc<dyn conn_provider::Provider>>,
     ) -> Self {
         let root = dir.0.join("project");
         std::fs::create_dir_all(&root).unwrap();
@@ -120,10 +120,8 @@ impl Rig {
             title: "Test".into(),
             workspace_root: root.clone(),
         }];
-        config.providers = providers
-            .into_iter()
-            .map(|p| p as Arc<dyn conn_provider::Provider>)
-            .collect();
+        let providers = conn_provider::ProviderSet::from(providers);
+        config.provider_set = Some(providers.clone());
         let engine = Arc::new(SqliteEngine::open(config).unwrap());
         if create {
             engine
@@ -176,6 +174,7 @@ impl Rig {
             engine: Some(engine),
             deps: Default::default(),
         };
+        state.deps.providers = providers;
         state.deps.environment = Some(env);
         state.deps.files = Some(files);
         state.deps.features.annotation_delivery = Some(HubAnnotationClient::new(transport));
@@ -217,9 +216,14 @@ impl Rig {
                 ttl_ms: auth::SESSION_TTL_MS,
             })
             .unwrap();
+        self.post_token(path, (!subject.is_empty()).then_some(&session.token), body)
+            .await
+    }
+
+    async fn post_token(&self, path: &str, token: Option<&str>, body: &Value) -> (u16, Value) {
         let mut request = Request::post(path);
-        if !subject.is_empty() {
-            request = request.header("authorization", format!("Bearer {}", session.token));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
         }
         let request = request
             .header("content-type", "application/json")
@@ -230,6 +234,9 @@ impl Rig {
             .call(request)
             .await
             .unwrap();
+        if path == owner_thread::PATH {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
         let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -1783,3 +1790,6 @@ mod tasks {
         );
     }
 }
+
+#[path = "orbit_owner_thread_tests.rs"]
+mod owner_thread;

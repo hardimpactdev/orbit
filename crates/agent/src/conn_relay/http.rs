@@ -9,7 +9,8 @@ use orbit_proto::conn::{
 };
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
-    TaskDeliverReply, TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
+    TaskDeliverReply, TaskMetricsReply, TaskOwnerThread, TaskOwnerThreadReply, TaskTurn,
+    TaskTurnModel, TaskTurnReply, TaskTurnTarget,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -226,6 +227,69 @@ impl Session {
             }
             (StatusCode::CONFLICT, Some("environment_mismatch")) => Err(ENVIRONMENT_MISMATCH),
             _ => Err(DELIVERY_UNAVAILABLE),
+        }
+    }
+
+    pub(super) async fn create_owner_thread(
+        &self,
+        http: &Client,
+        call: &TaskOwnerThread,
+    ) -> TaskOwnerThreadReply {
+        use super::{ENVIRONMENT_MISMATCH, OWNER_THREAD_UNAVAILABLE, owner_failure};
+        use orbit_proto::rpc::{TASK_EFFORT_REFUSED, TASK_MODEL_REFUSED};
+
+        let unavailable = || owner_failure(OWNER_THREAD_UNAVAILABLE);
+        let Ok(response) = http
+            .post(format!("{}/api/orbit/tasks/owner-thread", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(&json!({
+                "environmentId": call.environment_id, "requestId": call.request_id,
+                "title": call.title, "model": task_model_body(&call.model),
+            }))
+            .send()
+            .await
+        else {
+            return unavailable();
+        };
+        let status = response.status();
+        let reply =
+            match orbit_http::read_bounded_json::<serde_json::Value>(response, 64 * 1024).await {
+                Ok(reply) => reply,
+                // Axum can refuse malformed input with plain text. Never relay that text.
+                Err(orbit_http::BodyError::Decode(_)) => serde_json::Value::Null,
+                Err(_) => return unavailable(),
+            };
+        let permanent = |code: &str, message: &str| TaskOwnerThreadReply::Permanent {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        };
+        let expected_id = format!("orbit-task-owner:{}", call.request_id.hyphenated());
+        match (status, reply["reason"].as_str()) {
+            (StatusCode::OK, _) => match (reply["threadId"].as_str(), reply["created"].as_bool()) {
+                (Some(id), Some(created)) if id == expected_id => TaskOwnerThreadReply::Created {
+                    thread_id: id.to_owned(),
+                    created,
+                },
+                _ => unavailable(),
+            },
+            (StatusCode::CONFLICT, Some("environment_mismatch")) => {
+                owner_failure(ENVIRONMENT_MISMATCH)
+            }
+            (StatusCode::CONFLICT, Some("thread_archived")) => permanent(
+                orbit_proto::rpc::THREAD_ARCHIVED,
+                "The task owner thread is archived",
+            ),
+            (StatusCode::BAD_REQUEST, Some("model_refused")) => {
+                permanent(TASK_MODEL_REFUSED, "Conn refused the task owner model")
+            }
+            (StatusCode::BAD_REQUEST, Some("effort_refused")) => {
+                permanent(TASK_EFFORT_REFUSED, "Conn refused the task owner effort")
+            }
+            (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _) => permanent(
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            _ => unavailable(),
         }
     }
 
@@ -913,10 +977,15 @@ const SELECTION_NOT_CHECKED_TEXT: &str =
 /// maps it to the option its model advertises and refuses a model or effort it does not list.
 /// Nothing here knows a driver's option IDs or models.
 fn model_selection(model: &TaskTurnModel) -> serde_json::Value {
+    let mut selection = task_model_body(model);
+    selection["exact"] = json!(true);
+    selection
+}
+
+fn task_model_body(model: &TaskTurnModel) -> serde_json::Value {
     let mut selection = json!({
         "instanceId": model.instance_id,
-        "model": model.model,
-        "exact": true
+        "model": model.model
     });
     if let Some(effort) = &model.effort {
         selection["effort"] = json!(effort);
