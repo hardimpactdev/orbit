@@ -24,6 +24,9 @@ pub struct DeviceFleet {
     pub current_node: Option<String>,
     /// Answers for the nodes, and signs every connection to one.
     pub hub: Option<OrbitFleetClient>,
+    /// The Hub refused this device. Until its access is refreshed the panel asks nothing by itself and keeps what it
+    /// shows.
+    pub refused: bool,
 }
 
 /// How a status is meant. Only a problem has a color; everything else is grey.

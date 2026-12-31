@@ -143,7 +143,7 @@ fn may_sync() -> bool {
 }
 
 /// Whether the same push could succeed later without a change here or a newer profile read.
-fn worth_retrying(error: &ProfileError) -> bool {
+pub(super) fn worth_retrying(error: &ProfileError) -> bool {
     match error {
         ProfileError::Unreachable(_) | ProfileError::VersionConflict => true,
         ProfileError::Hub { status, .. } => *status >= 500,

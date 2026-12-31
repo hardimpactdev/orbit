@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use super::DevicePanel;
-use super::fleet::Page;
+use super::fleet::{Page, REFUSED};
 use super::layout::{
     APPLE, Card, Kind, Label, Look, Palette, TEXT_X_PX, TOP_LINE_PAD_PX, button, card_stack,
     centered_page, copy, large_tile, note, page, page_note, platform_icon, progress_bar, row,
@@ -846,9 +846,13 @@ impl DevicePanel {
             rows.push(line(Tone::Error, icon, error).into_any_element());
         }
         let Some(devices) = inventory.and_then(|inventory| inventory.devices.as_ref()) else {
-            let text = "Finding devices…";
+            let (icon, text) = if self.hub.fleet.refused {
+                ("superhero/unplug.svg", REFUSED)
+            } else {
+                (SPINNER, "Finding devices…")
+            };
             if rows.is_empty() && found(&["Simulators", text]) {
-                rows.push(line(Tone::Muted, SPINNER, text.to_owned()).into_any_element());
+                rows.push(line(Tone::Muted, icon, text.to_owned()).into_any_element());
             }
             return rows;
         };

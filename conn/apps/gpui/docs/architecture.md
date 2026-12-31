@@ -26,7 +26,7 @@ The native macOS client connects to Conn Server using the shared Rust core.
 │  │  • tokio-tungstenite /ws?orchestrationProtocol=2                    │  │
 │  │  • conn-ws (FromClient, FromServer, Ack, Ping/Pong, frame_parts)    │  │
 │  │  • conn-contract (rpc::*, OrchestrationV2Command, ids)              │  │
-│  │  • Orbit Hub HTTPS + Orbit NATS WSS via rustls-platform-verifier│  │
+│  │  • Orbit Hub HTTPS + orbit-bus, or NATS WSS from a Hub without it   │  │
 │  └───────────────▲─────────────────────────────────────────────────────┘  │
 │                  │ WebSocket / HTTP                                       │
 │  ┌───────────────┴─────────────────────────────────────────────────────┐  │

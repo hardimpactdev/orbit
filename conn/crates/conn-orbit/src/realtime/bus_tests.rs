@@ -476,8 +476,46 @@ async fn a_refused_device_asks_again_only_after_its_access_was_refreshed() {
             assert_eq!(app.drain(hour).await, []);
             assert_eq!(hub.asked(), (before.0 * 2, before.1 * 2));
             assert_eq!(*lock(&app.refusals), [reason, reason]);
+            let mut admitted = app.follower.admitted();
+            assert_eq!(*admitted.borrow(), 0, "it never admitted this device");
+
+            // Its access is back: the Hub says so once it granted what was asked.
+            hub.shows(|| contract("bus_show"));
+            hub.grants(|| contract("ticket_grant"));
+            app.follower.retry_after_access_refresh();
+            timeout(SOON, admitted.changed())
+                .await
+                .expect("admitted")
+                .unwrap();
+            assert_eq!(*lock(&app.refusals), [reason, reason]);
         }
     }
+}
+
+/// A Hub that is away, or fails the grant, says nothing of this device's access. One that has nothing to follow it with
+/// admits it all the same.
+#[tokio::test(start_paused = true)]
+async fn only_a_hub_that_answers_admits_the_device() {
+    let failed = || (503, json!({"error": {"code": "unavailable"}}));
+    let nothing = || {
+        (
+            200,
+            json!({"data": {"auth_endpoint": "/api/v1/realtime/auth"}}),
+        )
+    };
+    let hub = Hub::new(failed, || contract("ticket_grant"));
+    let app = App::follow(&hub, quick());
+    let mut admitted = app.follower.admitted();
+    eventually("a later request", async || hub.asked().0 >= 3).await;
+    hub.shows(|| contract("bus_show"));
+    hub.grants(failed);
+    eventually("a later grant", async || hub.asked().1 >= 3).await;
+    assert_eq!(*admitted.borrow_and_update(), 0);
+    hub.shows(nothing);
+    timeout(SOON, admitted.changed())
+        .await
+        .expect("admitted")
+        .unwrap();
 }
 
 /// Another 403 is no refusal of the device, such as one that names a proxy or a profile.
