@@ -1273,6 +1273,10 @@ async fn cancelled_merge_is_kept_and_startup_repairs_a_previously_orphaned_targe
     assert_eq!(completion_outcome(&engine, "m").await, "kept");
     assert_eq!(completion_outcome(&engine, "queued").await, "pending");
     assert_eq!(completion_outcome(&engine, "unsent").await, "pending");
+    assert_eq!(
+        engine.pending_orbit_settlements().await.unwrap(),
+        vec![(completion(2, "queued"), "run:t1:3".into())]
+    );
     assert!(!is_settled(&engine).await);
 }
 
@@ -1292,4 +1296,118 @@ async fn unsuccessful_completion_targets_leave_no_pending_settlement() {
         assert_eq!(target(&engine, 1, "end").await, None);
         assert!(!is_settled(&engine).await);
     }
+}
+
+#[tokio::test]
+async fn superseded_steers_are_retired_before_the_provider_receives_them() {
+    let db = TempDb::new("orbit-skip-steers");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    start_hanging_turn(&engine).await;
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).steer_before_turn_pause =
+        Some((paused_tx, release_rx));
+    let first = change(1, 1, AT, upsert(1, "turn_stalled"));
+    deliver(&engine, &first, "claimed").await;
+    paused_rx.await.unwrap();
+    let second = change(1, 2, AT, upsert(1, "pr_published"));
+    deliver(&engine, &second, "pending").await;
+    deliver(&engine, &change(2, 1, AT, upsert(2, "review")), "other").await;
+    let mut human = message("t1", "human", "Keep this instruction");
+    human["dispatchMode"] = json!({"type":"steer_active","targetRunId":"run:t1:1"});
+    dispatch(&engine, human).await;
+    let status = || {
+        engine.inner().read(|store| {
+            store
+                .raw()
+                .query_row(
+                    "SELECT status FROM effect_outbox WHERE effect_type = 'provider-turn.steer'
+             AND payload ->> '$.messageId' = ?1",
+                    [orbit_wake_id("t1", 1, "pending")],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(crate::store::err)
+        })
+    };
+    assert_eq!(status().await.unwrap(), "pending");
+    assert_eq!(
+        post(&engine, &second, "pending").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    deliver(&engine, &merged(1, 3, "last", true), "last").await;
+    assert_eq!(status().await.unwrap(), "cancelled");
+    release_tx.send(()).unwrap();
+    for id in [
+        orbit_wake_id("t1", 2, "other"),
+        "message:human".into(),
+        orbit_wake_id("t1", 1, "last"),
+    ] {
+        unread_steer(&engine, &provider, &id, false).await;
+    }
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    assert_eq!(run_statuses(&projection(&engine, "t1").await).len(), 1);
+}
+
+#[tokio::test]
+async fn editing_a_queued_merge_keeps_its_receipt_and_retires_its_settlement() {
+    let db = TempDb::new("orbit-edit");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let end = merged(1, 1, "merge", true);
+    deliver(&engine, &end, "merge").await;
+    on_thread(
+        &engine,
+        "queued-run.edit",
+        "edit",
+        json!({"runId":"run:t1:2","text":"Review the results"}),
+    )
+    .await;
+    assert_eq!(completion_outcome(&engine, "merge").await, "kept");
+    engine
+        .inner()
+        .write(|tx| {
+            tx.sql()
+                .execute(
+                    "DELETE FROM receipts WHERE command_id = ?1",
+                    [orbit_wake_id("t1", 1, "merge")],
+                )
+                .map_err(crate::store::err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&engine, &end, "merge").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Unbound)).await;
+    assert_eq!(
+        projection(&engine, "t1").await["runs"][1]["status"],
+        "queued"
+    );
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(p["runs"][1]["status"], "completed");
+    assert_eq!(
+        p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == orbit_wake_id("t1", 1, "merge"))
+            .unwrap()["text"],
+        "Review the results"
+    );
 }

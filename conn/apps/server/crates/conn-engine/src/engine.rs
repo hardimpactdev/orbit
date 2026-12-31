@@ -3382,6 +3382,16 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(crate::OrbitCompletion, String)>, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| store.pending_orbit_settlements())
+                .await
+        })
+    }
+
     fn orbit_settle_target(
         &self,
         completion: &crate::OrbitCompletion,

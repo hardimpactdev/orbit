@@ -1052,6 +1052,13 @@ pub trait Engine: Send + Sync {
         unsupported("Orbit task wakes")
     }
 
+    /// Bound completions whose after-run watchers must be restored on restart.
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(OrbitCompletion, String)>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
     /// What a finished task chain waits for before it settles its thread. `None`: nothing more.
     fn orbit_settle_target(
         &self,

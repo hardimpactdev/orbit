@@ -4342,6 +4342,17 @@ impl Inner {
                         .and_then(|s| from_json(s.clone()).ok()),
                     app_context,
                 };
+                // A newer delivery can arrive after this worker claimed its row.
+                // Recheck after resolving app context and the live provider turn.
+                if message["activeWake"] == true || message["creationSource"] == "server" {
+                    let (tid, rid, mid) = (thread_id.clone(), run_id.clone(), message_id.clone());
+                    if self
+                        .write(move |tx| crate::orbit_tasks::skip_stale_steer(tx, &tid, &rid, &mid))
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
                 // Atomically verify under the short gate lock after releasing `live.state` that
                 // neither `shutdown()` nor `Drop` closed admission while we waited on `live.state`,
                 // and run `steer_turn`'s first poll before releasing the lock.

@@ -336,6 +336,14 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .filter_map(|a| a["id"].as_str().map(str::to_owned))
             .collect()
     };
+    let edited_wake = crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?;
+    if edited_wake {
+        message["creationSource"] = json!("web");
+        message["createdBy"] = json!("user");
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("activeWake");
+        }
+    }
     let before = ids(&message["attachments"]);
     message["text"] = json!(c.text);
     if let Some(attachments) = c.attachments {
@@ -348,6 +356,10 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let kept = ids(&message["attachments"]);
     // A declined steer already has its timeline item; the run reuses it when it starts.
     if let Some(mut item) = message_turn_item(tx, &c.thread_id, message_id, &c.run_id)? {
+        if edited_wake {
+            item["creationSource"] = message["creationSource"].clone();
+            item["createdBy"] = message["createdBy"].clone();
+        }
         item["text"] = message["text"].clone();
         item["attachments"] = message["attachments"].clone();
         if message["context"].is_object() {

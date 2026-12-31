@@ -1,7 +1,11 @@
 //! Thread management tools on existing engine commands (`toolkits/thread/handlers.ts`):
 //! organize, queue, configure.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use conn_contract::from_json;
 use conn_engine::{OrbitCompletion, OrbitSettleTarget, OrbitTaskSync};
@@ -408,7 +412,18 @@ enum Settlement {
     Keep,
 }
 
-/// Only work that survived the queue can block settlement once cancelled.
+fn active_server_wake(message: &Value) -> bool {
+    message["creationSource"] == "server" && message["activeWake"] == true
+}
+
+fn automatic_message(message: &Value) -> bool {
+    !message["notification"].is_null()
+        || !message["delegatedCompletion"].is_null()
+        || active_server_wake(message)
+}
+
+/// A withdrawn queue entry is harmless. Promotion also cancels the queued run,
+/// but moves its message onto the target turn, where user instructions still count.
 fn following_work(
     run: &Value,
     completion: Option<&OrbitCompletion>,
@@ -428,53 +443,73 @@ fn following_work(
     };
     let wake_id = completion.map(OrbitCompletion::wake_id);
     let target_id = run["id"].as_str();
-    let following: Vec<&Value> = projection["runs"]
+    let mut cancelled = HashSet::new();
+    let mut following = Vec::new();
+    for r in projection["runs"].as_array().into_iter().flatten() {
+        if r["ordinal"].as_u64().unwrap_or(0) <= since_ordinal || r["id"].as_str() == target_id {
+            continue;
+        }
+        if r["status"] == "cancelled"
+            && (r["startedAt"].is_null()
+                || wake_id
+                    .as_deref()
+                    .is_some_and(|id| r["userMessageId"] == id))
+        {
+            if let Some(id) = r["userMessageId"].as_str() {
+                cancelled.insert(id);
+            }
+        } else {
+            following.push(r);
+        }
+    }
+    let users = projection["messages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| {
-            r["ordinal"].as_u64().unwrap_or(0) > since_ordinal
-                && r["id"].as_str() != target_id
-                && !(r["status"] == "cancelled"
-                    && (r["startedAt"].is_null()
-                        || wake_id
-                            .as_deref()
-                            .is_some_and(|id| r["userMessageId"] == id)))
+        .filter(|m| m["role"] == "user");
+    if !cancelled.is_empty()
+        && users.clone().any(|m| {
+            let run_id = m["runId"].as_str();
+            (run_id == target_id || (origin_run_id.is_some() && run_id == origin_run_id))
+                && m["id"].as_str().is_some_and(|id| cancelled.contains(id))
+                && !automatic_message(m)
         })
-        .collect();
+    {
+        return Settlement::Keep;
+    }
     if !following.is_empty() {
-        let following_ids: HashSet<&str> =
-            following.iter().filter_map(|r| r["id"].as_str()).collect();
-        let messages: Vec<&Value> = projection["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                m["role"] == "user"
-                    && m["runId"]
-                        .as_str()
-                        .is_some_and(|id| following_ids.contains(id))
-            })
-            .collect();
-        let active_wakes: HashSet<&str> = messages
+        let by_id: HashMap<_, _> = following
             .iter()
-            .filter(|m| m["creationSource"] == "server" && m["activeWake"] == true)
-            .filter_map(|m| m["id"].as_str())
+            .filter_map(|r| r["id"].as_str().map(|id| (id, *r)))
             .collect();
-        let automatic: HashSet<&str> = messages
-            .iter()
-            .filter(|m| !m["notification"].is_null() || !m["delegatedCompletion"].is_null())
-            .filter_map(|m| m["id"].as_str())
-            .chain(active_wakes.iter().copied())
-            .collect();
-        let by_person = messages
-            .iter()
-            .any(|m| !m["id"].as_str().is_some_and(|id| automatic.contains(id)))
-            || following.iter().any(|r| {
-                !r["userMessageId"]
-                    .as_str()
-                    .is_some_and(|id| automatic.contains(id))
-            });
+        let mut automatic = HashSet::new();
+        let mut needs_delivery = HashSet::new();
+        for message in users {
+            let Some(run) = message["runId"].as_str().and_then(|id| by_id.get(id)) else {
+                continue;
+            };
+            let Some(id) = message["id"].as_str() else {
+                return Settlement::Keep;
+            };
+            // Recovery may append a continuation after an already queued merge.
+            // Only its initial server message is automatic. A user steer still counts.
+            let continuation = run["restartContinuationOfRunId"].is_string()
+                && run["userMessageId"] == id
+                && message["creationSource"] == "server"
+                && message["createdBy"] == "agent";
+            if !continuation && !automatic_message(message) {
+                return Settlement::Keep;
+            }
+            automatic.insert(id);
+            if active_server_wake(message) || continuation {
+                needs_delivery.insert(id);
+            }
+        }
+        let by_person = following.iter().any(|r| {
+            !r["userMessageId"]
+                .as_str()
+                .is_some_and(|id| automatic.contains(id))
+        });
         if by_person
             || following
                 .iter()
@@ -488,7 +523,7 @@ fn following_work(
                 || (r["status"] == "queued"
                     && r["userMessageId"]
                         .as_str()
-                        .is_some_and(|id| active_wakes.contains(id)))
+                        .is_some_and(|id| needs_delivery.contains(id)))
         }) {
             return Settlement::Wait;
         }
@@ -765,6 +800,21 @@ mod tests {
         filings::fake::FakeFilings,
         tests::{Client, agent_of, client, fixture, launch_as_swamp, thread_field},
     };
+
+    #[test]
+    fn only_the_restart_continuation_itself_is_automatic() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"merge","ordinal":2,"status":"completed"});
+        let mut p = json!({
+            "runs":[{"id":"restart","ordinal":3,"userMessageId":"initial","status":"completed","restartContinuationOfRunId":"earlier"}],
+            "messages":[{"id":"initial","runId":"restart","role":"user","createdBy":"agent","creationSource":"server"}],
+        });
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Ready);
+        p["messages"].as_array_mut().unwrap().push(json!({
+            "id":"steer","runId":"restart","role":"user","createdBy":"user","creationSource":"web"
+        }));
+        assert_eq!(following_work(&run, None, None, &p), Settlement::Keep);
+    }
 
     #[test]
     fn only_a_cancelled_run_that_never_started_is_ignored_and_server_wakes_are_automatic() {

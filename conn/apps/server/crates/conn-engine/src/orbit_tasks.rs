@@ -657,7 +657,89 @@ pub(crate) fn stale_wake(tx: &Tx<'_>, thread_id: &str, message_id: &str) -> Stor
     Ok(version < stored && !(stored.is_terminal && version.is_terminal))
 }
 
+/// An edit turns the message into user work. Keep the event and version for retries
+/// and ordering, but it no longer carries a wake or settles a task on completion.
+pub(crate) fn detach_edited_wake(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    message_id: &str,
+) -> StoreResult<bool> {
+    let detached = tx
+        .sql()
+        .execute(
+            "UPDATE orbit_task_wake_deliveries SET wake_id = NULL
+             WHERE thread_id = ?1 AND wake_id = ?2",
+            [thread_id, message_id],
+        )
+        .map_err(err)?;
+    if detached != 0 {
+        tx.sql()
+            .execute(
+                "UPDATE orbit_task_completions SET outcome = 'kept'
+                 WHERE thread_id = ?1 AND wake_id = ?2 AND outcome = 'pending'",
+                [thread_id, message_id],
+            )
+            .map_err(err)?;
+    }
+    Ok(detached != 0)
+}
+
+/// A skipped steer cannot settle its target. A follow-up already carrying the
+/// same message has its own run and must make its own settlement decision.
+pub(crate) fn skip_stale_steer(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    run_id: &str,
+    message_id: &str,
+) -> StoreResult<bool> {
+    if !stale_wake(tx, thread_id, message_id)? {
+        return Ok(false);
+    }
+    tx.sql()
+        .execute(
+            "UPDATE orbit_task_completions SET outcome = 'kept'
+             WHERE thread_id = ?1 AND run_id = ?2 AND wake_id = ?3 AND outcome = 'pending'",
+            [thread_id, run_id, message_id],
+        )
+        .map_err(err)?;
+    Ok(true)
+}
+
 fn cancel_stale_wakes(tx: &mut Tx<'_>, thread_id: &str, task_id: i64) -> StoreResult<()> {
+    // A provider can hold an earlier steer in its lane. Retire only unclaimed
+    // effects here. The worker checks claimed effects just before delivery.
+    let pending = tx
+        .sql()
+        .prepare_cached(
+            "SELECT e.id, e.payload ->> '$.runId', w.wake_id
+             FROM effect_outbox e JOIN orbit_task_wake_deliveries w
+               ON w.thread_id = e.thread_id AND w.wake_id = e.payload ->> '$.messageId'
+             WHERE e.thread_id = ?1 AND e.effect_type = 'provider-turn.steer'
+               AND e.status = 'pending' AND w.task_id = ?2",
+        )
+        .map_err(err)?
+        .query_map(params![thread_id, task_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    for (id, run, message) in pending {
+        if skip_stale_steer(tx, thread_id, &run, &message)? {
+            tx.sql()
+                .execute(
+                    "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?2,
+                       updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+                    params![id, tx.now()],
+                )
+                .map_err(err)?;
+        }
+    }
+
     let mut stmt = tx
         .sql()
         .prepare_cached(

@@ -431,6 +431,12 @@ pub async fn serve_with_instances(
             worktree_cleanup: worktree_cleanup.clone(),
         },
     );
+    if !inert && let Some(mcp) = &deps.mcp {
+        or_exit(
+            mcp.restore_orbit_settlements().await,
+            "restore Orbit settlements",
+        );
+    }
     // After the MCP service, which settled threads' cleanup uses: the first sweep may settle.
     // An inert rehearsal copy settles nothing.
     let settlement = (!inert).then(|| {
