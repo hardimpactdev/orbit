@@ -248,12 +248,13 @@ pub(super) async fn live(
             let Some(turn) = gate::standing(row.id).await?.turn else {
                 return Ok(false);
             };
-            sql("SELECT run_id FROM task_stalled_runs WHERE task_id = ?1")?
+            let recorded = sql("SELECT run_id FROM task_stalled_runs WHERE task_id = ?1")?
                 .bind(row.id)
                 .scalar::<String>()
                 .await
-                .map_err(store::Error::from)?
-                == Some(turn.run_id)
+                .map_err(store::Error::from)?;
+            recorded.as_deref() == Some(turn.run_id.as_str())
+                && super::stall_still_live(queued, turn.last_progress_at, super::LONG_TURN)
         }
         Kind::ImplementFinished | Kind::ReviewFinished | Kind::PostPublishAttention => {
             gate::standing(row.id)
