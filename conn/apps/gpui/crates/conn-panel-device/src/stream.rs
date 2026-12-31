@@ -422,6 +422,8 @@ impl Session {
 }
 
 /// Starts the live stream, input socket and foreground app of the running device `key`.
+/// The caller shows it as connecting until the first event or picture. The two come over channels of their own, so a
+/// status that only repeats this could be read after the picture and cover it.
 pub(super) fn start_stream_session(
     source: DeviceSource,
     key: DeviceKey,
@@ -470,7 +472,6 @@ pub(super) fn start_stream_session_within(
 
 async fn run_session(session: Session, commands: mpsc::Receiver<DeviceInputCommand>) {
     let decodes_h264 = VideoToolboxDecoder::is_supported();
-    session.status(StreamStatus::Connecting(None)).await;
     match session.key.platform {
         DevicePlatform::Ios => {
             if attach(&session).await {

@@ -555,6 +555,21 @@ async fn last_status(mut receivers: crate::stream::StreamSessionReceivers) -> St
     last.expect("a status")
 }
 
+/// A busy panel can read the first picture before the events. None of them then says that the stream still connects,
+/// which would cover the picture of a screen that stands still.
+#[tokio::test]
+async fn devices_no_older_status_covers_the_first_picture() {
+    let (_mac, source) = Mac::start().await;
+    let (_handle, mut receivers) = start_stream_session(source, key(DevicePlatform::Ios));
+    tokio::time::timeout(Duration::from_secs(12), receivers.frame_wake_rx.recv())
+        .await
+        .expect("in time")
+        .expect("a picture");
+    while let Ok(event) = receivers.events_rx.try_recv() {
+        assert!(!matches!(event, StreamUiEvent::Status(_)), "{event:?}");
+    }
+}
+
 const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
 
 /// Waits for the error that puts Reconnect on the screen.
