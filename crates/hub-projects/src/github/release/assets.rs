@@ -10,8 +10,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
-use super::super::repository::{installation_with_slug, mint_read_token};
-use super::super::{Credentials, PAGE_SIZE, PAGES, TokenError, transient_error, transient_status};
+use super::super::read_cache::{self, Permission};
+use super::super::{PAGE_SIZE, PAGES, Repository, TokenError, transient_error, transient_status};
 use super::{BUILDS_TAG, GitHubError, Result, Settings, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
@@ -93,7 +93,7 @@ struct Asset {
 
 pub(super) struct Builds {
     api: String,
-    repository: String,
+    repository: Repository,
     token: Zeroizing<String>,
     client: Client,
     assets: HashMap<String, Asset>,
@@ -103,7 +103,7 @@ impl Builds {
     pub(super) async fn open(settings: &Settings, api: &str, token: String) -> Result<Self> {
         let mut builds = Self {
             api: api.trim_end_matches('/').into(),
-            repository: settings.repository.path(),
+            repository: settings.repository.clone(),
             token: Zeroizing::new(token),
             // Refuses redirects: `follow_download` makes the storage request itself, without the token.
             client: orbit_http::hardened_client(Duration::from_secs(5), IDLE_TIMEOUT)
@@ -146,22 +146,30 @@ impl Builds {
         format!(
             "{}{}/{}",
             self.api,
-            self.repository,
+            self.repository.path(),
             path.trim_start_matches('/')
         )
     }
 
     async fn get_json(&self, path: &str) -> Result<orbit_github_api::Response> {
         let api = GitHubApi::resolve_current().await;
-        api.send(
-            RequestSpec::new("release.assets", Method::GET, self.url(path))
-                .bearer_token(self.token.as_str())
-                .priority(Priority::Background)
-                .cache(CachePolicy::Conditional)
-                .body_limit(super::super::BODY_LIMIT),
+        let response = api
+            .send(
+                RequestSpec::new("release.assets", Method::GET, self.url(path))
+                    .bearer_token(self.token.as_str())
+                    .priority(Priority::Background)
+                    .cache(CachePolicy::Conditional)
+                    .body_limit(super::super::BODY_LIMIT),
+            )
+            .await
+            .map_err(|error| request_error(&error))?;
+        super::evict_if_rejected(
+            &self.repository,
+            response.status(),
+            response.rate_limit().is_some(),
         )
-        .await
-        .map_err(|error| request_error(&error))
+        .await;
+        Ok(response)
     }
 
     /// The first published name whose own archive and checksum are both uploaded and `accept`ed. A pair
@@ -205,6 +213,12 @@ impl Builds {
             .send(self.asset_request(asset, max_inline))
             .await
             .map_err(|error| request_error(&error))?;
+        super::evict_if_rejected(
+            &self.repository,
+            response.status(),
+            response.rate_limit().is_some(),
+        )
+        .await;
         follow_download(&self.client, response).await
     }
 
@@ -272,23 +286,15 @@ pub(super) fn lookup_error(error: GitHubError) -> GitHubError {
 
 /// A token that reads the release, telling a refusal from an outage.
 async fn download_token(settings: &Settings, api: &str) -> Result<String> {
-    let error = |error| match error {
-        TokenError::Refused => DOWNLOAD_REFUSED,
-        error => error.into(),
-    };
-    let credentials = Credentials::stored().await?;
-    let (installation, _) = installation_with_slug(api, &credentials, &settings.repository)
+    read_cache::resolve()
+        .await?
+        .token_with_installation(api, &settings.repository, Permission::Contents)
         .await
-        .map_err(error)?;
-    mint_read_token(
-        api,
-        &credentials,
-        installation,
-        &settings.repository,
-        &["contents"],
-    )
-    .await
-    .map_err(error)
+        .map(|(token, _)| token)
+        .map_err(|error| match error {
+            TokenError::Refused => DOWNLOAD_REFUSED,
+            error => error.into(),
+        })
 }
 
 fn json<T: serde::de::DeserializeOwned>(response: &orbit_github_api::Response) -> Result<T> {
@@ -660,7 +666,7 @@ mod tests {
     fn unopened(api: &str) -> Builds {
         Builds {
             api: api.into(),
-            repository: "/repos/a/shop".into(),
+            repository: Repository::parse("a/shop").unwrap(),
             token: Zeroizing::new("fixture".into()),
             client: orbit_http::hardened_client(Duration::from_secs(1), Duration::from_secs(1))
                 .build()
@@ -776,8 +782,11 @@ mod tests {
             let _http = github(None);
             assert_eq!(download().await, Ok(Some(digest.clone())));
         }
+        // Each injected fault starts with a cold cache so it reaches the selected step.
+        let cache = read_cache::resolve().await.unwrap();
         for (step, (url, _)) in steps.iter().enumerate() {
             for (status, body) in [(401, "{}"), (403, "{}"), (404, "{}"), (200, "nonsense")] {
+                cache.clear();
                 let http = github(Some((step, status, body)));
                 // The whole download, which would retry an outage: a refusal is asked for only once.
                 let refused = settings
@@ -800,6 +809,7 @@ mod tests {
                 http.assert_sent_count(step + 1);
             }
             for status in [408, 500, 503] {
+                cache.clear();
                 let _http = github(Some((step, status, "")));
                 assert_eq!(
                     download().await,
@@ -1100,5 +1110,158 @@ mod tests {
         ] {
             assert!(parse_checksum(wrong.as_bytes(), name).is_err());
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rejected_asset_token_is_evicted_while_rate_limited_token_is_kept(
+        _app: laravel::Application,
+    ) {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let api = "https://api.github.com";
+        let sha = "a".repeat(40);
+        let name = Binary::Server(Server::Dns).asset(&sha);
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        let settings = Settings::new("a/shop", "Required checks".into()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let expires = (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        let mint_reply = |tok: &str| {
+            json!({
+                "token": tok,
+                "permissions": {"contents": "read"},
+                "expires_at": expires,
+            })
+        };
+        let assets_reply = json!([
+            {"id": 1, "name": name, "size": 3, "state": "uploaded"},
+            {"id": 2, "name": format!("{name}.sha256"), "size": 99, "state": "uploaded"},
+        ]);
+
+        // 1. Warm the read cache via download_once, then hit a rate-limited 403 on release lookup.
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint_reply("asset-tok-1"))
+            .with(
+                "*/releases/tags/*",
+                client::sequence()
+                    .push(json!({"id": 1}))
+                    .push(client::response().status(403).header("retry-after", "60")),
+            )
+            .with("*/releases/1/assets?*", assets_reply.clone())
+            .with("*/releases/assets/2", format!("{digest}  {name}\n"))
+            .with("*/releases/assets/1", "abc")
+            .prevent_stray_requests();
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap()
+                .unwrap()
+                .sha256,
+            digest
+        );
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap_err(),
+            GitHubError::Unavailable
+        );
+        http.assert_sent_count(7);
+        drop(http);
+
+        // Cached token is retained and secondary backoff still holds the next lookup back.
+        let no_net = client::fake().prevent_stray_requests();
+        assert_eq!(
+            read_cache::resolve()
+                .await
+                .unwrap()
+                .token(api, &settings.repository, Permission::Contents)
+                .await
+                .unwrap(),
+            "asset-tok-1"
+        );
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap_err(),
+            GitHubError::Unavailable
+        );
+        no_net.assert_sent_count(0);
+        drop(no_net);
+
+        // 2. Clear backoff, then reject the cached token with non-rate-limited 401 on tag lookup
+        //    and non-rate-limited 403 on asset download: both evict and allow fresh recovery.
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .clear_quotas();
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint_reply("asset-tok-2"))
+            .with(
+                "*/releases/tags/*",
+                client::sequence()
+                    .push(client::response().status(401).body("{}"))
+                    .push(json!({"id": 1})),
+            )
+            .with("*/releases/1/assets?*", assets_reply.clone())
+            .with("*/releases/assets/2", format!("{digest}  {name}\n"))
+            .with("*/releases/assets/1", "abc")
+            .prevent_stray_requests();
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap_err(),
+            DOWNLOAD_REFUSED
+        );
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap()
+                .unwrap()
+                .sha256,
+            digest
+        );
+        // 1 rejected tag lookup + 1 installation + 1 fresh mint + 4 download requests.
+        http.assert_sent_count(7);
+        drop(http);
+
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint_reply("asset-tok-3"))
+            .with("*/releases/tags/*", json!({"id": 1}))
+            .with("*/releases/1/assets?*", assets_reply)
+            .with("*/releases/assets/2", format!("{digest}  {name}\n"))
+            .with(
+                "*/releases/assets/1",
+                client::sequence()
+                    .push(client::response().status(403).body("{}"))
+                    .push("abc"),
+            )
+            .prevent_stray_requests();
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap_err(),
+            DOWNLOAD_REFUSED
+        );
+        assert_eq!(
+            settings
+                .download_once(api, Binary::Server(Server::Dns), &sha, directory.path())
+                .await
+                .unwrap()
+                .unwrap()
+                .sha256,
+            digest
+        );
+        // 4 calls in failed attempt + 1 installation + 1 fresh mint + 4 calls in recovered attempt.
+        http.assert_sent_count(10);
     }
 }

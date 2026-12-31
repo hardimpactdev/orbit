@@ -10,7 +10,8 @@ use crate::panels::web_panel::{TestPanelPages, WebPanelEvent, WebPanelHost};
 use crate::preview_host::tests::FakeServer;
 use crate::preview_host::{EnvConnection, panel_tab_id};
 
-const PULLS: &str = crate::panels::addons::PULL_REQUEST_ADDON_ID;
+const ORBIT: &str = conn_state::MISSION_CONTROL_ADDON_ID;
+const ORBIT_URL: &str = "https://mission-control.test/app";
 
 /// `mac` hosts its tabs for the agents of the shared thread's server.
 fn host_for_agents(cx: &mut TestAppContext, mac: &Mac) -> Arc<FakeServer> {
@@ -62,6 +63,49 @@ fn addon_page(
         panel.owner_addon_host_for_test(owner, id)
     });
     page.expect("the add-on is mounted")
+}
+
+/// Mission Control's page of thread `owner`.
+pub(super) fn mission_control(
+    cx: &mut TestAppContext,
+    mac: &Mac,
+    owner: &PanelOwner,
+) -> Entity<WebPanelHost> {
+    addon_page(cx, mac, owner, ORBIT)
+}
+
+/// Someone here goes to `route` in `page`, as a click and the page's own router do.
+pub(super) fn goes(cx: &mut TestAppContext, page: &Entity<WebPanelHost>, route: &str) {
+    let input = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: false };
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.surface_event_for_test(&input, cx);
+            page.address_changed_for_test(&format!("{ORBIT_URL}{route}"), cx);
+        });
+    });
+    settle(cx);
+}
+
+/// Text goes into `page` here, and is not sent.
+fn types(cx: &mut TestAppContext, page: &Entity<WebPanelHost>) {
+    let input = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: true };
+    cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&input, cx)));
+}
+
+/// The route Mission Control's `page` is at or goes to next.
+fn route_of(cx: &mut TestAppContext, page: &Entity<WebPanelHost>) -> String {
+    let url = cx.read(|cx| page.read(cx).page_url_for_test(cx));
+    url.trim_start_matches(ORBIT_URL).to_owned()
+}
+
+/// Where the Mission Control tab of thread `owner` is, as `mac` shares it.
+fn place(cx: &mut TestAppContext, mac: &Mac, owner: &PanelOwner) -> Option<Destination> {
+    let shared = mac.shared(cx, owner);
+    let tab = shared
+        .tabs
+        .iter()
+        .find(|tab| tab.kind.name() == "addon:orbit");
+    tab.expect("the tab").destination.clone()
 }
 
 fn addon(id: &str) -> PanelSurface {
@@ -267,11 +311,10 @@ fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
     studio.hear(cx);
     studio.update(cx, |app, cx| {
         app.select_thread(THREAD, cx);
-        app.add_right_panel_tab(RightPanelTab::PullRequests, cx);
-        let link = "https://github.com/acme/app/pull/7".to_owned();
-        app.open_pull_request_detail(None, "acme/app".to_owned(), 7, link, cx);
+        app.select_right_panel_surface(addon(ORBIT), cx);
     });
-    settle(cx);
+    let there = mission_control(cx, &studio, &owner);
+    goes(cx, &there, "/#/pull-requests/app/7");
     nick.hear(cx);
     nick.read(cx, nick.settings(8));
     let before = nick.shared(cx, &owner);
@@ -284,33 +327,32 @@ fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
             cx.emit(WebPanelEvent::HostAction(
                 HostPanelAction::OpenPullRequestsInbox,
             ));
+            let (answer, _) = crate::panels::web_panel::HostActionAnswer::channel();
+            cx.emit(WebPanelEvent::OpenPullRequest {
+                host: "github.com".to_owned(),
+                repository: "acme/app".to_owned(),
+                number: 8,
+                answer,
+            });
         });
     });
     settle(cx);
     assert_eq!(nick.shared(cx, &owner), before);
     nick.hear(cx);
-    let place = nick.shared(cx, &owner).tabs[1].destination.clone();
-    assert_eq!(
-        place,
-        Destination::pull_request("github.com", "acme/app", 7)
-    );
+    let seven = Destination::route("/#/pull-requests/app/7");
+    assert_eq!(place(cx, &nick, &owner), seven);
     nick.update(cx, |app, cx| app.select_thread(THREAD, cx));
     assert_eq!(
         addon_page(cx, &nick, &owner, RADAR).entity_id(),
         mine.entity_id()
     );
-    let pulls = addon_page(cx, &nick, &owner, PULLS);
-    cx.update(|cx| pulls.update(cx, |page, cx| page.page_loaded_for_test(cx)));
-    cx.run_until_parked();
-    let queued = cx.read(|cx| {
-        let panel = nick.app.read(cx).right_panel_for_test().read(cx);
-        panel
-            .owner_addon_host_for_test(&owner, PULLS)
-            .map(|page| page.read(cx).invoked_tools_for_test().to_vec())
+    nick.update(cx, |app, cx| {
+        app.select_right_panel_surface(addon(ORBIT), cx)
     });
+    let page = mission_control(cx, &nick, &owner);
     assert_eq!(
-        queued,
-        Some(vec!["follow_tab".to_owned()]),
+        route_of(cx, &page),
+        "/#/pull-requests/app/7",
         "it goes there now"
     );
 }
@@ -411,44 +453,73 @@ impl Cdp for AnsweringPage {
     }
 }
 
-/// A Pull requests document in the browser host: it outlives the Conn that shows it. It answers as
-/// the real page does, whose own tests are in `panels/pull-request/tests/drafts.test.tsx`.
-#[derive(Debug, Default)]
-struct PullsDocument {
-    /// The pull request it shows, or its inbox.
-    at: Option<i64>,
-    /// It holds a comment that is not sent.
-    draft: bool,
-    /// Where it was taken, in order.
-    went: Vec<Option<i64>>,
-    /// Its next answer arrives only after this.
-    slow: Option<tokio::sync::oneshot::Receiver<()>>,
-}
-
-/// The view a Conn has of the document it was given.
-struct PullsPage(Arc<Mutex<PullsDocument>>);
-
-std::thread_local! {
-    /// The document of the next Pull requests page a test mounts.
-    static NEXT_DOCUMENT: std::cell::RefCell<Arc<Mutex<PullsDocument>>> = std::cell::RefCell::default();
-}
-
-/// The next Pull requests page to mount shows `document`.
-fn show_document(document: &Arc<Mutex<PullsDocument>>) {
-    NEXT_DOCUMENT.with(|next| *next.borrow_mut() = Arc::clone(document));
-}
-
-/// Has Pull requests pages show the documents given to [`show_document`], loaded already or not.
-fn mount_documents(cx: &mut TestAppContext, loaded: bool) {
+/// Mission Control goes to a pull request and on to a task on both Macs, moved by a click in its page
+/// and by an agent in a thread that does not show. A page that follows says nothing back.
+#[gpui_kit::test]
+fn mission_control_pr_open_follows_on_the_other_mac(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (hub, nick, studio) = two_macs(cx);
+    let owner = thread();
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
-            make_page: |_| Arc::new(PullsPage(NEXT_DOCUMENT.with(|next| next.borrow().clone()))),
-            loaded,
+            make_page: |_| Arc::new(MissionControlPage),
+            loaded: true,
         });
     });
+    nick.hear(cx);
+    studio.hear(cx);
+    nick.update(cx, |app, cx| {
+        app.select_right_panel_surface(addon(ORBIT), cx)
+    });
+    settle(cx);
+    let mine = mission_control(cx, &nick, &owner);
+    studio.hear(cx);
+    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+    let theirs = mission_control(cx, &studio, &owner);
+    for route in [
+        "/#/pull-requests/app/7",
+        "/#/tasks/42",
+        "/#/pull-requests/lib/7",
+    ] {
+        goes(cx, &mine, route);
+        let writes = hub.writes();
+        studio.hear(cx);
+        settle(cx);
+        assert_eq!(route_of(cx, &theirs), route);
+        assert_eq!(hub.writes(), writes, "nothing comes back");
+        for mac in [&nick, &studio] {
+            assert_eq!(place(cx, mac, &owner), Destination::route(route));
+        }
+    }
+
+    // An agent opens one in a thread studio does not show, and studio stays where it is.
+    cx.update(|cx| theirs.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+    studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
+    let args = json!({"kind": "pull-request", "repository": "acme/app", "number": 9});
+    let request = json!({
+        "requestId": "agent-pr", "threadId": THREAD, "panel": "addon", "addonId": ORBIT,
+        "addonAction": "call_tool", "addonTool": "orbit_inspect", "addonArgs": args,
+        "focusWindow": false,
+    });
+    let reply = agent_asks(cx, &studio, request);
+    assert!(reply.ok, "{:?}", reply.error);
+    let route = "/#/pull-requests/app/9";
+    cx.update(|cx| {
+        theirs.update(cx, |page, cx| {
+            page.address_changed_for_test(&format!("{ORBIT_URL}{route}"), cx);
+        });
+    });
+    settle(cx);
+    nick.hear(cx);
+    assert_eq!(route_of(cx, &mine), route);
+    assert_eq!(studio.selected_thread(cx).as_deref(), Some(OTHER));
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
 }
 
-impl Cdp for PullsPage {
+/// Mission Control's page, which answers a pull request call as the contract says.
+struct MissionControlPage;
+
+impl Cdp for MissionControlPage {
     fn send(&self, method: &str, params: Value) -> CdpFuture {
         let script = params["expression"].as_str().unwrap_or_default();
         let call = script
@@ -458,30 +529,12 @@ impl Cdp for PullsPage {
         let Some([tool, args, ..]) = call.as_deref() else {
             return AnsweringPage.send(method, params);
         };
-        let mut document = locked(&self.0);
-        let to = match tool.as_str() {
-            Some("follow_tab") => args["pullRequest"]["number"].as_i64(),
-            Some("open_pull_request") => args["number"].as_i64(),
-            Some("open_inbox") => None,
-            _ => return AnsweringPage.send(method, params),
-        };
-        let guarded = tool == "follow_tab";
-        let closes = args["closed"] == true;
-        let there = document.at == to && !closes;
-        let followed = there || !(guarded && document.draft);
-        if followed && !there && !closes {
-            document.at = to;
-            document.draft = false;
-            document.went.push(to);
-        }
-        let answer = json!({"result": {"value": {"ok": true, "followed": followed}}});
-        let slow = document.slow.take();
-        Box::pin(async move {
-            if let Some(slow) = slow {
-                let _ = slow.await;
-            }
-            Ok(answer)
-        })
+        assert_eq!(tool, "orbit_inspect");
+        let answer = json!({
+            "ok": true, "tab": "pull-requests", "kind": "pull-request", "host": "github.com",
+            "repository": args["repository"], "number": args["number"],
+        });
+        Box::pin(async move { Ok(json!({"result": {"value": answer}})) })
     }
 
     fn on_event(&self, _: EventListener) -> Subscription {
@@ -489,119 +542,60 @@ impl Cdp for PullsPage {
     }
 }
 
-/// What the Pull requests page reports for a click on the row of a pull request, or on Back.
-fn pulls_move(number: Option<i64>) -> HostPanelAction {
-    match number {
-        Some(number) => HostPanelAction::OpenPullRequest {
-            project_id: None,
-            host: "github.com".to_owned(),
-            repository: "acme/app".to_owned(),
-            number,
-            url: format!("https://github.com/acme/app/pull/{number}"),
-        },
-        None => HostPanelAction::OpenPullRequestsInbox,
-    }
-}
-
-/// `page` reports `action` to its Conn.
-fn page_says(cx: &mut TestAppContext, page: &Entity<WebPanelHost>, action: HostPanelAction) {
-    cx.update(|cx| page.update(cx, |_, cx| cx.emit(WebPanelEvent::HostAction(action))));
-    answered(cx, page);
-}
-
-/// Waits until `page` answered every call.
-fn answered(cx: &mut TestAppContext, page: &Entity<WebPanelHost>) {
-    settle(cx);
-    wait_for(cx, "answer", |cx| cx.read(|cx| !page.read(cx).busy()));
-}
-
-/// The Pull requests tab goes to a pull request and back to its inbox on both Macs, moved by the
-/// page's own controls and by an agent in a thread that does not show.
+/// A profile that is bound while a pull request is on its way to another one's page gets nothing of
+/// it: no tab, no failure. Back in the first profile, the pull request is where it was asked for.
 #[gpui_kit::test]
-fn the_pull_requests_tab_follows_both_ways(cx: &mut TestAppContext) {
+fn mission_control_pr_open_stays_with_the_profile_that_asked(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_hub, nick, studio) = two_macs(cx);
+    let (_hub, nick, _studio) = two_macs(cx);
     let owner = thread();
-    mount_documents(cx, true);
-    let [here, there] = [(); 2].map(|()| Arc::new(Mutex::new(PullsDocument::default())));
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(MissionControlPage),
+            loaded: false,
+        });
+    });
     nick.hear(cx);
-    studio.hear(cx);
-    show_document(&here);
-    nick.update(cx, |app, cx| {
-        app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
-    });
-    settle(cx);
-    let mine = addon_page(cx, &nick, &owner, PULLS);
-    show_document(&there);
-    studio.hear(cx);
-    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
-    let theirs = addon_page(cx, &studio, &owner, PULLS);
-    let click = |cx: &mut TestAppContext, number: Option<i64>| {
-        locked(&here).at = number;
-        page_says(cx, &mine, pulls_move(number));
-        studio.hear(cx);
-        answered(cx, &theirs);
-    };
-    let place = |cx: &mut TestAppContext, mac: &Mac| {
-        let shared = mac.shared(cx, &owner);
-        let tab = shared
-            .tabs
-            .iter()
-            .find(|tab| tab.kind.name() == "pull-requests");
-        tab.expect("the tab").destination.clone()
-    };
-    let pull = |number| Destination::pull_request("github.com", "acme/app", number);
-    let went = |document: &Arc<Mutex<PullsDocument>>| locked(document).went.clone();
-    click(cx, Some(7));
-    assert_eq!([place(cx, &nick), place(cx, &studio)], [pull(7), pull(7)]);
-    assert_eq!(went(&there), [Some(7)]);
-    click(cx, None);
-    assert_eq!([place(cx, &nick), place(cx, &studio)], [None, None]);
-    assert_eq!(went(&there), [Some(7), None]);
-    assert!(
-        went(&here).is_empty(),
-        "a page is not sent where it already is"
-    );
-
-    // Studio looks elsewhere while nick opens one and goes back: only the last counts.
-    studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
-    click(cx, Some(8));
-    click(cx, None);
-    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
-    answered(cx, &theirs);
-    assert_eq!(went(&there), [Some(7), None]);
-
-    // A pull request that arrives while the panel is closed is not lost with the thread.
-    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
-    click(cx, Some(8));
-    studio.update(cx, |app, cx| {
-        app.select_thread(OTHER, cx);
-        app.select_thread(THREAD, cx);
-    });
-    answered(cx, &theirs);
-    assert_eq!(went(&there), [Some(7), None], "not shown yet");
-    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
-    answered(cx, &theirs);
-    assert_eq!(went(&there), [Some(7), None, Some(8)]);
-
-    // An agent opens one by its address, in a thread studio does not show.
-    studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
-    let args = json!({
-        "repository": "acme/app", "number": 9, "url": "https://github.com/acme/app/pull/9",
-    });
+    let args = json!({"kind": "pull-request", "repository": "acme/app", "number": 7});
     let request = json!({
-        "requestId": "agent-pr", "threadId": THREAD, "panel": "addon", "addonId": PULLS,
-        "addonAction": "call_tool", "addonTool": "open_pull_request", "addonArgs": args,
+        "requestId": "agent-pr", "threadId": THREAD, "panel": "addon", "addonId": ORBIT,
+        "addonAction": "call_tool", "addonTool": "orbit_inspect", "addonArgs": args,
         "focusWindow": false,
     });
-    let reply = agent_asks(cx, &studio, request);
-    assert!(reply.ok, "{:?}", reply.error);
+    let mut reply = nick.update(cx, |app, cx| {
+        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
+    });
+    let page = mission_control(cx, &nick, &owner);
+    nick.read(cx, nick.settings(8));
+    cx.update(|cx| page.update(cx, |page, cx| page.page_loaded_for_test(cx)));
     settle(cx);
+    let mut answer = None;
+    wait_for(cx, "answer", |_| {
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    let answer = answer.expect("an answer").panel;
+    assert!(
+        answer.ok,
+        "it opened in its own profile: {:?}",
+        answer.error
+    );
+    let failure = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let panel = nick.app.read(cx).right_panel_for_test().read(cx);
+            panel.pull_request_failure_for_test()
+        })
+    };
+    assert!(
+        !nick.tabs(cx, &owner).contains(&addon(ORBIT)),
+        "not in the other"
+    );
+    assert_eq!(failure(cx), None);
     nick.hear(cx);
-    answered(cx, &mine);
-    assert_eq!([place(cx, &nick), place(cx, &studio)], [pull(9), pull(9)]);
-    assert_eq!(went(&here), [Some(9)]);
-    assert_eq!(studio.selected_thread(cx).as_deref(), Some(OTHER));
+    assert!(nick.tabs(cx, &owner).contains(&addon(ORBIT)));
+    let back = mission_control(cx, &nick, &owner);
+    assert_eq!(back.entity_id(), page.entity_id());
+    assert_eq!(failure(cx), None);
     cx.update(|cx| cx.remove_global::<TestPanelPages>());
 }
 
@@ -1025,222 +1019,116 @@ fn profiles_share_no_panel_session_without_a_thread(cx: &mut TestAppContext) {
     }
 }
 
-/// Text typed into the Pull requests page here, and not sent, holds the page while another Mac goes
-/// back to the inbox and on to other pull requests. The tab itself follows, and nothing goes back.
-/// Only the page knows: keys pressed in its search field hold nothing, and neither does a report that
-/// is out of date. Once the text is gone the page goes to the last place only.
+/// Text typed into Mission Control here, such as a comment on a pull request, holds its page while
+/// another Mac goes on. The tab itself follows, and nothing goes back. Once the text is gone, the page
+/// goes to the last place only.
 #[gpui_kit::test]
 fn a_pull_request_draft_holds_its_page(cx: &mut TestAppContext) {
     use conn_panel_browser::isolated_surface::SurfaceEvent;
 
-    cx.executor().allow_parking();
     let (hub, nick, studio) = two_macs(cx);
     let owner = thread();
-    mount_documents(cx, true);
     nick.hear(cx);
     studio.hear(cx);
     nick.update(cx, |app, cx| {
-        app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
+        app.select_right_panel_surface(addon(ORBIT), cx)
     });
-    settle(cx);
-    let mine = addon_page(cx, &nick, &owner, PULLS);
-    let document = Arc::new(Mutex::new(PullsDocument::default()));
-    show_document(&document);
+    let mine = mission_control(cx, &nick, &owner);
+    goes(cx, &mine, "/#/pull-requests/app/7");
     studio.hear(cx);
     studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
-    let page = addon_page(cx, &studio, &owner, PULLS);
-    let nick_goes = |cx: &mut TestAppContext, number: Option<i64>| {
-        page_says(cx, &mine, pulls_move(number));
-        studio.hear(cx);
-        answered(cx, &page);
-        let there = number.and_then(|n| {
-            let n = u64::try_from(n).expect("positive");
-            Destination::pull_request("github.com", "acme/app", n)
-        });
-        for mac in [&nick, &studio] {
-            assert_eq!(mac.shared(cx, &owner).tabs[0].destination, there);
-        }
+    let page = mission_control(cx, &studio, &owner);
+    let loaded = |cx: &mut TestAppContext, route: &str| {
+        let url = format!("{ORBIT_URL}{route}");
+        let event = SurfaceEvent::PageLoaded { url };
+        cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&event, cx)));
+        settle(cx);
     };
-    let keys = |cx: &mut TestAppContext| {
-        let typed = SurfaceEvent::UserInput { typed: true };
-        cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&typed, cx)));
-    };
-    let draft = |unsent| HostPanelAction::PullRequestDraft { unsent };
-    let went = || locked(&document).went.clone();
-
-    // Cmd+V into the inbox search: Conn sees an edit, and the page has nothing to say.
-    keys(cx);
-    nick_goes(cx, Some(7));
-    assert_eq!(went(), [Some(7)], "it follows at once");
-
-    // Pasted into a comment, the page holds it.
-    keys(cx);
-    locked(&document).draft = true;
-    page_says(cx, &page, draft(true));
+    loaded(cx, "/#/pull-requests/app/7");
+    types(cx, &page);
+    settle(cx);
     let writes = hub.writes();
-    nick_goes(cx, None);
-    nick_goes(cx, Some(8));
-    nick_goes(cx, Some(9));
-    nick_goes(cx, None);
-    assert_eq!(hub.writes(), writes + 4, "only nick wrote");
-    // Neither showing it again nor a report from before the text moves it.
+    for route in ["/#/pull-requests", "/#/pull-requests/app/8", "/#/tasks/42"] {
+        goes(cx, &mine, route);
+        studio.hear(cx);
+        settle(cx);
+        assert_eq!(place(cx, &studio, &owner), Destination::route(route));
+        assert_eq!(route_of(cx, &page), "/#/pull-requests/app/7", "it stays");
+    }
+    // Showing it again moves nothing either.
     studio.update(cx, |app, cx| {
         app.select_thread(OTHER, cx);
         app.select_thread(THREAD, cx);
-        app.toggle_right_panel(cx);
-        app.toggle_right_panel(cx);
     });
-    page_says(cx, &page, draft(false));
-    assert_eq!(went(), [Some(7)], "it stays");
-    assert!(locked(&document).draft);
+    assert_eq!(route_of(cx, &page), "/#/pull-requests/app/7");
+    assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+    assert_eq!(hub.writes(), writes + 3, "only nick wrote");
 
-    // The comment was sent: only the last place counts.
-    locked(&document).draft = false;
-    page_says(cx, &page, draft(false));
-    assert_eq!(went()[1..], [None]);
-    nick_goes(cx, Some(8));
-    assert_eq!(went()[2..], [Some(8)], "a clean page follows at once");
-
-    // The page refuses, and says that its text is gone before the refusal is here.
-    let (answers, slow) = tokio::sync::oneshot::channel();
-    {
-        let mut document = locked(&document);
-        (document.draft, document.slow) = (true, Some(slow));
-    }
-    page_says(cx, &mine, pulls_move(None));
-    studio.hear(cx);
-    wait_for(cx, "refusal", |_| locked(&document).slow.is_none());
-    locked(&document).draft = false;
-    cx.update(|cx| page.update(cx, |_, cx| cx.emit(WebPanelEvent::HostAction(draft(false)))));
-    cx.run_until_parked();
-    assert_eq!(went().len(), 3, "it was asked once");
-    answers.send(()).expect("the page answers");
-    answered(cx, &page);
-    assert_eq!(went()[3..], [None]);
-    nick_goes(cx, Some(8));
-
-    // The user leaves the text for another pull request: that is a move made here.
-    locked(&document).draft = true;
-    nick_goes(cx, None);
-    *locked(&document) = PullsDocument {
-        at: Some(5),
-        ..PullsDocument::default()
-    };
-    page_says(cx, &page, pulls_move(Some(5)));
-    page_says(cx, &page, draft(false));
-    nick.hear(cx);
-    let five = Destination::pull_request("github.com", "acme/app", 5);
-    for mac in [&nick, &studio] {
-        assert_eq!(mac.shared(cx, &owner).tabs[0].destination, five);
-    }
-    assert!(went().is_empty(), "not sent back");
-    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+    // Its next document has no text any more.
+    loaded(cx, "/#/pull-requests/app/7");
+    assert_eq!(
+        route_of(cx, &page),
+        "/#/tasks/42",
+        "only the last place counts"
+    );
+    assert_eq!(hub.writes(), writes + 3);
 }
 
-/// Another Mac closes the Pull requests tab. The page here decides whether it goes too, on what it
-/// holds then: that it was clean before, or that Conn never heard of its comment, counts for nothing.
-/// The tab is closed for everyone else at once, and here once the comment is gone.
+/// Another Mac closes Mission Control's tab. A page with typed text stays here, shown or not, and the
+/// tab is closed for everyone else. A page without goes.
 #[gpui_kit::test]
-fn a_remote_close_asks_the_pull_requests_page(cx: &mut TestAppContext) {
-    use conn_panel_browser::isolated_surface::SurfaceEvent;
-
-    cx.executor().allow_parking();
+fn a_remote_close_spares_a_pull_request_draft(cx: &mut TestAppContext) {
     for shown in [true, false] {
-        let (hub, nick, studio) = two_macs(cx);
-        let owner = thread();
-        mount_documents(cx, true);
-        nick.hear(cx);
-        studio.hear(cx);
-        nick.pick(cx, "right-panel-add-Files");
-        settle(cx);
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-        let draft = |unsent| HostPanelAction::PullRequestDraft { unsent };
-        let keys = |cx: &mut TestAppContext, page: &Entity<WebPanelHost>| {
-            let typed = SurfaceEvent::UserInput { typed: true };
-            cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&typed, cx)));
-        };
-        // Nick opens the tab, studio shows it clean and says so, and nick closes it after `edits`.
-        let round = |cx: &mut TestAppContext,
-                     edits: &dyn Fn(
-            &mut TestAppContext,
-            &Entity<WebPanelHost>,
-            &Arc<Mutex<PullsDocument>>,
-        )| {
+        for draft in [false, true] {
+            let case = format!("shown: {shown}, draft: {draft}");
+            let (hub, nick, studio) = two_macs(cx);
+            let owner = thread();
+            nick.hear(cx);
+            studio.hear(cx);
+            nick.pick(cx, "right-panel-add-Files");
             nick.update(cx, |app, cx| {
-                app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
+                app.select_right_panel_surface(addon(ORBIT), cx)
             });
             settle(cx);
-            let document = Arc::new(Mutex::new(PullsDocument::default()));
-            show_document(&document);
             studio.hear(cx);
             studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
-            let page = addon_page(cx, &studio, &owner, PULLS);
-            page_says(cx, &page, draft(false));
+            let page = mission_control(cx, &studio, &owner);
+            if draft {
+                types(cx, &page);
+            }
             if !shown {
                 studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
             }
-            edits(cx, &page, &document);
-            nick.update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
+            settle(cx);
+            nick.hear(cx);
+            nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));
             settle(cx);
             studio.hear(cx);
-            (page, document)
-        };
-        let open = |cx: &mut TestAppContext| studio.tabs(cx, &owner).contains(&surface);
-
-        // Keys in the inbox search are no comment.
-        let (page, _) = round(cx, &|cx, page, _| keys(cx, page));
-        answered(cx, &page);
-        assert!(!open(cx), "shown: {shown}");
-        let writes = hub.writes();
-        settle(cx);
-        nick.hear(cx);
-        assert_eq!(hub.writes(), writes);
-        assert_eq!(studio.shared(cx, &owner), nick.shared(cx, &owner));
-
-        // A comment whose report the panel service refused.
-        let (page, document) = round(cx, &|_, _, document| locked(document).draft = true);
-        answered(cx, &page);
-        studio.hear(cx);
-        page_says(cx, &page, draft(false));
-        assert!(open(cx), "a late report closes nothing");
-        assert!(locked(&document).draft, "the comment is still there");
-        let still = addon_page(cx, &studio, &owner, PULLS);
-        assert_eq!(still.entity_id(), page.entity_id());
-        let pulls = |tabs: &ThreadTabs| tabs.tabs.iter().any(|t| t.kind.name() == "pull-requests");
-        assert!(!pulls(&hub.thread(7, &owner).expect("stored")));
-        assert!(!pulls(&nick.shared(cx, &owner)));
-        let writes = hub.writes();
-        locked(&document).draft = false;
-        page_says(cx, &page, draft(false));
-        assert!(!open(cx), "it was sent");
-        settle(cx);
-        assert_eq!(hub.writes(), writes, "closed here alone");
-        assert_eq!(studio.shared(cx, &owner), nick.shared(cx, &owner));
-
-        // The user starts a comment while the page's answer is on its way.
-        let (answers, slow) = tokio::sync::oneshot::channel();
-        let slow = std::cell::RefCell::new(Some(slow));
-        let (page, document) = round(cx, &|_, _, document| {
-            locked(document).slow = slow.borrow_mut().take();
-        });
-        wait_for(cx, "answer", |_| locked(&document).slow.is_none());
-        locked(&document).draft = true;
-        keys(cx, &page);
-        answers.send(()).expect("the page answers");
-        answered(cx, &page);
-        assert!(open(cx), "the answer was out of date");
-        assert!(locked(&document).draft);
-        assert_eq!(
-            studio.selected_thread(cx).as_deref(),
-            Some(if shown { THREAD } else { OTHER })
-        );
-        cx.update(|cx| cx.remove_global::<TestPanelPages>());
+            settle(cx);
+            let open = studio.tabs(cx, &owner).contains(&addon(ORBIT));
+            assert_eq!(open, draft, "{case}");
+            if draft {
+                let still = mission_control(cx, &studio, &owner);
+                assert_eq!(still.entity_id(), page.entity_id(), "{case}");
+                assert!(cx.read(|cx| still.read(cx).has_unsaved_work()), "{case}");
+            }
+            let kinds = |tabs: &ThreadTabs| -> Vec<_> {
+                tabs.tabs.iter().map(|tab| tab.kind.name()).collect()
+            };
+            assert_eq!(
+                kinds(&hub.thread(7, &owner).expect("stored")),
+                ["files"],
+                "{case}"
+            );
+            assert_eq!(kinds(&nick.shared(cx, &owner)), ["files"], "{case}");
+            let selected = Some(if shown { THREAD } else { OTHER });
+            assert_eq!(studio.selected_thread(cx).as_deref(), selected, "{case}");
+        }
     }
 }
 
 /// An agent prepared Terminal here for a thread that did not show, and it never showed since. Another
-/// Mac closes the Pull requests tab in front of it, whose page agrees while the thread shows or after
-/// it went. The terminal that shows then joins a shell and starts none, and one of another name asks
+/// Mac closes the Mission Control tab in front of it, while the thread shows or after it went. The terminal that shows then joins a shell and starts none, and one of another name asks
 /// the server for nothing. Asking for it here starts one.
 #[gpui_kit::test]
 fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
@@ -1265,7 +1153,6 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
         wait_for(cx, "connection", |cx| {
             cx.read(|cx| studio.app.read(cx).linked_connected_for_test(NICK))
         });
-        mount_documents(cx, true);
         nick.hear(cx);
         studio.hear(cx);
         for panel in ["terminal", "files"] {
@@ -1275,21 +1162,17 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
             assert!(agent_asks(cx, &studio, request).ok);
         }
         settle(cx);
-        let document = Arc::new(Mutex::new(PullsDocument::default()));
-        show_document(&document);
-        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let front = addon(ORBIT);
         studio.update(cx, |app, cx| {
             app.select_thread(THREAD, cx);
-            app.add_right_panel_tab(RightPanelTab::PullRequests, cx);
+            app.select_right_panel_surface(front.clone(), cx);
             app.close_right_panel_tab(&PanelSurface::Kind(RightPanelTab::Files), cx);
         });
         settle(cx);
-        let page = addon_page(cx, &studio, &owner, PULLS);
-        show_document(&Arc::default());
         nick.hear(cx);
         assert_eq!(nick.shared(cx, &owner), studio.shared(cx, &owner));
 
-        nick.update(cx, |app, cx| app.close_right_panel_tab(&pulls, cx));
+        nick.update(cx, |app, cx| app.close_right_panel_tab(&front, cx));
         settle(cx);
         {
             let mut profiles = locked(&hub.profiles);
@@ -1302,22 +1185,16 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
             profile.version += 1;
             profile.section += 1;
         }
-        let (answers, slow) = tokio::sync::oneshot::channel();
-        locked(&document).slow = Some(slow);
-        studio.hear(cx);
-        wait_for(cx, "question", |_| locked(&document).slow.is_none());
-        assert!(studio.tabs(cx, &owner).contains(&pulls), "not answered yet");
         if parked {
             studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
         }
-        answers.send(()).expect("the page answers");
-        answered(cx, &page);
+        studio.hear(cx);
         studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
         render_frames(cx, studio.window);
 
         let case = format!("parked: {parked}, {name}");
         let surface = PanelSurface::Kind(RightPanelTab::Terminal);
-        assert!(!studio.tabs(cx, &owner).contains(&pulls), "{case}");
+        assert!(!studio.tabs(cx, &owner).contains(&front), "{case}");
         let active = cx.read(|cx| studio.app.read(cx).right_panel_tabs().active().cloned());
         assert_eq!(active.as_ref(), Some(&surface), "{case}");
         let attaches = |server: &mut ScriptedServer| -> Vec<Option<Value>> {
@@ -1356,141 +1233,604 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
         wait_for(cx, "shell", |_| {
             attaches(&mut server).iter().any(Option::is_some)
         });
-        cx.update(|cx| cx.remove_global::<TestPanelPages>());
     }
 }
 
-/// Conn restarts, as for an update, while its Pull requests page holds a comment and another Mac has
-/// moved the tab. The next Conn takes the same document over and knows nothing of the comment. The
-/// page stays all the same, whether the tab went to the inbox or to another pull request, and goes
-/// there once the comment is gone. So does a tab that is closed elsewhere before the page is taken
-/// over. A page the earlier Conn left behind moves nothing.
-#[gpui_kit::test]
-fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
+/// `page` and its session outlive the Conn that shows them, as in an update. The next Conn finds them
+/// by the ledger that Conn wrote at `ledger`. One from before typed text was recorded `says` nothing
+/// of it. A session can be there without a page, when none was ever made for it.
+fn leave_running(
+    cx: &mut TestAppContext,
+    service: &conn_panel_browser::panel_session::AutoService,
+    ledger: &std::path::Path,
+    page: &Entity<WebPanelHost>,
+    says: bool,
+    has_page: bool,
+) -> conn_panel_browser::panel_service::BridgeSessionId {
     use conn_panel_browser::panel_service::{CefHostIncarnation, SessionLedger};
     use conn_panel_browser::panel_session::{AutoService, PanelSessions};
 
-    cx.executor().allow_parking();
-    for (moves, last, closed) in [
-        (&[None][..], None, false),
-        (&[None, Some(8)], Some(8), false),
-        (&[], Some(7), true),
+    let session = cx
+        .read(|cx| page.read(cx).session_id())
+        .expect("its session");
+    service.edit_session(session, |session| {
+        session.config.cef_page_id = has_page.then_some(7);
+        session.config.cef_host_incarnation = has_page.then_some(CefHostIncarnation {
+            pid: 1,
+            start_time_us: 1,
+        });
+    });
+    let left = service.session(session).expect("it lives");
+    let service = AutoService::new();
+    service.leave_running(vec![left]);
+    let mut sessions = SessionLedger::load(ledger);
+    assert!(sessions.sessions.values().any(|id| *id == session));
+    sessions.service = Some(service.identity());
+    sessions.save(ledger).expect("saved");
+    if !says {
+        let written = std::fs::read(ledger).expect("a ledger");
+        let mut written: Value = serde_json::from_slice(&written).expect("json");
+        let fields = written.as_object_mut().expect("fields");
+        fields.retain(|name, _| ["service", "sessions"].contains(&name.as_str()));
+        std::fs::write(ledger, written.to_string()).expect("written");
+    }
+    cx.update(|cx| PanelSessions::install(service, Some(ledger.to_owned()), cx));
+    session
+}
+
+/// How often a [`FilledPage`] was asked anything.
+static QUESTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A document with filled-in fields, as a panel with saved headers has. To a script they look like
+/// typed text, so Conn has nothing to ask it.
+struct FilledPage;
+
+impl Cdp for FilledPage {
+    fn send(&self, _: &str, _: Value) -> CdpFuture {
+        QUESTIONS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(json!({"result": {"value": true}})) })
+    }
+
+    fn on_event(&self, _: EventListener) -> Subscription {
+        Subscription::new(|| {})
+    }
+}
+
+fn fill_pages(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(FilledPage),
+            loaded: false,
+        });
+    });
+}
+
+/// The next Conn takes over the page an earlier one left at `address`.
+fn takes_over(cx: &mut TestAppContext, page: &Entity<WebPanelHost>, address: &str) {
+    cx.update(|cx| page.update(cx, |page, cx| page.taken_over_at_for_test(7, address, cx)));
+    settle(cx);
+}
+
+/// An update finds Mission Control's live page on a task, and an older app's pull request tab in front
+/// of it. Nobody typed in the page, so the one tab shows the pull request. So does one whose session
+/// never had a page, on its first display.
+#[gpui_kit::test]
+fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    for (typed, says, has_page) in [
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+        (false, false, false),
     ] {
+        let case = format!("typed: {typed}, recorded: {says}, has a page: {has_page}");
+        fill_pages(cx);
+        let folder = tempfile::tempdir().expect("a folder");
+        let ledger = folder.path().join("panel-sessions.json");
+        let service = AutoService::new();
+        let (hub, _nick, studio) = two_macs(cx);
+        let owner = thread();
+        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        studio.hear(cx);
+        studio.update(cx, |app, cx| {
+            app.select_thread(THREAD, cx);
+            app.select_right_panel_surface(addon(ORBIT), cx);
+        });
+        let before = mission_control(cx, &studio, &owner);
+        cx.update(|cx| before.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+        goes(cx, &before, "/#/tasks/42");
+        if typed {
+            types(cx, &before);
+        }
+        let session = leave_running(cx, &service, &ledger, &before, says, has_page);
+
+        // What the older app saved: the pull request tab shows, in front of the task.
+        let path = folder.path().join("thread-panels.json");
+        let file = path.clone();
+        studio.update(cx, |app, cx| app.save_thread_panels_as_for_test(file, cx));
+        let saved = std::fs::read_to_string(&path).expect("saved");
+        let mut saved: Value = serde_json::from_str(&saved).expect("json");
+        let panel = &mut saved["threads"][0];
+        assert_eq!(panel["owner"]["thread"], THREAD);
+        let last = panel["tabs"].as_array().map_or(0, Vec::len);
+        panel["active"] = json!(last);
+        for (list, tab) in [
+            ("/tabs", json!({"kind": "panel", "tab": "pull-requests"})),
+            (
+                "/shared/tabs",
+                json!({"id": "pull-requests", "kind": "pull-requests", "destination": {
+                    "type": "pullRequest", "host": "github.com",
+                    "repository": "acme/app", "number": 7}}),
+            ),
+        ] {
+            let tabs = panel.pointer_mut(list).and_then(Value::as_array_mut);
+            tabs.expect("the tabs").push(tab);
+        }
+        panel["shared"]["selected"] = json!("pull-requests");
+        std::fs::write(&path, saved.to_string()).expect("written");
+
+        let (window, app) = mount_two_thread_app(cx);
+        let studio = Mac::new(window, app, &hub);
+        studio.start(cx, Some(path), Some(THREAD.to_owned()));
+        studio.hear(cx);
+        assert_eq!(studio.tabs(cx, &owner), [addon(ORBIT)], "one tab");
+        let page = mission_control(cx, &studio, &owner);
+        let now = cx.read(|cx| page.read(cx).session_id());
+        assert_eq!(now, Some(session), "the page that was there");
+        QUESTIONS.store(0, Ordering::SeqCst);
+        if has_page {
+            takes_over(cx, &page, &format!("{ORBIT_URL}/#/tasks/42"));
+        }
+        assert_eq!(QUESTIONS.load(Ordering::SeqCst), 0, "{case}");
+        let route = "/#/pull-requests/github.com/acme/app/7";
+        assert_eq!(place(cx, &studio, &owner), Destination::route(route));
+        assert_eq!(route_of(cx, &page) == route, !typed, "{case}");
+        assert_eq!(
+            cx.read(|cx| page.read(cx).has_unsaved_work()),
+            typed,
+            "{case}"
+        );
+        if typed {
+            // Its next document has no text, and goes where the tab is.
+            let url = format!("{ORBIT_URL}/#/tasks/42");
+            let event = conn_panel_browser::isolated_surface::SurfaceEvent::PageLoaded { url };
+            cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&event, cx)));
+            assert_eq!(route_of(cx, &page), route, "{case}");
+        }
+    }
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+}
+
+/// An add-on's page that an earlier Conn left, in which nobody typed, still goes where another Mac
+/// takes its tab, and with it. One with typed text does neither, whatever the add-on.
+#[gpui_kit::test]
+fn pages_an_earlier_conn_left_follow_a_move_unless_typed_in(cx: &mut TestAppContext) {
+    pages_an_earlier_conn_left(cx, false);
+}
+
+#[gpui_kit::test]
+fn pages_an_earlier_conn_left_follow_a_close_unless_typed_in(cx: &mut TestAppContext) {
+    pages_an_earlier_conn_left(cx, true);
+}
+
+fn pages_an_earlier_conn_left(cx: &mut TestAppContext, closed: bool) {
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    const URL: &str = "https://radar.test/app";
+    // Whether the move is heard before the page is taken over.
+    let cases = [false, true].into_iter().flat_map(|early| {
+        let ways = [(false, true), (true, true), (false, false)];
+        ways.map(|(typed, says)| (typed, says, early))
+    });
+    for (typed, says, early) in cases {
+        let case = format!("typed: {typed}, says: {says}, closed: {closed}, early: {early}");
+        fill_pages(cx);
+        let folder = tempfile::tempdir().expect("a folder");
+        let ledger = folder.path().join("panel-sessions.json");
+        let service = AutoService::new();
+        let (hub, nick, studio) = two_macs(cx);
+        let row = json!({
+            "id": RADAR, "driver": "orbit", "name": "Radar", "url": format!("{URL}/"),
+            "needsProject": false, "capabilities": ["api.send"],
+        });
+        locked(&hub.radar).insert(7, vec![row]);
+        let owner = thread();
+        nick.hear(cx);
+        nick.pick(cx, "right-panel-add-Files");
+        nick.pick(cx, "right-panel-add-addon.radar");
+        settle(cx);
+        // Only studio's page gets a ledger: in one process nick's would have the same key.
+        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        studio.hear(cx);
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+        render_frames(cx, studio.window);
+        let before = addon_page(cx, &studio, &owner, RADAR);
+        cx.update(|cx| before.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+        if typed {
+            types(cx, &before);
+        }
+        settle(cx);
+        leave_running(cx, &service, &ledger, &before, says, true);
+        let studio = studio.restart(cx, folder.path());
+        studio.hear(cx);
+        studio.update(cx, |app, cx| {
+            app.select_right_panel_surface(addon(RADAR), cx)
+        });
+        let page = addon_page(cx, &studio, &owner, RADAR);
+        assert_ne!(page.entity_id(), before.entity_id());
+        if !early {
+            takes_over(cx, &page, &format!("{URL}/"));
+        }
+
+        nick.hear(cx);
+        if closed {
+            nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(RADAR), cx));
+        } else {
+            let mine = addon_page(cx, &nick, &owner, RADAR);
+            let input =
+                conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: false };
+            cx.update(|cx| {
+                mine.update(cx, |page, cx| {
+                    page.surface_event_for_test(&input, cx);
+                    page.address_changed_for_test(&format!("{URL}/runs"), cx);
+                });
+            });
+        }
+        settle(cx);
+        studio.hear(cx);
+        settle(cx);
+        if early {
+            takes_over(cx, &page, &format!("{URL}/"));
+        }
+        let open = studio.tabs(cx, &owner).contains(&addon(RADAR));
+        assert_eq!(open, typed || !closed, "{case}");
+        if !closed {
+            let at = cx.read(|cx| page.read(cx).page_url_for_test(cx));
+            assert_eq!(at == format!("{URL}/runs"), !typed, "{case}: {at}");
+        } else if !typed {
+            let left = [PanelSurface::Kind(RightPanelTab::Files)];
+            assert_eq!(studio.tabs(cx, &owner), left, "{case}");
+            let active = cx.read(|cx| studio.app.read(cx).right_panel_tabs().active().cloned());
+            assert_eq!(active.as_ref(), Some(&left[0]), "{case}");
+        }
+    }
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+}
+
+/// During a rolling upgrade another Mac's older app closes the pull request tab that this version
+/// shows as Mission Control's. It goes here too, before and after a restart, and nothing brings it
+/// back. Mission Control's own tab, on a task, was not what closed.
+#[gpui_kit::test]
+fn legacy_pr_tab_restore_takes_an_older_apps_close(cx: &mut TestAppContext) {
+    let files = json!({"id": "files", "kind": "files"});
+    let task = json!({"id": "addon:orbit", "kind": "addon:orbit",
+                      "destination": {"type": "route", "route": "/#/tasks/42"}});
+    let pull = json!({"id": "pull-requests", "kind": "pull-requests", "destination": {
+        "type": "pullRequest", "host": "github.com", "repository": "acme/app", "number": 7}});
+    let kept = addon(ORBIT);
+    let only_files = PanelSurface::Kind(RightPanelTab::Files);
+    for with_task in [false, true] {
+        for restarts in [false, true] {
+            let case = format!("with a task: {with_task}, restarts: {restarts}");
+            let (hub, _nick, studio) = two_macs(cx);
+            let owner = thread();
+            // The older app writes the tabs it has, and what it closed.
+            let older = |tabs: Value, selected: &str, closed: Value| {
+                let mut profiles = locked(&hub.profiles);
+                let profile = profiles.entry(7).or_default();
+                profile.tabs = Some(json!({"schema": 1, "threads": [{
+                    "environmentId": NICK, "threadId": THREAD, "tabs": tabs,
+                    "selected": selected, "closed": closed,
+                }]}));
+                profile.version += 1;
+                profile.section += 1;
+            };
+            let rest = if with_task {
+                json!([files, task])
+            } else {
+                json!([files])
+            };
+            let mut all = rest.clone();
+            all.as_array_mut().expect("tabs").push(pull.clone());
+            older(all, "pull-requests", json!([]));
+            studio.hear(cx);
+            assert_eq!(studio.tabs(cx, &owner), [only_files.clone(), kept.clone()]);
+
+            let folder = tempfile::tempdir().expect("a folder");
+            let mut studio = studio;
+            if restarts {
+                studio = studio.restart(cx, folder.path());
+            }
+            older(rest, "files", json!(["pull-requests"]));
+            let expected = if with_task {
+                vec![only_files.clone(), kept.clone()]
+            } else {
+                vec![only_files.clone()]
+            };
+            for round in 0..3 {
+                studio.hear(cx);
+                settle(cx);
+                assert_eq!(studio.tabs(cx, &owner), expected, "{case}, {round}");
+                if with_task {
+                    let tasks = Destination::route("/#/tasks/42");
+                    assert_eq!(place(cx, &studio, &owner), tasks, "{case}, {round}");
+                }
+                assert_eq!(hub.writes(), 0, "{case}, {round}: nothing is pushed back");
+                studio = studio.restart(cx, folder.path());
+            }
+        }
+    }
+}
+
+/// A pull request that opened while another profile was bound has its one tab in the profile that
+/// asked, also after a restart. The other profile has none.
+#[gpui_kit::test]
+fn mission_control_pr_open_is_kept_in_the_profile_that_asked(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    static DRAWN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    struct SlowPage;
+    impl Cdp for SlowPage {
+        fn send(&self, method: &str, params: Value) -> CdpFuture {
+            let answer = MissionControlPage.send(method, params);
+            Box::pin(async move {
+                DRAWN.acquire().await.expect("open").forget();
+                answer.await
+            })
+        }
+
+        fn on_event(&self, _: EventListener) -> Subscription {
+            Subscription::new(|| {})
+        }
+    }
+    let (hub, nick, _studio) = two_macs(cx);
+    let owner = thread();
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(SlowPage),
+            loaded: false,
+        });
+    });
+    nick.hear(cx);
+    nick.pick(cx, "right-panel-add-Files");
+    settle(cx);
+    // The thread does not show when its agent asks.
+    nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+    let args = json!({"kind": "pull-request", "repository": "acme/app", "number": 7});
+    let request = json!({
+        "requestId": "agent-pr", "threadId": THREAD, "panel": "addon", "addonId": ORBIT,
+        "addonAction": "call_tool", "addonTool": "orbit_inspect", "addonArgs": args,
+        "focusWindow": false,
+    });
+    let mut reply = nick.update(cx, |app, cx| {
+        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
+    });
+    let page = mission_control(cx, &nick, &owner);
+    nick.read(cx, nick.settings(8));
+    let route = "/#/pull-requests/app/7";
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.page_loaded_for_test(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.address_changed_for_test(&format!("{ORBIT_URL}{route}"), cx);
+        });
+    });
+    settle(cx);
+    DRAWN.add_permits(1);
+    let mut answer = None;
+    wait_for(cx, "answer", |_| {
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    let answer = answer.expect("an answer").panel;
+    assert!(answer.ok, "{:?}", answer.error);
+    assert!(nick.tabs(cx, &owner).is_empty(), "the other profile's tabs");
+    assert!(hub.thread(8, &owner).is_none());
+
+    let check = |cx: &mut TestAppContext, mac: &Mac, step: &str| {
+        let tabs = mac.tabs(cx, &owner);
+        let count = tabs.iter().filter(|tab| **tab == addon(ORBIT)).count();
+        assert_eq!((tabs.len(), count), (2, 1), "{step}: {tabs:?}");
+        assert_eq!(place(cx, mac, &owner), Destination::route(route), "{step}");
+    };
+    // Conn quits before the profile that asked is bound again.
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("thread-panels.json");
+    let file = path.clone();
+    nick.update(cx, |app, cx| app.save_thread_panels_as_for_test(file, cx));
+    nick.hear(cx);
+    check(cx, &nick, "back in it");
+    let again = mission_control(cx, &nick, &owner);
+    assert_eq!(again.entity_id(), page.entity_id(), "its page was kept");
+    let (window, app) = mount_app(cx);
+    let mut restarted = Mac::new(window, app, &hub);
+    restarted.on_nick = true;
+    restarted.start(cx, Some(path), None);
+    restarted.hear(cx);
+    check(cx, &restarted, "after a restart");
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+}
+
+/// Conn restarts, as for an update, while Mission Control's page holds a comment and another Mac moves
+/// or closes the tab. The next Conn takes the same document over and knows that text was typed in it. The
+/// page stays all the same, until its next document, which has no comment.
+#[gpui_kit::test]
+fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
+    use conn_panel_browser::isolated_surface::SurfaceEvent;
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    for closed in [false, true] {
         let folder = tempfile::tempdir().expect("a folder");
         let ledger = folder.path().join("panel-sessions.json");
         let service = AutoService::new();
         let (hub, nick, studio) = two_macs(cx);
         let owner = thread();
-        mount_documents(cx, false);
         nick.hear(cx);
         studio.hear(cx);
-        let document = Arc::new(Mutex::new(PullsDocument::default()));
-        show_document(&document);
+        nick.pick(cx, "right-panel-add-Files");
         nick.update(cx, |app, cx| {
-            app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
+            app.select_right_panel_surface(addon(ORBIT), cx)
         });
-        settle(cx);
-        nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
-        let tab_goes = |cx: &mut TestAppContext, number: Option<i64>| {
-            let page = addon_page(cx, &nick, &owner, PULLS);
-            cx.update(|cx| {
-                page.update(cx, |_, cx| {
-                    cx.emit(WebPanelEvent::HostAction(pulls_move(number)));
-                });
-            });
-            settle(cx);
-            studio.hear(cx);
-        };
-        tab_goes(cx, Some(7));
+        let mine = mission_control(cx, &nick, &owner);
+        goes(cx, &mine, "/#/pull-requests/app/7");
+        studio.hear(cx);
         // Only studio's page gets a session: in one process nick's would have the same key.
         cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
         studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
         render_frames(cx, studio.window);
-        let before = addon_page(cx, &studio, &owner, PULLS);
+        let before = mission_control(cx, &studio, &owner);
         cx.update(|cx| before.update(cx, |page, cx| page.page_loaded_for_test(cx)));
-        answered(cx, &before);
-        assert_eq!(locked(&document).went, [Some(7)]);
-        locked(&document).draft = true;
-        page_says(
-            cx,
-            &before,
-            HostPanelAction::PullRequestDraft { unsent: true },
-        );
-        for number in moves {
-            tab_goes(cx, *number);
-            answered(cx, &before);
-        }
-        assert_eq!(locked(&document).went, [Some(7)]);
+        types(cx, &before);
+        settle(cx);
 
         // The service and the document outlive this Conn.
-        let session = cx
-            .read(|cx| before.read(cx).session_id())
-            .expect("its session");
-        service.edit_session(session, |session| {
-            session.config.cef_page_id = Some(7);
-            session.config.cef_host_incarnation = Some(CefHostIncarnation {
-                pid: 1,
-                start_time_us: 1,
-            });
-        });
-        let left = service.session(session).expect("it lives");
-        let key = left.config.owner_panel_key.clone().expect("a key");
-        let service = AutoService::new();
-        service.leave_running(vec![left]);
-        let mut sessions = SessionLedger {
-            service: Some(service.identity()),
-            sessions: BTreeMap::new(),
-        };
-        sessions.sessions.insert(key, session);
-        sessions.save(&ledger).expect("saved");
-        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
-        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let session = leave_running(cx, &service, &ledger, &before, true, true);
+        nick.hear(cx);
         if closed {
-            nick.update(cx, |app, cx| {
-                app.select_thread(THREAD, cx);
-                app.close_right_panel_tab(&surface, cx);
-            });
+            nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));
             settle(cx);
+        } else {
+            goes(cx, &mine, "/#/pull-requests/app/8");
         }
         let writes = hub.writes();
         let studio = studio.restart(cx, folder.path());
         studio.hear(cx);
+        assert!(
+            studio.tabs(cx, &owner).contains(&addon(ORBIT)),
+            "closed: {closed}"
+        );
+        studio.update(cx, |app, cx| {
+            app.select_right_panel_surface(addon(ORBIT), cx)
+        });
         render_frames(cx, studio.window);
-        let page = addon_page(cx, &studio, &owner, PULLS);
+        let page = mission_control(cx, &studio, &owner);
         assert_ne!(page.entity_id(), before.entity_id());
         let now = cx.read(|cx| page.read(cx).session_id());
         assert_eq!(now, Some(session), "the same session");
-        cx.update(|cx| page.update(cx, |page, cx| page.taken_over_for_test(7, cx)));
-        answered(cx, &page);
+        let at = route_of(cx, &page);
+        takes_over(cx, &page, &format!("{ORBIT_URL}/#/pull-requests/app/7"));
         studio.hear(cx);
-        answered(cx, &page);
-        assert_eq!(locked(&document).went, [Some(7)], "{last:?} waits");
-        assert!(locked(&document).draft, "the comment is still there");
-
-        page_says(
-            cx,
-            &before,
-            HostPanelAction::PullRequestDraft { unsent: false },
-        );
-        assert_eq!(locked(&document).went, [Some(7)]);
-        locked(&document).draft = false;
-        page_says(
-            cx,
-            &page,
-            HostPanelAction::PullRequestDraft { unsent: false },
+        assert_eq!(route_of(cx, &page), at, "the document is not sent anywhere");
+        assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+        assert!(
+            studio.tabs(cx, &owner).contains(&addon(ORBIT)),
+            "closed: {closed}"
         );
         if closed {
-            assert!(!studio.tabs(cx, &owner).contains(&surface), "it goes now");
-            cx.update(|cx| cx.remove_global::<TestPanelPages>());
+            // Nobody else has it, and the user lets it go.
+            studio.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));
+            settle(cx);
+            studio.hear(cx);
+            assert!(!studio.tabs(cx, &owner).contains(&addon(ORBIT)));
             continue;
         }
-        assert_eq!(locked(&document).went, [Some(7), last]);
-        let place = studio.shared(cx, &owner).tabs[0].destination.clone();
-        let number = last.and_then(|n| u64::try_from(n).ok());
-        let there = number.and_then(|n| Destination::pull_request("github.com", "acme/app", n));
-        assert_eq!(place, there);
-        assert_eq!(hub.writes(), writes, "nothing goes back");
-        cx.update(|cx| cx.remove_global::<TestPanelPages>());
+        let eight = Destination::route("/#/pull-requests/app/8");
+        assert_eq!(place(cx, &studio, &owner), eight);
+        let url = format!("{ORBIT_URL}/#/pull-requests/app/7");
+        let event = SurfaceEvent::PageLoaded { url };
+        cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&event, cx)));
+        settle(cx);
+        assert_eq!(route_of(cx, &page), "/#/pull-requests/app/8");
+        let selected = hub.writes() - writes;
+        assert!(selected <= 1, "at most the tab chosen here goes back");
+    }
+}
+
+/// Both Macs' older apps left Pull requests tabs in the profile. This version reads each as Mission
+/// Control's one tab, on its pull request, next to what else is open. Reading, showing and restarting
+/// write no migration, and no restart brings the retired tab back.
+#[gpui_kit::test]
+fn legacy_pr_tab_restore_reads_the_profiles_and_the_saved_tabs(cx: &mut TestAppContext) {
+    let pull = |repository: &str| {
+        json!({"id": "pull-requests", "kind": "pull-requests", "destination": {
+            "type": "pullRequest", "host": "github.com", "repository": repository, "number": 7}})
+    };
+    let files = json!({"id": "files", "kind": "files"});
+    let task = json!({"id": "addon:orbit", "kind": "addon:orbit",
+                      "destination": {"type": "route", "route": "/#/tasks/42"}});
+    let inbox = json!({"id": "pull-requests", "kind": "pull-requests"});
+    let seven = "/#/pull-requests/github.com/acme/app/7";
+    for (tabs, selected, leads) in [
+        (
+            json!([files, pull("acme/app")]),
+            "pull-requests",
+            Some(seven),
+        ),
+        (json!([files, inbox]), "pull-requests", None),
+        (
+            json!([files, task, pull("acme/app")]),
+            "files",
+            Some("/#/tasks/42"),
+        ),
+        (
+            json!([pull("acme/app"), files, task]),
+            "pull-requests",
+            Some(seven),
+        ),
+    ] {
+        let case = tabs.to_string();
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        {
+            let mut profiles = locked(&hub.profiles);
+            let profile = profiles.entry(7).or_default();
+            profile.tabs = Some(json!({"schema": 1, "threads": [{
+                "environmentId": NICK, "threadId": THREAD, "tabs": tabs, "selected": selected,
+            }]}));
+            profile.version += 1;
+            profile.section += 1;
+        }
+        let check = |cx: &mut TestAppContext, mac: &Mac, step: &str| {
+            let step = format!("{case}, {step}");
+            let tabs = mac.tabs(cx, &owner);
+            let count = tabs.iter().filter(|tab| **tab == addon(ORBIT)).count();
+            assert_eq!((tabs.len(), count), (2, 1), "{step}");
+            assert!(
+                tabs.contains(&PanelSurface::Kind(RightPanelTab::Files)),
+                "{step}"
+            );
+            assert_eq!(
+                place(cx, mac, &owner),
+                leads.and_then(Destination::route),
+                "{step}"
+            );
+        };
+        studio.hear(cx);
+        check(cx, &studio, "read");
+        let folder = tempfile::tempdir().expect("a folder");
+        let mut studio = studio;
+        for round in 0..2 {
+            studio = studio.restart(cx, folder.path());
+            studio.hear(cx);
+            settle(cx);
+            check(cx, &studio, &format!("restart {round}"));
+        }
+        assert_eq!(hub.writes(), 0, "{case}: reading writes nothing");
+
+        // The page of the tab goes where it leads once it shows.
+        studio.update(cx, |app, cx| {
+            app.select_thread(THREAD, cx);
+            app.select_right_panel_surface(addon(ORBIT), cx);
+        });
+        let page = mission_control(cx, &studio, &owner);
+        assert_eq!(route_of(cx, &page), leads.unwrap_or("/"), "{case}");
+
+        // Closed here, it is closed for good: also for a Mac that reads the profile later.
+        studio.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));
+        settle(cx);
+        studio.hear(cx);
+        nick.hear(cx);
+        let studio = studio.restart(cx, folder.path());
+        studio.hear(cx);
+        for mac in [&studio, &nick] {
+            let left = [PanelSurface::Kind(RightPanelTab::Files)];
+            assert_eq!(mac.tabs(cx, &owner), left, "{case}");
+        }
     }
 }
 

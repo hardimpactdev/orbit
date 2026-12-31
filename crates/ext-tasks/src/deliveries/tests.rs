@@ -1,5 +1,5 @@
 //! What the owner of a task is told, and when: the outbox in the change's transaction, its order and retries, an owner
-//! change, the end of a task, an owner thread that is gone, and the watchdog of long turns.
+//! change, the end of a task, an owner thread that is gone, and the watchdog for inactive turns.
 
 use std::sync::Arc;
 
@@ -1045,7 +1045,7 @@ async fn a_late_refusal_says_nothing_about_a_task_its_owner_took_again(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn a_turn_of_more_than_fifteen_minutes_wakes_its_owner_once(_app: Application) {
+async fn inactivity_beyond_fifteen_minutes_wakes_the_owner_once_per_run(_app: Application) {
     let fake = hub().await;
     let task = create(json!({"owner": thread("a")})).await;
     let unowned = create(json!({})).await;
@@ -1062,18 +1062,30 @@ async fn a_turn_of_more_than_fifteen_minutes_wakes_its_owner_once(_app: Applicat
         sent(&fake).await
     };
 
-    quiet(&look(15).await); // not longer than the limit yet
-    let events = look(16).await;
+    for minutes in [10, 20, 30] {
+        let mut workflow = state(task).await;
+        workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+            json!(start + chrono::TimeDelta::minutes(minutes));
+        put(task, workflow).await;
+        quiet(&look(minutes + 5).await);
+    }
+    quiet(&look(45).await); // exactly fifteen minutes since progress
+    let events = look(46).await;
     assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
     assert!(events[0].wake);
     assert_eq!(
         events[0].task.summary.as_deref(),
-        Some("ACME-1042: the implementer turn has run for 16 minutes (stage running).")
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 16 minutes (stage running)."
+        )
     );
-    quiet(&look(17).await);
+    quiet(&look(47).await);
     quiet(&look(60).await); // the same turn
 
     at_turn(task, "run-2", start + chrono::TimeDelta::minutes(60)).await;
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] = Value::Null;
+    put(task, workflow).await;
     quiet(&look(75).await);
     assert_eq!(told(&look(76).await), ["a turn_stalled ACME-1042"]);
     // A turn that ended runs no longer.
@@ -1124,6 +1136,84 @@ async fn an_owner_bound_during_a_long_turn_is_not_told_about_it_again(_app: Appl
     at_turn(task, "run-2", start + chrono::TimeDelta::minutes(20)).await;
     sent(&fake).await;
     assert_eq!(look(36).await, ["b turn_stalled ACME-1042"]);
+}
+
+#[laravel::test(app = app)]
+async fn resumed_progress_discards_an_undelivered_stall_and_allows_a_later_one(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let start = Utc::now();
+    at_turn(task, "run-1", start).await;
+    sent(&fake).await;
+
+    // Delivery fails while the run appears stalled.
+    answer(&fake, [unavailable()]);
+    long_turns(start + chrono::TimeDelta::minutes(16), LONG_TURN)
+        .await
+        .unwrap();
+    sent(&fake).await;
+    assert!(rows().await.iter().any(|row| row.1 == "pending"));
+
+    // Progress resumes before retry: the pending wake is obsolete and discarded, not delivered.
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(18));
+    put(task, workflow).await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    assert!(rows().await.iter().all(|row| row.1 != "pending"));
+
+    // Because the earlier wake was never delivered, a later genuine stall on the same run still wakes.
+    long_turns(start + chrono::TimeDelta::minutes(33), LONG_TURN)
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+    long_turns(start + chrono::TimeDelta::minutes(35), LONG_TURN)
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 17 minutes (stage running)."
+        )
+    );
+
+    // Once delivered, resumed progress followed by another stall on the same run does not wake again.
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(40));
+    put(task, workflow).await;
+    long_turns(start + chrono::TimeDelta::minutes(57), LONG_TURN)
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+
+    // Also cover a later genuine stall while an obsolete alert is still pending on backoff.
+    at_turn(task, "run-2", start + chrono::TimeDelta::minutes(60)).await;
+    sent(&fake).await;
+    answer(&fake, [unavailable()]);
+    long_turns(start + chrono::TimeDelta::minutes(76), LONG_TURN)
+        .await
+        .unwrap();
+    sent(&fake).await;
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(78));
+    put(task, workflow).await;
+    long_turns(start + chrono::TimeDelta::minutes(95), LONG_TURN)
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 17 minutes (stage running)."
+        )
+    );
 }
 
 #[laravel::test(app = app)]

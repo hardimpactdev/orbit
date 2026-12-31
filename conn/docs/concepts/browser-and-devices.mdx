@@ -73,13 +73,23 @@ A request for a Mac that is not ready changes nothing in the panel. A ready one 
 
 Conn supports three extensibility paths for side panels:
 
-1. **Conn's own Bun web panels (`apps/gpui/panels/`):** `api`, `mcp`, `linked-items` and `pull-request`, each pinned to its Bun version and checked on its own (scaffold new ones from `tools/panel-starter/`). `Conn.app` ships none of them; the Hub panel registry serves each, and their ids stay reserved against local add-ons. Orbit tasks live in Mission Control, the profile's `orbit` panel.
+1. **Conn's own Bun web panels (`apps/gpui/panels/`):** `api`, `mcp` and `linked-items`, each pinned to its Bun version and checked on its own (scaffold new ones from `tools/panel-starter/`). `Conn.app` ships none of them; the Hub panel registry serves each, and their ids stay reserved against local add-ons. Orbit tasks and pull requests live in Mission Control, the profile's `orbit` panel.
 2. **Orbit-hosted profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 panels). Agents interact with installed web-panel add-ons through:
-   - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus.
-   - `panel_call_tool` — focuses the panel and executes one of its declared tools live.
+   - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus. `open` in its answer lists the tabs and windows that are open.
+   - `panel_call_tool` — focuses the panel and executes one of its declared tools live. With the id of an open tab or panel it runs in exactly that one.
    - `panel_set_route` — switches an external add-on panel's URL to an Orbit feature instance (`https://feat-ui.orbit-panel.test`) or resets to its canonical default (`url: null`), syncing `previewUrl` back to the Orbit profile.
    - **Bridge capability (`api.send`):** Panels that declare `api.send` in their registration (profile row or local/bundled manifest) relay web requests to any URL via `POST /api/send` on their loopback bridge whenever loaded at an origin named by that registration — for profile rows, only the origins of `url` and `dev.url` (routing elsewhere with `panel_set_route` gives that page no bridge; put a new preview origin in `dev.url` to grant it the bridge) (decision 2026-12-16). Panels holding any bridge capability run no agent scripts, and `conn.*` / `mcp.*` capabilities stay restricted to bundled panels.
 3. **Out-of-process declarative native panels (`crates/conn-panel-proto`):** A lightweight line-delimited JSON stdio protocol (`v1`) allowing external tools to render native GPUI panels without embedding a web view.
+
+## Panels in windows of their own
+
+Conn for Mac can show a group of panels in a window of its own, for example on another display. Such a group belongs to no thread. Every thread's agent can list, open, use and close its panels:
+
+- `panel_list_tools` answers `open` with the calling thread's tabs and every group, on all connected Macs. Each `id` there names one tab, panel or group on one Mac.
+- `panel_open` with `window: "new"` opens a Browser, Database, MCP, Devices or add-on panel in a new window on one Mac. With a group's id as `window` it adds the panel to that window. With `panelId` it shows a tab or panel that is open.
+- `panel_close` closes one tab or panel with `panelId`, or a whole window with `groupId`. Closing the last panel closes the window.
+
+Files, Diff and Terminal stay in their thread. The browser tools (`preview_*`) drive the thread's own tabs only. [MCP Tools Reference](/reference/mcp-tools#open-tabs-and-panels-in-windows) lists the calls. They need a version of Conn for Mac that supports them, and say so when none is connected.
 
 ## Next steps
 

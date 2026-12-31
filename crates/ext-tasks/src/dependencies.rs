@@ -416,62 +416,77 @@ pub(crate) enum Then {
     Leave,
 }
 
+/// The work a gate change releases after commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Wait,
+    WakeMac,
+    Resume,
+}
+
 /// Looks at `todo` task `id`'s blockers again after one of them ended, its `blocked_by` changed or the Hub started.
 /// A task still blocked waits (and is flagged when a blocker ended); a released one loses a resolved `blocker_ended` flag
 /// and starts through the normal start path. A task flagged for another reason with no requested start waits for its
 /// operator.
 pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> HostResult<()> {
-    let (resume, freed) = tasks::transaction(async {
-        let Some(task) = store::get(id).await? else {
-            return Ok((false, None));
-        };
-        if task.parent_id.is_some() || tasks::status_of(&task)? != TaskStatus::Todo {
-            return Ok((false, None));
+    match tasks::transaction(reevaluate_in_transaction(id)).await? {
+        Some(Next::WakeMac) => crate::queue::wake(host).await,
+        Some(Next::Resume) if then == Then::Resume => {
+            lifecycle::resume_task(Arc::clone(host), id, lifecycle::Claim::Wait).await;
         }
-        let binding = store::start_record(id).await?;
-        if binding.as_ref().is_some_and(|b| b.instance_id.is_some()) {
-            return Ok((false, None));
-        }
-        let requested = binding.as_ref().is_some_and(|b| b.requested);
-        let flagged_otherwise = task
-            .hold()
-            .is_some_and(|a| a.reason != AttentionReason::BlockerEnded);
-        if (!requested && flagged_otherwise) || !lifecycle::ready_to_queue(&task).await? {
-            return Ok((false, None));
-        }
-        match gate(id, task.project_id).await? {
-            Gate::Waiting { ids, ended } => {
-                let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
-                Ok((false, freed))
-            }
-            Gate::Clear | Gate::Unverifiable(_) => {
-                clear_flag(&task).await?;
-                let was_blocked = binding
-                    .as_ref()
-                    .and_then(|b| b.waiting.as_ref())
-                    .is_some_and(|w| w.code == BLOCKED);
-                if !requested {
-                    lifecycle::record_start_request(id).await?;
-                } else if was_blocked {
-                    store::clear_wait(id).await?;
-                }
-                tasks::publish(tasks::UPDATED, id).await?;
-                // A start that waits in a queue or for the default keeps its place there.
-                let idle = binding
-                    .as_ref()
-                    .is_none_or(|b| b.waiting.is_none() || was_blocked);
-                Ok((idle, None))
-            }
-        }
-    })
-    .await?;
-    if freed.is_some() {
-        crate::queue::wake(host).await;
-    }
-    if resume && then == Then::Resume {
-        lifecycle::resume_task(Arc::clone(host), id, lifecycle::Claim::Wait).await;
+        _ => {}
     }
     Ok(())
+}
+
+/// Apply and publish the saved task's gate, or return None if it has no eligible start.
+/// Dispatch a released start or a freed Mac slot only after this transaction commits.
+async fn reevaluate_in_transaction(id: i64) -> HostResult<Option<Next>> {
+    let Some(task) = store::get(id).await? else {
+        return Ok(None);
+    };
+    if task.parent_id.is_some() || tasks::status_of(&task)? != TaskStatus::Todo {
+        return Ok(None);
+    }
+    let binding = store::start_record(id).await?;
+    if binding.as_ref().is_some_and(|b| b.instance_id.is_some()) {
+        return Ok(None);
+    }
+    let requested = binding.as_ref().is_some_and(|b| b.requested);
+    let flagged_otherwise = task
+        .hold()
+        .is_some_and(|a| a.reason != AttentionReason::BlockerEnded);
+    if (!requested && flagged_otherwise) || !lifecycle::ready_to_queue(&task).await? {
+        return Ok(None);
+    }
+    match gate(id, task.project_id).await? {
+        Gate::Waiting { ids, ended } => {
+            let (_, freed) = hold(&task, &ids, ended.as_deref()).await?;
+            Ok(Some(if freed.is_some() {
+                Next::WakeMac
+            } else {
+                Next::Wait
+            }))
+        }
+        Gate::Clear | Gate::Unverifiable(_) => {
+            clear_flag(&task).await?;
+            let was_blocked = binding
+                .as_ref()
+                .and_then(|b| b.waiting.as_ref())
+                .is_some_and(|w| w.code == BLOCKED);
+            if !requested {
+                lifecycle::record_start_request(id).await?;
+            } else if was_blocked {
+                store::clear_wait(id).await?;
+            }
+            tasks::publish(tasks::UPDATED, id).await?;
+            // A start that waits in a queue or for the default keeps its place there.
+            let idle = binding
+                .as_ref()
+                .is_none_or(|b| b.waiting.is_none() || was_blocked);
+            Ok(Some(if idle { Next::Resume } else { Next::Wait }))
+        }
+    }
 }
 
 /// The `todo` top-level tasks that wait for `blocker`, oldest ready first (`ready_at`, then ID), across Projects.
@@ -521,21 +536,25 @@ pub(crate) async fn released(host: &Arc<dyn Host>, blocker: i64) {
     .await;
 }
 
-/// After `blocked_by` of `todo` task `id` changed: re-evaluates it at once, once the change committed.
-pub(crate) async fn changed_after_commit(id: i64) -> HostResult<()> {
+/// Update the wait before task:update reads its response. Only dispatch work after commit.
+pub(crate) async fn changed(id: i64) -> HostResult<()> {
+    let Some(next) = reevaluate_in_transaction(id).await? else {
+        // The edit still needs its update event when the gate did not run.
+        return tasks::publish(tasks::UPDATED, id).await;
+    };
+    if next == Next::Wait {
+        return Ok(());
+    }
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
     laravel::db::after_commit(move || async move {
-        if let Ok(host) = laravel::resolve::<dyn Host>().await {
-            let host: Arc<dyn Host> = host.into();
-            lifecycle::spawn_counted(async move {
-                if let Err(error) = reevaluate(&host, id, Then::Resume).await {
-                    tracing::warn!(
-                        task = id,
-                        code = error.code,
-                        "Could not re-evaluate a task whose blocked_by changed"
-                    );
-                }
-            })
-            .await;
+        if next == Next::WakeMac {
+            crate::queue::wake(&host).await;
+        } else {
+            lifecycle::spawn_counted(lifecycle::resume_task(host, id, lifecycle::Claim::Wait))
+                .await;
         }
         Ok(())
     })

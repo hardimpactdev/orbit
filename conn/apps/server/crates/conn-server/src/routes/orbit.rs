@@ -26,6 +26,8 @@
 mod delivery;
 #[path = "orbit_message.rs"]
 mod message;
+#[path = "orbit_owner_thread.rs"]
+mod owner_thread;
 #[path = "orbit_task_delivery.rs"]
 mod task_delivery;
 
@@ -77,6 +79,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/orbit/model-catalog", post(delivery::catalog))
         .route("/api/orbit/annotations/deliver", post(delivery::deliver))
+        .route("/api/orbit/tasks/owner-thread", post(owner_thread::create))
         .route("/api/orbit/tasks/deliver", post(task_delivery::deliver))
         .route("/api/orbit/message", post(message::send))
         .route("/api/orbit/events", get(events))

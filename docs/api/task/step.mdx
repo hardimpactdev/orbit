@@ -18,7 +18,9 @@ curl -s -X POST "$HUB/api/v1/tasks/1/step" \
 | --- | --- | --- |
 | `action` | `implement`, `review` or `publish` | The step to take. `manual_gate_context.actions` lists what the gate takes now. |
 | `guidance` | text, optional | Steering for the implementer turn. Only with `implement`. |
-| `override_reason` | text, optional | Why you take the step. Required to publish a commit the reviewer did not approve. It is recorded with the task and never put in the pull request. |
+| `override_reason` | text, optional | Required to publish over a reviewer's verdict at `review_finished`. Orbit records the reason with the task and keeps it out of the pull request. |
+
+Every new candidate commit requires an independent review before `publish`. At `implement_finished`, pass the check and use `review`. Even with `override_reason`, you cannot publish from this gate. You can override a verdict only at `review_finished`, after the reviewer has judged that commit.
 
 The answer is `202` with the `tasks.step` Operation. A sleeping task instance is woken first, and the step goes out once it is awake. After a publication the task instance parks.
 
@@ -34,7 +36,7 @@ The answer is `202` with the `tasks.step` Operation. A sleeping task instance is
 | `409` | `extension.busy` | Another task command holds the task. |
 | `409` | `tasks.not_manual` | The task runs on `autopilot`. |
 | `409` | `tasks.not_at_gate` | The task is not paused at a gate. |
-| `409` | `tasks.step_not_allowed` | The gate does not take this action. |
+| `409` | `tasks.step_not_allowed` | The gate does not take this action. In particular, `publish` cannot skip review at `implement_finished`. |
 | `409` | `tasks.check_not_passed` | The check failed, or the objectives changed since it ran. No review or publication goes on, also with an `override_reason`. Use `implement`. |
 | `409` | `tasks.review_outdated` | The objectives changed since the review. No publication goes on, also with an `override_reason`. Use `implement`. |
 | `409` | `tasks.instance_waking` | The task instance is being woken. Send the same step again once it is awake. |

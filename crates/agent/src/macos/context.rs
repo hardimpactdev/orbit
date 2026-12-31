@@ -423,8 +423,8 @@ pub(super) mod tests {
         assert!(known.supports(orbit_proto::BULK_LANE_CAPABILITY));
     }
 
-    /// The Hub sends its origin to an agent that announces it. This one cannot keep it yet, and would be asked again each
-    /// time it returns.
+    /// The Hub sends its origin to an agent that announces it. This one takes it at its enrollment alone, never from an order,
+    /// and would be asked again each time it returns.
     #[test]
     fn a_mac_does_not_announce_that_it_takes_the_hub_url() {
         let ctx = ctx();

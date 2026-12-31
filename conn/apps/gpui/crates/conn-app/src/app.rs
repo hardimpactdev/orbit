@@ -56,6 +56,7 @@ pub(crate) mod panel_route;
 mod popovers;
 mod preview;
 mod project_icon;
+mod pull_requests;
 mod question_recovery;
 #[cfg(test)]
 mod question_recovery_tests;
@@ -945,11 +946,12 @@ impl ConnMacApp {
                     app.open_chat_deep_link(url, cx);
                 }
                 crate::chat::ChatEvent::OpenPullRequestLink(pr) => {
-                    app.open_pull_request_detail(
-                        Some(pr.host.clone()),
-                        pr.repository.clone(),
+                    app.open_pull_request_link(
+                        Some(&pr.host),
+                        &pr.repository,
                         pr.number,
-                        pr.url.clone(),
+                        &pr.url,
+                        window,
                         cx,
                     );
                 }
@@ -1140,11 +1142,21 @@ impl ConnMacApp {
                     app.share_title_soon(cx);
                     cx.notify();
                 }
-                crate::panels::RightPanelEvent::PullRequestMayClose { owner } => {
-                    app.close_kept_pull_request(owner, cx);
+                crate::panels::RightPanelEvent::OpenPullRequest {
+                    owner,
+                    call,
+                    answer,
+                } => {
+                    app.answer_pull_request(
+                        owner.clone(),
+                        call.clone(),
+                        answer.clone(),
+                        window,
+                        cx,
+                    );
                 }
-                crate::panels::RightPanelEvent::PullRequestShown { owner, shown } => {
-                    app.note_pull_request(owner, shown.clone(), cx);
+                crate::panels::RightPanelEvent::OpenPullRequestsOverview => {
+                    app.open_pull_requests_overview(window, cx);
                 }
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
@@ -1655,11 +1667,14 @@ fn agent_panel_tab(
         AgentPanelKind::Addon => match addon_id {
             Some(id) if !id.is_empty() => {
                 let resolved = crate::panels::addons::resolve_addon_id(id, addons);
-                if resolved == conn_state::RETIRED_TASKS_ADDON_ID {
-                    // Tasks moved into Mission Control.
+                if [
+                    conn_state::RETIRED_TASKS_ADDON_ID,
+                    conn_state::RETIRED_PULL_REQUEST_ADDON_ID,
+                ]
+                .contains(&resolved)
+                {
+                    // Tasks and pull requests moved into Mission Control.
                     RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
-                } else if resolved == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                    RightPanelTab::PullRequests
                 } else {
                     RightPanelTab::Addon(resolved.to_owned())
                 }

@@ -53,9 +53,9 @@ use gpui_kit::{
 
 use self::fleet::FleetState;
 use self::stream::{
-    DeviceKey, EventLogHandle, ScreenInfo, StreamSessionHandle, StreamStatus, StreamUiEvent,
-    capture_and_save_screenshot, map_window_point_to_screen, screen_aspect, start_event_log_stream,
-    start_stream_session,
+    DeviceKey, EventLogHandle, ScreenInfo, StreamSessionHandle, StreamSessionReceivers,
+    StreamStatus, StreamUiEvent, capture_and_save_screenshot, map_window_point_to_screen,
+    screen_aspect, start_event_log_stream, start_stream_session,
 };
 use self::ui::{LoadingStage, device_loading_view, outline_sm_button};
 use self::workspace::{ToolsInputs, WorkspaceMenu, render_workspace};
@@ -463,7 +463,16 @@ impl DevicePanel {
 
         let (handle, receivers) = start_stream_session(source, target);
         self.stream_session = Some(handle);
+        Self::follow_stream(receivers, generation, cx);
+    }
 
+    /// Shows what the stream of `generation` sends, until another one takes its place. The pictures and the events are read
+    /// apart, in any order, so only an event changes the status.
+    fn follow_stream(
+        receivers: StreamSessionReceivers,
+        generation: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
         let decoded_slot = receivers.decoded_slot;
         let mut frame_wake_rx = receivers.frame_wake_rx;
         cx.spawn(async move |this, cx| {
@@ -487,10 +496,6 @@ impl DevicePanel {
                             cx.defer(move |cx| cx.drop_image(old, None));
                         }
                         panel.stream_frame_size = Some(dims);
-                        // A picture decoded before the stream ended does not hide why it did.
-                        if !panel.stream_status.is_final() {
-                            panel.stream_status = StreamStatus::Streaming;
-                        }
                         cx.notify();
                         true
                     })
@@ -511,6 +516,9 @@ impl DevicePanel {
                             return false;
                         }
                         match event {
+                            // A picture does not hide why the stream ended.
+                            StreamUiEvent::Status(StreamStatus::Streaming)
+                                if panel.stream_status.is_final() => {}
                             StreamUiEvent::Status(status) => {
                                 let moved = matches!(status, StreamStatus::Moved(_));
                                 panel.stream_status = status;

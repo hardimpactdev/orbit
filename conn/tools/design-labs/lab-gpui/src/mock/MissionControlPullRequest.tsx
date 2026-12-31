@@ -1,5 +1,5 @@
 // Mission Control's pull request page: a port of the shipped pull request panel's detail view
-// (`apps/gpui/panels/pull-request/src/components`: DetailView, ChecksTab, TimelineTab, CodeTab,
+// (the retired `apps/gpui/panels/pull-request/src/components`: DetailView, ChecksTab, TimelineTab, CodeTab,
 // ReviewThread, ReactionsBar). Same order, labels and rules; edits stay in the page.
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import Markdown from "react-markdown";

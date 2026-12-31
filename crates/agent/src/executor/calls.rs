@@ -48,6 +48,13 @@ impl Handler for Calls {
         self.3.annotation_deliver(call, self.host_prompt()).await
     }
 
+    async fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> Result<orbit_proto::rpc::TaskOwnerThreadReply, String> {
+        Ok(self.3.task_owner_thread(call, self.host_prompt()).await)
+    }
+
     async fn task_deliver(
         &self,
         call: orbit_proto::rpc::TaskDeliver,

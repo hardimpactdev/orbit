@@ -203,6 +203,51 @@ async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Ap
 }
 
 #[laravel::test(app = app)]
+async fn blocker_edits_return_the_new_wait_before_any_background_work(_app: Application) {
+    let fake = fake("awake").await;
+    let (first, second) = (backlog(2).await, backlog(2).await);
+    let id = backlog(1).await;
+    // A ready todo whose start has not been picked up yet.
+    sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    for (body, blocker) in [
+        (json!({"blocked_by": [first]}), first),
+        (
+            json!({"blocked_by": [second], "title": "New title"}),
+            second,
+        ),
+        (json!({"blocked_by": [first]}), first),
+    ] {
+        let updated = tasks::update(id, &body).await.unwrap();
+        let wait = &updated["start_waiting"];
+        assert_eq!(wait["code"], BLOCKED);
+        assert_eq!(wait["blocker_ids"], json!([blocker]));
+        assert!(
+            wait["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("#{blocker}"))
+        );
+        assert_eq!(&tasks::show(id).await.unwrap()["start_waiting"], wait);
+    }
+    assert_eq!(fake.clone_calls(), 0);
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    let released = tasks::update(id, &json!({"blocked_by": [], "status": "todo"}))
+        .await
+        .unwrap();
+    assert_eq!(released["start_waiting"], Value::Null);
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    let started = tasks::show(id).await.unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started["start_waiting"], Value::Null);
+}
+
+#[laravel::test(app = app)]
 async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: Application) {
     let fake = fake("awake").await;
     let first = backlog(2).await;
@@ -257,7 +302,8 @@ async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: App
         .unwrap_err();
     assert_eq!(code(&refused), "tasks.blocked_by_locked");
     // Clearing the list releases the start at once, through the normal start path, once.
-    tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    let released = tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
+    assert_eq!(released["start_waiting"], Value::Null);
     settled(&fake).await;
     assert_eq!(fake.clone_calls(), 1);
 }

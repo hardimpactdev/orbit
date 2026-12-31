@@ -123,7 +123,11 @@ A Linux task Instance takes `2` slots when its Project has a [`nested_fleet`](/a
 
 A start, wake, transfer or relocation goes ahead only when the slots it needs fit beside all of these. With `task_slots: 4`, a node runs two task Instances of nested-fleet Projects, or one of them and two others, or four others. With `task_slots: 1`, it runs none of a nested-fleet Project, and such a start waits for a node with room.
 
-Sleeping task Instances without a pending wake, feature Instances, default Instances and macOS VMs never count. `task_slots_used` in [`node:show`](/api/node/show) and [`node:list`](/api/node/list) can therefore be lower than what admission counts while a wake or transfer is pending.
+On Linux, `task_slots_used` in [`node:show`](/api/node/show) and [`node:list`](/api/node/list) can be lower than the slots reserved for admission while a wake or transfer is pending.
+
+On macOS, each awake task VM counts as one in `task_slots_used`, even when its Project has a `nested_fleet`. The macOS limit is `max_concurrent_vms`.
+
+Both platforms count awake task instances in `creating`, `active` or `destroying`. They exclude sleeping or failed task instances, feature instances (including caller-restricted VMs), default instances and production instances.
 
 Mailpit has no per-node settings. The fleet runs one, on the node with the [`mail-dev`](/concepts/nodes-and-roles#roles) role, on fixed ports: SMTP on `1025` and the web UI on `8026`.
 

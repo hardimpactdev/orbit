@@ -269,7 +269,7 @@ fn start_waiting(data: &Summary) -> Value {
     }))
 }
 
-/// Why the task's requested wake waits for its Linux node's `task_slots`. Null once it is admitted or not needed.
+/// Why a requested wake waits for capacity or its owner. Null once admitted or no longer needed.
 fn wake_waiting(data: &Summary) -> Value {
     json!(
         data.wake
@@ -1353,8 +1353,15 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
         {
             return Err(crate::workflow::gate::step_in_flight());
         }
+        // Entering todo already checks blockers and schedules a start. For an existing todo,
+        // check the final edit here, including changes to the brief or status made with blocked_by.
+        let recheck = changes.blocked_by.is_some() && status_of(&row)? == TaskStatus::Todo;
         let updated = Box::pin(update_task(row, changes)).await?;
-        publish(UPDATED, task).await?;
+        if recheck {
+            dependencies::changed(task).await?;
+        } else {
+            publish(UPDATED, task).await?;
+        }
         if store::start_record(task)
             .await?
             .is_some_and(|b| b.requested)
@@ -1450,7 +1457,7 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         task.owner.clone_from(owner);
         crate::owner::check_slot(&task).await?;
         store::save(&task, now).await?;
-        crate::owner::changed_after_commit().await?;
+        crate::owner::changed(&task, now).await?;
         if c.only_owner() {
             // A change of the owner alone needs no draft and reaches a task at any step.
             return Ok(task.id);
@@ -1458,12 +1465,16 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         c.owner = None;
     }
     let before = task.clone();
-    // Only a manual task that waits takes a new brief or objectives after its start.
     let edits = current.active() && (c.brief.is_some() || c.objectives.is_some());
-    if edits && task.mode.is_manual() {
-        crate::workflow::gate::check_edit(&task).await?;
-    } else if edits {
-        return Err(not_in_backlog());
+    if edits {
+        if !task.mode.is_manual() {
+            return Err(not_in_backlog());
+        }
+        if c.objectives.is_some() {
+            crate::workflow::gate::check_objective_edit(&task).await?;
+        } else {
+            crate::workflow::gate::check_brief_edit(&task).await?;
+        }
     }
     if c.blocked_by.is_some() && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
         return Err(Refusal::conflict(
@@ -1487,9 +1498,6 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
     if let Some(ids) = &c.blocked_by {
         dependencies::validate(Some(task.id), ids).await?;
         dependencies::set(task.id, ids, now).await?;
-        if current == TaskStatus::Todo {
-            dependencies::changed_after_commit(task.id).await?;
-        }
         if c.only_blocked_by() {
             if current == TaskStatus::Todo {
                 check_todo(&task).await?;

@@ -34,10 +34,10 @@ sequenceDiagram
     %%> What it does:
     %%> - nothing is recorded for the task afterwards
     %%> - `chainComplete` says that every task connected through `blocked_by` and owned by the same thread has ended. Otherwise `nextTaskKey` names the next open one
-  else an agent turn still runs after more than 15 minutes
+  else an agent turn makes no observable progress for more than 15 minutes
     G->>D: turn_stalled<br/>once per accepted run
     %%> What it does:
-    %%> - the run is kept for the task, so an owner bound during the same turn is not told again. A run that ended and only waits for its thread to settle tells nothing
+    %%> - the run is kept for the task, so an owner bound during the same turn is not told again. A run that ended and only waits for its thread to settle tells nothing. If the run resumes progress before a pending `turn_stalled` wake is delivered, that wake is discarded and the run remains eligible for a later stall
     %%> - the scheduler's minute tick looks at the turns of owned tasks. The turn goes on; the stall watchdog of `task/turn-failure` decides about it on its own
   end
   G->>T: task.deliver after commit<br/>one at a time per thread, in order

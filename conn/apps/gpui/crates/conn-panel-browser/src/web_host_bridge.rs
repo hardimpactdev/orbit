@@ -91,10 +91,8 @@ pub enum HostPanelAction {
         url: String,
     },
     OpenPullRequestsInbox,
-    /// The pull request page holds a comment or an edit that is not sent, or no longer does. While
-    /// it does, it refuses to follow its tab or to close with it, and Conn asks again after `false`.
-    /// That is all this does: it can be late or lost, so it permits nothing. Never says what the text
-    /// is.
+    /// A page's report of text that is not sent. The retired Pull requests panel needed it; Conn
+    /// accepts it and does nothing, as it keeps any page with typed text by itself.
     PullRequestDraft {
         unsent: bool,
     },

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::layout::{
-    LINKED_ITEMS_ADDON_ID, PULL_REQUEST_ADDON_ID, RETIRED_TASKS_ADDON_ID, RightPanelTab,
+    LINKED_ITEMS_ADDON_ID, RETIRED_PULL_REQUEST_ADDON_ID, RETIRED_TASKS_ADDON_ID, RightPanelTab,
 };
 use crate::panel_tabs::{PanelOwner, RightPanelTabs, ThreadPanels, stable_hash};
 use crate::thread_tabs::{Destination, TabId, TabKind};
@@ -170,7 +170,7 @@ fn allows(kind: &RightPanelTab) -> bool {
             tab_kind(kind).is_some()
                 && ![
                     LINKED_ITEMS_ADDON_ID,
-                    PULL_REQUEST_ADDON_ID,
+                    RETIRED_PULL_REQUEST_ADDON_ID,
                     RETIRED_TASKS_ADDON_ID,
                 ]
                 .contains(&id.as_str())
@@ -178,8 +178,7 @@ fn allows(kind: &RightPanelTab) -> bool {
         RightPanelTab::Files
         | RightPanelTab::File
         | RightPanelTab::Diff
-        | RightPanelTab::Terminal
-        | RightPanelTab::PullRequests => false,
+        | RightPanelTab::Terminal => false,
     }
 }
 
@@ -532,6 +531,11 @@ impl Serialize for WindowGroups {
 }
 
 fn read_panel(saved: &Value) -> Option<WindowPanel> {
+    // The retired pull request tab belonged to a thread. There it reads as Mission Control, which a
+    // group may hold, so it is refused here by its name.
+    if RightPanelTab::names_retired_pull_requests(saved.get("kind")?.as_str()?) {
+        return None;
+    }
     let kind = field(saved, "kind").filter(allows)?;
     let destination = field(saved, "destination").filter(|place| leads_to(&kind, Some(place)));
     Some(WindowPanel {
@@ -747,9 +751,8 @@ mod tests {
             PanelSurface::File("src/main.rs".to_owned()).kind(),
             PanelSurface::OrbitDocument(document).kind(),
             RightPanelTab::Diff,
-            RightPanelTab::PullRequests,
             addon(LINKED_ITEMS_ADDON_ID),
-            addon(PULL_REQUEST_ADDON_ID),
+            addon(RETIRED_PULL_REQUEST_ADDON_ID),
             addon(RETIRED_TASKS_ADDON_ID),
             addon(""),
             addon("Linked-Items-Addon"),
@@ -879,6 +882,8 @@ mod tests {
             json!({"id": WindowPanelId::random().as_str()}),
             json!("panel"),
             json!(null),
+            saved_panel("pull-request"),
+            saved_panel("pull-requests"),
             // The same panel twice.
             good.clone(),
         ];

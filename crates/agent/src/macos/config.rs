@@ -1,5 +1,6 @@
 //! Persistent macOS agent configuration stored in `<state>/config.json` and private
-//! NATS nkey seed stored in `<state>/nats.nkey` (mode `0600`).
+//! nkey seed stored in `<state>/nats.nkey` (mode `0600`). That seed is the node's only private key: it signs in to NATS and
+//! signs the node's certificate request for the message bus.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use orbit_agent::lane::{HubKey, mismatch};
 use orbit_proto::bulk::parse_hub_key;
-use orbit_proto::{ActionError, managed};
+use orbit_proto::{ActionError, hub_url, managed};
 use serde::{Deserialize, Serialize};
 
 /// Explicit opt-in configuration for native macOS CI Scale Set execution (`nick` only, default off).
@@ -39,8 +40,12 @@ pub struct SavedConfig {
     /// before identities has none until its agent moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// None on a Mac whose enrollment named no NATS broker.
     #[serde(default)]
     pub nats_url: Option<String>,
+    /// The Hub's HTTP origin, as [`orbit_proto::hub_url`] writes it. A Mac whose enrollment named none has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
     #[serde(default)]
     pub subject_prefix: Option<String>,
     #[serde(default)]
@@ -61,6 +66,7 @@ impl Default for SavedConfig {
             node: None,
             node_id: None,
             nats_url: None,
+            hub_url: None,
             subject_prefix: None,
             primary_user: None,
             hub_public_key: None,
@@ -173,11 +179,13 @@ fn refuse_another_identity(stored: &SavedConfig, id: &str) -> Result<(), String>
     }
 }
 
-/// Stores `cfg`, a setting the daemon changed or its enrollment, and answers it with the Hub key and the node's identity that
-/// the file holds: the agent may have got them after the daemon read the file. `before` runs once nothing stands in the way.
+/// Stores `cfg`, a setting the daemon changed or its enrollment, and answers it with the Hub's key and origin and the node's
+/// identity that the file holds where `cfg` names none: the agent may have got them after the daemon read the file. `before`
+/// runs once nothing stands in the way.
 ///
 /// # Errors
-/// `cfg` names another key or identity than the file, which stays as it is, or nothing could be written.
+/// `cfg` names another key or identity than the file, or a `hub_url` that is no origin, and the file stays as it is. Or
+/// nothing could be written.
 pub fn save_settings(
     state_dir: &str,
     mut cfg: SavedConfig,
@@ -195,6 +203,10 @@ pub fn save_settings(
     } else {
         cfg.node_id = stored.node_id;
     }
+    cfg.hub_url = match &cfg.hub_url {
+        Some(url) => Some(hub_url::parse(url).map_err(|e| format!("hub_url {e}"))?),
+        None => stored.hub_url,
+    };
     before()?;
     save(state_dir, &cfg)?;
     Ok(cfg)
@@ -207,13 +219,13 @@ pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
         .map_err(|e| format!("replace {}: {e}", p.display()))
 }
 
-/// Writes the node's NATS nkey seed privately (mode `0600`), validating it first. The old seed stays in place until
-/// the new one replaces it whole.
+/// Writes the node's nkey seed privately (mode `0600`), validating it first, whichever name the enrollment gave it. The old
+/// seed stays in place until the new one replaces it whole.
 pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
     let trimmed = seed.trim();
     match nkeys::KeyPair::from_seed(trimmed) {
         Ok(k) if k.key_pair_type() == nkeys::KeyPairType::User => {}
-        _ => return Err("invalid NATS user nkey seed".into()),
+        _ => return Err("the node's key is not a user nkey seed".into()),
     }
     let p = nats_key_path(state_dir);
     orbit_atomic_file::publish_file(&p, format!("{trimmed}\n").as_bytes(), 0o600)
@@ -349,6 +361,140 @@ mod tests {
         let refused = save_settings(state_dir, other, || panic!("nothing is written"));
         assert!(refused.is_err());
         assert_eq!(load(state_dir).unwrap(), stored);
+    }
+
+    /// The config file as the build before `hub_url` declares it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct FormerConfig {
+        #[serde(default)]
+        node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        #[serde(default)]
+        nats_url: Option<String>,
+        #[serde(default)]
+        subject_prefix: Option<String>,
+        #[serde(default)]
+        primary_user: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub_public_key: Option<String>,
+        #[serde(default = "default_true")]
+        auto_maintain: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci_scaleset: Option<NativeScalesetConfig>,
+    }
+
+    /// An update and the way back keep the key, the pin, the identity and the settings, of a Mac enrolled with NATS fields and
+    /// of one enrolled without.
+    #[test]
+    fn this_build_and_the_one_before_read_each_others_config_and_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mixed = SavedConfig {
+            node: Some("mini".into()),
+            node_id: Some("7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11".into()),
+            nats_url: Some("nats://10.6.0.1:4222".into()),
+            hub_url: Some("https://hub.example.com:8443".into()),
+            subject_prefix: Some("orbit".into()),
+            primary_user: Some("nick".into()),
+            hub_public_key: Some("A".repeat(43)),
+            auto_maintain: false,
+            ci_scaleset: None,
+        };
+        let bus_only = SavedConfig {
+            nats_url: None,
+            ..mixed.clone()
+        };
+        for cfg in [mixed, bus_only] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = dir.path().to_str().unwrap();
+            let seed = nkeys::KeyPair::new_user().seed().unwrap();
+            let key = write_nats_seed(state_dir, &seed).unwrap();
+            let stored = save_settings(state_dir, cfg.clone(), || Ok(())).unwrap();
+            assert_eq!(stored, cfg);
+            assert_eq!(load(state_dir).unwrap(), cfg);
+
+            // Back to the former build, which reads the file, and writes it again once a setting changes.
+            let path = config_path(state_dir);
+            let former: FormerConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                former,
+                FormerConfig {
+                    node: cfg.node.clone(),
+                    node_id: cfg.node_id.clone(),
+                    nats_url: cfg.nats_url.clone(),
+                    subject_prefix: cfg.subject_prefix.clone(),
+                    primary_user: cfg.primary_user.clone(),
+                    hub_public_key: cfg.hub_public_key.clone(),
+                    auto_maintain: false,
+                    ci_scaleset: None,
+                }
+            );
+            fs::write(&path, serde_json::to_vec_pretty(&former).unwrap()).unwrap();
+
+            // And to this one, which misses only what the former build does not know.
+            let updated = load(state_dir).unwrap();
+            let kept = SavedConfig {
+                hub_url: None,
+                ..cfg
+            };
+            assert_eq!(updated, kept);
+            let changed = SavedConfig {
+                auto_maintain: true,
+                ..updated
+            };
+            save_settings(state_dir, changed.clone(), || Ok(())).unwrap();
+            assert_eq!(load(state_dir).unwrap(), changed);
+
+            assert!(seed_at_start(&key) == seed);
+            assert_eq!(
+                fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
+        }
+    }
+
+    /// The seed in `path` as each start of the daemon reads it, which refuses a file that others may read.
+    fn seed_at_start(path: &Path) -> String {
+        crate::credentials::nats_seed(path).unwrap()
+    }
+
+    /// The file gets the Hub's address in its one spelling. One that is no origin is refused before anything is written, and
+    /// not repeated. A changed setting keeps the stored one as it is.
+    #[test]
+    fn only_an_origin_is_stored_as_the_hubs_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let at = |url: &str| SavedConfig {
+            node: Some("mini".into()),
+            hub_url: Some(url.into()),
+            ..SavedConfig::default()
+        };
+        for url in [
+            "",
+            "hub.orbit",
+            "nats://hub.orbit:4222",
+            "https://synthetic-user:synthetic-secret@hub.orbit",
+            "https://hub.orbit/synthetic-secret",
+            "https://hub.orbit?token=synthetic-secret",
+        ] {
+            let refused = save_settings(state_dir, at(url), || panic!("nothing is written"));
+            assert!(!refused.unwrap_err().contains("synthetic"));
+            assert_eq!(fs::read_dir(state_dir).unwrap().count(), 0);
+        }
+        let stored = save_settings(state_dir, at("https://Hub.Orbit:443/"), || Ok(())).unwrap();
+        assert_eq!(stored, at("https://hub.orbit"));
+        let changed = SavedConfig {
+            auto_maintain: false,
+            hub_url: None,
+            ..stored.clone()
+        };
+        let changed = save_settings(state_dir, changed, || Ok(())).unwrap();
+        assert_eq!(
+            (changed.auto_maintain, &changed.hub_url),
+            (false, &stored.hub_url)
+        );
+        assert_eq!(load(state_dir).unwrap(), changed);
     }
 
     #[test]

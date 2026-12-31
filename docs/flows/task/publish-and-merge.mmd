@@ -70,7 +70,7 @@ sequenceDiagram
           G->>GH: Fetch both heads and the target · prove a clean update before asking a reviewer
           %%> Checks:
           %%> - The published head is an ancestor. A rewritten delivery already fails to publish and never carries.
-          %%> - Each side has one merge base with the target. The approved head still has the base its review compared with, so no approved commit is hidden because the target took it in. The new base lies after the base of the published head. The patch against its own base is byte for byte the same apart from line positions, section headings and blob names, including whitespace, modes and binary content.
+          %%> - Each side has one merge base with the target. The approved head still has the base its review compared with, so no approved commit is hidden because the target took it in. The new base lies after the base of the published head. The Hub compares each patch against its own base without unchanged context, line positions, section headings or blob names. Added and removed lines, whitespace, file headers, modes and binary content must match byte for byte.
           %%> - The Hub replays every added merge of the target without a conflict and gets exactly the same tree. For a rebased series it also compares and replays each commit, with its author and message.
           %%> - Start-time guidance, trusted feedback, a correction, a conflict round, changed objectives, a later or rejecting review, an unsupported history, a missing object or a failed fetch goes to the reviewer.
           G->>D: Carry the approval once to this exact head · no reviewer turn, review receipt or round

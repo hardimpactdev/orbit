@@ -1142,7 +1142,10 @@ pub(crate) mod fixture {
         pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, State> {
             lock(&self.0)
         }
+    }
 
+    #[cfg(target_os = "linux")]
+    impl FakeSystem {
         /// A listener on `port` with socket `inode`, held by `pid`, launched for `thread`.
         pub(crate) fn listen(&self, port: u16, inode: &str, pid: i64, thread: Option<&str>) {
             let mut state = self.state();

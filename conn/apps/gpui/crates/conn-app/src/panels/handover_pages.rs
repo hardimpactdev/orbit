@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use super::browser::BrowserPanel;
-use super::{RightPanel, addons, declarative_browser};
+use super::{RightPanel, declarative_browser};
 use crate::handover::cutover::{HandoverPageBinding, PageOwner};
 
 /// Which thread's which surface an Observer frame shows.
@@ -46,7 +46,6 @@ impl RightPanel {
     /// The web panel add-on the active tab shows, if any.
     pub(super) fn shown_addon_id(&self) -> Option<&str> {
         match &self.tab {
-            RightPanelTab::PullRequests => Some(addons::PULL_REQUEST_ADDON_ID),
             RightPanelTab::Addon(id) if !self.page_covered_by_task_agent(id) => Some(id.as_str()),
             _ => None,
         }
