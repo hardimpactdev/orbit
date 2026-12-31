@@ -9,7 +9,7 @@
     "last_partial": true,
     "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
     "sources": {
-      "metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:31Z"},
+      "metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"},
       "visitors": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_deploys": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_operations": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
@@ -117,6 +117,15 @@
       "failed_operations": {
         "found": [
           {
+            "ref": {"type": "operation", "id": "2b7c9a04-5d1e-4c86-8f3a-91e0d4b6a752"},
+            "name": "process.start",
+            "place": "app-1",
+            "status": "failed",
+            "code": "process.start_failed",
+            "at": "2026-12-30T09:41:02.500Z",
+            "path": null
+          },
+          {
             "ref": {"type": "operation", "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"},
             "name": "tool.update",
             "place": "app-1",
@@ -124,9 +133,18 @@
             "code": "tool.update_failed",
             "at": "2026-12-30T09:12:44.018Z",
             "path": null
+          },
+          {
+            "ref": {"type": "operation", "id": "c40e8d17-7a2b-4f59-b6c1-3e85f0a9d264"},
+            "name": "tool.update",
+            "place": "app-1",
+            "status": "failed",
+            "code": "tool.update_failed",
+            "at": "2026-12-29T14:20:11.204Z",
+            "path": null
           }
         ],
-        "more": true,
+        "more": false,
         "path": "/api/v1/operations?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
       },
       "cancelled_tasks": null

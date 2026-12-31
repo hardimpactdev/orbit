@@ -718,7 +718,10 @@ pub(crate) mod tests {
     use orbit_extension::insights::AiWindow;
     use serde_json::Value;
 
-    use super::{AiLimits, AiProviderLimits, Availability, Reference, limits_state};
+    use super::{
+        AiLimits, AiProviderLimits, Availability, DateTime, NAMED_ITEMS, Reference, Utc,
+        limits_state,
+    };
 
     /// Fails unless `data` is what `docs/openapi.json` says that the Dashboard is: every field is documented and none is missing.
     pub(crate) fn assert_documented(data: &Value) {
@@ -842,5 +845,86 @@ pub(crate) mod tests {
         assert!(page.contains(&format!("```json\n{sample}```")));
         let sample: Value = serde_json::from_str(sample).unwrap();
         assert_documented(&sample["data"]);
+    }
+
+    /// The states, times and lists of the sample are ones that a read can give for the numbers it shows.
+    #[test]
+    fn the_wire_sample_keeps_the_rules_of_its_sources() {
+        let sample = include_str!("../../../../contracts/insights-dashboard.json");
+        let sample: Value = serde_json::from_str(sample).unwrap();
+        let data = &sample["data"];
+        let at = |time: &Value| -> DateTime<Utc> { time.as_str().unwrap().parse().unwrap() };
+        let state = |name: &str, partial: bool, observed: DateTime<Utc>| {
+            let source = &data["sources"][name];
+            let status = if partial { "partial" } else { "available" };
+            assert_eq!(source["status"], status, "{name}");
+            assert_eq!(source["reason"], Value::Null, "{name}");
+            assert_eq!(at(&source["observed_at"]), observed, "{name}");
+        };
+        let end = at(&data["end"]);
+
+        // As new as the newest scrape it shows. The one of the counters is not in it, so it can be no newer than the machines'.
+        let machines = data["machines"].as_array().unwrap();
+        let scrapes = machines.iter().map(|one| &one["observed_at"]);
+        let newest = scrapes.filter(|time| !time.is_null()).map(at).max();
+        let used = machines
+            .iter()
+            .flat_map(|one| [&one["cpu"], &one["memory"]]);
+        let mut spans = data["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(used)
+            .flat_map(|series| [&series["current"], &series["previous"]]);
+        let gaps = spans.any(|span| {
+            span["coverage"] != "complete" || !span["incomplete"].as_array().unwrap().is_empty()
+        });
+        state("metrics", gaps, newest.unwrap());
+
+        let sites = data["sites"]["found"].as_array().unwrap();
+        let mut windows = sites
+            .iter()
+            .flat_map(|site| [&site["current"], &site["previous"]]);
+        let gaps = windows.any(|window| {
+            [&window["value_reason"], &window["values_reason"]]
+                .iter()
+                .any(|reason| !reason.is_null() && *reason != "unsupported_granularity")
+        });
+        state("visitors", gaps, end);
+
+        let restarts = data["now"]["restarts"].as_array().unwrap();
+        let unknown = restarts.iter().any(|one| one["required"].is_null());
+        state("restarts", unknown, end);
+
+        for name in ["failed_deploys", "failed_operations"] {
+            state(name, false, end);
+            let list = &data["items"][name];
+            let found = list["found"].as_array().unwrap();
+            let times: Vec<_> = found.iter().map(|item| at(&item["at"])).collect();
+            assert!(times.is_sorted_by(|one, next| one >= next), "{name}");
+            let start = at(&data["start"]);
+            assert!(
+                times.iter().all(|time| (start..end).contains(time)),
+                "{name}"
+            );
+            // There are more only when the list is full.
+            let full = found.len() == NAMED_ITEMS;
+            assert!(
+                full || list["more"] == false,
+                "{name} is not full, and has more"
+            );
+        }
+
+        // The caller has no Hub access, so what needs it is not there.
+        assert_eq!(data["scope"], "granted");
+        for (name, value) in [
+            ("ai_limits", &data["now"]["ai_limits"]),
+            ("blockers", &data["now"]["blockers"]),
+            ("cancelled_tasks", &data["items"]["cancelled_tasks"]),
+        ] {
+            let refused = serde_json::json!({"status": "unavailable", "reason": "fleet_access_required", "observed_at": null});
+            assert_eq!(data["sources"][name], refused, "{name}");
+            assert_eq!(value, &Value::Null, "{name}");
+        }
     }
 }
