@@ -505,24 +505,42 @@ fn task_event() -> orbit_proto::rpc::TaskDeliver {
 
 /// A Conn Server that answers each task event with `status` and `body`, and how many it got.
 async fn task_server(status: StatusCode, body: String) -> ConnServer {
+    task_endpoint(
+        "/api/orbit/tasks/deliver",
+        serde_json::to_value(task_event().event).unwrap(),
+        status,
+        body,
+    )
+    .await
+}
+
+async fn task_endpoint(
+    path: &str,
+    expected: Value,
+    status: StatusCode,
+    body: String,
+) -> ConnServer {
     let posts = Arc::new(AtomicUsize::new(0));
     let count = posts.clone();
+    let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked = verified.clone();
     let respond = move |headers: HeaderMap, Json(request): Json<Value>| async move {
         count.fetch_add(1, Ordering::SeqCst);
+        assert!(checked.load(Ordering::SeqCst));
         assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
-        assert_eq!(
-            request,
-            serde_json::to_value(task_event().event).unwrap(),
-            "the event goes out as it is"
-        );
+        assert_eq!(request, expected);
         (status, [("content-type", "application/json")], body)
     };
     let router = Router::new()
         .route(
             "/.well-known/conn/environment",
-            get(|| async { Json(json!({"environmentId":"env-1"})) }),
+            get(move |headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                verified.store(true, Ordering::SeqCst);
+                Json(json!({"environmentId":"env-1"}))
+            }),
         )
-        .route("/api/orbit/tasks/deliver", post(respond));
+        .route(path, post(respond));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -683,5 +701,154 @@ async fn task_deliver_to_an_asleep_or_silent_instance_can_be_sent_again() {
             matches!(&reply, Reply::Retryable { code, .. } if code == "conn.unavailable"),
             "{reply:?}"
         );
+    }
+}
+
+mod owner_thread {
+    use super::*;
+    use orbit_proto::rpc::{TaskOwnerThread, TaskOwnerThreadReply as Reply, TaskTurnModel};
+
+    fn owner() -> TaskOwnerThread {
+        TaskOwnerThread {
+            instance_id: Some(7),
+            environment_id: "env-1".into(),
+            request_id: "550e8400-e29b-41d4-a716-446655440000".parse().unwrap(),
+            title: "ACME-3: Fix the menu".into(),
+            model: TaskTurnModel {
+                instance_id: "codex".into(),
+                model: "gpt-5.4".into(),
+                effort: Some("high".into()),
+            },
+        }
+    }
+
+    async fn server(status: u16, body: String) -> ConnServer {
+        task_endpoint("/api/orbit/tasks/owner-thread", json!({
+            "environmentId":"env-1", "requestId":"550e8400-e29b-41d4-a716-446655440000",
+            "title":"ACME-3: Fix the menu","model":{"instanceId":"codex","model":"gpt-5.4","effort":"high"}
+        }), StatusCode::from_u16(status).unwrap(), body).await
+    }
+
+    async fn send(status: u16, body: String) -> Reply {
+        let server = server(status, body).await;
+        let posts = server.posts.clone();
+        let reply = Relay::new(server, "/srv/workspace")
+            .unwrap()
+            .task_owner_thread(owner(), no_host)
+            .await;
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(!format!("{reply:?}").contains(TOKEN));
+        reply
+    }
+
+    #[tokio::test]
+    async fn routes_creation_and_replay_only_to_the_verified_environment() {
+        let result = |created| json!({"threadId":"t1","created":created}).to_string();
+        assert_eq!(
+            send(200, result(true)).await,
+            Reply::Created {
+                thread_id: "t1".into(),
+                created: true
+            }
+        );
+        let host = server(200, result(false)).await;
+        let mut call = owner();
+        call.instance_id = None;
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        let reply = relay
+            .task_owner_thread(call, move |environment| {
+                assert_eq!(environment, "env-1");
+                host.prompt()
+            })
+            .await;
+        assert_eq!(
+            reply,
+            Reply::Created {
+                thread_id: "t1".into(),
+                created: false
+            }
+        );
+
+        let server = server(200, result(true)).await;
+        let posts = server.posts.clone();
+        let relay = Relay::new(server, "/srv/workspace").unwrap();
+        let mut call = owner();
+        call.environment_id = "env-2".into();
+        let reply = relay.task_owner_thread(call, no_host).await;
+        assert!(matches!(reply,Reply::Permanent{code,..} if code == "conn.environment_mismatch"));
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn classifies_permanent_refusals_and_keeps_only_safe_text() {
+        for (status, reason, expected) in [
+            (400, "model_refused", "tasks.model_refused"),
+            (400, "effort_refused", "tasks.effort_refused"),
+            (400, "invalid_request", "conn.invalid_request"),
+            (400, "other", "conn.invalid_request"),
+            (422, "model_refused", "conn.invalid_request"),
+            (409, "environment_mismatch", "conn.environment_mismatch"),
+        ] {
+            let body = json!({"reason":reason,"message":format!("Bearer {TOKEN}")});
+            let reply = send(status, body.to_string()).await;
+            assert!(matches!(reply, Reply::Permanent{code,..} if code == expected));
+        }
+        for status in [400, 422] {
+            let reply = send(status, format!("bad input {TOKEN}")).await;
+            assert!(matches!(reply,Reply::Permanent{code,..} if code == "conn.invalid_request"));
+        }
+        for text in [
+            "Unknown model".into(),
+            "Unsupported Bearer synthetic-access-token".into(),
+            TOKEN.into(),
+            "x".repeat(513),
+            "line\nbreak".into(),
+        ] {
+            let body = json!({"reason":"model_refused","message":text});
+            let Reply::Permanent { message, .. } = send(400, body.to_string()).await else {
+                panic!("expected permanent refusal")
+            };
+            assert!(!message.contains("synthetic-access-token"));
+            assert!(message.len() <= 512 && !message.contains('\n'));
+            if text == "Unknown model" {
+                assert_eq!(message, text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_unavailable_servers_and_malformed_success_without_leaking_bodies() {
+        for status in [401, 403, 404, 405, 409, 500, 503] {
+            let reply = send(
+                status,
+                json!({"reason":"model_refused","message":TOKEN}).to_string(),
+            )
+            .await;
+            assert!(matches!(reply, Reply::Retryable{code,..} if code == "conn.unavailable"));
+        }
+        for body in [
+            TOKEN.to_owned(),
+            json!({"threadId":" ","created":true}).to_string(),
+            json!({"threadId":"t1","created":1}).to_string(),
+            json!({"created":false}).to_string(),
+            "x".repeat(65537),
+        ] {
+            assert!(
+                matches!(send(200,body).await,Reply::Retryable{code,..} if code == "conn.unavailable")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_unreachable_and_timed_out_sessions() {
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        for id in [7, 8] {
+            let mut call = owner();
+            call.instance_id = Some(id);
+            let reply = relay.task_owner_thread(call, no_host).await;
+            assert!(
+                matches!(reply,Reply::Retryable{code,message} if code == "conn.unavailable" && !message.contains(TOKEN))
+            );
+        }
     }
 }

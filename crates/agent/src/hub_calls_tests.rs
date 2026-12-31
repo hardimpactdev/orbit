@@ -72,6 +72,16 @@ impl rpc::Handler for Desk {
             posted: call.annotation_id == 5,
         })
     }
+    async fn task_owner_thread(
+        &self,
+        call: rpc::TaskOwnerThread,
+    ) -> Result<rpc::TaskOwnerThreadReply, String> {
+        self.note(&call);
+        Ok(rpc::TaskOwnerThreadReply::Created {
+            thread_id: call.request_id.to_string(),
+            created: true,
+        })
+    }
     async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
         self.note(&call);
         Ok(rpc::TaskDeliverReply::Delivered {
@@ -383,6 +393,16 @@ fn valid_calls() -> Vec<Case> {
                 revision: 1,
             },
             Ok(rpc::AnnotationDeliverReply { posted: true }),
+        ),
+        valid(
+            &rpc::TaskOwnerThread {
+                instance_id: Some(7),
+                environment_id: "env".into(),
+                request_id: handoff,
+                title: "ACME-3: Fix the menu".into(),
+                model: rpc::TaskTurnModel {instance_id: "codex".into(), model: "gpt-5.4".into(), effort: None},
+            },
+            Ok(rpc::TaskOwnerThreadReply::Created { thread_id: handoff.to_string(), created: true }),
         ),
         valid(
             &rpc::TaskDeliver {

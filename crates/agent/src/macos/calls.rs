@@ -209,6 +209,13 @@ impl rpc::Handler for MacRpcHandler {
             .await
     }
 
+    async fn task_owner_thread(
+        &self,
+        call: rpc::TaskOwnerThread,
+    ) -> Result<rpc::TaskOwnerThreadReply, String> {
+        Ok(self.relay.task_owner_thread(call, self.host_prompt()).await)
+    }
+
     async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
         Ok(self.relay.task_deliver(call, self.host_prompt()).await)
     }

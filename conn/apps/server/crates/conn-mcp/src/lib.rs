@@ -31,6 +31,7 @@ mod links;
 mod peers;
 pub mod ports;
 mod remote_tasks;
+mod selection;
 mod sessions;
 pub mod snapshot;
 mod time;
@@ -49,6 +50,7 @@ pub use ports::{
     PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
     ScheduledTasksPort, SecretPermit, SecretsPort, SilentMac, TestLoginsPort,
 };
+pub use selection::{SelectionResolutionError, resolve_model_selection};
 pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;
