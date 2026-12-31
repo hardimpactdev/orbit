@@ -132,7 +132,8 @@ fn a_background_database_query_waits_for_its_thread_and_connections(cx: &mut Tes
     cx.update(|cx| database.update(cx, |db, cx| db.choose_first_connection_for_test(cx)));
     assert_eq!(waiting(cx), None);
     assert_eq!(
-        cx.update(|cx| database.read(cx).sql_for_test()).as_deref(),
+        cx.update(|cx| database.read(cx).sql_for_test(cx))
+            .as_deref(),
         Some("select 2"),
         "the query is in the chosen connection's editor"
     );
