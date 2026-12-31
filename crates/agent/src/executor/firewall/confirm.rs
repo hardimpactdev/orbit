@@ -13,7 +13,7 @@ pub(super) use orbit_proto::firewall::confirm::TURN;
 use orbit_proto::firewall::confirm::{LIMIT, Request};
 use orbit_proto::identity::{FIREWALL_CONFIRMATION, side_client};
 
-use crate::hub_switch::{Store, effective_nats_url};
+use crate::executor::hub_switch;
 
 /// How long one connection gets before the next is tried.
 const ATTEMPT: Duration = Duration::from_secs(5);
@@ -29,21 +29,20 @@ pub(crate) struct Hub {
 }
 
 /// The way to the Hub over NATS.
-#[derive(Debug, Clone)]
-struct Broker {
-    /// `ORBIT_NATS_URL`, unless the hub switch names another broker.
-    bootstrap: String,
-    switch: Store,
-    credentials: std::path::PathBuf,
-    node: String,
-    prefix: String,
+#[derive(Clone)]
+pub(in crate::executor) struct Broker {
+    /// The one the agent uses, asked anew for each connection.
+    pub(in crate::executor) active: hub_switch::Broker,
+    pub(in crate::executor) credentials: std::path::PathBuf,
+    pub(in crate::executor) node: String,
+    pub(in crate::executor) prefix: String,
 }
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 
 /// Names the Hub that confirms this process's firewall changes, before the first one.
-pub(crate) fn through(config: &crate::Config) {
-    HUB.get_or_init(|| Hub::of(config));
+pub(crate) fn through(config: &crate::Config, active: &hub_switch::Broker) {
+    HUB.get_or_init(|| Hub::of(config, active));
 }
 
 /// Answers once the Hub confirmed `applied`, or why it did not by `until`.
@@ -56,14 +55,9 @@ pub(super) fn ask(applied: Applied, until: Instant) -> Result<(), String> {
 /// The port of the broker the node uses now; none for a node that reaches its Hub over the message bus. A packet of the node's own
 /// opens that way again whenever it was closed.
 pub(super) fn hub_port() -> Result<Option<u16>, String> {
-    let hub = HUB.get().ok_or("this process does not know its Hub")?;
-    let Some(broker) = &hub.broker else {
-        return Ok(None);
-    };
-    let switch = broker.switch.load().map_err(|error| format!("{error:#}"))?;
-    crate::nats_port(effective_nats_url(&broker.bootstrap, switch.as_ref()))
-        .map(|port| Some(port.get()))
-        .ok_or_else(|| "the Hub's address names no port".into())
+    HUB.get()
+        .ok_or("this process does not know its Hub")?
+        .port()
 }
 
 impl Broker {
@@ -76,29 +70,36 @@ impl Broker {
     }
 
     async fn connect(&self) -> anyhow::Result<Uplink> {
-        let switch = self.switch.load()?;
-        let url = effective_nats_url(&self.bootstrap, switch.as_ref());
         // Not the agent's main connection, which says whether the node is online.
         let name = side_client(&self.node, FIREWALL_CONFIRMATION);
         let options =
             crate::nats_options(&self.credentials, &self.node, &name)?.connection_timeout(ATTEMPT);
-        let client = options.connect(url).await?;
+        let client = options.connect(self.active.url()).await?;
         Ok(Uplink::over_nats(client, &self.prefix, &self.node))
     }
 }
 
 impl Hub {
-    fn of(config: &crate::Config) -> Self {
+    fn of(config: &crate::Config, active: &hub_switch::Broker) -> Self {
         Self::over(Broker {
-            bootstrap: config.nats_url.clone(),
-            switch: Store::in_state_dir(&config.roles.state),
+            active: active.clone(),
             credentials: config.nats_credentials.clone(),
             node: config.node.clone(),
             prefix: config.subject_prefix.clone(),
         })
     }
 
-    fn over(broker: Broker) -> Self {
+    /// The port of the broker, as [`hub_port`].
+    pub(in crate::executor) fn port(&self) -> Result<Option<u16>, String> {
+        let Some(broker) = &self.broker else {
+            return Ok(None);
+        };
+        crate::nats_port(&broker.active.url())
+            .map(|port| Some(port.get()))
+            .ok_or_else(|| "the Hub's address names no port".into())
+    }
+
+    pub(in crate::executor) fn over(broker: Broker) -> Self {
         Self {
             node: broker.node.clone(),
             dial: broker.clone().dial(),
@@ -107,7 +108,7 @@ impl Hub {
     }
 
     /// Runs on a thread and runtime of its own: firewall changes come from blocking and from async callers.
-    fn ask(&self, applied: Applied, limit: Duration) -> Result<(), String> {
+    pub(in crate::executor) fn ask(&self, applied: Applied, limit: Duration) -> Result<(), String> {
         let ask = || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -173,4 +174,4 @@ impl Hub {
 
 #[cfg(test)]
 #[path = "confirm_tests.rs"]
-pub(super) mod tests;
+pub(in crate::executor) mod tests;
