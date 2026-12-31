@@ -6,7 +6,8 @@
 //!
 //! Video frames are read and decoded off the GPUI main thread, converted to premultiplied 32-bit BGRA for
 //! `gpui_kit::RenderImage`, and handed to `DevicePanel` through a single slot, so stale frames are dropped and nothing
-//! repaints without a new one.
+//! repaints without a new one. What the stream is doing, also that it has a picture, goes over the events alone: the panel
+//! can read a picture before or after them ([`ToPanel`]).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
@@ -332,6 +333,61 @@ pub(super) struct EventLogBatch {
     pub(super) reset: bool,
 }
 
+/// What a stream tells `DevicePanel`. Pictures and events come over channels of their own, which the panel reads in any
+/// order, so a picture says nothing about the status: `Streaming` is an event too, in line with the others.
+#[derive(Clone)]
+struct ToPanel {
+    decoded_slot: Arc<DecodedFrameSlot>,
+    /// Capacity 1: several decoded frames coalesce into a single GPUI wakeup.
+    frame_wake_tx: mpsc::Sender<()>,
+    events_tx: mpsc::Sender<StreamUiEvent>,
+    /// `Streaming` was sent, and no `Connecting` since.
+    streaming: Arc<AtomicBool>,
+}
+
+impl ToPanel {
+    async fn status(&self, status: StreamStatus) {
+        let connects = matches!(status, StreamStatus::Connecting(_));
+        let _ = self.events_tx.send(StreamUiEvent::Status(status)).await;
+        self.sent(connects);
+    }
+
+    /// [`Self::status`] on a decoder's thread.
+    fn status_blocking(&self, status: StreamStatus) {
+        let connects = matches!(status, StreamStatus::Connecting(_));
+        let _ = self.events_tx.blocking_send(StreamUiEvent::Status(status));
+        self.sent(connects);
+    }
+
+    /// After the send, never before: a picture in between would put its `Streaming` ahead of this `Connecting`, and the
+    /// pictures that follow would not say it again.
+    fn sent(&self, connects: bool) {
+        if connects {
+            self.streaming.store(false, Ordering::SeqCst);
+        }
+    }
+
+    async fn picture(&self, frame: DecodedFrame) {
+        if self.store(frame) {
+            self.status(StreamStatus::Streaming).await;
+        }
+    }
+
+    /// [`Self::picture`] on a decoder's thread.
+    fn picture_blocking(&self, frame: DecodedFrame) {
+        if self.store(frame) {
+            self.status_blocking(StreamStatus::Streaming);
+        }
+    }
+
+    /// Answers whether the panel still has to be told that the stream has a picture.
+    fn store(&self, frame: DecodedFrame) -> bool {
+        self.decoded_slot.store(frame);
+        let _ = self.frame_wake_tx.try_send(());
+        !self.streaming.swap(true, Ordering::SeqCst)
+    }
+}
+
 /// What the parts of one stream share.
 struct Session {
     source: DeviceSource,
@@ -342,21 +398,14 @@ struct Session {
     rotation_deg: Arc<AtomicI16>,
     /// Whether the video connection of now had a picture decoded.
     got_picture: Arc<AtomicBool>,
-    decoded_slot: Arc<DecodedFrameSlot>,
-    /// Capacity 1: several decoded frames coalesce into a single GPUI wakeup.
-    frame_wake_tx: mpsc::Sender<()>,
-    events_tx: mpsc::Sender<StreamUiEvent>,
+    panel: ToPanel,
     input_tx: mpsc::Sender<DeviceInputCommand>,
 }
 
 impl Session {
-    async fn status(&self, status: StreamStatus) {
-        let _ = self.events_tx.send(StreamUiEvent::Status(status)).await;
-    }
-
     async fn input(&self, connected: bool, detail: Option<String>) {
         let event = StreamUiEvent::InputConnected { connected, detail };
-        let _ = self.events_tx.send(event).await;
+        let _ = self.panel.events_tx.send(event).await;
     }
 
     /// Shows `failure` as the video's status. Waits and answers whether to try again.
@@ -364,7 +413,7 @@ impl Session {
         match self.wait_out(failure, backoff).await {
             None => true,
             Some(ended) => {
-                self.status(ended).await;
+                self.panel.status(ended).await;
                 false
             }
         }
@@ -374,7 +423,9 @@ impl Session {
     async fn wait_out(&self, failure: Failure, backoff: &mut Backoff) -> Option<StreamStatus> {
         match failure {
             Failure::Retry(text) => {
-                self.status(StreamStatus::Connecting(Some(text))).await;
+                self.panel
+                    .status(StreamStatus::Connecting(Some(text)))
+                    .await;
                 backoff.wait(&self.source).await;
                 None
             }
@@ -414,14 +465,17 @@ impl Session {
     async fn tries_another_format(&self) -> bool {
         self.source.lost.store(true, Ordering::Release);
         if self.source.is_refused() {
-            self.status(StreamStatus::Error(NO_VIDEO.to_owned())).await;
+            self.panel
+                .status(StreamStatus::Error(NO_VIDEO.to_owned()))
+                .await;
             return false;
         }
         true
     }
 }
 
-/// Starts the live stream, input socket and foreground app of the running device `key`.
+/// Starts the live stream, input socket and foreground app of the running device `key`. It is connecting until its first
+/// status says otherwise.
 pub(super) fn start_stream_session(
     source: DeviceSource,
     key: DeviceKey,
@@ -447,9 +501,12 @@ pub(super) fn start_stream_session_within(
         picture_timeout,
         rotation_deg: Arc::default(),
         got_picture: Arc::default(),
-        decoded_slot: Arc::clone(&decoded_slot),
-        frame_wake_tx,
-        events_tx,
+        panel: ToPanel {
+            decoded_slot: Arc::clone(&decoded_slot),
+            frame_wake_tx,
+            events_tx,
+            streaming: Arc::default(),
+        },
         input_tx: input_tx.clone(),
     };
     let handle = StreamSessionHandle {
@@ -470,7 +527,6 @@ pub(super) fn start_stream_session_within(
 
 async fn run_session(session: Session, commands: mpsc::Receiver<DeviceInputCommand>) {
     let decodes_h264 = VideoToolboxDecoder::is_supported();
-    session.status(StreamStatus::Connecting(None)).await;
     match session.key.platform {
         DevicePlatform::Ios => {
             if attach(&session).await {
@@ -490,12 +546,15 @@ async fn run_session(session: Session, commands: mpsc::Receiver<DeviceInputComma
             );
             // The decoder is done by now, so nothing it still had queued comes after the reason.
             if let Some(ended) = ended {
-                session.status(ended).await;
+                session.panel.status(ended).await;
             }
         }
         DevicePlatform::Android => {
             let text = "Android emulator video requires macOS VideoToolbox H.264 decoding.";
-            session.status(StreamStatus::Error(text.to_owned())).await;
+            session
+                .panel
+                .status(StreamStatus::Error(text.to_owned()))
+                .await;
         }
     }
 }
@@ -659,8 +718,7 @@ fn decode_avcc(
 ) -> tokio::task::JoinHandle<()> {
     let cancel = Arc::clone(&session.cancel);
     let rotation_deg = Arc::clone(&session.rotation_deg);
-    let decoded_slot = Arc::clone(&session.decoded_slot);
-    let frame_wake_tx = session.frame_wake_tx.clone();
+    let panel = session.panel.clone();
     let got_picture = Arc::clone(&session.got_picture);
     let unusable = Arc::clone(unusable);
     tokio::task::spawn_blocking(move || {
@@ -679,8 +737,7 @@ fn decode_avcc(
                         let rot = rotation_deg.load(Ordering::Relaxed);
                         if let Some(frame) = decode_jpeg_to_bgra(&jpeg, rot) {
                             got_picture.store(true, Ordering::Relaxed);
-                            decoded_slot.store(frame);
-                            let _ = frame_wake_tx.try_send(());
+                            panel.picture_blocking(frame);
                         }
                     }
                 }
@@ -717,8 +774,7 @@ fn decode_avcc(
                             decoded_h264 = true;
                             got_picture.store(true, Ordering::Relaxed);
                             let rot = rotation_deg.load(Ordering::Relaxed);
-                            decoded_slot.store(rotate_bgra(frame, rot));
-                            let _ = frame_wake_tx.try_send(());
+                            panel.picture_blocking(rotate_bgra(frame, rot));
                         }
                         Ok(None) => {}
                         Err(_) => {
@@ -806,9 +862,7 @@ async fn run_avcc_loop(session: &Session) -> bool {
 /// Runs the dedicated Android `serve-emu` H.264 Annex-B decoder on a blocking thread.
 async fn run_android_h264_decoder_loop(session: &Session, mut rx: mpsc::Receiver<AndroidVideoMsg>) {
     let cancel = Arc::clone(&session.cancel);
-    let decoded_slot = Arc::clone(&session.decoded_slot);
-    let frame_wake_tx = session.frame_wake_tx.clone();
-    let events_tx = session.events_tx.clone();
+    let panel = session.panel.clone();
     let input_tx = session.input_tx.clone();
     let got_picture = Arc::clone(&session.got_picture);
     let _ = tokio::task::spawn_blocking(move || {
@@ -858,9 +912,9 @@ async fn run_android_h264_decoder_loop(session: &Session, mut rx: mpsc::Receiver
                                 awaiting_keyframe = true;
                             }
                             Err(err) => {
-                                let _ = events_tx.try_send(StreamUiEvent::Status(
-                                    StreamStatus::Error(format!("Video decoder: {err}")),
-                                ));
+                                panel.status_blocking(StreamStatus::Error(format!(
+                                    "Video decoder: {err}"
+                                )));
                                 decoder = None;
                                 continue;
                             }
@@ -899,26 +953,24 @@ async fn run_android_h264_decoder_loop(session: &Session, mut rx: mpsc::Receiver
                                 } else {
                                     DeviceOrientation::Portrait
                                 };
-                                let _ =
-                                    events_tx.try_send(StreamUiEvent::ScreenConfig(ScreenInfo {
+                                let _ = panel.events_tx.try_send(StreamUiEvent::ScreenConfig(
+                                    ScreenInfo {
                                         width: frame.width,
                                         height: frame.height,
                                         orientation,
-                                    }));
+                                    },
+                                ));
                             }
                             got_picture.store(true, Ordering::Relaxed);
-                            decoded_slot.store(frame);
-                            let _ = frame_wake_tx.try_send(());
+                            panel.picture_blocking(frame);
                         }
                         Ok(None) => {}
                         Err(_) => {
                             decoder = None;
                             awaiting_keyframe = true;
-                            let _ = events_tx.try_send(StreamUiEvent::Status(
-                                StreamStatus::Connecting(Some(
-                                    "Video decoder restarted.".to_owned(),
-                                )),
-                            ));
+                            panel.status_blocking(StreamStatus::Connecting(Some(
+                                "Video decoder restarted.".to_owned(),
+                            )));
                             let _ = input_tx.try_send(DeviceInputCommand::AndroidResetVideo);
                         }
                     }
@@ -1043,6 +1095,7 @@ async fn forward_input_event(
                 Ordering::Relaxed,
             );
             let _ = session
+                .panel
                 .events_tx
                 .send(StreamUiEvent::ScreenConfig(info))
                 .await;
@@ -1077,6 +1130,7 @@ async fn run_foreground_loop(session: &Session) {
                 |app| {
                     backoff.reset();
                     let _ = session
+                        .panel
                         .events_tx
                         .try_send(StreamUiEvent::ForegroundApp(app));
                     true
@@ -1113,8 +1167,7 @@ async fn run_jpeg_decoder_loop(session: &Session, raw_slot: &RawFrameSlot) {
         let decoded = tokio::task::spawn_blocking(move || decode_jpeg_to_bgra(&raw, rotation));
         if let Ok(Some(frame)) = decoded.await {
             session.got_picture.store(true, Ordering::Relaxed);
-            session.decoded_slot.store(frame);
-            let _ = session.frame_wake_tx.try_send(());
+            session.panel.picture(frame).await;
         }
     }
 }
@@ -1125,6 +1178,7 @@ async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
     loop {
         if Instant::now() >= deadline {
             return session
+                .panel
                 .status(StreamStatus::Error(NO_VIDEO.to_owned()))
                 .await;
         }
