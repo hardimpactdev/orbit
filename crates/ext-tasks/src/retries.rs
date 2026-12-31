@@ -676,7 +676,7 @@ pub(crate) async fn run(
         }
         RetryKind::Cleanup => {
             drop(lock);
-            crate::merged::retry_cleanup(id);
+            crate::merged::retry_cleanup(id).await;
         }
         RetryKind::Probe | RetryKind::TurnFailure => {}
         // These run under the task lock, as the Hub's start runs them.

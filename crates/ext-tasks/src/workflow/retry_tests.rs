@@ -223,7 +223,7 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
         "Node dev is offline.",
     ));
 
-    crate::merged::schedule(group.id);
+    crate::merged::schedule(group.id).await;
     until(&fake, || async {
         retry(group.id, RetryKind::Cleanup).await.is_some()
     })
@@ -246,26 +246,16 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
     assert_eq!(rows(group.id).await, 0);
 }
 
-/// Lets the background steps run a while, settling every Operation they start, for a step expected to do nothing.
-async fn settle_a_while(fake: &Fake) {
-    for _ in 0..40 {
-        let running: Vec<Uuid> = fake
-            .operations
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|run| run.job.is_some())
-            .map(|run| run.facts.id)
-            .collect();
-        for id in running {
-            fake.settle(id).await;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 /// A repeated merged delivery (as the merge queue's tick sends it too) and Hub start, for task `group`.
 async fn merged_again(fake: &Fake, group: &Row) {
+    use orbit_extension::Extension as _;
+
+    let before = fake.operations.lock().unwrap().len();
+    let lock = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(group.id.to_string(), Arc::clone(&lock));
     crate::merged::PullRequests
         .merged(
             group.project_id,
@@ -277,9 +267,20 @@ async fn merged_again(fake: &Fake, group: &Row) {
         )
         .await
         .unwrap();
+    // The delivery counts even before its worker acquires the task lock.
+    let mut settled = crate::Tasks.background_settled();
+    assert!(futures::poll!(&mut settled).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        lock.wait().await;
+        settled.await;
+    })
+    .await
+    .expect("the merge worker acquires the task lock and finishes");
+
     crate::merged::reconcile().await.unwrap();
-    crate::merged::schedule(group.id);
-    settle_a_while(fake).await;
+    crate::merged::schedule(group.id).await;
+    crate::Tasks.background_settled().await;
+    assert_eq!(fake.operations.lock().unwrap().len(), before);
 }
 
 #[laravel::test(app = app)]
@@ -346,7 +347,7 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
 
     // The retry's own path still ends it.
-    crate::merged::retry_cleanup(group.id);
+    crate::merged::retry_cleanup(group.id).await;
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
     })

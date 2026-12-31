@@ -4296,7 +4296,7 @@ async fn accept(group: &Row, workflow: &mut Workflow, commit: Commit) -> HostRes
     workflow.step = Step::Approved(commit);
     // A merge held while this round ran ends the task now that it only waits (`crate::merged`).
     if group.merged_at.is_some() {
-        crate::merged::schedule(task);
+        crate::merged::schedule(task).await;
     }
     Ok(())
 }

@@ -116,7 +116,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // waits now, ends (`crate::merged`).
     let group = tasks::find(task).await?;
     if group.merged_at.is_some() {
-        crate::merged::schedule(task);
+        crate::merged::schedule(task).await;
         return Ok(());
     }
     if group.objectives.is_none() {

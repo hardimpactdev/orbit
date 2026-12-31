@@ -27,8 +27,7 @@ use crate::{
     workflow::{self, gate::ParkReason},
 };
 
-/// Per-application count of pending background park checks started by [`schedule`]. Scoped per
-/// `Application` so parallel tests never wait on each other's park checks.
+/// Counts background parks and pull request follow-ups per application so parallel tests wait only for their own work.
 pub(crate) struct ParkState {
     pending: tokio::sync::watch::Sender<u64>,
 }
@@ -50,13 +49,13 @@ async fn state() -> Arc<ParkState> {
         .map_or_else(|_| Arc::clone(&FALLBACK_STATE), Into::into)
 }
 
-/// Include a publication follow-up in the same barrier as background parks.
+/// Include a publication, merge or close follow-up in the same barrier as background parks.
 /// Register before spawning so a caller cannot miss a pending lock acquisition.
 pub(crate) async fn pending_follow_up() -> impl Drop {
     Pending::enter(state().await)
 }
 
-/// Waits until every park [`schedule`] started so far has ended. Tests use it; the Hub never waits for a park.
+/// Waits for background park checks and pull request follow-ups to release or hand off their task locks.
 pub(crate) async fn settled() {
     let state = state().await;
     let _ = state
@@ -100,7 +99,7 @@ pub(crate) fn schedule(task: i64) -> futures::future::BoxFuture<'static, ()> {
     })
 }
 
-/// One park counted by [`settled`] until it is dropped.
+/// One park or follow-up counted by [`settled`] until it is dropped.
 struct Pending {
     state: Arc<ParkState>,
 }

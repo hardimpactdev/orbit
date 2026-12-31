@@ -51,6 +51,8 @@ pub(super) async fn auto_merge_project(s: &TestState) -> i64 {
     project
 }
 
+/// Run one reconciliation and wait for its merge operations before inspecting or changing GitHub.
+/// A test can hold a task lock across the tick, so it settles other background work after releasing it.
 pub(super) async fn tick() {
     let tasks = crate::extensions::registry().find("tasks").unwrap();
     let [_, _, reconcile, ..] = tasks.scheduled_work() else {
@@ -59,6 +61,18 @@ pub(super) async fn tick() {
     crate::extensions::schedule::tick("tasks", reconcile)
         .await
         .unwrap();
+    wait_operations(&["tasks.pr_merge"]).await;
+}
+
+pub(super) async fn wait_operations(kinds: &[&str]) {
+    let host = laravel::resolve::<dyn Host>().await.unwrap();
+    for &kind in kinds {
+        for op in operations(kind).await {
+            host.wait_operation(op.id, Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
 }
 
 async fn pull_state(column: &str) -> Option<String> {
@@ -770,12 +784,6 @@ async fn reviewed_draft(github: &MockGitHub, task: i64) {
 async fn pass(app: &Application, task: i64) {
     tick().await;
     crate::extensions::settle_background().await;
-    let host = app.resolve::<dyn Host>().await;
-    for op in operations("tasks.pr_merge").await {
-        host.wait_operation(op.id, Duration::from_secs(5))
-            .await
-            .unwrap();
-    }
     crate::api::tests::task_settled(app, task).await;
 }
 
