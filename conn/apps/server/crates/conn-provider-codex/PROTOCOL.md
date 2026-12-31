@@ -296,6 +296,24 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   The next `turn/start` sends it to the model. Checked offline with CLI 0.180.0: this needs no
   request, starts no turn and makes no model call. Conn drops the item where Codex reports it, and
   does not set `flushTranscriptTailOnSessionEnd`, which routes the tail through Codex.
+- **Handoffs** (`src/mapper/voice.rs`): the voice model hands a request over, and Codex acts on it by
+  itself, as `clientManagedHandoffs` is left out. Checked offline with CLI 0.180.0 against a local
+  realtime and model endpoint:
+  - `thread/realtime/itemAdded` with a `handoff_request` comes first. Then `turn/started` names a turn
+    that no `turn/start` asked for, and the turn's first item is a `userMessage` with the words in
+    `<realtime_delegation>`. A request during that turn joins it: another such `userMessage`, no new turn.
+  - The turn goes on after `thread/realtime/closed`. A request that Codex has not accepted by the stop
+    starts no turn.
+  - A `turn/start` sent while the turn runs adds its text to it and answers with that turn's id.
+  - `turnInputAccepted` `{"turnId", "mode": "start" | "steer", "handoffId", "sourceEventIds",
+    "inputItemId", "input"}` says which turn took which segments: `sourceEventIds` are the item ids of
+    their `transcriptSegment`s. 0.180.0 lists it in `thread/realtime/list` and was not seen to notify
+    it, so a turn is known as a voice turn without it.
+  - The JSON schema names these fields in snake case. The wire and the TypeScript types use camel case.
+
+  Conn parks the turn, holds the session's frames in order, asks the engine for a run and hands both
+  over to it. It never answers a handoff with `turn/start`, and does not retry such a turn when Codex
+  is overloaded.
 
 ## Exit and errors
 

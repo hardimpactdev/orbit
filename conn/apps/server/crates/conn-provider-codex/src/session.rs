@@ -21,7 +21,7 @@ use conn_provider::{
 };
 use conn_provider_support::ids::{self, Env, SystemEnv, iso_from_ms};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::client::{AppServer, CallError, ChildRead, Claim, SessionMsg};
 use crate::context::ToolAvailability;
@@ -301,6 +301,9 @@ impl CodexSession {
         if inner.lock().closed {
             return Err(ProviderError::SessionStopped);
         }
+        if let Some(turn) = input.message.voice_turn().map(str::to_owned) {
+            return self.take_voice_turn(turn, input).await;
+        }
         if inner.start_abandoned(input.run_id.as_str()) {
             return Err(failed(
                 "start_turn",
@@ -359,6 +362,10 @@ impl CodexSession {
         if inner.server.read_realtime(|lines| lines.busy(&native)) {
             return Err(failed("start_turn", "a voice call is active on the thread"));
         }
+        // Codex may have taken a last request while it closed the call.
+        if inner.lock().mapper.thread_busy(&native) {
+            return Err(failed("start_turn", "the previous turn is still running"));
+        }
         if input.restart_continuation_of_run_id.is_none()
             && input.message.attachments.is_empty()
             && input.message.text.trim().eq_ignore_ascii_case("/compact")
@@ -414,6 +421,40 @@ impl CodexSession {
             inner.lock().restart_loads.remove(&native);
         }
         result
+    }
+
+    /// The run takes a turn that Codex started for something said in a call. Codex runs it
+    /// already, so nothing is sent: a `turn/start` would add text to it.
+    async fn take_voice_turn(&self, turn: String, input: TurnInput) -> ProviderResult<()> {
+        let inner = &self.inner;
+        if inner.start_abandoned(input.run_id.as_str()) {
+            self.refuse(turn);
+            return Err(abandoned_start());
+        }
+        let (taken, answer) = oneshot::channel();
+        inner.server.deliver(
+            &inner.inbox,
+            SessionMsg::TakeVoiceTurn {
+                turn,
+                input: Box::new(input),
+                taken,
+            },
+        );
+        // Dropped unanswered when the session is gone or could not keep up.
+        if answer.await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(failed(
+                "start_turn",
+                "Codex no longer runs the spoken request.",
+            ))
+        }
+    }
+
+    fn refuse(&self, turn: String) {
+        self.inner
+            .server
+            .deliver(&self.inner.inbox, SessionMsg::RefuseVoiceTurn(turn));
     }
 
     /// `startNativeTurn`: `turn/start` with this input on the loaded thread.
@@ -665,6 +706,7 @@ impl CodexSession {
         roots: &[String],
     ) -> ProviderResult<()> {
         let inner = &self.inner;
+        let voice = native_turn.is_some_and(|turn| inner.lock().mapper.is_voice_turn(turn));
         let (targets, settled) = {
             let mut state = inner.lock();
             let mut targets: Vec<(String, String, Vec<String>)> = state
@@ -737,6 +779,13 @@ impl CodexSession {
             .is_ok();
         match sent {
             Ok(_) | Err(CallError::Stopped) => {}
+            // The engine logs this.
+            Err(_) if voice => {
+                return Err(failed(
+                    "interrupt_turn",
+                    "Codex refused to stop the spoken request.",
+                ));
+            }
             Err(e) => return Err(failed("interrupt_turn", e.to_string())),
         }
         // `deferToActiveRoots`: past the deadline, a root Codex already ended no longer
@@ -2131,7 +2180,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         {
             continue;
         }
-        let completed = match &msg {
+        let mut completed = match &msg {
             SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params })
                 if method == "turn/completed" =>
             {
@@ -2185,6 +2234,17 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     let _ = drained.send(());
                     vec![]
                 }
+                SessionMsg::TakeVoiceTurn { turn, input, taken } => {
+                    // Codex continues the turn itself. A retry of Conn's would be a `turn/start`.
+                    state.capacity = None;
+                    state.mapper.account_limit = inner.server.account_limit();
+                    let outs = state.mapper.take_voice_turn(&turn, &input);
+                    let _ = taken.send(outs.is_some());
+                    // It may have ended before its run came.
+                    completed = state.thread.as_ref().map(|(th, _)| (th.clone(), turn));
+                    outs.unwrap_or_default()
+                }
+                SessionMsg::RefuseVoiceTurn(turn) => state.mapper.refuse_voice_turn(&turn),
                 SessionMsg::AccountChanged => {
                     state.mapper.forget_account();
                     vec![]
@@ -3168,6 +3228,13 @@ impl Session for CodexSession {
                         })
                         .await;
                 }
+                // The engine logs this.
+                if inner.lock().mapper.is_voice_turn(&turn) {
+                    return Err(failed(
+                        "steer_turn",
+                        "Codex took no message into the spoken request.",
+                    ));
+                }
                 return Err(err);
             }
             if !unsent.is_empty() {
@@ -3202,6 +3269,11 @@ impl Session for CodexSession {
         Result<conn_provider::realtime::StartedCall, conn_provider::realtime::CallFailure>,
     > {
         Box::pin(realtime::start(&self.inner, input))
+    }
+
+    fn refuse_voice_turn(&self, native_turn: String) -> BoxFuture<'_, ()> {
+        self.refuse(native_turn);
+        Box::pin(async {})
     }
 
     fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {

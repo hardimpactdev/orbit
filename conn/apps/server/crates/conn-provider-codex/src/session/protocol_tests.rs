@@ -902,7 +902,8 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
 /// completes the last segments and saves them for the next turn before the `closed`, for the
 /// second only once `<script>.go` exists. For `s=stubborn` Codex is behind as well and refuses the first
 /// stop, so the call goes on. For `s=unload` it ends the call by unloading the thread. `s=doomed` refuses it and exits. `<script>.hold` keeps a
-/// `thread/resume` waiting, and all input behind it.
+/// `thread/resume` waiting, and all input behind it. In an `s=asks` call Codex starts the turn
+/// `vt<n>` for a spoken request by itself, and takes no steer into it.
 const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       n=$((${n:-0} + 1))
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
@@ -973,6 +974,10 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
               segment i1 user 'Deploy with api_key=synthetic-key-123 '
               segment i1 user 'Deploy with api_key=synthetic-key-123 '
               segment i2 user 'Yes. ' ;;
+            *'s=asks'*)
+              asked=$((${asked:-0} + 1))
+              ok; started; answer asks
+              emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"vt$asked\",\"status\":\"inProgress\",\"startedAt\":1}}}" ;;
             *'s=silent'*) ok ;;
             *'s=mute'*) ;;
             *'s=late'*) behind=$th; missed=all; ok ;;
@@ -992,6 +997,8 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
     *'"method":"thread/resume"'*)
       while [ -e "$0.hold" ]; do sleep 0.02; done
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"}}}" ;;
+    *'"method":"turn/steer"'*)
+      emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"synthetic-secret v=0\"}}" ;;
     *'"method":"turn/start"'*'hold'*)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"held\",\"startedAt\":null}}}" ;;"#;
 
@@ -1022,6 +1029,91 @@ async fn end(call: conn_provider::realtime::StartedCall) -> conn_provider::realt
         .await
         .expect("the call ends")
         .expect("the end has a reason")
+}
+
+/// A turn Codex starts for a spoken request is handed to its run without a word to Codex, also
+/// after the hang-up. Text cannot start beside it, a refused steer keeps Codex's text to itself, and
+/// a turn that gets no run is stopped before the next text goes out.
+#[tokio::test]
+async fn realtime_handoff_once_on_the_wire() {
+    let script = script_with("null", &[], REALTIME);
+    let mut f = Fixture::open("handoff", &script, Duration::from_secs(1)).await;
+    let asked = async |f: &mut Fixture| {
+        let events = crate::session::tests::until(&mut f.events, "continuation.requested");
+        let events = tokio::time::timeout(Duration::from_secs(10), events).await;
+        let events = events.expect("the engine is asked for a run");
+        events.last().expect("an event")["voiceTurn"].clone()
+    };
+    let up = f.session.start_call(call(&f, 1, "asks")).await.unwrap();
+    assert_eq!(asked(&mut f).await, "vt1");
+    f.session.stop_call(1).await;
+    end(up).await;
+    let refused = f.session.start_turn(turn(&f.thread, 1, "typed")).await;
+    assert!(refused.unwrap_err().to_string().contains("still running"));
+
+    let mut spoken = turn(&f.thread, 1, "Spoken request");
+    spoken.message.message_id = conn_provider::realtime::turn_message_id("vt1")
+        .as_str()
+        .into();
+    spoken.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    spoken.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
+    f.session.start_turn(spoken.clone()).await.unwrap();
+    assert!(
+        f.session.start_turn(spoken.clone()).await.is_err(),
+        "one run takes it"
+    );
+    let steer = conn_provider::SteerInput {
+        thread_id: "t1".into(),
+        run_id: "r1".into(),
+        provider_thread: f.thread.clone(),
+        provider_turn_id: ids::provider_turn_id(DRIVER, "vt1").as_str().into(),
+        message: conn_provider::TurnMessage::user("steer".into(), "and".into(), vec![]),
+        model_selection: None,
+        app_context: vec![],
+    };
+    let shown = f.session.steer_turn(steer).await.unwrap_err().to_string();
+    assert!(!shown.contains("synthetic"), "{shown}");
+    let stop = InterruptInput {
+        provider_thread: f.thread.clone(),
+        provider_turn_id: ids::provider_turn_id(DRIVER, "vt1").as_str().into(),
+    };
+    f.session.interrupt_turn(stop).await.unwrap();
+    let events = f.until_terminal().await;
+    assert_eq!(events.last().unwrap()["status"], "interrupted");
+    assert_eq!(count(&f, "turn/start"), 0);
+
+    // Nobody takes the next one.
+    let up = f.session.start_call(call(&f, 2, "asks")).await.unwrap();
+    assert_eq!(asked(&mut f).await, "vt2");
+    f.session.refuse_voice_turn("vt2".into()).await;
+    f.session.stop_call(2).await;
+    end(up).await;
+    f.session
+        .start_turn(turn(&f.thread, 2, "typed"))
+        .await
+        .unwrap();
+    let events = f.until_terminal().await;
+    assert_eq!(events.last().unwrap()["status"], "completed");
+    let order: Vec<_> = f
+        .requests()
+        .into_iter()
+        .map(|frame| {
+            json!([
+                frame["method"],
+                frame["params"]["turnId"].as_str().unwrap_or("-")
+            ])
+        })
+        .filter(|frame| frame[0] == "turn/interrupt" || frame[0] == "turn/start")
+        .collect();
+    assert_eq!(
+        order,
+        [
+            json!(["turn/interrupt", "vt1"]),
+            json!(["turn/interrupt", "vt2"]),
+            json!(["turn/start", "-"]),
+        ]
+    );
+    f.finish().await;
 }
 
 /// One call on the session's own native thread, from its v3 offer to its one stop, and what

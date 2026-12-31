@@ -23,12 +23,18 @@
 //! ([`CallTail`]). The thread then settles: text is taken and queues, and a new call waits before
 //! it reads the thread. Text waits no longer than the provider says
 //! ([`CallTail::Overdue`]), a call no longer than [`TAIL_WAIT`].
+//!
+//! A spoken request can make the provider start a turn. It gets an ordinary run
+//! ([`Inner::request_voice_turn`]), which starts at once, during the call too, and takes the turn that
+//! already works. It outlives the hang-up. Until it shows, a queued message cannot be sent
+//! ([`crate::commands::voice_turn_waits`]).
 
 use std::collections::HashMap;
 
 use conn_contract::{ConversationMessage, TurnItem, to_json};
 use conn_provider::realtime::{
     CallEnd, CallFailure, CallMessage, CallRole, CallTail, Sdp, StartCallInput, StartedCall,
+    turn_message_id,
 };
 use conn_provider::{EventRedactor, ProviderEvent};
 use rusqlite::params;
@@ -256,7 +262,7 @@ fn call_message(item: &Value) -> Option<CallMessage> {
 /// The newest visible messages of the thread's current conversation, oldest first: what it shows
 /// since its last fresh start, without what a fork inherited. The last message of each side is
 /// always among them.
-fn recent_messages(tx: &Tx<'_>, tid: &str) -> StoreResult<Vec<CallMessage>> {
+pub(crate) fn recent_messages(tx: &Tx<'_>, tid: &str) -> StoreResult<Vec<CallMessage>> {
     let runs = tx.entities(tid, "runs")?;
     let mut from = i64::MIN;
     if runs.iter().any(|run| run["freshContext"] == true) {
@@ -345,6 +351,7 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
     }
     if calls.holds(tid)
         || crate::commands::active_run(tx, tid)?.is_some()
+        || crate::commands::voice_turn_waits(tx, tid)?
         || tx.session_effect_pending(tid)?
     {
         return Ok(Err(Busy));
@@ -408,6 +415,63 @@ async fn gives_up(
 }
 
 impl Inner {
+    /// Gives a run to a turn the provider started on its own for something said in a call. The
+    /// message's id names the turn, so the same request makes no second run. It carries no
+    /// words: what was said is in the thread as speech already, or will be.
+    pub(super) async fn request_voice_turn(
+        self: &Arc<Self>,
+        thread_id: &str,
+        live: &LiveThread,
+        native_turn: String,
+    ) {
+        let message_id = turn_message_id(&native_turn);
+        let command = json!({
+            "type": "message.dispatch",
+            "commandId": format!("provider-continuation:{message_id}"),
+            "threadId": thread_id,
+            "messageId": message_id,
+            "text": "Spoken request",
+            "notification": {
+                "source": {"kind": "system"},
+                "outcome": "updated",
+                "summary": "Spoken request",
+            },
+            "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": "agent",
+            "creationSource": "provider",
+        });
+        if let Err(error) = self.dispatch_value(command).await {
+            eprintln!("conn-engine: could not start a run for a voice turn: {error}");
+            live.session.refuse_voice_turn(native_turn).await;
+        }
+    }
+
+    /// The start of `run_id` failed or was abandoned. If a voice turn waits for that run, the
+    /// provider stops it: no other run takes it.
+    pub(super) async fn refuse_voice_run(&self, thread_id: &str, run_id: &str) {
+        let Some(live) = self.live_thread(thread_id) else {
+            return;
+        };
+        let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+        let turn = self
+            .db(move |store| -> Result<Option<String>, String> {
+                let tx = store.tx()?;
+                let turn = tx.entity(&tid, "runs", &rid).and_then(|run| match run {
+                    Some(run) => crate::commands::voice_turn(&tx, &tid, &run),
+                    None => Ok(None),
+                });
+                tx.rollback();
+                turn
+            })
+            .await;
+        match turn {
+            Ok(Some(turn)) => live.session.refuse_voice_turn(turn).await,
+            Ok(None) => {}
+            Err(error) => eprintln!("conn-engine: could not read a voice turn's run: {error}"),
+        }
+    }
+
     pub(crate) fn start_voice_call(
         self: &Arc<Self>,
         input: StartVoiceCall,
@@ -830,8 +894,13 @@ impl Inner {
                     return Ok(());
                 }
                 let mut tx = store.tx()?;
-                let started = start_next_queued(&mut tx, &tid, None)
-                    .and_then(|next| tx.enqueue(None, next.as_slice()));
+                let started = start_next_queued(&mut tx, &tid, None).and_then(|next| {
+                    let mut effects: Vec<_> = next.into_iter().collect();
+                    if closed {
+                        effects.extend(crate::families::close_settled(&tx, &tid)?);
+                    }
+                    tx.enqueue(None, &effects)
+                });
                 match started {
                     Ok(()) => tx.commit(None).map(drop),
                     Err(error) => {

@@ -38,6 +38,7 @@ mod background;
 mod goals;
 mod speech;
 mod subagents;
+mod voice;
 
 mod rate_limits;
 mod retries;
@@ -48,6 +49,7 @@ pub use goals::{
     with_restart_goal_context,
 };
 use subagents::{Selection, Sub};
+pub(crate) use voice::is_handoff;
 
 /// Native turns that ended other than completed, remembered so a late child of one is
 /// stopped (`terminalizedNonCompletedNativeTurns`).
@@ -222,6 +224,9 @@ struct Turn {
     continues: Vec<String>,
     /// Why a hook stopped the turn (`hookStopReason`); Codex still reports it completed.
     hook_stop_reason: Option<String>,
+    /// Codex started or joined it for something said in a voice call, or a turn that did
+    /// spawned it: its failure text is never shown ([`voice`]).
+    voice: bool,
 }
 
 impl Turn {
@@ -273,6 +278,36 @@ struct PendingTurn {
     provider_session_id: Value,
     runtime_mode: String,
     has_policy_override: bool,
+    /// [`Turn::voice`].
+    voice: bool,
+}
+
+impl PendingTurn {
+    fn of(input: &TurnInput) -> Self {
+        let thread = to_json(&input.provider_thread);
+        let is_set = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_null());
+        Self {
+            has_prompt: false,
+            thread_id: input.thread_id.as_str().to_owned(),
+            run_id: input.run_id.as_str().to_owned(),
+            run_ordinal: input.run_ordinal,
+            turn_ordinal: input.provider_turn_ordinal,
+            attempt_id: input.attempt_id.as_str().to_owned(),
+            app_thread: to_json(&input.app_thread),
+            model_selection: to_json(&input.model_selection),
+            context_window: input.context_window,
+            root_node_id: input.root_node_id.as_str().to_owned(),
+            provider_thread_id: thread["id"].as_str().unwrap_or_default().to_owned(),
+            provider_session_id: thread["providerSessionId"].clone(),
+            runtime_mode: to_json(&input.runtime_policy.runtime_mode)
+                .as_str()
+                .unwrap_or("full-access")
+                .to_owned(),
+            has_policy_override: is_set(&input.runtime_policy.approval_policy)
+                || is_set(&input.runtime_policy.sandbox_policy),
+            voice: false,
+        }
+    }
 }
 
 enum PendingKind {
@@ -358,6 +393,7 @@ pub struct Mapper<E: Env> {
     /// `runningCommandItemsByTurn` when it settles the lineage).
     stop_processes: VecDeque<(String, Vec<String>)>,
     goals: goals::Goals,
+    voice: voice::Voice,
     // Timed from the first unanswered retry. Repeated notices only update its failure evidence.
     retries: HashMap<String, retries::Retry>,
     pub(crate) account_limit: AccountLimit,
@@ -518,6 +554,7 @@ impl<E: Env> Mapper<E> {
             closing: false,
             stop_processes: VecDeque::new(),
             goals: goals::Goals::default(),
+            voice: voice::Voice::default(),
             retries: Default::default(),
             account_limit: AccountLimit::default(),
             limited_item: None,
@@ -556,6 +593,7 @@ impl<E: Env> Mapper<E> {
             ("deferred_terminals", self.deferred_terminals.len()),
             ("stop_processes", self.stop_processes.len()),
             ("goals", self.goals.sizes().iter().sum()),
+            ("voice", self.voice.sizes()),
         ]
     }
 
@@ -565,39 +603,9 @@ impl<E: Env> Mapper<E> {
     /// the turn from this input.
     pub fn begin_turn(&mut self, native_thread_id: &str, input: &TurnInput) {
         self.limited_item = None;
-        let thread = to_json(&input.provider_thread);
-        self.remember_root_thread(native_thread_id, thread.clone(), false);
-        self.pending_turns.insert(
-            native_thread_id.to_owned(),
-            PendingTurn {
-                has_prompt: false,
-                thread_id: input.thread_id.as_str().to_owned(),
-                run_id: input.run_id.as_str().to_owned(),
-                run_ordinal: input.run_ordinal,
-                turn_ordinal: input.provider_turn_ordinal,
-                attempt_id: input.attempt_id.as_str().to_owned(),
-                app_thread: to_json(&input.app_thread),
-                model_selection: to_json(&input.model_selection),
-                context_window: input.context_window,
-                root_node_id: input.root_node_id.as_str().to_owned(),
-                provider_thread_id: thread["id"].as_str().unwrap_or_default().to_owned(),
-                provider_session_id: thread["providerSessionId"].clone(),
-                runtime_mode: to_json(&input.runtime_policy.runtime_mode)
-                    .as_str()
-                    .unwrap_or("full-access")
-                    .to_owned(),
-                has_policy_override: input
-                    .runtime_policy
-                    .approval_policy
-                    .as_ref()
-                    .is_some_and(|v| !v.is_null())
-                    || input
-                        .runtime_policy
-                        .sandbox_policy
-                        .as_ref()
-                        .is_some_and(|v| !v.is_null()),
-            },
-        );
+        self.remember_root_thread(native_thread_id, to_json(&input.provider_thread), false);
+        self.pending_turns
+            .insert(native_thread_id.to_owned(), PendingTurn::of(input));
     }
 
     pub(crate) fn mark_prompt_sent(&mut self, native: &str) {
@@ -744,6 +752,16 @@ impl<E: Env> Mapper<E> {
             turn["id"].as_str(),
             self.pending_turns.remove(native_thread_id),
         ) {
+            // Codex put the text into the voice turn that started just before it, so this run
+            // is that turn's.
+            if self
+                .voice
+                .parked()
+                .is_some_and(|(_, parked)| parked == native_turn)
+            {
+                self.unpark(pending, &mut out);
+                return out;
+            }
             let started_at = codex_time(&mut self.env, &turn["startedAt"]);
             self.register(native_thread_id, native_turn, pending, started_at, &mut out);
         }
@@ -763,7 +781,8 @@ impl<E: Env> Mapper<E> {
         }
         self.end_allowances_on_mode_change(native_thread_id, &p.runtime_mode);
         self.begin_usage(native_thread_id, native_turn_id);
-        let turn = self.turn_from(native_thread_id, native_turn_id, p, started_at);
+        let mut turn = self.turn_from(native_thread_id, native_turn_id, p, started_at);
+        turn.voice |= self.voice_named(native_turn_id);
         push_event(
             out,
             json!({
@@ -823,6 +842,7 @@ impl<E: Env> Mapper<E> {
             recovered_retries: 0,
             continues: Vec::new(),
             hook_stop_reason: None,
+            voice: p.voice,
         }
     }
 
@@ -874,9 +894,10 @@ impl<E: Env> Mapper<E> {
         Some(turn.provider_turn_id.clone())
     }
 
-    /// Whether a root turn on this native thread is running or starting.
+    /// Whether a root turn on this native thread is running or starting, or waits for its run.
     pub fn thread_busy(&self, native_thread_id: &str) -> bool {
         self.pending_turns.contains_key(native_thread_id)
+            || self.voice.parked_on(native_thread_id)
             || self
                 .turns
                 .values()
@@ -974,6 +995,7 @@ impl<E: Env> Mapper<E> {
             return self.on_exit(true, "The session closed.");
         }
         self.pending_turns.clear();
+        self.voice.forget();
         self.abandoned = None;
         self.settled.clear();
         let mut out = Vec::new();
@@ -1038,6 +1060,7 @@ impl<E: Env> Mapper<E> {
         self.turns
             .values()
             .map(|turn| (turn.native_thread_id.clone(), turn.native_turn_id.clone()))
+            .chain(self.voice.parked())
             .collect()
     }
 
@@ -1052,6 +1075,11 @@ impl<E: Env> Mapper<E> {
     pub fn on_exit(&mut self, expected: bool, detail: &str) -> Vec<Out> {
         let mut out = Vec::new();
         self.pending_turns.clear();
+        if expected {
+            self.voice.forget();
+        } else {
+            self.voice.process_ended();
+        }
         self.requests.clear();
         // A process that exited runs no turn; after a close the answer may still come (a
         // shared process), and [`Self::abandoned_start_answered`] stops it then.
@@ -1099,28 +1127,35 @@ impl<E: Env> Mapper<E> {
 
     pub fn handle(&mut self, inbound: Inbound) -> Vec<Out> {
         let mut out = Vec::new();
-        if self.abandoned_frame(&inbound, &mut out) {
-            return out;
+        self.take(inbound, &mut out);
+        self.publish_background(&mut out);
+        out
+    }
+
+    fn take(&mut self, inbound: Inbound, out: &mut Vec<Out>) {
+        if self.abandoned_frame(&inbound, out) {
+            return;
         }
+        let Some(inbound) = self.hold_frame(inbound, out) else {
+            return;
+        };
         match inbound {
             Inbound::Notification { method, params } => {
                 // Thread-level frames do not adopt: a resumed thread reports the previous
                 // turn's token usage before the new turn starts, and that turn id must not
                 // bind the new turn (see the `provider_thread_resume` recording).
                 if method != "turn/started" && !method.starts_with("thread/") {
-                    self.adopt_pending(&params, &mut out);
+                    self.adopt_pending(&params, out);
                 }
-                self.notification(&method, &params, &mut out)
+                self.notification(&method, &params, out)
             }
             Inbound::Request { id, method, params } => {
-                self.adopt_pending(&params, &mut out);
-                self.server_request(id, &method, &params, &mut out)
+                self.adopt_pending(&params, out);
+                self.server_request(id, &method, &params, out)
             }
             Inbound::Response { .. } => {}
             Inbound::Invalid(detail) => out.push(Out::Skipped(format!("invalid frame: {detail}"))),
         }
-        self.publish_background(&mut out);
-        out
     }
 
     /// The `turn/start` answer reaches the session on another task, so a frame for the new
@@ -1168,6 +1203,9 @@ impl<E: Env> Mapper<E> {
                     return;
                 }
                 let started_at = codex_time(&mut self.env, &p["turn"]["startedAt"]);
+                if self.voice_turn_started(thread, native_turn, &started_at, out) {
+                    return;
+                }
                 match self.pending_turns.remove(thread) {
                     Some(pending) => self.register(thread, native_turn, pending, started_at, out),
                     None => {
@@ -1252,7 +1290,11 @@ impl<E: Env> Mapper<E> {
                 self.goal_notification(method, p, out);
             }
             "thread/closed" => self.thread_closed(p, out),
+            "thread/realtime/item/completed" if p["item"]["type"] == "turnInputAccepted" => {
+                self.voice_accepted(p);
+            }
             "thread/realtime/item/completed" => self.speech(p, out),
+            "thread/realtime/itemAdded" => self.voice_requested(p),
             "thread/started"
             | "thread/status/changed"
             | "account/updated"
@@ -2026,7 +2068,7 @@ impl<E: Env> Mapper<E> {
                 &mut turn_item,
                 json!({
                     "type": "system_notice", "title": format!("MCP server {name} failed to start"),
-                    "message": message,
+                    "message": if turn.voice { "Codex could not start it.".to_owned() } else { message },
                 }),
             );
             if sign_in {
@@ -2461,6 +2503,9 @@ impl<E: Env> Mapper<E> {
             {
                 failure["resetAt"] = json!(reset);
             }
+            if turn.voice {
+                voice::safe_failure(failure);
+            }
             let key = format!("terminal-failure:{}", turn.provider_turn_id);
             let (ordinal, _) = turn.position(&key, completed_at.clone());
             let mut item = item_json(
@@ -2488,6 +2533,10 @@ impl<E: Env> Mapper<E> {
             } else {
                 push_event(out, json!({"type":"turn_item.updated","turnItem":item}));
             }
+        }
+        // The reset time above is read from the text first.
+        if let Some(failure) = failure.as_mut().filter(|_| turn.voice) {
+            voice::safe_failure(failure);
         }
         if let Some(retry) = self.retries.remove(native) {
             retry.end(terminal_status, &completed_at, failure.as_ref(), out);
@@ -2637,6 +2686,7 @@ impl<E: Env> Mapper<E> {
                     detail: Some(background_command_detail(item)),
                     notification: Some(notice),
                     delivery: Some("message_text".into()),
+                    voice_turn: None,
                 },
             )));
         }

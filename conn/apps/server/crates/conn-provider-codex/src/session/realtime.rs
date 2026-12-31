@@ -141,7 +141,11 @@ fn initial_items(history: &[CallMessage]) -> Vec<Value> {
 /// The calls on one app-server, by native thread. A thread with no call that owes nothing has
 /// no entry.
 #[derive(Default)]
-pub(crate) struct Lines(HashMap<String, Line>);
+pub(crate) struct Lines {
+    lines: HashMap<String, Line>,
+    /// An offer went to the process, so what it writes from then on may quote a call.
+    offered: bool,
+}
 
 #[derive(Default)]
 struct Line {
@@ -203,12 +207,14 @@ enum Stop {
 
 impl Lines {
     pub(crate) fn busy(&self, native: &str) -> bool {
-        self.0.get(native).is_some_and(|line| line.call.is_some())
+        self.lines
+            .get(native)
+            .is_some_and(|line| line.call.is_some())
     }
 
     /// Takes the thread for `call`. `false` when another call holds it.
     fn hold(&mut self, native: &str, call: Call) -> bool {
-        let line = self.0.entry(native.to_owned()).or_default();
+        let line = self.lines.entry(native.to_owned()).or_default();
         if line.call.is_some() {
             return false;
         }
@@ -217,18 +223,18 @@ impl Lines {
     }
 
     fn line(&mut self, id: u64) -> Option<(&String, &mut Line)> {
-        self.0
+        self.lines
             .iter_mut()
             .find(|(_, line)| line.call.as_ref().is_some_and(|call| call.id == id))
     }
 
     fn holds(&self, id: u64) -> bool {
-        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        let mut calls = self.lines.values().filter_map(|line| line.call.as_ref());
         calls.any(|call| call.id == id)
     }
 
     fn of_session(&self, session: &str) -> Option<u64> {
-        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        let mut calls = self.lines.values().filter_map(|line| line.call.as_ref());
         calls.find(|call| call.session == session).map(|c| c.id)
     }
 
@@ -242,25 +248,27 @@ impl Lines {
     }
 
     fn tidy(&mut self) {
-        self.0
+        self.lines
             .retain(|_, line| line.call.is_some() || line.owes.is_some() || line.writing);
     }
 
     /// Whether the thread owes the `closed` of an earlier call.
     fn owes(&self, native: &str) -> bool {
-        self.0
+        self.lines
             .get(native)
             .is_some_and(|line| line.owes.is_some() || line.writing)
     }
 
     /// Until when to wait for the `closed` of an earlier call; `None` when nothing is owed.
     fn owed_until(&self, native: &str) -> Option<Instant> {
-        self.0.get(native)?.owes.map(|owed| owed.by)
+        self.lines.get(native)?.owes.map(|owed| owed.by)
     }
 
     /// Whether the thread owes the `closed` of the call `id`.
     fn owes_call(&self, native: &str, id: u64) -> bool {
-        self.0.get(native).is_some_and(|line| line.owes_call(id))
+        self.lines
+            .get(native)
+            .is_some_and(|line| line.owes_call(id))
     }
 
     /// The call `id` sends its offer to the process `generation` now. `false`: it was given up.
@@ -272,11 +280,12 @@ impl Lines {
         if let Some(call) = &mut line.call {
             call.offered = Some(generation);
         }
+        self.offered = true;
         true
     }
 
     fn written(&mut self, native: &str) {
-        if let Some(line) = self.0.get_mut(native) {
+        if let Some(line) = self.lines.get_mut(native) {
             line.writing = false;
         }
         self.tidy();
@@ -284,7 +293,7 @@ impl Lines {
 
     /// The offer of the call `id` did not go out, so Codex hears no stop of it either.
     fn withdraw(&mut self, native: &str, id: u64) {
-        let Some(line) = self.0.get_mut(native) else {
+        let Some(line) = self.lines.get_mut(native) else {
             return;
         };
         line.writing = false;
@@ -324,7 +333,7 @@ impl Lines {
 
     /// The stop of call `id` got its `closed`, or Codex holds nothing that it could end.
     fn settle(&mut self, native: &str, id: u64) {
-        let Some(line) = self.0.get_mut(native) else {
+        let Some(line) = self.lines.get_mut(native) else {
             return;
         };
         if line.owes_call(id) {
@@ -337,7 +346,7 @@ impl Lines {
     /// stop ends it. Nothing of what the others carry is read, kept or logged.
     fn on_notification(&mut self, method: &str, params: &Value) -> Option<u64> {
         let native = params["threadId"].as_str()?;
-        let line = self.0.get_mut(native)?;
+        let line = self.lines.get_mut(native)?;
         if let Some(owed) = line.owes {
             if method == CLOSED && params["reason"] == "requested" {
                 self.settle(native, owed.call);
@@ -369,21 +378,23 @@ impl Lines {
 
     /// Codex unloaded the thread, after every frame it had for it.
     pub(crate) fn thread_closed(&mut self, native: &str) {
-        if let Some(line) = self.0.get_mut(native) {
+        if let Some(line) = self.lines.get_mut(native) {
             line.owes = None;
             line.lose();
         }
         self.tidy();
     }
 
-    /// The process is gone with its calls. One that has not sent its offer goes on.
-    pub(crate) fn process_ended(&mut self) {
-        for line in self.0.values_mut() {
+    /// The process is gone with its calls. One that has not sent its offer goes on. Returns
+    /// whether the process ever had an offer: then nothing it wrote may be shown.
+    pub(crate) fn process_ended(&mut self) -> bool {
+        for line in self.lines.values_mut() {
             line.owes = None;
             line.writing = false;
             line.lose();
         }
         self.tidy();
+        std::mem::take(&mut self.offered)
     }
 }
 
@@ -457,6 +468,8 @@ pub(super) async fn start(
             let row = conn_contract::to_json(&input.provider_thread);
             state.mapper.remember_root_thread(&native, row, false);
         }
+        // Codex may start turns there from now on.
+        state.mapper.begin_call(&native);
     }
     let (answer_tx, mut answer) = oneshot::channel();
     let (ended_tx, ended) = oneshot::channel();
@@ -693,7 +706,7 @@ async fn write_stop(server: Arc<AppServer>, native: String, generation: u64, id:
     loop {
         let owed = |lines: &Lines| lines.owes_call(&native, id);
         until(&server, |lines| {
-            !owed(lines) || !lines.0.get(&native).is_some_and(|line| line.writing)
+            !owed(lines) || !lines.lines.get(&native).is_some_and(|line| line.writing)
         })
         .await;
         if !server.read_realtime(owed) {

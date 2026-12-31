@@ -540,6 +540,13 @@ pub trait Session: Send + Sync {
         Box::pin(async {})
     }
 
+    /// No run takes the voice turn `native_turn` ([`ContinuationRequest::voice_turn`]): the
+    /// provider stops it and drops what it held for it. A turn that has its run, or that is
+    /// unknown, stays as it is.
+    fn refuse_voice_turn(&self, _native_turn: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
     /// through the official binary, and answers the vendor's feedback id. Only Codex has it in
     /// Upstream; `Unsupported` means "does not support feedback uploads".
@@ -677,6 +684,11 @@ pub struct ContinuationRequest {
     /// server (`creationSource: "server"`), else by the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    /// The native turn the provider already runs for something said in a voice call. The engine
+    /// gives it a run at once, also during the call, and [`Session::start_turn`] takes that turn
+    /// ([`TurnMessage::voice_turn`]) without a request to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_turn: Option<String>,
 }
 
 /// Evidence from a registered native command's structured completion.
@@ -986,6 +998,13 @@ impl TurnMessage {
     pub fn is_provider_continuation(&self) -> bool {
         self.created_by == OrchestrationV2Actor::Agent
             && self.creation_source == OrchestrationV2CreationSource::Provider
+    }
+
+    /// The running native turn this message's run takes ([`ContinuationRequest::voice_turn`]).
+    pub fn voice_turn(&self) -> Option<&str> {
+        self.is_provider_continuation()
+            .then(|| realtime::message_turn(self.message_id.as_str()))
+            .flatten()
     }
 }
 

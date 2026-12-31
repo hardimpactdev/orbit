@@ -18,10 +18,8 @@ use tokio::sync::mpsc;
 use super::Deps;
 use crate::table::{Failure, MethodTable};
 
-/// Registers nothing while voice calls are off, so a client gets the answer of a server that
-/// never had them: "not supported".
 pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
-    let Some(engine) = deps.engine.clone().filter(|_| deps.voice_calls) else {
+    let Some(engine) = deps.engine.clone() else {
         return;
     };
     let calls = engine.clone();

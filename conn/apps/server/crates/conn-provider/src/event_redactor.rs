@@ -289,6 +289,7 @@ mod tests {
                 detail: Some(format!("ended:\n{text}")),
                 notification: Some(json!({ "summary": [text], text: 1 })),
                 delivery: None,
+                voice_turn: None,
             })
         };
         for secret in [BEARER, KEY, &device_credential(BEARER), &KEY[..18]] {

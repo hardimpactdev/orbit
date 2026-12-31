@@ -49,6 +49,7 @@ pub(super) struct Scope {
     model_selection: Value,
     runtime_mode: String,
     has_policy_override: bool,
+    voice: bool,
     subagent: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl Turn {
             model_selection: self.model_selection.clone(),
             runtime_mode: self.runtime_mode.clone(),
             has_policy_override: self.has_policy_override,
+            voice: self.voice,
             subagent: self.subagent.clone(),
         }
     }
@@ -1038,6 +1040,7 @@ impl<E: Env> Mapper<E> {
             recovered_retries: 0,
             continues: Vec::new(),
             hook_stop_reason: None,
+            voice: parent.voice,
         };
         let task_ref = sub.task["nativeTaskRef"].clone();
         let mut provider_thread = sub.provider_thread.clone();
@@ -1265,6 +1268,7 @@ impl<E: Env> Mapper<E> {
                 detail: Some(detail),
                 notification: notice,
                 delivery: Some("message_text".into()),
+                voice_turn: None,
             },
         )));
     }

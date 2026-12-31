@@ -27,8 +27,8 @@ pub(crate) use pull_requests::{
     pull_request_watch_checks_reopen, pull_request_watch_sync, thread_pull_request_link,
 };
 pub(crate) use queue::{
-    Held, cancel_buffered_notifications, hold_queue, hold_queued, referenced_attachment_ids,
-    release_unattended_holds,
+    Held, cancel_buffered_notifications, hold_queue, hold_queued, is_voice_request,
+    referenced_attachment_ids, release_unattended_holds, voice_turn, voice_turn_waits,
 };
 pub(crate) use request::can_steer_delegated_wake;
 pub(crate) use run::{
@@ -206,6 +206,17 @@ pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 /// message or an answer queues, and only what cannot wait in the queue is refused.
 pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
     let thread_id = command["threadId"].as_str().unwrap_or_default();
+    // A turn the call started may outlive it. Until its run shows it, the queue waits as it is.
+    if matches!(
+        command["type"].as_str(),
+        Some("queued-run.start" | "queue.resume")
+    ) && !tx.voice_call_withholds(thread_id)
+        && queue::voice_turn_waits(tx, thread_id)?
+    {
+        return Err(CommandError::InVoiceCall(
+            "A spoken request is about to run on this thread. Try again after it ends.".into(),
+        ));
+    }
     let refused = match command["type"].as_str() {
         Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => {
             tx.voice_call_withholds(thread_id)
