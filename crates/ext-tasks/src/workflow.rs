@@ -1562,14 +1562,18 @@ async fn first_turn(task: i64) -> HostResult<Workflow> {
 pub(crate) async fn queue_first_turn(task: i64, note: Option<&str>) -> HostResult<()> {
     if store::workflow(task).await?.is_none() {
         let mut workflow = first_turn(task).await?;
-        if let Some(note) = note
-            && let Step::Agent(active) = &mut workflow.step
-            && let Turn::Pending {
-                prompt: Some(prompt),
-                ..
-            } = &mut active.turn
-        {
-            let _ = write!(prompt, "\n\n{note}");
+        if let Some(note) = note {
+            if let Step::Agent(active) = &mut workflow.step
+                && let Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } = &mut active.turn
+            {
+                let _ = write!(prompt, "\n\n{note}");
+            }
+            if let Some(instruction) = &mut workflow.instruction {
+                let _ = write!(instruction, "\n\n{note}");
+            }
         }
         store::save(task, &workflow).await?;
     }
@@ -1796,6 +1800,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         guidance.map(str::to_owned).as_slice(),
                     );
                     remind(task, active, &request, &workflow.review.history.inventory()).await?;
+                    workflow.instruction = None;
                     store::state(active.id, AgentState::Working).await?;
                     store::save(task, &workflow).await?;
                     return Ok(true);
@@ -1856,6 +1861,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                 // spent correction stays spent.
                 active.handoffs.clear();
                 active.queue_prompt(prompt(&group, &instruction, &facts));
+                workflow.instruction = group.mode.is_manual().then_some(instruction);
                 store::state(active.id, AgentState::Working).await?;
                 if let Some(draft) = &mut workflow.review.draft {
                     // The new review joins CI that is read and verified again for this head.
@@ -3657,6 +3663,7 @@ async fn advance(
                 ),
             );
             remind(task, active, &request, &workflow.review.history.inventory()).await?;
+            workflow.instruction = None;
         }
         Transition::Correct(correction) => {
             remind(
@@ -3666,6 +3673,7 @@ async fn advance(
                 &workflow.review.history.inventory(),
             )
             .await?;
+            workflow.instruction = None;
         }
         Transition::UnsavedWork(message) => {
             crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
@@ -4319,6 +4327,13 @@ impl Workflow {
                 Role::Implementer,
                 &self.review.guidance,
             );
+            if let Some(instruction) = &mut self.instruction {
+                *instruction = with_guidance(
+                    std::mem::take(instruction),
+                    Role::Implementer,
+                    &self.review.guidance,
+                );
+            }
         }
     }
 

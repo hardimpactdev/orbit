@@ -664,6 +664,11 @@ fn checked_parts(items: Option<&[TaskObjective]>) -> Vec<(&str, Option<&str>, Op
 
 /// Record the edit in its transaction, even before the first turn has been queued.
 pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
+    let brief_changed = before.brief != now.brief;
+    let objectives_changed = before.objectives != now.objectives;
+    if !brief_changed && !objectives_changed {
+        return Ok(());
+    }
     let mut workflow = store::workflow(now.id).await?;
     let subject = Subject {
         gate: workflow
@@ -672,10 +677,10 @@ pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
             .map(|gate| gate.kind),
         ..Subject::default()
     };
-    if before.brief != now.brief {
+    if brief_changed {
         interventions::record(now.id, Kind::BriefEdit, subject).await?;
     }
-    if before.objectives != now.objectives {
+    if objectives_changed {
         interventions::record(now.id, Kind::ObjectiveEdit, subject).await?;
     }
     let Some(workflow) = &mut workflow else {
@@ -688,9 +693,10 @@ pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
     } else if !matches!(
         &workflow.step,
         Step::Agent(active) if active.candidate.is_none()
+            && !active.correcting
             && matches!(active.turn, Turn::Pending { prompt: Some(_), .. })
     ) {
-        // Sent turns keep their text. The caller supplies its own prompt for an interactive follow-up.
+        // Sent turns keep their text. Handoff corrections stay handoff-only, and callers supply interactive follow-ups.
         return Ok(());
     }
     Box::pin(render(now, workflow)).await?;
@@ -703,7 +709,9 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         return Ok(());
     };
     let candidate = match &workflow.step {
-        Step::Agent(active) if matches!(active.turn, Turn::Pending { .. }) => {
+        Step::Agent(active)
+            if !active.correcting && matches!(active.turn, Turn::Pending { .. }) =>
+        {
             active.candidate.clone()
         }
         _ => return Ok(()),

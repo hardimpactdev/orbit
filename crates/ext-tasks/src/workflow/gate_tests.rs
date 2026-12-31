@@ -469,6 +469,117 @@ async fn a_brief_edit_keeps_a_private_follow_up_prompt_absent(_app: Application)
 }
 
 #[laravel::test(app = app)]
+async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    reviewed(&fake, task, 1, &changes_on(&sha(1), "Fix the cart.")).await;
+    park::asked(&host, task).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    assert_eq!(fake.power(), "asleep");
+
+    // Stepping into repair on a parked task adds caller guidance while the task instance wakes.
+    let guidance = "Use the cached total instead of recomputing.";
+    step(
+        &fake,
+        task,
+        json!({"action": "implement", "guidance": guidance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gate_of(task).await, Value::Null);
+    change_brief(task, "Brief updated during wake").await;
+
+    woken(&fake).await;
+    dispatch_with_host(&host, task).await.unwrap();
+    let sent = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        sent.contains("Brief updated during wake") && !sent.contains("Fix checkout"),
+        "{sent}"
+    );
+    assert!(sent.contains(guidance), "{sent}");
+}
+
+#[laravel::test(app = app)]
+async fn a_brief_edit_preserves_handoff_corrections_retries_and_unchanged_prompts(
+    _app: Application,
+) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    dispatch_with_host(&host, task).await.unwrap();
+
+    // A retry continuation queued by prepare_start keeps its retry instruction when the brief changes.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { terminal, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent turn");
+    };
+    *terminal = true;
+    store::save(task, &workflow).await.unwrap();
+    crate::flag_attention(
+        task,
+        AttentionReason::UnsavedWork,
+        Some("Uncommitted work."),
+    )
+    .await
+    .unwrap();
+    assert!(prepare_start(task).await.unwrap());
+    change_brief(task, "Updated before retry dispatch").await;
+    let after_retry = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(retried),
+            ..
+        },
+        ..
+    }) = after_retry.step
+    else {
+        panic!("expected a pending retry prompt");
+    };
+    assert!(
+        retried.contains("Retry the previous turn, whose work Orbit could not take over"),
+        "{retried}"
+    );
+    assert!(
+        retried.contains("Updated before retry dispatch"),
+        "{retried}"
+    );
+
+    // Submitting unchanged brief content skips prompt rebuilding and records no new intervention.
+    let before_noop = raw_state(task).await;
+    let before_history = interventions::view(task).await.unwrap();
+    change_brief(task, "Updated before retry dispatch").await;
+    assert_eq!(raw_state(task).await, before_noop);
+    assert_eq!(interventions::view(task).await.unwrap(), before_history);
+
+    // A pending handoff correction keeps its handoff-only prompt even if an earlier instruction lingered.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let correction_prompt = "Your turn ended with work that is not committed. Commit only known paths and write the delivery receipt.";
+    if let Step::Agent(active) = &mut workflow.step {
+        active.correcting = true;
+        active.queue_prompt(correction_prompt.to_owned());
+    }
+    workflow.instruction = Some("Implement the requested work.".to_owned());
+    store::save(task, &workflow).await.unwrap();
+    change_brief(task, "Updated while correcting handoff").await;
+    let after_correction = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(kept), ..
+        },
+        ..
+    }) = after_correction.step
+    else {
+        panic!("expected a pending correction prompt");
+    };
+    assert_eq!(kept, correction_prompt);
+}
+
+#[laravel::test(app = app)]
 async fn implementer_retries_lock_only_objectives(_app: Application) {
     use crate::retries::{self, RetryKind};
     let task = manual().await;
