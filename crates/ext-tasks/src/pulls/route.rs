@@ -68,11 +68,13 @@ pub(super) struct Target<'a> {
     pub number: u64,
     pub head: &'a Commit,
     pub repository: &'a Repository,
+    pub eviction: bool,
 }
 
 impl<'a> Target<'a> {
     fn of(red: &RedCi<'a>) -> Self {
         Self {
+            eviction: !matches!(red.checked, super::red_ci::Checked::Head),
             task: red.task,
             number: red.number,
             head: red.head,
@@ -152,6 +154,10 @@ impl<'a> Target<'a> {
     /// person or is given to the task. When GitHub refuses, or shows another head than the published one, nothing is
     /// recorded and a later read tries again. A managed draft is in no queue.
     async fn leave_queue(&self) -> HostResult<()> {
+        // GitHub already removed this entry. Any queued entry now belongs to a later cycle.
+        if self.eviction {
+            return Ok(());
+        }
         let pull = self.repository.pull(self.number).await?;
         if pull.state != "open" || pull.merged || pull.head.sha != self.head.as_str() {
             return Err(Refusal::conflict(
@@ -222,6 +228,7 @@ pub(crate) async fn leave_queue(host: &dyn Host, task: i64) -> HostResult<()> {
     };
     let repository = connected_repository(host, target.project).await?;
     Target {
+        eviction: false,
         task,
         number: published.number,
         head: &published.commit,
@@ -286,7 +293,7 @@ pub(super) async fn withdraw_question(task: i64) -> HostResult<bool> {
 /// left to [`route`]. Returns whether attention or retry state changed.
 pub(super) async fn refresh(
     host: &dyn Host,
-    target: Target<'_>,
+    mut target: Target<'_>,
     base_branch: &str,
     evicted_group: Option<&Commit>,
     trigger: RefreshTrigger,
@@ -311,6 +318,20 @@ pub(super) async fn refresh(
     }
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
+    if using_evicted_group {
+        if !super::reactive::current_eviction(
+            host,
+            target.repository,
+            target.number,
+            target.head,
+            evicted_group,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+        target.eviction = true;
+    }
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
     let held = retry::held(target.pull()).await?;
@@ -658,7 +679,10 @@ pub(super) async fn elsewhere(
         return ask("Orbit could not verify a single workflow run for the outage. Check the failed jobs on GitHub.").await;
     };
     // GitHub refuses to run jobs of a run that still works. Its end is read again.
-    if !attempt.completed || !still_published(red).await? {
+    if !attempt.completed
+        || !still_published(red).await?
+        || (target.eviction && !published(&**host, &**reviews, red).await?)
+    {
         return Ok(());
     }
     // Only attributed jobs are ever asked for. The summaries run again because they need those.
@@ -701,11 +725,13 @@ pub(super) async fn elsewhere(
     let worker = Arc::clone(host);
     let (task, number) = (red.task, red.number);
     let (head, repository) = (red.head.clone(), red.repository.clone());
+    let evicted_group = target.eviction.then(|| red.ci.head.clone());
     host.start_internal_operation(
         RETRY,
         lock,
         Box::pin(async move {
             let target = Target {
+                eviction: evicted_group.is_some(),
                 task,
                 number,
                 head: &head,
@@ -714,6 +740,13 @@ pub(super) async fn elsewhere(
             let outcome = worker
                 .github_rerun_failed_jobs(repository.project, repository_id, request)
                 .await;
+            // The rerun request can outlive its queue cycle too. Its answer must
+            // never reopen attention or leave a pending retry on the new entry.
+            if let Some(group) = &evicted_group
+                && !super::reactive::current_eviction(&*worker, &repository, number, &head, Some(group)).await?
+            {
+                return retry::settle(target.pull(), head.as_str(), State::Cleared).await;
+            }
             let headline = match outcome {
                 Ok(RerunOutcome::Accepted) => {
                     return retry::settle(target.pull(), head.as_str(), State::Pending).await;

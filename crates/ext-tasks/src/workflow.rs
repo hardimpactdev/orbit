@@ -2387,7 +2387,12 @@ pub(crate) async fn start_merge_round(
         if !wake::ready_instance(&**host, task, instance).await? {
             return Ok(Ok(None));
         }
-        if let Err(error) = host.prepare_task_merge(instance, round.clone()).await {
+        let prepared = async {
+            carry::sync_checkout(&**host, task).await?;
+            host.prepare_task_merge(instance, round.clone()).await
+        }
+        .await;
+        if let Err(error) = prepared {
             let message = format!(
                 "{} Use task:resolve-conflicts to resume the conflict round.",
                 error.message
@@ -2861,6 +2866,16 @@ fn dispatch_inner<'a>(
                 return Ok(Ok(first_accepted));
             }
             let agent = store::agent(agent_id).await?;
+            if agent.role() == Role::Implementer
+                && let Err(error) = carry::sync_checkout(host, task).await
+            {
+                tasks::transaction(async {
+                    fail_dispatch(task, agent_id, &error.message, &error).await?;
+                    changed(task).await
+                })
+                .await?;
+                return Ok(Err(error));
+            }
             let project = work.project_id;
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)

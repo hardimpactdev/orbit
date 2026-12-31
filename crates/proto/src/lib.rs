@@ -683,6 +683,8 @@ pub mod action {
     pub const INSTANCE_EXEC: &str = "instance.exec";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
+    /// Fast-forward a clean task branch to a proven published head.
+    pub const INSTANCE_TASK_SYNC: &str = "instance.task_sync";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
@@ -1032,6 +1034,7 @@ pub mod action {
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,
+        INSTANCE_TASK_SYNC,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,

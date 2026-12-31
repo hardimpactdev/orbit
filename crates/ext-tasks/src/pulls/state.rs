@@ -10,7 +10,7 @@ use orbit_proto::instance_check::Commit;
 pub(super) const MANUAL: &str = "MANUAL";
 /// A refused squash merge uses the same head-scoped hold as a manual dequeue.
 pub(super) const DIRECT_MERGE_REFUSED: &str = "DIRECT_MERGE_REFUSED";
-/// A permanently refused merge-queue enqueue holds that head until a new commit or reopen.
+/// A permanently refused merge-queue enqueue holds that head until a new commit, reopening or live queue re-entry.
 pub(super) const ENQUEUE_REFUSED: &str = "ENQUEUE_REFUSED";
 
 /// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
@@ -117,7 +117,7 @@ impl PullState {
                 "tasks.pr_merge.failed_check",
                 format!(
                     "GitHub removed head {} from the merge queue ({}). Queuing it again would repeat that: push a new \
-                     commit.",
+                     commit or queue it yourself.",
                     head.as_str(),
                     self.reason.as_deref().unwrap_or("CI_FAILURE"),
                 ),

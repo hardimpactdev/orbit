@@ -37,6 +37,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_TASK_EXPORT
             | action::INSTANCE_TASK_VERIFY
             | action::INSTANCE_TASK_MERGE_BASE
+            | action::INSTANCE_TASK_SYNC
             | action::INSTANCE_DEPLOY
             | action::INSTANCE_SPLIT_WORKER_PREPARE
             | action::INSTANCE_SPLIT_WEB_DEPLOY

@@ -18,6 +18,9 @@ pub fn is_orbit(repository: &str) -> bool {
     repository.eq_ignore_ascii_case(ORBIT_REPOSITORY)
 }
 
+/// Bump when the Hub can prove updates previously refused. Version 2 omits unchanged patch context.
+pub const BASE_UPDATE_PROOF_VERSION: i64 = 2;
+
 /// A pull request head that moved since its approval, for the Hub to prove from Git objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUpdate {
@@ -297,7 +300,7 @@ pub enum MergeEvent {
         /// Its new tip.
         head: Commit,
     },
-    /// A pull request became ready or changed its head.
+    /// A pull request became ready, changed its head or entered the queue.
     PullRequest {
         /// Number in the Project's repository.
         number: u64,

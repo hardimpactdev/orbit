@@ -252,6 +252,16 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         refusal.as_deref(),
     )
     .await?;
+    // A base CI read can outlive the eviction too. Only the current queue cycle may hold this task.
+    let eviction_lock = if head {
+        None
+    } else {
+        let lock = host.lock(TASKS, &red.task.to_string()).await?;
+        if !published(&*host, &*reviews, &red).await? {
+            return Ok(Red::Not);
+        }
+        Some(lock)
+    };
     let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
     problem::settle(
         red.task,
@@ -267,6 +277,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
     }
+    drop(eviction_lock);
     // No reviewer read the hosted results of a carried head, so a failure counts only beside verified Actions jobs of that
     // head. Another provider can report first: that starts no repair or rerun, spends no round and asks nobody.
     let hosted = head
@@ -422,6 +433,17 @@ pub(super) async fn published(
     red: &RedCi<'_>,
 ) -> HostResult<bool> {
     let project = red.repository.project;
+    let group = match red.checked {
+        Checked::Head => None,
+        Checked::Group(group) => Some(Some(group)),
+        Checked::Evicted(_) => Some(None),
+    };
+    if let Some(group) = group
+        && !super::reactive::current_eviction(host, red.repository, red.number, red.head, group)
+            .await?
+    {
+        return Ok(false);
+    }
     let branch = reviews.branch(host, red.task).await?;
     let publication = reviews
         .merge_target(red.task)
@@ -898,7 +920,21 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
         if !reviews.admits_feedback(task, &feedback).await? {
             return Ok(false);
         }
-        withdraw(&repository, &pull, &publication.commit).await?;
+        if let Some(eviction) = &feedback.eviction {
+            if !super::reactive::current_eviction(
+                &*host,
+                &repository,
+                number,
+                &publication.commit,
+                eviction.group.as_ref(),
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        } else {
+            withdraw(&repository, &pull, &publication.commit).await?;
+        }
     }
     let admission = reviews.record_feedback(task, feedback).await?;
     // A red CI round already recorded for this head is not sent again.

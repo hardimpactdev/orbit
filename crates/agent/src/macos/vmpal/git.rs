@@ -1,8 +1,8 @@
-//! `instance.task_verify` and `instance.task_merge_base` for a task clone.
+//! Verify a task clone, fast-forward a proven push and fetch a pinned merge base.
 //!
 //! Git that needs a credential runs on the host. `instance.task_merge_base` fetches the pinned default-branch commit into
 //! a host mirror with the Hub's short-lived read `source_token`, bundles what the clone lacks, copies that bundle into
-//! the guest with `vmpal cp` and unpacks it there, so the token never reaches the guest. Both orders keep the Linux
+//! the guest with `vmpal cp` and unpacks it there, so the token never reaches the guest. These orders keep the Linux
 //! executor's error codes (`executor/instance/publish.rs`).
 //!
 //! `instance.create`'s first checkout ([`prepare_host_bundle`]) takes the same path: the base branch is fetched into the host
@@ -264,6 +264,63 @@ fn unavailable(detail: impl std::fmt::Display) -> ActionError {
         "tasks.merge_base_unavailable",
         "Could not bring the pinned default-branch commit into the task checkout.",
     )
+}
+
+/// Bundle only the pinned task branch on the host. The guest checks it again before merging.
+pub(crate) fn sync_head(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    owner: Option<u32>,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    use orbit_agent::task_sync;
+    let order = task_sync::order(params)?;
+    let checkout = &order.checkout;
+    let id = checkout.instance_id;
+    let failed = |_| task_sync::unavailable();
+    let head = origin
+        .fetch(
+            id,
+            &order.repository_url,
+            &checkout.branch,
+            Some(&order.source_token),
+        )
+        .map_err(failed)?;
+    if head.as_deref() != Some(order.published.as_str()) {
+        return Err(task_sync::drift());
+    }
+    let scratch = Scratch::new(owner).map_err(failed)?;
+    let file = GuestFile::new("sync");
+    let bundle = scratch.file(file.name());
+    origin
+        .bundle(
+            id,
+            &checkout.branch,
+            order.starting_commit.as_str(),
+            &bundle,
+        )
+        .map_err(failed)?;
+    scratch.share(&bundle).map_err(failed)?;
+    let guest = GuestVm::new(host, id);
+    let answer = guest.put(&bundle, &file).and_then(|()| {
+        guest.bash(
+            task_sync::APPLY,
+            &[
+                file.name(),
+                &checkout.branch,
+                checkout.commit.as_str(),
+                order.published.as_str(),
+            ],
+            SCRIPT_TIMEOUT,
+        )
+    });
+    guest.discard(&file);
+    task_sync::result(i64::from(
+        answer
+            .map_err(failed)?
+            .code
+            .ok_or_else(task_sync::unavailable)?,
+    ))
 }
 
 /// `instance.task_merge_base`: the pinned default-branch commit becomes the guest's `refs/remotes/origin/<base_branch>`.
@@ -612,6 +669,148 @@ mod tests {
             bundles: RefCell::default(),
         };
         (guest, fake, seed, pinned)
+    }
+
+    fn sync_order(seed: &str, published: &str) -> Value {
+        let mut order = merge_order(seed, published, seed);
+        order["published"] = json!(published);
+        order
+    }
+
+    #[test]
+    fn push_sync_linux_command_accepts_only_the_pinned_bundle_and_a_clean_checkout() {
+        use orbit_agent::task_sync;
+        let (guest, origin, seed, published) = fixture();
+        origin.repository.git(&["checkout", "-q", "task"]);
+        origin.repository.git(&["merge", "--ff-only", &published]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("task.bundle");
+        origin.bundle(7, "task", &seed, &file).unwrap();
+        let apply = |pin: &str| {
+            let order = task_sync::order(&sync_order(&seed, pin)).unwrap();
+            let argv = task_sync::linux_argv(&order, file.to_str().unwrap());
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&guest.workspace)
+                .output()
+                .unwrap();
+            task_sync::result(i64::from(output.status.code().unwrap()))
+        };
+        assert_eq!(apply(&"a".repeat(40)).unwrap_err().code(), HEAD_DRIFT);
+        assert_eq!(guest.git(&["rev-parse", "HEAD"]), seed);
+        apply(&published).unwrap();
+        apply(&published).unwrap();
+        assert_eq!(guest.git(&["rev-parse", "HEAD"]), published);
+        std::fs::write(guest.workspace.join("local"), "work").unwrap();
+        assert_eq!(
+            apply(&published).unwrap_err().code(),
+            orbit_proto::instance_publish::CHECKOUT_DIRTY
+        );
+    }
+
+    #[test]
+    fn push_sync_fast_forwards_once_then_checks_a_merge_over_both_pins() {
+        let (guest, mut origin, seed, base) = fixture();
+        origin.repository.git(&["checkout", "-q", "task"]);
+        let published = origin.repository.commit_file("updated", "published");
+        origin.pinned.clone_from(&published);
+        let order = sync_order(&seed, &published);
+        for _ in 0..2 {
+            sync_head(&guest, &origin, None, &order).unwrap();
+            assert_eq!(guest.git(&["rev-parse", "HEAD"]), published);
+            assert_eq!(guest.git(&["status", "--porcelain"]), "");
+            assert_eq!(
+                std::fs::read_to_string(guest.workspace.join("updated")).unwrap(),
+                "published"
+            );
+        }
+        assert_eq!(
+            origin.seen_token.borrow().as_deref(),
+            Some("ghs_secrettoken123")
+        );
+        assert!(
+            guest
+                .runs
+                .borrow()
+                .iter()
+                .all(|run| !format!("{run:?}").contains("ghs_secrettoken123"))
+        );
+        origin.pinned.clone_from(&base);
+        merge_base(
+            &guest,
+            &origin,
+            None,
+            &merge_order(&published, &base, &seed),
+        )
+        .unwrap();
+        guest.git(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "resolve",
+            "refs/remotes/origin/main",
+        ]);
+        let candidate = guest.git(&["rev-parse", "HEAD"]);
+        let checked = super::super::check::run(&guest, &json!({
+            "instance_id": 7, "candidate_commit": candidate, "application": "/srv/workspace/app",
+            "branch": "task", "command": "true", "merge_round": {"head": published, "base": base, "base_branch": "main"}
+        })).unwrap();
+        assert_eq!(checked["exit_code"], 0, "{checked}");
+        origin.repository.git(&["checkout", "-q", "main"]);
+        guest.git(&[
+            "push",
+            origin.repository.workspace.to_str().unwrap(),
+            "task",
+        ]);
+        assert_eq!(origin.repository.git(&["rev-parse", "task"]), candidate);
+    }
+
+    #[test]
+    fn push_sync_preserves_dirty_wrong_branch_divergent_and_rewritten_work() {
+        use orbit_proto::instance_publish::CHECKOUT_DIRTY;
+        let (guest, mut origin, seed, published) = fixture();
+        origin.repository.git(&["checkout", "-q", "task"]);
+        origin.repository.git(&["merge", "--ff-only", &published]);
+        let order = sync_order(&seed, &published);
+        let refused = |expected| {
+            let before = guest.git(&["rev-parse", "HEAD"]);
+            let status = guest.git(&["status", "--porcelain"]);
+            assert_eq!(
+                sync_head(&guest, &origin, None, &order).unwrap_err().code(),
+                expected
+            );
+            assert_eq!(guest.git(&["rev-parse", "HEAD"]), before);
+            assert_eq!(guest.git(&["status", "--porcelain"]), status);
+        };
+        let path = guest.workspace.join("untracked");
+        std::fs::write(&path, "local").unwrap();
+        refused(CHECKOUT_DIRTY);
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(guest.workspace.join("app/version"), "local").unwrap();
+        refused(CHECKOUT_DIRTY);
+        guest.git(&["add", "app/version"]);
+        refused(CHECKOUT_DIRTY);
+        guest.git(&["commit", "-qm", "local"]);
+        let local = guest.git(&["rev-parse", "HEAD"]);
+        refused(HEAD_DRIFT);
+        guest.git(&["checkout", "-qb", "other", &seed]);
+        refused(HEAD_DRIFT);
+        guest.git(&["checkout", "-q", "task"]);
+        let mut rewritten = order.clone();
+        rewritten["commit"] = json!(local);
+        assert_eq!(
+            sync_head(&guest, &origin, None, &rewritten)
+                .unwrap_err()
+                .code(),
+            HEAD_DRIFT
+        );
+        origin.advanced = true;
+        assert_eq!(
+            sync_head(&guest, &origin, None, &order).unwrap_err().code(),
+            HEAD_DRIFT
+        );
+        assert_eq!(guest.git(&["rev-parse", "HEAD"]), local);
     }
 
     #[test]

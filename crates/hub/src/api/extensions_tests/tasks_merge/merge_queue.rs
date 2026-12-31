@@ -1337,6 +1337,39 @@ async fn permanent_enqueue_refusal_records_refusal_flags_needs_attention_and_sto
     .await;
 }
 
+#[tokio::test]
+async fn queue_reentry_clears_a_permanent_enqueue_refusal_and_its_attention() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.enqueue_error = Some(json!({"type":"FORBIDDEN", "message":"Denied"}));
+        }
+        let op = tick_operation(&app, task).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.enqueue_refused")
+        );
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.enqueue_refused"
+        );
+        github.lock().unwrap().queued.push(61);
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+        assert_eq!(enqueues(&github), [61]);
+    })
+    .await;
+}
+
 /// Standalone trusted-author pull requests record a permanent enqueue refusal hold instead of
 /// failing the post-error reread with `outside_author`, so repeated ticks issue only one enqueue.
 #[tokio::test]

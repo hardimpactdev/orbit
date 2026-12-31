@@ -194,6 +194,64 @@ impl<'c> Sender<'c> {
     }
 }
 
+pub(in crate::executor) fn sync_head(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    use orbit_agent::task_sync::{self, unavailable};
+    use orbit_incus::{Local, LocalCommand};
+    use std::time::{Duration, Instant};
+
+    let order = task_sync::order(params)?;
+    let checkout = &order.checkout;
+    let project = project_of(&ctx.roles, checkout.instance_id)?;
+    let name = container_name(checkout.instance_id);
+    let mirror = super::mirror(&ctx.roles, checkout.instance_id);
+    let head = super::fetch(
+        &mirror,
+        &order.repository_url,
+        &checkout.branch,
+        true,
+        Some(&order.source_token),
+    )
+    .map_err(|_| unavailable())?;
+    if head.as_deref() != Some(order.published.as_str()) {
+        return Err(task_sync::drift());
+    }
+    let dir = tempfile::tempdir().map_err(|_| unavailable())?;
+    let path = dir.path().join("task.bundle");
+    let path = path.to_str().ok_or_else(unavailable)?;
+    let reference = format!("refs/heads/{}", checkout.branch);
+    let bundle = BundleInput::new(&mirror, &reference, path)
+        .and_then(|input| input.excluding(vec![order.starting_commit.as_str().to_owned()]))
+        .map_err(|_| unavailable())?;
+    bundle_ensure(&NodeSystem::new(), &bundle).map_err(|_| unavailable())?;
+    cancellation::checkpoint()?;
+    let guest = format!("/tmp/orbit-sync-{}.bundle", uuid::Uuid::new_v4());
+    incus::push_node_file(
+        &project,
+        &name,
+        path,
+        &guest,
+        (AGENT_UID, AGENT_UID, "0600"),
+    )
+    .map_err(|_| unavailable())?;
+    let argv = task_sync::linux_argv(&order, &guest);
+    let command = LocalCommand {
+        argv: &argv,
+        uid: AGENT_UID,
+        gid: AGENT_UID,
+        cwd: WORKSPACE,
+        stdin: None,
+        max_output: 16384,
+    };
+    let answer = Local::default().exec(
+        &project,
+        &name,
+        &command,
+        Instant::now() + Duration::from_secs(60),
+    );
+    incus::remove_file(&project, &name, &guest).map_err(|_| unavailable())?;
+    task_sync::result(answer.map_err(|_| unavailable())?.code)
+}
+
 pub(in crate::executor) fn fetch_merge_base(
     ctx: &Context,
     params: &Value,

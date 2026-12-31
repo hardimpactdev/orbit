@@ -4751,6 +4751,47 @@ async fn newly_failing_unrelated_check_does_not_falsely_release_main_red_hold() 
     .await;
 }
 
+#[tokio::test]
+async fn queue_reentry_during_eviction_ci_never_withdraws_or_records_a_retry() {
+    use tokio::sync::Notify;
+    for delivery in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = feedback_group(&s, &github).await[0].0;
+            evict(&s, false).await;
+            let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            {
+                let mut gh = github.lock().unwrap();
+                gh.actions.clear();
+                gh.commits.insert(GROUP, vec![failure("lint")]);
+                gh.pause_checks = Some((started.clone(), resume.clone()));
+            }
+            let destroyed = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+                "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":GROUP}});
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(deliver_signed(&s, "merge_group", &destroyed), async {
+                    started.notified().await;
+                    github.lock().unwrap().queued.push(61);
+                    if delivery {
+                        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                        deliver_signed(&s, "pull_request", &event).await;
+                    }
+                    resume.notify_one();
+                });
+            }).await.unwrap();
+            crate::extensions::settle_background().await;
+            assert!(github.lock().unwrap().queued.contains(&61));
+            assert!(repairs(&s, task).await.is_empty());
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+            assert_eq!(db::sql("SELECT count(*) FROM task_ci_retries WHERE task_id = ?1")
+                .unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(0));
+        }).await;
+    }
+}
+
 /// A merge-queue eviction caused by an unrelated file (such as another PR ahead in the merge queue)
 /// goes through the same attribution path as PR checks: it flags `check_failed` attention without
 /// redrafting, revoking approval, or waking the implementer, and subsequent ticks do not flap it
@@ -4803,6 +4844,16 @@ async fn a_merge_group_eviction_from_an_unrelated_failure_flags_attention_withou
             after["data"]["attention"]["reason"], "check_failed",
             "{after}"
         );
+        assert!(repairs(&s, task).await.is_empty());
+
+        // Once GitHub actually queues this same head again, the old group's question is obsolete.
+        github.lock().unwrap().queued.push(61);
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        deliver_signed(&s, "pull_request", &event).await;
+        crate::extensions::settle_background().await;
+        let (_, queued) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(queued["data"]["needs_attention"], false, "{queued}");
+        assert!(github.lock().unwrap().queued.contains(&61));
         assert!(repairs(&s, task).await.is_empty());
     })
     .await;

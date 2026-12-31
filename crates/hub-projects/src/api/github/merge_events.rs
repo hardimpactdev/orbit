@@ -368,7 +368,9 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
         }
         (
             "pull_request",
-            Some(action @ ("opened" | "reopened" | "ready_for_review" | "synchronize")),
+            Some(
+                action @ ("opened" | "reopened" | "ready_for_review" | "synchronize" | "enqueued"),
+            ),
         ) => {
             let pull = delivery.pull_request?;
             Some(MergeEvent::PullRequest {
@@ -834,7 +836,14 @@ mod tests {
         let pull = json!({"number": 7, "head": {"sha": SHA}});
         let enqueued =
             json!({"action": "enqueued", "pull_request": pull, "sender": {"type": "User"}});
-        assert!(parse("pull_request", enqueued).is_none());
+        assert!(matches!(
+            parse("pull_request", enqueued),
+            Some(MergeEvent::PullRequest {
+                number: 7,
+                reopened: false,
+                ..
+            })
+        ));
         let draft = json!({"action": "converted_to_draft", "pull_request": pull, "sender": {"type": "User"}});
         assert!(parse("pull_request", draft).is_none());
         let ready = parse(

@@ -2,6 +2,9 @@
 //! onto it, or both in turn. The proof reads nothing but Git objects the Hub fetched from the remote into a private bare
 //! repository, through the same hardened Git as a push. It takes no worker's word and trusts no exit status alone.
 //!
+//! When expanding what this proves, bump [`orbit_extension::task_merge::BASE_UPDATE_PROOF_VERSION`]
+//! so previous refusals can be retried.
+//!
 //! Two independent facts must both hold:
 //!
 //! - **The patch is the same.** Each side's patch against its own merge base with the target is compared byte for byte.

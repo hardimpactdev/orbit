@@ -609,6 +609,13 @@ pub trait Resources: Send + Sync + 'static {
     fn projects_by_id<'a>(&'a self, ids: &'a [i64])
     -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>>;
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
+
     fn prepare_task_merge(
         &self,
         id: i64,
@@ -1353,6 +1360,15 @@ impl<S: Resources> Host for HubHost<S> {
         round: orbit_proto::instance_check::MergeRound,
     ) -> BoxFuture<'_, HostResult<()>> {
         self.resources.prepare_task_merge(id, round)
+    }
+
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        self.resources.sync_task_head(id, delivered, published)
     }
 
     fn task_metrics<'a>(

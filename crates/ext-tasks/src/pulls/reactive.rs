@@ -221,9 +221,13 @@ async fn refresh_running_checks(
     if head != published.commit {
         return Ok(false);
     }
-    let recorded = state::observe(project, number, &head).await?;
+    let recorded = {
+        let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
+        observe(&repository, &pull, &head).await?
+    };
     let evicted_group = recorded.evicted_group(&head).map(commit).transpose()?;
     let target = super::route::Target {
+        eviction: false,
         task,
         number,
         head: &head,
@@ -429,6 +433,17 @@ async fn record(
     published: &[(i64, u64)],
     standalone: &[u64],
 ) -> HostResult<()> {
+    // Serialize writes with the live membership read, never with slow CI or attribution.
+    let _lock = match event {
+        MergeEvent::Dequeued { number, .. }
+        | MergeEvent::MergeGroupDestroyed { number, .. }
+        | MergeEvent::PullRequest {
+            number,
+            reopened: true,
+            ..
+        } => Some(host.lock(TASKS, &format!("pr:{project}:{number}")).await?),
+        _ => None,
+    };
     let numbers = || {
         published
             .iter()
@@ -1205,7 +1220,7 @@ async fn carry_approval(
 }
 
 /// Ends the count of each merge queue repair whose red checks have a newer green attempt on the same merge group. The
-/// head's hold from the eviction stays: queuing it again still needs a new commit. A repair whose group cannot be read
+/// head's dequeue hold is independent of this accounting. A repair whose group cannot be read
 /// counts on, and the next pass reads it again.
 async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> HostResult<()> {
     for (source, eviction) in crate::feedback::counted_evictions(task).await? {
@@ -1226,6 +1241,61 @@ async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> 
         }
     }
     Ok(())
+}
+
+/// A delivery can be older than the last dequeue. Only GitHub's live membership at
+/// this exact head can start a new queue cycle. Called under the pull request lock.
+async fn reentered(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<bool> {
+    let project = repository.project;
+    if is_orbit(&repository.name) {
+        let live = orbit::main_queue(repository, pull, head).await?;
+        if !live.queued {
+            return Ok(false);
+        }
+        // Advance the queue timeline mark before forgetting the old removal.
+        eviction::read(project, pull.number, head, &live).await?;
+    } else if queue_state(repository, pull, head).await? != QueueState::Queued {
+        return Ok(false);
+    }
+    state::release_dequeue(project, pull.number).await?;
+    Ok(true)
+}
+
+async fn observe(
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<state::PullState> {
+    let recorded = state::observe(repository.project, pull.number, head).await?;
+    if !pull.draft && recorded.hold(head).is_some() && reentered(repository, pull, head).await? {
+        return Ok(state::PullState::default());
+    }
+    Ok(recorded)
+}
+
+/// Revalidate after reading group checks, logs or attribution, under the task lock.
+/// Eviction handling never withdraws a queue entry, even if it appears just after this read.
+pub(super) async fn current_eviction(
+    host: &dyn Host,
+    repository: &Repository,
+    number: u64,
+    head: &Commit,
+    group: Option<&Commit>,
+) -> HostResult<bool> {
+    let project = repository.project;
+    let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
+    let recorded = state::read(project, number).await?;
+    if !recorded.evicted_for_ci(head)
+        || group.is_some_and(|group| recorded.evicted_group(head) != Some(group.as_str()))
+    {
+        return Ok(false);
+    }
+    let pull = repository.pull(number).await?;
+    Ok(pull.state == "open"
+        && !pull.merged
+        && !pull.draft
+        && pull.head.sha == head.as_str()
+        && !reentered(repository, &pull, head).await?)
 }
 
 async fn reconcile_task(
@@ -1266,7 +1336,10 @@ async fn reconcile_task(
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
-    let recorded = state::observe(project, number, &head).await?;
+    let recorded = {
+        let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
+        observe(repository, &pull, &head).await?
+    };
     problem::observe_head(task, &head).await?;
     if !recorded.holds_merge_refusal(&head) {
         clear_merge_refusal_state(&**reviews, task).await?;
@@ -1291,6 +1364,7 @@ async fn reconcile_task(
     .await?;
 
     let target = super::route::Target {
+        eviction: false,
         task,
         number,
         head: &head,
@@ -1958,7 +2032,9 @@ async fn reconcile_standalone(
         return standalone_refused(repository, number, refusal);
     }
     let head = commit(&pull.head.sha)?;
-    state::observe(project, number, &head).await?;
+    if let Err(refusal) = observe(repository, &pull, &head).await {
+        return standalone_refused(repository, number, refusal);
+    }
     record_named(project, number, &head, named).await?;
     let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {
         Err(refusal) => return standalone_refused(repository, number, refusal),
