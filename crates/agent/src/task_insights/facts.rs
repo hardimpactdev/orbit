@@ -17,7 +17,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use orbit_atomic_file::publish_file;
 use orbit_proto::task_insights::{
-    Change, Changes, Cursor, FORMAT, Facts, FactsCall, Query, Reply, horizon,
+    Change, Changes, Cursor, FORMAT, Facts, FactsCall, Query, Reply, Start, horizon,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,11 +55,13 @@ impl Copy {
         match line {
             Line::Gap(heard) => self.heard = self.heard.max(heard),
             Line::Page(page) => {
-                if page.fresh {
+                if let Some(start) = page.start {
                     self.tasks.clear();
                     self.heard = 0;
                     self.cursor = Cursor {
                         epoch: Some(page.epoch),
+                        copy: Some(page.copy),
+                        seed: start.seed,
                         ..Cursor::default()
                     };
                 }
@@ -85,7 +87,7 @@ impl Copy {
 
     /// The lines that make this copy.
     fn lines(&self) -> io::Result<Vec<u8>> {
-        let Some(epoch) = self.cursor.epoch else {
+        let (Some(epoch), Some(copy)) = (self.cursor.epoch, self.cursor.copy) else {
             return Ok(Vec::new());
         };
         let change = |(task, facts): (&i64, &Facts)| Change {
@@ -96,7 +98,11 @@ impl Copy {
         let mut lines = encoded(&Line::Page(Changes {
             format: FORMAT,
             epoch,
-            fresh: true,
+            copy,
+            start: Some(Start {
+                replaces: None,
+                seed: self.cursor.seed,
+            }),
             after: 0,
             upto: self.cursor.revision,
             at: self.at,
@@ -200,10 +206,14 @@ impl Store {
     }
 
     fn take(&self, copy: &mut Copy, page: Changes) -> io::Result<()> {
-        let line = if page.fresh {
+        let line = if let Some(start) = page.start {
+            // The first page of this copy again, or of one that this one took the place of.
+            if start.replaces != copy.cursor.copy {
+                return Ok(());
+            }
             Line::Page(page)
-        } else if copy.cursor.epoch != Some(page.epoch) || page.upto <= copy.cursor.revision {
-            // Another epoch's, or one that the copy has: the cursor tells the Hub.
+        } else if copy.cursor.copy != Some(page.copy) || page.upto <= copy.cursor.revision {
+            // Another copy's, or one that this copy has: the cursor tells the Hub.
             return Ok(());
         } else if page.after > copy.cursor.revision {
             if copy.heard >= page.upto {
@@ -214,7 +224,7 @@ impl Store {
             Line::Page(page)
         };
         let bytes = encoded(&line)?;
-        if matches!(&line, Line::Page(page) if page.fresh) {
+        if matches!(&line, Line::Page(page) if page.start.is_some()) {
             publish_file(&self.path, &bytes, MODE)?;
             copy.apply(line);
             copy.length = size(&bytes);
@@ -283,7 +293,9 @@ fn check(page: &Changes) -> Result<(), String> {
         return Err("validation.failed: the task facts have another form than this agent's".into());
     }
     if page.after > page.upto
-        || (page.fresh && page.after != 0)
+        || page
+            .start
+            .is_some_and(|start| page.after != 0 || page.upto > start.seed)
         || !page
             .tasks
             .iter()

@@ -55,6 +55,7 @@ pub(super) fn configure(config: &mut laravel::config::Config, env: &laravel::con
 }
 
 pub(super) fn services(services: &mut Registrar) {
+    services.instance(facts::Follower::default());
     services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
     services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
     services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));

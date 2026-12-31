@@ -7,8 +7,12 @@ use laravel::db::Transaction;
 /// So the rows after a revision are the tasks that changed since, also when Tasks or Metrics was off then. The row of a
 /// deleted task stays and tells that it is gone. A task of today starts with a revision in the order of its ID.
 ///
+/// `task_maintenance_round_tasks` has the tasks of each dependency round (`task_maintenance_rounds.task_ids`), so that a task
+/// finds its rounds by index. Triggers keep it. The other indexes are for finding the tasks that a new copy needs, by their
+/// state and the times that matter, without a look at the rest of the history.
+///
 /// The triggers name every table and column the facts are read from. A migration that rebuilds one of those tables drops its
-/// triggers and has to make them again ([`triggers`]).
+/// triggers and has to make them again ([`triggers`], [`ROUNDS`]).
 ///
 /// Additive only: a Hub rolled back to the previous release goes on counting revisions and reads none.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -20,7 +24,14 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "INSERT INTO task_fact_revisions (task_id, revision)
          SELECT id, row_number() OVER (ORDER BY id) FROM tasks WHERE parent_id IS NULL",
         "CREATE INDEX task_publications_number ON task_publications (json_extract(pull_request, '$.number'))",
-    ] {
+        "CREATE INDEX tasks_group_started ON tasks (started_at) WHERE parent_id IS NULL",
+        "CREATE INDEX tasks_group_ended ON tasks (ended_at) WHERE parent_id IS NULL",
+        "CREATE INDEX tasks_group_merged ON tasks (merged_at) WHERE parent_id IS NULL",
+        "CREATE INDEX task_main_repairs_task ON task_main_repairs (task_id)",
+    ]
+    .into_iter()
+    .chain(ROUNDS)
+    {
         tx.query(statement).statement().await?;
     }
     for trigger in triggers() {
@@ -31,11 +42,44 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The table of the tasks in dependency rounds, with those of today, and what keeps it. Only integers in the list are tasks.
+const ROUNDS: [&str; 5] = [
+    "CREATE TABLE task_maintenance_round_tasks (
+        task_id INTEGER NOT NULL,
+        project_id INTEGER NOT NULL,
+        week TEXT NOT NULL,
+        PRIMARY KEY (task_id, project_id, week)
+    ) WITHOUT ROWID",
+    "INSERT INTO task_maintenance_round_tasks (task_id, project_id, week)
+     SELECT DISTINCT j.value, r.project_id, r.week FROM task_maintenance_rounds r, json_each(r.task_ids) j
+     WHERE j.type = 'integer'",
+    "CREATE TRIGGER task_maintenance_round_tasks_inserted AFTER INSERT ON task_maintenance_rounds
+     BEGIN
+         INSERT INTO task_maintenance_round_tasks (task_id, project_id, week)
+         SELECT DISTINCT j.value, NEW.project_id, NEW.week FROM json_each(NEW.task_ids) j WHERE j.type = 'integer';
+     END",
+    "CREATE TRIGGER task_maintenance_round_tasks_updated AFTER UPDATE OF project_id, week, task_ids
+     ON task_maintenance_rounds
+     BEGIN
+         DELETE FROM task_maintenance_round_tasks
+         WHERE task_id IN (SELECT j.value FROM json_each(OLD.task_ids) j WHERE j.type = 'integer')
+           AND project_id = OLD.project_id AND week = OLD.week;
+         INSERT INTO task_maintenance_round_tasks (task_id, project_id, week)
+         SELECT DISTINCT j.value, NEW.project_id, NEW.week FROM json_each(NEW.task_ids) j WHERE j.type = 'integer';
+     END",
+    "CREATE TRIGGER task_maintenance_round_tasks_deleted AFTER DELETE ON task_maintenance_rounds
+     BEGIN
+         DELETE FROM task_maintenance_round_tasks
+         WHERE task_id IN (SELECT j.value FROM json_each(OLD.task_ids) j WHERE j.type = 'integer')
+           AND project_id = OLD.project_id AND week = OLD.week;
+     END",
+];
+
 /// A table the facts are read from: its name, the columns they are made of, and the query for the tasks (`task_id`) whose
 /// facts a `{row}` of it is in.
 type Watched = (&'static str, &'static str, &'static str);
 
-/// The row names its task.
+/// The row names its task. (A `+` before a number leaves it without an affinity, as the index on the publications needs it.)
 const OWN: &str = "SELECT {row}.task_id AS task_id";
 
 const WATCHED: [Watched; 19] = [
@@ -94,13 +138,13 @@ const WATCHED: [Watched; 19] = [
         "task_pull_state",
         "project_id, pull_request, failed_check, failed_at, open",
         "SELECT p.task_id FROM task_publications p JOIN tasks t ON t.id = p.task_id
-         WHERE json_extract(p.pull_request, '$.number') = {row}.pull_request AND t.project_id = {row}.project_id",
+         WHERE json_extract(p.pull_request, '$.number') = +{row}.pull_request AND t.project_id = {row}.project_id",
     ),
     (
         "pull_requests",
         "project_id, repository_id, number, url, state, created_at",
         "SELECT p.task_id FROM task_publications p JOIN tasks t ON t.id = p.task_id
-         WHERE json_extract(p.pull_request, '$.number') = {row}.number AND t.project_id = {row}.project_id",
+         WHERE json_extract(p.pull_request, '$.number') = +{row}.number AND t.project_id = {row}.project_id",
     ),
     (
         "pr_sources",

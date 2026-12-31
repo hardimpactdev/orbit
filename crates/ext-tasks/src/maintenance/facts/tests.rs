@@ -18,31 +18,48 @@ struct Node {
     folder: tempfile::TempDir,
     store: Store,
     now: DateTime<Utc>,
+    /// The pages that it got.
+    pages: std::sync::Mutex<Vec<Changes>>,
 }
 
 impl Node {
     fn new(now: DateTime<Utc>) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().join("facts"));
-        Self { folder, store, now }
+        Self {
+            folder,
+            store,
+            now,
+            pages: std::sync::Mutex::default(),
+        }
     }
 
     fn restart(&mut self) {
         self.store = Store::at(self.folder.path().join("facts"));
     }
 
+    fn cursor(&self) -> Cursor {
+        self.store.sync(FactsCall::Ask).unwrap()
+    }
+
+    /// Sends the page after the node's cursor.
+    async fn step(&self) -> Changes {
+        let db = laravel::db::default_connection().unwrap();
+        let page = page(&db, self.cursor(), self.now).await.unwrap();
+        assert!(page.tasks.len() <= PAGE);
+        // As it travels.
+        let page: Changes = serde_json::from_str(&insights::json(&page).unwrap()).unwrap();
+        self.store.sync(FactsCall::Apply(page.clone())).unwrap();
+        self.pages.lock().unwrap().push(page.clone());
+        page
+    }
+
     /// Sends every page there is after the node's cursor, and answers how many tasks each had.
     async fn follow(&self) -> Vec<usize> {
         let db = laravel::db::default_connection().unwrap();
-        let mut cursor = self.store.sync(FactsCall::Ask).unwrap();
         let mut sent = Vec::new();
-        while !head(&db).await.unwrap().reached(cursor) {
-            let page = page(&db, cursor, self.now).await.unwrap();
-            assert!(page.tasks.len() <= PAGE);
-            sent.push(page.tasks.len());
-            // As it travels.
-            let page = serde_json::from_str(&insights::json(&page).unwrap()).unwrap();
-            cursor = self.store.sync(FactsCall::Apply(page)).unwrap();
+        while !head(&db).await.unwrap().reached(self.cursor()) {
+            sent.push(self.step().await.tasks.len());
         }
         sent
     }
@@ -126,6 +143,18 @@ fn at(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
 }
 
+/// When `task` merged, in an hour that no other one did.
+fn own_hour(task: i64) -> String {
+    format!("2026-12-24T{:02}:30:00Z", 9 + task)
+}
+
+/// The numbers of the hour in which `task` alone merged.
+fn in_own_hour(report: &Report, task: i64) -> &orbit_extension::task_insights::Summary {
+    let start = own_hour(task).replace(":30:", ":00:");
+    let own = report.hourly.iter().find(|hour| hour.hour == start);
+    &own.unwrap().summary
+}
+
 async fn run(statement: &'static str) {
     let db = laravel::db::default_connection().unwrap();
     let done = db.query(statement).statement().await;
@@ -150,24 +179,38 @@ async fn tasks_insights_from_the_metrics_node_equal_the_recorded_answers(
             .collect();
         assert_eq!(Value::Object(digests), recorded["digests"]);
     };
-    // More than one page, and each task once.
+    // More than one page, and each task that matters once.
     let sent = node.follow().await;
-    assert_eq!(sent, [PAGE, 220 - PAGE]);
+    assert_eq!(sent.len(), 2);
+    let pages = node.pages.lock().unwrap().clone();
+    let tasks: BTreeSet<i64> = pages
+        .iter()
+        .flat_map(|page| &page.tasks)
+        .map(|one| one.task)
+        .collect();
+    assert_eq!(tasks.len(), sent.iter().sum::<usize>());
+    assert!(
+        pages
+            .iter()
+            .flat_map(|page| &page.tasks)
+            .all(|one| one.facts.is_some())
+    );
     same(node.answers().await);
 
-    // Every page again, from the start of the history on, counts nothing twice.
+    // Every page again, the first one too, and others that begin anywhere: nothing counts twice.
+    let whole = node.cursor();
+    for page in pages.iter().chain(pages.iter().rev()) {
+        assert_eq!(
+            node.store.sync(FactsCall::Apply(page.clone())).unwrap(),
+            whole
+        );
+    }
     let db = laravel::db::default_connection().unwrap();
-    let head = head(&db).await.unwrap();
     for revision in [0, 1, 100] {
-        let cursor = Cursor {
-            epoch: Some(head.epoch),
-            revision,
-            gap: false,
-        };
+        let cursor = Cursor { revision, ..whole };
         let again = page(&db, cursor, node.now).await.unwrap();
-        assert!(!again.fresh && !again.tasks.is_empty());
-        let cursor = node.store.sync(FactsCall::Apply(again)).unwrap();
-        assert_eq!((cursor.revision, cursor.gap), (head.revision, false));
+        assert!(again.start.is_none() && !again.tasks.is_empty());
+        assert_eq!(node.store.sync(FactsCall::Apply(again)).unwrap(), whole);
     }
     same(node.answers().await);
     node.restart();
@@ -328,7 +371,6 @@ async fn first_pass_excludes_publications_before_revision_history_cutoff(
     _app: laravel::Application,
 ) {
     let db = laravel::db::default_connection().unwrap();
-    let merged_at = "2026-12-24T12:00:00Z";
 
     db.query(
         "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
@@ -346,7 +388,7 @@ async fn first_pass_excludes_publications_before_revision_history_cutoff(
         )
         .bind(task_id)
         .bind(pr_number)
-        .bind(merged_at)
+        .bind(own_hour(task_id))
         .bind(published_at)
         .statement()
         .await
@@ -396,12 +438,20 @@ async fn first_pass_excludes_publications_before_revision_history_cutoff(
         (report.current.merged, report.current.pr_first_pass),
         (3, Some(0.5))
     );
+    // The first is in no share, the second passed and the third did not.
+    for (task, first_pass) in [(1, None), (2, Some(1.0)), (3, Some(0.0))] {
+        let own = in_own_hour(&report, task);
+        assert_eq!(
+            (own.merged, own.pr_first_pass),
+            (1, first_pass),
+            "task {task}"
+        );
+    }
 }
 
 #[laravel::test(app = crate::tests::app)]
 async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Application) {
     let db = laravel::db::default_connection().unwrap();
-    let merged_at = "2026-12-24T12:00:00Z";
 
     db.query(
         "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
@@ -417,7 +467,7 @@ async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Applicati
              VALUES (?1, 1, ?1, 't', 'b', 'completed', ?2, ?2, ?2)",
         )
         .bind(task_id)
-        .bind(merged_at)
+        .bind(own_hour(task_id))
         .statement()
         .await
         .unwrap();
@@ -431,7 +481,7 @@ async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Applicati
         .bind(op_id)
         .bind("a".repeat(40))
         .bind(status)
-        .bind(merged_at)
+        .bind(own_hour(task_id))
         .statement()
         .await
         .unwrap();
@@ -457,6 +507,14 @@ async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Applicati
         (report.current.merged, report.current.checks_reruns),
         (2, Some(0.5))
     );
+    for (task, reruns) in [(1, 0.0), (2, 1.0)] {
+        let own = in_own_hour(&report, task);
+        assert_eq!(
+            (own.merged, own.checks_reruns),
+            (1, Some(reruns)),
+            "task {task}"
+        );
+    }
 }
 
 #[laravel::test(app = crate::tests::app)]
@@ -606,4 +664,124 @@ fn a_conversation_reports_every_token_and_the_turns_that_miss_theirs() {
     let live = |text: String| insights::reported_tokens(&serde_json::from_str(&text).unwrap());
     assert_eq!(live(usage(2, 1)), Some(1237));
     assert_eq!(live(usage(0, 1)), None);
+}
+
+/// Writes `count` tasks from `first` on that merged and finished long ago, each with an agent, and answers their IDs.
+async fn expired(first: i64, count: i64) -> std::ops::Range<i64> {
+    let db = laravel::db::default_connection().unwrap();
+    for statement in [
+        "WITH RECURSIVE n (i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1 + ?2)
+         INSERT INTO tasks (id, project_id, number, title, brief, status, started_at, ended_at, merged_at, created_at,
+                            updated_at)
+         SELECT i, 1, i, 't', 'b', 'completed', '2026-03-01 08:00:00+00:00', '2026-03-01 10:00:00+00:00',
+                '2026-03-01 09:00:00+00:00', '2026-03-01 07:00:00+00:00', '2026-03-01 10:00:00+00:00' FROM n",
+        "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         SELECT id, id, 'implementer', 's', 'p', 'sol', 'high', 'done', 't' FROM tasks WHERE id >= ?1 AND id < ?1 + ?2",
+    ] {
+        db.query(statement).bind(first).bind(count).statement().await.unwrap();
+    }
+    first..first + count
+}
+
+/// A new copy costs what the report needs. It reads and sends nothing of the tasks that no window reaches, however many
+/// there are, and it has the old ones that something recent happened to.
+#[laravel::test(app = crate::tests::app)]
+async fn a_new_copy_skips_the_expired_archive(_app: laravel::Application) {
+    use std::sync::{Arc, Mutex};
+    run(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'alpha', 'alpha', 'alpha', 'github_app', 'github.com/acme/alpha')",
+    )
+    .await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 101, 'acme/alpha')").await;
+    let archive = expired(1_000, 450).await;
+    // Old tasks, each kept by one recent thing, in between as many that nothing keeps.
+    let kept = expired(2_000, 9).await;
+    let more = expired(3_000, 450).await;
+    for statement in [
+        "UPDATE tasks SET status = 'running', ended_at = NULL, merged_at = NULL WHERE id = 2000",
+        "UPDATE tasks SET merged_at = '2026-12-20 10:00:00+00:00' WHERE id = 2001",
+        "UPDATE tasks SET ended_at = '2026-12-20T10:00:00Z' WHERE id = 2002",
+        "UPDATE tasks SET started_at = '2026-12-20 10:00:00+00:00' WHERE id = 2003",
+        "INSERT INTO task_attention_events (id, task_id, reason, flagged_at, cleared_at)
+         VALUES (1, 2004, 'turn_failed', '2026-12-20 10:00:00+00:00', '2026-12-20 11:00:00+00:00')",
+        "INSERT INTO task_turn_failures (task_id, agent_id, run_id, reason, outcome, failed_at)
+         VALUES (2005, 1, 'run:1', 'rate_limited', 'retried', '2026-12-20 10:00:00+00:00')",
+        "UPDATE tasks SET status = 'failed', merged_at = NULL WHERE id = 2006",
+        "INSERT INTO task_publications (task_id, pull_request)
+         VALUES (2006, '{\"number\": 6, \"url\": \"https://github.com/acme/alpha/pull/6\"}')",
+        "INSERT INTO pull_requests (project_id, repository_id, number, url, state, created_at)
+         VALUES (1, 101, 6, 'https://github.com/acme/alpha/pull/6', 'open', '2026-03-01 09:00:00+00:00')",
+    ] {
+        run(statement).await;
+    }
+    let reads = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let sink = Arc::clone(&reads);
+    laravel::db::listen(move |query| {
+        if query.sql.contains("'changes_requested'") {
+            let ids: String =
+                serde_json::from_str(query.bindings[0].value.as_ref().unwrap()).unwrap();
+            let ids: Vec<i64> = serde_json::from_str(&ids).unwrap();
+            sink.lock().unwrap().extend(ids);
+        }
+    });
+    let node = Node::new(at("2026-12-26T10:42:05Z"));
+    let sent = node.follow().await;
+    assert_eq!(
+        sent,
+        [7],
+        "one page, and nothing about the {} others",
+        archive.count() + more.count()
+    );
+    let mut read = std::mem::take(&mut *reads.lock().unwrap());
+    read.sort_unstable();
+    assert_eq!(read, kept.take(7).collect::<Vec<_>>());
+    let report = node.report(None, Period::Month).await;
+    assert_eq!(
+        (
+            report.current.merged,
+            report.current.stuck_prs,
+            report.open.total
+        ),
+        (1, Some(1), 1)
+    );
+}
+
+/// The seed leaves out what does not matter, and what changes meanwhile still arrives: on tasks the copy has, on ones it has
+/// yet to get, and on ones that it was not to get.
+#[laravel::test(app = crate::tests::app)]
+async fn changes_during_a_seed_follow_it(_app: laravel::Application) {
+    run(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'alpha', 'alpha', 'alpha', 'github_app', 'github.com/acme/alpha')",
+    )
+    .await;
+    expired(1, 300).await;
+    let open = expired(1_000, 250).await;
+    expired(2_000, 300).await;
+    run("UPDATE tasks SET status = 'running', ended_at = NULL, merged_at = NULL WHERE id BETWEEN 1000 AND 1249").await;
+    let node = Node::new(at("2026-12-26T10:42:05Z"));
+    let first = node.step().await;
+    assert_eq!(first.tasks.len(), PAGE);
+    for statement in [
+        // The copy has the first and the third, and not yet the others.
+        "DELETE FROM tasks WHERE id = 1000",
+        "DELETE FROM tasks WHERE id = 1249",
+        "UPDATE tasks SET merged_at = '2026-12-26 10:00:00+00:00' WHERE id IN (1001, 1248)",
+        // Two of the archive: one matters now, and one is gone.
+        "UPDATE tasks SET merged_at = '2026-12-26 10:00:00+00:00' WHERE id = 5",
+        "DELETE FROM tasks WHERE id = 2005",
+    ] {
+        run(statement).await;
+    }
+    let sent = node.follow().await;
+    // The rest of the seed without the two that changed, and then the six changes.
+    assert_eq!(sent, [open.count() - PAGE - 2, 6]);
+    let report = node.report(None, Period::Month).await;
+    assert_eq!((report.current.merged, report.open.total), (3, 248));
+    let anew = Node::new(node.now);
+    anew.follow().await;
+    assert_eq!(report, anew.report(None, Period::Month).await);
+    let whole = node.cursor();
+    assert_eq!(node.store.sync(FactsCall::Apply(first)).unwrap(), whole);
 }

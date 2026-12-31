@@ -18,8 +18,8 @@ use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     Host, HostResult, Refusal,
     task_insights::{
-        self, MetricsNode, PAGE, Period, ProjectTaskInsights, Reply, Report, TaskCycleTime,
-        TaskInsights, TaskThroughput, Unavailable,
+        self, MetricsNode, Period, ProjectTaskInsights, Reply, Report, TaskCycleTime, TaskInsights,
+        TaskThroughput, Unavailable,
     },
 };
 use orbit_proto::conn::Usage;
@@ -71,8 +71,8 @@ pub(super) async fn node(host: &dyn Host) -> HostResult<Option<String>> {
     metrics.find(host).await
 }
 
-/// The report of `node`, with every change that is on record now. A node that misses only the last few gets them first. The
-/// rest of a copy is never sent for a request: [`facts::tick`] does that.
+/// The report of `node`, with every change that is on record now. A node that misses one has no answer yet: a request reads no
+/// task history and sends none, as [`facts::tick`] does that.
 async fn report(host: &dyn Host, node: &str, filters: &Filters) -> HostResult<Report> {
     let db = host.database()?;
     let head = facts::head(&db)
@@ -86,19 +86,16 @@ async fn report(host: &dyn Host, node: &str, filters: &Filters) -> HostResult<Re
         revision: head.revision,
         deploying: facts::deploying(host, &db).await?,
     };
-    let mut reply = host.metrics_task_report(node, &query).await?;
-    if let Reply::Behind(cursor) = reply {
-        let missing = head.revision.saturating_sub(cursor.revision);
-        if !head.follows(cursor) || !usize::try_from(missing).is_ok_and(|missing| missing <= PAGE) {
-            return Err(Unavailable::CatchingUp.refusal());
-        }
-        facts::step(host, &db, node, cursor).await?;
-        reply = host.metrics_task_report(node, &query).await?;
-    }
-    match reply {
+    match host.metrics_task_report(node, &query).await? {
         Reply::Report(report) if report.answers(&query) => Ok(*report),
         Reply::Report(_) => Err(Unavailable::Node.refusal()),
-        Reply::Behind(_) => Err(Unavailable::CatchingUp.refusal()),
+        Reply::Behind(_) => {
+            let follower = laravel::resolve::<facts::Follower>()
+                .await
+                .map_err(crate::database_error)?;
+            follower.ask_again();
+            Err(Unavailable::CatchingUp.refusal())
+        }
     }
 }
 

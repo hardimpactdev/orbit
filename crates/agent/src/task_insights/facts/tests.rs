@@ -7,6 +7,9 @@ use super::*;
 
 const EPOCH: Uuid = Uuid::from_u128(1);
 const LATER: Uuid = Uuid::from_u128(2);
+const COPY: Uuid = Uuid::from_u128(3);
+const NEXT: Uuid = Uuid::from_u128(4);
+const SEED: u64 = 100;
 const DAY: i64 = 86_400_000;
 
 fn now() -> DateTime<Utc> {
@@ -36,7 +39,11 @@ fn page(after: u64, upto: u64, changes: Vec<(u64, i64, Option<Facts>)>) -> Chang
     Changes {
         format: FORMAT,
         epoch: EPOCH,
-        fresh: after == 0,
+        copy: COPY,
+        start: (after == 0).then_some(Start {
+            replaces: None,
+            seed: SEED,
+        }),
         after,
         upto,
         at: now(),
@@ -70,6 +77,8 @@ fn apply(store: &Store, page: Changes) -> Cursor {
 const fn at(revision: u64, gap: bool) -> Cursor {
     Cursor {
         epoch: Some(EPOCH),
+        copy: Some(COPY),
+        seed: SEED,
         revision,
         gap,
     }
@@ -183,15 +192,27 @@ fn another_epoch_answers_nothing_until_its_own_copy_is_made() {
     apply(&store, page(0, 9, vec![(9, 1, Some(ended(1, 0)))]));
     let behind = store.answer(&query(LATER, 0)).unwrap();
     assert_eq!(behind, Reply::Behind(at(9, false)));
-    // A page that goes on in the other epoch does not mix with this one.
-    let other = |page| Changes {
+    // A page that goes on in the other epoch does not mix with this one, and a first page has to name this copy.
+    let other = |page: Changes, replaces| Changes {
         epoch: LATER,
+        copy: NEXT,
+        start: page.start.map(|start| Start { replaces, ..start }),
         ..page
     };
-    let next = other(page(9, 10, vec![(10, 2, Some(ended(2, 0)))]));
+    let next = other(page(9, 10, vec![(10, 2, Some(ended(2, 0)))]), None);
     assert_eq!(apply(&store, next), at(9, false));
-    let cursor = apply(&store, other(page(0, 1, vec![(1, 3, Some(ended(3, 0)))])));
-    assert_eq!((cursor.epoch, cursor.revision), (Some(LATER), 1));
+    let first = page(0, 1, vec![(1, 3, Some(ended(3, 0)))]);
+    for replaces in [None, Some(NEXT)] {
+        assert_eq!(apply(&store, other(first.clone(), replaces)), at(9, false));
+    }
+    let cursor = apply(&store, other(first, Some(COPY)));
+    assert_eq!(
+        (cursor.epoch, cursor.copy, cursor.revision),
+        (Some(LATER), Some(NEXT), 1)
+    );
+    // The first page of the copy that went is no way back.
+    let former = page(0, 9, vec![(9, 1, Some(ended(1, 0)))]);
+    assert_eq!(apply(&store, former), cursor);
     for store in [&store, &folder.store()] {
         let Reply::Report(report) = store.answer(&query(LATER, 1)).unwrap() else {
             panic!("the copy is complete");
@@ -344,7 +365,10 @@ fn a_page_that_contradicts_itself_or_cannot_be_written_changes_nothing() {
             ..good.clone()
         },
         Changes {
-            fresh: true,
+            start: Some(Start {
+                replaces: Some(COPY),
+                seed: SEED,
+            }),
             ..good.clone()
         },
         page(1, 2, vec![(3, 2, None)]),
@@ -369,4 +393,53 @@ fn a_page_that_contradicts_itself_or_cannot_be_written_changes_nothing() {
     assert!(store.answer(&query(EPOCH, 1)).is_err());
     std::fs::remove_dir(folder.path()).unwrap();
     assert_eq!(counted(&store, 1), Err(Cursor::default()));
+}
+
+/// The first page of a copy that has gone on is as stale as any other page.
+#[test]
+fn a_superseded_first_page_changes_nothing() {
+    let folder = Folder::new();
+    let store = folder.store();
+    let first = page(
+        0,
+        2,
+        vec![(1, 1, Some(ended(1, 0))), (2, 2, Some(ended(2, 0)))],
+    );
+    apply(&store, first.clone());
+    // A late correction and a delete.
+    let open = Facts {
+        merged: None,
+        ..ended(2, 0)
+    };
+    apply(&store, page(2, 4, vec![(3, 2, Some(open)), (4, 1, None)]));
+    let whole = store.sync(FactsCall::Ask).unwrap();
+    let text = folder.text();
+    for store in [&store, &folder.store()] {
+        assert_eq!(apply(store, first.clone()), whole);
+        assert_eq!(counted(store, 4), Ok((1, 0)));
+    }
+    assert_eq!(folder.text(), text);
+    // Nor does it hide a gap, which a copy that was made anew does not have.
+    let gap = apply(&store, page(5, 6, vec![(6, 3, Some(ended(3, 0)))]));
+    assert!(gap.gap);
+    for store in [&store, &folder.store()] {
+        assert_eq!(apply(store, first.clone()), gap);
+    }
+    let anew = Changes {
+        copy: NEXT,
+        start: Some(Start {
+            replaces: Some(COPY),
+            seed: SEED,
+        }),
+        ..first.clone()
+    };
+    let cursor = apply(&store, anew);
+    assert_eq!(
+        (cursor.copy, cursor.revision, cursor.gap),
+        (Some(NEXT), 2, false)
+    );
+    for store in [&store, &folder.store()] {
+        assert_eq!(apply(store, first.clone()), cursor);
+        assert_eq!(counted(store, 2), Ok((2, 2)));
+    }
 }

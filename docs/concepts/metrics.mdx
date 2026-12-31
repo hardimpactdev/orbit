@@ -115,7 +115,7 @@ The Metrics node also computes the report of [`task:insights`](/api/task/task-in
 
 The Hub sends the node the facts of each top-level task that is open or had something happen in the last 12 weeks. Facts are IDs, states, times, counts, model names and error codes. Titles, briefs, messages and conversations stay on the Hub.
 
-The Hub keeps the task history, and the node only has a copy of these facts. The Hub sends what changed every 30 seconds, and before a report if something is missing. When the node was away, the copy continues where it stopped. If you restore a backup of the Hub, Orbit makes a new copy. [`metrics:disable`](/api/metrics/disable) deletes it. A node that is offline then keeps an unused copy.
+The Hub keeps the task history, and the node only has a copy of these facts. The Hub sends what changed every 2 seconds. Until the node has it, the report answers `503` with the reason `catching_up`. When the node was away, the copy continues where it stopped. If you restore a backup of the Hub, Orbit makes a new copy. [`metrics:disable`](/api/metrics/disable) deletes it. A node that is offline then keeps an unused copy.
 
 <div className="flow-at" data-chart="metrics/task-facts"></div>
 

@@ -134,6 +134,8 @@ impl rpc::Handler for Desk {
         };
         Ok(task_insights::Cursor {
             epoch: Some(page.epoch),
+            copy: Some(page.copy),
+            seed: page.start.map_or(0, |start| start.seed),
             revision: page.upto,
             gap: page.tasks.is_empty(),
         })
@@ -145,6 +147,8 @@ impl rpc::Handler for Desk {
         self.note(&query);
         Ok(task_insights::Reply::Behind(task_insights::Cursor {
             epoch: Some(query.epoch),
+            copy: None,
+            seed: 0,
             revision: query.revision,
             gap: query.deploying.contains(&3),
         }))
@@ -427,7 +431,11 @@ fn valid_calls() -> Vec<Case> {
             &task_insights::FactsCall::Apply(task_insights::Changes {
                 format: task_insights::FORMAT,
                 epoch: handoff,
-                fresh: false,
+                copy: handoff,
+                start: Some(task_insights::Start {
+                    replaces: None,
+                    seed: 12,
+                }),
                 after: 4,
                 upto: 9,
                 at: counted.end,
@@ -439,6 +447,8 @@ fn valid_calls() -> Vec<Case> {
             }),
             Ok(task_insights::Cursor {
                 epoch: Some(handoff),
+                copy: Some(handoff),
+                seed: 12,
                 revision: 9,
                 gap: false,
             }),
@@ -454,6 +464,8 @@ fn valid_calls() -> Vec<Case> {
             },
             Ok(task_insights::Reply::Behind(task_insights::Cursor {
                 epoch: Some(handoff),
+                copy: None,
+                seed: 0,
                 revision: 9,
                 gap: true,
             })),

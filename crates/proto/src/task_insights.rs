@@ -10,6 +10,10 @@
 //! that does not follow the cursor leaves a gap, and the node answers no report until the missing pages came. A database
 //! restore turns the revisions back and starts another epoch, and then the copy is made anew.
 //!
+//! A new copy begins with its seed: of the changes up to then, only the tasks that matter, and nothing about the others. Each
+//! copy has an identity, and its first page names the copy it takes the place of. So a first page that comes again, however
+//! late, takes the place of nothing.
+//!
 //! A question ([`Query`]) names the revision the answer has to include, so a node that is behind says so instead
 //! ([`Reply::Behind`]).
 
@@ -241,20 +245,32 @@ impl Facts {
 }
 
 /// One page of changed tasks, in the order of their revisions. It holds every task whose latest revision is after
-/// [`Self::after`] and up to [`Self::upto`].
+/// [`Self::after`] and up to [`Self::upto`]. In the seed of a copy ([`Start::seed`]) it leaves out those that do not matter,
+/// as the copy never had them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Changes {
     /// [`FORMAT`] of the Hub.
     pub format: u32,
     /// The epoch the revisions are of.
     pub epoch: Uuid,
-    /// The page is the first of a new copy, and what the node has goes.
-    pub fresh: bool,
+    /// The copy that the page is for.
+    pub copy: Uuid,
+    /// The page is the first one of that copy.
+    pub start: Option<Start>,
     pub after: u64,
     pub upto: u64,
     /// When the Hub read the page. It ends what [`Facts::matter`] keeps.
     pub at: DateTime<Utc>,
     pub tasks: Vec<Change>,
+}
+
+/// How a new copy begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    /// The copy that the node said it has, which goes. A node with another one keeps that.
+    pub replaces: Option<Uuid>,
+    /// The newest revision when the copy began.
+    pub seed: u64,
 }
 
 /// What became of one task at a revision.
@@ -271,6 +287,9 @@ pub struct Change {
 pub struct Cursor {
     /// `None` without a copy.
     pub epoch: Option<Uuid>,
+    pub copy: Option<Uuid>,
+    /// [`Start::seed`] of the copy.
+    pub seed: u64,
     /// Every change up to this one is in the copy.
     pub revision: u64,
     /// Whether later changes came without the ones before them.

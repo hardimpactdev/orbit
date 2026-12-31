@@ -143,6 +143,16 @@ impl MetricsNode {
         self.trouble.lock().unwrap().pages = pages;
     }
 
+    /// Puts another copy in the place of this one: what an agent has that got `pages` and nothing else.
+    pub(crate) fn have_only(&self, pages: &[FactsCall]) -> Cursor {
+        std::fs::remove_file(self.folder.path().join("facts")).unwrap();
+        self.restart();
+        for page in pages {
+            self.sync(page.clone());
+        }
+        self.sync(FactsCall::Ask)
+    }
+
     pub(crate) fn sync(&self, call: FactsCall) -> Cursor {
         self.store.lock().unwrap().sync(call).unwrap()
     }

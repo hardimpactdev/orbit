@@ -14,7 +14,7 @@ use super::webhook::{
     red_ci_node_order, red_ci_task, repairs,
 };
 use super::*;
-use crate::api::metrics_node_tests::MetricsNode;
+use crate::api::metrics_node_tests::{self, MetricsNode};
 
 const MAIN_RED: &str = "tasks.pr_merge.main_red";
 
@@ -1249,6 +1249,7 @@ async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_f
 
 /// The oldest red task pull request in the open snapshot of `task:insights`, by task.
 async fn oldest_red(s: &TestState) -> Value {
+    metrics_node_tests::tick().await.unwrap();
     let (status, body) = call(s, Method::GET, "/api/v1/task-insights?period=24h", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["open"]["oldest_red_pr"]["task_id"].clone()

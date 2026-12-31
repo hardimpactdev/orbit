@@ -6,24 +6,58 @@
 //! restarted halfway all go on from the node's own cursor. A copy that no page can follow is made anew: one of another epoch,
 //! from before the database was restored, or one with a gap that is not repaired by going on.
 //!
-//! [`tick`] does all of that in the background. A request for the report sends one page at most.
+//! The seed of a new copy has only the tasks that can matter ([`SEED`]). They are found by indexes on their state and times, so
+//! it takes as much as the report needs and not as much as there is. After the seed every changed task is sent, also one that
+//! went.
+//!
+//! [`tick`] does all of that, in the background only. A request for the report reads no facts and sends none.
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use chrono::{DateTime, Utc};
 use laravel::db::Connection;
 use orbit_extension::{
     Host, HostResult,
     task_insights::{
-        Agent, Change, Changes, Cursor, FORMAT, Facts, FactsCall, PAGE, Unavailable, Usage, horizon,
+        Agent, Change, Changes, Cursor, FORMAT, Facts, FactsCall, PAGE, Start, Unavailable, Usage,
+        horizon,
     },
 };
 use uuid::Uuid;
 
 use super::insights;
 
-/// How often the node is brought up to date without a request.
-pub(crate) const PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the node is brought up to date. A request is refused from a change until then, so it is short. While nothing
+/// changed it takes a look at the newest revision, and the node is not asked.
+pub(crate) const PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the Hub remembers of the node until it restarts, to leave it alone while there is nothing to tell.
+#[derive(Debug, Default)]
+pub(crate) struct Follower {
+    known: Mutex<Known>,
+}
+
+#[derive(Debug, Default)]
+struct Known {
+    /// The node and how far it said it was.
+    node: Option<(String, Cursor)>,
+    /// Whether the last attempt failed, which the log says once.
+    failing: bool,
+}
+
+impl Follower {
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The node is not where it was, so the next [`tick`] asks it.
+    pub(super) fn ask_again(&self) {
+        self.known().node = None;
+    }
+}
 
 /// The most bytes of facts in a page of more than one task. Sealed for the node, such a page is still well below 1 MiB.
 const BYTES: usize = 400 * 1024;
@@ -76,58 +110,128 @@ pub(super) async fn head(db: &Connection) -> laravel::Result<Head> {
     })
 }
 
-/// Brings the copy on the Metrics node up to date. Without a node there is nothing to do.
+/// Brings the copy on the Metrics node up to date. Without a node there is nothing to do. One that does not answer is tried
+/// again at the next tick.
 pub(crate) async fn tick() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(crate::database_error)?;
+    let follower = laravel::resolve::<Follower>()
+        .await
+        .map_err(crate::database_error)?;
     let Some(node) = insights::node(&*host).await? else {
+        follower.ask_again();
         return Ok(());
     };
-    let db = host.database()?;
-    let mut cursor = host.metrics_task_facts(&node, &FactsCall::Ask).await?;
-    while !head(&db)
+    let known = follower.known().node.take();
+    let known = known.and_then(|(of, cursor)| (of == node).then_some(cursor));
+    let result = follow(&*host, &host.database()?, &node, known).await;
+    let failed = result.is_err();
+    {
+        let mut state = follower.known();
+        if failed && !state.failing {
+            tracing::warn!("the Metrics node does not take the task facts; Orbit goes on trying");
+        }
+        state.failing = failed;
+        state.node = result.as_ref().ok().map(|cursor| (node, *cursor));
+    }
+    match result {
+        // It says so to whoever asks for the report.
+        Err(refusal) if refusal.status == 503 => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// Sends `node` every page there is after its cursor, which is `known` or asked for, and answers where it is then.
+async fn follow(
+    host: &dyn Host,
+    db: &Connection,
+    node: &str,
+    known: Option<Cursor>,
+) -> HostResult<Cursor> {
+    let mut cursor = match known {
+        Some(cursor) => cursor,
+        None => host.metrics_task_facts(node, &FactsCall::Ask).await?,
+    };
+    while !head(db)
         .await
         .map_err(crate::database_error)?
         .reached(cursor)
     {
-        let next = step(&*host, &db, &node, cursor).await?;
+        let page = page(db, cursor, Utc::now())
+            .await
+            .map_err(crate::database_error)?;
+        let next = host
+            .metrics_task_facts(node, &FactsCall::Apply(page))
+            .await?;
         // It took nothing, so the same page would come again.
         if next == cursor {
             return Err(Unavailable::Node.refusal());
         }
         cursor = next;
     }
-    Ok(())
+    Ok(cursor)
 }
 
-/// Sends `node` the page after `cursor`, or the first one of a new copy, and answers how far it is then.
-pub(super) async fn step(
-    host: &dyn Host,
-    db: &Connection,
-    node: &str,
-    cursor: Cursor,
-) -> HostResult<Cursor> {
-    let page = page(db, cursor, Utc::now())
-        .await
-        .map_err(crate::database_error)?;
-    host.metrics_task_facts(node, &FactsCall::Apply(page)).await
-}
+/// The tasks a new copy can need, with their revisions: those that have not ended, those that started, ended or merged, were
+/// flagged or had a run fail since the day `?3`, and those whose unmerged pull request is open. The time of day is left to
+/// [`Facts::matter`], as stored times differ in their form after the date.
+///
+/// Each part reads only its own range of an index. The indexes on tasks are named, as SQLite would rather go through every task
+/// without a parent, which is the whole history. The `+` leaves the number of a pull request without an affinity, which the
+/// index on the publications does not have either.
+const SEED: &str = "SELECT DISTINCT r.task_id, r.revision
+     FROM (SELECT id FROM tasks INDEXED BY tasks_group_ended WHERE parent_id IS NULL AND ended_at IS NULL
+           UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_ended WHERE parent_id IS NULL AND ended_at >= ?3
+           UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_merged WHERE parent_id IS NULL AND merged_at >= ?3
+           UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_started WHERE parent_id IS NULL AND started_at >= ?3
+           UNION ALL SELECT task_id FROM task_attention_events WHERE flagged_at >= ?3
+           UNION ALL SELECT task_id FROM task_turn_failures WHERE failed_at >= ?3
+           UNION ALL SELECT p.task_id FROM pull_requests q
+                     CROSS JOIN task_publications p ON json_extract(p.pull_request, '$.number') = +q.number
+                     CROSS JOIN tasks t ON t.id = p.task_id AND t.project_id = q.project_id
+                     WHERE q.state = 'open' AND t.merged_at IS NULL) e
+     CROSS JOIN task_fact_revisions r ON r.task_id = e.id
+     WHERE r.revision > ?1 AND r.revision <= ?2
+     ORDER BY r.revision LIMIT ?4";
 
-/// The page after `cursor` at `now`. Any later change of a task in it has a later revision, so it comes again.
+/// Every task that changed after a revision, also one that is gone.
+const CHANGED: &str = "SELECT task_id, revision FROM task_fact_revisions
+     WHERE revision > ?1 AND revision <= ?2 AND ?3 IS NOT NULL ORDER BY revision LIMIT ?4";
+
+/// The page after `cursor` at `now`, or the first one of a new copy. Any later change of a task in it has a later revision, so
+/// it comes again.
 pub(super) async fn page(
     db: &Connection,
     cursor: Cursor,
     now: DateTime<Utc>,
 ) -> laravel::Result<Changes> {
     let head = head(db).await?;
-    let fresh = !head.follows(cursor);
-    let after = if fresh { 0 } else { cursor.revision };
-    let limit = i64::try_from(PAGE).unwrap_or(i64::MAX);
+    let going_on = cursor.copy.filter(|_| head.follows(cursor));
+    let (copy, start, after, seed) = if let Some(copy) = going_on {
+        (copy, None, cursor.revision, cursor.seed)
+    } else {
+        let start = Start {
+            replaces: cursor.copy,
+            seed: head.revision,
+        };
+        (Uuid::new_v4(), Some(start), 0, start.seed)
+    };
+    // A task that changes during the seed gets a later revision, so nothing before its end tells of one that the copy has.
+    let seeding = start.is_some() || after < seed;
+    let (select, end) = if seeding {
+        (SEED, seed)
+    } else {
+        (CHANGED, head.revision)
+    };
+    let since = horizon(now);
+    let integer = |revision: u64| i64::try_from(revision).unwrap_or(i64::MAX);
     let changed = db
-        .query("SELECT task_id, revision FROM task_fact_revisions WHERE revision > ?1 ORDER BY revision LIMIT ?2")
-        .bind(i64::try_from(after).unwrap_or(i64::MAX))
-        .bind(limit)
+        .query(select)
+        .bind(integer(after))
+        .bind(integer(end))
+        .bind(since.format("%Y-%m-%d").to_string())
+        .bind(i64::try_from(PAGE).unwrap_or(i64::MAX))
         .select()
         .await?
         .iter()
@@ -136,11 +240,11 @@ pub(super) async fn page(
     let last = changed.len() < PAGE;
     let ids: Vec<i64> = changed.iter().map(|(task, _)| *task).collect();
     let mut facts = facts(db, &ids).await?;
-    let since = horizon(now);
     let mut page = Changes {
         format: FORMAT,
         epoch: head.epoch,
-        fresh,
+        copy,
+        start,
         after,
         upto: after,
         at: now,
@@ -154,14 +258,16 @@ pub(super) async fn page(
             return Ok(page);
         }
         page.upto = revision;
-        page.tasks.push(Change {
-            task,
-            revision,
-            facts,
-        });
+        if facts.is_some() || !seeding {
+            page.tasks.push(Change {
+                task,
+                revision,
+                facts,
+            });
+        }
     }
     if last {
-        page.upto = page.upto.max(head.revision);
+        page.upto = end;
     }
     Ok(page)
 }
@@ -208,8 +314,8 @@ const FACTS: &str = concat!(
                      WHERE v.target_type = 'task' AND v.target_id = CAST(t.id AS TEXT)
                        AND v.command IN (SELECT value FROM json_each(?2))
                        AND v.method <> 'SYSTEM' AND v.http_status BETWEEN 200 AND 299),
-        'maintenance', ", is!("EXISTS (SELECT 1 FROM task_maintenance_rounds r, json_each(r.task_ids) j
-                                       WHERE r.project_id = t.project_id AND j.type = 'integer' AND j.value = t.id)
+        'maintenance', ", is!("EXISTS (SELECT 1 FROM task_maintenance_round_tasks r
+                                       WHERE r.task_id = t.id AND r.project_id = t.project_id)
                                OR EXISTS (SELECT 1 FROM task_main_repairs r
                                           WHERE r.project_id = t.project_id AND r.task_id = t.id)"), ",
         'changes_requested', ", is!("EXISTS (SELECT 1 FROM task_handoffs h
@@ -269,7 +375,7 @@ const FACTS: &str = concat!(
 async fn facts(db: &Connection, ids: &[i64]) -> laravel::Result<HashMap<i64, Facts>> {
     let unreadable = |error: serde_json::Error| laravel::Error::msg(error.to_string());
     db.query(FACTS)
-        .bind(insights::json(&ids)?)
+        .bind_visible(insights::json(&ids)?)
         .bind(insights::json(&OPERATOR_VERBS)?)
         .bind(crate::turn_failures::FLAG)
         .select()

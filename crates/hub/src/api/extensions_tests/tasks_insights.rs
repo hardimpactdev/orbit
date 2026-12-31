@@ -221,7 +221,9 @@ async fn operator(task: i64, command: &str, at: DateTime<Utc>) {
     .unwrap();
 }
 
+/// The report after the background told the node what changed.
 async fn report(s: &TestState, query: &str) -> Value {
+    metrics_node::tick().await.unwrap();
     let (status, body) = call(s, Method::GET, &format!("{PATH}?{query}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"].clone()
@@ -239,11 +241,6 @@ async fn unavailable(s: &TestState, reason: &str) {
         assert_eq!(body["error"]["details"], json!({"reason": reason}));
         assert!(body.get("data").is_none());
     }
-}
-
-/// Whether the page starts a new copy.
-fn fresh(page: &FactsCall) -> bool {
-    matches!(page, FactsCall::Apply(page) if page.fresh)
 }
 
 /// Up to which revision the page goes.
@@ -788,9 +785,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
     // What the node got comes again, all of it and out of order: nothing counts twice. Its next process has the same copy.
     let pages = metrics.pages();
     assert!(pages.len() > 1);
-    let repeated = pages
-        .iter()
-        .chain(pages.iter().rev().filter(|page| !fresh(page)));
+    let repeated = pages.iter().chain(pages.iter().rev());
     for page in repeated {
         metrics.sync(page.clone());
     }
@@ -829,6 +824,8 @@ async fn tasks_insights_answer_short_periods_over_http_and_mcp(app: Application)
     for _ in 0..2 {
         task(beta, None, "completed", None, Some(now), None, None).await;
     }
+
+    metrics_node::tick().await.unwrap();
 
     for (period, buckets, minutes) in [
         ("1h", 12, 5),
@@ -1528,14 +1525,13 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
     .await
     .unwrap();
     metrics.sync(FactsCall::Forget);
+    unavailable(&s, "catching_up").await;
     metrics.take_pages(Some(1));
-    let away = metrics_node::tick().await.unwrap_err();
-    assert_eq!((away.status, away.code), (503, "task_insights.unavailable"));
+    metrics_node::tick().await.unwrap();
     let begun = metrics.sync(FactsCall::Ask);
-    assert_eq!(
-        begun.revision,
-        metrics.pages().last().map(upto).unwrap() - PAGE as u64
-    );
+    let started = metrics.pages().into_iter().rev().nth(1).unwrap();
+    assert_eq!((begun.revision, begun.gap), (upto(&started), false));
+    assert!(begun.revision < begun.seed);
     unavailable(&s, "catching_up").await;
     // Meanwhile a deploy is verified late, one is rolled back and a task is deleted, on both sides of where the copy is.
     let change = async |sql: &'static str, number: i64| {
@@ -1577,7 +1573,7 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
     };
     settled(count - 2, 4, 2).await;
 
-    // A verification, a rollback of it and a delete come late, each once. The pages before them come again and are stale.
+    // A verification, a rollback of it and a delete come late, each once.
     let first = metrics.pages().len();
     change(VERIFIED, 5).await;
     settled(count - 2, 5, 2).await;
@@ -1585,31 +1581,47 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
     settled(count - 2, 5, 3).await;
     change(DELETED, 5).await;
     settled(count - 3, 4, 2).await;
-    let late = metrics.pages().split_off(first);
-    let [_, rolled_back, deleted] = &late[..] else {
-        panic!("one page for each: {late:?}");
+    let pages = metrics.pages();
+    let [_, rolled_back, deleted] = &pages[first..] else {
+        panic!("one page for each: {:?}", &pages[first..]);
     };
+    // Every page that the node ever got comes again, each alone: also the first one of this copy and of the one before.
     let whole = metrics.sync(FactsCall::Ask);
-    for page in late.iter().rev().chain(&late) {
+    for page in pages.iter().rev().chain(&pages) {
         assert_eq!(metrics.sync(page.clone()), whole);
     }
     metrics.restart();
+    for page in &pages {
+        assert_eq!(metrics.sync(page.clone()), whole);
+    }
     settled(count - 3, 4, 2).await;
     assert_eq!(metrics.pages().len(), first + 3, "nothing was sent again");
 
-    // The rollback never came: the copy answers nothing, whatever the agent does, until it is repaired.
-    let pages = metrics.pages();
-    for page in pages
+    // Another agent never got the rollback: it has every other page of this copy, and answers nothing until that is repaired.
+    let own =
+        |page: &&FactsCall| matches!(page, FactsCall::Apply(page) if Some(page.copy) == whole.copy);
+    let pages: Vec<FactsCall> = pages.iter().filter(own).cloned().collect();
+    let complete = metrics.have_only(&pages);
+    assert_eq!((complete.revision, complete.gap), (whole.revision, false));
+    let without: Vec<FactsCall> = pages
         .iter()
-        .filter(|page| *page != rolled_back && *page != deleted)
-    {
-        metrics.sync(page.clone());
-    }
-    let gap = metrics.sync(deleted.clone());
-    assert!(gap.gap && gap.revision < whole.revision, "{gap:?}");
+        .filter(|page| *page != rolled_back)
+        .cloned()
+        .collect();
+    assert_eq!(without.len(), pages.len() - 1);
+    let gap = metrics.have_only(&without);
+    assert!(gap.gap && gap.revision < upto(rolled_back), "{gap:?}");
+    assert_eq!(
+        metrics.sync(pages[0].clone()),
+        gap,
+        "the first page repairs nothing"
+    );
+    assert_eq!(metrics.sync(deleted.clone()), gap);
     metrics.restart();
     metrics.take_pages(Some(0));
-    unavailable(&s, "node_unavailable").await;
+    unavailable(&s, "catching_up").await;
+    metrics_node::tick().await.unwrap();
+    unavailable(&s, "catching_up").await;
     metrics.take_pages(None);
     settled(count - 3, 4, 2).await;
     assert_eq!(metrics.sync(FactsCall::Ask), whole);
@@ -2595,7 +2607,7 @@ async fn tasks_insights_splits_task_queue_wait(app: Application) {
     );
 
     // Asked a week later, this window is the one before, with the same waits. A page that comes again adds no sample.
-    for page in metrics.pages().iter().rev().filter(|page| !fresh(page)) {
+    for page in metrics.pages().iter().rev() {
         metrics.sync(page.clone());
     }
     let next = metrics.report_at(from + TimeDelta::days(13));
@@ -2631,7 +2643,7 @@ async fn tasks_insights_are_never_computed_on_the_hub(app: Application) {
         let id = task(project, None, "completed", Some(now), Some(now), None, None).await;
         agent(id, id, "implementer", "m", Usage::Complete(100)).await;
     }
-    report(&s, "period=24h").await;
+    metrics_node::tick().await.unwrap();
 
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&log);
@@ -2720,4 +2732,136 @@ async fn tasks_insights_are_never_computed_on_the_hub(app: Application) {
         assert_eq!(switch(&s, slug, "enable").await.0, StatusCode::OK);
     }
     assert_eq!(report(&s, "period=24h").await["current"]["tasks"], 4);
+}
+
+/// A task changed, and the background has not told the node yet: a read says so, and neither reads the history nor sends it.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_wait_for_the_background_after_a_change(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now();
+    let changed = task(alpha, None, "completed", Some(now), Some(now), None, None).await;
+    task(beta, None, "completed", Some(now), Some(now), None, None).await;
+    metrics_node::tick().await.unwrap();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| sink.lock().unwrap().push(query.sql.clone()));
+    db::sql("UPDATE tasks SET merged_at = ended_at WHERE id = ?1")
+        .unwrap()
+        .bind(changed)
+        .statement()
+        .await
+        .unwrap();
+    log.lock().unwrap().clear();
+    let sent = metrics.asked(kind::METRICS_TASK_FACTS).len();
+    // Over HTTP and MCP, again and again.
+    for _ in 0..2 {
+        unavailable(&s, "catching_up").await;
+    }
+    let read = std::mem::take(&mut *log.lock().unwrap());
+    assert!(!read.is_empty());
+    for sql in read {
+        for table in [
+            "task_handoffs",
+            "task_agents",
+            "task_checks",
+            "task_turn_failures",
+            "FROM tasks",
+        ] {
+            assert!(!sql.contains(table), "{sql}");
+        }
+    }
+    assert_eq!(metrics.asked(kind::METRICS_TASK_FACTS).len(), sent);
+
+    metrics_node::tick().await.unwrap();
+    for (project, merged) in [(alpha, 1), (beta, 0)] {
+        let data = report(&s, &format!("period=24h&project_id={project}")).await;
+        assert_eq!(
+            (&data["current"]["tasks"], &data["current"]["merged"]),
+            (&json!(1), &json!(merged))
+        );
+    }
+}
+
+/// What a new copy reads is found by index in every table of the Hub's schema, so an archive makes it no slower.
+#[laravel::test(app = metrics_node::app)]
+async fn tasks_insights_seed_reads_by_index_only(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    laravel::db::listen(move |query| {
+        sink.lock()
+            .unwrap()
+            .push((query.sql.clone(), query.bindings.len()));
+    });
+    let _metrics = MetricsNode::start(&app, &s).await;
+    let read = std::mem::take(&mut *log.lock().unwrap());
+    // How the statement with `part` finds its rows: every step that searches or goes through something.
+    let plan = async |part: &str| -> Vec<String> {
+        let (sql, bindings) = read.iter().find(|(sql, _)| sql.contains(part)).unwrap();
+        let explain = laravel::db::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+        let db = laravel::db::default_connection().unwrap();
+        let mut query = db.query(explain);
+        for _ in 0..*bindings {
+            query = query.bind("[]");
+        }
+        let steps = query.select().await.unwrap();
+        // An index that holds all that is read is no other way to find it.
+        let steps = steps
+            .iter()
+            .map(|row| row.try_get::<String>(3).unwrap().replace("COVERING ", ""));
+        steps
+            .filter(|step| step.starts_with("SEARCH") || step.starts_with("SCAN"))
+            .collect()
+    };
+    // The tasks that can matter: each kind by its own range, whatever else there is.
+    assert_eq!(
+        plan("CROSS JOIN task_fact_revisions").await,
+        [
+            "SEARCH tasks USING INDEX tasks_group_ended (ended_at=?)",
+            "SEARCH tasks USING INDEX tasks_group_ended (ended_at>?)",
+            "SEARCH tasks USING INDEX tasks_group_merged (merged_at>?)",
+            "SEARCH tasks USING INDEX tasks_group_started (started_at>?)",
+            "SEARCH task_attention_events USING INDEX task_attention_events_flagged (flagged_at>?)",
+            "SEARCH task_turn_failures USING INDEX task_turn_failures_failed (failed_at>?)",
+            "SEARCH q USING INDEX pull_requests_state_order (state=?)",
+            "SEARCH p USING INDEX task_publications_number (<expr>=?)",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            "SCAN e",
+            "SEARCH r USING INTEGER PRIMARY KEY (rowid=?)",
+        ]
+    );
+    // Their facts: by the task or by what it names. Gone through whole are only the lists of the statement and its own parts.
+    let facts = plan("'changes_requested'").await;
+    let searched = |table: &str| {
+        facts
+            .iter()
+            .any(|step| step.starts_with(&format!("SEARCH {table} USING")))
+    };
+    for table in ["t", "p", "v", "h", "g", "c", "e", "f", "r", "q", "s"] {
+        assert!(searched(table), "{table} in {facts:#?}");
+    }
+    assert!(
+        facts
+            .iter()
+            .any(|step| step.contains("(task_id=? AND project_id=?)")),
+        "{facts:#?}"
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|step| step.contains("task_main_repairs_task (task_id=?)")),
+        "{facts:#?}"
+    );
+    for step in facts.iter().filter(|step| step.starts_with("SCAN")) {
+        let whole = ["json_each", "CONSTANT", "(subquery", "a"];
+        let of = step.split([' ', '-']).nth(1).unwrap();
+        let own = whole.contains(&of);
+        assert!(own, "{step} in {facts:#?}");
+    }
 }
