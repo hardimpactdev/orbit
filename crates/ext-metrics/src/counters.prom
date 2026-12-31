@@ -1,0 +1,99 @@
+# HELP orbit_counter_epoch_start_timestamp_seconds When the epoch of every counter here started. A database restore starts another one.
+# TYPE orbit_counter_epoch_start_timestamp_seconds gauge
+orbit_counter_epoch_start_timestamp_seconds{epoch="e1"} 1800000000.5
+# HELP orbit_operations_total Finished Operations by recorded kind, recorded node and first final status.
+# TYPE orbit_operations_total counter
+orbit_operations_total{epoch="e1",kind="node.converge",node="*",status="failed"} 1
+# HELP orbit_operations_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_operations_baseline_timestamp_seconds gauge
+orbit_operations_baseline_timestamp_seconds{epoch="e1",kind="node.converge",node="*",status="failed",baseline="missing"} 1800000000.5
+# HELP orbit_operation_duration_seconds Time from the creation of an Operation to its finish by recorded kind.
+# TYPE orbit_operation_duration_seconds histogram
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="1"} 1
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="5"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="15"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="30"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="60"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="120"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="300"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="600"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="1200"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="1800"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="3600"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="7200"} 3
+orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="+Inf"} 3
+orbit_operation_duration_seconds_sum{epoch="e1",kind="a\"b\\c"} 7.25
+orbit_operation_duration_seconds_count{epoch="e1",kind="a\"b\\c"} 3
+# HELP orbit_operation_duration_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_operation_duration_baseline_timestamp_seconds gauge
+orbit_operation_duration_baseline_timestamp_seconds{epoch="e1",kind="a\"b\\c",baseline="zero"} 1800000000.5
+# HELP orbit_merge_to_production_seconds Time from a merge to the finish of the first production release that has it.
+# TYPE orbit_merge_to_production_seconds histogram
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="60"} 1
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="180"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="300"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="600"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="1200"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="3600"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="7200"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="21600"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="86400"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="259200"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="604800"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="2592000"} 3
+orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="+Inf"} 3
+orbit_merge_to_production_seconds_sum{epoch="e1",project_id="7"} 90
+orbit_merge_to_production_seconds_count{epoch="e1",project_id="7"} 3
+# HELP orbit_merge_to_production_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_merge_to_production_baseline_timestamp_seconds gauge
+orbit_merge_to_production_baseline_timestamp_seconds{epoch="e1",project_id="7",baseline="zero"} 1800000000.5
+# HELP orbit_task_results_total Top-level tasks by the result they first ended with.
+# TYPE orbit_task_results_total counter
+orbit_task_results_total{epoch="e1",project_id="7",result="completed"} 2
+# HELP orbit_task_results_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_results_baseline_timestamp_seconds gauge
+orbit_task_results_baseline_timestamp_seconds{epoch="e1",project_id="7",result="completed",baseline="zero"} 1800000000.5
+# HELP orbit_task_merges_total Top-level tasks whose pull request merged, counted at the merge and not at the end of the task.
+# TYPE orbit_task_merges_total counter
+orbit_task_merges_total{epoch="e1",project_id="7"} 4
+# HELP orbit_task_merges_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_merges_baseline_timestamp_seconds gauge
+orbit_task_merges_baseline_timestamp_seconds{epoch="e1",project_id="7",baseline="zero"} 1800000000.5
+# HELP orbit_task_reviews_total Reviews of tasks that gave a verdict.
+# TYPE orbit_task_reviews_total counter
+orbit_task_reviews_total{epoch="e1",project_id="7",verdict="changes_requested"} 5
+# HELP orbit_task_reviews_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_reviews_baseline_timestamp_seconds gauge
+orbit_task_reviews_baseline_timestamp_seconds{epoch="e1",project_id="7",verdict="changes_requested",baseline="zero"} 1800000000.5
+# HELP orbit_task_attention_total Times that a top-level task needed attention by reason.
+# TYPE orbit_task_attention_total counter
+orbit_task_attention_total{epoch="e1",project_id="7",cause="turn_failed"} 1
+# HELP orbit_task_attention_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_attention_baseline_timestamp_seconds gauge
+orbit_task_attention_baseline_timestamp_seconds{epoch="e1",project_id="7",cause="turn_failed",baseline="missing"} 1800000000.5
+# HELP orbit_task_delivery_duration_seconds Time from the start of a top-level task to its merge, and to its completion. A merged task is in both.
+# TYPE orbit_task_delivery_duration_seconds histogram
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="300"} 1
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="900"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="1800"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="3600"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="7200"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="14400"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="28800"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="43200"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="86400"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="172800"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="345600"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="604800"} 3
+orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="+Inf"} 3
+orbit_task_delivery_duration_seconds_sum{epoch="e1",project_id="7",until="merge"} 90.5
+orbit_task_delivery_duration_seconds_count{epoch="e1",project_id="7",until="merge"} 3
+# HELP orbit_task_delivery_duration_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_delivery_duration_baseline_timestamp_seconds gauge
+orbit_task_delivery_duration_baseline_timestamp_seconds{epoch="e1",project_id="7",until="merge",baseline="zero"} 1800000000.5
+# HELP orbit_task_unattributed_tokens_total Tokens of the same conversations whose usage names no model.
+# TYPE orbit_task_unattributed_tokens_total counter
+orbit_task_unattributed_tokens_total{epoch="e1",type="input"} 9
+# HELP orbit_task_unattributed_tokens_baseline_timestamp_seconds When the series was recorded: at zero, or with its first count when the baseline is missing.
+# TYPE orbit_task_unattributed_tokens_baseline_timestamp_seconds gauge
+orbit_task_unattributed_tokens_baseline_timestamp_seconds{epoch="e1",type="input",baseline="zero"} 1800000000.5

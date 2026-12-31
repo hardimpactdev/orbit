@@ -335,6 +335,63 @@ mod tests {
         assert_eq!(last["meta"]["next_cursor"], Value::Null);
     }
 
+    /// The event counters hold what `activity:list` shows by default, whether it came over HTTP or MCP. A path or tool that
+    /// Orbit does not have is no command and leaves nothing.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn commands_count_as_they_are_listed_and_hold_nothing_that_was_sent(app: Application) {
+        const SENT: &str = "synthetic-secret";
+        let s = state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let platform = Some(json!({"platform": "macos"}));
+        call(&s, Method::PATCH, "/api/v1/nodes/n1", platform).await;
+        for _ in 0..2 {
+            call(&s, Method::GET, "/api/v1/nodes", None).await;
+        }
+        let missing = format!("/api/v1/nodes/{SENT}");
+        call(&s, Method::GET, &missing, None).await;
+        let unknown = format!("/api/v1/{SENT}/x?token={SENT}");
+        for method in [Method::GET, Method::POST] {
+            let (status, _) = call(&s, method, &unknown, Some(json!({"name": SENT}))).await;
+            assert!(status.is_client_error(), "{status}");
+        }
+        for (tool, arguments) in [("node-show", json!({"node": SENT})), (SENT, json!({}))] {
+            let request = s.app.request(Method::POST, "/mcp");
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}});
+            request.json(call).await;
+        }
+
+        let mut listed = std::collections::BTreeMap::new();
+        for row in activities(&s, "").await["data"].as_array().unwrap() {
+            let of = |key: &str| row[key].as_str().unwrap_or("orbit").to_owned();
+            *listed
+                .entry([of("command"), of("caller_node"), of("status")])
+                .or_insert(0) += 1;
+        }
+        assert_eq!(listed.values().sum::<u64>(), 3, "{listed:?}");
+        let all = crate::db::counters::read().await.unwrap();
+        let counted = all.commands.iter().filter(|one| one.value > 0);
+        let counted = counted.map(|one| (one.labels.clone(), one.value)).collect();
+        assert_eq!(listed, counted);
+        let errors: Vec<_> = all.command_errors.iter().collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].labels, ["node:show", "not_found"]);
+        assert_eq!(errors[0].value, 2);
+        assert!(!format!("{all:?}").contains(SENT));
+    }
+
+    /// A command whose name does not look like one would count as `other`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn every_command_can_have_series_of_its_own(_app: Application) {
+        let mut names = crate::api::catalogue().iter().map(|op| op.name);
+        assert_eq!(
+            names.find(|name| !crate::db::counters::is_constant(name)),
+            None
+        );
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn show_returns_the_full_record_without_secrets(app: Application) {
         let s = state(&app).await;
@@ -807,6 +864,67 @@ mod tests {
         // A failed activity:list is recorded; a successful one is not.
         let failed = activities(&s, "?command=activity:list").await;
         assert_eq!(failed["data"].as_array().unwrap().len(), 9);
+    }
+
+    /// A request that was refused before Orbit knew its caller is not the Hub's own work. It has one caller for all of them, and
+    /// the scrape shows neither the address nor anything else of the request.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn a_command_counts_for_its_node_the_hub_or_an_unknown_caller(app: Application) {
+        const SENT: &str = "synthetic-secret";
+        let s = state(&app).await;
+        let stranger = [10, 44, 0, 99];
+        let path = format!("/api/v1/nodes/{SENT}?token={SENT}");
+        let refused = s.app.get(&path).with_ip(stranger).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let tool = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "node-show", "arguments": {"node": SENT}}});
+        let refused = s.app.request(Method::POST, "/mcp").with_ip(stranger);
+        assert_eq!(refused.json(tool).await.status(), StatusCode::FORBIDDEN);
+        // The serving node asks for a node that is not there, and the Hub records work of its own.
+        call(&s, Method::GET, "/api/v1/nodes/missing", None).await;
+        activities::insert(&activities::NewActivity {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            command: "release:alert".into(),
+            method: "INTERNAL".into(),
+            path: "/api/v1/hub".into(),
+            status: "failed",
+            http_status: None,
+            error_code: Some("release.alert_webhook_failed".into()),
+            message: None,
+            caller_node: None,
+            caller_ip: None,
+            target_node: None,
+            target_type: None,
+            target_id: None,
+            operation_id: None,
+            duration_ms: 1,
+            properties: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let all = crate::db::counters::read().await.unwrap();
+        let counted = all.commands.iter().filter(|one| one.value > 0);
+        let counted: Vec<_> = counted
+            .map(|one| (one.labels.each_ref().map(String::as_str), one.value))
+            .collect();
+        let node = orbit_hub_core::testing::SERVING_NODE;
+        let mut expected = [
+            (["node:show", node, "failed"], 1),
+            (["node:show", "unknown", "failed"], 2),
+            (["release:alert", "orbit", "failed"], 1),
+        ];
+        expected.sort();
+        assert_eq!(counted, expected);
+        let refusals = all.command_errors.iter();
+        let mut refusals = refusals.filter(|one| one.labels[1] == "peer.identity_unknown");
+        assert_eq!(refusals.next().map(|one| one.value), Some(2));
+        let shown = format!("{all:?}");
+        assert!(
+            !shown.contains(SENT) && !shown.contains("10.44."),
+            "{shown}"
+        );
     }
 
     #[laravel::test(app = crate::app::testing_mcp)]

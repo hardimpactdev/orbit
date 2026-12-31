@@ -99,6 +99,23 @@ async fn end(id: Option<&String>, result: Result<Value, &str>) {
     db::finish_operation(&op).await.unwrap();
 }
 
+/// How often the event counters counted a run of Project schedule `id`, by status, and how many had a duration.
+async fn counted(id: &str) -> (Vec<(String, u64)>, u64) {
+    let all = db::counters::read().await.unwrap();
+    let runs = all.schedule_runs.into_iter();
+    let runs = runs.filter(|one| one.labels[0] == id && one.value > 0);
+    let mut durations = all.schedule_durations.iter();
+    let own = durations.find(|one| one.labels[0] == id);
+    (
+        runs.map(|one| (one.labels[1].clone(), one.value)).collect(),
+        own.map_or(0, |one| *one.cumulative.last().unwrap()),
+    )
+}
+
+fn once(status: &str) -> Vec<(String, u64)> {
+    vec![(status.to_owned(), 1)]
+}
+
 #[laravel::test(app = app)]
 async fn a_due_schedule_starts_once_per_calendar_time(app: Application) {
     let s = state(&app).await;
@@ -140,7 +157,10 @@ async fn a_due_schedule_starts_once_per_calendar_time(app: Application) {
     assert_eq!(next("due").await, Some(at("2026-12-27T06:00:00Z")));
 
     // A calendar time that has its run starts nothing again.
+    assert_eq!(counted("due").await, (vec![], 0), "it has not ended");
     end(started[0].operation_id.as_ref(), Ok(json!({}))).await;
+    end(started[0].operation_id.as_ref(), Ok(json!({}))).await;
+    assert_eq!(counted("due").await, (once("succeeded"), 1));
     let ended = runs("due").await;
     schedule(p, "due", Some(slot)).await;
     tick(&s, now).await;
@@ -195,6 +215,9 @@ async fn an_overlapping_run_is_skipped_and_stays_skipped(app: Application) {
         .unwrap()
         .unwrap();
     assert_eq!(shown.runs.last_run_status.as_deref(), Some("succeeded"));
+    // A skipped run is none.
+    assert_eq!(counted("forbid").await, (once("succeeded"), 1));
+    assert_eq!(counted("allow").await, (vec![], 0));
 }
 
 /// Every state a Hub can stop in between the claim of a run and the end of its Operation.
@@ -256,6 +279,19 @@ async fn a_restart_loses_no_run_and_leaves_none_open(app: Application) {
         assert_eq!(found[0].status, status, "{id}: {found:?}");
         assert_eq!(found[0].error_code.as_deref(), code, "{id}");
     }
+    // Each end counts once over both restarts. A run that never started has no duration.
+    for (id, status) in [
+        ("disabled", "failed"),
+        ("recorded", "failed"),
+        ("ended", "succeeded"),
+        ("gone", "failed"),
+    ] {
+        let (ended, durations) = counted(id).await;
+        assert_eq!(ended, once(status), "{id}");
+        let started = runs(id).await[0].started_at.is_some();
+        assert_eq!(durations, u64::from(started), "{id}");
+    }
+    assert_eq!(counted("claimed").await, (vec![], 0));
     let linked = runs("recorded").await[0].operation_id.clone();
     assert_eq!(linked, Some(recorded.id.to_string()));
     assert_eq!(operation_count().await, 3, "only the claimed run started");
@@ -297,6 +333,8 @@ async fn a_refused_start_fails_the_scheduled_run_and_records_no_manual_one(app: 
     assert!(error.starts_with("no: "), "{error}");
     assert!(!error.contains(SECRET), "{error}");
     assert_eq!(sdb::open_hub_run("refused").await.unwrap(), None);
+    // The one by hand left no run, so only the other counts.
+    assert_eq!(counted("refused").await, (once("failed"), 0));
 }
 
 /// A due workflow is queued for whoever runs it. The Hub starts no Operation, and a restart leaves the run alone.
@@ -365,4 +403,43 @@ async fn a_due_workflow_waits_in_the_queue(app: Application) {
     assert_eq!(refused.workflow.unwrap().lifecycle_phase, Phase::Terminal);
     assert_eq!(sdb::open_hub_run("gh").await.unwrap(), None);
     assert_eq!(operation_count().await, 0);
+}
+
+/// The end of a task and of a workflow ends their run, once, with the time since it started.
+#[laravel::test(app = app)]
+async fn runs_of_tasks_and_workflows_count_when_they_end(app: Application) {
+    let _state = state(&app).await;
+    let p = project().await;
+    let slot = at("2026-12-27T03:00:00Z");
+    for id in ["task", "unclaimed"] {
+        schedule(p, id, Some(slot)).await;
+    }
+    let (_, run) = claim("task", slot).await.unwrap().unwrap();
+    assert!(sdb::link_task_run(&run.id, 7, slot).await.unwrap());
+    for minutes in [30, 40] {
+        let now = slot + TimeDelta::minutes(minutes);
+        let ended =
+            db::transaction(async |_| sdb::finish_task_run(7, TaskEnd::Cancelled, now).await);
+        ended.await.unwrap();
+    }
+    assert_eq!(counted("task").await, (once("failed"), 1));
+    let all = db::counters::read().await.unwrap();
+    assert_eq!(all.schedule_durations[0].sum_ms, 30 * 60 * 1000);
+
+    let queued = ProjectScheduleRun {
+        workflow: Some(WorkflowRun::queued(slot, None)),
+        ..claim("unclaimed", slot).await.unwrap().unwrap().1
+    };
+    db::sql("DELETE FROM project_schedule_runs WHERE id = ?1")
+        .unwrap()
+        .bind(&queued.id)
+        .delete()
+        .await
+        .unwrap();
+    assert!(sdb::insert_project_schedule_run(&queued).await.unwrap());
+    for _ in 0..2 {
+        let expired = db::transaction(async |_| sdb::workflow::expire_queued(slot).await);
+        expired.await.unwrap();
+    }
+    assert_eq!(counted("unclaimed").await, (once("failed"), 0));
 }

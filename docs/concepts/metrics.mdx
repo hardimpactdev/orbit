@@ -93,6 +93,11 @@ The Hub counts what happens in the fleet as it happens, and Prometheus reads the
 | `orbit_task_delivery_duration_seconds` | `project_id`, `until` | A histogram of the time from a task's start, with buckets from 5 minutes to 7 days. `until` is `merge` or `completion`. |
 | `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
 | `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
+| `orbit_commands_total` | `command`, `caller`, `status` | Commands that [`activity:list`](/api/activity/list) shows by default, `succeeded` or `failed`. `caller` is the name of the calling node, `orbit` or `unknown`. |
+| `orbit_command_errors_total` | `command`, `code` | The failed ones by error code. `code` is `unknown` when the record has none. |
+| `orbit_command_duration_seconds` | `command` | A histogram of how long those commands took, with buckets from 1 millisecond to 1 minute. |
+| `orbit_schedule_runs_total` | `schedule`, `status` | Ended runs of [Schedules](/concepts/schedules), `succeeded`, `failed` or `cancelled`. `schedule` is an ID. |
+| `orbit_schedule_run_duration_seconds` | `schedule` | A histogram of the time from a run's start to its end, with buckets from 1 second to 6 hours. |
 
 `orbit_merge_to_production_seconds` counts merges, not deploys: one deploy can bring several merges or none. Each merge counts once, when Orbit confirms the deploy, with the time at which the deploy finished. A rollback or a later deploy does not count it again. A merge does not count while its first production deploy is not known, for example because GitHub did not say whether an earlier deploy already had it, or while GitHub did not give the time of the merge. It never counts when that deploy finished before the merge. Deploys of a `default` Instance and Hub releases do not count here, also when they verify a task. A merge that was on a `default` Instance first counts at its first production deploy.
 
@@ -102,7 +107,20 @@ A task can merge days before it ends. `orbit_task_merges_total` and `until="merg
 
 `node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. So do the first 64 reasons for attention. Later ones share `other`.
 
-The series of a Project stay when it is destroyed, and no later Project gets its ID.
+A command counts when its activity is recorded. Successful reads do not count, because Orbit records only a sample of them, but failed reads do. `caller` is the node's name at the time of the call, so a renamed node gets new series. It is `orbit` for what the Hub does itself, and `unknown` for a request that was refused before Orbit knew which node sent it. A command that starts an Operation counts when the Hub accepts it, and its duration is the time to that answer. `orbit_operation_duration_seconds` has the time of the work.
+
+A run counts when the Hub learns that it ended. A run on a node counts for its Schedule, whether the timer or a person started it. A run that the Hub starts itself, of an `operation`, a `task` or a `workflow`, counts for its Project schedule. These runs do not count:
+
+- a run that was `skipped`
+- a command that the node could not start, which is a failed `schedule.run` Operation
+- a run of a Schedule that is being removed
+- a run that ended more than 7 days before another one that its node reported first, which can happen when the node was away for that long; the history of its Project schedule still shows it
+
+A run without a known start counts without a duration.
+
+The first 128 commands and the first 128 schedules have their own series, and later ones share `other`. The first 512 pairs of command and caller and the first 256 pairs of command and error code do too. In a later pair, only the caller or the code becomes `other`, so the total of the command stays right. No label holds what a request sent: a request to an unknown path does not count, and a value that does not look like a command, code, node or ID counts as `other`.
+
+The series of a Project or a schedule stay when it is destroyed, and no later one gets its ID.
 
 Counting goes on while the `metrics` or `tasks` extension is off, except that no merge is matched to a deploy while `tasks` is. The switches only hide series: `metrics` all of them, and `tasks` those of tasks, their tokens and their way to production.
 

@@ -503,7 +503,12 @@ async fn records() -> std::collections::BTreeMap<String, Vec<String>> {
             .map(|column| format!("'{column}=' || quote(\"{column}\")"))
             .collect();
         let rows = format!("SELECT {} FROM \"{table}\"", row.join(" || ' ' || "));
-        all.insert(table, read(rows).await);
+        let mut rows = read(rows).await;
+        // It is counted too, under its command. Every other count stays in.
+        if table == "counters" || table == "counter_labels" {
+            rows.retain(|row| !row.contains(" label_1='node:update' "));
+        }
+        all.insert(table, rows);
     }
     all
 }

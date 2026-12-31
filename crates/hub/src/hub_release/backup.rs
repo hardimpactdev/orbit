@@ -1436,6 +1436,12 @@ mod tests {
         let saved = counters(&target.join(DATABASE));
         assert_eq!(saved.0, live.0, "the snapshot is of the live epoch");
         assert_eq!([total(&saved), total(&live)], [1, 3]);
+        let commands = |of: &Counters| {
+            let mut commands = of.1.iter();
+            let labels = "commands node:update test failed";
+            commands.find(|one| one.0 == labels).map(|one| one.1)
+        };
+        assert_eq!([commands(&saved), commands(&live)], [Some(1), Some(3)]);
 
         // A restore that fails before it replaced the database leaves the live epoch and its counts.
         let broken = dir.path().join("broken");
@@ -1453,6 +1459,8 @@ mod tests {
         let restored = counters(&path);
         assert_ne!(restored.0, live.0);
         assert_eq!(total(&restored), 0);
+        assert_eq!(commands(&restored), Some(0));
+        assert!(restored.1.iter().all(|(_, value, _)| *value == 0));
         let labels = |of: &Counters| -> Vec<String> {
             of.1.iter().map(|(labels, ..)| labels.clone()).collect()
         };
@@ -1564,8 +1572,28 @@ mod tests {
         assert_eq!(first.1.iter().filter(|one| release(one)).count(), 3);
     }
 
-    /// Records an Operation of `kind` on the Hub's node and ends it.
+    /// Records an Operation of `kind` on the Hub's node and ends it, and a command that failed.
     async fn ended(kind: &str) -> laravel::Result<()> {
+        db::activities::insert(&db::activities::NewActivity {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            command: "node:update".into(),
+            method: "PATCH".into(),
+            path: "/api/v1/nodes/test".into(),
+            status: "failed",
+            http_status: Some(409),
+            error_code: Some("node.unreachable".into()),
+            message: None,
+            caller_node: Some("test".into()),
+            caller_ip: None,
+            target_node: None,
+            target_type: None,
+            target_id: None,
+            operation_id: None,
+            duration_ms: 2,
+            properties: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        })
+        .await?;
         let mut op = operations::record("hub", kind, serde_json::json!({})).await?;
         op.status = db::Status::Succeeded;
         op.finished_at = Some(chrono::Utc::now());
