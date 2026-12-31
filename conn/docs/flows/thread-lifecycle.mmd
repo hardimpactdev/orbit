@@ -46,6 +46,12 @@ sequenceDiagram
   Server->>Engine: Commit run<br/>runs · messages
   %%> What it does:
   %%> - Writes the new run row and user message item inside one SQLite transaction
+  %%> Pull request watch wakes:
+  %%> - On a watch sync or restart, cancel queued notices that no longer apply and keep only current changes within each pull request. Recheck before a turn, steer or follow-up
+  %%> - Rejoining the merge queue clears removal notices. A newer removal or checks-passed notice replaces the earlier one for that watch
+  %%> - Keep optional failures while those checks still fail. A request for approval counts as a reported check
+  %%> - On restart, recover unclaimed watch steers as held follow-ups in send order. A claimed steer may already have reached the provider
+  %%> - Keep remarks across head and status changes. A merge or close ends earlier notices immediately. Edited messages become user work
   %%> Orbit task wakes:
   %%> - A newer wake cancels older queued wakes for the same task and thread, even when it joins a running turn. Losing ownership cancels older queued wakes. Ending a task keeps its terminal wake
   %%> - Cancel superseded steers still in the outbox. Check again before sending a steer, recovering an unread steer or starting a queued run

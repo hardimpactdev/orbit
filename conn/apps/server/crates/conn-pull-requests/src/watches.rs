@@ -18,7 +18,7 @@ use conn_source_control::{
     pull_requests::{
         link_sync,
         normalize::{array, text},
-        watch::{self, Change, Wake},
+        watch::{self, Wake},
     },
 };
 use conn_support::time::{millis_from_iso, now_ms};
@@ -116,11 +116,9 @@ struct LastRead {
 /// A wake held back so each thread gets one for everything a pass found.
 struct Held {
     group_key: String,
-    target: Target,
-    next: Option<Value>,
-    ended: Option<Value>,
+    thread_id: String,
+    entry: serde_json::Map<String, Value>,
     wake: Wake,
-    includes_remarks: bool,
 }
 
 /// What one pass keeps between passes, pruned to the current watches on every sweep.
@@ -132,7 +130,11 @@ pub(super) struct Watcher {
 }
 
 /// `checksPendingBefore`: lets the engine tell that a push cleared the answer during the read.
-fn identity(target: &Target) -> serde_json::Map<String, Value> {
+fn entry(
+    target: &Target,
+    next: Option<Value>,
+    ended: Option<Value>,
+) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
     map.insert(
         "host".into(),
@@ -144,16 +146,33 @@ fn identity(target: &Target) -> serde_json::Map<String, Value> {
     if let Some(pending) = target.watch.get("checksPending") {
         map.insert("checksPendingBefore".into(), pending.clone());
     }
+    map.insert("watch".into(), next.unwrap_or(Value::Null));
+    if let Some(ended) = ended {
+        map.insert("endedWatch".into(), ended);
+    }
     map
 }
 
-fn wake_json(wake: &Wake, includes_remarks: bool, message_id: &str) -> Value {
-    let mut value = json!({"text": wake.text, "notification": wake.notification(),
-        "messageId": message_id});
-    if includes_remarks {
-        value["includesRemarks"] = json!(true);
+fn command(
+    thread_id: &str,
+    mut entry: serde_json::Map<String, Value>,
+    wake: Option<&Wake>,
+) -> Value {
+    let uuid = conn_support::uuid_v4();
+    entry.insert(
+        "commandId".into(),
+        json!(format!("server:pr-watch:{thread_id}:{uuid}")),
+    );
+    entry.insert("threadId".into(), json!(thread_id));
+    if let Some(wake) = wake {
+        let mut notice = json!({"text":wake.text, "notification":wake.notification(),
+            "messageId": format!("message:pr-watch:{uuid}")});
+        if let Some(remarks) = entry.remove("includesRemarks") {
+            notice["includesRemarks"] = remarks;
+        }
+        entry.insert("wake".into(), notice);
     }
-    value
+    Value::Object(entry)
 }
 
 /// Upstream's `providerFailureReason`: the provider's reason inside a `PullRequestOperationError`.
@@ -230,16 +249,14 @@ impl Watcher {
     /// watching thread's own agent merged or closed it.
     async fn finished(&mut self, group_key: &str, target: &Target, detail: &Value) {
         if self.ended_by_agent(target) {
-            let _ = self.record(target, None, None, None).await;
+            let _ = self.record(target, None, None).await;
             return;
         }
         self.held.push(Held {
             group_key: group_key.to_owned(),
-            target: target.clone(),
-            next: None,
-            ended: None,
+            thread_id: target.thread_id().to_owned(),
+            entry: entry(target, None, None),
             wake: watch::end_message(target.number(), text(&target.link, "url"), detail),
-            includes_remarks: false,
         });
     }
 
@@ -252,27 +269,10 @@ impl Watcher {
         &self,
         target: &Target,
         next: Option<Value>,
-        wake: Option<(&Wake, bool)>,
-        ended: Option<&Value>,
+        wake: Option<&Wake>,
     ) -> Result<(), String> {
-        let uuid = conn_support::uuid_v4();
-        let mut command = identity(target);
-        command.insert(
-            "commandId".into(),
-            json!(format!("server:pr-watch:{}:{uuid}", target.thread_id())),
-        );
-        command.insert("threadId".into(), json!(target.thread_id()));
-        command.insert("watch".into(), next.unwrap_or(Value::Null));
-        if let Some(ended) = ended {
-            command.insert("endedWatch".into(), ended.clone());
-        }
-        if let Some((wake, remarks)) = wake {
-            command.insert(
-                "wake".into(),
-                wake_json(wake, remarks, &format!("message:pr-watch:{uuid}")),
-            );
-        }
-        self.send(Value::Object(command)).await
+        self.send(command(target.thread_id(), entry(target, next, None), wake))
+            .await
     }
 
     /// One pass over every watch, or with `changed` only that pull request's (`pass`).
@@ -341,7 +341,7 @@ impl Watcher {
             self.failures.retain(|key, _| live.contains(key.as_str()));
         }
         for target in &ending {
-            let _ = self.record(target, None, None, None).await;
+            let _ = self.record(target, None, None).await;
         }
         for group in &groups {
             self.read_group(group).await;
@@ -484,7 +484,8 @@ impl Watcher {
             LastRead {
                 at,
                 fingerprint: group.fingerprint.clone(),
-                in_flight: text(&detail, "mergeability") == "unknown"
+                in_flight: detail["inMergeQueue"] == true
+                    || text(&detail, "mergeability") == "unknown"
                     || array(detail.get("checks"))
                         .iter()
                         .any(|c| text(c, "status") == "pending"),
@@ -496,34 +497,30 @@ impl Watcher {
             let report = watch::evaluate(&target.watch, &detail, remarks.as_deref(), now);
             if report.changes.is_empty() {
                 if report.next != target.watch {
-                    let _ = self.record(target, Some(report.next), None, None).await;
+                    let _ = self.record(target, Some(report.next), None).await;
                 }
                 continue;
             }
-            let wake = watch::message(
+            let (wake, fields) = watch::message_with_changes(
                 target.number(),
                 text(&target.link, "url"),
                 text(&detail, "baseBranch"),
                 report.next["headSha"].as_str(),
                 &report,
             );
-            let includes_remarks = report
-                .changes
-                .iter()
-                .any(|c| matches!(c, Change::Remarks(_)));
             // An ending watch keeps what this pass saw, so watching again starts from it.
             let (next, ended) = if report.exhausted {
                 (None, Some(report.next))
             } else {
                 (Some(report.next), None)
             };
+            let mut entry = entry(target, next, ended);
+            entry.extend(fields);
             self.held.push(Held {
                 group_key: group.key.clone(),
-                target: target.clone(),
-                next,
-                ended,
+                thread_id: target.thread_id().to_owned(),
+                entry,
                 wake,
-                includes_remarks,
             });
         }
     }
@@ -539,23 +536,18 @@ impl Watcher {
             outcome: "failed",
             summary: format!("#{}: stopped watching, could not read it", target.number()),
         };
-        if self
-            .record(target, None, Some((&wake, false)), None)
-            .await
-            .is_err()
-        {
-            let _ = self.record(target, None, None, None).await;
+        if self.record(target, None, Some(&wake)).await.is_err() {
+            let _ = self.record(target, None, None).await;
         }
     }
 
     async fn send_one(&mut self, item: &Held) {
         let result = self
-            .record(
-                &item.target,
-                item.next.clone(),
-                Some((&item.wake, item.includes_remarks)),
-                item.ended.as_ref(),
-            )
+            .send(command(
+                &item.thread_id,
+                item.entry.clone(),
+                Some(&item.wake),
+            ))
             .await;
         if result.is_err() {
             self.last_reads.remove(&item.group_key);
@@ -567,43 +559,11 @@ impl Watcher {
         let Some((first, rest)) = items.split_first() else {
             return Ok(());
         };
-        let uuid = conn_support::uuid_v4();
-        let mut command = identity(&first.target);
-        command.insert(
-            "commandId".into(),
-            json!(format!(
-                "server:pr-watch:{}:{uuid}",
-                first.target.thread_id()
-            )),
-        );
-        command.insert("threadId".into(), json!(first.target.thread_id()));
-        command.insert("watch".into(), first.next.clone().unwrap_or(Value::Null));
-        if let Some(ended) = &first.ended {
-            command.insert("endedWatch".into(), ended.clone());
-        }
-        let others: Vec<Value> = rest
-            .iter()
-            .map(|item| {
-                let mut other = identity(&item.target);
-                other.insert("watch".into(), item.next.clone().unwrap_or(Value::Null));
-                if let Some(ended) = &item.ended {
-                    other.insert("endedWatch".into(), ended.clone());
-                }
-                if item.includes_remarks {
-                    other.insert("includesRemarks".into(), json!(true));
-                }
-                Value::Object(other)
-            })
-            .collect();
-        command.insert("others".into(), json!(others));
         let wakes: Vec<Wake> = items.iter().map(|item| item.wake.clone()).collect();
         let combined = watch::combine(&wakes).unwrap_or_else(|| first.wake.clone());
-        let mut wake = wake_json(
-            &combined,
-            first.includes_remarks,
-            &format!("message:pr-watch:{uuid}"),
-        );
-        wake["sections"] = json!(
+        let mut command = command(&first.thread_id, first.entry.clone(), Some(&combined));
+        command["others"] = json!(rest.iter().map(|item| &item.entry).collect::<Vec<_>>());
+        command["wake"]["sections"] = json!(
             items
                 .iter()
                 .map(
@@ -612,8 +572,7 @@ impl Watcher {
                 )
                 .collect::<Vec<_>>()
         );
-        command.insert("wake".into(), wake);
-        self.send(Value::Object(command)).await
+        self.send(command).await
     }
 
     /// `sendHeld`: per thread, one wake for everything this pass found.
@@ -621,7 +580,7 @@ impl Watcher {
         let held = std::mem::take(&mut self.held);
         let mut by_thread: Vec<(String, Vec<Held>)> = Vec::new();
         for item in held {
-            let id = item.target.thread_id().to_owned();
+            let id = item.thread_id.clone();
             match by_thread.iter_mut().find(|(t, _)| *t == id) {
                 Some((_, items)) => items.push(item),
                 None => by_thread.push((id, vec![item])),

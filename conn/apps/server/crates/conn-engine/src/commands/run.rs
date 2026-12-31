@@ -300,24 +300,12 @@ pub(super) fn start_next_queued_as(
             }
             continue;
         }
-        let Some(message) = message.filter(|m| m["notification"]["source"]["kind"] == "monitor")
-        else {
-            break run;
-        };
-        let messages = tx.entities(thread_id, "messages")?;
-        if crate::pull_requests::stale_wake(&thread, &messages, &message) {
+        if let Some(message) = message
+            && crate::pull_requests::for_delivery(tx, thread_id, message)?.is_none()
+        {
             finish_run(tx, thread_id, &run_id, "cancelled", None)?;
             only = None;
             continue;
-        }
-        if let Some(mut current) = crate::pull_requests::current_wake(&thread, &messages, &message)
-        {
-            current["updatedAt"] = json!(tx.now());
-            let mut write = Draft::new(thread_id, "message.updated", current).run(Some(&run_id));
-            if let Some(root) = run["rootNodeId"].as_str() {
-                write = write.node(Some(root));
-            }
-            tx.append(write)?;
         }
         break run;
     };

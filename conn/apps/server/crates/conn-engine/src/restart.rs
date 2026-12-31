@@ -47,6 +47,80 @@ use crate::commands::{self, CommandError, Effect, finish_run};
 use crate::store::{Draft, StoreResult, Tx};
 use crate::time::millis_from_iso;
 
+pub(crate) struct PendingWatchSteer {
+    pub thread_id: String,
+    run_id: String,
+    message_id: String,
+}
+
+/// Process-loss reconciliation cancels every steer. Only unclaimed rows are
+/// known not to have reached a provider, so snapshot those in delivery order.
+pub(crate) fn pending_watch_steers(
+    conn: &rusqlite::Connection,
+) -> StoreResult<Vec<PendingWatchSteer>> {
+    use crate::store::err;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.thread_id, e.payload ->> '$.runId', m.id
+         FROM effect_outbox e JOIN entities m ON m.thread_id = e.thread_id
+           AND m.kind = 'messages' AND m.id = e.payload ->> '$.messageId'
+         WHERE e.effect_type = 'provider-turn.steer' AND e.status = 'pending'
+           AND m.body ->> '$.notification.source.pullRequest' IS NOT NULL
+         ORDER BY e.id",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(PendingWatchSteer {
+                thread_id: row.get(0)?,
+                run_id: row.get(1)?,
+                message_id: row.get(2)?,
+            })
+        })
+        .map_err(err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(err)
+}
+
+pub(crate) fn recover_watch_steers(
+    tx: &mut Tx<'_>,
+    pending: &[PendingWatchSteer],
+) -> StoreResult<Vec<Effect>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut effects = vec![];
+    for PendingWatchSteer {
+        thread_id,
+        run_id,
+        message_id,
+    } in pending
+    {
+        if !seen.insert((thread_id, message_id)) {
+            continue;
+        }
+        let Some(thread) = tx.thread(thread_id)? else {
+            continue;
+        };
+        if crate::send_refusal(&thread).is_some() || crate::is_settled(&thread) {
+            continue;
+        }
+        let Some(message) = tx
+            .entity(thread_id, "messages", message_id)?
+            .filter(crate::pull_requests::is_watch_wake)
+        else {
+            continue;
+        };
+        // The follow-up handler rechecks each change and rejects duplicate runs.
+        effects.extend(crate::runner::requeue_steer(
+            tx,
+            thread_id,
+            run_id,
+            message_id,
+            &message,
+            commands::queue_recovered_steer,
+        )?);
+    }
+    Ok(effects)
+}
+
 /// `continueThreadsAfterServerUpdate`, resolved per project as upstream's `resolveProjectSettings`
 /// does: whether a restart continues a cut turn and sends unattended work again.
 #[derive(Clone, Debug, PartialEq, Eq)]

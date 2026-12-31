@@ -336,13 +336,18 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .filter_map(|a| a["id"].as_str().map(str::to_owned))
             .collect()
     };
-    let edited_wake = crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?
+    let pr_wake = crate::pull_requests::is_watch_wake(&message);
+    let edited_wake = pr_wake
+        || crate::orbit_tasks::detach_edited_wake(tx, &c.thread_id, message_id)?
         || (message["activeWake"] == true && message["creationSource"] == "server");
     if edited_wake {
         message["creationSource"] = json!("web");
         message["createdBy"] = json!("user");
         if let Some(fields) = message.as_object_mut() {
             fields.remove("activeWake");
+            if pr_wake {
+                fields.remove("notification");
+            }
         }
     }
     let before = ids(&message["attachments"]);

@@ -865,6 +865,7 @@ async fn missing_pull_refs_and_forbidden_team_reviewers_do_not_hide_core_detail(
 let requested=body["variables"]["requestedReviewers"].as_u64().unwrap_or(0);
         let mut data=json!({"repository":{"pullRequest":sample_pr(),"viewerPermission":"READ"}});
 data["repository"]["pullRequest"]["baseRef"]=Value::Null;
+        data["repository"]["pullRequest"]["isInMergeQueue"] = json!(true);
         let errors=if requested>0{json!([{"type":"FORBIDDEN","path":["repository","pullRequest","reviewRequests","nodes",0,"requestedReviewer"]},{"type":"NOT_FOUND","path":["repository","pullRequest","baseRef","compare"]}])}else{json!([{"type":"NOT_FOUND","path":["repository","pullRequest","baseRef","compare"]}])};
         (200,json!({"data":data,"errors":errors}).to_string())
     }).await;
@@ -875,6 +876,7 @@ data["repository"]["pullRequest"]["baseRef"]=Value::Null;
         .detail(&Lookup::new("a/b", 7).expect("lookup"))
         .await
         .expect("detail survives field failures");
+    assert_eq!(detail["inMergeQueue"], true);
     assert_eq!(
         detail["baseComparison"], "unknown",
         "missing pull ref does not remove the PR"

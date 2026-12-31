@@ -10,6 +10,9 @@ use conn_source_control_core::registry::thread_keys::{
     normalize_thread_pull_request_key,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+
+use crate::store::{Draft, StoreResult, Tx, err};
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -546,86 +549,192 @@ pub(crate) fn entry_key(entry: &Value) -> Value {
 // ---- Queued wakes: `isStalePullRequestWatchWake`, `currentPullRequestWatchWake` -------------
 
 /// `monitorPullRequestStamps`: the pull requests a `monitor` notice speaks for.
-fn monitor_stamps(notification: &Value) -> Vec<Value> {
+fn monitor_stamps(notification: &Value) -> impl Iterator<Item = &Value> {
     let source = &notification["source"];
-    if source["kind"] != "monitor" || !source["pullRequest"].is_object() {
-        return Vec::new();
-    }
-    let mut stamps = vec![source["pullRequest"].clone()];
-    stamps.extend(
-        source["otherPullRequests"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .cloned(),
-    );
-    stamps
+    let primary = source
+        .get("pullRequest")
+        .filter(|p| source["kind"] == "monitor" && p.is_object());
+    primary
+        .into_iter()
+        .flat_map(|first| std::iter::once(first).chain(array(&source["otherPullRequests"])))
 }
 
-/// `isStalePullRequestWatchStamp`.
-fn stale_stamp(thread: &Value, messages: &[Value], stamp: &Value) -> bool {
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn obsolete(kind: &Value, stamp: &Value, watch: &Value) -> bool {
+    let passed = watch["passed"] == true;
+    let failed = array(&watch["failedChecks"]);
+    match kind.as_str() {
+        Some("merge-queue-removed") => {
+            watch["inMergeQueue"] == true
+                || (stamp["mergeQueueRemovalId"].is_string()
+                    && stamp["mergeQueueRemovalId"] != watch["mergeQueueRemovalId"])
+        }
+        Some("checks-failed") => {
+            let names = array(&stamp["failedChecks"]);
+            failed.is_empty()
+                || (!names.is_empty()
+                    && names.iter().all(Value::is_string)
+                    && !names.iter().any(|name| failed.contains(name)))
+        }
+        Some("checks-passed") => !passed,
+        Some("checks-awaiting-approval") => passed || array(&watch["awaitingApproval"]).is_empty(),
+        Some("no-checks") => {
+            passed
+                || watch["checksPending"] == true
+                || !failed.is_empty()
+                || !array(&watch["passedChecks"]).is_empty()
+                || !array(&watch["awaitingApproval"]).is_empty()
+        }
+        Some("conflicting") => watch["conflicting"] != true,
+        Some("needs-rebase") => watch["rebaseRequired"] != true,
+        // Remarks and unrecognized changes have no status that can clear them.
+        _ => false,
+    }
+}
+
+/// None retires a PR, a borrowed stamp keeps it, and an owned stamp replaces
+/// its section with only the changes still owed to this watch.
+fn current_stamp<'a>(
+    thread: &Value,
+    messages: &[Value],
+    message: &Value,
+    stamp: &'a Value,
+) -> Option<Cow<'a, Value>> {
+    let keep = Some(Cow::Borrowed(stamp));
     let key = key_of(stamp);
     let links = links_of(thread);
-    let Some(link) = visible_match(&links, &key) else {
-        return true;
-    };
+    let link = visible_match(&links, &key)?;
     let started = &stamp["watchStartedAt"];
     let watch = link.get("watch").filter(|w| w.is_object());
     if stamp["watchEnded"] == true {
         // The final notice outlives its watch, but a replacement watch supersedes it.
         let latest = watch.or_else(|| link.get("endedWatch").filter(|w| w.is_object()));
-        return latest.map(|w| &w["startedAt"]) != Some(started);
+        return keep.filter(|_| latest.map(|w| &w["startedAt"]) == Some(started));
     }
-    let Some(watch) = watch else {
-        // A watch the server ended with a final notice still owes the wakes queued before it.
-        let ended_with_notice = messages.iter().any(|message| {
-            monitor_stamps(&message["notification"])
+    if snapshot_ends_watch(&link["snapshot"], started.as_str().unwrap_or_default()) {
+        return None;
+    }
+    let same_watch = |other: &Value| &other["watchStartedAt"] == started && key_of(other) == key;
+    let watch = match watch {
+        Some(watch) => watch,
+        None => {
+            if &link["endedWatch"]["startedAt"] != started {
+                return None;
+            }
+            // Exhaustion and read failures still owe earlier updates. A merge or close
+            // supersedes them even when the link sweep has not seen the new snapshot.
+            let mut ended_with_notice = false;
+            for ending in messages
                 .iter()
-                .any(|ending| {
-                    ending["watchEnded"] == true
-                        && &ending["watchStartedAt"] == started
-                        && key_of(ending) == key
-                })
-        });
-        return !ended_with_notice
-            || &link["endedWatch"]["startedAt"] != started
-            || snapshot_ends_watch(&link["snapshot"], started.as_str().unwrap_or_default());
+                .flat_map(|m| monitor_stamps(&m["notification"]))
+            {
+                if ending["watchEnded"] == true && same_watch(ending) {
+                    if ending["watchTerminal"] == true {
+                        return None;
+                    }
+                    ended_with_notice = true;
+                }
+            }
+            if !ended_with_notice {
+                return None;
+            }
+            &link["endedWatch"]
+        }
     };
-    &watch["startedAt"] != started
-        || (!stamp["headSha"].is_null() && watch["headSha"] != stamp["headSha"])
-        || snapshot_ends_watch(
-            &link["snapshot"],
-            watch["startedAt"].as_str().unwrap_or_default(),
-        )
+    if &watch["startedAt"] != started {
+        return None;
+    }
+    // Messages are ordered by first insertion, preserved through steer follow-ups.
+    // Required checks and later optional checks can both report success on one head.
+    let newer_pass = || {
+        messages
+            .iter()
+            .skip_while(|m| m["id"] != message["id"])
+            .skip(1)
+            .flat_map(|m| monitor_stamps(&m["notification"]))
+            .any(|later| {
+                same_watch(later)
+                    && array(&later["changeKinds"])
+                        .iter()
+                        .any(|k| k == "checks-passed")
+            })
+    };
+    let moved = watch["headSha"] != stamp["headSha"];
+    let changes = array(&stamp["changes"]);
+    if changes.is_empty() {
+        // Earlier notices have only a complete section. Keep it intact if still relevant.
+        let kinds = array(&stamp["changeKinds"]);
+        if (moved && !stamp["headSha"].is_null() && !kinds.iter().any(|k| k == "remarks"))
+            || (matches!(kinds, [kind] if kind == "checks-passed") && newer_pass())
+            || (!kinds.is_empty() && kinds.iter().all(|kind| obsolete(kind, stamp, watch)))
+        {
+            return None;
+        }
+        return keep;
+    }
+    let current: Vec<_> = changes
+        .iter()
+        .filter(|item| {
+            let kind = &item["kind"];
+            kind == "remarks"
+                || (!moved
+                    && !obsolete(kind, item, watch)
+                    && !(kind == "checks-passed" && newer_pass()))
+        })
+        .cloned()
+        .collect();
+    if current.is_empty() {
+        return None;
+    }
+    if current.len() == changes.len() {
+        return keep;
+    }
+    let section = conn_source_control_core::wake::render(
+        number(stamp),
+        text(stamp, "header"),
+        text(stamp, "footer"),
+        stamp["exhausted"] == true,
+        &current,
+    );
+    let mut updated = stamp.clone();
+    updated["section"] =
+        json!({"text": section.text, "outcome": section.outcome,"summary": section.summary});
+    conn_source_control_core::wake::set_changes(updated.as_object_mut()?, current);
+    Some(Cow::Owned(updated))
 }
 
 /// Whether a message carries a pull request watch stamp.
 pub(crate) fn is_watch_wake(message: &Value) -> bool {
-    !monitor_stamps(&message["notification"]).is_empty()
+    monitor_stamps(&message["notification"]).next().is_some()
 }
 
-/// `isStalePullRequestWatchWake`: every pull request a queued wake speaks for has moved on.
 pub(crate) fn stale_wake(thread: &Value, messages: &[Value], message: &Value) -> bool {
-    let stamps = monitor_stamps(&message["notification"]);
-    !stamps.is_empty() && stamps.iter().all(|s| stale_stamp(thread, messages, s))
+    current_wake(thread, messages, message).is_none()
 }
 
-/// `currentPullRequestWatchWake`: a queued wake for several pull requests, rebuilt from the
-/// ones still current, or `None` when it needs no change.
-pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) -> Option<Value> {
+/// Filter both the batch and each section. Unchanged messages need no write.
+fn current_wake<'a>(
+    thread: &Value,
+    messages: &[Value],
+    message: &'a Value,
+) -> Option<Cow<'a, Value>> {
     use conn_source_control_core::wake::{Wake, combine};
-    let stamps = monitor_stamps(&message["notification"]);
-    if stamps.len() < 2 {
-        return None;
+    let mut current = Vec::new();
+    let mut changed = false;
+    for stamp in monitor_stamps(&message["notification"]) {
+        let retained = current_stamp(thread, messages, message, stamp);
+        changed |= !matches!(retained, Some(Cow::Borrowed(_)));
+        if let Some(stamp) = retained {
+            current.push(stamp);
+        }
     }
-    let current: Vec<&Value> = stamps
-        .iter()
-        .filter(|s| !stale_stamp(thread, messages, s))
-        .collect();
+    if !changed {
+        return Some(Cow::Borrowed(message));
+    }
     let (first, rest) = current.split_first()?;
-    if rest.len() == stamps.len() - 1 {
-        return None;
-    }
     let sections: Vec<Wake> = current
         .iter()
         .filter_map(|stamp| {
@@ -642,11 +751,11 @@ pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) 
         })
         .collect();
     if sections.len() != current.len() {
-        return None;
+        return Some(Cow::Borrowed(message));
     }
     let wake = combine(&sections)?;
     let mut source = json!({"kind": "monitor"});
-    let mut primary = (*first).clone();
+    let mut primary = first.as_ref().clone();
     if rest.is_empty()
         && let Some(map) = primary.as_object_mut()
     {
@@ -660,7 +769,134 @@ pub(crate) fn current_wake(thread: &Value, messages: &[Value], message: &Value) 
     updated["text"] = json!(wake.text);
     updated["notification"] =
         json!({"source": source, "outcome": wake.outcome, "summary": wake.summary});
-    Some(updated)
+    Some(Cow::Owned(updated))
+}
+
+/// Keep the stored message and any existing steer notice in step when a batch shrinks.
+fn refresh_wake(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    thread: &Value,
+    messages: &[Value],
+    message: Value,
+) -> StoreResult<Option<Value>> {
+    let mut current = match current_wake(thread, messages, &message) {
+        None => return Ok(None),
+        Some(Cow::Borrowed(_)) => return Ok(Some(message)),
+        Some(Cow::Owned(current)) => current,
+    };
+    current["updatedAt"] = json!(tx.now());
+    let draft = |kind, body| {
+        Draft::new(thread_id, kind, body)
+            .run(message["runId"].as_str())
+            .node(message["nodeId"].as_str())
+    };
+    tx.append(draft("message.updated", current.clone()))?;
+    let item_id = format!("turn-item:{}", text(&message, "id"));
+    if let Some(mut item) = tx.entity(thread_id, "turnItems", &item_id)?
+        && item["type"] == "notification"
+        && item["runId"] == message["runId"]
+    {
+        for field in ["source", "outcome", "summary"] {
+            item[field] = current["notification"][field].clone();
+        }
+        item["updatedAt"] = current["updatedAt"].clone();
+        tx.append(draft("turn-item.updated", item))?;
+    }
+    Ok(Some(current))
+}
+
+/// Recheck at the point of delivery, including a declined or unread steer.
+pub(crate) fn for_delivery(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    message: Value,
+) -> StoreResult<Option<Value>> {
+    if !is_watch_wake(&message) {
+        return Ok(Some(message));
+    }
+    let Some(thread) = tx.thread(thread_id)? else {
+        return Ok(None);
+    };
+    let messages =
+        tx.entities_where(thread_id, "messages", "notification.source.kind", "monitor")?;
+    refresh_wake(tx, thread_id, &thread, &messages, message)
+}
+
+/// Reconcile existing work in the sync transaction. A claimed steer belongs to
+/// the worker, which checks freshness just before calling the provider.
+pub(crate) fn reconcile_wakes(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    new_message: Option<&str>,
+) -> StoreResult<()> {
+    let pending = tx
+        .sql()
+        .prepare_cached(
+            "SELECT id, payload ->> '$.messageId' FROM effect_outbox
+             WHERE thread_id = ?1 AND effect_type = 'provider-turn.steer' AND status = 'pending'",
+        )
+        .map_err(err)?
+        .query_map([thread_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    enum Delivery<'a> {
+        Queued(&'a str),
+        Steer(i64),
+    }
+    let queued = crate::commands::queued_runs(tx, thread_id)?;
+    let runs = queued
+        .iter()
+        .map(|r| (text(r, "userMessageId"), Delivery::Queued(text(r, "id"))));
+    let steers = pending
+        .iter()
+        .map(|(id, mid)| (mid.as_str(), Delivery::Steer(*id)));
+    let mut history = None;
+    for (mid, delivery) in runs.chain(steers) {
+        if Some(mid) == new_message {
+            continue;
+        }
+        let Some(message) = tx.entity(thread_id, "messages", mid)?.filter(is_watch_wake) else {
+            continue;
+        };
+        // Most syncs have no waiting watch messages. Read the history at most once.
+        let (thread, messages) = match &history {
+            Some(snapshot) => snapshot,
+            None => {
+                let Some(thread) = tx.thread(thread_id)? else {
+                    return Ok(());
+                };
+                let messages = tx.entities_where(
+                    thread_id,
+                    "messages",
+                    "notification.source.kind",
+                    "monitor",
+                )?;
+                history.insert((thread, messages))
+            }
+        };
+        if refresh_wake(tx, thread_id, thread, messages, message)?.is_some() {
+            continue;
+        }
+        match delivery {
+            Delivery::Queued(run) => {
+                crate::commands::finish_run(tx, thread_id, run, "cancelled", None)?
+            }
+            Delivery::Steer(id) => {
+                tx.sql()
+                    .execute(
+                        "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?2,
+                       updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+                        rusqlite::params![id, tx.now()],
+                    )
+                    .map_err(err)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `thread.pull-request-watch.checks-reopen`: a push can start new checks, so each watch
@@ -693,6 +929,49 @@ mod tests {
     fn link_command(host: &str, repository: &str, number: u64, url: &str, source: &str) -> Value {
         json!({"type": "thread.pull-request.link", "threadId": "t", "commandId": "c",
                "host": host, "repository": repository, "number": number, "url": url, "source": source})
+    }
+
+    #[test]
+    fn only_obsolete_changes_expire_a_status_notice() {
+        let stale = |kinds: Value, watch: Value| {
+            let mut watch = watch;
+            watch["startedAt"] = json!(NOW);
+            let thread = json!({"pullRequests":[{"host":"github.com","repository":"o/r","number":7,"watch":watch}]});
+            let message = json!({"notification":{"source":{"kind":"monitor","pullRequest":{
+                "host":"github.com","repository":"o/r","number":7,"watchStartedAt":NOW,"changeKinds":kinds
+            }}}});
+            stale_wake(&thread, &[], &message)
+        };
+        for state in [
+            json!({"passed":true}),
+            json!({"checksPending":true}),
+            json!({"failedChecks":["ci"]}),
+            json!({"passedChecks":["ci"]}),
+            json!({"awaitingApproval":["ci"]}),
+        ] {
+            assert!(stale(json!(["no-checks"]), state));
+        }
+        assert!(!stale(json!(["no-checks"]), json!({})));
+        assert!(stale(json!(["checks-awaiting-approval"]), json!({})));
+        assert!(!stale(
+            json!(["checks-awaiting-approval"]),
+            json!({"awaitingApproval":["ci"]})
+        ));
+        assert!(stale(
+            json!(["checks-awaiting-approval"]),
+            json!({"passed":true,"awaitingApproval":["ci"]})
+        ));
+        let mixed = json!(["checks-failed", "conflicting"]);
+        assert!(!stale(
+            mixed.clone(),
+            json!({"passed":true,"conflicting":true})
+        ));
+        assert!(stale(mixed, json!({"passed":true,"conflicting":false})));
+        assert!(!stale(
+            json!(["checks-passed", "future-kind"]),
+            json!({"passed":false})
+        ));
+        assert!(!stale(json!([]), json!({})));
     }
 
     #[test]
