@@ -29,6 +29,7 @@
     "contracts/conn-me.json": ["conn-me", "conn-me-profile"],
     "contracts/conn-profiles.json": ["conn-profile-create", "conn-profile-list", "conn-profile-settings-patch", "conn-profile-settings-show"],
     "contracts/conn-session.json": ["conn-environment-session", "conn-environment-unregister", "operation-show"],
+    "contracts/insights-dashboard.json": ["insights-dashboard"],
     "contracts/realtime-auth.json": ["realtime-auth"],
     "contracts/tool-discovery.json": ["tool-preferences", "tool-preferences-set", "tool-preferences-reset", "tool-search"],
     "contracts/hub-shared-operations/tests/instance-wake.json": ["instance-wake"],

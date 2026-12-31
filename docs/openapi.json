@@ -10963,6 +10963,58 @@
         }
       }
     },
+    "/api/v1/insights/dashboard": {
+      "get": {
+        "operationId": "insights-dashboard",
+        "summary": "Read the Dashboard",
+        "tags": [
+          "Insights"
+        ],
+        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": true,
+            "description": "24 buckets of an hour, 56 of three hours, or 30 UTC days. The last one is the one in progress.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Dashboard. A source that could not be read is in it as a gap.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/InsightsDashboard"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",
@@ -10970,7 +11022,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination. Rows omit `input`, `result`, and `progress` so a page stays within client reply limits; call `operation:show` for the whole record. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
+        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination, or those that finished in a span with one status, by when they did. Rows omit `input`, `result`, and `progress` so a page stays within client reply limits; call `operation:show` for the whole record. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "node",
@@ -10997,6 +11049,26 @@
             "description": "Filter by Operation status.",
             "schema": {
               "$ref": "#/components/schemas/OperationStatus"
+            }
+          },
+          {
+            "name": "finished_from",
+            "in": "query",
+            "required": false,
+            "description": "List what finished from this time on, with `finished_before` and a final `status`. The last one to finish comes first, and only Operations on the nodes that the caller reaches are listed.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "finished_before",
+            "in": "query",
+            "required": false,
+            "description": "The end of that span. It is not included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
             }
           },
           {
@@ -22031,6 +22103,90 @@
         }
       }
     },
+    "/api/v1/deployments": {
+      "get": {
+        "operationId": "deployment-list",
+        "summary": "List production deploys that finished in a span",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists the deploys of production Instances that finished in a span with one status, the last one first and by `id` when several finished at once. It holds only Instances that the caller may read: with a grant to the Instance's node and to its worker's, or with Hub access. A deploy that was cancelled is `failed`.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": true,
+            "description": "How they ended.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "succeeded",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "finished_from",
+            "in": "query",
+            "required": true,
+            "description": "The start of the span. It is included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "finished_before",
+            "in": "query",
+            "required": true,
+            "description": "The end of the span. It is not included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of deploys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProductionDeploy"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/deployments/{deployment}": {
       "get": {
         "operationId": "instance-deployment-show",
@@ -22038,7 +22194,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "One history row with the phases it went through.",
+        "description": "One history row with the phases it went through. It needs what a read of its Instance needs: a grant to its node and to its worker's, or Hub access.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DeploymentId"
@@ -25753,6 +25909,24 @@
             }
           },
           {
+            "name": "finished_from",
+            "in": "query",
+            "description": "List what finished from this time on, with `finished_before` and `status` `completed`, `failed` or `cancelled`. The last one to end comes first.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "finished_before",
+            "in": "query",
+            "description": "The end of that span. It is not included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "description": "Maximum tasks to return.",
@@ -25800,8 +25974,7 @@
                     "meta": {
                       "type": "object",
                       "required": [
-                        "next_cursor",
-                        "lane_counts"
+                        "next_cursor"
                       ],
                       "properties": {
                         "next_cursor": {
@@ -25814,7 +25987,8 @@
                         "lane_counts": {
                           "$ref": "#/components/schemas/TaskLaneCounts"
                         }
-                      }
+                      },
+                      "description": "`lane_counts` are the totals of the board. A page of a span (`finished_from`) reads no other task and has none. Every other page has them."
                     }
                   }
                 }
@@ -49215,6 +49389,1245 @@
           },
           "at": {
             "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "InsightsGap": {
+        "type": "string",
+        "description": "Why a source, or a part of it, has no value. `disabled`: the extension is off. `not_configured`: it was not set up. `fleet_access_required`: the value is about the whole fleet, which the caller does not reach. `timed_out` and `unavailable`: the source did not answer in time, or not with an answer that can be read. `unbound`: the site's tracking Route is gone or not active, so nothing sends its visits. `key_missing`, `unauthorized`, `site_missing` and `refused`: Plausible has no key stored for it, denied it, has no such site, or refused the request. `unsupported_granularity`: Plausible cannot count distinct visitors in the buckets of the period.",
+        "enum": [
+          "disabled",
+          "not_configured",
+          "fleet_access_required",
+          "timed_out",
+          "unavailable",
+          "unbound",
+          "key_missing",
+          "unauthorized",
+          "site_missing",
+          "refused",
+          "unsupported_granularity"
+        ]
+      },
+      "InsightsSource": {
+        "type": "object",
+        "description": "The state of one source, apart from all others.",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "reason",
+          "observed_at"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
+            "enum": [
+              "available",
+              "partial",
+              "unavailable"
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsGap"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How new what it says is. The newest scrape of the counters or of a machine for `metrics`, the collection for `ai_limits`, and `end` for what the Hub or Plausible counted in this read. Null when that is not known.",
+            "format": "date-time"
+          }
+        }
+      },
+      "InsightsReference": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "task"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "operation"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "deployment"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "instance"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "node"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "ai_provider"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "The record that something is about, by the ID that its own read takes. A node is read by its name, and keeps this ID under any name."
+      },
+      "InsightsItem": {
+        "type": "object",
+        "description": "One named record without its bodies.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "place",
+          "status",
+          "code",
+          "at",
+          "path"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string",
+            "description": "A task's title, an Operation's kind or an Instance's name."
+          },
+          "place": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The slug of the Project, or for an Operation its node, `*` for several."
+          },
+          "status": {
+            "type": "string"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error code, or for a task that needs a person the attention reason. Never a stored message."
+          },
+          "at": {
+            "type": "string",
+            "description": "When it finished, or since when it needs a person.",
+            "format": "date-time"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The read of the record, which checks access again. Null for an Operation without Hub access, which its read needs."
+          }
+        }
+      },
+      "InsightsItemList": {
+        "type": "object",
+        "description": "The first five records of a list, newest first.",
+        "additionalProperties": false,
+        "required": [
+          "found",
+          "more",
+          "path"
+        ],
+        "properties": {
+          "found": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InsightsItem"
+            },
+            "maxItems": 5
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Whether there are more than these."
+          },
+          "path": {
+            "type": "string",
+            "description": "The list read of all of them."
+          }
+        }
+      },
+      "InsightsCoverage": {
+        "type": "string",
+        "description": "`complete`: all of the span was observed. `incomplete`: a part of it, and the value holds only that. `gap`: nothing, so there is no value.",
+        "enum": [
+          "complete",
+          "incomplete",
+          "gap"
+        ]
+      },
+      "InsightsReason": {
+        "type": "string",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed.",
+        "enum": [
+          "missed_scrapes",
+          "absent",
+          "unknown_start",
+          "reset",
+          "moved",
+          "restored",
+          "pending",
+          "no_events",
+          "timed_out",
+          "too_large",
+          "unavailable"
+        ]
+      },
+      "InsightsCount": {
+        "type": "object",
+        "description": "What was counted in a whole window.",
+        "additionalProperties": false,
+        "required": [
+          "value",
+          "coverage",
+          "reasons"
+        ],
+        "properties": {
+          "value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "An estimate with its fraction. Null exactly in a `gap`."
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/InsightsCoverage"
+          },
+          "reasons": {
+            "type": "array",
+            "description": "Empty exactly when the coverage is `complete`.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsReason"
+            }
+          }
+        }
+      },
+      "InsightsSpan": {
+        "type": "object",
+        "description": "One window of a series.",
+        "additionalProperties": false,
+        "required": [
+          "values",
+          "value",
+          "coverage",
+          "reasons",
+          "incomplete"
+        ],
+        "properties": {
+          "values": {
+            "type": "array",
+            "description": "One for each bucket, oldest first. Null was not observed, and is no zero.",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The whole window: a sum, a mean for CPU and memory, or the quantile of its times. An estimate with its fraction. Null exactly in a `gap`."
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/InsightsCoverage"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InsightsReason"
+            }
+          },
+          "incomplete": {
+            "type": "array",
+            "description": "The buckets that were not completely observed. Neighbours with the same reasons are one entry.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "first",
+                "last",
+                "coverage",
+                "reasons"
+              ],
+              "properties": {
+                "first": {
+                  "type": "integer",
+                  "description": "The place of the first bucket, from 0.",
+                  "minimum": 0
+                },
+                "last": {
+                  "type": "integer",
+                  "description": "The place of the last one.",
+                  "minimum": 0
+                },
+                "coverage": {
+                  "$ref": "#/components/schemas/InsightsCoverage"
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InsightsReason"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "InsightsChange": {
+        "type": "object",
+        "description": "The current window compared with the previous one. Only between two complete windows.",
+        "additionalProperties": false,
+        "required": [
+          "difference",
+          "ratio"
+        ],
+        "properties": {
+          "difference": {
+            "type": "number"
+          },
+          "ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The difference as a share of the previous value. Null when that is zero."
+          }
+        }
+      },
+      "InsightsSeries": {
+        "type": "object",
+        "description": "One group of a metric in both windows. Both have the same buckets, a period apart.",
+        "additionalProperties": false,
+        "required": [
+          "metric",
+          "group",
+          "estimated",
+          "current",
+          "previous",
+          "change"
+        ],
+        "properties": {
+          "metric": {
+            "type": "string",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `cpu` and `memory` are shares from 0 to 1.",
+            "enum": [
+              "production_deploys",
+              "task_results",
+              "operations",
+              "operation_seconds",
+              "tokens",
+              "unattributed_tokens",
+              "cpu",
+              "memory"
+            ]
+          },
+          "group": {
+            "type": "string",
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `busy` and `used`."
+          },
+          "estimated": {
+            "const": true
+          },
+          "current": {
+            "$ref": "#/components/schemas/InsightsSpan"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsSpan"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsMachine": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "path",
+          "observed_at",
+          "cpu",
+          "memory"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last scrape of its exporter. Null when there was none in the five minutes before `end`.",
+            "format": "date-time"
+          },
+          "cpu": {
+            "$ref": "#/components/schemas/InsightsSeries"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/InsightsSeries"
+          }
+        }
+      },
+      "InsightsVisitors": {
+        "type": "object",
+        "description": "Distinct visitors in one window. A number is null exactly when its reason is not.",
+        "additionalProperties": false,
+        "required": [
+          "values",
+          "values_reason",
+          "value",
+          "value_reason"
+        ],
+        "properties": {
+          "values": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "values_reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsGap"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "value": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Plausible's own count of the window. A visitor of several buckets counts once, so it is not the sum of `values`.",
+            "minimum": 0
+          },
+          "value_reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsGap"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsSite": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "path",
+          "estimated",
+          "current",
+          "previous"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string",
+            "description": "The tracked domain."
+          },
+          "path": {
+            "type": "string"
+          },
+          "estimated": {
+            "const": false
+          },
+          "current": {
+            "$ref": "#/components/schemas/InsightsVisitors"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsVisitors"
+          }
+        }
+      },
+      "InsightsAiLimits": {
+        "type": "object",
+        "description": "The current limits of one AI provider. No account is named.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "active_accounts",
+          "disabled_accounts",
+          "windows",
+          "path"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string"
+          },
+          "active_accounts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "disabled_accounts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "windows": {
+            "type": "array",
+            "description": "The limits that have not started again since the collection. Empty when no active account reports one.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "used_percent",
+                "resets_at",
+                "covered_accounts",
+                "total_accounts"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Such as `5h`."
+                },
+                "used_percent": {
+                  "type": "number",
+                  "description": "The mean over the accounts that report it.",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "resets_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "When the first of them starts again.",
+                  "format": "date-time"
+                },
+                "covered_accounts": {
+                  "type": "integer",
+                  "description": "How many active accounts report it.",
+                  "minimum": 0
+                },
+                "total_accounts": {
+                  "type": "integer",
+                  "description": "How many active accounts there are.",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "InsightsRestart": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "path",
+          "required",
+          "observed_at",
+          "online"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "required": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether installed updates wait for a restart. Null without a report."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When that was reported.",
+            "format": "date-time"
+          },
+          "online": {
+            "type": "boolean"
+          }
+        }
+      },
+      "InsightsDisk": {
+        "type": "object",
+        "description": "The fullest volume of one machine.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "fullest",
+          "reasons"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string"
+          },
+          "fullest": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "mountpoint",
+                  "size_bytes",
+                  "available_bytes",
+                  "used",
+                  "forecast"
+                ],
+                "properties": {
+                  "mountpoint": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "number"
+                  },
+                  "available_bytes": {
+                    "type": "number"
+                  },
+                  "used": {
+                    "type": "number",
+                    "description": "From 0 to 1."
+                  },
+                  "forecast": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "type",
+                          "at"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "full"
+                          },
+                          "at": {
+                            "type": "string",
+                            "description": "When it is full at the pace of the past week.",
+                            "format": "date-time"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "type",
+                          "reason"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "none"
+                          },
+                          "reason": {
+                            "type": "string",
+                            "enum": [
+                              "resized",
+                              "missing_history",
+                              "not_growing"
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "description": "Why there is none. Empty exactly when there is one.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsReason"
+            }
+          }
+        }
+      },
+      "InsightsDashboard": {
+        "type": "object",
+        "description": "The Dashboard in one read.",
+        "additionalProperties": false,
+        "required": [
+          "period",
+          "scope",
+          "start",
+          "end",
+          "step_seconds",
+          "buckets",
+          "last_partial",
+          "previous",
+          "sources",
+          "series",
+          "models",
+          "machines",
+          "sites",
+          "omitted",
+          "items",
+          "now"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "`fleet` with Hub access. `granted` is the caller's own node, the nodes it has a grant to and their Projects.",
+            "enum": [
+              "fleet",
+              "granted"
+            ]
+          },
+          "start": {
+            "type": "string",
+            "description": "Where the current window starts. Included, and a multiple of `step_seconds` in UTC.",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "description": "The one time that everything here is about. Not included. The window ends here, also when its last bucket does not.",
+            "format": "date-time"
+          },
+          "step_seconds": {
+            "type": "integer",
+            "description": "The length of a bucket.",
+            "enum": [
+              3600,
+              10800,
+              86400
+            ]
+          },
+          "buckets": {
+            "type": "integer",
+            "description": "How many numbers each series has in each window.",
+            "enum": [
+              24,
+              56,
+              30
+            ]
+          },
+          "last_partial": {
+            "type": "boolean",
+            "description": "Whether the last bucket of both windows is shorter."
+          },
+          "previous": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "start",
+              "end"
+            ],
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "Included.",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "Not included.",
+                "format": "date-time"
+              }
+            },
+            "description": "The same window one period earlier, as far into its last bucket."
+          },
+          "sources": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "metrics",
+              "visitors",
+              "failed_deploys",
+              "failed_operations",
+              "cancelled_tasks",
+              "ai_limits",
+              "restarts",
+              "blockers"
+            ],
+            "properties": {
+              "metrics": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "visitors": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "failed_deploys": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "failed_operations": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "cancelled_tasks": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "ai_limits": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "restarts": {
+                "$ref": "#/components/schemas/InsightsSource"
+              },
+              "blockers": {
+                "$ref": "#/components/schemas/InsightsSource"
+              }
+            }
+          },
+          "series": {
+            "type": "array",
+            "description": "Every group of every metric that the scope has. A group that could not be read is there with gaps.",
+            "items": {
+              "$ref": "#/components/schemas/InsightsSeries"
+            }
+          },
+          "models": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "Final tokens of ended tasks by model.",
+                "additionalProperties": false,
+                "required": [
+                  "found",
+                  "reasons"
+                ],
+                "properties": {
+                  "found": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "provider",
+                        "model",
+                        "current",
+                        "previous",
+                        "change"
+                      ],
+                      "properties": {
+                        "provider": {
+                          "type": "string"
+                        },
+                        "model": {
+                          "type": "string"
+                        },
+                        "current": {
+                          "$ref": "#/components/schemas/InsightsCount"
+                        },
+                        "previous": {
+                          "$ref": "#/components/schemas/InsightsCount"
+                        },
+                        "change": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/InsightsChange"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "reasons": {
+                    "type": "array",
+                    "description": "Why they could not be read. Empty when they were, also when there are none.",
+                    "items": {
+                      "$ref": "#/components/schemas/InsightsReason"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InsightsMachine"
+            }
+          },
+          "sites": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "found",
+                  "more"
+                ],
+                "properties": {
+                  "found": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/InsightsSite"
+                    },
+                    "maxItems": 50
+                  },
+                  "more": {
+                    "type": "boolean",
+                    "description": "Whether there are more sites than one answer takes."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tracked sites by domain. Null when they are not known. Visitors of different sites cannot be added up."
+          },
+          "omitted": {
+            "type": "array",
+            "description": "What the metrics leave out, because it cannot be split to what the caller reaches.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "multi_node_operations",
+                "operation_seconds",
+                "tokens"
+              ]
+            }
+          },
+          "items": {
+            "type": "object",
+            "description": "What finished in the current window. Null when it could not be read, which does not mean that there is none.",
+            "additionalProperties": false,
+            "required": [
+              "failed_deploys",
+              "failed_operations",
+              "cancelled_tasks"
+            ],
+            "properties": {
+              "failed_deploys": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightsItemList"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "failed_operations": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightsItemList"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cancelled_tasks": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightsItemList"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "now": {
+            "type": "object",
+            "description": "What is true at `end` and has no history here.",
+            "additionalProperties": false,
+            "required": [
+              "ai_limits",
+              "restarts",
+              "blockers",
+              "disks"
+            ],
+            "properties": {
+              "ai_limits": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/InsightsAiLimits"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "restarts": {
+                "type": "array",
+                "description": "Every reached machine that runs an Orbit Agent.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsRestart"
+                }
+              },
+              "blockers": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "description": "The tasks that need a person, the one that waits longest first.",
+                    "additionalProperties": false,
+                    "required": [
+                      "count",
+                      "found",
+                      "more",
+                      "path"
+                    ],
+                    "properties": {
+                      "count": {
+                        "type": "integer",
+                        "description": "How many there are.",
+                        "minimum": 0
+                      },
+                      "found": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/InsightsItem"
+                        },
+                        "maxItems": 5
+                      },
+                      "more": {
+                        "type": "boolean",
+                        "description": "Whether there are more than these."
+                      },
+                      "path": {
+                        "type": "string",
+                        "description": "The list read of all of them."
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "disks": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsDisk"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ProductionDeploy": {
+        "type": "object",
+        "description": "A finished deploy of a production Instance, without its phases.",
+        "required": [
+          "id",
+          "instance_id",
+          "instance",
+          "project",
+          "operation",
+          "status",
+          "failed_step",
+          "error_code",
+          "commit",
+          "triggered_by",
+          "started_at",
+          "finished_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "instance_id": {
+            "type": "integer"
+          },
+          "instance": {
+            "type": "string",
+            "description": "The name of the Instance."
+          },
+          "project": {
+            "type": "string",
+            "description": "The slug of its Project."
+          },
+          "operation": {
+            "type": "string",
+            "description": "Its Operation, which is `cancelled` for a deploy that was cancelled."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The phase it stopped in."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "triggered_by": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "automatic"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When it started.",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": "string",
+            "description": "When it finished.",
             "format": "date-time"
           }
         }

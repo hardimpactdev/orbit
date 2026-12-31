@@ -29,6 +29,7 @@ test(
       const disable = (on: string) => run("DELETE", exporters + on, undefined, { kind: "metrics.exporter_disable", seconds: 120 });
       const converge = (on: string) => run("POST", `/nodes/${on}/converge`, {}, { kind: "node.converge", node: on, seconds: 300 });
       const status = () => ok("GET", "/metrics/status").data;
+      const dashboard = () => ok("GET", "/insights/dashboard?period=24h").data;
       const exporter = (on: string) => status().exporters.find((row: any) => row.node === on);
       const discovery = (as: Guest = node) => JSON.parse(request(w, "/metrics/discovery", "GET", undefined, { as }).text) as { targets: string[]; labels: Record<string, string> }[];
       // What Prometheus is told to scrape, one line per target.
@@ -65,6 +66,10 @@ test(
         const insights = request(w, "/metrics/task-insights");
         // Tasks is off here, so there is nothing to ask the Metrics node.
         expect([insights.status, insights.headers["content-type"], insights.text]).toEqual([200, expect.stringContaining("text/plain"), ""]);
+        // The Dashboard answers without its sources, and says of each why it has nothing.
+        const { sources, series, sites } = dashboard();
+        expect(sources).toMatchObject({ metrics: { status: "unavailable", reason: "not_configured" }, visitors: { status: "unavailable", reason: "disabled" }, failed_operations: { status: "available" } });
+        expect([sites, new Set(series.map((one: any) => one.current.value))]).toEqual([null, new Set([null])]);
         // The counters count since the Hub started, also while Metrics was off.
         const counters = request(w, "/metrics/counters");
         expect([counters.status, counters.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
@@ -214,6 +219,12 @@ test(
         facts.push({ targets: up() });
         // The Metrics node computes the rolling task metrics, and still only one target has them.
         expect(up().filter((t) => t.job === "task-insights")).toHaveLength(1);
+        // The Metrics node answers the Dashboard from this Prometheus. What it did not see yet is a gap, and no zero.
+        const seen = dashboard();
+        expect(Date.parse(seen.end) - Date.parse(seen.sources.metrics.observed_at)).toBeWithin(-1000, 5 * 60_000);
+        const used = seen.machines.find((one: any) => one.name === node);
+        expect(used.observed_at).not.toBeNull();
+        for (const { current } of [used.cpu, used.memory]) expect([current.values.length, current.values[0]]).toEqual([24, null]);
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
         // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
         const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);

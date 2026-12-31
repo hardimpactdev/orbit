@@ -427,6 +427,13 @@
             ]
           },
           {
+            "group": "Insights",
+            "pages": [
+              "api/insights/dashboard",
+              "api/deployment/list"
+            ]
+          },
+          {
             "group": "Operations",
             "pages": [
               "api/operation/list",

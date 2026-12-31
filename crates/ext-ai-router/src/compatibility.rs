@@ -1,13 +1,19 @@
-//! `CodexBar`'s collector response, projected from the Hub's typed snapshot.
+//! `CodexBar`'s collector response, projected from the Hub's typed snapshot, and the current limits in it for the Hub's
+//! Dashboard read.
 
 use axum::Json;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use laravel::container::Inject;
-use orbit_extension::{Host, HostResult};
+use orbit_extension::{
+    Host, HostResult,
+    insights::{AiLimits, AiLimitsSource, AiProviderLimits, AiWindow, Gap, Reference},
+};
 use serde::Serialize;
 
 use crate::{
-    api::read_snapshot,
+    SLUG,
+    api::{configured, read_snapshot},
     snapshot::{Account, AccountStatus, Pool, Provider, Snapshot, Window},
 };
 
@@ -60,6 +66,60 @@ pub(super) async fn usage(host: Inject<dyn Host>) -> HostResult<Json<Usage>> {
             Usage::from_snapshot(snapshot, Utc::now())
         });
     Ok(Json(usage))
+}
+
+/// The AI Router's part of the Dashboard read.
+pub(super) struct Limits;
+
+impl AiLimitsSource for Limits {
+    fn limits<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<AiLimits, Gap>> {
+        Box::pin(async move {
+            let unavailable = |_| Gap::Unavailable;
+            if !host.extension_enabled(SLUG).await.map_err(unavailable)? {
+                return Err(Gap::Disabled);
+            }
+            if !configured(host).await.map_err(unavailable)? {
+                return Err(Gap::NotConfigured);
+            }
+            // Before the first collection nothing is known, which is not the same as no limit.
+            let snapshot = read_snapshot(host).await.map_err(unavailable)?;
+            Ok(limits(snapshot.ok_or(Gap::Unavailable)?, now))
+        })
+    }
+}
+
+/// The limits in `snapshot` that still hold at `now`, by the same rules as [`usage`]. No account is named.
+fn limits(snapshot: Snapshot, now: DateTime<Utc>) -> AiLimits {
+    let collected_at = snapshot.collected_at;
+    let providers = Usage::from_snapshot(snapshot, now).providers.into_iter();
+    let providers = providers.map(|provider| AiProviderLimits {
+        reference: Reference::AiProvider(provider.id.to_owned()),
+        name: provider.name.to_owned(),
+        active_accounts: provider.active_accounts,
+        disabled_accounts: provider.disabled_accounts,
+        path: format!("/api/v1/ai-router/providers/{}", provider.id),
+        windows: provider
+            .windows
+            .into_iter()
+            .map(|window| AiWindow {
+                id: window.id,
+                used_percent: window.used_percent,
+                resets_at: window
+                    .reset_at
+                    .and_then(|at| DateTime::from_timestamp(at, 0)),
+                covered_accounts: window.covered_accounts,
+                total_accounts: window.total_accounts,
+            })
+            .collect(),
+    });
+    AiLimits {
+        collected_at,
+        providers: providers.collect(),
+    }
 }
 
 impl Usage {
@@ -203,7 +263,8 @@ mod tests {
             windows: vec![Window::new("7d".into(), 100., None)],
             ..active.clone()
         };
-        let snapshot = Snapshot::new(now, vec![active, disabled], vec![], BTreeMap::new());
+        let accounts = vec![active.clone(), disabled.clone()];
+        let snapshot = Snapshot::new(now, accounts, vec![], BTreeMap::new());
         let usage =
             serde_json::to_value(Usage::from_snapshot(snapshot, now)).expect("encode usage");
         assert_eq!(usage["updatedAt"], now.timestamp());
@@ -220,5 +281,43 @@ mod tests {
         );
         assert_eq!(pool["accounts"][1]["disabled"], true);
         assert!(!usage.to_string().contains("internal.json"));
+
+        // The Dashboard gets the same limits, with the first reset and how many active accounts report each.
+        let resets = |minutes| Some(now + chrono::TimeDelta::minutes(minutes));
+        let soon = Account {
+            id: "grok-3".into(),
+            windows: vec![
+                Window::new("5h".into(), 10., resets(30)),
+                Window::new("7d".into(), 50., resets(90)),
+            ],
+            ..active.clone()
+        };
+        let silent = Account {
+            id: "grok-4".into(),
+            windows: vec![],
+            ..active.clone()
+        };
+        let accounts = vec![active, disabled, soon, silent];
+        let snapshot = Snapshot::new(now, accounts, vec![], BTreeMap::new());
+        let found = limits(snapshot, now + chrono::TimeDelta::minutes(1));
+        assert_eq!(found.collected_at, now);
+        let shown = serde_json::to_value(&found.providers).expect("encode limits");
+        let window = |id: &str, used: f64, minutes: i64, covered: usize| {
+            serde_json::json!({
+                "id": id, "used_percent": used, "resets_at": resets(minutes),
+                "covered_accounts": covered, "total_accounts": 3
+            })
+        };
+        assert_eq!(
+            shown,
+            serde_json::json!([{
+                "ref": {"type": "ai_provider", "id": "xai"}, "name": "Grok",
+                "active_accounts": 3, "disabled_accounts": 1,
+                "windows": [window("7d", 40., 90, 2), window("5h", 10., 30, 1)],
+                "path": "/api/v1/ai-router/providers/xai"
+            }])
+        );
+        // It names no account.
+        assert!(!shown.to_string().contains("Grok account"), "{shown}");
     }
 }

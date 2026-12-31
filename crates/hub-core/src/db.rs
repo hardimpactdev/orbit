@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use laravel::crypt::Encryptable;
 pub use laravel::crypt::Encrypted;
 use laravel::db::{Query, Row};
+use orbit_extension::insights::FinishedPlace;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -1667,6 +1668,23 @@ pub struct OperationFilter<'a> {
     pub before: Option<i64>,
 }
 
+/// The columns of an [`OperationSummary`], after one that orders the list.
+macro_rules! operation_summary {
+    () => {
+        "id, COALESCE((SELECT name FROM node_names WHERE id = node), node), kind, status, error, created_at, finished_at, error_code"
+    };
+}
+
+/// The condition that an Operation is one of the node called `?1`, if that is given.
+macro_rules! operation_node {
+    () => {
+        "(?1 IS NULL
+             OR node = (SELECT id FROM nodes WHERE name = ?1)
+             OR (NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
+                 AND (node = ?1 OR node IN (SELECT id FROM former_nodes WHERE name = ?1))))"
+    };
+}
+
 /// One row of the Operation list: the record without its input and result, which can be large (a `database.read`
 /// result, a converge log), so a page stays within client reply limits. [`get_operation`] reads the whole record.
 #[derive(Debug, Clone, Serialize)]
@@ -1689,16 +1707,15 @@ pub async fn list_operations(
     f: &OperationFilter<'_>,
     limit: usize,
 ) -> Result<Vec<(i64, OperationSummary)>> {
-    sql(
-        "SELECT rowid, id, COALESCE((SELECT name FROM node_names WHERE id = node), node), kind, status, error, created_at, finished_at, error_code
-         FROM operations
-         WHERE (?1 IS NULL
-             OR node = (SELECT id FROM nodes WHERE name = ?1)
-             OR (NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
-                 AND (node = ?1 OR node IN (SELECT id FROM former_nodes WHERE name = ?1)))) AND (?2 IS NULL OR kind = ?2)
+    sql(concat!(
+        "SELECT rowid, ",
+        operation_summary!(),
+        " FROM operations WHERE ",
+        operation_node!(),
+        " AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
-         ORDER BY rowid DESC LIMIT ?5",
-    )?
+         ORDER BY rowid DESC LIMIT ?5"
+    ))?
     .bind(f.node)
     .bind(f.kind)
     .bind(f.status.map(Status::as_str))
@@ -1707,23 +1724,124 @@ pub async fn list_operations(
     .select()
     .await?
     .iter()
-    .map(|r| {
-        let id: String = r.try_get(1)?;
-        Ok((
-            r.try_get(0)?,
-            OperationSummary {
-                id: id.parse().unwrap_or_default(),
-                node: r.try_get(2)?,
-                kind: r.try_get(3)?,
-                status: Status::parse(&r.try_get::<String>(4)?).unwrap_or(Status::Failed),
-                error: r.try_get(5)?,
-                created_at: time(r, 6)?,
-                finished_at: opt_time(r, 7)?,
-                error_code: r.try_get(8)?,
-            },
-        ))
-    })
+    .map(|r| Ok((r.try_get(0)?, operation_summary(r)?)))
     .collect()
+}
+
+/// The nodes that run an Orbit Agent.
+pub async fn nodes_with_agent() -> Result<std::collections::HashSet<Uuid>> {
+    sql("SELECT id FROM nodes WHERE agent")?
+        .select()
+        .await?
+        .iter()
+        .map(|row| {
+            let id: String = row.try_get(0)?;
+            Uuid::parse_str(&id).map_err(|_| laravel::Error::msg("a node's ID is unreadable"))
+        })
+        .collect()
+}
+
+/// Which finished Operations [`finished_operations`] finds.
+#[derive(Debug, Clone)]
+pub struct FinishedFilter<'a> {
+    /// The final status.
+    pub status: Status,
+    /// When they finished, half-open.
+    pub window: std::ops::Range<DateTime<Utc>>,
+    /// The nodes whose Operations count. `None` is all of them, with those on several nodes.
+    pub nodes: Option<&'a [Uuid]>,
+    pub node: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    /// Only those after this place.
+    pub after: Option<&'a FinishedPlace>,
+}
+
+/// The Operations that finished in a span, the last one first and by ID when several finished at once, each with its place.
+///
+/// An index leads to the first one of each node that counts (`operations_node_finished`), or of all (`operations_finished`), and
+/// at most `limit` of each are read when no other filter leaves some out. The planner may take either for one node, so each
+/// query names its own.
+pub async fn finished_operations(
+    f: &FinishedFilter<'_>,
+    limit: usize,
+) -> Result<Vec<(FinishedPlace, OperationSummary)>> {
+    // The end of the span is outside it, and no ID sorts before an empty one.
+    let after = f.after.cloned().unwrap_or_else(|| FinishedPlace {
+        at: ts(f.window.end),
+        id: String::new(),
+    });
+    macro_rules! page {
+        ($index:literal, $nodes:literal) => {
+            concat!(
+                "SELECT id FROM operations INDEXED BY ",
+                $index,
+                " WHERE ",
+                $nodes,
+                " AND status = ?3 AND finished_at >= ?4 AND finished_at <= ?5
+                   AND (finished_at < ?5 OR id < ?6) AND (?2 IS NULL OR kind = ?2) AND ",
+                operation_node!(),
+                " ORDER BY finished_at DESC, id DESC LIMIT ?7"
+            )
+        };
+    }
+    let (query, nodes) = match f.nodes {
+        None => (
+            sql(concat!(
+                "SELECT finished_at, ",
+                operation_summary!(),
+                " FROM operations WHERE ?8 IS NULL AND id IN (",
+                page!("operations_finished", "true"),
+                ") ORDER BY finished_at DESC, id DESC"
+            ))?,
+            None,
+        ),
+        Some(nodes) => (
+            sql(concat!(
+                "SELECT finished_at, ",
+                operation_summary!(),
+                " FROM operations WHERE id IN (
+                     SELECT o.id FROM json_each(?8) n JOIN operations o ON o.id IN (",
+                page!("operations_node_finished", "operations.node = n.value"),
+                ")) ORDER BY finished_at DESC, id DESC LIMIT ?7"
+            ))?,
+            Some(json_list(nodes)?),
+        ),
+    };
+    query
+        .bind(f.node)
+        .bind(f.kind)
+        .bind(f.status.as_str())
+        .bind(ts(f.window.start))
+        .bind(after.at)
+        .bind(after.id)
+        .bind(limit as i64)
+        .bind(nodes)
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            let place = FinishedPlace {
+                at: r.try_get(0)?,
+                id: r.try_get(1)?,
+            };
+            Ok((place, operation_summary(r)?))
+        })
+        .collect()
+}
+
+/// The columns 1 to 8 of a row that [`operation_summary`] reads.
+fn operation_summary(r: &Row) -> Result<OperationSummary> {
+    let id: String = r.try_get(1)?;
+    Ok(OperationSummary {
+        id: id.parse().unwrap_or_default(),
+        node: r.try_get(2)?,
+        kind: r.try_get(3)?,
+        status: Status::parse(&r.try_get::<String>(4)?).unwrap_or(Status::Failed),
+        error: r.try_get(5)?,
+        created_at: time(r, 6)?,
+        finished_at: opt_time(r, 7)?,
+        error_code: r.try_get(8)?,
+    })
 }
 
 /// Every open Operation, whole, in Hub acceptance order (`rowid ASC`): a resume rebuilds each job

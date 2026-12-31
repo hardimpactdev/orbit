@@ -19,7 +19,7 @@
       "  %%> - `GET /api/v1/deployments/{deployment}` and numeric Deployment ID",
       "  Note over G: Authenticate and parse ID<br/>WireGuard peer · numeric id",
       "  %%> Guards:",
-      "  %%> - requires WireGuard peer identity and node access (`403`) and numeric Deployment ID (`404 not_found`)",
+      "  %%> - requires WireGuard peer identity and the access that its Instance needs, a grant to its node and to its worker's (`403`, the same for a deployment that does not exist unless the caller has Hub access) and numeric Deployment ID (`404 not_found`)",
       "  alt allowed",
       "    G->>D: Read the deployment row<br/>deployments (including events)",
       "    %%> What it does:",

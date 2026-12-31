@@ -278,6 +278,100 @@ pub async fn get(id: i64) -> Result<Option<Deployment>> {
     .transpose()
 }
 
+/// A finished deploy of a production Instance, named and without its phases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductionDeploy {
+    pub id: i64,
+    pub instance_id: i64,
+    pub instance: String,
+    /// The slug of its Project.
+    pub project: String,
+    /// Its Operation. A deploy that was cancelled failed, and its Operation is `cancelled`.
+    pub operation: String,
+    pub status: String,
+    pub failed_step: Option<String>,
+    pub error_code: Option<String>,
+    pub commit: Option<String>,
+    pub triggered_by: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
+
+/// Which finished deploys [`finished_production`] finds.
+#[derive(Debug, Clone)]
+pub struct ProductionFilter<'a> {
+    pub succeeded: bool,
+    /// When they finished, half-open.
+    pub window: std::ops::Range<DateTime<Utc>>,
+    /// The nodes whose Instances count, `None` for all: an Instance does when each node it is on does.
+    pub nodes: Option<&'a [uuid::Uuid]>,
+    /// Only those after this end and ID.
+    pub after: Option<(String, i64)>,
+}
+
+/// The finished deploys of production Instances, the last one first and by ID when several finished at once, each with its end
+/// exactly as it is stored, which a place in the list has to name. `deployments_finished` leads to them. An Instance keeps
+/// only its [`KEEP`] newest rows.
+pub async fn finished_production(
+    f: &ProductionFilter<'_>,
+    limit: usize,
+) -> Result<Vec<(String, ProductionDeploy)>> {
+    let nodes = f.nodes.map(super::json_list).transpose()?;
+    // The end of the window is outside it, and no ID is below 1.
+    let (at, id) = f.after.clone().unwrap_or_else(|| (ts(f.window.end), 0));
+    sql(
+        "SELECT d.finished_at, d.id, d.instance_id, i.name, p.slug, d.operation, d.status, d.failed_step, d.error_code,
+                d.target_commit, d.origin, d.started_at
+         FROM deployments d INDEXED BY deployments_finished
+         JOIN instances i ON i.id = d.instance_id JOIN projects p ON p.id = i.project_id
+         WHERE d.status = ?1 AND d.finished_at >= ?2 AND d.finished_at <= ?3 AND (d.finished_at < ?3 OR d.id < ?4)
+           AND d.kind = ?5 AND i.kind = 'production'
+           AND (?6 IS NULL OR (i.node IN (SELECT value FROM json_each(?6))
+               AND (i.worker_node IS NULL OR i.worker_node IN (SELECT value FROM json_each(?6)))))
+         ORDER BY d.finished_at DESC, d.id DESC LIMIT ?7",
+    )?
+    .bind(if f.succeeded {
+        status::SUCCEEDED
+    } else {
+        status::FAILED
+    })
+    .bind(ts(f.window.start))
+    .bind(at)
+    .bind(id)
+    .bind(kind::DEPLOY)
+    .bind(nodes)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let deploy = ProductionDeploy {
+            id: r.try_get(1)?,
+            instance_id: r.try_get(2)?,
+            instance: r.try_get(3)?,
+            project: r.try_get(4)?,
+            operation: r.try_get(5)?,
+            status: r.try_get(6)?,
+            failed_step: r.try_get(7)?,
+            error_code: r.try_get(8)?,
+            commit: r.try_get(9)?,
+            triggered_by: r.try_get(10)?,
+            started_at: time(r, 11)?,
+            finished_at: time(r, 0)?,
+        };
+        Ok((r.try_get(0)?, deploy))
+    })
+    .collect()
+}
+
+/// The Instance that deployment `id` is of.
+pub async fn instance_of(id: i64) -> Result<Option<i64>> {
+    sql("SELECT instance_id FROM deployments WHERE id = ?1")?
+        .bind(id)
+        .scalar()
+        .await
+}
+
 /// The newest row's id, 0 when there is none: where automatic deployment resumes.
 pub async fn last_id(instance_id: i64) -> Result<i64> {
     Ok(

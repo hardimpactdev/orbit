@@ -2,12 +2,15 @@
 //!
 //! The Hub decides who may ask and what that reaches, and the node that Metrics is placed on answers: it owns the queries and all of
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
+//!
+//! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]).
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Caller, Host, HostResult, NodeFacts, Refusal,
     dashboard::{Period, Query, Reply, Scope},
+    insights::{Gap, MetricsSource},
     task_insights::MetricsNode,
 };
 use serde::Deserialize;
@@ -53,7 +56,6 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
             "Access to this Project or node is required.",
         )
     })?;
-    let node = placed(host).await??;
     let query = Query {
         scope,
         epoch: access.epoch,
@@ -61,14 +63,46 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
         end: ask.end,
         period,
     };
-    host.metrics_dashboard(&node.id, &query).await
+    answer(host, &query).await
+}
+
+const ASSIGNMENT_MISSING: &str = "metrics.assignment_missing";
+
+/// The answer of the node that Metrics is placed on to `query`, whose reach the Hub resolved.
+async fn answer(host: &dyn Host, query: &Query) -> HostResult<Reply> {
+    let node = placed(host).await??;
+    host.metrics_dashboard(&node.id, query).await
+}
+
+/// Metrics' part of the Dashboard read.
+pub(super) struct Source;
+
+impl MetricsSource for Source {
+    fn answer<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a Query,
+    ) -> BoxFuture<'a, Result<Reply, Gap>> {
+        Box::pin(async move {
+            let enabled = host.extension_enabled(SLUG).await;
+            if !enabled.map_err(|_| Gap::Unavailable)? {
+                return Err(Gap::Disabled);
+            }
+            answer(host, query)
+                .await
+                .map_err(|refusal| match refusal.code {
+                    ASSIGNMENT_MISSING => Gap::NotConfigured,
+                    _ => Gap::Unavailable,
+                })
+        })
+    }
 }
 
 /// The node that Metrics runs on, or why there is none now: `metrics.assignment_missing` or `metrics.node_unavailable`.
 async fn placed(host: &dyn Host) -> HostResult<Result<NodeFacts, Refusal>> {
     let Some(placement) = store::stack(&host.database()?).await? else {
         return Ok(Err(Refusal::conflict(
-            "metrics.assignment_missing",
+            ASSIGNMENT_MISSING,
             "Deploy Metrics to use it.",
         )));
     };
