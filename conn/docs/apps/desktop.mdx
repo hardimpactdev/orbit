@@ -27,7 +27,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 | `conn-panel-files` | Native Files panel: lazy tree (`projects.listEntries`), search (`projects.searchEntries`), breadcrumbs, image preview, and syntax-highlighted `gpui-kit` read-only preview (`projects.readFile`). |
 | `conn-panel-diff` | Native Git/turn diff viewer with inline and split rendering. |
 | `conn-panel-terminal` | Native GPU-rendered terminal emulator backed by `alacritty_terminal = "=0.26.0"` over server PTY RPC streams. |
-| `conn-panel-database` | Native SQL editor and result grid panel answering `database_query` and `panel_open(panel="database")`. |
+| `conn-panel-database` | Native SQL editor and result grid panel answering `database_query` and `panel_open(panel="database")`. One store in the app is the only reader and writer of `database.json`; all panels share it. A panel belongs to a thread, whose project owns its connections, choice and SQL, or to General (`DatabasePanel::general`): General's connections are its own, the choice and SQL are the panel's. |
 | `conn-annotations` | Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer. |
 | `conn-panel-device` | Native Devices panel: the fleet's Macs with their Hub switches, their screens, iOS simulators and Android emulators, and Mac VM screens. |
 | `conn-panel-web-toolbar` / `conn-web-toolbar` | Native framework-neutral web debug toolbar inspector surface and protocol parser. |
@@ -118,6 +118,7 @@ Rules that decide who holds the switch:
 - **Registration-based origin grant:** Every panel source follows one rule. A panel holds `api.send` when its registration declares it and the page is at an origin that registration names (for an Orbit profile row, only the origins of `url` and `dev.url`; for a local or packaged manifest, its configured origin or its bridge origin). Routing a panel to another origin with `panel_set_route` (which writes `previewUrl`) gives that page no bridge; to preview at a new origin with the bridge, put it in the row's `dev.url`.
 - **One switch, no ids:** No grant depends on a panel id or on the panel being served from the app bundle. The older names `conn.rpc.*`, `conn.events.*`, `conn.host.actions` and `mcp.*` are accepted in a registration and grant nothing by themselves. A panel without the switch gets no bridge address and no token. A panel that should not have this power does not enable the bridge.
 - **One origin rule on every bridge endpoint:** `/api/send`, saved requests, `/conn/*` and `/mcp` serve a request only when it carries no `Origin` (native callers and agent tools holding the token) or when its `Origin` is the registered address the panel is mounted at (the bridge's own origin for static files). Any other origin is refused, even with a valid token. The Nodes relay always requires that mounted origin explicitly. A profile row with only a `previewUrl` has no registered address and gets no bridge.
+- **Saved API requests go by scope:** the panel service names the scope a page may read and save in `GET /api/requests`: its project, or General, which this Mac keeps in one bucket for every General panel. A page that is named no scope saves nothing. A missing project never becomes General.
 
 Safety checks that hold for every bridged panel:
 

@@ -9,6 +9,7 @@ mod form;
 mod pending;
 mod picker;
 mod results;
+mod shared;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -36,19 +37,20 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful, Styled,
     Subscription, Window, canvas, div, px, relative,
 };
 
-use self::form::ConnectionFormState;
+use self::form::{ConnectionFormState, FormConflict};
 use self::pending::PendingQueries;
 pub use self::pending::TOO_MANY_PENDING as TOO_MANY_PENDING_QUERIES;
 use self::picker::{PickerRows, menu_placement, step_row};
 use self::results::ResultsGrid;
+use self::shared::{SharedStore, StoreChanged};
 use self::store::{
-    DatabaseStore, active_connection, filter_tables, finalize_draft, load_env_connection,
-    load_store, project_connections, save_store,
+    DatabaseStore, PanelPlace, active_connection, filter_tables, finalize_draft,
+    load_env_connection, project_connections,
 };
 use self::vault_bridge::{VaultCredentialResolver, panel_connection_from_vault};
 use self::views::{
@@ -114,7 +116,7 @@ struct QueryState {
 #[derive(Debug)]
 struct QueryRun {
     id: u64,
-    project_key: Option<String>,
+    place: Option<PanelPlace>,
     key: String,
     statement: String,
     /// A newer query on the same project and connection took over its results.
@@ -127,10 +129,19 @@ struct PickedTable {
     table: String,
 }
 
+/// The SQL the editor was given or typed, and where it is saved.
+#[derive(Debug)]
+struct SyncedSql {
+    place: PanelPlace,
+    connection_id: String,
+    sql: String,
+}
+
 /// The Database panel entity.
 pub struct DatabasePanel {
     tokens: Tokens,
-    project_key: Option<String>,
+    /// Whose saved state the panel shows; `None` for a thread without a project.
+    place: Option<PanelPlace>,
     /// The linked environment the shown thread runs on; `None` for the primary. A linked
     /// thread's project is on another machine: this Mac's `.env` at the same path is not its
     /// database, so it gets no `.env` default, only a connection chosen for it.
@@ -139,7 +150,8 @@ pub struct DatabasePanel {
     /// The shown thread's panel: a query handed to it waits in `pending` until it can land.
     owner: Option<conn_state::PanelOwner>,
     pending: PendingQueries,
-    store: DatabaseStore,
+    /// The app's saved state, shared by every Database panel.
+    shared: Entity<SharedStore>,
     runner: DatabaseHelperClient,
     vault: VaultClient,
     env_connection: Option<PanelConnection>,
@@ -160,8 +172,8 @@ pub struct DatabasePanel {
     clear_filter_pending: bool,
     filter_input: Entity<InputState>,
     sql_input: Entity<EditorState>,
-    /// `(project_key, connection_id)` currently loaded into `sql_input`.
-    synced_sql: Option<(String, String)>,
+    /// What `sql_input` holds. Another panel's change to the same SQL loads it again.
+    synced_sql: Option<SyncedSql>,
     tab: &'static str,
     refresh_nonce: u64,
     reconnect_next: bool,
@@ -177,15 +189,13 @@ pub struct DatabasePanel {
     runs: Vec<QueryRun>,
     /// The editor holds SQL the store has not taken (no project or connection to file it under).
     sql_dirty: bool,
-    /// The last write of the store failed: SQL on screen lives only in this process.
-    persist_failed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl std::fmt::Debug for DatabasePanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DatabasePanel")
-            .field("project_key", &self.project_key)
+            .field("place", &self.place)
             .field("workspace_root", &self.workspace_root)
             .field("tab", &self.tab)
             .field("editing", &self.editing.is_some())
@@ -194,6 +204,7 @@ impl std::fmt::Debug for DatabasePanel {
 }
 
 impl DatabasePanel {
+    /// A thread's panel. It shows a project's databases once [`Self::set_project`] names one.
     pub fn new(tokens: Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tables"));
         let menu_input =
@@ -235,21 +246,24 @@ impl DatabasePanel {
         let sql_sub = cx.subscribe(&sql_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let next_sql = input.read(cx).value().to_string();
-                let Some(project_key) = this.project_key.clone() else {
+                let (Some(place), Some(connection)) =
+                    (this.place.clone(), this.selected_connection(cx))
+                else {
                     this.sql_dirty = !next_sql.trim().is_empty();
                     return;
                 };
-                let Some(connection_id) = this.selected_connection().map(|c| c.id) else {
-                    this.sql_dirty = !next_sql.trim().is_empty();
-                    return;
-                };
-                if this.store.sql(&project_key, &connection_id) == next_sql {
-                    this.sql_dirty = false;
+                this.sql_dirty = false;
+                if this.current_sql(&connection.id, cx) == next_sql {
                     return;
                 }
-                this.store.set_sql(&project_key, &connection_id, next_sql);
-                this.sql_dirty = false;
-                this.persist_store();
+                this.synced_sql = Some(SyncedSql {
+                    place,
+                    connection_id: connection.id.clone(),
+                    sql: next_sql.clone(),
+                });
+                this.change_store(cx, |store, place| {
+                    store.set_sql(place, &connection.id, next_sql);
+                });
                 cx.notify();
             }
         });
@@ -259,18 +273,26 @@ impl DatabasePanel {
         let grid_sub = cx.observe_self(Self::sync_grid);
         let grid = cx.new(|_| ResultsGrid::new(tokens.clone()));
 
+        let shared = SharedStore::of_app(cx);
+        let own_id = cx.entity_id();
+        let shared_sub = cx.subscribe(&shared, move |this, _, event: &StoreChanged, cx| {
+            if event.by != Some(own_id) {
+                this.follow_store(cx);
+            }
+        });
+
         let vault = VaultClient::new();
         let runner = DatabaseHelperClient::with_resolver(Arc::new(VaultCredentialResolver::new(
             vault.clone(),
         )));
         Self {
             tokens,
-            project_key: None,
+            place: None,
             linked_environment: None,
             workspace_root: None,
             owner: None,
             pending: PendingQueries::default(),
-            store: load_store(),
+            shared,
             runner,
             vault,
             env_connection: None,
@@ -301,9 +323,67 @@ impl DatabasePanel {
             run_id: 0,
             runs: Vec::new(),
             sql_dirty: false,
-            persist_failed: false,
-            _subscriptions: vec![filter_sub, menu_sub, sql_sub, grid_sub],
+            _subscriptions: vec![filter_sub, menu_sub, sql_sub, grid_sub, shared_sub],
         }
+    }
+
+    /// A panel of General, which belongs to no thread. It lists General's connections, shared
+    /// with its other panels, and keeps its own choice and SQL under `panel_id`: a panel made
+    /// with the same id later, after a restart too, gets them back.
+    pub fn general(
+        panel_id: impl Into<String>,
+        tokens: Tokens,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let mut panel = Self::new(tokens, window, cx);
+        panel.place = Some(PanelPlace::General(panel_id.into()));
+        panel.load_vault_databases(false, cx);
+        panel.ensure_tables_loaded(cx);
+        panel
+    }
+
+    /// Removes the choice and SQL of the General panel `panel_id`, once it is closed for good.
+    /// General's connections and its other panels stay as they are.
+    pub fn forget_general_panel(panel_id: &str, cx: &mut App) {
+        SharedStore::of_app(cx).update(cx, |shared, cx| {
+            if shared.store().general.panels.contains_key(panel_id) {
+                shared.change(
+                    None,
+                    |store| {
+                        store.general.panels.remove(panel_id);
+                    },
+                    cx,
+                );
+            }
+        });
+    }
+
+    fn is_general(&self) -> bool {
+        matches!(self.place, Some(PanelPlace::General(_)))
+    }
+
+    /// Changes this panel's saved state and writes it. A thread without a project saves nothing.
+    fn change_store(
+        &self,
+        cx: &mut Context<'_, Self>,
+        change: impl FnOnce(&mut DatabaseStore, &PanelPlace),
+    ) {
+        let Some(place) = &self.place else {
+            return;
+        };
+        let by = cx.entity_id();
+        self.shared.update(cx, |shared, cx| {
+            shared.change(Some(by), |store| change(store, place), cx);
+        });
+    }
+
+    /// Another panel changed the saved state: its connections, choice or SQL may be this one's
+    /// too. The editor takes new SQL on the next frame ([`Self::sync_inputs`]).
+    fn follow_store(&mut self, cx: &mut Context<'_, Self>) {
+        self.ensure_tables_loaded(cx);
+        self.deliver_pending(cx);
+        cx.notify();
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -314,27 +394,27 @@ impl DatabasePanel {
     }
 
     /// The query of the open connection, whose answer the panel shows.
-    fn shown_query(&self) -> Option<&QueryState> {
+    fn shown_query(&self, cx: &App) -> Option<&QueryState> {
         let query = self.query.as_ref()?;
-        let connection = self.selected_connection()?;
+        let connection = self.selected_connection(cx)?;
         (query.key == connection_key(&connection)).then_some(query)
     }
 
     /// The unanswered query of the open connection in this project: while there is one, the
     /// panel is busy.
-    fn active_run(&self) -> Option<&QueryRun> {
+    fn active_run(&self, cx: &App) -> Option<&QueryRun> {
         if self.runs.is_empty() {
             return None;
         }
-        let key = connection_key(&self.selected_connection()?);
+        let key = connection_key(&self.selected_connection(cx)?);
         self.runs
             .iter()
-            .find(|run| !run.superseded && run.key == key && run.project_key == self.project_key)
+            .find(|run| !run.superseded && run.key == key && run.place == self.place)
     }
 
     /// Hands the rows to show to their view.
     fn sync_grid(&mut self, cx: &mut Context<'_, Self>) {
-        let result = self.shown_query().and_then(|query| query.result.clone());
+        let result = self.shown_query(cx).and_then(|query| query.result.clone());
         self.grid
             .update(cx, |grid, cx| grid.show(result.as_ref(), cx));
     }
@@ -346,15 +426,20 @@ impl DatabasePanel {
         workspace_root: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.is_general() {
+            // General is told once, when the panel is made.
+            return;
+        }
         // A linked project keeps its connections apart from a primary one with the same id.
         let project_key = project_key.map(|key| match &self.linked_environment {
             Some(environment) => format!("{environment}/{key}"),
             None => key,
         });
-        if self.project_key == project_key && self.workspace_root == workspace_root {
+        let place = project_key.map(PanelPlace::Project);
+        if self.place == place && self.workspace_root == workspace_root {
             return;
         }
-        self.project_key = project_key;
+        self.place = place;
         self.workspace_root = workspace_root;
         self.env_connection = self.local_env_connection();
         self.editing = None;
@@ -397,23 +482,18 @@ impl DatabasePanel {
     /// accepted query still waiting for its thread. Conn's idle-gated auto-reload waits
     /// while this holds.
     #[must_use]
-    pub fn has_active_or_unsaved_query(&self) -> bool {
-        !self.runs.is_empty() || self.sql_dirty || self.persist_failed || !self.pending.is_empty()
+    pub fn has_active_or_unsaved_query(&self, cx: &App) -> bool {
+        !self.runs.is_empty()
+            || self.sql_dirty
+            || self.shared.read(cx).unsaved()
+            || !self.pending.is_empty()
     }
 
-    /// Writes the store and remembers whether that worked.
-    fn persist_store(&mut self) {
-        self.note_persisted(save_store(&self.store));
-    }
-
-    fn note_persisted(&mut self, saved: bool) {
-        self.persist_failed = !saved;
-    }
-
-    /// Test helper: the next write of the store fails (`false`) or succeeds.
+    /// Test helper: the last write of the store failed (`false`) or succeeded.
     #[doc(hidden)]
-    pub fn note_persisted_for_test(&mut self, saved: bool) {
-        self.note_persisted(saved);
+    pub fn note_persisted_for_test(&self, saved: bool, cx: &mut Context<'_, Self>) {
+        self.shared
+            .update(cx, |shared, _| shared.set_unsaved(!saved));
     }
 
     /// Drops a deleted thread's waiting query.
@@ -424,7 +504,7 @@ impl DatabasePanel {
     /// Puts the shown thread's waiting query in the editor of the chosen connection, if the
     /// connections have loaded and one is chosen (`takePending`).
     pub fn deliver_pending(&mut self, cx: &mut Context<'_, Self>) {
-        let has_connection = self.project_key.is_some() && self.selected_connection().is_some();
+        let has_connection = self.place.is_some() && self.selected_connection(cx).is_some();
         if let Some(sql) = self.pending.take(self.owner.as_ref(), has_connection) {
             self.set_agent_sql(sql, cx);
         }
@@ -432,9 +512,9 @@ impl DatabasePanel {
 
     /// The editor's SQL for the chosen connection, if one is chosen.
     #[doc(hidden)]
-    pub fn sql_for_test(&self) -> Option<String> {
-        self.selected_connection()
-            .map(|connection| self.current_sql(&connection.id))
+    pub fn sql_for_test(&self, cx: &App) -> Option<String> {
+        self.selected_connection(cx)
+            .map(|connection| self.current_sql(&connection.id, cx))
     }
 
     #[doc(hidden)]
@@ -445,7 +525,7 @@ impl DatabasePanel {
     /// Picks the first listed connection, as the user does from the picker.
     #[doc(hidden)]
     pub fn choose_first_connection_for_test(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(id) = self.connections().first().map(|c| c.id.clone()) {
+        if let Some(id) = self.connections(cx).first().map(|c| c.id.clone()) {
             self.select_connection(&id, cx);
         }
     }
@@ -459,7 +539,7 @@ impl DatabasePanel {
         result: DatabaseQueryResult,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(connection) = self.selected_connection() else {
+        let Some(connection) = self.selected_connection(cx) else {
             return;
         };
         let key = connection_key(&connection);
@@ -567,22 +647,26 @@ impl DatabasePanel {
         .detach();
     }
 
-    fn connections(&self) -> Vec<PanelConnection> {
-        let saved = self
-            .project_key
-            .as_deref()
-            .map_or(&[][..], |key| self.store.saved_connections(key));
+    fn connections(&self, cx: &App) -> Vec<PanelConnection> {
+        let saved = self.saved_connections(cx);
         let mut all = project_connections(self.env_connection.as_ref(), saved);
         all.extend(self.vault_connections.iter().cloned());
         all
     }
 
-    fn selected_connection(&self) -> Option<PanelConnection> {
-        let connections = self.connections();
+    /// The connections saved for this panel's project, or for General.
+    fn saved_connections<'a>(&self, cx: &'a App) -> &'a [PanelConnection] {
+        self.place.as_ref().map_or(&[], |place| {
+            self.shared.read(cx).store().saved_connections(place)
+        })
+    }
+
+    fn selected_connection(&self, cx: &App) -> Option<PanelConnection> {
+        let connections = self.connections(cx);
         let remembered = self
-            .project_key
-            .as_deref()
-            .and_then(|key| self.store.remembered_connection(key));
+            .place
+            .as_ref()
+            .and_then(|place| self.shared.read(cx).store().remembered_connection(place));
         // An empty id is a disconnect: it never falls back to the `.env` or the first one.
         if remembered == Some(DISCONNECTED) {
             return None;
@@ -609,15 +693,19 @@ impl DatabasePanel {
 
     /// Whether the panel offers a connection from this Mac's `.env`.
     #[doc(hidden)]
-    pub fn offers_env_connection_for_test(&self) -> bool {
-        self.connections()
+    pub fn offers_env_connection_for_test(&self, cx: &App) -> bool {
+        self.connections(cx)
             .iter()
             .any(|c| c.source == ConnectionSource::Env)
     }
 
-    fn current_sql(&self, connection_id: &str) -> String {
-        self.project_key.as_deref().map_or_else(String::new, |key| {
-            self.store.sql(key, connection_id).to_owned()
+    fn current_sql(&self, connection_id: &str, cx: &App) -> String {
+        self.place.as_ref().map_or_else(String::new, |place| {
+            self.shared
+                .read(cx)
+                .store()
+                .sql(place, connection_id)
+                .to_owned()
         })
     }
 
@@ -638,23 +726,27 @@ impl DatabasePanel {
             self.filter_input
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
-        let (Some(project_key), Some(connection)) =
-            (self.project_key.clone(), self.selected_connection())
+        let (Some(place), Some(connection)) = (self.place.clone(), self.selected_connection(cx))
         else {
             return;
         };
-        let target = (project_key.clone(), connection.id.clone());
-        if self.synced_sql.as_ref() == Some(&target) {
+        let sql = self.current_sql(&connection.id, cx);
+        if self.synced_sql.as_ref().is_some_and(|synced| {
+            synced.place == place && synced.connection_id == connection.id && synced.sql == sql
+        }) {
             return;
         }
-        self.synced_sql = Some(target);
-        let sql = self.store.sql(&project_key, &connection.id).to_owned();
+        self.synced_sql = Some(SyncedSql {
+            place,
+            connection_id: connection.id,
+            sql: sql.clone(),
+        });
         self.sql_input
             .update(cx, |state, cx| state.set_value(sql, window, cx));
     }
 
     fn ensure_tables_loaded(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(connection) = self.selected_connection() else {
+        let Some(connection) = self.selected_connection(cx) else {
             self.tables_load = None;
             return;
         };
@@ -800,11 +892,8 @@ impl DatabasePanel {
 
     /// Places an agent-provided SQL query in the editor without running it.
     pub fn set_agent_sql(&mut self, sql: String, cx: &mut Context<'_, Self>) {
-        if let (Some(project_key), Some(connection)) =
-            (self.project_key.clone(), self.selected_connection())
-        {
-            self.store.set_sql(&project_key, &connection.id, sql);
-            self.persist_store();
+        if let (Some(_), Some(connection)) = (&self.place, self.selected_connection(cx)) {
+            self.change_store(cx, |store, place| store.set_sql(place, &connection.id, sql));
             self.synced_sql = None;
             self.tab = "rows";
             cx.notify();
@@ -825,7 +914,7 @@ impl DatabasePanel {
             let _ = tx.send(Err("SQL query is empty.".to_owned()));
             return rx;
         }
-        let connections = self.connections();
+        let connections = self.connections(cx);
         let wanted = connection_name
             .as_deref()
             .map(str::trim)
@@ -835,7 +924,7 @@ impl DatabasePanel {
                 .iter()
                 .find(|c| c.name.trim().eq_ignore_ascii_case(name))
                 .cloned(),
-            None => self.selected_connection(),
+            None => self.selected_connection(cx),
         };
         let Some(connection) = picked else {
             let names = if connections.is_empty() {
@@ -852,6 +941,9 @@ impl DatabasePanel {
                     format!("No database connection named \"{name}\". Connections: {names}.")
                 }
                 None if self.linked_environment.is_some() => NO_LINKED_CONNECTION.to_owned(),
+                None if self.is_general() => {
+                    format!("No database connection is chosen. Connections: {names}.")
+                }
                 None => format!(
                     "No database connection configured for this project. Connections: {names}."
                 ),
@@ -860,12 +952,10 @@ impl DatabasePanel {
             return rx;
         };
 
-        if let Some(project_key) = self.project_key.clone() {
-            self.store.set_connection(&project_key, &connection.id);
-            self.store
-                .set_sql(&project_key, &connection.id, sql.clone());
-            self.persist_store();
-        }
+        self.change_store(cx, |store, place| {
+            store.set_connection(place, &connection.id);
+            store.set_sql(place, &connection.id, sql.clone());
+        });
         self.synced_sql = None;
         self.tab = "rows";
 
@@ -915,14 +1005,14 @@ impl DatabasePanel {
     ) -> u64 {
         let key = connection_key(connection);
         for run in &mut self.runs {
-            if run.key == key && run.project_key == self.project_key {
+            if run.key == key && run.place == self.place {
                 run.superseded = true;
             }
         }
         self.run_id = self.run_id.wrapping_add(1);
         self.runs.push(QueryRun {
             id: self.run_id,
-            project_key: self.project_key.clone(),
+            place: self.place.clone(),
             key: key.clone(),
             statement,
             superseded: false,
@@ -955,12 +1045,12 @@ impl DatabasePanel {
         };
         let run = self.runs.remove(index);
         cx.notify();
-        if run.superseded || run.project_key != self.project_key {
+        if run.superseded || run.place != self.place {
             return;
         }
         let holds_results = self.query.as_ref().is_some_and(|q| q.key == run.key);
         let is_open = self
-            .selected_connection()
+            .selected_connection(cx)
             .is_some_and(|connection| connection_key(&connection) == run.key);
         if holds_results || is_open {
             let (result, error) = match outcome {
@@ -979,13 +1069,13 @@ impl DatabasePanel {
         if statement.trim().is_empty() {
             return;
         }
-        let Some(connection) = self.selected_connection() else {
+        let Some(connection) = self.selected_connection(cx) else {
             return;
         };
         self.tab = "rows";
         // A second click on a table asks for what is already on its way.
         if self
-            .active_run()
+            .active_run(cx)
             .is_some_and(|run| run.statement == statement)
         {
             cx.notify();
@@ -1016,18 +1106,18 @@ impl DatabasePanel {
     /// Runs the open connection's SQL, from the play button or ⌘↵. While its query runs, neither
     /// starts another.
     fn run_current_sql(&mut self, cx: &mut Context<'_, Self>) {
-        if self.active_run().is_some() {
+        if self.active_run(cx).is_some() {
             return;
         }
-        let Some(connection) = self.selected_connection() else {
+        let Some(connection) = self.selected_connection(cx) else {
             return;
         };
-        let sql = self.current_sql(&connection.id);
+        let sql = self.current_sql(&connection.id, cx);
         self.run_sql(sql, cx);
     }
 
     fn open_table(&mut self, name: String, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(connection) = self.selected_connection() else {
+        let Some(connection) = self.selected_connection(cx) else {
             return;
         };
         let key = connection_key(&connection);
@@ -1036,11 +1126,15 @@ impl DatabasePanel {
             key,
             table: name.clone(),
         });
-        if let Some(project_key) = self.project_key.clone() {
-            self.store
-                .set_sql(&project_key, &connection.id, statement.clone());
-            self.persist_store();
-            self.synced_sql = Some((project_key, connection.id.clone()));
+        if let Some(place) = self.place.clone() {
+            self.change_store(cx, |store, place| {
+                store.set_sql(place, &connection.id, statement.clone());
+            });
+            self.synced_sql = Some(SyncedSql {
+                place,
+                connection_id: connection.id.clone(),
+                sql: statement.clone(),
+            });
         }
         self.sql_input.update(cx, |state, cx| {
             state.set_value(statement.clone(), window, cx)
@@ -1072,13 +1166,13 @@ impl DatabasePanel {
     }
 
     /// The connections the menu shows for the current search.
-    fn menu_rows(&self) -> PickerRows {
-        PickerRows::new(&self.connections(), &self.menu_query)
+    fn menu_rows(&self, cx: &App) -> PickerRows {
+        PickerRows::new(&self.connections(cx), &self.menu_query)
     }
 
     /// Moves the highlight over the rows the search keeps and scrolls it into view.
     pub(crate) fn move_menu_highlight(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
-        let rows = self.menu_rows();
+        let rows = self.menu_rows(cx);
         if rows.is_empty() {
             return;
         }
@@ -1090,7 +1184,7 @@ impl DatabasePanel {
 
     /// Enter in the search: picks the highlighted row.
     pub(crate) fn confirm_menu_highlight(&mut self, cx: &mut Context<'_, Self>) {
-        let rows = self.menu_rows();
+        let rows = self.menu_rows(cx);
         let Some(id) = rows.get(self.menu_highlight).map(|c| c.id.clone()) else {
             return;
         };
@@ -1108,10 +1202,7 @@ impl DatabasePanel {
     }
 
     pub(crate) fn select_connection(&mut self, id: &str, cx: &mut Context<'_, Self>) {
-        if let Some(project_key) = self.project_key.clone() {
-            self.store.set_connection(&project_key, id);
-            self.persist_store();
-        }
+        self.change_store(cx, |store, place| store.set_connection(place, id));
         self.menu_open = false;
         self.allow_unlock_next = id.starts_with("vault:");
         self.synced_sql = None;
@@ -1123,10 +1214,7 @@ impl DatabasePanel {
     /// Closes the open connection and shows the empty state. The choice is saved, so neither a
     /// reload nor a refresh brings the `.env` database back.
     pub(crate) fn disconnect(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(project_key) = self.project_key.clone() {
-            self.store.set_connection(&project_key, DISCONNECTED);
-            self.persist_store();
-        }
+        self.change_store(cx, |store, place| store.set_connection(place, DISCONNECTED));
         self.menu_open = false;
         self.editing = None;
         self.picked = None;
@@ -1165,35 +1253,34 @@ impl DatabasePanel {
         };
         let draft = new_connection(seed);
         self.menu_open = false;
-        self.editing = Some(ConnectionFormState::new(draft, window, cx));
+        self.editing = Some(ConnectionFormState::new(draft, None, window, cx));
         cx.notify();
     }
 
     pub(crate) fn begin_edit_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(selected) = self.selected_connection() else {
+        let Some(selected) = self.selected_connection(cx) else {
             return;
         };
-        let draft = if selected.source == ConnectionSource::Env {
-            new_connection(Some(&selected))
+        let (draft, origin) = if selected.source == ConnectionSource::Env {
+            (new_connection(Some(&selected)), None)
         } else {
-            selected
+            (selected.clone(), Some(selected))
         };
         self.menu_open = false;
-        self.editing = Some(ConnectionFormState::new(draft, window, cx));
+        self.editing = Some(ConnectionFormState::new(draft, origin, window, cx));
         cx.notify();
     }
 
     pub(crate) fn delete_selected_connection(&mut self, cx: &mut Context<'_, Self>) {
-        let (Some(project_key), Some(selected)) =
-            (self.project_key.clone(), self.selected_connection())
-        else {
+        let Some(selected) = self.selected_connection(cx) else {
             return;
         };
         if selected.source != ConnectionSource::Manual {
             return;
         }
-        self.store.remove_connection(&project_key, &selected.id);
-        self.persist_store();
+        self.change_store(cx, |store, place| {
+            store.remove_connection(place, &selected.id);
+        });
         self.menu_open = false;
         self.synced_sql = None;
         self.ensure_tables_loaded(cx);
@@ -1205,24 +1292,41 @@ impl DatabasePanel {
         cx.notify();
     }
 
+    /// Saves the form. When another panel changed or removed the connection it started from,
+    /// nothing is written: the form stays as typed, says why and offers a new connection.
     pub(crate) fn save_editing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(form) = self.editing.take() else {
+        let Some(mut form) = self.editing.take() else {
             return;
         };
         if !form.can_save() {
             self.editing = Some(form);
             return;
         }
-        let saved = finalize_draft(form.draft);
-        if let Some(project_key) = self.project_key.clone() {
-            self.store.save_connection(&project_key, saved);
-            self.persist_store();
+        form.conflict = form
+            .origin
+            .as_ref()
+            .and_then(|origin| FormConflict::with(origin, self.saved_connections(cx)));
+        if form.conflict.is_some() {
+            self.editing = Some(form);
+            cx.notify();
+            return;
         }
+        let saved = finalize_draft(form.draft);
+        self.change_store(cx, |store, place| store.save_connection(place, saved));
         self.synced_sql = None;
         self.deliver_pending(cx);
         self.sync_inputs(window, cx);
         self.ensure_tables_loaded(cx);
         cx.notify();
+    }
+
+    /// "Save as new connection": what was typed becomes a connection of its own.
+    pub(crate) fn save_editing_as_new(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(form) = self.editing.as_mut() {
+            form.draft.id = new_connection(None).id;
+            form.origin = None;
+        }
+        self.save_editing(window, cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<'_, Self>) {
@@ -1233,7 +1337,7 @@ impl DatabasePanel {
         self.tables_load = None;
         self.columns_load = None;
         self.ensure_tables_loaded(cx);
-        if let Some(connection) = self.selected_connection() {
+        if let Some(connection) = self.selected_connection(cx) {
             let conn_key = connection_key(&connection);
             if let Some(table) = self
                 .picked
@@ -1358,8 +1462,8 @@ impl DatabasePanel {
             )
             .child(trigger);
         if self.menu_open {
-            let total = self.connections().len();
-            let rows = self.menu_rows();
+            let total = self.connections(cx).len();
+            let rows = self.menu_rows(cx);
             let wanted = menu_wanted_height(&rows, total, selected, self.vault_status);
             let placement = menu_placement(
                 self.trigger_bounds.get(),
@@ -1454,9 +1558,9 @@ impl DatabasePanel {
                 .on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx))),
             );
 
-        let play = if self.active_run().is_some() {
+        let play = if self.active_run(cx).is_some() {
             BarPlayState::Running
-        } else if self.current_sql(&connection.id).trim().is_empty() {
+        } else if self.current_sql(&connection.id, cx).trim().is_empty() {
             BarPlayState::Off
         } else {
             BarPlayState::Ready
@@ -1611,7 +1715,7 @@ impl DatabasePanel {
     }
 
     /// How many rows the query's box shows: as many as its text wraps to, within its limits.
-    fn sql_rows(&self, cx: &gpui_kit::App) -> usize {
+    fn sql_rows(&self, cx: &App) -> usize {
         self.sql_input
             .read(cx)
             .display_map()
@@ -1700,9 +1804,9 @@ impl DatabasePanel {
         let columns = columns_load.and_then(|load| load.data.as_deref());
         let columns_error = columns_load.and_then(|load| load.error.as_deref());
 
-        let current_query = self.shown_query();
+        let current_query = self.shown_query(cx);
         let result = current_query.and_then(|q| q.result.as_ref());
-        let running = self.active_run().is_some();
+        let running = self.active_run(cx).is_some();
         let query_error = current_query.and_then(|q| q.error.as_deref());
         let muted = to_hsla(tokens.muted_foreground);
 
@@ -1837,7 +1941,7 @@ fn bar_tool(
 impl Render for DatabasePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_inputs(window, cx);
-        if self.project_key.is_none() {
+        if self.place.is_none() {
             // The shared empty state, as the panel shows with no database (`EmptyState`).
             return v_flex()
                 .id("database-panel")
@@ -1863,7 +1967,7 @@ impl Render for DatabasePanel {
                 .into_any_element();
         }
 
-        let selected = self.selected_connection();
+        let selected = self.selected_connection(cx);
         let tables_loading = selected.as_ref().is_some_and(|conn| {
             let expected = format!("{}:{}", connection_key(conn), self.refresh_nonce);
             self.tables_load
