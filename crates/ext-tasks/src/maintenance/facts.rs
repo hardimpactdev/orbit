@@ -17,7 +17,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use laravel::db::Connection;
 use orbit_extension::{
     Host, HostResult, SCRAPE_SECONDS,
@@ -26,6 +26,7 @@ use orbit_extension::{
         Unavailable, Usage, horizon,
     },
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::insights;
@@ -38,6 +39,8 @@ pub(crate) const PERIOD: std::time::Duration = std::time::Duration::from_secs(2)
 #[derive(Debug, Default)]
 pub(crate) struct Follower {
     known: Mutex<Known>,
+    /// Tells the scrapes that wait that a [`tick`] is over.
+    looked: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +66,20 @@ struct Complete {
 /// when the node cannot follow.
 const EXPIRES: TimeDelta = TimeDelta::seconds(SCRAPE_SECONDS);
 
+/// How long a scrape waits for the node to get the newest change: more than two [`PERIOD`]s, and so short that the node can still
+/// answer within the 10 seconds that Prometheus gives a scrape.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the node can answer a scrape.
+enum Standing {
+    /// It has every change that the scrape needs.
+    Ready,
+    /// It lacks one that the next [`tick`] sends.
+    Following,
+    /// It has no copy, did not follow for [`EXPIRES`], or did not take what the last [`tick`] sent.
+    Lost,
+}
+
 impl Follower {
     fn known(&self) -> MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,16 +90,52 @@ impl Follower {
         self.known().node = None;
     }
 
-    /// The rolling summary to ask `node` for at `now`. It has to include what the node had when it was last complete, which takes
-    /// no read of the records. `None` when that is not known or too long ago.
-    pub(super) fn rolling(&self, node: &str, now: DateTime<Utc>) -> Option<RollingQuery> {
+    /// The rolling summary to ask `node` for at `now`. It has to include every change that is on record, of which this reads the
+    /// newest revision and nothing else. While the node lacks one, this waits for the next [`tick`]s. `None` when it does not get
+    /// it: what it has instead could say that something did not happen.
+    pub(super) async fn rolling(
+        &self,
+        db: &Connection,
+        node: &str,
+        now: DateTime<Utc>,
+    ) -> laravel::Result<Option<RollingQuery>> {
+        let head = head(db).await?;
+        let ready = async {
+            loop {
+                // Made before the look at the node, so that no tick between the two is missed.
+                let looked = self.looked.notified();
+                match self.standing(node, head, now) {
+                    Standing::Ready => break true,
+                    Standing::Lost => break false,
+                    Standing::Following => looked.await,
+                }
+            }
+        };
+        let ready = tokio::time::timeout(PATIENCE, ready).await;
+        // The facts have whole milliseconds, to which a time is rounded. So what is on record can have the one of `now`, and the
+        // window ends right after that.
+        let until = now.round_subsecs(3) + TimeDelta::milliseconds(1);
+        Ok(ready.unwrap_or(false).then_some(RollingQuery {
+            until,
+            epoch: head.epoch,
+            revision: head.revision,
+        }))
+    }
+
+    fn standing(&self, node: &str, head: Head, now: DateTime<Utc>) -> Standing {
         let known = self.known();
-        let complete = known.complete.as_ref()?;
-        (complete.node == node && now - complete.at < EXPIRES).then_some(RollingQuery {
-            until: now,
-            epoch: complete.epoch,
-            revision: complete.revision,
-        })
+        let complete = known.complete.as_ref();
+        let Some(complete) = complete.filter(|one| one.node == node && now - one.at < EXPIRES)
+        else {
+            return Standing::Lost;
+        };
+        if complete.epoch == head.epoch && complete.revision >= head.revision {
+            Standing::Ready
+        } else if known.failing {
+            Standing::Lost
+        } else {
+            Standing::Following
+        }
     }
 }
 
@@ -149,6 +202,7 @@ pub(crate) async fn tick() -> HostResult<()> {
     let at = Utc::now();
     let Some(node) = insights::node(&*host).await? else {
         *follower.known() = Known::default();
+        follower.looked.notify_waiters();
         return Ok(());
     };
     let known = follower.known().node.take();
@@ -173,6 +227,7 @@ pub(crate) async fn tick() -> HostResult<()> {
         }
         state.node = result.as_ref().ok().map(|cursor| (node, *cursor));
     }
+    follower.looked.notify_waiters();
     match result {
         // It says so to whoever asks for the report.
         Err(refusal) if refusal.status == 503 => Ok(()),

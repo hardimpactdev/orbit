@@ -5,8 +5,8 @@
 //! what the answer has to include, and passes it on as it is. It never computes either itself: while the node has no answer,
 //! the request is refused ([`Unavailable`]).
 //!
-//! A report has every change up to the request. A scrape comes every minute and nobody repeats one, so it takes what the node
-//! had when it was last complete, which is a few seconds ago ([`facts::Follower::rolling`]). Its window ends now all the same.
+//! Both have every change that is on record at the request, or there is no answer. A person can repeat a refused report. Nobody
+//! repeats a scrape, so that one waits a moment for a node that is about to get the change ([`facts::Follower::rolling`]).
 
 use axum::{
     Json,
@@ -133,10 +133,14 @@ impl TaskInsights for Rolling {
                 .await
                 .map_err(crate::database_error)?;
             let query = follower
-                .rolling(&node, now)
+                .rolling(&host.database()?, &node, now)
+                .await
+                .map_err(|error| read_failed(&error))?
                 .ok_or_else(|| Unavailable::CatchingUp.refusal())?;
             match host.metrics_task_rolling(&node, &query).await? {
-                RollingReply::Summary(summary) if summary.until == now => Ok(summary.projects),
+                RollingReply::Summary(summary) if summary.until == query.until => {
+                    Ok(summary.projects)
+                }
                 RollingReply::Summary(_) => Err(Unavailable::Node.refusal()),
                 RollingReply::Behind(_) => {
                     follower.ask_again();

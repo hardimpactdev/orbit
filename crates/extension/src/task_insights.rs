@@ -11,7 +11,8 @@ use crate::{Host, HostResult, Refusal};
 /// Gets the rolling task delivery summaries from the Metrics node.
 pub trait TaskInsights: Send + Sync + 'static {
     /// Returns Projects with completion, failure, merge, or `needs_attention` activity, or a task start with a tracked
-    /// queue wait, in the [`ROLLING`] up to `now`, which they do not include. It reads no task on the Hub.
+    /// queue wait, in the [`ROLLING`] up to `now` with its millisecond. Every change on record is in it: while the node is
+    /// about to get one, this waits some seconds. It reads no task on the Hub.
     ///
     /// # Errors
     ///

@@ -61,7 +61,7 @@
       "  end",
       "  opt The node has every change",
       "    H->>H: Remember its revision and the time",
-      "    %%> A scrape asks for that revision, and refuses once it is a minute old. See `metrics/task-insights`",
+      "    %%> A scrape that needs a later revision waits for it, and is refused once that time is a minute ago. See `metrics/task-insights`",
       "  end",
       "  opt The node does not answer, or takes no page",
       "    Note over H: Go on from the node's revision next time",

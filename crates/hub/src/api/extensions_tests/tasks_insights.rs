@@ -1288,8 +1288,20 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
     );
     // The rolling cohort has the task once, up to its merge.
-    metrics_node::tick().await.unwrap();
-    let rolling = insights.rolling(&*host, Utc::now()).await.unwrap();
+    // The end goes on in the background, so a change can come right after a look.
+    let mut rolling = Vec::new();
+    for _ in 0..50 {
+        let (answer, looked) =
+            futures::join!(insights.rolling(&*host, Utc::now()), metrics_node::tick());
+        looked.unwrap();
+        match answer {
+            Ok(projects) => {
+                rolling = projects;
+                break;
+            }
+            Err(refusal) => assert_eq!(refusal.status, 503, "{refusal:?}"),
+        }
+    }
     let own = rolling.iter().find(|one| one.project_id == gamma).unwrap();
     assert_eq!(
         json!([own.throughput, own.cycle_time_seconds]),
@@ -1902,6 +1914,85 @@ async fn tasks_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_h
     assert_eq!(open["stuck_by_reason"], json!({ (refusal): 1 }));
 }
 
+/// A completion that is on record is in the next scrape, or that scrape is a gap. It never says that there was none.
+#[laravel::test(app = metrics_node::app)]
+async fn metrics_task_insights_scrape_has_every_change_on_record_or_none(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let metrics = MetricsNode::start(&app, &s).await;
+    let project = project(&s, "between-looks").await;
+    let at = Utc::now() - TimeDelta::minutes(5);
+    let merged = async || {
+        let started = Some(at - TimeDelta::seconds(30));
+        task(
+            project,
+            None,
+            "waiting_for_review",
+            started,
+            None,
+            Some(at),
+            None,
+        )
+        .await
+    };
+    let complete = async |task: i64| {
+        db::sql(
+            "UPDATE tasks SET status = 'completed', ended_at = ?2, updated_at = ?2 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    };
+    let completed = |count: u64| {
+        format!("orbit_task_throughput{{project_id=\"{project}\",outcome=\"completed\"}} {count}\n")
+    };
+    let (first, second) = (merged().await, merged().await);
+    metrics_node::tick().await.unwrap();
+    let text = app.get(SCRAPE).await.assert_ok().text();
+    assert!(text.contains(&completed(0)), "{text}");
+
+    // The node cannot take the completion now.
+    complete(first).await;
+    metrics.take_pages(Some(0));
+    let (refused, looked) = futures::join!(async { app.get(SCRAPE).await }, metrics_node::tick());
+    looked.unwrap();
+    assert!(
+        !refused.text().contains("orbit_task_"),
+        "{}",
+        refused.text()
+    );
+    refused
+        .assert_status(503)
+        .assert_json_path("error.details.reason", "catching_up");
+
+    // It is there as soon as the node has it.
+    metrics.take_pages(None);
+    metrics_node::tick().await.unwrap();
+    let text = app.get(SCRAPE).await.assert_ok().text();
+    assert!(text.contains(&completed(1)), "{text}");
+
+    // A scrape between two looks waits for the next one, and so a busy Hub is no row of gaps.
+    complete(second).await;
+    let (answer, looked) = futures::join!(async { app.get(SCRAPE).await }, metrics_node::tick());
+    looked.unwrap();
+    let text = answer.assert_ok().text();
+    assert!(text.contains(&completed(2)), "{text}");
+
+    // Facts have whole milliseconds. What ended in the one of the scrape is in it, also when its time was rounded up.
+    let host = app.resolve::<dyn Host>().await;
+    let insights = app.resolve::<dyn TaskInsights>().await;
+    for (count, micros) in [(3, 0), (4, 400), (5, 600), (6, 999)] {
+        let now = Utc::now().trunc_subsecs(3) + TimeDelta::microseconds(micros);
+        task(project, None, "completed", Some(now), Some(now), None, None).await;
+        metrics_node::tick().await.unwrap();
+        let rolling = insights.rolling(&*host, now).await.unwrap();
+        assert_eq!(rolling[0].throughput.completed, count, "{micros}");
+    }
+}
+
 #[laravel::test(app = metrics_node::app)]
 async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switches(
     app: Application,
@@ -1992,9 +2083,23 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     assert_eq!(asked(), (facts, questions + 2));
     let read = std::mem::take(&mut *log.lock().unwrap());
     assert!(!read.is_empty(), "the log sees every statement");
+    // The newest revision is a look at the end of its index, and all that it reads of tasks.
+    let (newest, read): (Vec<String>, _) = read.into_iter().partition(|sql| {
+        sql.contains("SELECT coalesce(max(revision), 0) FROM task_fact_revisions")
+    });
+    assert_eq!(newest.len(), 2);
     for table in ["task_", "FROM tasks", "JOIN tasks"] {
         assert!(!read.iter().any(|sql| sql.contains(table)), "{read:?}");
     }
+    let plan =
+        db::sql("EXPLAIN QUERY PLAN SELECT coalesce(max(revision), 0) FROM task_fact_revisions");
+    let plan = plan.unwrap().select().await.unwrap();
+    let plan: Vec<String> = plan.iter().map(|row| row.try_get(3).unwrap()).collect();
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH task_fact_revisions USING COVERING INDEX"),
+        "{plan:?}"
+    );
     response
         .assert_ok()
         .assert_header("content-type", content_type)
@@ -2034,10 +2139,6 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     );
     assert!(text.ends_with('\n'));
 
-    // A change that the node does not have yet is left out until the next look, which is seconds away.
-    let late = Some(Utc::now());
-    task(project, None, "completed", late, late, None, None).await;
-    assert_eq!(scrape().await.assert_ok().text(), text);
     // Once the node was not complete for a minute, what it has is too old. It is not even asked.
     let host = app.resolve::<dyn Host>().await;
     let insights = app.resolve::<dyn TaskInsights>().await;
@@ -2055,6 +2156,8 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     metrics.fail(None);
     metrics.have_only(&[]);
     gap("catching_up").await;
+    let late = Some(Utc::now());
+    task(project, None, "completed", late, late, None, None).await;
     metrics_node::tick().await.unwrap();
     let completed =
         format!(r#"orbit_task_throughput{{project_id="{project}",outcome="completed"}} 2"#);
