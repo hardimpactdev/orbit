@@ -217,7 +217,6 @@ async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
         ) {
             return Ok(Some((event, attempts)));
         }
-        let mut release_stall = false;
         if !superseded
             && let Some(row) = owned(owner, event.task.task_id).await?
             && row.created_at <= queued
@@ -226,16 +225,15 @@ async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
             if super::facts::live(&row, event.event_kind, &event.task, queued).await? {
                 return Ok(Some((event, attempts)));
             }
-            release_stall = event.event_kind == TaskEventKind::TurnStalled;
+            if event.event_kind == TaskEventKind::TurnStalled {
+                super::release_obsolete_stall(&row, queued).await?;
+            }
         }
         sql("DELETE FROM task_deliveries WHERE sequence = ?1 AND state = 'pending'")?
             .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
             .statement()
             .await
             .map_err(store::Error::from)?;
-        if release_stall {
-            super::release_obsolete_stall(event.task.task_id, queued).await?;
-        }
     }
 }
 

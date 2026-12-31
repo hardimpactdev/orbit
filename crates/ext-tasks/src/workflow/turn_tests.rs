@@ -214,6 +214,125 @@ async fn assert_only_reviewed(fake: &Fake) {
     assert_eq!(to_reviewer, [false, true], "{prompts:?}");
 }
 
+/// Run task:start through the provisioning Operation, including admission and the task lock.
+async fn start_offline(fake: &Arc<Fake>, task: i64) -> OperationFacts {
+    assert!(tasks::find(task).await.unwrap().node_offline());
+    let index = fake.operation_inputs().len();
+    lifecycle::start(fake.host(), task, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let id = fake.operation_inputs()[index].0;
+    tokio::time::timeout(Duration::from_secs(5), fake.settle(id))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn offline() -> (i64, Arc<Fake>) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    hears(&fake, task, current("run-1", Standing::Unreachable, &[])).await;
+    (task, fake)
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_refuses_guidance_and_an_unanswered_probe(_app: Application) {
+    let (task, fake) = offline().await;
+    let guidance = lifecycle::Start::parse(br#"{"guidance":"Repair the check."}"#).unwrap();
+    let refused = lifecycle::start(fake.host(), task, guidance)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.guidance_unused");
+    assert_eq!(fake.turn_status_reads.load(Ordering::SeqCst), 0);
+    conn_answers(&fake, None);
+    let done = start_offline(&fake, task).await;
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("tasks.node_offline"),
+        "{done:?}"
+    );
+    assert!(tasks::find(task).await.unwrap().node_offline());
+    assert_eq!(active_run(task).await, ("run-1".into(), false));
+    assert_eq!(prompts(&fake).len(), 1);
+    turn_failures::assert_causes(task, &[]).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_resumes_the_same_run_while_waiting_for_review(_app: Application) {
+    let (task, fake) = offline().await;
+    tasks_store::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    conn_answers(
+        &fake,
+        Some(ThreadActivity {
+            active_run_id: Some("run-1".into()),
+            ..run_answer("run-1", "running", None)
+        }),
+    );
+    let done = start_offline(&fake, task).await;
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert_eq!(active_run(task).await, ("run-1".into(), false));
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_settles_a_valid_delivery_without_relocking(_app: Application) {
+    let (task, fake) = offline().await;
+    let handoff = handoff_in(&prompts(&fake)[0]);
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(handoff, valid_delivery());
+    conn_answers(&fake, Some(run_answer("run-1", "completed", None)));
+    // Only the check's background completion may take the task lock again, after start returns.
+    let settlement = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(task.to_string(), Arc::clone(&settlement));
+    let done = start_offline(&fake, task).await;
+    tokio::time::timeout(Duration::from_secs(5), settlement.wait())
+        .await
+        .unwrap();
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert!(!tasks::find(task).await.unwrap().node_offline());
+    assert_delivered(task, &fake).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_records_a_missing_thread(_app: Application) {
+    let (task, fake) = offline().await;
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
+        message: "The thread is gone.".into(),
+    });
+    let done = start_offline(&fake, task).await;
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    assert_eq!(active_run(task).await, ("run-1".into(), true));
+    assert_eq!(prompts(&fake).len(), 1);
+    park::settled().await;
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_schedules_a_transient_run_failure_once(_app: Application) {
+    let (task, fake) = offline().await;
+    conn_answers(&fake, Some(failed_run()));
+    let done = start_offline(&fake, task).await;
+    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert_eq!(streak(task).await.unwrap().1.as_deref(), Some("run-1"));
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
 fn failed_run() -> ThreadActivity {
     run_answer("run-1", "failed", Some(TurnFailureReason::ServerError))
 }

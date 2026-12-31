@@ -152,12 +152,10 @@ pub(crate) fn judge_start(
         return crate::brief::assert_leaves_backlog(&task.brief, task.objectives.as_deref(), check);
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
-        // A step whose task instance could not be woken: the start wakes it again and resumes the step.
-        || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
-        // Hosted CI Orbit could not attribute: the start gives it to the implementer.
+        // Resume a failed wake, probe an offline turn, or give unattributed hosted CI to the implementer.
         || (status == TaskStatus::WaitingForReview
             && instance.is_some()
-            && crate::pulls::asked(task))
+            && (wake::flagged(task) || task.node_offline() || crate::pulls::asked(task)))
     {
         return Ok(());
     }
@@ -1250,7 +1248,7 @@ async fn turn_failed(
     trigger: Trigger,
     error: &Refusal,
 ) -> HostResult<()> {
-    if trigger == Trigger::Requested {
+    if trigger == Trigger::Requested || error.code == "tasks.node_offline" {
         return Ok(());
     }
     fenced(id, attempt, async {

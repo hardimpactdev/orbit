@@ -30,7 +30,7 @@ sequenceDiagram
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
   %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
-  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` or `wake_failed` (`409 tasks.not_ready`, also for a conflict round's `publish_failed`, which only `task:resolve-conflicts` retries); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed`, `wake_failed` or `node_offline` with its Instance (`409 tasks.not_ready`, also for a conflict round's `publish_failed`, which only `task:resolve-conflicts` retries); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
   %%> - a published task flagged `check_failed` about hosted CI (see `task/publish-and-merge`) starts one repair round with that failure as its brief, once per head. A conflict round whose checked commit waits as a draft goes on with it, with its two commits and the open findings
   %%> - A task at its repair limit keeps the findings. After the last review of a delivery loop a start without `guidance` is refused with `409 tasks.not_ready`. The start body rejects operator evidence (422 validation_failed).
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
@@ -51,7 +51,11 @@ sequenceDiagram
     %%> Result:
     %%> - The Operation input identifies the task by task_id.
     %%> - a Hub restart while it runs ends it `failed` with `operation.interrupted`, and its error names the task and says Orbit reconciles it on its own, to read with `task:show`, instead of asking the caller to run it again
-    alt waiting_for_review flagged wake_failed
+    alt node_offline with an accepted turn
+      G->>S: Probe the existing run without sending another prompt
+      %%> - including a conflict round in `waiting_for_review`. This start rejects guidance. A gate, pending check or publication takes precedence
+      %%> - an answer resumes normal reconciliation of progress, receipts and failures. If the node or Conn Server is still unreachable, keep the turn and flag and fail the Operation with `503 tasks.node_offline`
+    else waiting_for_review flagged wake_failed
       alt task instance awake and no Operation holds it
         G->>D: Clear the flag<br/>attention cleared
         G->>G: Resume the step the wake held back<br/>pending check · publication · queued turn

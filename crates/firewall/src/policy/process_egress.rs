@@ -120,6 +120,7 @@ pub fn output(grants: &[EgressGrant]) -> Result<Ruleset, crate::Failure> {
 
 /// The host classifies the physical ingress port, before `br_netfilter` switches to the shared bridge.
 /// Only the reserved mark needs clearing on other Docker ports. All other unconfined marks pass untouched.
+#[cfg(target_os = "linux")]
 pub(crate) fn bridge_classifier() -> Ruleset {
     let mut rules = Vec::new();
     for confined in [false, true] {

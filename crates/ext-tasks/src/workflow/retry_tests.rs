@@ -426,6 +426,55 @@ async fn unanswered_probes_flag_node_offline_and_an_answer_clears_their_count(_a
 }
 
 #[laravel::test(app = app)]
+async fn a_turn_dispatch_retry_wakes_the_owner_only_on_exhaustion(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    tasks_store::sql(
+        "UPDATE tasks SET owner_environment_id = 'env-1', owner_thread_id = 'owner' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .statement()
+    .await
+    .unwrap();
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::settled().await;
+    fake.deliveries.lock().unwrap().clear();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.unavailable", "No answer."));
+    let _ = start_claimed(&fake.host(), task).await;
+    let since = tasks::find(task).await.unwrap().attention.unwrap().since;
+    crate::deliveries::settled().await;
+    let events = std::mem::take(&mut *fake.deliveries.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.task.attention_reason.as_deref() == Some("turn_failed"))
+    );
+    assert!(events.iter().all(|e| !e.wake));
+    let kind = RetryKind::TurnDispatch;
+    tasks_store::sql(
+        "UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'turn_dispatch'",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(i64::from(kind.policy().max_attempts))
+    .statement()
+    .await
+    .unwrap();
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    assert!(retry(task, kind).await.is_none());
+    assert_eq!(
+        tasks::find(task).await.unwrap().attention.unwrap().since,
+        since
+    );
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":turn_failed"));
+}
+
+#[laravel::test(app = app)]
 async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
