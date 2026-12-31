@@ -429,7 +429,8 @@
           {
             "group": "Insights",
             "pages": [
-              "api/insights/dashboard"
+              "api/insights/dashboard",
+              "api/deployment/list"
             ]
           },
           {

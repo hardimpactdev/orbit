@@ -622,3 +622,81 @@ async fn tasks_that_ended_in_a_span_are_paged_by_their_end(_app: Application) {
         assert!(some, "{own}");
     }
 }
+
+/// A page of the tasks that ended in a span reads those tasks and what belongs to them. How many others there are, and how their
+/// board looks, costs it nothing, for the first page, the next one and an empty one.
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn a_page_of_ended_tasks_reads_no_other_task(_app: Application) {
+    projects().await;
+    let host = fake("asleep").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    store::sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+         INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at)
+         SELECT 1, i, 'Old', '', 'cancelled', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+             CASE WHEN i <= 3 THEN '2026-12-30 08:30:00+00:00' ELSE '2026-01-01 00:00:00+00:00' END FROM n",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&statements);
+    laravel::db::listen(move |query| seen.lock().unwrap().push(query.sql.clone()));
+
+    let span = json!({"view": "summary", "status": "cancelled", "limit": 2,
+        "finished_from": "2026-12-30T08:00:00Z", "finished_before": "2026-12-30T09:00:00Z"});
+    let first = page(reader, span.clone()).await;
+    assert_eq!(first["data"].as_array().unwrap().len(), 2);
+    let mut next = span.clone();
+    next["cursor"] = first["meta"]["next_cursor"].clone();
+    let last = page(reader, next).await;
+    assert_eq!(last["data"].as_array().unwrap().len(), 1);
+    let mut empty = span.clone();
+    empty["finished_from"] = json!("2026-12-30T08:45:00Z");
+    let empty = page(reader, empty).await;
+    assert_eq!(empty["data"], json!([]));
+    for page in [&first, &last, &empty] {
+        assert!(
+            page["meta"].get("lane_counts").is_none(),
+            "{}",
+            page["meta"]
+        );
+    }
+
+    let mut read = std::mem::take(&mut *statements.lock().unwrap());
+    read.sort();
+    read.dedup();
+    assert!(read.len() > 5, "the whole page is looked at: {read:#?}");
+    for statement in read {
+        let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
+        let mut query = store::sql(Box::leak(explain)).unwrap();
+        for at in 1..=9 {
+            if statement.contains(&format!("?{at}")) {
+                query = query.bind(None::<String>);
+            }
+        }
+        let steps = query.select().await.unwrap();
+        let steps = steps.iter().map(|row| row.try_get::<String>(3).unwrap());
+        // A list of this page's IDs is a virtual table. Nothing else is gone through but the start queue, which holds only open
+        // tasks and ranks all of them.
+        let scans: Vec<_> = steps
+            .filter(|step| step.starts_with("SCAN") && !step.contains("VIRTUAL TABLE"))
+            .collect();
+        assert!(
+            scans.is_empty() || statement.starts_with("WITH positions AS"),
+            "{scans:?}\n{statement}"
+        );
+    }
+
+    // The board keeps its totals, over every task.
+    let board = page(
+        reader,
+        json!({"view": "summary", "status": "cancelled", "limit": 1}),
+    )
+    .await;
+    assert_eq!(board["meta"]["lane_counts"]["done"], 400);
+}

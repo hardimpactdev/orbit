@@ -10,7 +10,7 @@
     "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
     "sources": {
       "metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:31Z"},
-      "visitors": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "visitors": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_deploys": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_operations": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "cancelled_tasks": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null},
@@ -112,7 +112,7 @@
       "failed_deploys": {
         "found": [],
         "more": false,
-        "path": "/api/v1/operations?kind=instance.deploy&status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+        "path": "/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
       },
       "failed_operations": {
         "found": [

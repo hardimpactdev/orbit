@@ -22100,6 +22100,90 @@
         }
       }
     },
+    "/api/v1/deployments": {
+      "get": {
+        "operationId": "deployment-list",
+        "summary": "List production deploys that finished in a span",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists the deploys of production Instances that finished in a span with one status, the last one first and by `id` when several finished at once. It holds only Instances that the caller may read: with a grant to the Instance's node and to its worker's, or with Hub access. A deploy that was cancelled is `failed`.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": true,
+            "description": "How they ended.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "succeeded",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "finished_from",
+            "in": "query",
+            "required": true,
+            "description": "The start of the span. It is included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "finished_before",
+            "in": "query",
+            "required": true,
+            "description": "The end of the span. It is not included.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of deploys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProductionDeploy"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/deployments/{deployment}": {
       "get": {
         "operationId": "instance-deployment-show",
@@ -22107,7 +22191,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "One history row with the phases it went through. It needs access to every node that the Instance is on.",
+        "description": "One history row with the phases it went through. It needs what a read of its Instance needs: a grant to its node and to its worker's, or Hub access.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DeploymentId"
@@ -25877,8 +25961,7 @@
                     "meta": {
                       "type": "object",
                       "required": [
-                        "next_cursor",
-                        "lane_counts"
+                        "next_cursor"
                       ],
                       "properties": {
                         "next_cursor": {
@@ -25891,7 +25974,8 @@
                         "lane_counts": {
                           "$ref": "#/components/schemas/TaskLaneCounts"
                         }
-                      }
+                      },
+                      "description": "`lane_counts` are the totals of the board. A page of a span (`finished_from`) reads no other task and has none. Every other page has them."
                     }
                   }
                 }
@@ -49322,7 +49406,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "description": "`partial` when some of it is a gap, which then says why itself.",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. Buckets with `unsupported_granularity` are not missing. `unavailable` when all of it is missing.",
             "enum": [
               "available",
               "partial",
@@ -49527,7 +49611,7 @@
           },
           "path": {
             "type": "string",
-            "description": "The list read of all of them. For failed deploys it lists the deploy Operations, which include those of a Project's default Instance."
+            "description": "The list read of all of them."
           }
         }
       },
@@ -50432,7 +50516,7 @@
                       },
                       "path": {
                         "type": "string",
-                        "description": "The list read of all of them. For failed deploys it lists the deploy Operations, which include those of a Project's default Instance."
+                        "description": "The list read of all of them."
                       }
                     }
                   },
@@ -50448,6 +50532,87 @@
                 }
               }
             }
+          }
+        }
+      },
+      "ProductionDeploy": {
+        "type": "object",
+        "description": "A finished deploy of a production Instance, without its phases.",
+        "required": [
+          "id",
+          "instance_id",
+          "instance",
+          "project",
+          "operation",
+          "status",
+          "failed_step",
+          "error_code",
+          "commit",
+          "triggered_by",
+          "started_at",
+          "finished_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "instance_id": {
+            "type": "integer"
+          },
+          "instance": {
+            "type": "string",
+            "description": "The name of the Instance."
+          },
+          "project": {
+            "type": "string",
+            "description": "The slug of its Project."
+          },
+          "operation": {
+            "type": "string",
+            "description": "Its Operation, which is `cancelled` for a deploy that was cancelled."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The phase it stopped in."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "triggered_by": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "automatic"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When it started.",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": "string",
+            "description": "When it finished.",
+            "format": "date-time"
           }
         }
       }

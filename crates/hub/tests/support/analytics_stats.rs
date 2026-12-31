@@ -43,6 +43,8 @@ struct StatsApi {
     requests: usize,
     /// What the next question for the visitors of a whole span gets.
     total: Reply,
+    /// What the next one for its hours or days gets.
+    buckets: Reply,
     /// Who visited the site when.
     visits: Vec<(&'static str, DateTime<Utc>)>,
     /// How many seconds east of UTC the site is.
@@ -66,7 +68,7 @@ async fn query_api(
         if question["dimensions"].is_null() {
             std::mem::take(&mut api.total)
         } else {
-            Reply::Stats
+            std::mem::take(&mut api.buckets)
         }
     };
     match reply {
@@ -473,6 +475,69 @@ async fn assert_dashboard_counts_distinct_visitors(app: &Application, instance: 
     let locked = show(Period::Day).await;
     assert_eq!(locked["sources"]["visitors"]["reason"], "key_missing");
     assert_eq!(asked(0).len(), 0, "neither is asked about");
+}
+
+/// A read that is late leaves the visitors partly known, whichever number it was for.
+#[laravel::test(app = testing)]
+async fn dashboard_visitors_are_partial_while_any_supported_number_is_missing(app: Application) {
+    record_serving().await;
+    seed_stack_node(&app).await;
+    let (_, instance) = seed_production_instance(DOMAIN).await;
+    app.post("/api/v1/extensions/analytics/enable")
+        .await
+        .assert_ok();
+    let (api, server) = configure_tracking(&app, instance).await;
+    set_key(&app).await;
+    let state = crate::api::tests::state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let caller = crate::access::caller(crate::api::tests::SERVING_IP.into());
+    let caller = caller.await.unwrap().unwrap();
+    let now: DateTime<Utc> = "2026-12-30T10:42:05Z".parse().unwrap();
+    let show = async |period: Period| {
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now);
+        let shown = serde_json::to_value(read.await.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let state_of = |status: &str| json!({"status": status, "reason": null, "observed_at": "2026-12-30T10:42:05Z"});
+    api.lock().unwrap().visits = vec![("ada", "2026-12-30T09:10:00Z".parse().unwrap())];
+
+    let (started, reading) = oneshot::channel();
+    api.lock().unwrap().buckets = Reply::Stalled(started);
+    let late = show(Period::Day);
+    tokio::pin!(late);
+    tokio::select! {
+        _ = &mut late => panic!("Expected Plausible to stall"),
+        () = async {
+            reading.await.unwrap();
+            while api.lock().unwrap().questions.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The other three answer meanwhile.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        } => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let late = late.await;
+    let site = &late["sites"]["found"][0];
+    assert_eq!(
+        json!([site["current"]["value"], site["previous"]["value"]]),
+        json!([1, 0])
+    );
+    let reasons = [&site["current"], &site["previous"]].map(|window| &window["values_reason"]);
+    assert!(reasons.contains(&&json!("timed_out")) && reasons.contains(&&Value::Null));
+    assert_eq!(late["sources"]["visitors"], state_of("partial"));
+
+    // Buckets that Plausible cannot count are not missing, so all there is to know of a week is known.
+    let week = show(Period::Week).await;
+    assert_eq!(week["sources"]["visitors"], state_of("available"));
+    assert_eq!(
+        show(Period::Day).await["sources"]["visitors"],
+        state_of("available")
+    );
+    server.abort();
 }
 
 #[laravel::test(app = testing)]

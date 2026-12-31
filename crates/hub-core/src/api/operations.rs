@@ -15,7 +15,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
-use orbit_extension::insights::{FinishedPlace, finished_window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,8 +24,8 @@ use orbit_hub_shared_operations::{
 };
 
 use super::{
-    ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor, page,
-    page_limit,
+    ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor,
+    finished_place, finished_window, page, page_limit,
 };
 use crate::access::Caller;
 use crate::db::{self, FinishedFilter, Operation, OperationFilter, OperationSummary, Status};
@@ -274,10 +273,7 @@ async fn list(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
-    let window = finished_window(q.finished_from.as_deref(), q.finished_before.as_deref());
-    match window.map_err(|(parameter, message)| {
-        ApiError::validation(parameter, format!("{parameter} {message}"))
-    })? {
+    match finished_window(q.finished_from.as_deref(), q.finished_before.as_deref())? {
         Some(window) => finished_page(&state, &caller, q, window).await,
         None => list_page(q).await,
     }
@@ -298,13 +294,10 @@ async fn finished_page(
             "status must be succeeded, failed or cancelled with finished_from",
         )
     })?;
-    let after = match q.cursor.as_deref() {
-        None => None,
-        Some(cursor) => Some(
-            FinishedPlace::parse(&decode_cursor(cursor)?, &window)
-                .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))?,
-        ),
-    };
+    let after = q.cursor.as_deref();
+    let after = after
+        .map(|cursor| finished_place(cursor, &window))
+        .transpose()?;
     let nodes = crate::access::reached_nodes(state, caller).await?;
     let filter = FinishedFilter {
         status,

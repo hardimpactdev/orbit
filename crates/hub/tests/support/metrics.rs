@@ -780,6 +780,97 @@ async fn assert_dashboard_keeps_what_a_late_source_leaves(app: &Application) {
     assert_eq!(over_mcp["data"]["buckets"], 56);
 }
 
+/// An agent that knows all about one window and nothing about the other: over a day the current one, and over a month the previous.
+fn testing_one_window() -> Application {
+    use dashboard::{
+        Count, Disk, Forecast, Models, NoForecast, Period, Query, Reason, Series, Volume,
+    };
+
+    crate::app::testing_mcp_with(|state| {
+        let agent = Agent::new(|kind, params| {
+            if kind != rpc::kind::METRICS_DASHBOARD {
+                return Ok(json!({}));
+            }
+            let query: Query = serde_json::from_value(params.clone()).unwrap();
+            let start = query.current().start;
+            let count = |window: dashboard::Window| {
+                if (window.start >= start) == (query.period == Period::Day) {
+                    Count::new(Some(0.5), BTreeSet::new())
+                } else {
+                    Count::new(None, BTreeSet::from([Reason::MissedScrapes]))
+                }
+            };
+            let scraped = "2026-12-30T10:41:31Z".parse().unwrap();
+            let mut reply =
+                dashboard::Reply::assemble(&query, Some(scraped), |_, _, window| count(window));
+            reply.models = Some(Models {
+                found: Vec::new(),
+                reasons: BTreeSet::new(),
+            });
+            for machine in &mut reply.machines {
+                machine.cpu = Series::build(&query, dashboard::Metric::Cpu, "busy", count);
+                machine.memory = Series::build(&query, dashboard::Metric::Memory, "used", count);
+                machine.disk = Disk {
+                    fullest: Some(Volume {
+                        mountpoint: "/".into(),
+                        size_bytes: 100.0,
+                        available_bytes: 50.0,
+                        used: 0.5,
+                        forecast: Forecast::None {
+                            reason: NoForecast::NotGrowing,
+                        },
+                    }),
+                    reasons: BTreeSet::new(),
+                };
+            }
+            Ok(serde_json::to_value(reply).unwrap())
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Metrics is partly known when it knows one of the two windows, whichever that is, and what it knows stays.
+#[laravel::test(app = testing_one_window)]
+async fn dashboard_metrics_are_partial_while_only_one_window_is_known(app: Application) {
+    seed_metrics_node(&app).await;
+    db::sql(
+        "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
+         VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
+    )
+    .unwrap()
+    .bind(NODE)
+    .statement()
+    .await
+    .unwrap();
+    let state = state(&app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let caller = crate::access::caller(SERVING_IP.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let now = "2026-12-30T10:42:05Z".parse().unwrap();
+    for (period, known, missing) in [
+        (dashboard::Period::Day, "current", "previous"),
+        (dashboard::Period::Month, "previous", "current"),
+    ] {
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now).await;
+        let shown = serde_json::to_value(read.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        let machine = &shown["machines"][0];
+        for series in [&shown["series"][0], &machine["cpu"], &machine["memory"]] {
+            assert_eq!(series[known]["value"], 0.5, "{known}");
+            assert_eq!(series[known]["values"][0], 0.5);
+            assert_eq!(series[missing]["value"], Value::Null, "{missing}");
+            assert_eq!(series[missing]["reasons"], json!(["missed_scrapes"]));
+        }
+        assert_eq!(
+            shown["sources"]["metrics"],
+            json!({"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:31Z"}),
+            "only the {known} window is known"
+        );
+    }
+}
+
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
 /// that they answer the question and compare what is complete.
 #[laravel::test(app = testing)]

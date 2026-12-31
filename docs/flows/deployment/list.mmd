@@ -1,0 +1,28 @@
+sequenceDiagram
+  %% command: deployment:list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  C->>G: List the production deploys of a span<br/>GET /api/v1/deployments
+  %%> Request:
+  %%> - `status` is `succeeded` or `failed`. `finished_from` is included and `finished_before` is not. All three are required
+  %%> - optional `limit` (1 to 200, default 50) and `cursor`
+  %%> - MCP: `tools/call deployment-list`
+  alt Unknown peer, forbidden origin or no access to any node
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+  else Another status, no whole span, or a cursor of another span
+    G--xC: 422 validation.failed
+  else Admitted
+    G->>D: Read deploys of production Instances<br/>limit + 1, by finish time and ID
+    %%> - an Instance counts when the caller has a grant to its node and to its worker's, as for a read of the Instance. Being that node is no grant. With Hub access every Instance counts
+    %%> - that is checked before the limit, and an index by status and time leads to the first row
+    %%> - the last one to finish comes first and those that finished at once are ordered by ID. The cursor is that place, so no page repeats or misses one
+    %%> - a deploy that was cancelled is `failed`, though its Operation is `cancelled`
+    %%> - rollbacks and the deploys of a Project's default Instance are not among them. `instance:deployment:list` has those
+    G-->>C: 200 Deploys<br/>data[] · meta.next_cursor
+    %%> Rows hold no phases. `instance:deployment:show` has them
+  end

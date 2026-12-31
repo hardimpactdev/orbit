@@ -1,4 +1,4 @@
-//! Analytics' part of the Hub's Dashboard read: the distinct visitors of every tracked site that the caller reaches.
+//! Analytics' part of the Hub's Dashboard read: the distinct visitors of every tracked site whose Instance the caller may read.
 
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use orbit_extension::{
     insights::{Gap, Site, Sites, Visitors, VisitorsSource},
 };
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::{
     SLUG,
@@ -34,21 +35,22 @@ impl VisitorsSource for Source {
         &'a self,
         host: &'a dyn Host,
         query: &'a Query,
+        nodes: Option<&'a [Uuid]>,
     ) -> BoxFuture<'a, Result<Sites, Gap>> {
         Box::pin(async move {
             let enabled = host.extension_enabled(SLUG).await;
             if !enabled.map_err(|_| Gap::Unavailable)? {
                 return Err(Gap::Disabled);
             }
-            read(host, query).await.map_err(|_| Gap::Unavailable)
+            read(host, query, nodes).await.map_err(|_| Gap::Unavailable)
         })
     }
 }
 
-async fn read(host: &dyn Host, query: &Query) -> HostResult<Sites> {
+async fn read(host: &dyn Host, query: &Query, nodes: Option<&[Uuid]>) -> HostResult<Sites> {
     let until = Instant::now() + BUDGET;
     let db = host.database()?;
-    let mut known = store::sites(&db, &query.reach, MAX_SITES + 1).await?;
+    let mut known = store::sites(&db, nodes, MAX_SITES + 1).await?;
     let more = known.len() > MAX_SITES;
     known.truncate(MAX_SITES);
     if known.is_empty() {

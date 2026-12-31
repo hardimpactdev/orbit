@@ -26,7 +26,7 @@ This answer is for a caller with a grant to one node. Only one of its counted se
     "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
     "sources": {
       "metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:31Z"},
-      "visitors": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
+      "visitors": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_deploys": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "failed_operations": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:42:05Z"},
       "cancelled_tasks": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null},
@@ -128,7 +128,7 @@ This answer is for a caller with a grant to one node. Only one of its counted se
       "failed_deploys": {
         "found": [],
         "more": false,
-        "path": "/api/v1/operations?kind=instance.deploy&status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+        "path": "/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
       },
       "failed_operations": {
         "found": [
@@ -183,7 +183,7 @@ This answer is for a caller with a grant to one node. Only one of its counted se
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-dashboard`.
-- **Scope**: The Hub decides it, once for all sources, before anything is added up. With Hub access it is the `fleet`. For any other caller it is `granted`: its own node, the nodes it has a grant to and the Projects on them. AI limits, cancelled tasks and the tasks that need a person need Hub access, and are `fleet_access_required` without it. `omitted` names what the counted series leave out.
+- **Scope**: The Hub decides it, once for all sources, before anything is added up. With Hub access it is the `fleet`. For any other caller it is `granted`: its own node, the nodes it has a grant to and the Projects on them. Sites and failed deploys need what a read of their Instance needs: a grant to its node and to its worker's, which being that node is not. AI limits, cancelled tasks and the tasks that need a person need Hub access, and are `fleet_access_required` without it. `omitted` names what the counted series leave out.
 - **Time**: `end` is the time of the request in whole seconds. The current window is `start` (included) to `end` (not included), in `buckets` of `step_seconds` that begin at multiples of it in UTC. The last bucket is the one in progress. The previous window is the same one a period earlier, as far into its last bucket. So the number at one place of `values` is about the same part of both windows, and no other request is needed to compare them.
 - **Execution**: Reads only. The Hub asks the Metrics node one question and Plausible up to four for each of at most 50 sites, and reads its own records by index. That does not grow with the number of tasks, Operations or deploys. Nothing is stored.
 
@@ -193,7 +193,7 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 - What is not known is `null`, never `0`. Counted numbers say how much of their window they cover (`coverage`), why (`reasons`) and in which buckets (`incomplete`).
 - A list in `items` that could not be read is `null`. An empty list with an `available` source means that there is none. Do not take a missing series of failures for success: read its `coverage`.
-- `status` is `partial` when a part of the source is a gap, and `unavailable` with a `reason` when all of it is.
+- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. Buckets with `unsupported_granularity` are not missing, as no read could have them.
 
 ## Numbers
 
@@ -208,7 +208,7 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 `ref` is the type and the ID of the record, and `path` its own read. That read checks access again: once a grant has ended it answers `403`, exactly as for a record that does not exist. `path` is `null` for an Operation when the caller has no Hub access: reading one whole needs that.
 
-The `path` of a list has all of its records, in the same span and order: see `finished_from` and `finished_before` of [`operation:list`](/api/operation/list) and [`task:list`](/api/task/list). Failed deploys lead to the deploy Operations, which include those of a Project's default Instance.
+The `path` of a list in `items` has all of its records, in the same span and order: see `finished_from` and `finished_before` of [`operation:list`](/api/operation/list) and [`task:list`](/api/task/list). Failed deploys lead to [`deployment:list`](/api/deployment/list). The tasks that need a person lead to the board, newest first.
 
 ## Flow
 

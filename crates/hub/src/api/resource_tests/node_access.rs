@@ -471,7 +471,13 @@ async fn assert_finished_items_stay_in_scope(app: &Application, mini: Ipv4Addr, 
             after: None,
         };
         db::finished_operations(&filter, 6).await.unwrap();
-        db::deployments::failed_production(&window, None, 6)
+        let deploys = db::deployments::ProductionFilter {
+            succeeded: false,
+            window: window.clone(),
+            nodes: (nodes != "NULL").then_some(&[]),
+            after: None,
+        };
+        db::deployments::finished_production(&deploys, 6)
             .await
             .unwrap();
         let statements = std::mem::take(&mut *statements.lock().unwrap());
@@ -617,6 +623,262 @@ async fn assert_finished_items_stay_in_scope(app: &Application, mini: Ipv4Addr, 
     for path in [path, "/api/v1/insights/dashboard?period=24h", foreign] {
         refused(app, mini, path).await;
     }
+}
+
+/// What `peer` sees on the Dashboard for the day that ends with the span.
+async fn dashboard_of(app: &Application, peer: Ipv4Addr) -> Value {
+    let s = state(app).await;
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let caller = access::caller(peer.into()).await.unwrap().unwrap();
+    let period = orbit_extension::dashboard::Period::Day;
+    let read =
+        crate::api::insights::read(&s, &*host, &caller, period, BEFORE.parse().unwrap()).await;
+    let shown = serde_json::to_value(read.unwrap()).unwrap();
+    crate::api::insights::tests::assert_documented(&shown);
+    shown
+}
+
+/// Records a deploy of `instance` that ended with `status` at `at`, and its Operation, which can have ended otherwise.
+async fn deployed(id: i64, instance: i64, status: &str, operation: &str, at: &str) {
+    let own = format!("10000000-0000-4000-8000-{id:012}");
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
+         SELECT ?1, node, 'instance.deploy', '{}', ?2, ?3, ?3 FROM instances WHERE id = ?4",
+    )
+    .unwrap()
+    .bind(own.clone())
+    .bind(operation)
+    .bind(at)
+    .bind(instance)
+    .statement()
+    .await
+    .unwrap();
+    db::sql(
+        "INSERT INTO deployments (id, instance_id, operation, kind, origin, status, error_code, started_at, finished_at)
+         VALUES (?1, ?2, ?3, 'deploy', 'manual', ?4, 'synthetic.failed', ?5, ?5)",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(instance)
+    .bind(own)
+    .bind(status)
+    .bind(at)
+    .statement()
+    .await
+    .unwrap();
+}
+
+async fn placed(instance: i64, kind: &str, worker: Option<&str>) {
+    db::sql("UPDATE instances SET kind = ?2, worker_node = (SELECT id FROM nodes WHERE name = ?3) WHERE id = ?1")
+        .unwrap()
+        .bind(instance)
+        .bind(kind)
+        .bind(worker)
+        .statement()
+        .await
+        .unwrap();
+}
+
+fn found(list: &Value) -> Vec<i64> {
+    let found = list["found"].as_array().unwrap().iter();
+    found
+        .map(|one| one["ref"]["id"].as_i64().unwrap())
+        .collect()
+}
+
+/// An Instance is read with a grant to each node it is on. Being that node is none, so a node that only has a grant elsewhere
+/// learns nothing on the Dashboard about the Instances it runs itself.
+#[laravel::test(app = crate::app::testing)]
+async fn the_dashboard_reads_an_instance_only_with_a_grant_to_each_of_its_nodes(app: Application) {
+    let sabre = Ipv4Addr::new(10, 44, 0, 10);
+    record_serving().await;
+    for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+        active_node(node, host, "app-prod").await;
+        db::access::set_address(node, Some(host)).await.unwrap();
+    }
+    let status = db::instances::status::ACTIVE;
+    let on = async |node, slug| {
+        orbit_hub_test_support::instance_on(node, slug, "laravel-app", status).await
+    };
+    let (own, split, other) = (
+        on("sabre", "own").await,
+        on("sabre", "split").await,
+        on("shark", "other").await,
+    );
+    placed(own, "production", None).await;
+    placed(split, "production", Some("shark")).await;
+    placed(other, "production", None).await;
+    let response = app
+        .post("/api/v1/extensions/analytics/enable")
+        .with_ip(crate::api::tests::SERVING_IP)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    for (instance, domain) in [
+        (own, "own.test"),
+        (split, "split.test"),
+        (other, "other.test"),
+    ] {
+        db::sql("INSERT INTO analytics_tracking (instance_id, domain, host) VALUES (?1, ?2, 'a.' || ?2)")
+            .unwrap()
+            .bind(instance)
+            .bind(domain)
+            .statement()
+            .await
+            .unwrap();
+    }
+    // Seven of its own are newer than the one of the other node, so a limit before the check would leave no room for that.
+    for id in 1..=7 {
+        deployed(id, own, "failed", "failed", "2026-12-30 08:40:00+00:00").await;
+    }
+    deployed(8, split, "failed", "failed", "2026-12-30 08:35:00+00:00").await;
+    deployed(9, other, "failed", "failed", "2026-12-30 08:30:00+00:00").await;
+
+    let sees = async |deploys: &[i64], sites: &[&str]| {
+        let shown = dashboard_of(&app, sabre).await;
+        assert_eq!(shown["scope"], "granted");
+        let list = &shown["items"]["failed_deploys"];
+        assert_eq!(found(list), deploys[..deploys.len().min(5)]);
+        assert_eq!(list["more"], deploys.len() > 5);
+        let named = shown["sites"]["found"].as_array().unwrap().iter();
+        let named: Vec<_> = named.map(|site| site["name"].as_str().unwrap()).collect();
+        assert_eq!(named, sites);
+        // Each read of an Instance or of a deployment of it says the same.
+        for (instance, deployment) in [(own, 7), (split, 8), (other, 9)] {
+            let expected = if deploys.contains(&deployment) {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            for uri in [
+                format!("/api/v1/instances/{instance}/deployments"),
+                format!("/api/v1/deployments/{deployment}"),
+            ] {
+                assert_eq!(
+                    from(&app, sabre, Method::GET, &uri).await.0,
+                    expected,
+                    "{uri}"
+                );
+            }
+        }
+    };
+    let give = async |node| {
+        db::access::add_grant("sabre", node, Utc::now())
+            .await
+            .unwrap();
+    };
+    give("shark").await;
+    sees(&[9], &["other.test"]).await;
+    let missing = refused(&app, sabre, "/api/v1/deployments/99").await;
+    assert_eq!(refused(&app, sabre, "/api/v1/deployments/7").await, missing);
+    give("sabre").await;
+    sees(
+        &[7, 6, 5, 4, 3, 2, 1, 8, 9],
+        &["other.test", "own.test", "split.test"],
+    )
+    .await;
+    // Without the worker's node the split one is closed, and without its own grant all that it runs is again.
+    db::access::remove_grant("sabre", "shark").await.unwrap();
+    sees(&[7, 6, 5, 4, 3, 2, 1], &["own.test"]).await;
+    give("shark").await;
+    db::access::remove_grant("sabre", "sabre").await.unwrap();
+    sees(&[9], &["other.test"]).await;
+    assert_eq!(refused(&app, sabre, "/api/v1/deployments/7").await, missing);
+    let fleet = dashboard_of(&app, crate::api::tests::SERVING_IP).await;
+    assert_eq!(found(&fleet["items"]["failed_deploys"]), [7, 6, 5, 4, 3]);
+    assert_eq!(fleet["sites"]["found"].as_array().unwrap().len(), 3);
+}
+
+/// The list behind the failed deploys has the same deployments as the Dashboard, by when they finished. A deploy that somebody
+/// cancelled failed, though its Operation did not, and the deploy of a default Instance is none of production.
+#[laravel::test(app = crate::app::testing)]
+async fn the_failed_deploys_of_the_dashboard_lead_to_all_of_them(app: Application) {
+    operator(&app, "mini", "10.44.0.9", "macos").await;
+    let mini = Ipv4Addr::new(10, 44, 0, 9);
+    for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+        active_node(node, host, "app-prod").await;
+    }
+    grant(&app, "sabre", "mini").await;
+    let status = db::instances::status::ACTIVE;
+    let on = async |node, slug| {
+        orbit_hub_test_support::instance_on(node, slug, "laravel-app", status).await
+    };
+    let (shop, default, foreign) = (
+        on("sabre", "shop").await,
+        on("sabre", "default").await,
+        on("shark", "foreign").await,
+    );
+    placed(shop, "production", None).await;
+    placed(foreign, "production", None).await;
+    let middle = "2026-12-30 08:30:00.5+00:00";
+    for id in 1..=9 {
+        deployed(id, shop, "failed", "failed", middle).await;
+    }
+    deployed(10, shop, "failed", "cancelled", middle).await;
+    deployed(11, shop, "failed", "failed", "2026-12-30 08:00:00+00:00").await;
+    deployed(12, shop, "failed", "failed", "2026-12-30 09:00:00+00:00").await;
+    deployed(13, shop, "succeeded", "succeeded", middle).await;
+    deployed(14, default, "failed", "failed", middle).await;
+    deployed(15, foreign, "failed", "failed", middle).await;
+    let own: Vec<_> = (1..=10).rev().chain([11]).collect();
+
+    let shown = dashboard_of(&app, mini).await;
+    let list = &shown["items"]["failed_deploys"];
+    assert_eq!(found(list), own[..5]);
+    assert_eq!(list["more"], true);
+    let path = list["path"].as_str().unwrap().to_owned();
+    let pages = async |peer: Ipv4Addr, limit: usize| {
+        let (mut ids, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let uri = format!("{path}&limit={limit}{cursor}");
+            let (status, body) = from(&app, peer, Method::GET, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            for row in body["data"].as_array().unwrap() {
+                assert_eq!(row["status"], "failed");
+                assert!(row.get("events").is_none());
+                ids.push(
+                    row["id"]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("no deployment: {row}")),
+                );
+            }
+            assert!(ids.len() <= 15, "a page came again: {ids:?}");
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                return ids;
+            };
+            cursor = format!("&cursor={next}");
+        }
+    };
+    for limit in [1, 5, 11, 200] {
+        assert_eq!(pages(mini, limit).await, own, "limit {limit}");
+        let mut all = own.clone();
+        all.insert(0, 15);
+        assert_eq!(pages(crate::api::tests::SERVING_IP, limit).await, all);
+    }
+    for id in &own {
+        let uri = format!("/api/v1/deployments/{id}");
+        assert_eq!(from(&app, mini, Method::GET, &uri).await.0, StatusCode::OK);
+    }
+    let (status, body) = from(&app, mini, Method::GET, "/api/v1/deployments").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for wrong in [
+        "status=running",
+        "finished_before=2026-12-29T00:00:00Z",
+        "cursor=31",
+        "limit=0",
+    ] {
+        let (name, _) = wrong.split_once('=').unwrap();
+        let kept = path.split_once('?').unwrap().1.split('&');
+        let kept: Vec<_> = kept.filter(|one| !one.starts_with(name)).collect();
+        let uri = format!("/api/v1/deployments?{}&{wrong}", kept.join("&"));
+        let (status, body) = from(&app, mini, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
+    }
+    // The list needs what the Dashboard needs, and holds nothing of a node whose grant has ended.
+    grant(&app, "shark", "mini").await;
+    db::access::remove_grant("mini", "sabre").await.unwrap();
+    assert_eq!(pages(mini, 5).await, [15]);
+    db::access::remove_grant("mini", "shark").await.unwrap();
+    refused(&app, mini, &path).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

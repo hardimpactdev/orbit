@@ -124,12 +124,13 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     for (id, failure) in turn_failures::shown(&ids).await? {
         page.tasks.entry(id).or_default().failure = Some(failure);
     }
+    // Only an open task waits for a repair of its base branch, so the history of an ended one is left alone.
     let rows = sql(
         "SELECT t.id, max(m.finished_at IS NULL), strftime('%Y-%m-%dT%H:%M:%SZ', max(m.finished_at))
-         FROM tasks t JOIN task_main_repairs m ON m.project_id = t.project_id
+         FROM tasks t CROSS JOIN task_main_repairs m ON m.project_id = t.project_id
               AND m.base_branch = json_extract(t.base_checks, '$.branch')
               AND m.check_name IN (SELECT value FROM json_each(t.base_checks, '$.checks'))
-         WHERE t.id IN (SELECT value FROM json_each(?1)) GROUP BY t.id",
+         WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.ended_at IS NULL GROUP BY t.id",
     )?
     .bind(&ids)
     .select()

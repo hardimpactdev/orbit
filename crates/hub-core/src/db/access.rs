@@ -152,6 +152,22 @@ pub async fn machine(id: NodeId) -> Result<Option<Machine>> {
     row.as_ref().map(machine_of).transpose()
 }
 
+/// The nodes that `consumer` has a grant to. Its own is one of them only when it has a grant to itself, which being that node is
+/// not: this decides who reads an Instance ([`crate::access::Scope::Instance`]).
+pub async fn granted(consumer: NodeId) -> Result<Vec<uuid::Uuid>> {
+    sql("SELECT serving FROM node_access WHERE consumer = ?1")?
+        .bind(consumer.to_string())
+        .select()
+        .await?
+        .iter()
+        .map(|row| {
+            let id: String = row.try_get(0)?;
+            uuid::Uuid::parse_str(&id)
+                .map_err(|_| laravel::Error::msg("a granted node's ID is unreadable"))
+        })
+        .collect()
+}
+
 /// All that node `consumer` reaches, for the Dashboard: the whole `fleet`, or else itself, the nodes it has a grant to and the
 /// Projects on them. An iPad runs no exporter, so it is no machine there.
 pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {

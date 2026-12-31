@@ -712,7 +712,7 @@ fn cursor_text(cursor: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Top-level tasks with the cursor and board totals: the newest first, or those that ended in a span by their end.
+/// Top-level tasks with the cursor: the newest first with the board's totals, or those that ended in a span by their end.
 pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
     let (filter, limit) = (&args.filter, args.limit + 1);
     // The rows, and the cursor of each: its ID, or its end and its ID.
@@ -738,14 +738,18 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
     } else {
         None
     };
-    let counts = store::lane_counts(&args.filter).await?;
     let depth = if args.filter.summary {
         Depth::Summary
     } else {
         Depth::Full
     };
     let data = shown(Some(reader), &rows, depth, args.filter.lane.as_deref()).await?;
-    Ok(json!({"data": data, "meta": {"next_cursor": next, "lane_counts": counts}}))
+    let mut meta = json!({"next_cursor": next});
+    // The totals are the board's, over every task there is. A span reads only what ended in it.
+    if filter.ended.is_none() {
+        meta["lane_counts"] = json!(store::lane_counts(filter).await?);
+    }
+    Ok(json!({"data": data, "meta": meta}))
 }
 
 fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal> {

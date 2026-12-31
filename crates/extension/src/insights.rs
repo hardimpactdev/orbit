@@ -192,7 +192,7 @@ pub struct Site {
     pub previous: Visitors,
 }
 
-/// The tracked sites that a question reaches.
+/// The tracked sites that a caller may read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sites {
     /// By domain.
@@ -203,7 +203,9 @@ pub struct Sites {
 
 /// Analytics' part: how many distinct visitors each site had.
 pub trait VisitorsSource: Send + Sync + 'static {
-    /// The sites whose Instance `query` reaches, by domain. One that could not be read is there with its reason.
+    /// The sites of the Instances that are only on `nodes`, by domain, or all of them for `None`. These are the nodes whose
+    /// Instances the caller may read, and not all that [`Query::reach`] holds. One that could not be read is there with its
+    /// reason.
     ///
     /// # Errors
     /// A [`Gap`] when not even the sites are known.
@@ -211,6 +213,7 @@ pub trait VisitorsSource: Send + Sync + 'static {
         &'a self,
         host: &'a dyn Host,
         query: &'a Query,
+        nodes: Option<&'a [Uuid]>,
     ) -> BoxFuture<'a, Result<Sites, Gap>>;
 }
 

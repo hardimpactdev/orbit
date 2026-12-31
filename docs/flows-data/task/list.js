@@ -29,7 +29,7 @@
       "    G->>D: Read page, reservations, Instances and lane counts<br/>constant query count regardless of page size",
       "    %%> What it does:",
       "    %%> - A page of either the default list or `view=summary` reads everything it shows, the task instances included, in a number of queries that does not grow with its rows.",
-      "    %%> - Tasks are ordered by ID, newest first. In a span the last one to end comes first, and those that ended at once are ordered by ID. The cursor is that place",
+      "    %%> - Tasks are ordered by ID, newest first. In a span the last one to end comes first, and those that ended at once are ordered by ID. The cursor is that place. An index by status and end leads to it, and such a page reads no other task: it has no `meta.lane_counts`",
       "    %%> - `meta.lane_counts` totals the four board lanes across the Project, mode and attention filters before lane, status and pagination.",
       "    %%> - Both lane views preserve stored `reserved` and `settling` statuses with no lifecycle actions. Only board reads accept those statuses.",
       "    G-->>C: 200 OK<br/>tasks · meta.lane_counts",

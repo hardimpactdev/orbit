@@ -34,8 +34,7 @@ use crate::{
     AppState,
     access::Caller,
     api::{Api, ApiError, ApiResult},
-    db::{self, FinishedFilter, Status},
-    operations::kinds,
+    db::{self, FinishedFilter, Status, deployments::ProductionFilter},
 };
 
 /// How long one source may take. The Metrics node and Plausible stop by themselves before that, and then keep what they have.
@@ -404,6 +403,13 @@ pub(crate) async fn read(
     let span = &(window.start..window.end);
     let nodes: Vec<Uuid> = query.reach.machines.iter().map(|one| one.id).collect();
     let nodes = (!fleet).then_some(&*nodes);
+    // The reach has the caller's own node. Being a node is not the grant that a read of its Instances needs.
+    let granted = if fleet {
+        None
+    } else {
+        Some(db::access::granted(caller.node_id).await?)
+    };
+    let granted = granted.as_deref();
 
     let metrics = laravel::resolve::<dyn MetricsSource>().await?;
     let analytics = laravel::resolve::<dyn VisitorsSource>().await?;
@@ -411,11 +417,11 @@ pub(crate) async fn read(
     let tasks = laravel::resolve::<dyn TaskItemsSource>().await?;
     let (reply, sites, limits, blockers, cancelled, deploys, operations, restarts) = tokio::join!(
         in_time(metrics.answer(host, query)),
-        in_time(analytics.sites(host, query)),
+        in_time(analytics.sites(host, query, granted)),
         for_fleet(fleet, router.limits(host, query.end)),
         for_fleet(fleet, tasks.blockers(host, NAMED_ITEMS)),
         for_fleet(fleet, tasks.cancelled(host, span.clone(), NAMED_ITEMS)),
-        in_time(failed_deploys(span, nodes)),
+        in_time(failed_deploys(span, granted)),
         in_time(failed_operations(span, nodes)),
         in_time(restarts(state, query)),
     );
@@ -498,13 +504,9 @@ pub(crate) async fn read(
         }),
         omitted: reply.omitted,
         items: ItemLists {
-            failed_deploys: deploys.ok().map(|items| {
-                let kind = kinds::instances::DEPLOY;
-                List::new(
-                    items,
-                    finished(&format!("operations?kind={kind}&status=failed")),
-                )
-            }),
+            failed_deploys: deploys
+                .ok()
+                .map(|items| List::new(items, finished("deployments?status=failed"))),
             failed_operations: operations
                 .ok()
                 .map(|items| List::new(items, finished("operations?status=failed"))),
@@ -547,24 +549,27 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
         Err(gap) => return SourceState::unavailable(*gap),
     };
     let machines = reply.machines.iter();
-    let machines = machines.flat_map(|one| [&one.cpu.current, &one.memory.current]);
-    let series = reply.series.iter().map(|one| &one.current);
-    let all: Vec<_> = series.chain(machines).collect();
-    let state = SourceState::of_parts(
-        all.iter().map(|one| {
-            // That nothing finished, so that nothing took any time, is all there is to know.
-            let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
-            let whole = one.coverage == Coverage::Complete || nothing;
-            (one.value.is_some() || nothing, whole)
-        }),
-        reply.newest_scrape,
-    );
-    let late = |one: &&Count| one.reasons.contains(&Reason::TimedOut);
+    let machines = machines.flat_map(|one| [&one.cpu, &one.memory]);
+    let counts = reply.series.iter().chain(machines);
+    let counts: Vec<_> = counts
+        .flat_map(|one| [&one.current, &one.previous])
+        .collect();
+    let numbers = counts.iter().map(|one| {
+        // That nothing finished, so that nothing took any time, is all there is to know.
+        let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
+        let whole = one.coverage == Coverage::Complete || nothing;
+        (one.value.is_some() || nothing, whole)
+    });
+    let models = reply.models.iter().map(|models| models.reasons.is_empty());
+    let disks = reply.machines.iter().map(|one| one.disk.fullest.is_some());
+    let others = models.chain(disks).map(|known| (known, known));
+    let state = SourceState::of_parts(numbers.chain(others), reply.newest_scrape);
     if state.status != Availability::Unavailable {
         return state;
     }
     // It answered, and has no number yet. When it last scraped is still known.
-    let reason = if all.iter().all(late) {
+    let late = |one: &&Count| one.reasons.contains(&Reason::TimedOut);
+    let reason = if counts.iter().all(late) {
         Gap::TimedOut
     } else {
         Gap::Unavailable
@@ -575,19 +580,25 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     }
 }
 
+/// Buckets that the provider cannot count for the period are not missing: no read could have them.
 fn visitors_state(sites: &Result<Sites, Gap>, query: &Query) -> SourceState {
     let sites = match sites {
         Ok(sites) => &sites.found,
         Err(gap) => return SourceState::unavailable(*gap),
     };
-    let totals = sites.iter();
-    let totals = totals.flat_map(|site| [&site.current.total, &site.previous.total]);
-    let known = totals.clone().map(|one| (one.is_ok(), one.is_ok()));
+    let windows = sites
+        .iter()
+        .flat_map(|site| [&site.current, &site.previous]);
+    let gaps = windows.flat_map(|one| [one.total.as_ref().err(), one.buckets.as_ref().err()]);
+    let gaps: Vec<_> = gaps
+        .filter(|gap| *gap != Some(&Gap::UnsupportedGranularity))
+        .collect();
+    let known = gaps.iter().map(|gap| (gap.is_none(), gap.is_none()));
     let state = SourceState::of_parts(known, Some(query.end));
     // When nothing is known for one reason, that is the reason.
-    let reasons: BTreeSet<_> = totals.filter_map(|one| one.err()).collect();
+    let reasons: BTreeSet<_> = gaps.iter().copied().flatten().collect();
     match (state.status, reasons.first()) {
-        (Availability::Unavailable, Some(&reason)) if reasons.len() == 1 => {
+        (Availability::Unavailable, Some(&&reason)) if reasons.len() == 1 => {
             SourceState::unavailable(reason)
         }
         _ => state,
@@ -619,13 +630,19 @@ fn first(mut items: Vec<Item>) -> Items {
 }
 
 async fn failed_deploys(span: &Range<DateTime<Utc>>, nodes: Option<&[Uuid]>) -> Result<Items, Gap> {
-    let rows = db::deployments::failed_production(span, nodes, NAMED_ITEMS + 1).await;
+    let filter = ProductionFilter {
+        succeeded: false,
+        window: span.clone(),
+        nodes,
+        after: None,
+    };
+    let rows = db::deployments::finished_production(&filter, NAMED_ITEMS + 1).await;
     let rows = rows.map_err(|error| unread(&error))?.into_iter();
-    let items = rows.map(|deploy| Item {
+    let items = rows.map(|(_, deploy)| Item {
         reference: Reference::Deployment(deploy.id),
         name: deploy.instance,
         place: Some(deploy.project),
-        status: db::deployments::status::FAILED.into(),
+        status: deploy.status,
         code: deploy.error_code,
         at: deploy.finished_at,
         path: Some(format!("/api/v1/deployments/{}", deploy.id)),
