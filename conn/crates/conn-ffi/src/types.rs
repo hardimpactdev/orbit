@@ -200,6 +200,13 @@ pub struct FfiThreadSummary {
     /// Direct subagents that work or wait on a subagent of their own, in shell order, listed
     /// under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
     pub agents: Vec<FfiActiveAgent>,
+    /// The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
+    /// settled or pinned.
+    #[uniffi(default = [])]
+    pub orbit_tasks: Vec<FfiThreadOrbitTask>,
+    /// The pill the row shows for them, worded by the core; `None` when the thread owns none.
+    #[uniffi(default = None)]
+    pub orbit_task_pill: Option<FfiOrbitTaskPill>,
     /// The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
     /// the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
     /// when the thread is not filed.
@@ -239,6 +246,65 @@ impl FfiRowStatus {
     /// Whether the row keeps this status while a subagent works; otherwise it reads Waiting.
     fn beats_working_agents(self) -> bool {
         !matches!(self, Self::Waiting | Self::Working | Self::Done)
+    }
+}
+
+/// An Orbit task the thread owns (mirrors [`conn_contract::ThreadOrbitTask`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadOrbitTask {
+    pub task_id: i64,
+    /// The short ID people use, such as `ORB-12`.
+    pub task_key: String,
+    pub project_slug: String,
+    pub title: String,
+    pub stage: String,
+    pub gate: Option<String>,
+    pub queue_position: Option<i64>,
+    pub chain_index: Option<i64>,
+    pub chain_total: Option<i64>,
+    pub needs_attention: bool,
+    pub attention_reason: Option<String>,
+    pub pull_request_number: Option<i64>,
+    pub pull_request_url: Option<String>,
+    pub updated_at: String,
+}
+
+impl From<&conn_contract::ThreadOrbitTask> for FfiThreadOrbitTask {
+    fn from(task: &conn_contract::ThreadOrbitTask) -> Self {
+        Self {
+            task_id: task.task_id,
+            task_key: task.task_key.clone(),
+            project_slug: task.project_slug.clone(),
+            title: task.title.clone(),
+            stage: task.stage.clone(),
+            gate: task.gate.clone(),
+            queue_position: task.queue_position,
+            chain_index: task.chain_index,
+            chain_total: task.chain_total,
+            needs_attention: task.needs_attention,
+            attention_reason: task.attention_reason.clone(),
+            pull_request_number: task.pull_request_number,
+            pull_request_url: task.pull_request_url.clone(),
+            updated_at: task.updated_at.clone(),
+        }
+    }
+}
+
+/// The compact pill on the row of a thread that owns Orbit tasks (mirrors
+/// [`conn_state::OrbitTaskPill`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitTaskPill {
+    pub label: String,
+    /// One of the thread's tasks waits on the user.
+    pub attention: bool,
+}
+
+impl From<conn_state::OrbitTaskPill> for FfiOrbitTaskPill {
+    fn from(pill: conn_state::OrbitTaskPill) -> Self {
+        Self {
+            label: pill.label,
+            attention: pill.attention,
+        }
     }
 }
 
@@ -1044,6 +1110,11 @@ fn map_thread_summary(
                 status: *status,
             })
             .collect(),
+        orbit_tasks: conn_state::owned_orbit_tasks(thread)
+            .iter()
+            .map(FfiThreadOrbitTask::from)
+            .collect(),
+        orbit_task_pill: conn_state::OrbitTaskPill::for_thread(thread).map(FfiOrbitTaskPill::from),
     }
 }
 
@@ -3076,6 +3147,93 @@ mod tests {
         );
         assert_eq!(provider("t-unknown"), Some("acme"));
         assert_eq!(provider("t-none"), None, "no instance, no provider");
+    }
+
+    #[test]
+    fn thread_summary_carries_the_orbit_tasks_and_their_pill() {
+        let full = json!({
+            "taskId": i64::MAX,
+            "taskKey": "ACME-3",
+            "projectSlug": "acme",
+            "title": "Build the thing",
+            "stage": "reviewing",
+            "gate": "merge",
+            "queuePosition": 1,
+            "chainIndex": 2,
+            "chainTotal": 5,
+            "needsAttention": true,
+            "attentionReason": "Approve the merge",
+            "pullRequestNumber": 42,
+            "pullRequestUrl": "https://example.test/pull/42",
+            "updatedAt": "2026-12-30T09:00:00.000Z"
+        });
+        let thread = |id: &str, tasks: Option<serde_json::Value>| {
+            let mut json = thread_shell_json(
+                id,
+                "p-active",
+                id,
+                "2026-11-22T12:00:00Z",
+                "idle",
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            if let Some(tasks) = tasks {
+                json["orbitTasks"] = tasks;
+            }
+            conn_contract::from_json::<ThreadShell>(json).expect("shell thread")
+        };
+        let shell = ShellState::from_parts(
+            Vec::new(),
+            vec![
+                thread("owner", Some(json!([full]))),
+                thread("none", None),
+                thread("empty", Some(json!([]))),
+            ],
+            Vec::new(),
+            Some(1),
+        );
+        let snapshot = build_shell_snapshot(&shell, |_| None);
+        let row = |id: &str| {
+            snapshot
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .expect("a listed thread")
+        };
+        let owner = row("owner");
+        assert_eq!(
+            owner.orbit_tasks,
+            [FfiThreadOrbitTask {
+                task_id: i64::MAX,
+                task_key: "ACME-3".to_owned(),
+                project_slug: "acme".to_owned(),
+                title: "Build the thing".to_owned(),
+                stage: "reviewing".to_owned(),
+                gate: Some("merge".to_owned()),
+                queue_position: Some(1),
+                chain_index: Some(2),
+                chain_total: Some(5),
+                needs_attention: true,
+                attention_reason: Some("Approve the merge".to_owned()),
+                pull_request_number: Some(42),
+                pull_request_url: Some("https://example.test/pull/42".to_owned()),
+                updated_at: "2026-12-30T09:00:00.000Z".to_owned(),
+            }]
+        );
+        assert_eq!(
+            owner.orbit_task_pill,
+            Some(FfiOrbitTaskPill {
+                label: "Gate · PR #42 · 2/5".to_owned(),
+                attention: true,
+            })
+        );
+        for id in ["none", "empty"] {
+            assert!(row(id).orbit_tasks.is_empty(), "{id}");
+            assert_eq!(row(id).orbit_task_pill, None, "{id}");
+        }
     }
 
     #[test]

@@ -441,12 +441,14 @@ pub fn thread_traversal_key(key: &str, mods: KeyMods) -> Option<ThreadStep> {
     }
 }
 
-/// The threads traversal walks, in sidebar order: pinned, active, then the settled threads the
-/// shelf shows. A collapsed shelf shows only the open thread (`orderedThreads`,
-/// `renderedSettledThreads`, `routeThreadOnly`). Drafts and the search results are not in it.
+/// The threads traversal walks, in sidebar order: pinned, those that own Orbit tasks, active,
+/// then the settled threads the shelf shows. A collapsed shelf shows only the open thread
+/// (`orderedThreads`, `renderedSettledThreads`, `routeThreadOnly`). Drafts and the search results
+/// are not in it.
 #[must_use]
 pub fn traversal_order(
     pinned: &[&str],
+    tasks: &[&str],
     active: &[&str],
     settled: &[&str],
     settled_open: bool,
@@ -454,6 +456,7 @@ pub fn traversal_order(
 ) -> Vec<String> {
     pinned
         .iter()
+        .chain(tasks)
         .chain(active)
         .chain(
             settled
@@ -1373,17 +1376,25 @@ mod tests {
     #[test]
     fn traversal_walks_what_the_sidebar_shows() {
         let walk = |shelf, open_thread| {
-            traversal_order(&["p"], &["a", "b"], &["s1", "s2"], shelf, open_thread).concat()
+            traversal_order(
+                &["p"],
+                &["t"],
+                &["a", "b"],
+                &["s1", "s2"],
+                shelf,
+                open_thread,
+            )
+            .concat()
         };
         assert_eq!(
             walk(true, None),
-            "pabs1s2",
+            "ptabs1s2",
             "an open shelf lists every settled thread"
         );
-        assert_eq!(walk(false, None), "pab", "a collapsed shelf lists none");
+        assert_eq!(walk(false, None), "ptab", "a collapsed shelf lists none");
         assert_eq!(
             walk(false, Some("s2")),
-            "pabs2",
+            "ptabs2",
             "a collapsed shelf still shows the open settled thread"
         );
     }

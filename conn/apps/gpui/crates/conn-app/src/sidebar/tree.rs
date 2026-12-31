@@ -29,6 +29,8 @@ pub(crate) struct SidebarTree {
     /// Where the search results were last painted. They take no keyboard, so they are not rows,
     /// but the highlighted one scrolls into view.
     results: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
+    /// Where the Tasks heading was last painted; empty while none is drawn.
+    tasks_heading: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl SidebarTree {
@@ -39,6 +41,7 @@ impl SidebarTree {
             last_focus: None,
             scroll: ScrollHandle::new(),
             results: HashMap::new(),
+            tasks_heading: Rc::default(),
         }
     }
 
@@ -56,6 +59,13 @@ impl SidebarTree {
     pub(crate) fn begin(&mut self) {
         self.rows.clear();
         self.results.clear();
+        self.tasks_heading = Rc::default();
+    }
+
+    /// Where the Tasks heading is painted. It takes no keyboard, so it is not a row, but a drag
+    /// starts the sections under Pinned there.
+    pub(crate) fn tasks_heading(&self) -> &Rc<Cell<Option<Bounds<Pixels>>>> {
+        &self.tasks_heading
     }
 
     /// Where the search result `key` will be painted. A result is not a row: it takes no

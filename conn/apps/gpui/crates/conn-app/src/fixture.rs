@@ -256,6 +256,27 @@ fn thread_json(seed: ThreadSeed<'_>) -> Value {
     })
 }
 
+/// An Orbit task in `stage`, as a thread that owns it lists it.
+#[cfg(test)]
+pub(crate) fn orbit_task(stage: &str) -> conn_contract::ThreadOrbitTask {
+    conn_contract::ThreadOrbitTask {
+        task_id: 98_765,
+        task_key: "ACME-3".to_owned(),
+        project_slug: "acme".to_owned(),
+        title: "Build the thing".to_owned(),
+        stage: stage.to_owned(),
+        gate: None,
+        queue_position: None,
+        chain_index: None,
+        chain_total: None,
+        needs_attention: false,
+        attention_reason: None,
+        pull_request_number: None,
+        pull_request_url: None,
+        updated_at: "2026-12-30T09:00:00.000Z".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

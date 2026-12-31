@@ -12180,6 +12180,70 @@ public func FfiConverterTypeFfiOrbitSyncedThread_lower(_ value: FfiOrbitSyncedTh
 
 
 /**
+ * The compact pill on the row of a thread that owns Orbit tasks (mirrors
+ * [`conn_state::OrbitTaskPill`]).
+ */
+public struct FfiOrbitTaskPill: Equatable, Hashable {
+    public var label: String
+    /**
+     * One of the thread's tasks waits on the user.
+     */
+    public var attention: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, 
+        /**
+         * One of the thread's tasks waits on the user.
+         */attention: Bool) {
+        self.label = label
+        self.attention = attention
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitTaskPill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitTaskPill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitTaskPill {
+        return
+            try FfiOrbitTaskPill(
+                label: FfiConverterString.read(from: &buf), 
+                attention: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitTaskPill, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterBool.write(value.attention, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitTaskPill_lift(_ buf: RustBuffer) throws -> FfiOrbitTaskPill {
+    return try FfiConverterTypeFfiOrbitTaskPill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitTaskPill_lower(_ value: FfiOrbitTaskPill) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitTaskPill.lower(value)
+}
+
+
+/**
  * One theme slot (`themes.light` or `themes.dark`) from the Orbit profile `appearance` section.
  */
 public struct FfiOrbitThemeSlot: Equatable, Hashable {
@@ -17888,6 +17952,117 @@ public func FfiConverterTypeFfiThreadKey_lower(_ value: FfiThreadKey) -> RustBuf
 
 
 /**
+ * An Orbit task the thread owns (mirrors [`conn_contract::ThreadOrbitTask`]).
+ */
+public struct FfiThreadOrbitTask: Equatable, Hashable {
+    public var taskId: Int64
+    /**
+     * The short ID people use, such as `ORB-12`.
+     */
+    public var taskKey: String
+    public var projectSlug: String
+    public var title: String
+    public var stage: String
+    public var gate: String?
+    public var queuePosition: Int64?
+    public var chainIndex: Int64?
+    public var chainTotal: Int64?
+    public var needsAttention: Bool
+    public var attentionReason: String?
+    public var pullRequestNumber: Int64?
+    public var pullRequestUrl: String?
+    public var updatedAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: Int64, 
+        /**
+         * The short ID people use, such as `ORB-12`.
+         */taskKey: String, projectSlug: String, title: String, stage: String, gate: String?, queuePosition: Int64?, chainIndex: Int64?, chainTotal: Int64?, needsAttention: Bool, attentionReason: String?, pullRequestNumber: Int64?, pullRequestUrl: String?, updatedAt: String) {
+        self.taskId = taskId
+        self.taskKey = taskKey
+        self.projectSlug = projectSlug
+        self.title = title
+        self.stage = stage
+        self.gate = gate
+        self.queuePosition = queuePosition
+        self.chainIndex = chainIndex
+        self.chainTotal = chainTotal
+        self.needsAttention = needsAttention
+        self.attentionReason = attentionReason
+        self.pullRequestNumber = pullRequestNumber
+        self.pullRequestUrl = pullRequestUrl
+        self.updatedAt = updatedAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiThreadOrbitTask: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiThreadOrbitTask: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiThreadOrbitTask {
+        return
+            try FfiThreadOrbitTask(
+                taskId: FfiConverterInt64.read(from: &buf), 
+                taskKey: FfiConverterString.read(from: &buf), 
+                projectSlug: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                stage: FfiConverterString.read(from: &buf), 
+                gate: FfiConverterOptionString.read(from: &buf), 
+                queuePosition: FfiConverterOptionInt64.read(from: &buf), 
+                chainIndex: FfiConverterOptionInt64.read(from: &buf), 
+                chainTotal: FfiConverterOptionInt64.read(from: &buf), 
+                needsAttention: FfiConverterBool.read(from: &buf), 
+                attentionReason: FfiConverterOptionString.read(from: &buf), 
+                pullRequestNumber: FfiConverterOptionInt64.read(from: &buf), 
+                pullRequestUrl: FfiConverterOptionString.read(from: &buf), 
+                updatedAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiThreadOrbitTask, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.taskId, into: &buf)
+        FfiConverterString.write(value.taskKey, into: &buf)
+        FfiConverterString.write(value.projectSlug, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.stage, into: &buf)
+        FfiConverterOptionString.write(value.gate, into: &buf)
+        FfiConverterOptionInt64.write(value.queuePosition, into: &buf)
+        FfiConverterOptionInt64.write(value.chainIndex, into: &buf)
+        FfiConverterOptionInt64.write(value.chainTotal, into: &buf)
+        FfiConverterBool.write(value.needsAttention, into: &buf)
+        FfiConverterOptionString.write(value.attentionReason, into: &buf)
+        FfiConverterOptionInt64.write(value.pullRequestNumber, into: &buf)
+        FfiConverterOptionString.write(value.pullRequestUrl, into: &buf)
+        FfiConverterString.write(value.updatedAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadOrbitTask_lift(_ buf: RustBuffer) throws -> FfiThreadOrbitTask {
+    return try FfiConverterTypeFfiThreadOrbitTask.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThreadOrbitTask_lower(_ value: FfiThreadOrbitTask) -> RustBuffer {
+    return FfiConverterTypeFfiThreadOrbitTask.lower(value)
+}
+
+
+/**
  * A pull request linked to the thread, with what opening its record needs.
  */
 public struct FfiThreadPullRequest: Equatable, Hashable {
@@ -18315,6 +18490,15 @@ public struct FfiThreadSummary: Equatable, Hashable {
      */
     public var agents: [FfiActiveAgent]
     /**
+     * The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
+     * settled or pinned.
+     */
+    public var orbitTasks: [FfiThreadOrbitTask]
+    /**
+     * The pill the row shows for them, worded by the core; `None` when the thread owns none.
+     */
+    public var orbitTaskPill: FfiOrbitTaskPill?
+    /**
      * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
      * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
      * when the thread is not filed.
@@ -18354,6 +18538,13 @@ public struct FfiThreadSummary: Equatable, Hashable {
          * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
          */agents: [FfiActiveAgent], 
         /**
+         * The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
+         * settled or pinned.
+         */orbitTasks: [FfiThreadOrbitTask] = [], 
+        /**
+         * The pill the row shows for them, worded by the core; `None` when the thread owns none.
+         */orbitTaskPill: FfiOrbitTaskPill? = nil, 
+        /**
          * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
          * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
          * when the thread is not filed.
@@ -18383,6 +18574,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
         self.effort = effort
         self.rowStatus = rowStatus
         self.agents = agents
+        self.orbitTasks = orbitTasks
+        self.orbitTaskPill = orbitTaskPill
         self.orbitProjectLabel = orbitProjectLabel
         self.orbitProjectIcon = orbitProjectIcon
     }
@@ -18424,6 +18617,8 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
                 effort: FfiConverterOptionString.read(from: &buf), 
                 rowStatus: FfiConverterOptionTypeFfiRowStatus.read(from: &buf), 
                 agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf), 
+                orbitTasks: FfiConverterSequenceTypeFfiThreadOrbitTask.read(from: &buf), 
+                orbitTaskPill: FfiConverterOptionTypeFfiOrbitTaskPill.read(from: &buf), 
                 orbitProjectLabel: FfiConverterOptionString.read(from: &buf), 
                 orbitProjectIcon: FfiConverterOptionTypeFfiOrbitProjectIconFace.read(from: &buf)
         )
@@ -18451,6 +18646,8 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.effort, into: &buf)
         FfiConverterOptionTypeFfiRowStatus.write(value.rowStatus, into: &buf)
         FfiConverterSequenceTypeFfiActiveAgent.write(value.agents, into: &buf)
+        FfiConverterSequenceTypeFfiThreadOrbitTask.write(value.orbitTasks, into: &buf)
+        FfiConverterOptionTypeFfiOrbitTaskPill.write(value.orbitTaskPill, into: &buf)
         FfiConverterOptionString.write(value.orbitProjectLabel, into: &buf)
         FfiConverterOptionTypeFfiOrbitProjectIconFace.write(value.orbitProjectIcon, into: &buf)
     }
@@ -28323,6 +28520,30 @@ fileprivate struct FfiConverterOptionTypeFfiOrbitSession: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiOrbitTaskPill: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitTaskPill?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiOrbitTaskPill.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiOrbitTaskPill.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiPendingQuestion: FfiConverterRustBuffer {
     typealias SwiftType = FfiPendingQuestion?
 
@@ -30676,6 +30897,31 @@ fileprivate struct FfiConverterSequenceTypeFfiThreadKey: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiThreadKey.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiThreadOrbitTask: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiThreadOrbitTask]
+
+    public static func write(_ value: [FfiThreadOrbitTask], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiThreadOrbitTask.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiThreadOrbitTask] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiThreadOrbitTask]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiThreadOrbitTask.read(from: &buf))
         }
         return seq
     }
