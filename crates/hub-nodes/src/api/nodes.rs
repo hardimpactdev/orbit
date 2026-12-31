@@ -177,6 +177,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "is_primary_agent": c.is_primary_agent,
         })),
     });
+    if let Some(problem) = newest
+        .as_ref()
+        .and_then(|(report, _)| report.conn_server_observation.as_ref()?.problem)
+    {
+        out["conn_server_problem"] = json!(problem);
+    }
     // The provider CLIs the machine last reported, compared with the approved set. An offline machine's report is old.
     if let (Some(set), Some((report, at))) = (
         desired.provider_clis.as_ref(),

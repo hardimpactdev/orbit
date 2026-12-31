@@ -23,6 +23,7 @@ sequenceDiagram
     %%> - Every 30 seconds, ask hub.orbit of the private resolver and a fixed public name of the host resolver, one bounded query each. Read-only: resolver configuration is never changed.
     N->>B: Publish node state<br/>kernel · time · dns · wireguard · broker · dns_resolution · reboot flag
     %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.
+    %%> - Report host Conn Server access failures in `conn_server_problem`. A permission denial can mean the agent needs Full Disk Access on macOS. Omit the field when clear or unreported.
     B-->>G: Update the recorded state
     opt Observed facts or reboot flag changed
       G->>B: Publish node.updated

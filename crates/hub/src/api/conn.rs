@@ -228,7 +228,7 @@ async fn register(
                 ),
             ));
         }
-        Ok(cdb::upsert_node_env(
+        let saved = cdb::upsert_node_env(
             &caller.node,
             environment_id,
             label,
@@ -238,7 +238,9 @@ async fn register(
             body.is_primary_agent,
             Utc::now(),
         )
-        .await?)
+        .await?;
+        db::annotations::node_registered(saved.node.clone()).await;
+        Ok(saved)
     })
     .await?;
 

@@ -12,11 +12,12 @@ sequenceDiagram
   participant F as Conn Server<br/>owner thread
   G->>D: Change a task and record what its owner is told<br/>one transaction
   %%> What it does:
-  %%> - every change of a task compares it with what its owner was last told, and records one event per difference. A change that rolls back, that the owner cannot see, or of a task without an owner records none
+  %%> - every change of a task compares it with what its owner was last told, and records the latest snapshot. A change that rolls back, that the owner cannot see, or of a task without an owner records none
   %%> - an event keeps its own copy of the task, a number that rises over the whole Hub and is never given again, and a key made of the task, that number and the event. A retry sends all of them again
-  %%> - events that wake the thread: `instance_ready`, `implement_finished`, `review_finished`, `post_publish_attention`, `turn_stalled`, `pr_published` for each published commit, `start_failed`, `check_failed`, `publish_failed`, `merged` and `cancelled`
+  %%> - events that wake the thread: `instance_ready`, `implement_finished`, `review_finished`, `post_publish_attention`, `turn_stalled`, `turn_failed`, `pr_published` for each published commit, `start_failed`, `check_failed`, `publish_failed`, `merged` and `cancelled`
   %%> - silent events: `state_changed` for any other change, such as the status, attention, queue or chain position, and `owner_unbound`
-  %%> - `instance_ready` goes once the task instance is bound, and again when it woke while the task waits at a gate
+  %%> - a wake or ownership settlement replaces all pending events for that task and thread. A silent state update replaces only earlier silent state updates
+  %%> - before sending, discard obsolete events and continue in order. Only settlement survives an ended, deleted or reassigned task. Check the current gate, attention, published head or stalled run. Send `instance_ready` only for the same awake instance while running outside a gate
   %%> - the owner's other open tasks are compared too, because their place in the queue or chain moves with this one. A start leaves the queue in the transaction that reserves its task instance, before the copy is made
   %%> - texts name a task by its key, such as `ORB-1042`. Only `taskId` holds the record ID
   alt the owner changes, is removed, or the task is deleted
@@ -51,7 +52,8 @@ sequenceDiagram
     T--xG: Retryable · 5xx, timeout, no connection<br/>or an Agent without task.deliver
     G->>D: Keep the event and the ones behind it<br/>1, 2, 4 up to 30 minutes
     %%> What it does:
-    %%> - the next event of the thread, a new connection of the node and a wake of the Instance each send at once. The minute tick sends what is due, also after a Hub restart
+    %%> - the next event of the thread, a new connection of the node, host Conn Server registration and a wake of the Instance each send at once. The minute tick sends what is due, also after a Hub restart
+    %%> - log each retry and recovery. After any registration error the agent registers again with a fresh session, retrying at most five minutes apart
   else the thread is missing or archived
     F-->>T: 404 thread_not_found · 409 thread_archived
     T-->>G: Permanent · conn.thread_missing · conn.thread_archived

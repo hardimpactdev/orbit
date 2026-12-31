@@ -34348,6 +34348,11 @@
             "type": "boolean",
             "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and until the node has its router key."
           },
+          "conn_server_problem": {
+            "type": "string",
+            "enum": ["permission_denied", "missing", "unavailable", "unknown"],
+            "description": "Latest host Conn Server registration problem. Check the agent's Full Disk Access on macOS for permission_denied. Omitted when clear or unreported."
+          },
           "reboot_required": {
             "type": [
               "boolean",

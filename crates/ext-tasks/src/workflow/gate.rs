@@ -555,12 +555,12 @@ pub(crate) async fn touch(task: i64) -> HostResult<()> {
     .await
 }
 
-/// [`touch`] at the end of a wake, which also tells the task's owner that the task instance is ready to look at.
+/// Refresh a gate after a wake without replacing its pending decision with an instance notification.
 pub(crate) async fn woken(task: i64) -> HostResult<()> {
     Box::pin(tasks::transaction(async {
         touch(task).await?;
         if paused(task).await? {
-            crate::deliveries::woken(task).await?;
+            crate::deliveries::observe(task).await?;
         }
         Ok(())
     }))

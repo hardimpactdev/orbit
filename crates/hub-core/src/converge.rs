@@ -2230,6 +2230,7 @@ mod tests {
                 healthy: true,
                 outcome,
             }),
+            problem: None,
             provider_cli_pending: false,
             install: ConnServerInstall::Current,
             active: Some("new".into()),
@@ -2309,6 +2310,7 @@ mod tests {
         for pending in [false, true, false] {
             state.conn_server_observation = Some(orbit_proto::conn_server::ConnServerObservation {
                 host: None,
+                problem: None,
                 provider_cli_pending: pending,
                 install: orbit_proto::conn_server::ConnServerInstall::Missing,
                 active: None,
@@ -3959,6 +3961,7 @@ mod tests {
         let older_release = "2".repeat(64);
         let with_instance = |install, active: &str, state, target: &str| ConnServerObservation {
             host: None,
+            problem: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -4036,6 +4039,7 @@ mod tests {
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
             Some(ConnServerObservation {
                 host: None,
+                problem: None,
                 provider_cli_pending: false,
                 install,
                 active: active.map(str::to_owned),
