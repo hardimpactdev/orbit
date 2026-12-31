@@ -48,6 +48,8 @@ function loadsOf({ history, period, scene }: Fleet, databases: readonly Database
 const of = (measure: Measure, at?: number) => (at === undefined ? measure.total : measure.values[at]);
 const say = (value: number | undefined) => (value === undefined ? "–" : value && value < 0.005 ? "<1%" : percent(value));
 
+/** "1.4s", then in whole seconds. */
+const long = (took: number) => (took < 9.95 ? `${took.toFixed(1)}s` : seconds(took));
 interface Slow {
   readonly back: number;
   readonly took: number;
@@ -96,11 +98,11 @@ function slowRow({ history, period }: Fleet, databases: readonly Database[]): Tr
     page: "Databases",
     all,
     change: tonedChange(all, "less"),
-    words: (at) => ({ text: of(all, at) ? `Over a second, up to ${seconds(longest(every, at))}` : "None took over a second" }),
+    words: (at) => ({ text: of(all, at) ? `Over a second, up to ${long(longest(every, at))}` : "None took over a second" }),
     sources: own.map(({ database, queries }) => ({ key: `database:${database.slug}`, name: database.slug, all: counted(database.slug, queries), to: { view: "databases", item: database.slug } })),
     notes: ({ key }, at) => {
       const took = longest(own.find(({ database }) => key === `database:${database.slug}`)!.queries, at);
-      return took ? `up to ${seconds(took)}` : undefined;
+      return took ? `up to ${long(took)}` : undefined;
     },
     many: "databases",
     summary: `${plural(all.total ?? 0, "query", "queries")} took over a second in ${span}, in ${buckets} parts of ${plural(hours, "hour")}.`,

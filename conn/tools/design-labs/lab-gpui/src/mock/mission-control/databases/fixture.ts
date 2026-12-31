@@ -206,5 +206,7 @@ export function serversIn({ calm = false, fresh = false, real = false }: Scene):
 }
 export function databasesIn(databases: readonly Database[], scene: Scene): readonly Database[] {
   const projects = new Set(instancesIn(scene).map(({ projectId }) => projectId));
-  return [...databases, ...(scene.real ? MORE_DATABASES : [])].filter(({ projectId }) => projects.has(projectId));
+  const shown = [...databases, ...(scene.real ? MORE_DATABASES : [])].filter(({ projectId }) => projects.has(projectId));
+  // An hour after it was installed no night has passed in which one could be backed up
+  return scene.fresh ? shown.map((database) => ({ ...database, production: false })) : shown;
 }
