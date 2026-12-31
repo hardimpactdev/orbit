@@ -54,7 +54,7 @@ pub(crate) async fn approval(
         return Ok(None);
     }
     if overrides(&group, commit).await? {
-        return Ok(Some(overridden(&group, commit)));
+        return Ok(Some(overridden(&group, commit).await?));
     }
     Ok(verified_review(&group, commit, review))
 }
@@ -81,18 +81,18 @@ fn assessed_now(group: &store::Row, assessed: Option<&str>) -> HostResult<bool> 
 
 /// The pull request of a commit the caller of a manual task publishes over its review. The public text names the
 /// decision, never the caller's reason.
-fn overridden(group: &store::Row, commit: &Commit) -> ReviewedPullRequest {
-    ReviewedPullRequest {
+async fn overridden(group: &store::Row, commit: &Commit) -> HostResult<ReviewedPullRequest> {
+    Ok(ReviewedPullRequest {
         draft: false,
         commit: commit.clone(),
         title: group.title.clone(),
         body: format!(
-            "Orbit task #{}. Local checks passed on {}. The task's caller published this commit over the findings of its independent review.",
-            group.id,
+            "Orbit task {}. Local checks passed on {}. The task's caller published this commit over the findings of its independent review.",
+            group.key().await?,
             commit.as_str()
         ),
         pull_request: None,
-    }
+    })
 }
 
 pub(crate) fn verified_review(

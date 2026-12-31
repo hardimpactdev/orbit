@@ -4549,12 +4549,13 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
     Ok(Some(ReviewedPullRequest {
         commit: commit.clone(),
         draft: true,
-        title: group.title,
         body: format!(
-            "Orbit task #{task}. Local checks passed on {}. Hosted checks and independent review are pending.{}",
+            "Orbit task {}. Local checks passed on {}. Hosted checks and independent review are pending.{}",
+            group.key().await?,
             commit.as_str(),
             assumptions_text(&store::assumptions(task, delivery, commit).await?)
         ),
+        title: group.title,
         pull_request: None,
     }))
 }
