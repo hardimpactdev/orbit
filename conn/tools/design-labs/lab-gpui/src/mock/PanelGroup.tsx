@@ -1,5 +1,5 @@
 // Panel groups: panels as tabs in a window of their own, without a thread, a thread list or a composer.
-// A mock: the lab's stage is the display, and each window on it stands for a real one. `?standalone=<panels>` shows
+// A mock: the lab's stage is the display, and each window on it stands for a real one. `?panel-group=<panels>` shows
 // them on a bare desktop, `PanelGroupWindows` over the thread their panels were opened from.
 import {
   Suspense,
@@ -27,6 +27,16 @@ import { currentTheme } from "./themes";
 import "./desktop.css";
 import "./PanelGroup.css";
 
+/** The lab's name for them in the URL and in the inspector. */
+const PARAM = "panel-group";
+const SECTION = "Panel group";
+// Links from before had another name for both. Rewritten before anything reads the URL, they open the same windows.
+{
+  const url = location.href.replace(/([?&])standalone=/, `$1${PARAM}=`).replaceAll("state.standalone.", `state.${PARAM}.`);
+  if (url !== location.href) history.replaceState(history.state, "", url);
+}
+export const isPanelGroupPage = () => new URLSearchParams(location.search).has(PARAM);
+
 /** A panel in a group. Always one of its own, also when a thread or another group has the same kind. */
 interface GroupedPanel {
   readonly id: number;
@@ -53,15 +63,13 @@ type Size = (typeof SIZES)[number];
 
 const choice = (key: string, label: string, options: readonly string[], fallback = options[0]!): LabChoice => ({
   kind: "choice",
-  section: "Standalone",
+  section: SECTION,
   key,
   label,
   options,
   fallback,
 });
-const singleChoice = choice("single", "One panel shows as", ["title", "tab"]);
 const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
-const borderChoice = choice("border", "Outer border", ["none", "4px"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
 /** The value of a choice. An old link may have one that is no longer there. */
@@ -171,7 +179,7 @@ export interface GroupWindow {
 const openedChoice = choice("opened", "Opened from the thread", [], "");
 /** The groups opened from the thread, and their windows from front to back. The URL has them, so a link opens them again. */
 export function useThreadPanelGroups() {
-  const value = useSyncExternalStore(subscribe, () => readChoice("Standalone", "opened", ""));
+  const value = useSyncExternalStore(subscribe, () => readChoice(SECTION, "opened", ""));
   const groups = usePanelGroups(value, (next) => writeChoice(openedChoice, next));
   const windows = groups.order.toReversed().map((id): GroupWindow => {
     const group = groups.groups.find((entry) => entry.id === id)!;
@@ -187,8 +195,8 @@ const sceneOf = (value: string) =>
     : (Object.entries(SCENES).find(([, panels]) => panels.replaceAll("*", "") === value.replaceAll("*", ""))?.[0] ?? "");
 /** The scenes over a thread, in the inspector while a panel is open there. */
 export function ThreadPanelGroupScenes() {
-  const value = readChoice("Standalone", "opened", "");
-  useLabRoute("Standalone", "opened", openedChoice.label, ["none", ...Object.keys(SCENES)], value ? sceneOf(value) : "none", (scene) =>
+  const value = readChoice(SECTION, "opened", "");
+  useLabRoute(SECTION, "opened", openedChoice.label, ["none", ...Object.keys(SCENES)], value ? sceneOf(value) : "none", (scene) =>
     writeChoice(openedChoice, SCENES[scene as keyof typeof SCENES] ?? ""),
   );
   return null;
@@ -223,9 +231,7 @@ function placed(size: Size, index: number, count: number, over: Over, W: number,
 export function PanelGroupWindows({ groups: all, over, appearance }: { groups: PanelGroups; over: Over; appearance: string }) {
   const { groups, order } = all;
   const shown = groups.length > 0;
-  const single = useChoice(singleChoice, shown);
   const bar = useChoice(barChoice, shown);
-  const border = useChoice(borderChoice, shown);
   const size = useChoice(sizeChoice, shown) as Size;
   const active = useChoice(activeChoice, shown) === "active";
   const front = order.at(-1);
@@ -313,9 +319,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
               group={group}
               groups={all}
               appearance={appearance}
-              titled={single === "title" && group.panels.length === 1}
               linked={linked}
-              border={border}
               bare={hides(group.id)}
               active={active && group.id === front}
               level={order.indexOf(group.id) + 1}
@@ -336,9 +340,7 @@ function PanelGroupWindow({
   group,
   groups,
   appearance,
-  titled,
   linked,
-  border,
   bare,
   active,
   level,
@@ -351,13 +353,9 @@ function PanelGroupWindow({
   group: PanelGroup;
   groups: PanelGroups;
   appearance: string;
-  /** Its one panel is the window's title, not a tab. */
-  titled: boolean;
   /** The Mission Control whose page is in the URL. */
   linked: number | undefined;
-  /** The shell around the panel: `none`, or `4px` at its sides and under it. */
-  border: string;
-  /** Without its bar, and without a border. */
+  /** Without its bar. */
   bare: boolean;
   active: boolean;
   level: number;
@@ -376,7 +374,7 @@ function PanelGroupWindow({
   function press(event: PointerEvent) {
     if (event.button) return;
     const target = event.target as HTMLElement;
-    // The window is held by its bar beside what stands in it, by its border, and without a bar by the panel's top edge.
+    // The window is held by its bar beside what stands in it, and without a bar by the panel's top edge.
     const holds =
       target.matches(".group-window > .panel, .group-edge") ||
       (target.closest(".group-window > .panel > header") && !target.closest("button, [role=tab], [popover]"));
@@ -429,7 +427,6 @@ function PanelGroupWindow({
       data-id={group.id}
       data-panels="separate"
       data-theme={appearance}
-      data-border={border}
       data-bare={bare}
       data-active={active}
       data-dragging={dragging ?? undefined}
@@ -468,7 +465,8 @@ function PanelGroupWindow({
               </svg>
             </button>
           </span>
-          {titled ? (
+          {/* One panel is the window's title, not a tab. */}
+          {group.panels.length === 1 ? (
             <PanelTitle label={name} icon={<Icon name={panelIcons[name]} />} />
           ) : (
             <PanelTabs
@@ -557,26 +555,26 @@ function PanelContent({ panel, linked }: { panel: GroupPanel; linked: boolean })
 
 /** The scenes on the bare desktop, first in the inspector. */
 function PanelGroupScenes({ value, onShow }: { value: string; onShow: (key: string, value: string) => void }) {
-  useLabRoute("Standalone", "scene", "Scene", Object.keys(SCENES), sceneOf(value), (scene) =>
-    onShow("standalone", SCENES[scene as keyof typeof SCENES]),
+  useLabRoute(SECTION, "scene", "Scene", Object.keys(SCENES), sceneOf(value), (scene) =>
+    onShow(PARAM, SCENES[scene as keyof typeof SCENES]),
   );
-  useLabRoute("Standalone", "panel", "The one panel", groupPanels.map(panelSlug), value, (name) => onShow("standalone", name));
-  useLabRoute("Standalone", "theme", "Theme", ["dark", "light"], currentTheme().appearance, (theme) => onShow("theme", theme));
+  useLabRoute(SECTION, "panel", "The one panel", groupPanels.map(panelSlug), value, (name) => onShow(PARAM, name));
+  useLabRoute(SECTION, "theme", "Theme", ["dark", "light"], currentTheme().appearance, (theme) => onShow("theme", theme));
   return null;
 }
 
-/** `?standalone=<panels>`: panel groups on a bare desktop. */
+/** `?panel-group=<panels>`: panel groups on a bare desktop. */
 export function PanelGroupLab() {
-  const value = new URLSearchParams(useSyncExternalStore(subscribe, () => location.search)).get("standalone") ?? "";
+  const value = new URLSearchParams(useSyncExternalStore(subscribe, () => location.search)).get(PARAM) ?? "";
   const theme = currentTheme();
-  const show = (key: string, next: string, keepsPage = key !== "standalone") => {
+  const show = (key: string, next: string, keepsPage = key !== PARAM) => {
     const url = new URL(location.href);
     url.searchParams.set(key, next);
     if (!keepsPage) for (const old of ROUTE) url.searchParams.delete(old);
     history.replaceState(history.state, "", url);
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
-  const all = usePanelGroups(value, (next) => show("standalone", next, next.includes("mission-control")));
+  const all = usePanelGroups(value, (next) => show(PARAM, next, next.includes("mission-control")));
   const [first] = all.groups;
   return (
     <div

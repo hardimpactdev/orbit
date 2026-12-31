@@ -7,7 +7,7 @@ Its dark palette and 16px icons come from the native client. Composer messages
 stay in the page and never start an agent run.
 
 The default is the conversation with the right panel closed. Use `?panel=browser`, `?panel=database`,
-`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. `?standalone=<panel>` shows a [panel group](#panel-groups) in its own window on a bare desktop. Use `?theme=light` for the light appearance. Select a
+`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. `?panel-group=<panel>` shows a [panel group](#panel-groups) in its own window on a bare desktop. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Approved for building
@@ -16,8 +16,9 @@ These designs are approved for the Mac app:
 
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
+- **[Panel groups](#panel-groups):** a window of its own that holds panels as tabs, without a thread.
 
-Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests, and [panel groups](#panel-groups).
+Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests.
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
@@ -535,73 +536,141 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 ## Panel groups
 
-Still being designed: whether the window has a border, and how a group with one panel looks, are still open.
+[Three panels in a window](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), and [a window with one](http://127.0.0.1:5800/?panel-group=browser). The links open in the dark; add `&theme=light` for the light one. What only the mock does is under [What the mock fakes](#what-the-mock-fakes); all else is the design.
 
-A panel lives in a tab of a thread, or in a panel group. A panel group has a window of its own, made to stand on another display. It belongs to no thread and has no thread list and no composer. It shows its panels as [tabs](http://127.0.0.1:5800/?standalone=mission-control.devices.browser), one at a time.
+### The model
 
-- **Which:** Mission Control, Browser, Database, MCP, API and Devices (`groupPanels` in `fixtures.ts`), each as often as one likes. Terminal, Files and Diff belong to their thread. The lab's old Tasks and Pull requests panels are not in a group either.
-- **Always a new one:** a panel opened from a thread starts anew in the group, and the thread's tab stays as it is.
-- **The rule:** the window covers none of the panel's controls, and nothing comes or moves because the pointer is somewhere.
+- **A panel lives in one of two places:** in a tab of a thread, or in a panel group. A panel group has a window of its own, made to stand on another display, and shows its panels as tabs, one at a time. Every group has one window, every window one group, and there can be more than one.
+- **It belongs to no thread.** It has no thread list, no composer and no thread's title, and it stays as it is when another thread is opened.
+- **Can be in a group:** Mission Control, Browser, Database, MCP, API and Devices, each as often as one likes, also twice in one window.
+- **Can not:** Terminal, Files and Diff. They belong to their thread, and nothing offers to open them in a window.
+- **Always a new one:** opening a panel in a window makes a new one, that starts as a new panel does. The thread's own tab stays, with what is in it. Nothing is moved or shared between the two.
+- **Each panel keeps its state** while another tab shows, while tabs change places and while the bar is hidden: what was typed, how far it was scrolled, what was open.
+- **The rule:** the window covers none of a panel's controls, and nothing comes or moves because the pointer is somewhere. Only a tab's icon turns into its cross.
 
-**The window**
+### The group's window
 
-- **Bar:** 36px on the outer shell: the tabs' 28px (`--bar-control`) with 4px over and under them.
-- **Border:** `state.standalone.border` compares two windows, both with a shadow. In both the panel is a card with four 14px corners (`--shell-radius`), the shell behind the two at the top, and the window's corners run parallel to it.
+From top to bottom: the bar, and right under it the panel's card, without a border of the shell around it.
 
-| Border | |
-| --- | --- |
-| [`none`](http://127.0.0.1:5800/?standalone=mission-control.devices.browser), the default | the card runs to the window's left, right and bottom edge. The window has its 14px corners, so at the bottom the two are one curve. A 1px line in the colour of a panel's own dividers (`--list-line`) runs along its sides and under it, on its outermost pixel, and those dividers run into it. It gets thinner along the two top corners until it is gone: nothing around the bar, and nothing between the bar and the card |
-| [`4px`](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.border=4px) | 4px of the shell at the card's sides and under it, 18px corners outside. At the top the bar's own 4px are the border, not more on top of it. A hairline around it |
+| Measure | Value | Token |
+| --- | --- | --- |
+| Bar | 36px: 4px, the tabs' 28px, 4px. From the window's top edge to the card | `--bar-control`, `--control-inset` |
+| Window's corners | 14px, all four | `--shell-radius` |
+| Card | to the window's left, right and bottom edge; 14px on all four corners. Behind the two at the top is the bar's colour; the two at the bottom are the window's own, one curve | `--shell-radius` |
+| Line along the card | 1px at the left, the right and the bottom, none at the top | `--list-line` |
+| Window buttons | the centre of the red one 18px from the left and from the top. In the mock dots of 14px, 9px apart, so the first starts 11px in, and the others have their centres at 41px and 64px | |
+| First tab | starts at 80px. Its icon has its centre at 98px, its name starts at 112px | |
+| "+" | 28px square, 4px after the last tab, 10px corners, a 16px icon | `--bar-control`, `--control-corner` |
+| Bare at the bar's end | at least 28px, however many tabs there are | |
+| Smallest window | 360 by 280px | |
 
-- **Window buttons:** the 14px dots of Conn's own window, 9px apart, in the middle of the bar's height. The first is 11px from the left as from the top, its centre at 18px. Grey while the window is not active. They stand still whichever panel shows.
-- **Over the panel's first icon:** without a border the red button has its centre right over that of the first button in a bar's container. A row's or a field's icon stands further in, with the icons of every list, and stays there.
+| Colour | Token | Dark | Light |
+| --- | --- | --- | --- |
+| Bar | `--chrome` | `#27292b` | `#eeeeee` |
+| Card | `--side` | `#1a1e21` | `#fbfbfb` |
+| Line along the card | `--list-line` | `#272b2e` | `#e9e9eb` |
+| Open tab, hovered tab | `--selected` on the bar | `#37383a` | `#d8d8d8` |
+| A tab while it is dragged, opaque | the bar with 12% of the text colour | `#3c3e41` | `#d3d3d4` |
+| Hovered "+" | `--hover` on the bar | `#323335` | `#e0e0e0` |
+| Icon and name of an open or hovered tab and of a single panel; a hovered "+" | `--ink` | `#fbfcfd` | `#27272a` |
+| Icon and name of the other tabs, "+" | `--muted` on the shell | `#8e9092` | `#64646d` |
 
-| Panel, without a border | Centre of its first icon | From the red button's |
+The bar is the outer shell, so in dark it is translucent over the window's material as in Conn's own window, see [Colours](#colours).
+
+- **The line** is that of a panel's own dividers, so that these run into it, without a gap and without a darker crossing. It takes no room: it lies on the card's outermost pixel, and the panel does not move for it.
+- **How the line ends:** it gets thinner along the card's two top corners until it is gone, with no end to see. That is what a border of 1px at three sides and 0 at the top does on a shape with 14px corners: its inner edge has corners of 13px at the bottom, and of 13 by 14px at the top. There is no line around the bar and none between the bar and the card.
+- **The bottom corners** are cut once, card and line together. Two shapes with the same corners over each other would let the colour below shine through. What a panel draws up to its edge is cut there too.
+- **No half pixel:** a card in Conn's own window has an unseen edge of half a pixel (`--card-edge`). Here it has none, or the dividers would end before the line.
+- **Window buttons and the panel's first icon:** the red button stands right over the first button in a panel's bar, and does not move when another tab shows. Where a panel starts with a row or a field, its icon stands with those of every list and field, a little further in. That is meant to be so; do not move them.
+
+| Panel | Centre of its first icon | From the red button's |
 | --- | --- | --- |
 | Browser (Back), MCP (Servers), API (Saved requests), Mission Control below 720px (Sections) | 18px | 0 |
 | Mission Control (Dashboard), Devices (search) | 21.5px | 3.5px |
 | Database (connection) | 22px | 4px |
 
-- **Tabs:** 9px after the last button, the same part as over a thread's right panel (`PanelTabs.tsx`): icon and name, a cross in the icon's place while the pointer is on it, 4px apart. Then "+", 28px, with a menu of the six panels, which adds one at the end and shows it.
-- **At least 24px** of the bar stay bare at its end, however many tabs there are.
-- **Holding it:** all that is bare in the bar, and the border if there is one, drag the window. A double click there fills the display and again brings its size back, as does pulling it away.
-- **Resizing:** 6px outside the window's edges, and its corners. At least 360 by 280px.
-- **⌘B** [hides the bar](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.bar=hidden), and the border with it: the panel has the whole window. The top 4px, over its first container, still drag the window. The window's corners are the card's 14px then, with either border. ⌘B brings the bar back.
+- **Two levels of tabs:** which panel it is stands in the bar, as a filled shape with an icon, 14/20. What is in it stands under the bar, on the card's colour, as words with a line under them, 13/20 and without an icon, or in a container. Keep both as they are, so that they are not taken for each other.
+- **Not active:** [the window buttons are grey](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.window=inactive), and the shadow is the smaller one of a window in the back. Nothing else changes.
 
-**Two levels of tabs.** Which panel is said in the bar: a filled shape with an icon, 14/20, on the shell. What is in it is said under the bar, on the panel's own colour, by words with a line under them, 13/20 and without an icon, or by a container. The panel's own bar stands between the two in every panel but Mission Control, whose sidebar or [bar](http://127.0.0.1:5800/?standalone=mission-control.browser&state.standalone.size=small) follows at once.
+**Holding the window**
 
-**One panel:** `state.standalone.single` compares two looks.
+- **Moving:** all that is bare in the bar, and the name of a single panel. Tabs, "+" and the window buttons do not move it.
+- **Double click** in the same places zooms the window, and again brings its size back. A zoomed window that is dragged away has its own size again, under the pointer.
+- **Resizing:** at all four edges and corners.
 
-| Look | |
-| --- | --- |
-| [`title`](http://127.0.0.1:5800/?standalone=api), the default | its icon and name, without a shape and without a cross: the window's title, which also drags it. They stand exactly where they do on a tab, so nothing moves when a second panel comes |
-| [`tab`](http://127.0.0.1:5800/?standalone=api&state.standalone.single=tab) | a chosen tab like any other |
+**⌘B** [hides the bar](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.bar=hidden) of the active window and brings it back; another window keeps its own.
 
-**Tabs**
+- The panel then has the whole window: the card starts at the window's top, all four of its corners are the window's, and the line along it ends at the top corners as before.
+- The window's size and place stay. The tabs and the window buttons are gone until ⌘B is pressed again.
+- The top 4px, where no panel has a control, still move the window, and a double click there zooms it.
+- In Conn's own window ⌘B keeps hiding the thread list.
 
-- **Order:** a tab is dragged along the row and stays under the pointer; the others make way. It does not leave its window.
-- **Closing:** the cross, a middle click, or Close tab in its menu. The tab that takes its place shows, else the last one. With its last panel the window closes.
-- **State:** a panel stays as it was while another one shows: what was typed, how far it was scrolled, what was open.
-- **Many:** [without room](http://127.0.0.1:5800/?standalone=browser.database.mcp.api*.devices.mission-control.browser.database&state.standalone.size=small) the row scrolls sideways, without a scrollbar, and the open tab is always in full view.
+### The group's tabs
 
-**From a thread**
+- **A tab:** 28px high (`--bar-control`), 10px corners (`--control-corner`), 8px at its sides, at most 160px wide, 4px to the next. In it a 20px slot with the panel's 16px icon, 4px, then the name, 14/20 regular, which ends in "…" without room. While the pointer is on the tab its slot shows a cross.
+- **[One panel](http://127.0.0.1:5800/?panel-group=browser)** is not a tab but the window's title: its icon and its name in the text colour, without a shape, a hover fill, a cross or a menu. They stand exactly where they do on a tab, so nothing moves when a second panel comes. "+" follows as always. The red button closes it.
+- **Switching:** a tab shows its panel as soon as it is pressed.
+- **Order:** a tab is dragged along the row, from 4px on. It stays under the pointer, and the others make way as soon as another place is nearer. It does not leave the row or its window.
+- **"+"** opens a menu with the six panels: Mission Control, Browser, Database, MCP, API, Devices. The chosen one is always a new one, comes at the end and shows.
+- **Closing:** the cross, a middle click, or "Close tab". The tab that is now in its place shows, or the last one, as over a thread. When the open tab is not the one that closes, it stays open.
+- **The last one:** when a window's last panel closes, the window closes. The red button closes the window with all its panels.
+- **[Many tabs](http://127.0.0.1:5800/?panel-group=browser.database.mcp.api*.devices.mission-control.browser.database&state.panel-group.size=small),** also in a narrow window: they keep their width, and the row scrolls sideways, without a scrollbar and without a fade. The open tab is always in full view. "+" and the bare end stay where they are.
 
-- **A tab's menu** (right click), over a line and Close tab: "Open in new window", then for the two windows used last "Open in Devices window", by the panel that shows there. "+1" at the end says how many more it has.
-- **The add menu:** at the end of a panel's row a button for a new window, and before it, while one is open, a button for the window used last. Their names are in the tooltips.
+### Opening a panel from a thread
+
+| Where | Words | Icon | |
+| --- | --- | --- | --- |
+| Right click on a tab over a thread | "Open in new window" | `picture-in-picture` | first |
+| | "Open in Devices window", with the name of the panel that shows there | `layout` | under it, one for each open window, at most the two used last, the last one first. "+1" at the end, muted, when that window has one more panel |
+| | "Close tab" | `close` | after a line. For Terminal, Files and Diff it is the only one |
+| "+" over a thread | "Open in new window" | `picture-in-picture` | a button at the end of the row of each of the six panels, 32px wide, its icon 14px and muted. The words are its tooltip |
+| | "Open in Devices window" | `layout` | a second such button before it while a window is open, only for the one used last |
+| Right click on a tab in a window | "Close tab" | `close` | nothing else |
+| "+" in either | "Add panel" | `add` | its tooltip and its name for a screen reader |
+
+- A screen reader hears the panel first for the buttons at a row's end: "Browser: Open in new window".
+- A right click opens the [Menu](#parts), 184 to 320px wide, as wide as its words. The add menu hangs from "+", 4px under it and from its left edge, or to the left where there is no room.
+- [A new window, or the chosen one](#states-of-a-panel-group), comes to the front and is active. The rest of a row in the add menu does what it did: it opens the panel in the thread.
+
+### Unlike a thread's tabs
+
+The thread's own tab bar stays as it is, 44px high, also when its panel fills Conn's window. The tabs, their cross, their order and how they scroll are the same in both. What differs:
+
+| | Over a thread | In a panel group |
+| --- | --- | --- |
+| Height | 44px, 8px over and under the tabs | 36px, 4px over and under them |
+| First tab | 8px from the panel's edge | 80px from the window's |
+| At the end | maximize and close | nothing |
+| One panel | a tab | the window's title |
+| "+" | every panel; shows the one that is open | the six; always a new one |
+| A tab's menu | opens in a window, or closes | closes |
+| The last tab closes | the right panel | the window |
+
+**Unlike the app today:** its tabs have 8px corners and its "+" is 24px; in a panel group they are 10px and 28px, as here. It moves a dragged tab when it is let go on another one, not while it is dragged.
+
+### States of a panel group
 
 | State | |
 | --- | --- |
-| Scenes | [one panel](http://127.0.0.1:5800/?standalone=mission-control), [three](http://127.0.0.1:5800/?standalone=mission-control.devices.browser), [many](http://127.0.0.1:5800/?standalone=browser.database.mcp.api*.devices.mission-control.browser.database), [two windows](http://127.0.0.1:5800/?standalone=mission-control.browser.database,devices.mcp) side by side |
-| Size | [small](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.size=small) (420 by 640px), [normal](http://127.0.0.1:5800/?standalone=mission-control.devices.browser) (1000 by 720px), [filling the display](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.size=fill) |
-| Not active | [grey buttons, a smaller shadow](http://127.0.0.1:5800/?standalone=mission-control.devices.browser&state.standalone.window=inactive). Press the desktop |
-| Opened from a thread | [over it](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.standalone.size=small&state.standalone.opened=mission-control.devices), [two windows](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.standalone.size=small&state.standalone.opened=mission-control.devices,browser) |
-| Empty, failed | in a small window [no database](http://127.0.0.1:5800/?standalone=database&state.standalone.size=small&state.database.env=off&state.database.vault=none), [no answer from Orbit](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.size=small&state.tasks.data=unavailable), [no connection](http://127.0.0.1:5800/?standalone=mcp&state.standalone.size=small&state.mcp.connection=error) |
+| Panels | [one](http://127.0.0.1:5800/?panel-group=mission-control), [three](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), [many](http://127.0.0.1:5800/?panel-group=browser.database.mcp.api*.devices.mission-control.browser.database), [two windows](http://127.0.0.1:5800/?panel-group=mission-control.browser.database,devices.mcp) |
+| Size | [small](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.size=small), [normal](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), [zoomed](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.size=fill) |
+| Not active | [grey window buttons](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.window=inactive) |
+| Bar hidden | [with ⌘B](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.bar=hidden) |
+| Opened from a thread | [one window](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.panel-group.size=small&state.panel-group.opened=mission-control.devices), [two](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=api&state.panel-group.size=small&state.panel-group.opened=mission-control.devices,browser). Right click on the tab, or press "+" |
+| Empty, failed | [no database](http://127.0.0.1:5800/?panel-group=database&state.panel-group.size=small&state.database.env=off&state.database.vault=none), [no answer from Orbit](http://127.0.0.1:5800/?panel-group=mission-control&state.panel-group.size=small&state.tasks.data=unavailable), [no connection](http://127.0.0.1:5800/?panel-group=mcp&state.panel-group.size=small&state.mcp.connection=error): as in a thread |
 
-**In the URL** (`standalone`, over a thread `state.standalone.opened`): a dot between two panels, a comma between two windows, a star after the panel that shows if it is not the first.
+### What the mock fakes
 
-**Unlike over a thread:** the bar is 36px, not 44px, and has no buttons for maximize and close at its end.
+None of this is the design.
 
-**Only in the lab:** the stage is the display. The inspector changes all windows at once, ⌘B only the active one. Two panels of a kind share the states in the inspector, so also MCP's section and what is open in Devices; in the app each has its own. The yellow button does nothing.
+- **The display** is the lab's stage, and a zoomed window fills all of it. Windows open in fixed places, 1000 by 720px, 420 by 640px as "small", two of them side by side or 28px apart. Over a thread they lie on Conn's window, in the same page.
+- **What macOS does** is drawn: the window buttons with their colours (`#ff6058`, `#ffbd2e`, `#28c841`, grey `#474a4d` and `#d1d1d1`) and signs, the shadow, and the 6px outside the window that resize it. The yellow button does nothing, and the green one zooms, as a double click does. In the app all of them are the system's and do what they do in Conn's own window.
+- **The State inspector** sets the bar, the size and active or not for all windows at once. Ctrl+B does what ⌘B does.
+- **Two panels of a kind** share what the inspector sets, so MCP's section and what is open in Devices too. In the app every panel has its own.
+- **All panels are named by their kind,** so two Browsers have the same name.
+- **The URL** has the groups in `panel-group`, over a thread in `state.panel-group.opened`: a dot between two panels, a comma between two windows, a star after the panel that shows when it is not the first.
+
+**The lab leaves open:** where a window opens and how large, and whether it comes back after a restart; which project a panel without a thread works on (Database's own connection, MCP's servers); where annotations from Browser and Devices go; a key to switch tabs, also while the bar is hidden.
 
 ## Mission Control pages
 

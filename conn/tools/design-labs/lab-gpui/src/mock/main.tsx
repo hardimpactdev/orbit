@@ -34,7 +34,7 @@ import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
-import { PanelGroupLab, PanelGroupWindows, ThreadPanelGroupScenes, useThreadPanelGroups } from "./PanelGroup";
+import { isPanelGroupPage, PanelGroupLab, PanelGroupWindows, ThreadPanelGroupScenes, useThreadPanelGroups } from "./PanelGroup";
 import { LabProjectContext } from "./LabProjectContext";
 import { ThreadDetails } from "./ThreadDetails";
 import {
@@ -1201,6 +1201,5 @@ function Seam({
     />
   );
 }
-const bare = new URLSearchParams(location.search).has("standalone");
-createRoot(document.getElementById("root")!).render(bare ? <PanelGroupLab /> : <DesktopLab />);
+createRoot(document.getElementById("root")!).render(isPanelGroupPage() ? <PanelGroupLab /> : <DesktopLab />);
 
