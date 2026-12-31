@@ -152,6 +152,10 @@ impl Tx<'_> {
         &self.tx
     }
 
+    pub(crate) fn owner(&self) -> Option<&crate::store::Owner> {
+        self.owner.as_ref()
+    }
+
     /// Outbox rows were written: the commit wakes the effect worker.
     pub(crate) fn mark_effects_written(&mut self) {
         self.effects_written = true;

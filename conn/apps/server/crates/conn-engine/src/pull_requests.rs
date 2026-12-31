@@ -618,25 +618,31 @@ fn current_stamp<'a>(
         return None;
     }
     let same_watch = |other: &Value| &other["watchStartedAt"] == started && key_of(other) == key;
-    let Some(watch) = watch else {
-        if &link["endedWatch"]["startedAt"] != started {
-            return None;
-        }
-        // Exhaustion and read failures still owe earlier updates. A merge or close
-        // supersedes them even when the link sweep has not seen the new snapshot.
-        let mut ended_with_notice = false;
-        for ending in messages
-            .iter()
-            .flat_map(|m| monitor_stamps(&m["notification"]))
-        {
-            if ending["watchEnded"] == true && same_watch(ending) {
-                if ending["watchTerminal"] == true {
-                    return None;
-                }
-                ended_with_notice = true;
+    let watch = match watch {
+        Some(watch) => watch,
+        None => {
+            if &link["endedWatch"]["startedAt"] != started {
+                return None;
             }
+            // Exhaustion and read failures still owe earlier updates. A merge or close
+            // supersedes them even when the link sweep has not seen the new snapshot.
+            let mut ended_with_notice = false;
+            for ending in messages
+                .iter()
+                .flat_map(|m| monitor_stamps(&m["notification"]))
+            {
+                if ending["watchEnded"] == true && same_watch(ending) {
+                    if ending["watchTerminal"] == true {
+                        return None;
+                    }
+                    ended_with_notice = true;
+                }
+            }
+            if !ended_with_notice {
+                return None;
+            }
+            &link["endedWatch"]
         }
-        return keep.filter(|_| ended_with_notice);
     };
     if &watch["startedAt"] != started {
         return None;

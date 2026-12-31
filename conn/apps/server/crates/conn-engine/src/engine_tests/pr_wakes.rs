@@ -735,3 +735,96 @@ async fn restart_recovers_only_unclaimed_current_steers_as_held_follow_ups() {
         }
     }
 }
+
+#[tokio::test]
+async fn exhaustion_filters_earlier_notices_against_ended_watch() {
+    let db = TempDb::new("pr-exhaust-filter");
+    let (engine, _) = open(&db);
+    hanging_parent(&engine).await;
+    dispatch(&engine, watch_command("watch", 7, true)).await;
+
+    let removed = structured(&engine, "removed", 7, vec![removal()]).await;
+    engine.sync_pull_request_watch(removed).await.unwrap();
+    let mixed = structured(&engine, "mixed", 7, vec![removal(), remark()]).await;
+    engine.sync_pull_request_watch(mixed).await.unwrap();
+
+    let mut ended_watch = current_watch(&engine, 7).await;
+    ended_watch["headSha"] = json!("be0ded50f");
+    ended_watch["inMergeQueue"] = json!(true);
+    let exhaust = json!({
+        "commandId": "sync-exhaust",
+        "threadId": "t1",
+        "host": "github.com",
+        "repository": "o/r",
+        "number": 7,
+        "startedAt": ended_watch["startedAt"],
+        "watch": Value::Null,
+        "endedWatch": ended_watch,
+        "changeKinds": ["remarks"],
+        "wake": {
+            "messageId": "exhaust",
+            "text": "Update on pull request #7: exhausted",
+            "notification": {
+                "source": {"kind": "monitor"},
+                "outcome": "updated",
+                "summary": "#7: new comments, stopped watching"
+            }
+        }
+    });
+    engine.sync_pull_request_watch(exhaust).await.unwrap();
+
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_for(&p, "removed")["status"], "cancelled");
+    assert_eq!(run_for(&p, "mixed")["status"], "queued");
+    assert_remark_only(&p, "mixed", 7);
+    assert_eq!(run_for(&p, "exhaust")["status"], "queued");
+}
+
+#[tokio::test]
+async fn failed_startup_preserves_pending_steer_for_next_open() {
+    let db = TempDb::new("pr-failed-startup");
+    let (engine, _) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent").with_non_interrupting_steering(),
+    );
+    watching_goal(&engine).await;
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-turn.steer", entered, resume));
+    send(&engine, "claimed", json!({}), &["remarks"]).await;
+    paused.await.unwrap();
+    let mut end = sync(&engine, "pending", 7, json!({}), &[]).await;
+    end["watch"] = Value::Null;
+    end["wake"] = json!({"messageId":"pending","text":"PR merged",
+        "notification":{"source":{"kind":"monitor"},"outcome":"completed","summary":"merged"}});
+    engine.sync_pull_request_watch(end).await.unwrap();
+    assert_eq!(
+        outbox_statuses(&db, "provider-turn.steer"),
+        ["running", "pending"]
+    );
+    drop(engine);
+
+    // Fail startup after reconciliation would have run, before commit.
+    let mut bad = EngineConfig::new(db.path());
+    let conflict = db.path().parent().unwrap().join("scratch-conflict");
+    bad.scratch = Some(conflict.clone());
+    bad.projects = vec![ProjectConfig {
+        title: "Conflict".into(),
+        workspace_root: conflict.to_string_lossy().into_owned(),
+    }];
+    bad.providers = vec![Arc::new(FakeProvider::new("claudeAgent"))];
+    assert!(SqliteEngine::open(bad).is_err());
+    assert_eq!(
+        outbox_statuses(&db, "provider-turn.steer"),
+        ["running", "pending"]
+    );
+
+    let engine = open_held(&db);
+    let _ = release.send(());
+    let p = projection(&engine, "t1").await;
+    let run = run_for(&p, "pending");
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["queueHeld"], true);
+    assert_eq!(notice(&p, "pending")["text"], "PR merged");
+}

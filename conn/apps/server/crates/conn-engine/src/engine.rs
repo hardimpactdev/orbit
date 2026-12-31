@@ -511,32 +511,33 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
-        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
-        // copy cancels everything.
-        let pending_steers = if config.recover_runs {
-            crate::restart::pending_watch_steers(store.raw())?
-        } else {
-            vec![]
-        };
-        store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
-        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
-            (
-                store.unfinished_runs()?,
-                store.unsettled_rollbacks()?,
-                store.threads_with_live_native_subagents()?,
-                store.threads_with_background_rosters()?,
-            )
-        } else {
-            Default::default()
-        };
         let scratch = config
             .scratch
             .clone()
             .unwrap_or_else(|| home.join("scratch"));
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
+        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
+        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
+        // copy cancels everything. Keeping it in the startup transaction makes outbox
+        // cancellation atomic with steer recovery and run recovery.
+        let pending_steers = if config.recover_runs {
+            crate::restart::pending_watch_steers(tx.sql())?
+        } else {
+            vec![]
+        };
+        tx.reconcile_after_process_loss(config.recover_runs)?;
+        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
+            (
+                tx.unfinished_runs()?,
+                tx.unsettled_rollbacks()?,
+                tx.threads_with_live_native_subagents()?,
+                tx.threads_with_background_rosters()?,
+            )
+        } else {
+            Default::default()
+        };
         for (link, folder) in &config.linked_roots {
             crate::projects::move_project(&mut tx, link, folder)?;
         }
