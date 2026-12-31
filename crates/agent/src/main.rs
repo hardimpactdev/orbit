@@ -471,7 +471,7 @@ async fn serve() -> anyhow::Result<()> {
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
     // The broker observation resolves the effective broker from this and the switch state on every read.
-    let bootstrap_nats_url = config.nats_url.clone();
+    let mut bootstrap_nats_url = config.nats_url.clone();
     // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
     executor::hub_switch::resume_broker_handoff(&config.roles);
     let hub_switch_active = match hub_switch::startup(
@@ -486,6 +486,10 @@ async fn serve() -> anyhow::Result<()> {
                 tracing::info!(nats = %start.nats_url, "an active hub switch decides the NATS broker");
             }
             config.use_nats_url(start.nats_url)?;
+            if !active {
+                // A switch that ended leaves its broker in agent.env.
+                bootstrap_nats_url.clone_from(&config.nats_url);
+            }
             active
         }
         Err(err) => {
@@ -703,13 +707,14 @@ async fn serve() -> anyhow::Result<()> {
         std::env::var("ORBIT_AGENT_JOURNAL")
             .unwrap_or_else(|_| format!("{}/journal", config.roles.state)),
     );
+    let broker = executor::hub_switch::Broker::new(&config.nats_url, uplink.nats().cloned());
     let ctx = executor::Context {
         started_at,
         node: config.node.clone(),
         session_key,
         agent_unit: config.agent_unit,
         nats_credentials: config.nats_credentials,
-        nats_url: config.nats_url.clone(),
+        broker: broker.clone(),
         journal_dir: journal_dir.clone(),
         model_forwarding: tokio::sync::watch::Sender::new(
             executor::roles::ai_forwarder::initially_enabled(&config.roles),
@@ -735,6 +740,7 @@ async fn serve() -> anyhow::Result<()> {
         lane: Some(lane),
         terminal,
     };
+    let stranded_running = running.clone();
     let (moving_key, moving_running) = (ctx.hub_key.clone(), running.clone());
     let moving_state = std::path::PathBuf::from(&ctx.roles.state);
     let journal = executor::journal::Journal::open(&journal_dir)
@@ -828,7 +834,6 @@ async fn serve() -> anyhow::Result<()> {
     let shutdown_roles = ctx.roles.clone();
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
-            client: client.clone(),
             uplink,
             prefix: config.subject_prefix.clone(),
             node: config.node.clone(),
@@ -866,6 +871,14 @@ async fn serve() -> anyhow::Result<()> {
         moving_running.close(CLOSE_WAIT).await;
         Ok(())
     };
+    let stranded = async {
+        broker.stranded().await;
+        stranded_running.close(CLOSE_WAIT).await;
+        anyhow::bail!(
+            "the hub switch rolled back; restart on the prior NATS broker {}",
+            broker.url()
+        )
+    };
     let result = tokio::select! {
         // It starts again as its identity (systemd restarts it), with every connection, proof and certificate anew.
         res = moved => res,
@@ -879,6 +892,7 @@ async fn serve() -> anyhow::Result<()> {
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = hub_switch_watch => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = stranded => res,
         _ = &mut shutdown => Ok(()),
     };
     let _ = deferred_shutdown_tx.send(true);

@@ -2,23 +2,31 @@
 //! (`vpn.hub_fence`, `vpn.hub_retire`) and of a broker handoff (`broker.*`). Each is bound to an Operation and step;
 //! the switch itself is [`crate::hub_switch`], which keeps working without these orders once prepared.
 //!
+//! The orders of a switch mean the same over NATS and over the message bus. The connection that brings one decides
+//! nothing, and a switch moves no connection but the one to the broker, when it changes the broker ([`Broker`]).
+//!
 //! The broker orders are thin: they read their typed params and call the Context- and NATS-free host primitives in
 //! [`roles::nats`]. Since no order arrives after the source is fenced, the stage starts what runs afterwards on its
 //! own: the source's HTTPS listener and the destination's pull, import and activation. A restarted agent resumes them
 //! ([`resume_broker_handoff`]) before it dials any broker.
 
-use chrono::Utc;
-use orbit_proto::ActionError;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use orbit_proto::hub_switch::{
     BrokerHandoffSide, BrokerHandoffStage, BrokerHandoffStep, BrokerPassiveInstall, HubEndpoints,
-    HubRetirement, HubSwitchError, HubSwitchPhase, HubSwitchPrepare, HubSwitchStep, RollbackReason,
+    HubRetirement, HubSwitchError, HubSwitchPrepare, HubSwitchStep, RollbackReason,
 };
+use orbit_proto::{ActionError, action};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::roles::nats;
 use super::{Context, firewall, role, roles};
-use crate::hub_switch::{HubTarget, Outcome, Stager, Store};
+use crate::hub_switch::{self, HubTarget, Outcome, Side, Stager, Store};
 
 fn input<T: DeserializeOwned>(params: &Value) -> Result<T, ActionError> {
     T::deserialize(params).map_err(|err| ActionError::coded("hub_switch.input_invalid", err))
@@ -44,36 +52,111 @@ fn failure(err: &anyhow::Error) -> ActionError {
     ActionError::coded(code, format!("{err:#}"))
 }
 
+/// How long a rollback tries to bring the broker connection back before the agent starts again.
+const MOVE_BACK_WAIT: Duration = Duration::from_secs(5);
+
+/// The broker in effect while this agent runs, and the agent's connection there. An agent that reaches its Hub over the
+/// message bus may have none; a switch then only records the broker. A step puts its broker in effect ([`step`]), and
+/// [`Self::follow`] moves the connection there afterwards. Clones share it.
+#[derive(Clone)]
+pub struct Broker(Arc<Line>);
+
+struct Line {
+    client: Option<async_nats::Client>,
+    effect: watch::Sender<(Side, String)>,
+    /// The broker the client was sent to last. None while a move has not ended.
+    dialed: tokio::sync::Mutex<Option<String>>,
+    stranded: CancellationToken,
+}
+
+impl Broker {
+    /// The broker at `url`, which the agent chose at its start, with its `client` there.
+    #[must_use]
+    pub fn new(url: &str, client: Option<async_nats::Client>) -> Self {
+        Self(Arc::new(Line {
+            client,
+            effect: watch::Sender::new((Side::Destination, url.to_owned())),
+            dialed: tokio::sync::Mutex::new(Some(url.to_owned())),
+            stranded: CancellationToken::new(),
+        }))
+    }
+
+    /// The broker in effect.
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.0.effect.borrow().1.clone()
+    }
+
+    /// Moves the connection to the broker in effect. One that is there already stays as it is, so a switch that keeps the
+    /// broker, or a step that comes again, reconnects nothing.
+    ///
+    /// The NATS client takes another broker only while it is connected. Without a connection a move to the destination
+    /// waits for one. A rollback does not: the prior broker is there, so the agent starts again to dial it
+    /// ([`Self::stranded`]), as after a rollback at the deadline.
+    pub async fn follow(self) {
+        let Some(client) = &self.0.client else {
+            return;
+        };
+        let mut effect = self.0.effect.subscribe();
+        let mut dialed = self.0.dialed.lock().await;
+        loop {
+            let (side, url) = effect.borrow_and_update().clone();
+            if dialed.as_deref() == Some(url.as_str()) {
+                return;
+            }
+            *dialed = None;
+            tokio::select! {
+                moved = reconnect(client, &url) => {
+                    if let Err(err) = moved {
+                        tracing::warn!(%err, nats = %url, "move to the NATS broker in effect");
+                        return;
+                    }
+                    *dialed = Some(url);
+                }
+                // Another step came meanwhile. This holds the sender.
+                _ = effect.changed() => {}
+                () = tokio::time::sleep(MOVE_BACK_WAIT), if side == Side::Prior => {
+                    self.0.stranded.cancel();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Waits until a rollback finds that the broker connection cannot go back without the agent's restart.
+    pub async fn stranded(&self) {
+        self.0.stranded.cancelled().await;
+    }
+}
+
+async fn reconnect(client: &async_nats::Client, url: &str) -> Result<(), String> {
+    let failed = |err: &dyn std::fmt::Display| err.to_string();
+    let pool = client.set_server_pool(url).await;
+    pool.map_err(|err| failed(&err))?;
+    client.force_reconnect().await.map_err(|err| failed(&err))
+}
+
+#[cfg(not(test))]
 fn target(ctx: &Context) -> HubTarget {
-    let mut target = HubTarget::system(&ctx.roles);
-    // The broker the daemon dialed: applying the same one again moves nothing.
-    target.nats_url = Some(ctx.nats_url.clone());
-    target
+    HubTarget::system(&ctx.roles)
 }
 
-/// A switch the running daemon follows at once instead of at its next start.
-fn stager(ctx: &Context) -> Stager<HubTarget> {
-    let mut target = target(ctx);
-    if let Some(link) = &ctx.link
-        && let Ok(client) = link.nats()
-    {
-        let (runtime, client) = (link.runtime.clone(), client.clone());
-        target = target.with_reconnect(move |url| {
-            runtime.spawn(reconnect(client.clone(), url.to_owned()));
-            Ok(())
-        });
-    }
-    Stager::new(Store::in_state_dir(&ctx.roles.state), target)
-}
+#[cfg(test)]
+use bus_tests::target;
 
-async fn reconnect(client: async_nats::Client, url: String) {
-    if let Err(err) = client.set_server_pool(url.as_str()).await {
-        tracing::warn!(%err, nats = %url, "set the switched NATS broker");
-        return;
+/// Runs one step of the switch in its turn, and notes the broker it put in effect, also when it failed: that may have
+/// rolled the switch back.
+fn step<T>(
+    ctx: &Context,
+    run: impl FnOnce(&mut Stager<HubTarget>, DateTime<Utc>) -> anyhow::Result<T>,
+) -> Result<T, ActionError> {
+    let _turn = hub_switch::exclusive();
+    let mut stager = Stager::new(Store::in_state_dir(&ctx.roles.state), target(ctx));
+    let out = run(&mut stager, Utc::now());
+    if let Some(effect) = &stager.endpoints().broker_in_effect {
+        ctx.broker.0.effect.send_replace(effect.clone());
     }
-    if let Err(err) = client.force_reconnect().await {
-        tracing::warn!(%err, nats = %url, "reconnect to the switched NATS broker");
-    }
+    out.map_err(|err| failure(&err))
 }
 
 fn answer(outcome: &Outcome) -> Value {
@@ -88,62 +171,50 @@ fn answer(outcome: &Outcome) -> Value {
 pub fn prepare(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let prepare: HubSwitchPrepare = input(params)?;
     let moves_wireguard = prepare.moves_wireguard();
-    let mut stager = stager(ctx);
-    let current = HubEndpoints::nats(ctx.nats_url.clone());
-    let outcome = stager
-        .prepare(prepare, &current, Utc::now())
-        .map_err(|err| failure(&err))?;
-    let mut out = answer(&outcome);
-    if moves_wireguard {
-        // The key the node keeps: the peers' hub key when this node becomes the hub.
-        let key = orbit_agent_vpn::handoff::public_key(stager.endpoints().host())
-            .map_err(|err| ActionError::coded("hub_switch.failed", err))?;
-        out["wireguard"] = json!({"public_key": key});
-    }
-    Ok(out)
-}
-
-/// `hub_switch.execute`. The daemon stays on the prior broker, which still has to carry this answer. [`follow`] moves it
-/// once the receipt is stored.
-pub fn execute(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let step: HubSwitchStep = input(params)?;
-    Stager::new(Store::in_state_dir(&ctx.roles.state), target(ctx))
-        .switch(&step, Utc::now())
-        .map(|outcome| answer(&outcome))
-        .map_err(|err| failure(&err))
-}
-
-/// Moves the running daemon to the broker of the switch it has taken and answered. A switch that rolled back or was
-/// confirmed meanwhile moves nothing, so an execute order the journal answers again is safe to follow again.
-pub async fn follow(ctx: &Context) {
-    let Some(client) = ctx.link.as_ref().and_then(|link| link.uplink.nats()) else {
-        return;
-    };
-    match Store::in_state_dir(&ctx.roles.state).load() {
-        Ok(Some(state)) if state.phase == HubSwitchPhase::Switched => {
-            reconnect(client.clone(), state.effective().nats_url.clone()).await;
+    step(ctx, |stager, now| {
+        let current = HubEndpoints::nats(ctx.broker.url());
+        let mut out = answer(&stager.prepare(prepare, &current, now)?);
+        if moves_wireguard {
+            // The key the node keeps: the peers' hub key when this node becomes the hub.
+            let key = orbit_agent_vpn::handoff::public_key(stager.endpoints().host())
+                .map_err(anyhow::Error::msg)?;
+            out["wireguard"] = json!({"public_key": key});
         }
-        Ok(_) => {}
-        Err(err) => tracing::warn!(err = format!("{err:#}"), "read the hub switch to follow"),
-    }
+        Ok(out)
+    })
+}
+
+/// `hub_switch.execute`. The daemon stays on the prior broker, which may still have to carry this answer. [`settled`]
+/// moves it once the Hub has that.
+pub fn execute(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let named: HubSwitchStep = input(params)?;
+    step(ctx, |stager, now| Ok(answer(&stager.switch(&named, now)?)))
 }
 
 /// `hub_switch.confirm`.
 pub fn confirm(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let step: HubSwitchStep = input(params)?;
-    stager(ctx)
-        .confirm(&step, Utc::now())
-        .map(|outcome| answer(&outcome))
-        .map_err(|err| failure(&err))
+    let named: HubSwitchStep = input(params)?;
+    step(ctx, |stager, now| Ok(answer(&stager.confirm(&named, now)?)))
 }
 
 /// `hub_switch.rollback`.
 pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let step: HubSwitchStep = input(params)?;
-    stager(ctx)
-        .rollback(&step, RollbackReason::Requested)
-        .map(|outcome| answer(&outcome))
-        .map_err(|err| failure(&err))
+    let named: HubSwitchStep = input(params)?;
+    step(ctx, |stager, _| {
+        Ok(answer(&stager.rollback(&named, RollbackReason::Requested)?))
+    })
+}
+
+/// After the Hub has the answer to an order of `kind`: moves the broker connection to the broker that the order left in
+/// effect. A confirmation that came too late rolled the switch back, so a failed order counts too. An order that the
+/// journal answers again is safe to follow again.
+pub async fn settled(ctx: &Context, kind: &str) {
+    if matches!(
+        kind,
+        action::HUB_SWITCH_EXECUTE | action::HUB_SWITCH_CONFIRM | action::HUB_SWITCH_ROLLBACK
+    ) {
+        ctx.broker.clone().follow().await;
+    }
 }
 
 /// The code of an `agent-vpn` refusal: its text before the first `:`.
@@ -220,7 +291,7 @@ fn handoff_step(params: &Value) -> Result<BrokerHandoffStep, ActionError> {
 }
 
 /// How long a fence waits for the stopped broker's process to exit.
-const FENCE_EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+const FENCE_EXIT_BUDGET: Duration = Duration::from_secs(90);
 
 /// `broker.passive_install`.
 pub fn broker_passive_install(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -267,10 +338,13 @@ pub fn broker_source_fence(ctx: &Context, params: &Value) -> Result<Value, Actio
         .map_err(broker_failure("broker.export_failed"))?;
     // This agent dialed the broker it just fenced, and no order reaches it any more: it follows the moved broker with
     // the switch the Hub prepared for this Operation. The Hub confirms it once it reaches the destination.
-    let switched = stager(ctx)
-        .switch_prepared(step.operation_id, Utc::now())
-        .map_err(|err| failure(&err))?
-        .is_some();
+    let switched = self::step(ctx, |stager, now| {
+        stager.switch_prepared(step.operation_id, now)
+    })?
+    .is_some();
+    if switched && let Some(link) = &ctx.link {
+        link.runtime.spawn(ctx.broker.clone().follow());
+    }
     Ok(
         json!({"stopped": fenced.stopped, "replay": fenced.replay, "manifest": manifest, "switched": switched}),
     )
@@ -326,7 +400,7 @@ pub fn broker_retire(ctx: &Context, params: &Value) -> Result<Value, ActionError
     })) = handoff.stage()
     {
         // Wakes the listener so it sees the retirement and ends.
-        let _ = std::net::TcpStream::connect_timeout(&listen, std::time::Duration::from_secs(1));
+        let _ = std::net::TcpStream::connect_timeout(&listen, Duration::from_secs(1));
     }
     Ok(json!({"retired": retired, "masked": true}))
 }
@@ -412,10 +486,13 @@ pub fn resume_broker_handoff(roles: &roles::Settings) {
 }
 
 #[cfg(test)]
+mod bus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::ctx;
     use super::*;
-    use orbit_proto::{ActionRequest, action};
+    use orbit_proto::ActionRequest;
     use uuid::Uuid;
 
     fn run(ctx: &Context, kind: &str, params: Value) -> orbit_proto::ActionResult {

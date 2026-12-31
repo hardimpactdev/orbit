@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use async_nats::jetstream;
 use orbit_agent::Uplink;
 use orbit_agent_tools::agent_install;
@@ -79,8 +80,7 @@ pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
 /// Where this node reads orders and writes receipts.
 #[derive(Clone)]
 pub struct Bus {
-    pub client: async_nats::Client,
-    /// Where the phase reports of a running order go.
+    /// The connection that brings the orders, and takes their receipts and the phase reports of a running one.
     pub uplink: Uplink,
     pub prefix: String,
     pub node: String,
@@ -444,7 +444,7 @@ impl Drop for RunningOrder {
 /// A prepared self-update swap paired with its exclusive swap token. If dropped without being
 /// handed to [`abandon_swap`] or [`start_swap`] (for example when writing the journal fails), its
 /// staged plan file and in-process guard are cleaned up.
-struct PreparedSwap {
+pub(super) struct PreparedSwap {
     plan: Option<agent_install::swap::Plan>,
     token: Option<u64>,
 }
@@ -471,11 +471,13 @@ impl Drop for PreparedSwap {
     }
 }
 
-/// Platform hooks for Linux orders on the shared [`OrderConsumer`].
-struct LinuxOrderHandler {
-    bus: Bus,
-    ctx: Arc<Context>,
-    runner: Runner,
+/// Platform hooks for Linux orders, on the shared [`OrderConsumer`] and on the message bus
+/// ([`orbit_agent::bus_orders`]) alike. The handlers of one agent share its context and its running orders.
+#[derive(Clone)]
+pub(super) struct LinuxOrderHandler {
+    pub(super) bus: Bus,
+    pub(super) ctx: Arc<Context>,
+    pub(super) runner: Runner,
 }
 
 impl OrderHandler for LinuxOrderHandler {
@@ -553,10 +555,8 @@ impl OrderHandler for LinuxOrderHandler {
         if fresh {
             self.bus.changed.notify_one();
         }
-        // The switched broker takes this connection away, so the Hub needs the answer first.
-        if order.kind == orbit_proto::action::HUB_SWITCH_EXECUTE && result.ok {
-            super::hub_switch::follow(&self.ctx).await;
-        }
+        // Another broker takes the connection away that may have brought this order, so the Hub needs the answer first.
+        super::hub_switch::settled(&self.ctx, &order.kind).await;
         // Work that must happen after the Hub has the answer. Trigger on a journaled redelivery
         // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
         // its receipt, the agent stayed running and must stop once the receipt finally lands.
@@ -564,13 +564,20 @@ impl OrderHandler for LinuxOrderHandler {
             if acked {
                 // Best-effort flush before stopping; never block forever if the Hub has
                 // already revoked this node's NATS key and kicked its connection.
-                let _ = tokio::time::timeout(Duration::from_secs(2), self.bus.client.flush()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), flush(&self.bus.uplink)).await;
             }
             let ctx = Arc::clone(&self.ctx);
             let firewall = node_remove::FirewallCleanup::from_result(result);
             let _ =
                 tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx, firewall)).await;
         }
+    }
+}
+
+/// Sends what the NATS connection still holds. An answer over the message bus does not wait in the client.
+async fn flush(uplink: &Uplink) {
+    if let Some(client) = uplink.nats() {
+        let _ = client.flush().await;
     }
 }
 
@@ -586,7 +593,8 @@ pub async fn run_with(
     runner: Runner,
     ack_wait: Duration,
 ) -> anyhow::Result<()> {
-    let js = jetstream::new(bus.client.clone());
+    let client = bus.uplink.nats().cloned();
+    let js = jetstream::new(client.context("only a NATS connection brings orders from JetStream")?);
     let prefix = bus.prefix.clone();
     let consumer = Arc::new(OrderConsumer {
         node: bus.node.clone(),
@@ -650,13 +658,11 @@ async fn start_swap(
     let plan_id = plan.id;
     let node = super::tools::install_node(ctx);
     let (launch_node, launch_plan) = (node.clone(), plan.clone());
-    let client = bus.client.clone();
+    let uplink = bus.uplink.clone();
     let swap = swap_when_drained(
         &bus.running,
         generation,
-        async move {
-            let _ = client.flush().await;
-        },
+        async move { flush(&uplink).await },
         move || agent_install::start(&launch_node, &launch_plan),
         move || agent_install::release_swap(plan_id),
         BACKGROUND_SETTLE,
@@ -937,7 +943,7 @@ mod tests {
             .unwrap();
         let client = async_nats::connect(&old.url).await.unwrap();
         let mut ctx = crate::executor::tests::ctx();
-        ctx.nats_url.clone_from(&old.url);
+        ctx.broker = crate::executor::hub_switch::Broker::new(&old.url, Some(client.clone()));
         ctx.link = Some(crate::executor::Link {
             uplink: Uplink::over_nats(client.clone(), prefix, node),
             runtime: tokio::runtime::Handle::current(),
@@ -946,7 +952,6 @@ mod tests {
         let journal_dir = tempfile::tempdir().unwrap();
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
-            client: client.clone(),
             uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),
@@ -1072,7 +1077,6 @@ mod tests {
         let journal_dir = tempfile::tempdir().unwrap();
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
-            client: client.clone(),
             uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),

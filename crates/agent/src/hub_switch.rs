@@ -1,6 +1,8 @@
 //! The Orbit Agent's offline staged switch of its hub endpoints (NATS broker and WireGuard hub).
 //!
-//! Moving the broker or the VPN hub cuts the live NATS order channel, so nothing here needs it. The Hub-dispatched
+//! Moving the broker or the VPN hub can cut whichever connection carries the Hub's orders, NATS or the message bus, so
+//! nothing here needs one. Neither connection decides anything: one that comes back confirms no switch, only the Hub's
+//! own `hub_switch.confirm` for the same Operation and step does, over whichever connection it arrives. The Hub-dispatched
 //! [`HubSwitchPrepare`] is persisted with the prior known-good endpoints to its own root-owned state file
 //! (`hub-switch.json` in the agent's state folder, written whole by `orbit-atomic-file`) before any endpoint changes.
 //! Every later step re-reads that file, checks it is bound to the same Operation and step, and persists the next
@@ -12,7 +14,11 @@
 //! Confirmation makes the destination permanent: before the confirmed phase is persisted, the destination's URL is
 //! written into the agent's bootstrap file (`ORBIT_NATS_URL` in `agent.env`, whole and synced), so every start after a
 //! confirmation dials the new broker. A confirmed switch also keeps deciding the URL itself until the next switch.
-//! A running daemon reconnects to the switched broker live ([`HubTarget::with_reconnect`]).
+//! A running daemon moves its broker connection live, and only when the broker changed
+//! ([`crate::executor::hub_switch::Broker`]). The message bus has no part in a switch: its address comes with the node's
+//! certificate.
+//!
+//! The Hub's orders and the deadline's [`watch`] change one state, so each takes its turn ([`exclusive`]).
 //!
 //! A rollback puts the prior client endpoints back first and decides on the broker separately: it restarts a local
 //! source broker that a broker handoff fenced only while the handoff allows it ([`nats::restart_fenced_source`]),
@@ -28,6 +34,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
@@ -116,6 +123,24 @@ impl Store {
     }
 }
 
+static TURN: Mutex<()> = Mutex::new(());
+
+/// The turn of one step of the switch, from reading its state to applying it. Without it, the [`watch`] could write back
+/// the state from before a confirmation, or roll back what is being confirmed. Read the clock only once the turn is held:
+/// an earlier time than the last one observed counts as an uncertain clock.
+pub fn exclusive() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`exclusive`], unless another step has the turn.
+fn try_exclusive() -> Option<MutexGuard<'static, ()>> {
+    match TURN.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(TryLockError::Poisoned(turn)) => Some(turn.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Which side of a switch is put in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -146,8 +171,8 @@ pub trait Endpoints {
         wireguard: Option<&WireGuardPlan>,
     ) -> anyhow::Result<()>;
 
-    /// Makes `endpoints` the node's permanent configuration, durably (written whole and synced), so a start after the
-    /// confirmation dials them. Runs before the confirmation is persisted.
+    /// Makes `endpoints` the node's permanent configuration, durably (written whole and synced), so a later start dials
+    /// them. Runs before the confirmation, or the rollback of a moved broker, is persisted.
     ///
     /// # Errors
     ///
@@ -237,21 +262,17 @@ pub fn bootstrap_nats_url(path: &Path) -> Option<String> {
 /// Projects the firewall after the WireGuard listener changed.
 type FirewallSync = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-/// Moves the running daemon's NATS connection to a broker URL, live.
-type Reconnect = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-
 /// The node's real endpoints: the NATS URL the daemon connects to, and its WireGuard interface with forwarding and
 /// the firewall's listener rule.
 pub struct HubTarget {
-    /// The broker put in effect last; the daemon connects to it at its next start.
-    pub nats_url: Option<String>,
+    /// The side this target put in effect last, with its broker. None while it applied nothing.
+    pub broker_in_effect: Option<(Side, String)>,
     host: orbit_agent_vpn::Host,
     firewall: FirewallSync,
     /// The bootstrap file (`agent.env`) a confirmation persists the broker into.
     bootstrap: Option<PathBuf>,
     /// The local broker a handoff may have fenced.
     broker: Option<(nats::Paths, nats::Handoff)>,
-    reconnect: Option<Reconnect>,
 }
 
 impl HubTarget {
@@ -261,12 +282,11 @@ impl HubTarget {
         firewall: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            nats_url: None,
+            broker_in_effect: None,
             host,
             firewall: Box::new(firewall),
             bootstrap: None,
             broker: None,
-            reconnect: None,
         }
     }
 
@@ -284,13 +304,11 @@ impl HubTarget {
         target
     }
 
-    /// Moves the running daemon to each broker this target puts in effect, without a restart.
+    /// Keeps what a confirmation makes permanent in `path`.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_reconnect(
-        mut self,
-        reconnect: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
-    ) -> Self {
-        self.reconnect = Some(Box::new(reconnect));
+    pub fn with_bootstrap(mut self, path: PathBuf) -> Self {
+        self.bootstrap = Some(path);
         self
     }
 
@@ -331,6 +349,8 @@ impl Endpoints for HubTarget {
         endpoints: &HubEndpoints,
         wireguard: Option<&WireGuardPlan>,
     ) -> anyhow::Result<()> {
+        // Also when the tunnel fails below: the persisted phase names this side already.
+        self.broker_in_effect = Some((side, endpoints.nats_url.clone()));
         if let Some(plan) = wireguard {
             anyhow::ensure!(
                 plan.interface == self.host.interface,
@@ -355,14 +375,6 @@ impl Endpoints for HubTarget {
                 (self.firewall)()
                     .map_err(anyhow::Error::msg)
                     .context("sync the firewall with the WireGuard listener")?;
-            }
-        }
-        let moved = self.nats_url.as_deref() != Some(endpoints.nats_url.as_str());
-        self.nats_url = Some(endpoints.nats_url.clone());
-        if moved && let Some(reconnect) = &self.reconnect {
-            // The daemon's next start dials it anyway; a failed live move is not a failed switch.
-            if let Err(err) = reconnect(&endpoints.nats_url) {
-                tracing::warn!(%err, nats = %endpoints.nats_url, "reconnect to the switched NATS broker");
             }
         }
         Ok(())
@@ -635,6 +647,16 @@ impl<E: Endpoints> Stager<E> {
         reason: RollbackReason,
     ) -> anyhow::Result<Outcome> {
         let switched = state.phase == HubSwitchPhase::Switched;
+        // A confirmation that a crash cut off may have made the destination's broker permanent already.
+        if switched
+            && state.prior.nats_url != state.prepare.destination.nats_url
+            && let Err(err) = self.endpoints.persist(&state.prior)
+        {
+            tracing::error!(
+                err = format!("{err:#}"),
+                "persist the prior NATS broker; rolling back all the same"
+            );
+        }
         state.phase = HubSwitchPhase::RolledBack;
         state.rollback_reason = Some(reason);
         self.store.save(&state)?;
@@ -718,8 +740,15 @@ pub fn startup<E: Endpoints>(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Startup> {
     let mut stager = Stager::new(store.clone(), target);
+    let was_active = store.load()?.is_some_and(|state| state.is_active());
     let state = stager.recover(now)?;
-    let nats_url = effective_nats_url(bootstrap, state.as_ref()).to_owned();
+    let nats_url = match &state {
+        // `bootstrap` was read before this rollback, and may name the destination ([`Stager::roll_back`]).
+        Some(state) if was_active && state.phase == HubSwitchPhase::RolledBack => {
+            state.effective().nats_url.clone()
+        }
+        state => effective_nats_url(bootstrap, state.as_ref()).to_owned(),
+    };
     if let Some(confirmed) = state
         .as_ref()
         .filter(|s| s.phase == HubSwitchPhase::Confirmed && bootstrap != nats_url)
@@ -735,6 +764,9 @@ pub fn startup<E: Endpoints>(
         active: state.filter(HubSwitchState::is_active),
     })
 }
+
+/// How often the [`watch`] looks whether an order's step ended.
+const TURN_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Checks the persisted switch every `period`, and an active one also at its deadline, so a switch that becomes
 /// active while the daemon runs is enforced too. Ends with an error only when a switch rolled back, so the daemon
@@ -774,7 +806,14 @@ pub async fn watch<E: Endpoints>(
             }
         };
         tokio::time::sleep(wait).await;
-        match stager.enforce(Utc::now()) {
+        let enforced = loop {
+            // An order that has the turn checks the deadline itself. It may take a while, and this is an async task.
+            if let Some(_turn) = try_exclusive() {
+                break stager.enforce(Utc::now());
+            }
+            tokio::time::sleep(TURN_POLL).await;
+        };
+        match enforced {
             Ok(Some(outcome)) => anyhow::bail!(
                 "the hub switch rolled back; restart on the prior NATS broker {}",
                 outcome.effective.nats_url
@@ -786,7 +825,7 @@ pub async fn watch<E: Endpoints>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use chrono::Duration;
@@ -1620,9 +1659,88 @@ mod tests {
         assert_eq!(fx.phase(), Some(HubSwitchPhase::RolledBack));
     }
 
+    /// A confirmation has begun when the deadline comes: the watch waits for its end instead of rolling back beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hub_switch_watch_waits_for_a_confirmation_under_way_at_the_deadline() {
+        struct Slow(Synthetic, std::sync::mpsc::Sender<()>);
+        impl Endpoints for Slow {
+            fn stage(&mut self, p: &HubSwitchPrepare) -> anyhow::Result<Option<WireGuardPlan>> {
+                self.0.stage(p)
+            }
+            fn apply(
+                &mut self,
+                side: Side,
+                target: &HubEndpoints,
+                wireguard: Option<&WireGuardPlan>,
+            ) -> anyhow::Result<()> {
+                self.0.apply(side, target, wireguard)
+            }
+            fn persist(&mut self, endpoints: &HubEndpoints) -> anyhow::Result<()> {
+                self.1.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                self.0.persist(endpoints)
+            }
+            fn restart_fenced_source(&mut self) -> anyhow::Result<SourceRestart> {
+                self.0.restart_fenced_source()
+            }
+        }
+        let fx = Fixture::new();
+        let now = Utc::now();
+        let soon = HubSwitchPrepare {
+            deadline: now + Duration::seconds(1),
+            ..prepare()
+        };
+        fx.stager().prepare(soon.clone(), &prior(), now).unwrap();
+        fx.stager().switch(&step(), now).unwrap();
+        let (began, begins) = std::sync::mpsc::channel();
+        let slow = Slow(fx.synthetic(), began);
+        let store = fx.store.clone();
+        let confirmation = std::thread::spawn(move || {
+            let _turn = exclusive();
+            Stager::new(store, slow).confirm(&step(), Utc::now())
+        });
+        begins.recv().unwrap();
+        let watch = tokio::spawn(watch(
+            fx.store.clone(),
+            fx.synthetic(),
+            std::time::Duration::from_millis(20),
+        ));
+        while !confirmation.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(Utc::now() > soon.deadline, "the deadline came in between");
+        confirmation.join().unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!watch.is_finished(), "nothing rolled back");
+        watch.abort();
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::Confirmed));
+        assert_one_effective(&fx, DEST);
+    }
+
+    /// The confirmation made the broker permanent, and the agent died before it noted that. Nothing was confirmed then.
+    #[test]
+    fn hub_switch_cut_off_confirmation_rolls_back_to_the_prior_broker_after_the_deadline() {
+        let fx = Fixture::new();
+        let env = fx.synthetic().bootstrap;
+        std::fs::write(&env, format!("A=1\nORBIT_NATS_URL={PRIOR}\n")).unwrap();
+        fx.stager().prepare(prepare(), &prior(), at(0)).unwrap();
+        fx.stager().switch(&step(), at(10)).unwrap();
+        persist_bootstrap_nats_url(&env, DEST).unwrap();
+        // Within the deadline the Hub may still confirm it.
+        let start = startup(&fx.store, fx.synthetic(), DEST, at(20)).unwrap();
+        assert_eq!((&*start.nats_url, start.active.is_some()), (DEST, true));
+        let start = startup(&fx.store, fx.synthetic(), DEST, at(300)).unwrap();
+        assert_eq!((&*start.nats_url, start.active.is_none()), (PRIOR, true));
+        let kept = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(kept, format!("A=1\nORBIT_NATS_URL={PRIOR}\n"));
+        assert_one_effective(&fx, PRIOR);
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(301)).unwrap();
+        assert_eq!(start.nats_url, PRIOR);
+    }
+
     /// The real target over the WireGuard sandbox (in-memory kernel, stub tools) and the netlink firewall over an
     /// in-memory table that reads the sandbox's interface file for its listener rule.
-    mod wireguard {
+    pub(crate) mod wireguard {
         use std::sync::{Arc, Mutex};
 
         use orbit_agent_vpn::fixture::{Fixture, other_public, public};
@@ -1634,14 +1752,14 @@ mod tests {
         use super::*;
         use crate::executor::firewall::tests::TestKernel;
 
-        const OLD_HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
+        pub(crate) const OLD_HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
         const NEW_HUB_ENDPOINT: &str = "203.0.113.9:51820";
 
-        struct Node {
+        pub(crate) struct Node {
             vpn: Fixture,
             _dir: tempfile::TempDir,
-            store: Store,
-            roles: roles::Settings,
+            pub(crate) store: Store,
+            pub(crate) roles: roles::Settings,
             firewall: Arc<Mutex<TestKernel>>,
             syncs: Arc<Mutex<usize>>,
         }
@@ -1667,7 +1785,7 @@ mod tests {
             }
 
             /// A node on the old hub, as `node.wireguard_converge` left it.
-            fn peer() -> Self {
+            pub(crate) fn peer() -> Self {
                 Self::peer_with_listener(None)
             }
 
@@ -1705,25 +1823,35 @@ mod tests {
 
             /// The target a fresh process builds, as at each of the daemon's three call sites.
             fn target(&self) -> HubTarget {
-                let (roles, kernel, syncs) = (
+                self.targets()()
+            }
+
+            /// Makes the target again for each order, as the agent does.
+            pub(crate) fn targets(&self) -> impl Fn() -> HubTarget + Send + Sync + use<> {
+                let (host, roles, kernel, syncs) = (
+                    self.vpn.host.clone(),
                     self.roles.clone(),
                     self.firewall.clone(),
                     self.syncs.clone(),
                 );
-                HubTarget::new(self.vpn.host.clone(), move || {
-                    *syncs.lock().unwrap() += 1;
-                    kernel
-                        .lock()
-                        .unwrap()
-                        .moving(&roles, &firewall::Sent::Nothing, |listen| listen())
-                })
+                move || {
+                    let (roles, kernel, syncs) = (roles.clone(), kernel.clone(), syncs.clone());
+                    HubTarget::new(host.clone(), move || {
+                        *syncs.lock().unwrap() += 1;
+                        kernel
+                            .lock()
+                            .unwrap()
+                            .moving(&roles, &firewall::Sent::Nothing, |listen| listen())
+                    })
+                }
             }
 
             fn stager(&self) -> Stager<HubTarget> {
                 Stager::new(self.store.clone(), self.target())
             }
 
-            fn syncs(&self) -> usize {
+            /// How often a side of a switch was applied to the tunnel.
+            pub(crate) fn syncs(&self) -> usize {
                 *self.syncs.lock().unwrap()
             }
 
@@ -1731,7 +1859,7 @@ mod tests {
                 std::fs::read_to_string(self.vpn.host.config()).unwrap()
             }
 
-            fn hub_keys(&self) -> Vec<String> {
+            pub(crate) fn hub_keys(&self) -> Vec<String> {
                 self.vpn
                     .live_peers()
                     .into_iter()
@@ -1796,7 +1924,10 @@ mod tests {
             assert_eq!(node.hub_keys(), vec![other_public()]);
             assert_eq!(node.vpn.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
             assert_eq!(node.syncs(), 1, "the firewall follows the interface");
-            assert_eq!(stager.endpoints().nats_url.as_deref(), Some(PRIOR));
+            assert_eq!(
+                stager.endpoints().broker_in_effect,
+                Some((Side::Destination, PRIOR.to_owned()))
+            );
             stager.confirm(&step(), at(20)).unwrap();
             assert_eq!(stager.enforce(at(1000)).unwrap(), None);
             assert_eq!(node.hub_keys(), vec![other_public()]);

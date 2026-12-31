@@ -53,6 +53,7 @@ sequenceDiagram
       G->>S: Fence the old hub listener (vpn.hub_fence), DNS untouched
       G->>T: Switch to the hub, then the source and every peer switch
       Note over S,T: A switch or fence changes only its own WireGuard listener in the Node's firewall, at once and without the Hub's confirmation
+      Note over S,T: The broker stays, so no agent reconnects to it. Without the later confirmation of its own switch a Node goes back at the deadline, except to a fenced hub
       G->>T: Read fresh handshakes and traffic from every peer
       T-->>G: Hub carries the VPN
     else dns
@@ -193,6 +194,7 @@ sequenceDiagram
         G->>G: Store the destination as the broker, then restart through the Hub unit and resume on it
         Note over G: A Hub that stops before that dials the old broker while it answers, else the destination
         G->>G: Confirm every agent's switch
+        Note over G,T: Each order takes the Node's own connection to the Hub, NATS or the message bus. Only this confirmation, for the same Operation and step, keeps a switch. A connection that comes back does not, and a switch without it goes back to the old broker at the deadline
         G->>S: Close the handoff port
         G->>G: Converge the Hub node's firewall without nats-agent and nats-ws
         alt fails after the cutover
