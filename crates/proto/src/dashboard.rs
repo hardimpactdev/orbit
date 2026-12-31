@@ -546,14 +546,28 @@ impl Series {
 
     fn sound(&self) -> bool {
         self.counts().all(Count::sound)
-            && compares_fairly(self.change, &self.previous, &self.current)
+            && compares_fairly(self.metric, self.change, &self.previous, &self.current)
     }
 }
 
-/// Whether `change` can be the one between the two windows. Complete ones always have one, with a share exactly when there is
-/// something to share. Others can have one, but not without a value or across a restore. How much they may miss and what the
-/// numbers are is the node's to say: its decimals can come through JSON a little different.
-fn compares_fairly(change: Option<Change>, previous: &Count, current: &Count) -> bool {
+/// Whether `change` can be the one of `metric` between the two windows. Complete ones have one, with a share exactly when there
+/// is something to share, unless the metric goes on in another epoch, which can begin between them. Other windows can have one,
+/// but no times, and none without a value or across a restore. How much they may miss and what the numbers are is the node's to
+/// say: its decimals can come through JSON a little different.
+fn compares_fairly(
+    metric: Metric,
+    change: Option<Change>,
+    previous: &Count,
+    current: &Count,
+) -> bool {
+    use Metric::{
+        MergeToProductionSeconds, OperationSeconds, Operations, Tokens, UnattributedTokens,
+    };
+    let times = matches!(metric, OperationSeconds | MergeToProductionSeconds);
+    let goes_on = matches!(
+        metric,
+        Operations | OperationSeconds | Tokens | UnattributedTokens
+    );
     let whole = previous.complete().is_some() && current.complete().is_some();
     let restored = |count: &Count| count.reasons.contains(&Reason::Restored);
     match (change, previous.value, current.value) {
@@ -561,9 +575,9 @@ fn compares_fairly(change: Option<Change>, previous: &Count, current: &Count) ->
             let shares = value > 0.0;
             // What the hours that are left out counted is in the value alone.
             let fits = change.ratio.is_some() == shares || (!whole && change.ratio.is_none());
-            fits && !restored(previous) && !restored(current)
+            fits && (whole || !times) && !restored(previous) && !restored(current)
         }
-        (change, ..) => change.is_none() && !whole,
+        (change, ..) => change.is_none() && (goes_on || !whole),
     }
 }
 
@@ -604,7 +618,7 @@ impl Models {
             && self.found.iter().all(|one| {
                 one.current.sound()
                     && one.previous.sound()
-                    && compares_fairly(one.change, &one.previous, &one.current)
+                    && compares_fairly(Metric::Tokens, one.change, &one.previous, &one.current)
             })
     }
 }
@@ -1015,6 +1029,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Times compare between complete windows only, and counts also when they miss a little. After a restore between the windows
+    /// what goes on in another epoch has no change, though both are complete.
+    #[test]
+    fn an_answer_compares_times_more_strictly_than_counts() {
+        let asked = granted(true);
+        let full = Reply::build(&asked, None, |_, _, _| {
+            Count::new(Some(0.5), BTreeSet::new())
+        });
+        assert_eq!(full.fault(&asked), None);
+        let refused = Some(Reason::Unavailable);
+        for (at, series) in full.series.iter().enumerate() {
+            let (times, one_epoch) = match series.metric {
+                Metric::OperationSeconds => (true, false),
+                Metric::MergeToProductionSeconds => (true, true),
+                Metric::Operations | Metric::Tokens | Metric::UnattributedTokens => (false, false),
+                _ => (false, true),
+            };
+            let case = format!("{:?} {}", series.metric, series.group);
+            let short = Count::new(Some(0.5), BTreeSet::from([Reason::MissedScrapes]));
+            for current in [true, false] {
+                let mut reply = full.clone();
+                let own = &mut reply.series[at];
+                *(if current {
+                    &mut own.current
+                } else {
+                    &mut own.previous
+                }) = short.clone();
+                assert_eq!(reply.fault(&asked), refused.filter(|_| times), "{case}");
+                reply.series[at].change = None;
+                assert_eq!(reply.fault(&asked), None, "{case}");
+            }
+            let mut reply = full.clone();
+            reply.series[at].change = None;
+            assert_eq!(reply.fault(&asked), refused.filter(|_| one_epoch), "{case}");
         }
     }
 

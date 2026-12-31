@@ -63,10 +63,11 @@ sequenceDiagram
       Note over A: gap without a value
       %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
     end
-    opt At least 95% of the hours of each window are complete, and none has a restored database
+    opt At least 95% of the hours of each window are complete, and all hours of both have one epoch
       A->>A: Compare the average per complete hour, times the length of the window
       %%> - an hour that misses anything is left out as a whole. The hour in progress counts by its length
       %%> - CPU and memory compare the mean of their complete buckets, by the same limit
+      %%> - a restore can hide from every hour, during an outage or between the windows. So the epochs of all hours count together
       %%> - the times compare only between two complete windows
     end
     A->>A: Forecast when the fullest volume of each machine is full
@@ -81,7 +82,7 @@ sequenceDiagram
     end
     alt The node answers the question
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
-      %%> The Hub checks that the answer fits the question, compares complete windows and compares nothing without a value or across a restore. It calculates nothing
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable

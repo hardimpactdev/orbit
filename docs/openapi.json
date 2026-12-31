@@ -49763,7 +49763,7 @@
       },
       "InsightsChange": {
         "type": "object",
-        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or a restore is in it, and for quantiles unless both windows are complete.",
+        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or the counters were restored since the previous window began, and for quantiles unless both windows are complete.",
         "additionalProperties": false,
         "required": [
           "difference",

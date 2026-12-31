@@ -72,12 +72,13 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         })),
         machines::read(prometheus, query),
     );
-    let (scrapes, newest) = match scrapes {
-        Ok((scrapes, newest)) => (Ok(scrapes), newest),
-        Err(reason) => (Err(reason), None),
+    let (scrapes, newest, restored) = match scrapes {
+        Ok((scrapes, newest, restored)) => (Ok(scrapes), newest, restored),
+        Err(reason) => (Err(reason), None, false),
     };
     let counted = Counted {
         scrapes,
+        restored,
         counters: counted.into_iter().collect(),
     };
     let mut reply = Reply::assemble(query, newest, |metric, group, window| {
@@ -95,9 +96,12 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         }
     });
     for series in &mut reply.series {
-        // The times stay compared between complete windows only.
         let group = match series.metric {
-            Metric::OperationSeconds | Metric::MergeToProductionSeconds => continue,
+            // The times stay compared between complete windows only.
+            Metric::OperationSeconds | Metric::MergeToProductionSeconds => {
+                series.change = series.change.filter(|_| !counted.restored);
+                continue;
+            }
             Metric::DeliveredMerges => "+Inf",
             _ => &series.group,
         };
@@ -306,7 +310,7 @@ enum Probe {
     UnknownStart(Counter),
     /// How often the counters were scraped, as [`Due`] counts it.
     Scrapes,
-    /// How many epochs and addresses the counters had.
+    /// How many addresses the counters had in each epoch.
     Sources,
     /// How many of its minutes have a scrape at most five minutes before.
     Minutes,
@@ -319,7 +323,8 @@ impl Probe {
             | Self::Observed(counter)
             | Self::Resets(counter)
             | Self::UnknownStart(counter) => counter.labels(),
-            Self::Scrapes | Self::Sources | Self::Minutes => &[],
+            Self::Sources => &["epoch"],
+            Self::Scrapes | Self::Minutes => &[],
         }
     }
 
@@ -356,7 +361,7 @@ impl Probe {
                 )
             }
             Self::Scrapes => scrapes("sum", &epoch),
-            Self::Sources => format!("count(count_over_time({epoch}[{range}ms]))"),
+            Self::Sources => format!("count by (epoch) (count_over_time({epoch}[{range}ms]))"),
             Self::Minutes => {
                 format!("count_over_time(count(last_over_time({epoch}[5m]))[{length}ms:60s])")
             }
@@ -404,6 +409,8 @@ type Found = HashMap<(Probe, String, i64), f64>;
 struct Counted {
     /// The scrapes of all counters, as they are one target.
     scrapes: Result<Found, Reason>,
+    /// Whether the hours of both windows have more than one epoch. Then nothing compares, also when no single hour has two.
+    restored: bool,
     counters: HashMap<Counter, Result<Found, Reason>>,
 }
 
@@ -444,6 +451,9 @@ impl Counted {
     }
 
     fn change(&self, counter: Counter, group: &str, query: &Query) -> Option<Change> {
+        if self.restored {
+            return None;
+        }
         let hours = |window| self.hours(counter, group, window);
         Change::between_totals(&hours(query.previous()), &hours(query.current()))
     }
@@ -615,13 +625,23 @@ impl Prometheus<'_> {
         read
     }
 
-    /// The scrapes of the counters in each hour, and the newest one.
-    async fn scrapes(&self, query: &Query) -> Result<(Found, Option<DateTime<Utc>>), Reason> {
+    /// The scrapes of the counters in each hour, the newest one, and whether the hours have more than one epoch.
+    async fn scrapes(&self, query: &Query) -> Result<(Found, Option<DateTime<Utc>>, bool), Reason> {
         let probes = [Probe::Scrapes, Probe::Sources, Probe::Minutes];
-        try_join!(
+        let (mut found, newest) = try_join!(
             self.probes(&probes, query),
             self.newest_scrape(query.current().end)
-        )
+        )?;
+        // An hour itself needs only the number of its sources.
+        let sources: Vec<_> = found
+            .extract_if(|(probe, ..), _| *probe == Probe::Sources)
+            .collect();
+        let mut epochs = BTreeSet::new();
+        for ((probe, epoch, at), number) in sources {
+            *found.entry((probe, String::new(), at)).or_default() += number;
+            epochs.insert(epoch);
+        }
+        Ok((found, newest, epochs.len() > 1))
     }
 
     async fn counter(&self, counter: Counter, query: &Query) -> Result<Found, Reason> {

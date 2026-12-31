@@ -342,9 +342,9 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         let sums = sums.filter_map(|(own, (w, l))| Some((p[0].clone(), own, both(w, l)?)));
         return sums.collect();
     }
-    if let Some(p) = form("count(count_over_time(SERIES[Nms]))") {
-        return grouped("", &p[0], &|samples| {
-            (!within(samples, t, number(&p[1])).is_empty()).then_some(1.0)
+    if let Some(p) = form("count by (LABEL) (count_over_time(SERIES[Nms]))") {
+        return grouped(&p[0], &p[1], &|samples| {
+            (!within(samples, t, number(&p[2])).is_empty()).then_some(1.0)
         });
     }
     if let Some(p) = form("count_over_time(count(last_over_time(SERIES[5m]))[Nms:60s])") {
@@ -895,11 +895,91 @@ async fn dashboard_compares_by_the_complete_hours_across_short_gaps() {
     short_gaps(Backend::StandIn).await;
 }
 
+/// The Operations of a node go on in another epoch after a restore. No hour has both epochs when nothing was scraped around the
+/// restore or when it was between the windows, and there is no change all the same. An outage alone keeps none away.
+async fn epochs(backend: Backend) {
+    let mut query = query(NODE, Period::Week);
+    query.reach.fleet = true;
+    let node = "kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\"";
+    let outage = at("2026-12-28T09:45:00Z")..at("2026-12-28T10:15:00Z");
+    let never = i64::MAX;
+    for (name, down, restore, counts, times) in [
+        ("nothing", 0..0, never, true, true),
+        ("an outage", outage.clone(), never, true, false),
+        (
+            "an outage with a restore",
+            outage.clone(),
+            outage.start,
+            false,
+            false,
+        ),
+        // The previous window ends at 10:42:05 and the current one starts at 12:00.
+        (
+            "a restore between",
+            0..0,
+            at("2026-12-23T11:30:00Z"),
+            false,
+            false,
+        ),
+    ] {
+        let mut world = World::new("2026-12-01T00:00:00Z", |t| down.contains(&t));
+        for (epoch, from, to) in [("e1", 0, restore), ("e2", restore, never)] {
+            let own = |t: i64| (from..to).contains(&t);
+            let since = from.max(at("2026-12-01T00:00:00Z"));
+            let count = move |t: i64| own(t).then(|| (t - since) as f64 / 600.0);
+            world = world
+                .with(EPOCH, &format!("epoch=\"{epoch}\""), |t| {
+                    own(t).then_some(1.0)
+                })
+                .with(
+                    OPERATIONS,
+                    &format!("epoch=\"{epoch}\",{node},status=\"succeeded\""),
+                    count,
+                );
+            for bound in ["5.0", "+Inf"] {
+                let labels = format!("epoch=\"{epoch}\",kind=\"node.converge\",le=\"{bound}\"");
+                world = world.with("orbit_operation_duration_seconds_bucket", &labels, count);
+            }
+        }
+        // An epoch without a sample is no series.
+        world.series.retain(|(_, samples)| !samples.is_empty());
+        let reply = backend.store(world).await.ask(&query).await;
+        let of = |metric, group: &str| {
+            let mut all = reply.series.iter();
+            let found = all.find(|one| one.metric == metric && one.group == group);
+            found.unwrap()
+        };
+        let operations = of(Metric::Operations, "succeeded");
+        assert_eq!(
+            operations.change.is_some(),
+            counts,
+            "{name}: {operations:?}"
+        );
+        for group in ["p50", "p95"] {
+            let series = of(Metric::OperationSeconds, group);
+            assert!(series.current.value.is_some() && series.previous.value.is_some());
+            assert_eq!(series.change.is_some(), times, "{name}: {series:?}");
+        }
+        // What is known of each window stays. The outage says the same with a restore as without one, which is in no hour.
+        assert_eq!(operations.previous.coverage, Coverage::Complete, "{name}");
+        let missed = [Reason::MissedScrapes, Reason::UnknownStart];
+        let missed = missed.into_iter().filter(|_| !down.is_empty());
+        let reasons = missed.collect::<BTreeSet<_>>();
+        assert_eq!(operations.current.reasons, reasons, "{name}");
+        assert_eq!(reply.fault(&query), None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_compares_nothing_across_an_epoch_that_no_hour_shows() {
+    epochs(Backend::StandIn).await;
+}
+
 /// As [`dashboard_windows_are_the_same_from_a_real_prometheus`].
 #[tokio::test]
 #[ignore = "runs a real Prometheus"]
 async fn dashboard_compares_the_same_across_gaps_with_a_real_prometheus() {
-    short_gaps(Backend::Prometheus).await;
+    futures::join!(short_gaps(Backend::Prometheus), epochs(Backend::Prometheus));
 }
 
 #[tokio::test]
