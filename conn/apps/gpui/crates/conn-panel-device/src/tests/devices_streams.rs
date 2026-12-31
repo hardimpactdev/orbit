@@ -14,8 +14,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::stream::{
-    DeviceKey, DeviceSource, StreamStatus, StreamUiEvent, start_event_log_stream,
-    start_stream_session, start_stream_session_within,
+    DecodedFrame, DecodedFrameSlot, DeviceKey, DeviceSource, StreamSessionReceivers, StreamStatus,
+    StreamUiEvent, start_event_log_stream, start_stream_session, start_stream_session_within,
 };
 use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 
@@ -553,6 +553,51 @@ async fn last_status(mut receivers: crate::stream::StreamSessionReceivers) -> St
         .await
         .expect("the stream ends");
     last.expect("a status")
+}
+
+/// The statuses a stream sends, up to its `pictures`th `Streaming`.
+async fn statuses(receivers: &mut StreamSessionReceivers, pictures: usize) -> Vec<StreamStatus> {
+    let mut sent = Vec::new();
+    let read = async {
+        while sent
+            .iter()
+            .filter(|s| **s == StreamStatus::Streaming)
+            .count()
+            < pictures
+        {
+            if let StreamUiEvent::Status(status) = receivers.events_rx.recv().await.expect("events")
+            {
+                sent.push(status);
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(12), read).await;
+    assert!(ended.is_ok(), "no picture reported after {sent:?}");
+    sent
+}
+
+/// A stream says that it has a picture in line with its other statuses: never that it connects before that without a
+/// reason, and again after each lost connection.
+#[tokio::test]
+async fn devices_a_stream_reports_its_pictures_in_line_with_its_statuses() {
+    let (_mac, source) = Mac::start().await;
+    let (_handle, mut receivers) = start_stream_session(source, key(DevicePlatform::Ios));
+    assert_eq!(statuses(&mut receivers, 1).await, [StreamStatus::Streaming]);
+
+    let (mac, source) = Mac::start().await;
+    mac.state.lock().unwrap().drops_video = true;
+    let (_handle, mut receivers) = start_stream_session(source, key(DevicePlatform::Ios));
+    let retry = StreamStatus::Connecting(Some("Connecting video…".to_owned()));
+    assert_eq!(
+        statuses(&mut receivers, 3).await,
+        [
+            StreamStatus::Streaming,
+            retry.clone(),
+            StreamStatus::Streaming,
+            retry,
+            StreamStatus::Streaming,
+        ]
+    );
 }
 
 const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
@@ -1212,6 +1257,174 @@ fn devices_a_start_the_hub_denies_reads_nothing(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(on.mac.served("/v1/devices").len(), listed);
     assert!(on.shows(cx, "Start Pixel_8 on mini"));
+}
+
+/// The far end of a stream the panel follows, so a test decides what the panel reads first.
+struct Feed {
+    slot: Arc<DecodedFrameSlot>,
+    wakes: tokio::sync::mpsc::Sender<()>,
+    events: tokio::sync::mpsc::Sender<StreamUiEvent>,
+}
+
+impl Feed {
+    /// Takes the place of the stream the panel runs. Its pictures come from `slot`.
+    fn follow(cx: &mut TestAppContext, on: &Panel, slot: Arc<DecodedFrameSlot>) -> Self {
+        let (wakes, frame_wake_rx) = tokio::sync::mpsc::channel(1);
+        let (events, events_rx) = tokio::sync::mpsc::channel(64);
+        let receivers = StreamSessionReceivers {
+            decoded_slot: Arc::clone(&slot),
+            frame_wake_rx,
+            events_rx,
+        };
+        cx.update(|cx| {
+            on.panel.update(cx, |p, cx| {
+                p.stop_stream_session(cx);
+                DevicePanel::follow_stream(receivers, p.stream_session_gen, cx);
+            });
+        });
+        Self {
+            slot,
+            wakes,
+            events,
+        }
+    }
+
+    /// Has the panel read a picture and nothing else.
+    fn picture(&self, cx: &mut TestAppContext) {
+        self.slot.store(DecodedFrame {
+            width: 8,
+            height: 16,
+            bgra: vec![255; 8 * 16 * 4],
+        });
+        self.wakes.try_send(()).expect("the panel reads pictures");
+        cx.run_until_parked();
+    }
+
+    /// Has the panel read `statuses`, one right after the other.
+    fn statuses(&self, cx: &mut TestAppContext, statuses: &[StreamStatus]) {
+        for status in statuses {
+            let event = StreamUiEvent::Status(status.clone());
+            self.events.try_send(event).expect("the panel reads events");
+        }
+        cx.run_until_parked();
+    }
+}
+
+/// The status, and whether a picture is there.
+fn stream(cx: &TestAppContext, on: &Panel) -> (StreamStatus, bool) {
+    cx.read(|cx| {
+        let panel = on.panel.read(cx);
+        (panel.stream_status.clone(), panel.stream_frame.is_some())
+    })
+}
+
+/// What the view over the picture says, if one covers it.
+fn overlay(cx: &mut TestAppContext, on: &Panel) -> Option<String> {
+    let status = gpui_kit::ElementId::from("device-loading-status");
+    cx.update_window(on.window, |_, window, cx| {
+        window.render_frame(cx);
+        let elements = window.elements();
+        let shown = elements.iter().find(|e| e.path().last() == Some(&status))?;
+        shown.label().map(str::to_owned)
+    })
+    .expect("window")
+}
+
+/// A panel with a simulator open.
+fn open_simulator(cx: &mut TestAppContext) -> Panel {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+    on
+}
+
+/// A busy panel can read the only picture of a screen that stands still before any event of its stream. Nothing the
+/// stream sent until then covers it.
+#[gpui_kit::test]
+fn devices_no_delayed_status_covers_the_first_picture(cx: &mut TestAppContext) {
+    let on = open_simulator(cx);
+    // A real stream, whose events the panel gets only after its picture.
+    let (_handle, mut sent) = start_stream_session(on.source.clone(), key(DevicePlatform::Ios));
+    let woken =
+        async { tokio::time::timeout(Duration::from_secs(12), sent.frame_wake_rx.recv()).await };
+    conn_ui::RT
+        .block_on(woken)
+        .expect("in time")
+        .expect("a picture");
+    let feed = Feed::follow(cx, &on, Arc::clone(&sent.decoded_slot));
+    feed.wakes.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(stream(cx, &on).1, "the picture came first");
+    let late = conn_ui::RT.block_on(statuses(&mut sent, 1));
+    feed.statuses(cx, &late);
+    assert_eq!(stream(cx, &on), (StreamStatus::Streaming, true));
+    assert_eq!(overlay(cx, &on), None);
+
+    // The same with attempts that failed before the picture.
+    let connecting = |why: Option<&str>| StreamStatus::Connecting(why.map(str::to_owned));
+    let feed = Feed::follow(cx, &on, Arc::default());
+    assert_eq!(overlay(cx, &on).as_deref(), Some("Connecting video…"));
+    feed.picture(cx);
+    let late = [
+        connecting(None),
+        connecting(Some("Could not reach the Hub.")),
+        StreamStatus::Streaming,
+    ];
+    feed.statuses(cx, &late);
+    assert_eq!(stream(cx, &on), (StreamStatus::Streaming, true));
+    assert_eq!(overlay(cx, &on), None);
+}
+
+/// What happens to a stream after its pictures shows at once, and no picture from before hides it. A new stream starts
+/// over, whatever the old one still sends.
+#[gpui_kit::test]
+fn devices_a_stream_that_ends_after_its_picture_says_so(cx: &mut TestAppContext) {
+    let on = open_simulator(cx);
+    let text = |text: &str| text.to_owned();
+    for (status, shows) in [
+        (StreamStatus::Error(text("No access.")), "No access."),
+        (
+            StreamStatus::Offline(text("mini is offline.")),
+            "mini is offline.",
+        ),
+        (StreamStatus::Connecting(Some(text("Lost it."))), "Lost it."),
+        // The panel looks for it in the Mac's list, which does not come.
+        (
+            StreamStatus::Moved(text("Not there.")),
+            "Finding it on mini…",
+        ),
+    ] {
+        on.mac.state.lock().unwrap().inventory_hangs = true;
+        let feed = Feed::follow(cx, &on, Arc::default());
+        feed.statuses(cx, &[StreamStatus::Streaming]);
+        feed.picture(cx);
+        assert_eq!(overlay(cx, &on), None, "before {status:?}");
+
+        feed.statuses(cx, std::slice::from_ref(&status));
+        assert_eq!(stream(cx, &on), (status.clone(), true));
+        assert_eq!(overlay(cx, &on).as_deref(), Some(shows));
+
+        feed.picture(cx);
+        assert_eq!(stream(cx, &on).0, status, "a picture from before");
+        feed.statuses(cx, &[StreamStatus::Streaming]);
+        let now = stream(cx, &on).0;
+        if status.is_final() {
+            assert_eq!(now, status, "it stays the reason");
+        } else {
+            assert_eq!(now, StreamStatus::Streaming, "it is back");
+        }
+
+        let next = Feed::follow(cx, &on, Arc::default());
+        assert_eq!(stream(cx, &on), (StreamStatus::Connecting(None), false));
+        feed.statuses(cx, &[StreamStatus::Streaming]);
+        assert_eq!(stream(cx, &on), (StreamStatus::Connecting(None), false));
+        next.statuses(cx, &[StreamStatus::Streaming]);
+        next.picture(cx);
+        assert_eq!(stream(cx, &on), (StreamStatus::Streaming, true));
+    }
 }
 
 /// A simulator that sends no picture ends with a reason after a refusal: the wait for the picture does not end in another
