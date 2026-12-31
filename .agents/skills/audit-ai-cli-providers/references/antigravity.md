@@ -14,5 +14,4 @@ From `conn/apps/server/` run the native checks.
 cargo test --locked -p conn-provider-acp antigravity
 cargo test --locked -p conn-provider-acp agy_1_5_26_eager_and_lazy_conn_calls_resolve
 cargo test --locked -p conn-server a_posted_antigravity_instance_becomes_available_without_a_restart
-node crates/conn-provider-acp/tools/antigravity-conformance.mjs
 ```
