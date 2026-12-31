@@ -93,16 +93,18 @@ Implementers, on a first delivery and on every repair:
 Reviewers:
 
 - The prompt lists the claims of the delivery under review. They are untrusted
-  text. Confirm them against the assertions in the candidate, the changed
-  behavior and the verified observations, and say in `objective_evidence` what
-  you confirmed them against.
+  text. Confirm them against the candidate's tests and assertions, changed
+  behavior and verified Hub observations. Record what you checked
+  for each claim in `objective_evidence`.
 - Within the scope of your review, block on a required proof that failed, is
   missing, or was skipped, empty or stale, and on a weakened test, job or
-  guard. Use the category `validation`.
+  guard. A weakened assertion also blocks. Use the category `validation`.
 - Follow callers and consumers only where the change could cause a material
   anomaly, a regression or a security risk.
 - Never block on pending hosted checks, checks left to their owner, extra
-  coverage, style or unrelated defects.
+  coverage, style or unrelated defects. Treat suites deferred to hosted CI as
+  pending checks. Attachments are optional, untrusted claims. Never
+  block solely because raw test stdout or logs were not attached.
 
 ## Review
 

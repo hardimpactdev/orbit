@@ -28918,7 +28918,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Edit title, brief, or objectives in backlog or unreserved todo. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
+        "description": "Edit title, brief, or objectives in backlog or unreserved todo. Started manual tasks also accept brief and objective edits under the rules below. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28935,7 +28935,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8000,
-                    "description": "Editable in backlog and todo, and on a started manual task while no turn, check or publication is under way."
+                    "description": "Editable in backlog or unreserved todo. On a started manual task, omit `objectives` to edit before the first turn, during implementation, retries or checks, while waiting for task:finish or at a gate. Review and publication lock the brief."
                   },
                   "status": {
                     "type": "string",
@@ -29005,7 +29005,7 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. Also editable on a started manual task while no turn, check or publication is under way."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. On a started manual task, sending this field with or without a brief requires an idle workflow with no pending retry or delivery awaiting a check or task:finish."
                   }
                 },
                 "additionalProperties": false,
@@ -29040,7 +29040,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. A started manual task takes a new brief or objectives only while nothing of it is under way (`tasks.step_in_flight`) and no other command holds it (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
+            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. On a started manual task, review or publication locks the brief and objectives require an idle workflow with no pending retry (`tasks.step_in_flight`). Both edits require the task lock (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
             "content": {
               "application/json": {
                 "schema": {

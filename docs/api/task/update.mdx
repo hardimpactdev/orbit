@@ -2,7 +2,7 @@
 title: "task:update"
 sidebarTitle: "task:update"
 openapi: "/openapi.json PATCH /api/v1/tasks/{task}"
-description: "Edit a task in backlog or before provisioning reserves it."
+description: "Edit queued work or revise a manual task after it starts."
 ---
 
 Edit a task in `backlog` or correct queued work in `todo` until Orbit reserves provisioning. For example, suppose [task:show](/api/task/show) reports task 42 in `todo` with `start_waiting.position` equal to 2 in the Linux capacity queue. Correct the title in place.
@@ -27,6 +27,12 @@ To edit [objectives](/api/task/create#objectives), send the complete replacement
 - **Todo checks.** Include a list item in each of `Problem`, `Expected outcome` and `Guardrails`. Resolve all `<Owner:` markers. Fenced examples do not count as headings or list items. Use [objectives](/api/task/create#objectives) alone for new work. Their commands or notes supply proof.
 - **Atomic validation.** Orbit refuses `parent_id`, `subtasks`, `position` and `deliverables`, including empty or null values. A refusal leaves the task, dependencies, brief version and queue place unchanged.
 
+### Active manual tasks
+
+To change the brief during implementation or a check, send `brief` and omit `objectives`. You can also do this before the first turn, during an implementer retry, while waiting for `task:finish` or at a gate. Orbit refreshes a prompt held at a gate or queued for the implementer. A turn already sent keeps its original text.
+
+Review and publication lock the brief, including a failed review without a gate and a published commit awaiting merge. Sending `objectives`, even with a brief, requires an idle workflow with no pending retry or delivery awaiting a check or `task:finish`. Both edits require the task lock, pass the todo checks and record changes in `interventions`. Active autopilot tasks refuse both edits.
+
 ### Queued edits and dependencies
 
 The reservation determines which edits Orbit accepts.
@@ -48,9 +54,9 @@ The reservation determines which edits Orbit accepts.
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `tasks.provisioning` | Provisioning reserved this todo task. Read its current state before retrying or cancelling. |
 | `409` | `tasks.blocked_by_locked` | The task has left backlog and todo. |
-| `409` | `tasks.not_in_backlog` | The change is allowed only while the task is in `backlog`. |
+| `409` | `tasks.not_in_backlog` | This field is locked at the current stage or the task is active on autopilot. |
 | `409` | `extension.busy` | Another task command holds the started manual task whose brief or objectives you change. |
-| `409` | `tasks.step_in_flight` | A turn, check, review or publication of the manual task is under way. Change its brief or objectives at the next gate. |
+| `409` | `tasks.step_in_flight` | Review or publication locks the brief. Objectives require an idle workflow with no pending retry. Retry at the next gate. |
 | `409` | `tasks.owner_locked` | The task has ended. |
 | `409` | `tasks.owner_busy` | The task holds a task slot and its new owner already runs another task. Park one of them first. |
 | `409` | `tasks.runner_locked` | The runner changes only in `backlog` or `todo`. |

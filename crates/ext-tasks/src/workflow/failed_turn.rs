@@ -26,7 +26,7 @@ const CONFIRM_LIMIT: TimeDelta = TimeDelta::minutes(15);
 
 /// What the agent is asked after its run failed. It repeats no work, and no reminder about a receipt: the conversation
 /// holds both.
-const CONTINUE_PROMPT: &str = "Your previous run in this conversation stopped early because the model provider or the connection to it failed for a moment. Continue the same work from where it stopped. Look at the current state first, and do not repeat a step that already finished.";
+pub(super) const CONTINUE_PROMPT: &str = "Your previous run in this conversation stopped early because the model provider or the connection to it failed for a moment. Continue the same work from where it stopped. Look at the current state first, and do not repeat a step that already finished.";
 
 pub(super) const UNCONFIRMED: &str =
     "Conn did not confirm how the run ended, so Orbit did not continue it.";
@@ -431,6 +431,7 @@ async fn resume(task: i64, retry: &Retry, now: DateTime<Utc>) -> HostResult<bool
     } else {
         active.queue_prompt(CONTINUE_PROMPT.to_owned());
     }
+    workflow.instruction = None;
     store::state(active.id, AgentState::Working).await?;
     store::save(task, &workflow).await?;
     changed(task).await?;
