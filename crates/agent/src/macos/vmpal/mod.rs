@@ -771,8 +771,8 @@ mod tests {
     use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
         FakeGuest, assert_holder_accepts, bind_released, claim, claim_released, claimed,
-        claimed_guest, echo, ended, holder, open_stream, rebinds, refused, refuses_now,
-        retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
+        claimed_guest, echo, ended, holder, open_stream, own_port, refused, refuses_now,
+        retry_taken_port, routes_for, stand_in, status, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -1588,8 +1588,6 @@ mod tests {
         assert_eq!(routes.instances(), [7, 8]);
         routes.close(7);
         let _rc_claim7 = claim_released(rc7);
-        // The pass closes the Conn route and binds its endpoint again at once.
-        let _rebind7 = rebinds(at7);
         routes.open(7, at7).unwrap();
         assert_eq!(routes.at(Key::remote_control(7)), None);
         assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
@@ -1610,7 +1608,7 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = unbound_port(listen);
+        let port = own_port();
         let mac = Mac::new(listen);
         for listen in [
             json!("0.0.0.0"),
@@ -1832,7 +1830,7 @@ mod tests {
         };
         ports.reserve(7, &reservation(at7.port(), "env-7")).unwrap();
         // A port file with no clone behind it: a stale record, never published and never removed.
-        let stale = unbound_port(listen);
+        let stale = own_port();
         ports.reserve(9, &reservation(stale, "env-9")).unwrap();
         // A clone whose record names only a port, as an earlier agent wrote it.
         let host = FakeHost::with_template("mac-base");
@@ -1840,7 +1838,7 @@ mod tests {
         for clone in ["orbit-task-7", "orbit-task-8"] {
             host.vms.borrow_mut().insert(clone.into());
         }
-        let legacy = unbound_port(listen);
+        let legacy = own_port();
         std::fs::write(
             state.path().join("conn-ports").join("8"),
             format!("{legacy}\n"),
@@ -1886,7 +1884,7 @@ mod tests {
         // The port must stay unbound while the guest boots, so another socket may take it meanwhile: then the test
         // starts again on a new port.
         retry_taken_port(|| {
-            let port = unbound_port(listen);
+            let port = own_port();
             let at = SocketAddrV4::new(listen, port);
             let state = tempfile::tempdir().unwrap();
             let ports = Ports::new(state.path());
@@ -2200,7 +2198,7 @@ mod tests {
         )
         .unwrap();
         // A stale reservation for a nonexistent clone must never create or revive a guest/route.
-        let stale_port = unbound_port(listen);
+        let stale_port = own_port();
         ports
             .reserve(
                 99,

@@ -41,7 +41,7 @@ fn clone_boot_and_destroy_a_real_template() {
             .collect()
     };
 
-    let (routes, listen) = smoke_routes();
+    let (routes, listen) = smoke_routes(port);
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
@@ -120,7 +120,7 @@ fn conn_session_round_trips_through_a_real_clone() {
         .unwrap_or(48373);
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state folder");
-    let (routes, listen) = smoke_routes();
+    let (routes, listen) = smoke_routes(port);
     let links = super::Links::in_dir(&state.path().join("vm-link"));
     let params = json!({
         "instance_id": instance_id,
