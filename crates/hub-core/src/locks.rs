@@ -11,6 +11,8 @@
 //!   end releases it ([`crate::db::finish_operation`]); after a Hub restart, resume registers it again from the
 //!   stored input. Admission asks whether a holder of certain kinds holds a key ([`Locks::held_by`]).
 //!
+//! Beside the keys, the map orders the firewall paths to a node and the switches of that node to strict access: see [`paths`].
+//!
 //! A waiter waits on the map itself: every release wakes every waiter, which checks again ([`Locks::claim`],
 //! [`Locks::wait_free`]). It never sleeps on a timer.
 //!
@@ -27,6 +29,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::node_id::NodeId;
+
+pub mod paths;
 
 /// Ownership mode for a resource in the Hub's FIFO lock map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +131,17 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Holder {
-    Claim { id: u64, operation: Option<Uuid> },
-    Operation { id: Uuid, kind: String },
+    Claim {
+        id: u64,
+        /// The Operation that keeps it until it ends.
+        operation: Option<Uuid>,
+        /// The running Operation that took it.
+        by: Option<Uuid>,
+    },
+    Operation {
+        id: Uuid,
+        kind: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +166,7 @@ struct LockState {
     queues: HashMap<Key, Vec<QueueEntry>>,
     queued_ops: HashMap<Uuid, QueuedOp>,
     next_seq: u64,
+    paths: paths::Order,
 }
 
 struct Inner {
@@ -271,6 +285,14 @@ impl Locks {
 
     /// Holds every key in `keys`, or none: the first held key (in sorted order) is the error.
     pub fn try_claim(&self, keys: impl IntoIterator<Item = Key>) -> Result<Claim, Key> {
+        self.claim_by(crate::operations::running_operation(), keys)
+    }
+
+    fn claim_by(
+        &self,
+        by: Option<Uuid>,
+        keys: impl IntoIterator<Item = Key>,
+    ) -> Result<Claim, Key> {
         let mut keys: Vec<Key> = keys.into_iter().collect();
         keys.sort();
         keys.dedup();
@@ -290,6 +312,7 @@ impl Locks {
                 .push(Holder::Claim {
                     id,
                     operation: None,
+                    by,
                 });
         }
         Ok(Claim {
@@ -414,7 +437,7 @@ impl Locks {
             for key in &claim.keys {
                 if let Some(holders) = state.held.get_mut(key) {
                     for holder in holders.iter_mut() {
-                        if let Holder::Claim { id, operation } = holder
+                        if let Holder::Claim { id, operation, .. } = holder
                             && *id == claim.id
                         {
                             *operation = Some(op_id);
@@ -661,6 +684,7 @@ impl Locks {
                     }
                 }
             }
+            state.paths.release(id);
             promote_waiters(&mut state);
         }
         self.changed();

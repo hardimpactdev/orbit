@@ -295,13 +295,13 @@ pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, Act
 }
 
 /// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}` (or
-/// `{live, old, artifact, exposed_services}` when `role` is `worker`).
+/// `{live, old, artifact, exposed_services, old_exposed_services}` when `role` is `worker`).
 pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
     if p.role == ReleaseRole::Worker {
-        node.worker_readback()
+        flow::worker_readback(&mut node)
     } else {
         flow::readback(&mut node)
     }

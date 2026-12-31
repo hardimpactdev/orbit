@@ -14,6 +14,7 @@ use orbit_proto::firewall::{Applied, Digest, Snapshot};
 use uuid::Uuid;
 
 use super::{Result, opt_time, sql, time, ts};
+use crate::node_id::NodeId;
 
 /// Where a rule is in its lifecycle.
 pub mod status {
@@ -990,6 +991,86 @@ pub async fn change_running(node: &str) -> Result<bool> {
     .scalar::<i64>()
     .await?
     .is_some())
+}
+
+/// The step for each node whose switch to strict access an Operation waited for, by the node's identity.
+const AWAITED: &str = "firewall.awaited";
+
+/// Records, before `operation` waits for the switch of `node` to strict access, that it does. That stays: whatever becomes of the switch,
+/// or of this Hub, everything that the Operation still opens there has to pass the table the node has then.
+pub async fn await_switch(operation: Uuid, node: NodeId) -> Result<()> {
+    let step = format!("{AWAITED}.{node}");
+    super::put_operation_step(operation, &step, &serde_json::Value::Null, Utc::now()).await
+}
+
+/// The nodes that [`await_switch`] recorded for `operation`.
+pub async fn awaited_switches(operation: Uuid) -> Result<BTreeSet<NodeId>> {
+    let steps =
+        sql("SELECT step FROM operation_steps WHERE operation = ?1 AND step LIKE ?2 || '.%'")?
+            .bind(operation.to_string())
+            .bind(AWAITED)
+            .select()
+            .await?;
+    let ids = steps.iter().map(|r| {
+        let step: String = r.try_get(0)?;
+        let id = step.rsplit('.').next().and_then(|id| id.parse().ok());
+        id.ok_or_else(|| laravel::Error::msg("an awaited switch names no node"))
+    });
+    ids.collect()
+}
+
+/// Whether a switch of the access of `node` ended since `operation` began, or its Operation has yet to.
+pub async fn switched_since(operation: Uuid, node: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM operations s JOIN operations o ON o.id = ?1
+         WHERE s.kind = 'firewall.access' AND s.node = (SELECT id FROM nodes WHERE name = ?2)
+         AND (s.finished_at IS NULL OR s.finished_at >= o.created_at) LIMIT 1")?
+        .bind(operation.to_string())
+        .bind(node)
+        .scalar::<i64>()
+        .await?
+        .is_some(),
+    )
+}
+
+/// The nodes whose switch to strict access ended after `began`, or has yet to, whatever came of it.
+pub async fn switches_since(began: DateTime<Utc>) -> Result<BTreeSet<NodeId>> {
+    sql(
+        "SELECT DISTINCT n.id FROM operations o JOIN nodes n ON n.id = o.node
+         WHERE o.kind = 'firewall.access' AND json_extract(o.params, '$.access') = 'strict'
+         AND (o.finished_at IS NULL OR o.finished_at >= ?1)",
+    )?
+    .bind(ts(began))
+    .select()
+    .await?
+    .iter()
+    .map(|row| NodeId::read(row, 0))
+    .collect()
+}
+
+/// The step of an Operation that uses paths to these nodes in more than one order, and the one of its end.
+pub const ADMITTED: &str = "firewall.admitted";
+pub const ADMITTED_ENDED: &str = "firewall.admitted.ended";
+
+/// The nodes of each [`ADMITTED`] of `operation`, in any step scope, that did not end.
+pub async fn admitted_paths(operation: Uuid) -> Result<BTreeSet<NodeId>> {
+    let steps = sql(
+        "SELECT result FROM operation_steps a WHERE operation = ?1 AND (step = ?2 OR step LIKE '%.' || ?2)
+         AND NOT EXISTS (SELECT 1 FROM operation_steps e WHERE e.operation = a.operation AND e.step = a.step || '.ended')",
+    )?
+    .bind(operation.to_string())
+    .bind(ADMITTED)
+    .select()
+    .await?;
+    let mut nodes = BTreeSet::new();
+    for step in &steps {
+        let ids: Vec<String> = super::json(step, 0)?;
+        for id in ids {
+            let id = id.parse();
+            nodes.insert(id.map_err(|_| laravel::Error::msg("an admission names no node"))?);
+        }
+    }
+    Ok(nodes)
 }
 
 /// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.

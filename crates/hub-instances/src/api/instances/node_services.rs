@@ -281,27 +281,38 @@ async fn add(
             }
         }
         retained.push(selected.clone());
-        let Some(change) = access_change(&state, &i, &retained, Some(&selected)).await? else {
+        let change = access_change(&state, &i, &retained, Some(&selected)).await?;
+        // On its own node a container comes over the Instance bridge, which no switch of the firewall's access closes.
+        let mut sides = std::iter::once(&i.node).chain(&i.worker_node);
+        if !runs(&i) && sides.all(|side| *side == selected.node) {
             return Ok((targets::insert(&selected).await?, true, None));
-        };
+        }
         let mut input = json!({"instance_id": i.id, "process": process.id});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
         }
         let operation = operations::record(&i.node, ATTACH, input).await?;
-        Ok((selected, true, Some((operation, change))))
+        Ok((selected, true, Some((operation, change, runs(&i)))))
     })
     .await?;
-    let Some((operation, change)) = pending else {
+    let Some((operation, change, runs)) = pending else {
         return Ok(data(added(&selected, changed)));
     };
     let mut selected = selected;
     let done = operations::run_and_wait(&state, operation, |state| async move {
-        attach::run(state, change, json!({}), || async {
-            selected = targets::insert(&selected).await?;
-            Ok(())
-        })
-        .await?;
+        if runs {
+            attach::run(state, change, json!({}), || async {
+                selected = targets::insert(&selected).await?;
+                Ok(())
+            })
+            .await?;
+        } else {
+            // The first deploy gives it to the containers. The record alone opens the way there, so it waits for a switch like any order.
+            let _admission = attach::before_record(&state, &change).await?;
+            selected = targets::insert(&selected)
+                .await
+                .map_err(operations::db_err)?;
+        }
         Ok(added(&selected, true))
     })
     .await
@@ -317,21 +328,23 @@ async fn add(
     Ok(data(result))
 }
 
-/// The node's change to the services in `targets`, of which `added` is new. None while nothing of the Instance runs.
+/// Whether anything of the Instance runs, or may, that a change of its services has to reach.
+fn runs(i: &db::instances::Instance) -> bool {
+    i.container.is_some() || i.release_live.is_some()
+}
+
+/// The node's change to the services in `targets`, of which `added` is new.
 async fn access_change(
     state: &AppState,
     i: &db::instances::Instance,
     targets: &[Target],
     added: Option<&Target>,
-) -> ApiResult<Option<Change>> {
-    if i.container.is_none() && i.release_live.is_none() {
-        return Ok(None);
-    }
+) -> ApiResult<Change> {
     let access = attach::current_access_with_services(i, &state.domain_suffix, targets).await?;
     let restore_autostart = i.has_own_seed()
         && !targets.is_empty()
         && db::instances::never_sleep_override(i.id).await? != Some(false);
-    Ok(Some(Change {
+    Ok(Change {
         instance_id: i.id,
         node: i.node.clone(),
         production: i.is_production(),
@@ -343,7 +356,7 @@ async fn access_change(
         restore: Vec::new(),
         adds: added.map(attach::service_node).into_iter().collect(),
         attaches: None,
-    }))
+    })
 }
 
 async fn detach(
@@ -360,7 +373,10 @@ async fn detach(
                 ApiError::not_found("The Instance has no matching Node service target.")
             })?;
         let target = retained.remove(index);
-        let change = access_change(&state, &i, &retained, None).await?;
+        let change = match runs(&i) {
+            true => Some(access_change(&state, &i, &retained, None).await?),
+            false => None,
+        };
         let mut input = json!({"instance_id": i.id, "target": target.id});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);

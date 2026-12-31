@@ -1330,6 +1330,9 @@ pub async fn resume(
         } else if !resource_keys.is_empty() {
             state.locks.hold(op.id, &op.kind, &resource_keys);
         }
+        // The same for the paths it was in the middle of using: a switch to strict access still comes after it.
+        let admitted = db::firewall::admitted_paths(op.id).await?;
+        state.locks.restore_paths(op.id, admitted);
     }
     for (_, mut op) in running {
         // A default's manual deploy queued behind copies stays queued: the copies resumed above hold the seed again,

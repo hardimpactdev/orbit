@@ -48,6 +48,19 @@ impl Playbook for Ingress {
         })
     }
 
+    /// `role.add` already makes the target a way in, and it stays one through the switch of the visitors. That order brings its firewall,
+    /// so what it lets through is checked after it ([`Self::transfer`]).
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(async move {
+            let routes = moving(m, &m.from).await?;
+            let turn = paths::before_moving_routes(&m.state, &m.from, &m.to, &routes);
+            Ok(Some(turn.await?))
+        })
+    }
+
     /// `role.add` brings the target its firewall as an ingress node. A strict target that refuses it opens no web port.
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
@@ -61,15 +74,20 @@ impl Playbook for Ingress {
     fn transfer<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
             let routes = moving(m, &m.from).await?;
-            // The target is about to be the way in, also when its first Route comes later.
-            paths::open_moving_routes(&m.state, &m.from, &m.to, &routes).await?;
+            let staged = routes.as_slice();
+            let _held = paths::unlocked(&m.state, move || async move {
+                // A previously computed full projection must reach Caddy before we stage new sites.
+                let send = route_api::claim_send(&m.state, &m.to).await?;
+                // The target is about to be the way in, also when its first Route comes later.
+                let opened = paths::open_moving_routes(&m.state, &m.from, &m.to, staged);
+                Ok((send, opened.await?))
+            })
+            .await?;
             if routes.is_empty() {
                 return Ok(Value::Null);
             }
             let (sites, _) = sites(m, &m.from).await?;
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
-            // A previously computed full projection must reach Caddy before we stage new sites.
-            let _send = route_api::claim_send(&m.state, &m.to).await?;
             record_step(PUBLISHING, &json!({})).await?;
             send_step(
                 &m.state,

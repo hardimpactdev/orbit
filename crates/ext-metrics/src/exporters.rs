@@ -13,8 +13,8 @@ use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CadvisorConverge, CadvisorReads, DockerProcess,
     DockerRestart, DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host,
     HostInspection, HostLock, HostResult, NATIVE_CADVISOR_PORT, NODE_EXPORTER_JOB,
-    NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess, cadvisor_arguments,
-    reads_instances,
+    NODE_EXPORTER_PORT, NodeExposure, NodeFacts, OpenPorts, Refusal, StartProcess,
+    cadvisor_arguments, reads_instances,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -360,7 +360,8 @@ async fn reader(host: &dyn Host, db: &Connection) -> HostResult<Option<String>> 
 
 /// Held for a moment by whoever changes what Prometheus and the exporters know of each other: `metrics.enable` while it opens
 /// the exporters on record and puts the Process of Prometheus on record, and an exporter while it opens to the reader on record
-/// and gets on record itself. So the later of the two finds the earlier one. Nobody who holds it waits for another Metrics lock.
+/// and gets on record itself. So the later of the two finds the earlier one. Nobody who holds it waits for another Metrics lock, and
+/// nobody waits for it who has ports open ([`OpenPorts`]): whoever holds it can wait for a switch to strict access.
 pub(super) async fn publishing(host: &dyn Host) -> HostResult<HostLock> {
     host.lock(SLUG, PUBLISH).await
 }
@@ -374,7 +375,7 @@ async fn publish(host: &dyn Host, db: &Connection, placement: &Exporters) -> Hos
 /// [`publish`] for whoever holds the lock.
 async fn record(host: &dyn Host, db: &Connection, placement: &Exporters) -> HostResult<()> {
     let on = present(host, placement, Container::Coming).await?;
-    open(host, db, placement, &on).await?;
+    let _opened = open(host, db, placement, &on).await?;
     store::select_exporters(db, placement).await
 }
 
@@ -414,24 +415,26 @@ pub(super) async fn exposures(
     Ok(out)
 }
 
-/// Opens the ports of `on` and the Caddy metrics of `placement` before they are probed or scraped, recorded or not.
+/// Opens the ports of `on` and the Caddy metrics of `placement` before they are probed or scraped, recorded or not. The caller keeps the
+/// answer until whatever serves or reads them was ordered.
 async fn open(
     host: &dyn Host,
     db: &Connection,
     placement: &Exporters,
     on: &[Exporter],
-) -> HostResult<()> {
+) -> HostResult<OpenPorts> {
     let scraper = reader(host, db).await?;
     host.open_node_exposures(exposed(placement, on, scraper.as_deref()))
         .await
 }
 
-/// Opens every exporter to Prometheus on `scraper`, which reads them as soon as it runs. The Hub reads them already.
+/// Opens every exporter to Prometheus on `scraper`, which reads them as soon as it runs. The Hub reads them already. The caller keeps the
+/// answer until it runs.
 pub(super) async fn open_to_scraper(
     host: &dyn Host,
     db: &Connection,
     scraper: &str,
-) -> HostResult<()> {
+) -> HostResult<OpenPorts> {
     let mut exposures = Vec::new();
     for placement in store::exporters(db).await? {
         let facts = host.node(&placement.node).await?;
@@ -584,7 +587,7 @@ async fn select_external(
         }
     }
     let mut selected = placement(node, address, ExporterMode::External, port);
-    open(host, db, &selected, &[Exporter::Node]).await?;
+    let opened = open(host, db, &selected, &[Exporter::Node]).await?;
     let unavailable = || {
         Refusal::conflict(
             "metrics.exporter_not_running",
@@ -596,6 +599,8 @@ async fn select_external(
     if !matches!(probe(&client, endpoint).await, Runtime::Running) {
         return Err(unavailable());
     }
+    // Its record opens them again.
+    drop(opened);
     if let Some(old) = &existing {
         selected.deployment.clone_from(&old.deployment);
     }
@@ -767,7 +772,8 @@ async fn install_docker(
     finish_switch(host, db, existing.as_mut()).await?;
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
     selected.native_cadvisor = existing.as_ref().and_then(|old| old.native_cadvisor);
-    open(host, db, &selected, &Exporter::ALL).await?;
+    // Both have to open before anything changes. Each one opens again right before its container starts ([`ensure_process`]).
+    drop(open(host, db, &selected, &Exporter::ALL).await?);
     if let Some(old) = &existing {
         if old.address != address {
             store::reject_exporters(db, node).await?;
@@ -864,7 +870,8 @@ async fn converge_host(
         None
     };
     selected.caddy_metrics_port = caddy_metrics.map(|listener| listener.port);
-    open(host, db, &selected, &[Exporter::Node]).await?;
+    // Before anything changes. The order for the exporter checks it again.
+    drop(open(host, db, &selected, &[Exporter::Node]).await?);
     // The order moves the node's exporter unit to `port`. The exporter on record can be that very unit, also an external one, so
     // cAdvisor runs before the order takes a working one away.
     let takes_over = existing.as_ref().is_some_and(|old| {
@@ -938,8 +945,8 @@ async fn converge_host(
         } else {
             &[Exporter::Node]
         };
-        open(host, db, &selected, on).await?;
-        Some(publishing)
+        let opened = open(host, db, &selected, on).await?;
+        Some((publishing, opened))
     } else {
         None
     };
@@ -1049,7 +1056,7 @@ async fn ensure_native_cadvisor(
         earlier: before.and_then(|native| native.ports().find(|own| *own != port)),
     };
     selected.native_cadvisor = Some(ordered);
-    open(host, db, selected, &[]).await?;
+    let _opened = open(host, db, selected, &[]).await?;
     note_native_cadvisor(db, recorded, Some(ordered)).await?;
     let Some(order) = native_order(selected) else {
         return Ok(());
@@ -1104,7 +1111,7 @@ async fn ensure_cadvisor(
     selected: &Exporters,
     running: RunningProcess,
 ) -> HostResult<()> {
-    open(host, db, selected, &[Exporter::Cadvisor]).await?;
+    drop(open(host, db, selected, &[Exporter::Cadvisor]).await?);
     ensure_process(host, db, selected, Exporter::Cadvisor, running).await
 }
 
@@ -1114,11 +1121,14 @@ async fn configure_listener(
     selected: &mut Exporters,
     listener: Option<CaddyMetricsListener>,
 ) -> HostResult<()> {
-    if let Some(listener) = listener {
-        let mut wanted = selected.clone();
-        wanted.caddy_metrics_port = Some(listener.port);
-        open(host, db, &wanted, &[]).await?;
-    }
+    let _opened = match listener {
+        Some(listener) => {
+            let mut wanted = selected.clone();
+            wanted.caddy_metrics_port = Some(listener.port);
+            Some(open(host, db, &wanted, &[]).await?)
+        }
+        None => None,
+    };
     let configured = host
         .metrics_caddy_configure(&selected.node, listener)
         .await?;
@@ -1244,6 +1254,7 @@ async fn ensure_process(
     }
     if let Some(process) = process {
         if runs {
+            let _opened = open(host, db, placement, &[exporter]).await?;
             if let Some(operation) = host.process_reconcile_docker(process.id, desired).await? {
                 settled(host, operation).await?;
             }
@@ -1251,12 +1262,13 @@ async fn ensure_process(
         }
         settled(host, host.process_destroy(process.id).await?).await?;
     }
-    let started = {
+    let (started, opened) = {
         let _publishing = publishing(host).await?;
-        open(host, db, placement, &[exporter]).await?;
-        host.process_create(desired).await?
+        let opened = open(host, db, placement, &[exporter]).await?;
+        (host.process_create(desired).await?, opened)
     };
     settled(host, started).await?;
+    drop(opened);
     if !is_registered(host, placement, exporter).await? {
         return Err(Refusal::conflict(
             "metrics.exporter_not_running",

@@ -602,6 +602,12 @@ pub trait Resources: Send + Sync + 'static {
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
@@ -1559,6 +1565,14 @@ impl<S: Resources> Host for HubHost<S> {
         self.resources.process_reconcile_docker(id, process)
     }
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.process_reconcile_starts(id, process)
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         self.resources.process_destroy(id)
     }
@@ -1604,11 +1618,12 @@ impl<S: Resources> Host for HubHost<S> {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
+                .map(orbit_extension::OpenPorts::new)
                 .map_err(path_refusal)
         })
     }
@@ -1631,6 +1646,9 @@ impl<S: Resources> Host for HubHost<S> {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
         Box::pin(async move {
+            let _admission = crate::firewall::paths::before_extension_order(&self.state, node)
+                .await
+                .map_err(path_refusal)?;
             let result = self
                 .metrics_order(
                     node,

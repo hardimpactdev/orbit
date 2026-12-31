@@ -919,6 +919,7 @@ async fn update_node(
     // When clearing `lan_ip` alongside a new `wireguard_ip`, probing waits until `refresh_member` has had the VPN hub
     // accept the new WireGuard address. On probe failure, refuse with the probe error and keep the previous address untouched.
     // The active Router's own LAN change is probed after it is saved: the host has often left the old network.
+    let asked = chrono::Utc::now();
     let pre_probed = match (live, lan_ip) {
         (Some(id), Some(candidate))
             if !router_change && (candidate.is_some() || address.is_none()) =>
@@ -1225,8 +1226,8 @@ async fn update_node(
     // recorded, and repeating the same request retries the refresh. A WireGuard-only change that leaves the Router's
     // upstream as it was needs no Router refresh.
     let cluster_refresh = match (live, cluster_lock) {
-        (Some(id), Some(_lock)) if router_refresh && router_change => Some(
-            crate::operations::clusters::refresh_router_lan(state, id, &renamed)
+        (Some(id), Some(lock)) if router_refresh && router_change => Some(
+            lock.follow(|| crate::operations::clusters::refresh_router_lan(state, id, &renamed))
                 .await
                 .map_err(|error| {
                     ApiError::new(
@@ -1239,8 +1240,8 @@ async fn update_node(
                     )
                 })?,
         ),
-        (Some(id), Some(_lock)) if router_refresh => Some(
-            crate::operations::clusters::refresh_member(state, id, &renamed, pre_probed)
+        (Some(id), Some(lock)) if router_refresh => Some(
+            lock.follow(|| crate::operations::clusters::refresh_member(state, id, &renamed, (pre_probed, asked)))
                 .await
                 .map_err(|error| {
                     ApiError::new(
