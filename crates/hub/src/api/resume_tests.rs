@@ -684,6 +684,7 @@ fn counter_labels_stay_assigned_over_a_restart_and_later_ones_share_other() {
         count_task(&EndedTask {
             project_id: 1,
             result: TaskResult::Completed,
+            cycle_ms: None,
             tokens: vec![(model(name), tokens)],
             unattributed: TokenCounts::default(),
         })

@@ -1,25 +1,25 @@
-//! Task delivery insights: the Conn Tasks panel report of `GET /api/v1/task-insights`, and the per-Project
-//! [`TaskInsights`] summary that Metrics scrapes.
+//! Task delivery insights: the Conn Tasks panel report of `GET /api/v1/task-insights`, and the rolling per-Project summary
+//! ([`TaskInsights`]) that Metrics scrapes.
 //!
-//! The node that runs Metrics computes the report from its copy of the task facts ([`super::facts`]). The Hub admits the
-//! caller, says what the answer has to include, and passes it on as it is. It never computes the report itself: while the
-//! node has no answer, the request is refused ([`Unavailable`]). The summary is still read from the Hub's own records, as
-//! its scrape does not depend on that copy.
-
-use std::{collections::BTreeMap, ops::Range};
+//! The node that runs Metrics computes both from its copy of the task facts ([`super::facts`]). The Hub admits the caller, says
+//! what the answer has to include, and passes it on as it is. It never computes either itself: while the node has no answer,
+//! the request is refused ([`Unavailable`]).
+//!
+//! A report has every change up to the request. A scrape comes every minute and nobody repeats one, so it takes what the node
+//! had when it was last complete, which is a few seconds ago ([`facts::Follower::rolling`]). Its window ends now all the same.
 
 use axum::{
     Json,
     extract::{Query, rejection::QueryRejection},
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use laravel::{container::Inject, db::Connection};
+use laravel::container::Inject;
 use orbit_extension::{
     Host, HostResult, Refusal,
     task_insights::{
-        self, MetricsNode, Period, ProjectTaskInsights, Reply, Report, TaskCycleTime, TaskInsights,
-        TaskThroughput, Unavailable,
+        self, MetricsNode, Period, ProjectTaskInsights, Reply, Report, RollingReply, TaskInsights,
+        Unavailable,
     },
 };
 use orbit_proto::conn::Usage;
@@ -115,20 +115,34 @@ fn read_failed(error: &laravel::Error) -> Refusal {
     Refusal::new(500, "internal", "Could not read task insights.")
 }
 
-pub(super) struct Summarizer;
+/// Asks the Metrics node for the rolling summary.
+pub(super) struct Rolling;
 
-impl TaskInsights for Summarizer {
-    fn summary<'a>(
+impl TaskInsights for Rolling {
+    fn rolling<'a>(
         &'a self,
         host: &'a dyn Host,
-        project_id: Option<i64>,
-        window: Range<DateTime<Utc>>,
+        now: DateTime<Utc>,
     ) -> BoxFuture<'a, HostResult<Vec<ProjectTaskInsights>>> {
         Box::pin(async move {
             require_enabled(host).await?;
-            summarize(&host.database()?, project_id, window)
+            let node = node(host)
+                .await?
+                .ok_or_else(|| Unavailable::Metrics.refusal())?;
+            let follower = laravel::resolve::<facts::Follower>()
                 .await
-                .map_err(|error| read_failed(&error))
+                .map_err(crate::database_error)?;
+            let query = follower
+                .rolling(&node, now)
+                .ok_or_else(|| Unavailable::CatchingUp.refusal())?;
+            match host.metrics_task_rolling(&node, &query).await? {
+                RollingReply::Summary(summary) if summary.until == now => Ok(summary.projects),
+                RollingReply::Summary(_) => Err(Unavailable::Node.refusal()),
+                RollingReply::Behind(_) => {
+                    follower.ask_again();
+                    Err(Unavailable::CatchingUp.refusal())
+                }
+            }
         })
     }
 }
@@ -152,144 +166,6 @@ pub(crate) fn reported_tokens(usage: &Usage) -> Option<u64> {
             + totals.other_input_tokens
             + totals.other_output_tokens
     })
-}
-
-/// The last wait in `todo` of one top-level task that started, in milliseconds. Its two parts add up to the whole.
-#[derive(Debug, PartialEq, Eq)]
-struct Wait {
-    project_id: i64,
-    unblocked: i64,
-    blocked: i64,
-}
-
-/// The queue wait of each top-level task that started in the half-open window. A wait that nothing tracked, that was
-/// not counted up to this start, or whose times are missing or reversed is left out.
-async fn waits(
-    db: &Connection,
-    project_id: Option<i64>,
-    window: Range<DateTime<Utc>>,
-) -> laravel::Result<Vec<Wait>> {
-    db.query(
-        "WITH starts AS (
-            SELECT id, project_id, blocked_wait_ms AS blocked,
-                   CAST(round(unixepoch(todo_since, 'subsec') * 1000) AS INTEGER) AS since,
-                   CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER) AS counted,
-                   CAST(round(unixepoch(started_at, 'subsec') * 1000) AS INTEGER) AS started
-            FROM tasks
-            WHERE parent_id IS NULL AND (?1 IS NULL OR project_id = ?1)
-         )
-         SELECT project_id, started - since - blocked, blocked
-         FROM starts
-         WHERE started >= ?2 AND started < ?3 AND counted = started
-           AND blocked BETWEEN 0 AND started - since
-         ORDER BY id",
-    )
-    .bind(project_id)
-    .bind(window.start.timestamp_millis())
-    .bind(window.end.timestamp_millis())
-    .select()
-    .await?
-    .iter()
-    .map(|row| {
-        Ok(Wait {
-            project_id: row.try_get(0)?,
-            unblocked: row.try_get(1)?,
-            blocked: row.try_get(2)?,
-        })
-    })
-    .collect()
-}
-
-#[derive(Default)]
-struct ProjectTotals {
-    throughput: TaskThroughput,
-    cycle_seconds: Vec<f64>,
-    unblocked_seconds: Vec<f64>,
-    blocked_seconds: Vec<f64>,
-    review_rounds: u64,
-    failure_causes: BTreeMap<String, u64>,
-}
-
-async fn summarize(
-    db: &Connection,
-    project_id: Option<i64>,
-    window: Range<DateTime<Utc>>,
-) -> laravel::Result<Vec<ProjectTaskInsights>> {
-    // Keep the task outcomes, receipt counts and attention flags in one SQLite read snapshot. A merge counts at its
-    // `merged_at`, as the report's rows do.
-    let rows = db
-        .query(
-            "WITH outcomes AS (
-                SELECT id, project_id, status,
-                       unixepoch(started_at, 'subsec') AS started,
-                       unixepoch(ended_at, 'subsec') AS ended,
-                       unixepoch(merged_at, 'subsec') AS merged
-                FROM tasks
-                WHERE parent_id IS NULL AND (?1 IS NULL OR project_id = ?1)
-             ), in_window AS (
-                SELECT id, project_id, started,
-                       CASE WHEN status = 'completed' AND ended >= ?2 / 1000.0 AND ended < ?3 / 1000.0
-                            THEN ended END AS completed,
-                       CASE WHEN status = 'failed' AND ended >= ?2 / 1000.0 AND ended < ?3 / 1000.0
-                            THEN ended END AS failed,
-                       CASE WHEN merged >= ?2 / 1000.0 AND merged < ?3 / 1000.0 THEN merged END AS merged
-                FROM outcomes
-             )
-             SELECT project_id, completed IS NOT NULL, failed IS NOT NULL, merged IS NOT NULL,
-                    round(coalesce(merged, completed) - started, 3) AS cycle_seconds,
-                    NULL,
-                    (SELECT count(*) FROM task_handoffs h
-                     WHERE h.task_id = in_window.id AND h.kind = 'review'
-                       AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
-                       AND unixepoch(h.created_at, 'subsec') < ?3 / 1000.0)
-             FROM in_window
-             WHERE completed IS NOT NULL OR failed IS NOT NULL OR merged IS NOT NULL
-             UNION ALL
-             SELECT t.project_id, 0, 0, 0, NULL, e.reason, 0
-             FROM task_attention_events e JOIN tasks t ON t.id = e.task_id
-             WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
-               AND unixepoch(e.flagged_at, 'subsec') >= ?2 / 1000.0
-               AND unixepoch(e.flagged_at, 'subsec') < ?3 / 1000.0",
-        )
-        .bind(project_id)
-        .bind(window.start.timestamp_millis())
-        .bind(window.end.timestamp_millis())
-        .select()
-        .await?;
-    let mut projects: BTreeMap<i64, ProjectTotals> = BTreeMap::new();
-    for row in rows {
-        let project = projects.entry(row.try_get(0)?).or_default();
-        project.throughput.completed += row.try_get::<u64>(1)?;
-        project.throughput.merged += row.try_get::<u64>(3)?;
-        project.throughput.failed += row.try_get::<u64>(2)?;
-        if let Some(reason) = row.try_get::<Option<String>>(5)? {
-            *project.failure_causes.entry(reason).or_default() += 1;
-        }
-        if let Some(seconds) = row.try_get::<Option<f64>>(4)?
-            && seconds >= 0.0
-        {
-            project.cycle_seconds.push(seconds);
-        }
-        project.review_rounds += row.try_get::<u64>(6)?;
-    }
-    let seconds = |millis| TimeDelta::milliseconds(millis).as_seconds_f64();
-    for wait in waits(db, project_id, window).await? {
-        let project = projects.entry(wait.project_id).or_default();
-        project.unblocked_seconds.push(seconds(wait.unblocked));
-        project.blocked_seconds.push(seconds(wait.blocked));
-    }
-    Ok(projects
-        .into_iter()
-        .map(|(project_id, project)| ProjectTaskInsights {
-            project_id,
-            throughput: project.throughput,
-            cycle_time_seconds: TaskCycleTime::of(project.cycle_seconds),
-            unblocked_queue_wait_seconds: TaskCycleTime::of(project.unblocked_seconds),
-            blocked_by_wait_seconds: TaskCycleTime::of(project.blocked_seconds),
-            review_rounds: project.review_rounds,
-            failure_causes: project.failure_causes,
-        })
-        .collect())
 }
 
 #[cfg(test)]

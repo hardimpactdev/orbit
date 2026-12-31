@@ -1,6 +1,5 @@
-//! The typed task delivery summary exposed by Tasks to other extensions, and the report that the Metrics node computes.
-
-use std::ops::Range;
+//! The rolling task delivery summary that Tasks gives Metrics to scrape, and the report beside it. The Metrics node computes
+//! both.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -9,19 +8,19 @@ use serde_json::json;
 
 use crate::{Host, HostResult, Refusal};
 
-/// Reads task delivery summaries from the Hub's recorded task history.
+/// Gets the rolling task delivery summaries from the Metrics node.
 pub trait TaskInsights: Send + Sync + 'static {
     /// Returns Projects with completion, failure, merge, or `needs_attention` activity, or a task start with a tracked
-    /// queue wait, in the half-open UTC window.
+    /// queue wait, in the [`ROLLING`] up to `now`, which they do not include. It reads no task on the Hub.
     ///
     /// # Errors
     ///
-    /// Returns a refusal if Tasks is disabled or its task history cannot be read.
-    fn summary<'a>(
+    /// Returns a refusal if Tasks is disabled, and [`Unavailable`] if the node has no answer or an expired one. An answer is
+    /// never partial.
+    fn rolling<'a>(
         &'a self,
         host: &'a dyn Host,
-        project_id: Option<i64>,
-        window: Range<DateTime<Utc>>,
+        now: DateTime<Utc>,
     ) -> BoxFuture<'a, HostResult<Vec<ProjectTaskInsights>>>;
 }
 
@@ -36,11 +35,11 @@ pub trait MetricsNode: Send + Sync + 'static {
     fn find<'a>(&'a self, host: &'a dyn Host) -> BoxFuture<'a, HostResult<Option<String>>>;
 }
 
-/// Why there is no Tasks report now.
+/// Why there is no Tasks report or rolling summary now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "each one has its own words")]
 pub enum Unavailable {
-    /// Metrics is off or on no node, and only its node computes the report.
+    /// Metrics is off or on no node, and only its node computes them.
     Metrics,
     /// The node did not answer, or not as this Hub asked.
     Node,
@@ -55,7 +54,7 @@ impl Unavailable {
         let (reason, message) = match self {
             Self::Metrics => (
                 "metrics_missing",
-                "The Metrics node computes this report. Enable Metrics to use it.",
+                "The Metrics node computes task insights. Enable Metrics to use them.",
             ),
             Self::Node => (
                 "node_unavailable",

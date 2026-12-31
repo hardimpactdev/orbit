@@ -10,20 +10,20 @@
 //! it takes as much as the report needs and not as much as there is. After the seed the tasks that changed are sent ([`CHANGED`]),
 //! also one that went. One that cannot matter is not read then either, and nothing is said about it unless a copy can have it.
 //!
-//! [`tick`] does all of that, in the background only. A request for the report reads no facts and sends none.
+//! [`tick`] does all of that, in the background only. A request for the report and a scrape read no facts and send none.
 
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use laravel::db::Connection;
 use orbit_extension::{
-    Host, HostResult,
+    Host, HostResult, SCRAPE_SECONDS,
     task_insights::{
-        Agent, Change, Changes, Cursor, FORMAT, Facts, FactsCall, PAGE, Start, Unavailable, Usage,
-        horizon,
+        Agent, Change, Changes, Cursor, FORMAT, Facts, FactsCall, PAGE, RollingQuery, Start,
+        Unavailable, Usage, horizon,
     },
 };
 use uuid::Uuid;
@@ -44,9 +44,24 @@ pub(crate) struct Follower {
 struct Known {
     /// The node and how far it said it was.
     node: Option<(String, Cursor)>,
+    /// The last time that the node had everything.
+    complete: Option<Complete>,
     /// Whether the last attempt failed, which the log says once.
     failing: bool,
 }
+
+/// A node had every change up to `revision` at `at`.
+#[derive(Debug, Clone)]
+struct Complete {
+    node: String,
+    epoch: Uuid,
+    revision: u64,
+    at: DateTime<Utc>,
+}
+
+/// How old [`Complete`] may be for a scrape: one interval between two. [`tick`] renews it every [`PERIOD`], so it only gets old
+/// when the node cannot follow.
+const EXPIRES: TimeDelta = TimeDelta::seconds(SCRAPE_SECONDS);
 
 impl Follower {
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -56,6 +71,18 @@ impl Follower {
     /// The node is not where it was, so the next [`tick`] asks it.
     pub(super) fn ask_again(&self) {
         self.known().node = None;
+    }
+
+    /// The rolling summary to ask `node` for at `now`. It has to include what the node had when it was last complete, which takes
+    /// no read of the records. `None` when that is not known or too long ago.
+    pub(super) fn rolling(&self, node: &str, now: DateTime<Utc>) -> Option<RollingQuery> {
+        let known = self.known();
+        let complete = known.complete.as_ref()?;
+        (complete.node == node && now - complete.at < EXPIRES).then_some(RollingQuery {
+            until: now,
+            epoch: complete.epoch,
+            revision: complete.revision,
+        })
     }
 }
 
@@ -119,8 +146,9 @@ pub(crate) async fn tick() -> HostResult<()> {
     let follower = laravel::resolve::<Follower>()
         .await
         .map_err(crate::database_error)?;
+    let at = Utc::now();
     let Some(node) = insights::node(&*host).await? else {
-        follower.ask_again();
+        *follower.known() = Known::default();
         return Ok(());
     };
     let known = follower.known().node.take();
@@ -133,6 +161,16 @@ pub(crate) async fn tick() -> HostResult<()> {
             tracing::warn!("the Metrics node does not take the task facts; Orbit goes on trying");
         }
         state.failing = failed;
+        if let Ok(cursor) = &result
+            && let Some(epoch) = cursor.epoch
+        {
+            state.complete = Some(Complete {
+                node: node.clone(),
+                epoch,
+                revision: cursor.revision,
+                at,
+            });
+        }
         state.node = result.as_ref().ok().map(|cursor| (node, *cursor));
     }
     match result {

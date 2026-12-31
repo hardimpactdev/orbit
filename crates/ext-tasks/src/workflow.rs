@@ -3085,7 +3085,7 @@ fn dispatch_inner<'a>(
                                     replayed_finish = Some(obs.instance_id);
                                 }
                                 park_attention = !matches!(turn.transition, Transition::Ended);
-                                advance(task, &obs, turn).await?;
+                                advance(host, task, &obs, turn).await?;
                                 last_event_id = Some(obs.event_id);
                                 advanced = true;
                             }
@@ -3371,7 +3371,7 @@ async fn observe_with(
         let park_attention = !matches!(turn.transition, Transition::Ended);
         let reviewed = matches!(turn.transition, Transition::Review(..));
         Box::pin(tasks::transaction(async {
-            advance(task, observation, turn).await?;
+            advance(&*host, task, observation, turn).await?;
             changed(task).await
         }))
         .await?;
@@ -3515,7 +3515,12 @@ async fn prepare(
     )
 }
 
-async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> HostResult<()> {
+async fn advance(
+    host: &dyn Host,
+    task: i64,
+    observation: &Observation,
+    turn: ObservedTurn,
+) -> HostResult<()> {
     let ObservedTurn {
         mut workflow,
         read,
@@ -3774,11 +3779,11 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let run_id = &run_id;
             let handoff =
                 store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
-            if !unrelated.is_empty() {
-                let project = tasks::find(task).await?.project_id;
-                if context::selectors(project).await?.orbit {
-                    crate::defects::record(task, handoff, &unrelated, observed_now).await?;
-                }
+            let project = tasks::find(task).await?.project_id;
+            // Each run has one handoff at most, so the same receipt never counts twice.
+            host.count_task_review(project, receipt.verdict()).await?;
+            if !unrelated.is_empty() && context::selectors(project).await?.orbit {
+                crate::defects::record(task, handoff, &unrelated, observed_now).await?;
             }
             finish_turn(task, active.id).await?;
             // The verdict ends the round its guidance steered.

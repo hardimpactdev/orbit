@@ -43,7 +43,7 @@ sequenceDiagram
           %%> That holds for a first page too: it only takes the place of the copy that it names
         else The page starts after the copy's revision
           A->>A: Record the gap
-          Note over A: No report until the missing pages came
+          Note over A: No report and no rolling summary until the missing pages came
         else The page follows
           A->>A: Append the page to the file, then count it
           %%> - a task that no window can reach any more goes
@@ -52,6 +52,10 @@ sequenceDiagram
         A-->>H: How far the copy is now
       end
     end
+  end
+  opt The node has every change
+    H->>H: Remember its revision and the time
+    %%> A scrape asks for that revision, and refuses once it is a minute old. See `metrics/task-insights`
   end
   opt The node does not answer, or takes no page
     Note over H: Go on from the node's revision next time

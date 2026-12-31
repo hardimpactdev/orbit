@@ -176,7 +176,7 @@ export async function taskSettings(w: World, steps: Steps, project: string) {
   );
   await reconcile([]);
   expect(ok("GET", "/ci/runners").data).toEqual([]);
-  // The node that runs Metrics computes the report. Without one there is no answer, and no empty one either.
+  // The node that runs Metrics computes the report and what Prometheus scrapes. Without one there is no answer, and no empty one either.
   const report = () => {
     const { status, text } = request(w, "/task-insights?period=1h");
     const { data, error } = JSON.parse(text);
@@ -184,8 +184,11 @@ export async function taskSettings(w: World, steps: Steps, project: string) {
   };
   expect(report()).toEqual({ status: 503, data: undefined, code: "task_insights.unavailable", reason: "metrics_missing" });
   ok("POST", "/extensions/metrics/enable");
+  const scrape = () => request(w, "/metrics/task-insights");
+  expect(scrape().status).toBe(503);
   await run("POST", "/metrics", { node: "dev" }, { kind: "metrics.enable", seconds: 240 });
   await until("the Metrics node's copy of the task facts", 90, () => report().status === 200);
+  expect(scrape().status).toBe(200);
   for (const [period, hours] of [["1h", 12], ["3h", 12], ["6h", 24], ["12h", 24]] as const)
     expect(ok("GET", "/task-insights?period=" + period).data).toMatchObject({ period, daily: [], hourly: { length: hours } });
   const month = ok("GET", "/task-insights?period=30d").data;

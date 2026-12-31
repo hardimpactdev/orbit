@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% command: metrics:task-insights
+  %% kind: metrics.task_insights
+  autonumber
+  participant P as Prometheus
+  participant H as Hub · metrics:task-insights
+  participant A as Metrics node<br/>orbit-agent
+  P->>H: GET /api/v1/metrics/task-insights over WireGuard
+  %%> It is the only target with these series: discovery lists it once
+  alt Metrics is disabled
+    H-->>P: 409 extension.disabled
+  else The peer has no Hub access and does not run Metrics
+    H-->>P: 403 metrics.scraper_required
+  else Tasks is disabled
+    H-->>P: 200 with an empty body
+  else Metrics is on no node, or its node is gone
+    H-->>P: 503 task_insights.unavailable · metrics_missing
+  else The node last had every change a minute ago or longer
+    H-->>P: 503 task_insights.unavailable · catching_up
+    %%> The Hub looks every 2 seconds and sends what changed, so this is long only while the node cannot follow. See `metrics/task-facts`
+  else Admitted
+    H->>A: metrics.task_rolling · now · the revision that the node had when it was last complete
+    %%> The Hub reads no task and no history for a scrape, computes nothing and keeps no answer
+    alt No answer in 10 seconds, the agent is offline or too old, or its answer is for another moment
+      H-->>P: 503 task_insights.unavailable · node_unavailable
+    else The copy is gone, of another epoch or has a gap
+      H-->>P: 503 task_insights.unavailable · catching_up
+    else The copy has that revision
+      Note over A: Select exactly the 30 days before now, start inclusive and end exclusive
+      Note over A: Count completions and failures at the end, merges at the merge, and flags when they were raised
+      Note over A: Cycle time runs from the start to the merge in the window, or else to the completion in it<br/>p50, p90 and p95 are nearest ranks of every sample, and there is none without a sample
+      A-->>H: One summary for each Project with something in the window
+      H-->>P: 200 · gauges by Project
+    end
+  end
+  Note over P: A refused scrape stores no sample, so there is a gap and never a false zero

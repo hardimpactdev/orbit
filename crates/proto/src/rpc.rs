@@ -912,6 +912,12 @@ impl Call for crate::task_insights::Query {
     type Reply = crate::task_insights::Reply;
 }
 
+/// Computes the rolling summary that Metrics scrapes from that copy. It changes nothing.
+impl Call for crate::task_insights::RollingQuery {
+    const KIND: &'static str = kind::METRICS_TASK_ROLLING;
+    type Reply = crate::task_insights::RollingReply;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -932,6 +938,7 @@ pub mod kind {
     pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
     pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
     pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
+    pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
@@ -961,6 +968,7 @@ pub mod kind {
         METRICS_DASHBOARD,
         METRICS_TASK_FACTS,
         METRICS_TASK_REPORT,
+        METRICS_TASK_ROLLING,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
@@ -1072,6 +1080,13 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::task_insights::Query,
     ) -> Result<crate::task_insights::Reply, String> {
         Err("rpc.unknown: no metrics.task_report handler".into())
+    }
+
+    fn metrics_task_rolling(
+        &self,
+        _: crate::task_insights::RollingQuery,
+    ) -> Result<crate::task_insights::RollingReply, String> {
+        Err("rpc.unknown: no metrics.task_rolling handler".into())
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -1280,6 +1295,9 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         }
         kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
         kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
+        kind::METRICS_TASK_ROLLING => {
+            run!(crate::task_insights::RollingQuery, metrics_task_rolling)
+        }
 
         OrderOutcome::KIND => {
             let call = decode!(OrderOutcome);

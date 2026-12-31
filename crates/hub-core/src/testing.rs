@@ -533,7 +533,7 @@ pub async fn counted_operations(kind: &str, node: &str) -> ([u64; 3], u64) {
     let observed = all
         .durations
         .iter()
-        .find(|one| one.kind == kind)
+        .find(|one| one.labels[0] == kind)
         .map_or(0, |one| *one.cumulative.last().expect("a last bucket"));
     (["succeeded", "failed", "cancelled"].map(of), observed)
 }

@@ -16,6 +16,9 @@
 //!
 //! A question ([`Query`]) names the revision the answer has to include, so a node that is behind says so instead
 //! ([`Reply::Behind`]).
+//!
+//! Metrics scrapes the same facts over the last [`ROLLING`] to the moment it asks ([`RollingQuery`]). No bucket rounds that
+//! window, so its counts and percentiles are exact.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +38,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most tasks in one page. With what one task holds, a page stays well below the megabyte of one message.
 pub const PAGE: usize = 200;
+
+/// How far back a rolling summary reaches ([`RollingQuery`]).
+pub const ROLLING: TimeDelta = TimeDelta::days(30);
 
 /// The trend covers this many whole UTC weeks, Monday to Monday, whatever the period.
 pub const WEEKS: i32 = 12;
@@ -330,6 +336,42 @@ pub enum Reply {
     Behind(Cursor),
 }
 
+/// What the Hub asks for a scrape: the summary of every Project over the last [`ROLLING`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollingQuery {
+    /// Where the window ends. It does not include this moment.
+    pub until: DateTime<Utc>,
+    pub epoch: Uuid,
+    /// The change that the answer has to include, with all before it.
+    pub revision: u64,
+}
+
+impl RollingQuery {
+    /// The half-open window.
+    #[must_use]
+    pub fn window(&self) -> Range<DateTime<Utc>> {
+        self.until - ROLLING..self.until
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollingReply {
+    Summary(Rolling),
+    /// The node has not come as far as the question asks, or has a gap.
+    Behind(Cursor),
+}
+
+/// The answer to a [`RollingQuery`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rolling {
+    /// [`RollingQuery::until`] of the question that it answers.
+    pub until: DateTime<Utc>,
+    /// Each Project with something in the window.
+    pub projects: Vec<ProjectTaskInsights>,
+}
+
 /// One period's numbers, the period before it, and their trends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -345,7 +387,7 @@ pub struct Report {
     /// Each intraday bucket ([`Period::span`]) of a period of hours, oldest first; empty for `7d` and `30d`.
     pub hourly: Vec<Hour>,
     pub breakdowns: Breakdowns,
-    /// The per-Project summary of the same window, as Metrics scrapes it for its own.
+    /// The per-Project summary of the same window. Metrics scrapes one of a window of its own ([`Rolling`]).
     pub projects: Vec<ProjectTaskInsights>,
     /// The tasks that have not ended, now.
     pub open: OpenSummary,

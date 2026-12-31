@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
     ExporterConverged, Refusal,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -1329,6 +1329,13 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::task_insights::Query,
     ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
+    /// Asks that node for the rolling summary that Metrics scrapes, which it computes from the same copy. It changes nothing
+    /// there. Refuses as [`Self::metrics_task_facts`] does.
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::RollingReply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
@@ -1532,6 +1539,29 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>>;
+    /// Counts the merge of a top-level task of `project` in the same counters, with the milliseconds from its start to the
+    /// merge when both are known in that order. Joins the caller's transaction: call it in the one that records the merge
+    /// first, and never for a repeated one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a review of a task of `project` that gave `verdict`. Joins the caller's transaction: call it in the one that
+    /// records the review, which a repeated receipt cannot commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Records the token counters of `models` at zero, so that a scrape can see them before a task that used them ends.
     /// Joins the caller's transaction. One that has counters keeps them.
     ///

@@ -6,7 +6,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
 use laravel::Application;
 use orbit_agent::task_insights::Store;
-use orbit_extension::task_insights::{Cursor, FactsCall, Query, Reply, Report};
+use orbit_extension::task_insights::{Cursor, FactsCall, Query, Reply, Report, RollingQuery};
 use orbit_proto::{ActionError, rpc::kind};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -96,6 +96,9 @@ impl MetricsNode {
             Some(match asked {
                 kind::METRICS_TASK_FACTS => answer(params, |call: FactsCall| store.sync(call)),
                 kind::METRICS_TASK_REPORT => answer(params, |query: Query| store.answer(&query)),
+                kind::METRICS_TASK_ROLLING => {
+                    answer(params, |query: RollingQuery| store.rolling(&query))
+                }
                 _ => return None,
             })
         });

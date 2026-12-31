@@ -17,9 +17,11 @@ use std::{
 use chrono::{DateTime, Utc};
 use orbit_atomic_file::publish_file;
 use orbit_proto::task_insights::{
-    Change, Changes, Cursor, FORMAT, Facts, FactsCall, Query, Reply, Start, horizon,
+    Change, Changes, Cursor, FORMAT, Facts, FactsCall, Query, Reply, Rolling, RollingQuery,
+    RollingReply, Start, horizon,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::report;
 
@@ -51,6 +53,12 @@ struct Copy {
 }
 
 impl Copy {
+    /// Whether it has every change of `epoch` up to `revision`.
+    fn includes(&self, epoch: Uuid, revision: u64) -> bool {
+        let cursor = self.cursor;
+        cursor.epoch == Some(epoch) && !cursor.gap && cursor.revision >= revision
+    }
+
     fn apply(&mut self, line: Line) {
         match line {
             Line::Gap(heard) => self.heard = self.heard.max(heard),
@@ -175,12 +183,27 @@ impl Store {
     /// `metrics.task_facts_failed` when the file cannot be read.
     pub fn answer(&self, query: &Query) -> Result<Reply, String> {
         self.with(|copy| {
-            let cursor = copy.cursor;
-            let whole = cursor.epoch == Some(query.epoch) && !cursor.gap;
-            Ok(if whole && cursor.revision >= query.revision {
+            Ok(if copy.includes(query.epoch, query.revision) {
                 Reply::Report(Box::new(report::report(&copy.tasks, query)))
             } else {
-                Reply::Behind(cursor)
+                Reply::Behind(copy.cursor)
+            })
+        })
+    }
+
+    /// The rolling summary that `query` asks for, or how far the copy is when it does not include all that it has to.
+    ///
+    /// # Errors
+    /// `metrics.task_facts_failed` when the file cannot be read.
+    pub fn rolling(&self, query: &RollingQuery) -> Result<RollingReply, String> {
+        self.with(|copy| {
+            Ok(if copy.includes(query.epoch, query.revision) {
+                RollingReply::Summary(Rolling {
+                    until: query.until,
+                    projects: report::rolling(&copy.tasks, query),
+                })
+            } else {
+                RollingReply::Behind(copy.cursor)
             })
         })
     }

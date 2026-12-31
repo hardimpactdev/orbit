@@ -63,7 +63,8 @@ test(
         expect(discovery()).toEqual([]);
         expect(request(w, "/metrics/grafana/authorize").status).toBe(204);
         const insights = request(w, "/metrics/task-insights");
-        expect([insights.status, insights.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
+        // Tasks is off here, so there is nothing to ask the Metrics node.
+        expect([insights.status, insights.headers["content-type"], insights.text]).toEqual([200, expect.stringContaining("text/plain"), ""]);
         // The counters count since the Hub started, also while Metrics was off.
         const counters = request(w, "/metrics/counters");
         expect([counters.status, counters.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
@@ -182,7 +183,8 @@ test(
         const asks = (as: Guest, headers: string[] = []) => request(w, "/metrics/grafana/authorize", "GET", undefined, { as, headers }).status;
         expect([asks("gateway"), asks("denied"), asks("gateway", ["X-Orbit-Forwarded-Peer: " + otherIp])]).toEqual([204, 403, 403]);
         refuse([[403, "metrics.scraper_required", "GET", "/metrics/discovery"]]);
-        expect(["denied" as Guest, node].map((as) => request(w, "/metrics/counters", "GET", undefined, { as }).status)).toEqual([403, 200]);
+        for (const path of ["/metrics/counters", "/metrics/task-insights"])
+          expect(["denied" as Guest, node].map((as) => request(w, path, "GET", undefined, { as }).status)).toEqual([403, 200]);
       });
 
       const watched = `frankenphp ${node} ${ip}:19101 /frankenphp/${instance.id}`;
@@ -210,6 +212,8 @@ test(
         const live = ["prometheus", "grafana", "task-insights", "event-counters", "node_exporter", "cadvisor", "caddy", "frankenphp"];
         await until("every target of this Node to be scraped", 100, () => live.every((job) => up().some((t) => t.job === job && (t.node === node || t.node === "") && t.health === "up")), true);
         facts.push({ targets: up() });
+        // The Metrics node computes the rolling task metrics, and still only one target has them.
+        expect(up().filter((t) => t.job === "task-insights")).toHaveLength(1);
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
         // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
         const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);
