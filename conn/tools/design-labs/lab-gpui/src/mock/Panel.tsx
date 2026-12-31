@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -465,6 +466,7 @@ export function TaskBoard({
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
   const instance = useInstanceState();
   const boardRef = useRef<HTMLDivElement>(null);
+  const board = useId();
   function update(next: BoardPreferences) {
     setPreferences(next);
     try {
@@ -612,7 +614,7 @@ export function TaskBoard({
                           <button
                             type="button"
                             className="board-card-open"
-                            aria-describedby={`board-card-meta-${t.id}`}
+                            aria-describedby={`${board}-${t.id}`}
                           >
                             <small>
                               <span className="mark-wrap">
@@ -646,7 +648,7 @@ export function TaskBoard({
                             </small>
                             <span className="board-card-title">{t.title}</span>
                           </button>
-                          <CardMeta task={t} id={`board-card-meta-${t.id}`} onPr={onPr} />
+                          <CardMeta task={t} id={`${board}-${t.id}`} onPr={onPr} />
                         </div>
                       );
                     })}

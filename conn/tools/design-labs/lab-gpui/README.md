@@ -16,7 +16,7 @@ These designs are approved for the Mac app:
 
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
-- **[Panel groups](#panel-groups):** a window of its own that holds panels as tabs, without a thread.
+- **[Panel groups](#panel-groups):** besides the one that every thread has, more of them in windows of their own, without a thread.
 
 Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests.
 
@@ -536,19 +536,20 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 ## Panel groups
 
-[Three panels in a window](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), and [a window with one](http://127.0.0.1:5800/?panel-group=browser). The links open in the dark; add `&theme=light` for the light one. What only the mock does is under [What the mock fakes](#what-the-mock-fakes); all else is the design.
+A panel group in a window of its own: [with three panels](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser), and [with one](http://127.0.0.1:5800/?panel-group=browser). The links open in the dark; add `&theme=light` for the light one. What only the mock does is under [What the mock fakes](#what-the-mock-fakes); all else is the design.
 
 ### The model
 
-- **A panel lives in one of two places:** in a tab of a thread, or in a panel group. A panel group has a window of its own, made to stand on another display, and shows its panels as tabs, one at a time. Every group has one window, every window one group, and there can be more than one.
-- **It belongs to no thread.** It has no thread list, no composer and no thread's title, and it stays as it is when another thread is opened.
-- **Can be in a group:** Mission Control, Browser, Database, MCP, API and Devices, each as often as one likes, also twice in one window.
-- **Can not:** Terminal, Files and Diff. They belong to their thread, and nothing offers to open them in a window.
-- **Always a new one:** opening a panel in a window makes a new one, that starts as a new panel does. The thread's own tab stays, with what is in it. Nothing is moved or shared between the two.
+- **A panel group** is a bar of tabs that shows one panel at a time.
+- **Every thread has exactly one,** which can be shown or hidden: its right panel. It stands in Conn's own window, and its measures are under [Window](#window).
+- **More of them** can be opened, each in a window of its own, made to stand on another display. Only these belong to no thread: such a window has no thread list, no composer and no thread's title, and stays as it is when another thread is opened. This section is about them.
+- **Can be in such a window:** Mission Control, Browser, Database, MCP, API and Devices, each as often as one likes, also twice in one window.
+- **Can not:** Terminal, Files and Diff. They are only in a thread's own group, and nothing offers to open them in a window.
+- **Always a new one:** opening a panel in a window makes a new one, that starts as a new panel does. The thread's own tab stays, with what is in it. Nothing is moved or shared between the two, not even drafts.
 - **Each panel keeps its state** while another tab shows, while tabs change places and while the bar is hidden: what was typed, how far it was scrolled, what was open.
 - **The rule:** the window covers none of a panel's controls, and nothing comes or moves because the pointer is somewhere. Only a tab's icon turns into its cross.
 
-### The group's window
+### The window
 
 From top to bottom: the bar, and right under it the panel's card, without a border of the shell around it.
 
@@ -605,7 +606,7 @@ The bar is the outer shell, so in dark it is translucent over the window's mater
 - The top 4px, where no panel has a control, still move the window, and a double click there zooms it.
 - In Conn's own window ⌘B keeps hiding the thread list.
 
-### The group's tabs
+### The tabs in a window
 
 - **A tab:** 28px high (`--bar-control`), 10px corners (`--control-corner`), 8px at its sides, at most 160px wide, 4px to the next. In it a 20px slot with the panel's 16px icon, 4px, then the name, 14/20 regular, which ends in "…" without room. While the pointer is on the tab its slot shows a cross.
 - **[One panel](http://127.0.0.1:5800/?panel-group=browser)** is not a tab but the window's title: its icon and its name in the text colour, without a shape, a hover fill, a cross or a menu. They stand exactly where they do on a tab, so nothing moves when a second panel comes. "+" follows as always. The red button closes it.
@@ -630,25 +631,25 @@ The bar is the outer shell, so in dark it is translucent over the window's mater
 
 - A screen reader hears the panel first for the buttons at a row's end: "Browser: Open in new window".
 - A right click opens the [Menu](#parts), 184 to 320px wide, as wide as its words. The add menu hangs from "+", 4px under it and from its left edge, or to the left where there is no room.
-- [A new window, or the chosen one](#states-of-a-panel-group), comes to the front and is active. The rest of a row in the add menu does what it did: it opens the panel in the thread.
+- [A new window, or the chosen one](#states-of-such-a-window), comes to the front and is active. The rest of a row in the add menu does what it did: it opens the panel in the thread.
 
-### Unlike a thread's tabs
+### Unlike a thread's own group
 
-The thread's own tab bar stays as it is, 44px high, also when its panel fills Conn's window. The tabs, their cross, their order and how they scroll are the same in both. What differs:
+The bar over a thread's right panel stays as it is, 44px high, also when the panel is maximized. The tabs, their cross, their order and how they scroll are the same in both. What differs:
 
-| | Over a thread | In a panel group |
+| | In a thread | In a window of its own |
 | --- | --- | --- |
 | Height | 44px, 8px over and under the tabs | 36px, 4px over and under them |
-| First tab | 8px from the panel's edge | 80px from the window's |
+| First tab | 8px from the panel's edge; 84px when the panel is maximized, to clear the window buttons | 80px from the window's edge |
 | At the end | maximize and close | nothing |
 | One panel | a tab | the window's title |
 | "+" | every panel; shows the one that is open | the six; always a new one |
 | A tab's menu | opens in a window, or closes | closes |
-| The last tab closes | the right panel | the window |
+| The last tab closes | the right panel is hidden | the window closes |
 
-**Unlike the app today:** its tabs have 8px corners and its "+" is 24px; in a panel group they are 10px and 28px, as here. It moves a dragged tab when it is let go on another one, not while it is dragged.
+**Unlike the app today:** its tabs have 8px corners and its "+" is 24px; in a window of its own they are 10px and 28px, as here. It moves a dragged tab when it is let go on another one, not while it is dragged.
 
-### States of a panel group
+### States of such a window
 
 | State | |
 | --- | --- |

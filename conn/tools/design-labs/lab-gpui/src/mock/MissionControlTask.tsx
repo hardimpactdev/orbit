@@ -476,6 +476,7 @@ export function MissionControlTask({
   onBack: () => void;
   onOpenPr: (id: string) => void;
 }) {
+  const ids = useId();
   const found = taskRecord(id);
   if (!found) return <Unavailable id={id} onBack={onBack} />;
   const { task, record } = found;
@@ -509,8 +510,8 @@ export function MissionControlTask({
       <div className="td-scroll">
         <KeyValues task={task} record={record} onOpenPr={onOpenPr} />
         {record.revisions.length > 0 && (
-          <section className="mc-delivery" aria-labelledby="mc-delivery">
-            <h3 id="mc-delivery">Delivery</h3>
+          <section className="mc-delivery" aria-labelledby={`${ids}-delivery`}>
+            <h3 id={`${ids}-delivery`}>Delivery</h3>
             {[...record.revisions].reverse().map((revision) => (
               <RevisionCard key={revision.number} revision={revision} />
             ))}
@@ -522,9 +523,9 @@ export function MissionControlTask({
               key={tab}
               type="button"
               role="tab"
-              id={`mc-tab-${tab}`}
+              id={`${ids}-tab-${tab}`}
               aria-selected={tab === active}
-              aria-controls="mc-tabpanel"
+              aria-controls={`${ids}-tabpanel`}
               onClick={() => onSection(tab)}
             >
               {tabLabels[tab]}
@@ -532,7 +533,7 @@ export function MissionControlTask({
             </button>
           ))}
         </div>
-        <div className="td-tabpanel" id="mc-tabpanel" role="tabpanel" aria-labelledby={`mc-tab-${active}`}>
+        <div className="td-tabpanel" id={`${ids}-tabpanel`} role="tabpanel" aria-labelledby={`${ids}-tab-${active}`}>
           {active === "brief" && (
             <>
               {record.attention && (

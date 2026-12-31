@@ -1,7 +1,7 @@
 // The error callout over a Tasks board card: the cause of a real error, white on red, in a compact
 // callout whose arrow points at the card's centre. Body and arrow are one SVG path, so the fill
 // and the shadow follow a single silhouette.
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useId, useRef, type RefObject } from "react";
 import "./ErrorCallout.css";
 
 /** Geometry and timing, in CSS pixels and milliseconds. */
@@ -74,6 +74,7 @@ export function ErrorCallout({ root }: { root: RefObject<HTMLElement | null> }) 
   const svgRef = useRef<SVGSVGElement>(null);
   const pathRef = useRef<SVGPathElement>(null);
   const textRef = useRef<HTMLSpanElement>(null);
+  const shadow = useId();
   // Delegates hover and keyboard focus on the board's error cards
   useEffect(() => {
     const board = root.current;
@@ -223,7 +224,7 @@ export function ErrorCallout({ root }: { root: RefObject<HTMLElement | null> }) 
         <defs>
           {/* box-shadow 0 1px 2px rgb(0 0 0 / .35), 0 6px 16px -4px rgb(0 0 0 / .45), on the silhouette */}
           <filter
-            id="error-callout-shadow"
+            id={shadow}
             x="-60%"
             y="-120%"
             width="220%"
@@ -247,7 +248,7 @@ export function ErrorCallout({ root }: { root: RefObject<HTMLElement | null> }) 
           </filter>
         </defs>
         {/* The shadow sits on an unmirrored group, so a flipped callout still casts it downwards. */}
-        <g filter="url(#error-callout-shadow)">
+        <g filter={`url(#${shadow})`}>
           <path ref={pathRef} />
         </g>
       </svg>

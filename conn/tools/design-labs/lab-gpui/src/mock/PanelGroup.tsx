@@ -1,4 +1,5 @@
-// Panel groups: panels as tabs in a window of their own, without a thread, a thread list or a composer.
+// Panel groups in a window of their own, beside the one that every thread has as its right panel (`Panel.tsx`): panels as
+// tabs, without a thread, a thread list or a composer.
 // A mock: the lab's stage is the display, and each window on it stands for a real one. `?panel-group=<panels>` shows
 // them on a bare desktop, `PanelGroupWindows` over the thread their panels were opened from.
 import {
@@ -17,7 +18,7 @@ import { DesktopTooltip } from "./DesktopTooltip";
 import { groupPanels, panelSlug, type GroupPanel } from "./fixtures";
 import { Icon } from "./Icon";
 import { LabInspector } from "./LabInspector";
-import { InThreadContext } from "./LabProjectContext";
+import { DraftStorageContext, InThreadContext, ownDraftStorage } from "./LabProjectContext";
 import { LabActiveContext, readChoice, subscribe, useLabChoice, useLabRoute, writeChoice, type LabChoice } from "./labState";
 import { ContextMenu } from "./Menu";
 import { MissionControlPanel, type MissionControlRoute } from "./MissionControlPanel";
@@ -521,6 +522,7 @@ function PanelContent({ panel, linked }: { panel: GroupPanel; linked: boolean })
     const [view, item, section, sub, file] = ROUTE.map((key) => params.get(key) ?? "") as [string, string, string, string, string];
     return { view, item, section, sub, file };
   });
+  const [drafts] = useState(ownDraftStorage);
   function go(next: MissionControlRoute) {
     setRoute(next);
     if (!linked) return;
@@ -546,9 +548,11 @@ function PanelContent({ panel, linked }: { panel: GroupPanel; linked: boolean })
   const Workspace = workspacePanels[panel];
   return (
     <div className="panel-workspace">
-      <Suspense fallback={null}>
-        <Workspace />
-      </Suspense>
+      <DraftStorageContext value={drafts}>
+        <Suspense fallback={null}>
+          <Workspace />
+        </Suspense>
+      </DraftStorageContext>
     </div>
   );
 }
