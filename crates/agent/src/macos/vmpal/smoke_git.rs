@@ -21,13 +21,14 @@ use super::system::SystemHost;
 use super::{ModelFiles, check, create, destroy};
 
 /// The private address a live clone's route listens on: `ORBIT_TEST_VMPAL_LISTEN`, else a private address of this host
-/// standing in for the Orbit tunnel's. The routes admit only that address.
-pub(super) fn smoke_routes() -> (Routes, String) {
+/// standing in for the Orbit tunnel's. The routes admit only that address, and `port` is open on it, not on loopback.
+pub(super) fn smoke_routes(port: u16) -> (Routes, String) {
     let listen = std::env::var("ORBIT_TEST_VMPAL_LISTEN")
         .ok()
         .and_then(|listen| listen.parse().ok())
         .or_else(|| fake::stand_in().map(|(_, listen)| listen))
         .expect("a private IPv4 address for the route: set ORBIT_TEST_VMPAL_LISTEN");
+    fake::on_host(std::net::SocketAddrV4::new(listen, port));
     (fake::routes_for(listen), listen.to_string())
 }
 
@@ -148,7 +149,7 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
         .unwrap_or(48374);
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state dir");
-    let (routes, listen) = smoke_routes();
+    let (routes, listen) = smoke_routes(port);
     let links = super::Links::in_dir(&state.path().join("vm-link"));
     create(
         None,
