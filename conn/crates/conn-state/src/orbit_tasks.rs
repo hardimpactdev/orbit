@@ -1,10 +1,12 @@
 //! The Orbit tasks a thread owns (`orbitTasks`), as the thread lists of the Mac and iPhone apps
-//! show them: whether the thread belongs in their `Tasks` section, and the pill on its row.
+//! show them: whether the thread belongs in their `Tasks` section, and what the tasks add to the
+//! badge on its row's icon ([`row_attention`](crate::sidebar_rows::row_attention)).
 //! Orbit's Hub decides which thread owns a task; no drag or other sidebar action changes it.
 
 use conn_contract::ThreadOrbitTask;
 
 use crate::ThreadShell;
+use crate::sidebar_rows::RowAttention;
 
 /// Whether the thread owns an Orbit task. Such a thread is listed under `Tasks` unless it is
 /// settled or pinned, which both come first.
@@ -19,324 +21,258 @@ pub fn owned_orbit_tasks(thread: &ThreadShell) -> &[ThreadOrbitTask] {
     thread.orbit_tasks.as_deref().unwrap_or_default()
 }
 
-/// The compact pill on the row of a thread that owns Orbit tasks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrbitTaskPill {
-    /// The primary task's state, its pull request, then its place in its chain or how many more
-    /// tasks the thread owns: `Implementing · PR #42 · 2/5`. It never names the task's id.
-    pub label: String,
-    /// Any of the tasks waits on the user, the primary one or not.
-    pub attention: bool,
-}
-
-impl OrbitTaskPill {
-    /// The pill for `tasks`, or none for a thread that owns none.
-    #[must_use]
-    pub fn for_tasks(tasks: &[ThreadOrbitTask]) -> Option<Self> {
-        let primary = primary_task(tasks)?;
-        let mut label = state_label(primary);
-        if let Some(number) = primary.pull_request_number {
-            label.push_str(&format!(" · PR #{number}"));
-        }
-        match (primary.chain_index, primary.chain_total) {
-            (Some(index), Some(total)) if total > 1 => {
-                label.push_str(&format!(" · {index}/{total}"));
-            }
-            _ if tasks.len() > 1 => label.push_str(&format!(" · +{}", tasks.len() - 1)),
-            _ => {}
-        }
-        Some(Self {
-            label,
-            attention: tasks.iter().any(wants_user),
-        })
-    }
-
-    /// The pill for the tasks `thread` owns.
-    #[must_use]
-    pub fn for_thread(thread: &ThreadShell) -> Option<Self> {
-        Self::for_tasks(owned_orbit_tasks(thread))
-    }
-}
-
-/// The task waits on the user: it is held at a gate or asks for attention.
-fn wants_user(task: &ThreadOrbitTask) -> bool {
-    task.needs_attention || task.gate.is_some()
-}
-
-/// An agent or a check works on the task now.
-fn is_working(task: &ThreadOrbitTask) -> bool {
-    matches!(
-        task.stage.as_str(),
-        "preparing" | "implementing" | "checking" | "reviewing" | "publishing"
-    )
-}
-
-/// The task the pill speaks for: one that waits on the user, else one in work, else the next in
-/// the queue, else the first.
-fn primary_task(tasks: &[ThreadOrbitTask]) -> Option<&ThreadOrbitTask> {
-    tasks
+/// What the thread's Orbit tasks say on its row while the thread itself is quiet: one that waits on
+/// the user, else a failed one, else one in work, else one that waits. A finished or backlog task,
+/// and a stage this app does not know, says nothing.
+pub(crate) fn orbit_task_attention(thread: &ThreadShell) -> Option<RowAttention> {
+    owned_orbit_tasks(thread)
         .iter()
-        .find(|task| wants_user(task))
-        .or_else(|| tasks.iter().find(|task| is_working(task)))
-        .or_else(|| {
-            tasks
-                .iter()
-                .filter(|task| task.stage == "queued")
-                // A queued task with no position yet comes after those that have one.
-                .min_by_key(|task| task.queue_position.unwrap_or(i64::MAX))
+        .filter_map(task_attention)
+        .min_by_key(|attention| match attention {
+            RowAttention::Question => 0,
+            RowAttention::Failed => 1,
+            RowAttention::Working => 2,
+            _ => 3,
         })
-        .or_else(|| tasks.first())
 }
 
-fn state_label(task: &ThreadOrbitTask) -> String {
-    if task.gate.is_some() {
-        return "Gate".to_owned();
+fn task_attention(task: &ThreadOrbitTask) -> Option<RowAttention> {
+    if task.needs_attention || task.gate.is_some() {
+        return Some(RowAttention::Question);
     }
-    if task.needs_attention {
-        return "Attention".to_owned();
+    match task.stage.as_str() {
+        "failed" => Some(RowAttention::Failed),
+        "running" | "reviewing" | "preparing" | "implementing" | "checking" | "publishing" => {
+            Some(RowAttention::Working)
+        }
+        "todo" | "queued" | "waiting_for_review" | "awaiting_merge" | "parked" => {
+            Some(RowAttention::Waiting)
+        }
+        _ => None,
     }
-    match (task.stage.as_str(), task.queue_position) {
-        ("queued", Some(position)) => format!("Queued #{position}"),
-        (stage, _) => title_case(stage),
-    }
-}
-
-/// `awaiting_merge` as `Awaiting Merge`, so a stage this app does not know yet reads as words.
-fn title_case(stage: &str) -> String {
-    stage
-        .replace('_', " ")
-        .split_whitespace()
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars).collect()
-            })
-        })
-        .collect::<Vec<String>>()
-        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::PendingSubagentRequest;
+    use crate::sidebar_rows::{GoalState, row_attention};
     use crate::test_threads::thread;
 
-    /// An id no label may show; no other number in these tests has its digits.
-    const TASK_ID: i64 = 98_765;
+    const WORKING: [&str; 6] = [
+        "running",
+        "reviewing",
+        "preparing",
+        "implementing",
+        "checking",
+        "publishing",
+    ];
+    const WAITING: [&str; 5] = [
+        "todo",
+        "queued",
+        "waiting_for_review",
+        "awaiting_merge",
+        "parked",
+    ];
+    const SILENT: [&str; 5] = ["completed", "merged", "cancelled", "backlog", "not_known"];
 
-    fn task(stage: &str) -> ThreadOrbitTask {
-        ThreadOrbitTask {
-            task_id: TASK_ID,
-            task_key: "ACME-3".to_owned(),
-            project_slug: "acme".to_owned(),
-            title: "Build the thing".to_owned(),
-            stage: stage.to_owned(),
-            gate: None,
-            queue_position: None,
-            chain_index: None,
-            chain_total: None,
-            needs_attention: false,
-            attention_reason: None,
-            pull_request_number: None,
-            pull_request_url: None,
-            updated_at: "2026-12-30T09:00:00.000Z".to_owned(),
-        }
+    fn task(stage: &str) -> Value {
+        json!({
+            "taskId": 3,
+            "taskKey": "ACME-3",
+            "projectSlug": "acme",
+            "title": "Build the thing",
+            "stage": stage,
+            "needsAttention": false,
+            "updatedAt": "2026-12-30T09:00:00.000Z"
+        })
     }
 
-    fn queued(position: Option<i64>) -> ThreadOrbitTask {
-        ThreadOrbitTask {
-            queue_position: position,
-            ..task("queued")
-        }
+    fn gated(stage: &str) -> Value {
+        let mut task = task(stage);
+        task["gate"] = json!("merge");
+        task
     }
 
-    fn pill(tasks: &[ThreadOrbitTask]) -> OrbitTaskPill {
-        let pill = OrbitTaskPill::for_tasks(tasks).expect("a thread with tasks has a pill");
-        assert!(
-            !pill.label.contains(&TASK_ID.to_string()),
-            "the label shows a task id: {}",
-            pill.label
-        );
-        pill
+    fn needing_attention(stage: &str) -> Value {
+        let mut task = task(stage);
+        task["needsAttention"] = json!(true);
+        task
     }
 
-    fn label(tasks: &[ThreadOrbitTask]) -> String {
-        pill(tasks).label
+    /// An idle thread that owns `tasks`, with `patch` on top.
+    fn owner(tasks: &[Value], patch: impl FnOnce(&mut Value)) -> ThreadShell {
+        thread("t", "p", |value| {
+            value["status"] = json!("idle");
+            value["orbitTasks"] = json!(tasks);
+            patch(value);
+        })
+    }
+
+    fn unseen(value: &mut Value) {
+        value["status"] = json!("completed");
+        value["latestRunCompletedAt"] = json!("2026-12-30T10:00:00.000Z");
+        value["lastVisitedAt"] = json!("2026-12-30T09:00:00.000Z");
     }
 
     #[test]
     fn a_thread_has_tasks_only_when_the_server_lists_one() {
         assert!(!has_orbit_tasks(&thread("t", "p", |_| {})));
-        let empty = thread("t", "p", |json| json["orbitTasks"] = json!([]));
-        assert!(!has_orbit_tasks(&empty));
-        assert_eq!(OrbitTaskPill::for_thread(&empty), None);
-
-        let owner = thread("t", "p", |json| {
-            json["orbitTasks"] = json!([conn_contract::to_json(&task("checking"))]);
-        });
-        assert!(has_orbit_tasks(&owner));
-        assert_eq!(
-            OrbitTaskPill::for_thread(&owner),
-            Some(OrbitTaskPill {
-                label: "Checking".to_owned(),
-                attention: false,
-            })
-        );
+        assert!(!has_orbit_tasks(&owner(&[], |_| {})));
+        assert!(has_orbit_tasks(&owner(&[task("checking")], |_| {})));
     }
 
     #[test]
-    fn every_stage_has_its_label() {
-        for (stage, expected) in [
-            ("queued", "Queued"),
-            ("preparing", "Preparing"),
-            ("implementing", "Implementing"),
-            ("checking", "Checking"),
-            ("reviewing", "Reviewing"),
-            ("publishing", "Publishing"),
-            ("parked", "Parked"),
-            ("awaiting_merge", "Awaiting Merge"),
-        ] {
-            assert_eq!(
-                pill(&[task(stage)]),
-                OrbitTaskPill {
-                    label: expected.to_owned(),
-                    attention: false,
-                },
-                "{stage}"
-            );
-        }
-        assert_eq!(label(&[queued(Some(4))]), "Queued #4");
-        let working = ThreadOrbitTask {
-            queue_position: Some(4),
-            ..task("checking")
-        };
-        assert_eq!(label(&[working]), "Checking", "only a queue has a place");
-    }
-
-    #[test]
-    fn a_gate_then_attention_replaces_the_stage() {
-        let attention = ThreadOrbitTask {
-            needs_attention: true,
-            ..task("reviewing")
-        };
-        let gated = ThreadOrbitTask {
-            gate: Some("merge".to_owned()),
-            ..task("reviewing")
-        };
-        let both = ThreadOrbitTask {
-            needs_attention: true,
-            ..gated.clone()
-        };
-        for (task, expected) in [(attention, "Attention"), (gated, "Gate"), (both, "Gate")] {
-            assert_eq!(
-                pill(&[task]),
-                OrbitTaskPill {
-                    label: expected.to_owned(),
-                    attention: true,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn the_pull_request_and_the_chain_follow_the_state() {
-        let with = |number, index, total| ThreadOrbitTask {
-            pull_request_number: number,
-            chain_index: index,
-            chain_total: total,
-            ..task("publishing")
-        };
-        assert_eq!(label(&[with(Some(42), None, None)]), "Publishing · PR #42");
-        assert_eq!(label(&[with(None, Some(2), Some(5))]), "Publishing · 2/5");
-        assert_eq!(
-            label(&[with(Some(42), Some(2), Some(5))]),
-            "Publishing · PR #42 · 2/5"
-        );
-        assert_eq!(
-            label(&[with(None, Some(1), Some(1))]),
-            "Publishing",
-            "a chain of one is no chain"
-        );
-        assert_eq!(label(&[with(None, None, Some(5))]), "Publishing");
-    }
-
-    #[test]
-    fn more_tasks_are_counted_unless_the_primary_one_is_in_a_chain() {
-        let other = task("parked");
-        assert_eq!(
-            label(&[task("checking"), other.clone(), other.clone()]),
-            "Checking · +2"
-        );
-        let chained = |total| ThreadOrbitTask {
-            chain_index: Some(1),
-            chain_total: Some(total),
-            ..task("checking")
-        };
-        assert_eq!(label(&[chained(3), other.clone()]), "Checking · 1/3");
-        assert_eq!(label(&[chained(1), other]), "Checking · +1");
-    }
-
-    #[test]
-    fn the_primary_task_waits_on_the_user_then_works_then_is_next_in_the_queue() {
-        let gated = ThreadOrbitTask {
-            gate: Some("plan".to_owned()),
-            ..task("parked")
-        };
-        let attention = ThreadOrbitTask {
-            needs_attention: true,
-            ..task("parked")
-        };
-        for waiting in [gated, attention] {
-            let expected = state_label(&waiting);
-            assert_eq!(
-                label(&[queued(Some(1)), task("implementing"), waiting]),
-                format!("{expected} · +2")
-            );
-        }
-        for stage in [
-            "preparing",
-            "implementing",
-            "checking",
-            "reviewing",
-            "publishing",
-        ] {
-            assert_eq!(
-                label(&[task("parked"), queued(Some(1)), task(stage)]),
-                format!("{} · +2", title_case(stage))
-            );
-        }
-        assert_eq!(
-            label(&[
-                task("parked"),
-                queued(None),
-                queued(Some(7)),
-                queued(Some(3))
-            ]),
-            "Queued #3 · +3"
-        );
-        assert_eq!(label(&[task("parked"), task("merged")]), "Parked · +1");
-        assert_eq!(OrbitTaskPill::for_tasks(&[]), None);
-    }
-
-    #[test]
-    fn a_task_beside_the_primary_one_is_enough_for_attention() {
-        let gated = ThreadOrbitTask {
-            gate: Some("plan".to_owned()),
-            ..task("parked")
-        };
-        let attention = ThreadOrbitTask {
-            needs_attention: true,
-            ..task("parked")
-        };
-        assert_eq!(
-            pill(&[attention, gated]),
-            OrbitTaskPill {
-                label: "Attention · +1".to_owned(),
-                attention: true,
+    fn an_idle_thread_shows_what_its_orbit_task_says() {
+        let shown = |task: Value| row_attention(&owner(&[task], |_| {}), None);
+        for stage in WORKING
+            .into_iter()
+            .chain(WAITING)
+            .chain(SILENT)
+            .chain(["failed"])
+        {
+            for task in [gated(stage), needing_attention(stage)] {
+                assert_eq!(shown(task), Some(RowAttention::Question), "{stage}");
             }
+        }
+        assert_eq!(shown(task("failed")), Some(RowAttention::Failed));
+        for stage in WORKING {
+            assert_eq!(shown(task(stage)), Some(RowAttention::Working), "{stage}");
+        }
+        for stage in WAITING {
+            assert_eq!(shown(task(stage)), Some(RowAttention::Waiting), "{stage}");
+        }
+        for stage in SILENT {
+            assert_eq!(shown(task(stage)), None, "{stage}");
+        }
+    }
+
+    #[test]
+    fn the_most_pressing_of_several_tasks_wins_in_any_order() {
+        let ladder = [
+            (gated("parked"), Some(RowAttention::Question)),
+            (task("failed"), Some(RowAttention::Failed)),
+            (task("implementing"), Some(RowAttention::Working)),
+            (task("queued"), Some(RowAttention::Waiting)),
+            (task("merged"), None),
+        ];
+        for top in 0..ladder.len() {
+            let mut tasks: Vec<Value> =
+                ladder[top..].iter().map(|(task, _)| task.clone()).collect();
+            for _ in 0..2 {
+                assert_eq!(row_attention(&owner(&tasks, |_| {}), None), ladder[top].1);
+                tasks.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_task_beats_an_unseen_completion_and_a_finished_one_does_not() {
+        for (stage, expected) in [
+            ("implementing", RowAttention::Working),
+            ("queued", RowAttention::Waiting),
+            ("failed", RowAttention::Failed),
+            ("completed", RowAttention::Done),
+            ("merged", RowAttention::Done),
+            ("cancelled", RowAttention::Done),
+            ("backlog", RowAttention::Done),
+        ] {
+            let thread = owner(&[task(stage)], unseen);
+            assert_eq!(row_attention(&thread, None), Some(expected), "{stage}");
+        }
+        assert_eq!(
+            row_attention(&owner(&[], unseen), None),
+            Some(RowAttention::Done),
+            "an empty list changes nothing"
         );
-        assert!(!pill(&[task("checking"), task("parked")]).attention);
+    }
+
+    #[test]
+    fn the_threads_own_status_beats_every_task() {
+        type Patch = fn(&mut Value);
+        let request = |value: &mut Value, kind: &str| {
+            value["pendingRuntimeRequest"] = json!({
+                "id": "req", "kind": kind, "createdAt": "2026-12-30T09:00:00.000Z"
+            });
+        };
+        let own: [(&str, Patch, RowAttention); 7] = [
+            (
+                "goal",
+                |value| value["goal"] = json!({ "objective": "Ship it", "status": "active" }),
+                RowAttention::Goal(GoalState::Active),
+            ),
+            (
+                "blocked goal",
+                |value| value["goal"] = json!({ "objective": "Ship it", "status": "blocked" }),
+                RowAttention::Goal(GoalState::Blocked),
+            ),
+            (
+                "parked at idle",
+                |value| {
+                    value["pendingBackgroundTasks"] =
+                        json!([{ "kind": "subagent", "taskId": "s" }]);
+                },
+                RowAttention::Waiting,
+            ),
+            (
+                "failed",
+                |value| value["status"] = json!("failed"),
+                RowAttention::Failed,
+            ),
+            (
+                "waiting",
+                |value| value["status"] = json!("waiting"),
+                RowAttention::Waiting,
+            ),
+            (
+                "running",
+                |value| value["status"] = json!("running"),
+                RowAttention::Working,
+            ),
+            (
+                "queued",
+                |value| value["status"] = json!("queued"),
+                RowAttention::Working,
+            ),
+        ];
+        for task in [
+            gated("reviewing"),
+            task("failed"),
+            task("implementing"),
+            task("parked"),
+        ] {
+            for (kind, expected) in [
+                ("permission", RowAttention::Approval),
+                ("user_input", RowAttention::Question),
+            ] {
+                let thread = owner(std::slice::from_ref(&task), |value| request(value, kind));
+                assert_eq!(
+                    row_attention(&thread, None),
+                    Some(expected),
+                    "{kind}: {task}"
+                );
+            }
+            for (child, expected) in [
+                (PendingSubagentRequest::Approval, RowAttention::Approval),
+                (PendingSubagentRequest::UserInput, RowAttention::Question),
+            ] {
+                let thread = owner(std::slice::from_ref(&task), |_| {});
+                assert_eq!(
+                    row_attention(&thread, Some(child)),
+                    Some(expected),
+                    "{task}"
+                );
+            }
+            for (name, patch, expected) in own {
+                let thread = owner(std::slice::from_ref(&task), patch);
+                assert_eq!(
+                    row_attention(&thread, None),
+                    Some(expected),
+                    "{name}: {task}"
+                );
+            }
+        }
     }
 }

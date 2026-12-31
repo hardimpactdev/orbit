@@ -5,7 +5,8 @@
 //! 1. Disconnected: the row's environment is switched on but lost, so every other status is stale.
 //! 2. The thread's attention, by `conn-state`'s shared ladder ([`row_attention`]), which the
 //!    iPhone app reads too: approval, then question, then the goal's state, then failed, the
-//!    waits, working and an unseen done. Only the labels, glyphs and colours live here.
+//!    waits, working, the Orbit tasks the thread owns and an unseen done. Only the labels,
+//!    glyphs and colours live here.
 //!
 //! [`row_attention`]: conn_state::sidebar_rows::row_attention
 
@@ -17,7 +18,7 @@ use conn_state::sidebar_rows::{RowAttention, row_attention};
 use conn_state::{PendingSubagentRequest, ThreadShell};
 use conn_theme::{Rgba, Tokens};
 
-/// Status pill in the card's top-right slot (`topStatus` in `SidebarThreadRow.tsx`).
+/// The status at the top-right corner of the row's mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowStatus {
     /// The environment the thread lives on is switched on but lost.
@@ -291,6 +292,19 @@ mod tests {
         thread.goal = goal("blocked");
         thread.pending_runtime_request = request(Kind::Permission);
         check(&thread, Offline::default(), Some(RowStatus::Approval));
+        check(
+            &thread,
+            Offline {
+                primary: true,
+                ..Offline::default()
+            },
+            Some(RowStatus::Disconnected),
+        );
+        // A quiet thread shows its Orbit task, and a lost connection replaces that too.
+        thread.goal = None;
+        thread.pending_runtime_request = None;
+        thread.orbit_tasks = Some(vec![crate::fixture::orbit_task("implementing")]);
+        check(&thread, Offline::default(), Some(RowStatus::Working));
         check(
             &thread,
             Offline {

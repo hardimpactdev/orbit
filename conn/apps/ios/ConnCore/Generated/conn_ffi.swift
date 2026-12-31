@@ -12180,70 +12180,6 @@ public func FfiConverterTypeFfiOrbitSyncedThread_lower(_ value: FfiOrbitSyncedTh
 
 
 /**
- * The compact pill on the row of a thread that owns Orbit tasks (mirrors
- * [`conn_state::OrbitTaskPill`]).
- */
-public struct FfiOrbitTaskPill: Equatable, Hashable {
-    public var label: String
-    /**
-     * One of the thread's tasks waits on the user.
-     */
-    public var attention: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(label: String, 
-        /**
-         * One of the thread's tasks waits on the user.
-         */attention: Bool) {
-        self.label = label
-        self.attention = attention
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension FfiOrbitTaskPill: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiOrbitTaskPill: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitTaskPill {
-        return
-            try FfiOrbitTaskPill(
-                label: FfiConverterString.read(from: &buf), 
-                attention: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiOrbitTaskPill, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.label, into: &buf)
-        FfiConverterBool.write(value.attention, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiOrbitTaskPill_lift(_ buf: RustBuffer) throws -> FfiOrbitTaskPill {
-    return try FfiConverterTypeFfiOrbitTaskPill.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiOrbitTaskPill_lower(_ value: FfiOrbitTaskPill) -> RustBuffer {
-    return FfiConverterTypeFfiOrbitTaskPill.lower(value)
-}
-
-
-/**
  * One theme slot (`themes.light` or `themes.dark`) from the Orbit profile `appearance` section.
  */
 public struct FfiOrbitThemeSlot: Equatable, Hashable {
@@ -18480,7 +18416,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
     public var effort: String?
     /**
      * The badge on the row's icon: what the thread itself or a child asks of the user, its
-     * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+     * goal's state, a failure or its work, else what its Orbit tasks say (desktop
+     * `sidebar/row_status.rs`). `None` draws none.
      * A lost connection is no property of the thread; the client puts it first.
      */
     public var rowStatus: FfiRowStatus?
@@ -18494,10 +18431,6 @@ public struct FfiThreadSummary: Equatable, Hashable {
      * settled or pinned.
      */
     public var orbitTasks: [FfiThreadOrbitTask]
-    /**
-     * The pill the row shows for them, worded by the core; `None` when the thread owns none.
-     */
-    public var orbitTaskPill: FfiOrbitTaskPill?
     /**
      * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
      * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
@@ -18530,7 +18463,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
          */model: String?, effort: String?, 
         /**
          * The badge on the row's icon: what the thread itself or a child asks of the user, its
-         * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+         * goal's state, a failure or its work, else what its Orbit tasks say (desktop
+         * `sidebar/row_status.rs`). `None` draws none.
          * A lost connection is no property of the thread; the client puts it first.
          */rowStatus: FfiRowStatus?, 
         /**
@@ -18541,9 +18475,6 @@ public struct FfiThreadSummary: Equatable, Hashable {
          * The Orbit tasks the thread owns. A thread that owns one is listed under Tasks unless it is
          * settled or pinned.
          */orbitTasks: [FfiThreadOrbitTask] = [], 
-        /**
-         * The pill the row shows for them, worded by the core; `None` when the thread owns none.
-         */orbitTaskPill: FfiOrbitTaskPill? = nil, 
         /**
          * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
          * the session's Hub identity covers the thread's environment, else Conn Server's slug. `None`
@@ -18575,7 +18506,6 @@ public struct FfiThreadSummary: Equatable, Hashable {
         self.rowStatus = rowStatus
         self.agents = agents
         self.orbitTasks = orbitTasks
-        self.orbitTaskPill = orbitTaskPill
         self.orbitProjectLabel = orbitProjectLabel
         self.orbitProjectIcon = orbitProjectIcon
     }
@@ -18618,7 +18548,6 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
                 rowStatus: FfiConverterOptionTypeFfiRowStatus.read(from: &buf), 
                 agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf), 
                 orbitTasks: FfiConverterSequenceTypeFfiThreadOrbitTask.read(from: &buf), 
-                orbitTaskPill: FfiConverterOptionTypeFfiOrbitTaskPill.read(from: &buf), 
                 orbitProjectLabel: FfiConverterOptionString.read(from: &buf), 
                 orbitProjectIcon: FfiConverterOptionTypeFfiOrbitProjectIconFace.read(from: &buf)
         )
@@ -18647,7 +18576,6 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiRowStatus.write(value.rowStatus, into: &buf)
         FfiConverterSequenceTypeFfiActiveAgent.write(value.agents, into: &buf)
         FfiConverterSequenceTypeFfiThreadOrbitTask.write(value.orbitTasks, into: &buf)
-        FfiConverterOptionTypeFfiOrbitTaskPill.write(value.orbitTaskPill, into: &buf)
         FfiConverterOptionString.write(value.orbitProjectLabel, into: &buf)
         FfiConverterOptionTypeFfiOrbitProjectIconFace.write(value.orbitProjectIcon, into: &buf)
     }
@@ -28512,30 +28440,6 @@ fileprivate struct FfiConverterOptionTypeFfiOrbitSession: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiOrbitSession.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeFfiOrbitTaskPill: FfiConverterRustBuffer {
-    typealias SwiftType = FfiOrbitTaskPill?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeFfiOrbitTaskPill.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeFfiOrbitTaskPill.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

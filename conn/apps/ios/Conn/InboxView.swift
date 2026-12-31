@@ -462,11 +462,6 @@ private struct ThreadListV2RowView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Settled rows draw no pill either.
-            if !settled, let pill = thread.orbitTaskPill {
-                OrbitTaskPillView(pill: pill)
-            }
         }
         .frame(height: 44)
         // Inset 8 from the screen edges, 4 before the icon and 8 after the title.
@@ -474,31 +469,6 @@ private struct ThreadListV2RowView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
         .contentShape(Rectangle())
-    }
-}
-
-/// What the thread's Orbit task is doing, worded by the core; in the warning colour while one of
-/// its tasks waits on the user. It has no width of its own: the row offers it at most half its
-/// room and cuts a longer label, so the title stays readable.
-private struct OrbitTaskPillView: View {
-    let pill: FfiOrbitTaskPill
-
-    @Environment(\.connTheme) private var theme
-
-    var body: some View {
-        Text(pill.label)
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .foregroundStyle(pill.attention ? theme.warning : theme.mutedForeground)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(fill, in: Capsule())
-            .accessibilityLabel(pill.attention ? "Orbit task needs you: \(pill.label)" : "Orbit task: \(pill.label)")
-    }
-
-    private var fill: Color {
-        pill.attention ? theme.warning.opacity(0.14) : theme.foreground.opacity(0.07)
     }
 }
 
@@ -964,13 +934,12 @@ struct InboxBranchFixture: View {
         FfiActiveAgent(id: id, title: title, provider: "claudeAgent", status: status, activeSubagents: nested)
     }
 
-    private static func thread(_ id: String, _ title: String, _ status: FfiRowStatus?, _ agents: [FfiActiveAgent], pill: FfiOrbitTaskPill? = nil) -> FfiThreadSummary {
+    private static func thread(_ id: String, _ title: String, _ status: FfiRowStatus?, _ agents: [FfiActiveAgent]) -> FfiThreadSummary {
         FfiThreadSummary(
             orderGroup: 0, orderKey: id, orderTimeMs: 0, sidebarProjectKey: "apps", orbitProjectSlug: "apps",
             id: id, projectId: "apps", title: title, branch: nil, activity: .working, updatedAt: nil,
             settled: false, pinned: false, unread: false, failureMessage: nil, usageLimited: false,
-            provider: "claudeAgent", model: nil, effort: nil, rowStatus: status, agents: agents,
-            orbitTaskPill: pill)
+            provider: "claudeAgent", model: nil, effort: nil, rowStatus: status, agents: agents)
     }
 
     static let threads: [FfiThreadSummary] = [
@@ -984,10 +953,8 @@ struct InboxBranchFixture: View {
             agent("b2", "List threads idle for a day", .waiting, nested: 1),
         ]),
         thread("thread3", "Upstream Features and AI CLI Upgrades", .working, []),
-        thread("thread4", "Deliver the sidebar's task section", .working, [],
-               pill: FfiOrbitTaskPill(label: "Implementing · PR #42 · 2/5", attention: false)),
-        thread("thread5", "Approve the release", .question, [],
-               pill: FfiOrbitTaskPill(label: "Gate · PR #43", attention: true)),
+        thread("thread4", "Deliver the sidebar's task section", .working, []),
+        thread("thread5", "Approve the release", .question, []),
     ]
 }
 #endif
