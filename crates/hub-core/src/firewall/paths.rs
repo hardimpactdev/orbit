@@ -10,15 +10,20 @@
 //! nobody uses a path by the word of a legacy table that is about to go.
 //!
 //! What let a path through can be gone by the time of its first use: a job reads a node's capacity, builds a release or waits for a DNS
-//! answer in between. So a running job keeps its [`Admission`]s, and looks at them again right before it writes ([`begin_write`]).
+//! answer in between. So the Operation records its [`Admission`]s, and its job looks at them again right before it writes ([`begin`]), also
+//! after a Hub restart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use futures::future::BoxFuture;
 use orbit_proto::cluster::UpstreamUrl;
 use orbit_proto::firewall::PolicyMode;
 use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use orbit_proto::{BUS_ROLE, MailTarget, rpc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::admission::{self, Table};
@@ -58,14 +63,14 @@ pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobErr
 }
 
 /// The ways that a job was let through, and what they were judged by. The nodes can have been switched since.
-#[derive(Debug, Clone)]
-pub(crate) struct Admission {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Admission {
     ways: Ways,
     nodes: BTreeMap<String, Seen>,
 }
 
 /// What a path was judged by on its node: the access, and the last Operation that asked for strict access there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     access: Access,
     switch: Option<String>,
@@ -95,9 +100,42 @@ impl Admission {
     }
 }
 
+/// The step with what let the paths of an Operation through that it has yet to use. All its parts share it.
+const ADMISSIONS: &str = "firewall.admissions";
+
+/// What let the paths of the running job through that it has yet to use, also before the Hub restarted.
+async fn admissions() -> db::Result<Vec<Admission>> {
+    let Some(operation) = operations::current_operation() else {
+        return Ok(Vec::new());
+    };
+    let step = db::operation_step(operation, ADMISSIONS).await?;
+    let kept = step.map(|step| serde_json::from_value(step.result));
+    let kept = kept.transpose().map_err(unreadable)?;
+    Ok(kept.unwrap_or_default())
+}
+
+fn unreadable(error: serde_json::Error) -> laravel::Error {
+    laravel::Error::msg(format!("the recorded paths of an Operation: {error}"))
+}
+
+/// Records what let `ways` through for the running job.
+async fn admit(ways: Ways, nodes: BTreeMap<String, Seen>) -> db::Result<()> {
+    let Some(operation) = operations::current_operation() else {
+        return Ok(());
+    };
+    db::transaction(async |_| {
+        let mut kept = admissions().await?;
+        kept.retain(|admission| admission.ways != ways);
+        kept.push(Admission { ways, nodes });
+        let kept = serde_json::to_value(kept).map_err(unreadable)?;
+        db::replace_operation_step(operation, ADMISSIONS, &kept, chrono::Utc::now()).await
+    })
+    .await
+}
+
 /// The first of the running job's admissions that no longer holds.
 async fn overtaken() -> db::Result<Option<Admission>> {
-    for admission in operations::admissions(|kept| kept.clone()).unwrap_or_default() {
+    for admission in admissions().await? {
         if admission.is_overtaken().await? {
             return Ok(Some(admission));
         }
@@ -122,6 +160,11 @@ pub async fn is_overtaken() -> db::Result<bool> {
 ///
 /// As [`open`].
 pub async fn look_again(state: &AppState) -> Result<(), JobError> {
+    look_until(state, None).await
+}
+
+/// [`look_again`] that waits for a switch until `deadline` at most.
+async fn look_until(state: &AppState, deadline: Option<Instant>) -> Result<(), JobError> {
     // Callers nest this deep: its state stays off their stack.
     Box::pin(async {
         while let Some(admission) = overtaken().await.map_err(db_err)? {
@@ -134,64 +177,110 @@ pub async fn look_again(state: &AppState) -> Result<(), JobError> {
                 }
             }
             let records = Records::load(state, None).await?;
-            open_ways(state, records, admission.ways).await?;
+            open_ways_until(state, records, admission.ways, deadline).await?;
         }
         Ok(())
     })
     .await
 }
 
-/// The step of a job that began to use its paths.
-const WRITE_BEGUN: &str = "firewall.write_begun";
+/// How long a job waits for a switch while something is stopped for it. A node that is there needs seconds for a whole switch.
+#[cfg(not(any(test, feature = "test-fixtures")))]
+const WHILE_STOPPED: Duration = Duration::from_secs(60);
+#[cfg(any(test, feature = "test-fixtures"))]
+const WHILE_STOPPED: Duration = Duration::from_secs(3);
 
-/// Whether the running job began to use its paths, also before the Hub restarted.
+/// What a job writes with its paths in one go, such as one side of a release.
+#[derive(Debug, Clone, Copy)]
+pub struct Write<'a> {
+    /// Tells it from the job's other ones.
+    pub name: &'a str,
+    /// Something is already stopped for it, so it is refused when a switch does not end soon: whoever stopped that starts it again.
+    pub stopped: bool,
+    /// From here on nothing takes the job back for one of its paths.
+    pub last: bool,
+}
+
+impl<'a> Write<'a> {
+    /// The one write of a job that stopped nothing for it.
+    #[must_use]
+    pub const fn only(name: &'a str) -> Self {
+        Self {
+            name,
+            stopped: false,
+            last: true,
+        }
+    }
+
+    fn step(&self) -> String {
+        format!("firewall.began:{}", self.name)
+    }
+}
+
+/// Whether the running job began with the write `name`, also before the Hub restarted.
 ///
 /// # Errors
 ///
 /// When the step does not read.
-pub async fn has_begun_write() -> Result<bool, JobError> {
-    Ok(operations::load_step(WRITE_BEGUN).await?.is_some())
+pub async fn has_begun(name: &str) -> Result<bool, JobError> {
+    let step = Write::only(name).step();
+    Ok(operations::load_step(&step).await?.is_some())
 }
 
-/// [`look_again`] right before the first write that uses the paths, and records that in the transaction that looked last. The job keeps
-/// its admissions for a later write that can still be left out, such as that of the other side of a release.
+/// [`look_again`] right before `write`, and records in the transaction that looked last that it began. One that began before the Hub
+/// restarted can have been sent, so it goes on and asks nobody. Any other one still waits and is judged then.
 ///
 /// # Errors
 ///
-/// As [`open`]: the job must not write.
-pub async fn begin_first_write(state: &AppState) -> Result<(), JobError> {
-    Box::pin(async {
-        loop {
-            look_again(state).await?;
-            let begun = db::transaction(async |_| {
-                if is_overtaken().await? {
-                    return Ok(false);
-                }
-                let recorded = operations::record_step(WRITE_BEGUN, &Value::Null).await;
-                recorded.map(|()| true).map_err(laravel::Error::msg)
-            });
-            if begun.await.map_err(db_err)? {
-                return Ok(());
+/// As [`open`], and [`NOT_OPEN`] when something is stopped for the write and a switch takes too long: the job must not write.
+pub async fn begin(state: &AppState, write: Write<'_>) -> Result<(), JobError> {
+    begin_with(state, write, || Box::pin(async { Ok(()) })).await
+}
+
+/// [`begin`] for a `change` of the records that is the write itself. It is made in the same transaction, once.
+///
+/// # Errors
+///
+/// As [`begin`].
+pub async fn begin_with<'a>(
+    state: &AppState,
+    write: Write<'_>,
+    change: impl Fn() -> BoxFuture<'a, db::Result<()>> + Send + Sync,
+) -> Result<(), JobError> {
+    let deadline = write.stopped.then(|| Instant::now() + WHILE_STOPPED);
+    while !has_begun(write.name).await? {
+        look_until(state, deadline).await?;
+        let begun = db::transaction(async |_| {
+            if is_overtaken().await? {
+                return Ok(false);
             }
+            change().await?;
+            let recorded = operations::record_step(&write.step(), &Value::Null).await;
+            recorded.map_err(laravel::Error::msg)?;
+            Ok(true)
+        });
+        // Outside an Operation nothing is recorded.
+        if begun.await.map_err(db_err)? {
+            break;
         }
-    })
-    .await
-}
-
-/// [`begin_first_write`] for the last such write: from here on nothing takes the job back for one of these paths.
-///
-/// # Errors
-///
-/// As [`begin_first_write`].
-pub async fn begin_write(state: &AppState) -> Result<(), JobError> {
-    begin_first_write(state).await?;
-    forget();
+    }
+    if write.last {
+        forget().await?;
+    }
     Ok(())
 }
 
 /// Lets go of what let the running job through: it undoes what it did, and that asks for its own paths.
-pub fn forget() {
-    operations::admissions(Vec::clear);
+///
+/// # Errors
+///
+/// When the step does not go.
+pub async fn forget() -> Result<(), JobError> {
+    if let Some(operation) = operations::current_operation() {
+        let gone = db::delete_operation_step(operation, ADMISSIONS);
+        gone.await.map_err(db_err)?;
+    }
+    Ok(())
 }
 
 /// [`open`] by `records`, which gave the `openings`, and checks the `existing` paths too, which the Operation uses and never
@@ -210,19 +299,25 @@ pub(crate) async fn open_by(
     open_ways(state, records, ways).await
 }
 
-/// [`open_by`] for the `ways` of a proxy. The running job keeps what they were judged by ([`look_again`]).
+/// [`open_by`] for the `ways` of a proxy. The Operation keeps what they were judged by ([`look_again`]).
 ///
 /// # Errors
 ///
 /// As [`open`], and [`NOT_OPEN`] when no record says where one leads, and it can be a strict node.
 async fn open_ways(state: &AppState, records: Records, ways: Ways) -> Result<(), JobError> {
+    open_ways_until(state, records, ways, None).await
+}
+
+/// [`open_ways`] that waits for a switch until `deadline` at most.
+async fn open_ways_until(
+    state: &AppState,
+    records: Records,
+    ways: Ways,
+    deadline: Option<Instant>,
+) -> Result<(), JobError> {
     // Callers nest this deep: its state stays off their stack.
-    let nodes = Box::pin(judge_ways(state, records, ways.clone())).await?;
-    operations::admissions(|kept| {
-        kept.retain(|admission| admission.ways != ways);
-        kept.push(Admission { ways, nodes });
-    });
-    Ok(())
+    let nodes = Box::pin(judge_ways(state, records, ways.clone(), deadline)).await?;
+    Ok(admit(ways, nodes).await.map_err(db_err)?)
 }
 
 /// [`open_ways`]: answers what the ways were judged by on each node.
@@ -230,6 +325,7 @@ async fn judge_ways(
     state: &AppState,
     records: Records,
     ways: Ways,
+    deadline: Option<Instant>,
 ) -> Result<BTreeMap<String, Seen>, JobError> {
     let Ways {
         opened,
@@ -253,7 +349,7 @@ async fn judge_ways(
         records,
         waited,
         seen,
-    } = after_switches(state, records, &nodes).await?;
+    } = after_switches(state, records, &nodes, deadline).await?;
 
     let operation = operation_for(&records, opened.iter().chain(&existing))?;
     for dial in &unknown {
@@ -344,15 +440,16 @@ async fn waited_for(operation: Uuid, node: &str) -> Result<(), JobError> {
 }
 
 /// Waits until every switch of one of `nodes` to strict access that somebody asked for is over, however long its node is away. A failed
-/// or refused switch leaves its node legacy.
+/// or refused switch leaves its node legacy. With a `deadline` it waits no longer than that.
 ///
 /// # Errors
 ///
-/// [`NO_OPERATION`] outside an Operation, which has to wait for one, and a cancel meanwhile.
+/// [`NO_OPERATION`] outside an Operation, which has to wait for one, a cancel meanwhile, and [`NOT_OPEN`] at the `deadline`.
 async fn after_switches(
     state: &AppState,
     records: Records,
     nodes: &BTreeSet<String>,
+    deadline: Option<Instant>,
 ) -> Result<After, JobError> {
     // The switches and what the nodes are belong together, so nothing comes in between.
     let look = async || {
@@ -378,7 +475,8 @@ async fn after_switches(
         let operation = operation.ok_or_else(no_operation)?;
         cancel::wait(async {
             // The end of an Operation releases what it holds, and so does whoever settles an open switch in the node's queue.
-            let mut releases = state.locks.releases(None);
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let mut releases = state.locks.releases(left);
             loop {
                 for node in &switching {
                     waited_for(operation, node).await?;
@@ -388,7 +486,9 @@ async fn after_switches(
                 if switching.is_empty() {
                     return Ok(());
                 }
-                releases.next().await;
+                if !releases.next().await && deadline.is_some() {
+                    return Err(still_switching(&switching));
+                }
             }
         })
         .await?;
@@ -410,6 +510,18 @@ async fn after_switches(
         waited,
         seen,
     })
+}
+
+/// The end of a wait that something is stopped for.
+fn still_switching(nodes: &BTreeSet<String>) -> JobError {
+    let nodes: Vec<_> = nodes.iter().map(String::as_str).collect();
+    JobError::coded(
+        NOT_OPEN,
+        format_args!(
+            "a switch to strict access is still on its way on {}, and what stopped for this Operation does not wait for it any longer: run it again once the switch is over",
+            nodes.join(", ")
+        ),
+    )
 }
 
 /// Checks that the table which the legacy `node` kept lets those of the opened, existing and unknown connections through that lead to it: its
@@ -733,7 +845,7 @@ fn lost(name: &str, node: &str) -> JobError {
 }
 
 /// The ways of a proxy to its upstreams.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Ways {
     /// Those that the records of its Routes give, or will.
     opened: Vec<Opening>,

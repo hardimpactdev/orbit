@@ -26,7 +26,8 @@ use serde_json::{Map, Value, json};
 use super::{
     JobResult, cancel, db_err, load_step, record_step, require_online, send_action, send_step,
 };
-use orbit_hub_core::firewall::{exposures::EndpointNode, paths};
+use orbit_hub_core::firewall::exposures::EndpointNode;
+use orbit_hub_core::firewall::paths::{self, Write};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -715,7 +716,7 @@ async fn create_phases(
                 .map(str::to_owned);
             let prep = timings::entry(PhaseState::Done, work.since.elapsed());
             let made = Box::pin(async {
-                paths::begin_write(state).await?;
+                paths::begin(state, Write::only("create")).await?;
                 send_action(state, &i.node, action::INSTANCE_CREATE, params).await
             });
             let made = match made.await {
@@ -1236,8 +1237,8 @@ pub(crate) struct Side<'a> {
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
-/// refusal sends none. The paths stay open until it ends. That order goes out right after [`paths::begin_write`]. One that goes on
-/// after a Hub restart and had begun with it asks nobody: an order that may run already waits for nobody.
+/// refusal sends none. The paths stay open until it ends. That order goes out right after [`paths::begin`], which
+/// has what let the paths through on record: a job that goes on after a Hub restart does not open them again.
 ///
 /// # Errors
 ///
@@ -1253,7 +1254,7 @@ pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(
     let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
     let opened = json!(opened);
     let is_open = load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened);
-    if is_open && (!super::resumed() || paths::has_begun_write().await?) {
+    if is_open {
         return Ok(());
     }
     for side in sides {
@@ -1564,7 +1565,7 @@ async fn deploy_default(
                     "attachments": attachments,
                     "nested": nested_fleet(&i, &p).await?,
                 });
-                if let Err(refused) = paths::begin_write(state).await {
+                if let Err(refused) = paths::begin(state, Write::only("deploy")).await {
                     jobs::abandon_instance_plan(&plan).await?;
                     return Err(refused);
                 }

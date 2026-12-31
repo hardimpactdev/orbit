@@ -61,8 +61,11 @@ impl Playbook for Ingress {
     fn transfer<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
             let routes = moving(m, &m.from).await?;
-            // The target is about to be the way in, also when its first Route comes later.
-            paths::open_moving_routes(&m.state, &m.from, &m.to, &routes).await?;
+            // The target is about to be the way in, also when its first Route comes later. A publication that a Hub restart cut off
+            // has its paths open already.
+            if load_step(PUBLISHING).await?.is_none() {
+                paths::open_moving_routes(&m.state, &m.from, &m.to, &routes).await?;
+            }
             if routes.is_empty() {
                 return Ok(Value::Null);
             }
@@ -70,7 +73,7 @@ impl Playbook for Ingress {
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
             // A previously computed full projection must reach Caddy before we stage new sites.
             let _send = route_api::claim_send(&m.state, &m.to).await?;
-            paths::begin_write(&m.state).await?;
+            paths::begin(&m.state, paths::Write::only("publish")).await?;
             record_step(PUBLISHING, &json!({})).await?;
             send_step(
                 &m.state,

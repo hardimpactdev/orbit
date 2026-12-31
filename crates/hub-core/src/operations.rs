@@ -421,8 +421,6 @@ struct Steps {
     operation: Uuid,
     sent: Mutex<HashMap<String, u32>>,
     run: std::sync::Arc<cancel::Run>,
-    /// What let the paths of the Operation through that it has yet to use ([`crate::firewall::paths::look_again`]).
-    admissions: Mutex<Vec<crate::firewall::paths::Admission>>,
 }
 
 tokio::task_local! {
@@ -469,14 +467,6 @@ pub fn resumed() -> bool {
 /// boxed: a job inside a job is too large for the stack.
 pub async fn run_part<F: Future>(began: bool, part: F) -> F::Output {
     RESUMED.scope(began && resumed(), Box::pin(part)).await
-}
-
-/// Reads or changes what let the paths of the running job through. None outside a job that sends orders.
-pub(crate) fn admissions<T>(
-    with: impl FnOnce(&mut Vec<crate::firewall::paths::Admission>) -> T,
-) -> Option<T> {
-    let with = |s: &Steps| with(&mut s.admissions.lock().expect("path admissions"));
-    STEPS.try_with(with).ok()
 }
 
 /// The Operation the current job runs for; none outside an Operation.
@@ -1211,7 +1201,6 @@ fn spawn_job<T: Send + 'static>(
         operation,
         sent: Mutex::default(),
         run: std::sync::Arc::clone(&guard.run),
-        admissions: Mutex::default(),
     };
     // laravel's task carries the application context, so the job's queries reach the database.
     laravel::task::spawn(STEPS.scope(steps, async move {
@@ -2804,7 +2793,6 @@ mod order_id_tests {
                         operation,
                         sent: Mutex::default(),
                         run: Default::default(),
-                        admissions: Mutex::default(),
                     },
                     async move {
                         let mut ids = vec![order_id(action::NODE_SETUP, None)];
@@ -2849,7 +2837,6 @@ mod order_id_tests {
                     operation,
                     sent: Mutex::default(),
                     run: Default::default(),
-                    admissions: Mutex::default(),
                 },
                 async {
                     let next = next_order_id(action::INSTANCE_CHECK);
@@ -2885,7 +2872,6 @@ mod order_id_tests {
                     operation,
                     sent: Mutex::default(),
                     run: Default::default(),
-                    admissions: Mutex::default(),
                 },
                 async move {
                     let mut ids = vec![order_id(action::INSTANCE_DESTROY, None)];

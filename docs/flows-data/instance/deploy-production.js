@@ -44,6 +44,7 @@
       "      %%> What it does:",
       "      %%> - before any order goes out, for the Instance's node and, on a split Instance, for its worker node too, so a refusal for one of them stops both",
       "      %%> - each one on another node with strict access has to admit them by then, also when its path is on record already, as before a first deploy. Otherwise the deploy fails with `firewall.path_not_open`",
+      "      %%> - a switch to strict access that comes up on such a node later holds up the next order that uses the path. On a split Instance that is the worker's build, then the stop of the live worker's own work, then the web side. A refusal discards the new release and leaves the live worker at work. Once that has stopped, the web side waits one minute at most, and a refusal starts it again",
       "      %%> - a stored database host always means the server that is attached. When that server's node no longer has the address, a node with strict access cannot admit it, and whoever has the address now opens nothing. The same goes for a server on the Instance's own node",
       "      %%> - each side gets the database host that it reaches, in its `.env` and its network access: the Instance's node the bridge address of a server on it, else the private address; the worker always the private address, as its live and retained releases have it",
       "    end",

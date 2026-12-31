@@ -16,6 +16,7 @@ use super::*;
 use crate::db::clusters::State;
 use crate::db::{Operation, Status, databases as ddb};
 use crate::firewall::fake;
+use crate::locks::{Key, ResourceKind};
 use crate::operations::{JobResult, Resumed, kind};
 use crate::testing::{TestState, instance_on, record_serving};
 
@@ -175,7 +176,7 @@ async fn a_local_job_holds_its_paths_as_its_operation(app: Application) {
 #[laravel::test(app = app)]
 async fn a_cancelled_wait_stays_a_cancel_and_leaves_no_path(app: Application) {
     let state = fleet(&app).await;
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "strict");
+    let key = Key::new(ResourceKind::FirewallSend, "strict");
     let busy = state.locks.try_claim([key]).unwrap();
     let op = operations::record("dev", "proof.path", json!({})).await;
     let op = op.unwrap();
@@ -334,7 +335,7 @@ async fn a_path_waits_for_a_recorded_switch_and_goes_by_what_became_of_it(app: A
     let state = switchable(&app).await;
     let agent = state.bus.agent().unwrap();
     for outcome in ["refused", "put back", "confirmed"] {
-        let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+        let key = Key::new(ResourceKind::FirewallSend, "legacy");
         let busy = state.locks.try_claim([key]).unwrap();
         let switch = asks(&state, Access::Strict).await;
         let (found, mut finding) = tokio::sync::oneshot::channel();
@@ -438,7 +439,7 @@ async fn a_path_that_waited_goes_by_the_rules_of_the_legacy_table_that_stays(app
         let id = rule("legacy", "deny", port, source).await;
         snapshot::deliver(&state, "legacy").await.unwrap();
         reports(&state, "legacy").await;
-        let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+        let key = Key::new(ResourceKind::FirewallSend, "legacy");
         let busy = state.locks.try_claim([key]).unwrap();
         let switch = asks(&state, Access::Strict).await;
         let op = operations::record("dev", "proof.path", json!({})).await;
@@ -478,7 +479,7 @@ async fn rolls_back_under(state: &AppState, steps: Vec<Vec<Opening>>) -> Operati
     let report = fake::report(state, "legacy");
     let reported = crate::presence::test_report(state, report, chrono::Utc::now()).await;
     reported.unwrap();
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    let key = Key::new(ResourceKind::FirewallSend, "legacy");
     let busy = state.locks.claim([key], None).await.unwrap();
     let switch = asks(state, Access::Strict).await;
     let op = operations::record("dev", "proof.path", json!({})).await;
@@ -663,13 +664,17 @@ async fn an_admission_is_judged_again_after_a_switch_that_ended_since(app: Appli
             assert!(!db::firewall::becomes_strict("legacy").await.unwrap());
             let overtaken = db::transaction(async |_| is_overtaken().await);
             assert!(overtaken.await.unwrap());
-            assert!(!has_begun_write().await?);
-            begin_first_write(&state).await?;
-            assert!(has_begun_write().await?);
+            assert!(!has_begun("first").await?);
+            let first = Write {
+                last: false,
+                ..Write::only("first")
+            };
+            begin(&state, first).await?;
+            assert!(has_begun("first").await?);
             assert!(!is_overtaken().await.unwrap());
             // From its last write on, nobody asks the job about them again.
-            begin_write(&state).await?;
-            assert_eq!(operations::admissions(|kept| kept.len()), Some(0));
+            begin(&state, Write::only("second")).await?;
+            assert!(admissions().await.unwrap().is_empty());
             Ok(json!({}))
         })
         .await;
@@ -695,9 +700,29 @@ static SWITCH_IS_OVER: Notify = Notify::const_new();
 /// Has the job of the stopped Hub never go on.
 static HUB_STOPS: Notify = Notify::const_new();
 
+const FIRST: Write<'static> = Write {
+    name: "first",
+    stopped: false,
+    last: false,
+};
+
 fn resumes_a_path(state: &AppState, op: &Operation) -> Option<Resumed> {
     let (state, op) = (state.clone(), op.clone());
     let job: operations::Job = match op.kind.as_str() {
+        kind::NODE_CONVERGE if op.input["began"] == true => Box::pin(async move {
+            begin(&state, FIRST).await?;
+            let second = begin_with(&state, Write::only("second"), || {
+                Box::pin(async {
+                    let written = operations::record_step("written", &json!({})).await;
+                    written.map_err(laravel::Error::msg)
+                })
+            });
+            let refused = second.await.unwrap_err();
+            assert!(operations::load_step("written").await?.is_none());
+            // The first write can have been sent, so it never asks again.
+            begin(&state, FIRST).await?;
+            Err(refused)
+        }),
         kind::NODE_CONVERGE => Box::pin(async move {
             SWITCH_IS_OVER.notified().await;
             open(&state, vec![way("legacy", "dev", 3000)]).await?;
@@ -716,7 +741,7 @@ async fn an_operation_that_waited_goes_by_that_table_after_a_restart_too(app: Ap
     rule("legacy", "deny", "3000", "10.44.0.12").await;
     snapshot::deliver(&state, "legacy").await.unwrap();
     reports(&state, "legacy").await;
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    let key = Key::new(ResourceKind::FirewallSend, "legacy");
     // Nobody of the stopped Hub goes on.
     let _stopped = state.locks.try_claim([key]).unwrap();
     let switch = asks(&state, Access::Strict).await;
@@ -751,6 +776,63 @@ async fn an_operation_that_waited_goes_by_that_table_after_a_restart_too(app: Ap
     assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
 }
 
+/// The Hub stops between two writes of an Operation, with a switch on its way that it never waited for. The write that began goes on,
+/// and the other one is judged by the table that the node kept, by what the Operation has on record.
+#[laravel::test(app = app)]
+async fn a_restart_between_two_writes_judges_the_one_that_did_not_begin(app: Application) {
+    let state = switchable(&app).await;
+    let op = operations::record("dev", kind::NODE_CONVERGE, json!({"began": true}));
+    let op = op.await.unwrap();
+    operations::run(&state, op.clone(), |state| async move {
+        open(&state, vec![way("legacy", "dev", 3000)]).await?;
+        begin(&state, FIRST).await?;
+        rule("legacy", "deny", "3000", "10.44.0.12").await;
+        operations::record_step("ready", &json!({})).await?;
+        std::future::pending().await
+    });
+    while db::operation_step(op.id, "ready").await.unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    reports(&state, "legacy").await;
+    let turn = Key::new(ResourceKind::FirewallSend, "legacy");
+    let _busy = state.locks.claim([turn], None).await.unwrap();
+    let switch = asks(&state, Access::Strict).await;
+    let hub = AppState {
+        locks: crate::locks::Locks::default(),
+        operation_runs: Default::default(),
+        ..AppState::clone(&state)
+    };
+    operations::resume(&hub, resumes_a_path).await.unwrap();
+    let switch = over(&hub, &switch).await;
+    assert_eq!(switch.status, Status::Failed, "{switch:?}");
+    let op = over(&hub, &op).await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    assert!(op.error.unwrap().contains("denies 3000/tcp"));
+}
+
+/// Something is stopped for the write, so it does not wait for a switch however long that takes.
+#[laravel::test(app = app)]
+async fn a_write_that_something_is_stopped_for_gives_up_on_a_switch(app: Application) {
+    let state = switchable(&app).await;
+    let op = run(&state, |state| async move {
+        open(&state, vec![way("legacy", "dev", 3000)]).await?;
+        let turn = Key::new(ResourceKind::FirewallSend, "legacy");
+        let _busy = state.locks.claim([turn], None).await.unwrap();
+        asks(&state, Access::Strict).await;
+        let write = Write {
+            stopped: true,
+            ..Write::only("second")
+        };
+        let refused = begin(&state, write).await.unwrap_err();
+        assert!(!has_begun("second").await?);
+        Err(refused)
+    })
+    .await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    assert!(op.error.unwrap().contains("still on its way on legacy"));
+}
+
 /// The Operation was let through by the legacy table, and still uses the path when somebody asks for strict access.
 #[laravel::test(app = app)]
 async fn a_switch_takes_along_the_path_of_an_operation_that_was_first(app: Application) {
@@ -775,7 +857,7 @@ async fn a_switch_takes_along_the_path_of_an_operation_that_was_first(app: Appli
 #[laravel::test(app = app)]
 async fn a_queued_switch_holds_up_no_other_path_and_a_wait_can_be_cancelled(app: Application) {
     let state = switchable(&app).await;
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    let key = Key::new(ResourceKind::FirewallSend, "legacy");
     let _busy = state.locks.try_claim([key]).unwrap();
     let back = asks(&state, Access::Legacy).await;
     let passes = async |node: &'static str| {
@@ -1213,7 +1295,7 @@ async fn an_unconfirmed_path_refuses_and_keeps_the_served_site(app: Application)
     let now = chrono::Utc::now();
     let back = crate::presence::test_come_online(&state, "strict", now).await;
     back.unwrap();
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "strict");
+    let key = Key::new(ResourceKind::FirewallSend, "strict");
     let busy = state.locks.claim([key], None).await.unwrap();
     let op = operations::record("dev", "proof.path", json!({})).await;
     let op = op.unwrap();

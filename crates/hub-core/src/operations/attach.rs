@@ -45,7 +45,10 @@ use crate::{
         node_services as nsdb,
         websockets::{self as wdb, App},
     },
-    firewall::{exposures::Records, paths},
+    firewall::{
+        exposures::Records,
+        paths::{self, Write},
+    },
     split_services,
 };
 
@@ -1557,7 +1560,11 @@ pub async fn rebind_websocket(
             web_access_with_split_services(state, i, worker_node, access, &read_step).await?;
     }
     // Its ways were opened with those of every other Instance that moves.
-    paths::look_again(state).await?;
+    let rebind = Write {
+        last: false,
+        ..Write::only(step)
+    };
+    paths::begin(state, rebind).await?;
     let mut answers = Vec::new();
     for order in &orders {
         let params = change.access_params(&order.access, order.role);
@@ -1773,7 +1780,7 @@ where
     }
     // The worker can have taken longer to answer than a node takes for a whole switch. From the first order on the change has begun.
     if begun.is_none() {
-        paths::begin_write(&state).await?;
+        paths::begin(&state, Write::only(step)).await?;
     }
     let unfinished = match begun {
         Some(_) => begun,

@@ -1899,7 +1899,7 @@ async fn admit(state: &AppState, node: &str, candidates: &[Route]) -> Result<(),
     }
     // One of them can have waited for a while, and the send for its turn since the Routers were checked.
     paths::look_again(state).await?;
-    paths::forget();
+    paths::forget().await?;
     Ok(())
 }
 

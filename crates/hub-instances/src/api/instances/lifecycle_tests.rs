@@ -3304,7 +3304,7 @@ fn artifact() -> String {
 
 /// A single-node production Instance of Project `slug` on `node` with a live and an old release, its recorded artifact
 /// and an active public Route.
-async fn production_on(node: &str, slug: &str) -> i64 {
+pub(super) async fn production_on(node: &str, slug: &str) -> i64 {
     let now = Utc::now();
     let id = instance_on(node, slug, "laravel-app", "active").await;
     idb::set_production(id, id, "main", LIVE, now)
@@ -3342,7 +3342,7 @@ async fn production_on(node: &str, slug: &str) -> i64 {
     id
 }
 
-fn production_transfer_answer(
+pub(super) fn production_transfer_answer(
     kind: &str,
     params: &Value,
 ) -> Result<Value, orbit_proto::ActionError> {
@@ -3874,7 +3874,10 @@ static REFUSED_RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 
 /// The production transfer agent, with a retained worker that serves `LIVE` and an SSR service bound to the source web
 /// node, and Incus peer trust. A `fail-restore` transfer's worker refuses its first `restore_quiesced`.
-fn split_transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+pub(super) fn split_transfer_answer(
+    kind: &str,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
     let transfer = params["transfer"].as_str().unwrap_or_default();
     match kind {
         action::INSTANCE_RELEASE_READ => Ok(json!({

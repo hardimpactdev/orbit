@@ -23,7 +23,7 @@ use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use orbit_hub_core::firewall::paths;
+use orbit_hub_core::firewall::paths::{self, Write};
 use orbit_proto::action;
 use orbit_proto::production::{
     Capacity, ExposedService, HEALTH_PATH, Memory, SettleGrants, SplitCutoverPhase,
@@ -1033,7 +1033,11 @@ async fn release_split(
         &exposed_services,
     );
     // The web side gets the release only once the worker has built it, and can still go without.
-    if let Err(refused) = paths::begin_first_write(state).await {
+    let worker = Write {
+        last: false,
+        ..Write::only("worker")
+    };
+    if let Err(refused) = paths::begin(state, worker).await {
         jobs::abandon_instance_plan(&prepared).await?;
         return Err(refused);
     }
@@ -1087,22 +1091,30 @@ async fn release_split(
     let build_bytes = worker_prep["build_bytes"].as_u64().unwrap_or(0);
     let worker_units = worker_prep["units"].clone();
 
-    // Stage 2: quiesce previous worker's timers & non-exposed Processes while keeping old SSR alive.
-    let quiesced = match send_step(
-        state,
-        worker_node,
-        action::INSTANCE_SPLIT_WORKER_CUTOVER,
-        "worker-quiesce",
-        json!({
-            "phase": SplitCutoverPhase::QuiescePrevious,
-            "instance_id": i.id,
-            "commit": commit,
-            "previous": i.release_live,
-            "operation": operation,
-        }),
-    )
-    .await
-    {
+    // Stage 2: quiesce previous worker's timers & non-exposed Processes while keeping old SSR alive. The build took its time, and they
+    // work on until the web side may go on.
+    let quiesced = Box::pin(async {
+        let cutover = Write {
+            last: false,
+            ..Write::only("cutover")
+        };
+        paths::begin(state, cutover).await?;
+        send_step(
+            state,
+            worker_node,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            "worker-quiesce",
+            json!({
+                "phase": SplitCutoverPhase::QuiescePrevious,
+                "instance_id": i.id,
+                "commit": commit,
+                "previous": i.release_live,
+                "operation": operation,
+            }),
+        )
+        .await
+    });
+    let quiesced = match quiesced.await {
         Ok(out) => out,
         Err(e) => {
             let abort_res = super::cancel::settling(send_step(
@@ -1156,7 +1168,7 @@ async fn release_split(
         "runtime": spec.runtime,
     });
     let web_res = Box::pin(async {
-        paths::begin_write(state).await?;
+        paths::begin(state, WEB_SIDE).await?;
         send_step(
             state,
             &i.node,
@@ -1239,7 +1251,7 @@ async fn release(
     };
     params["source_token"] = json!(source_token);
     // The capacity of the node was read since the paths were open.
-    if let Err(refused) = paths::begin_write(state).await {
+    if let Err(refused) = paths::begin(state, Write::only("release")).await {
         jobs::abandon_instance_plan(&prepared).await?;
         return Err(refused);
     }
@@ -1337,7 +1349,7 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
-    if let Err(refused) = paths::begin_write(state).await {
+    if let Err(refused) = paths::begin(state, Write::only("rollback")).await {
         jobs::abandon_instance_plan(&prepared).await?;
         return Err(refused);
     }
@@ -1360,6 +1372,13 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     )
     .await
 }
+
+/// The web half of a split release or rollback. The live worker's own work has stopped by then, and starts again when it is refused.
+const WEB_SIDE: Write<'static> = Write {
+    name: "web",
+    stopped: true,
+    last: true,
+};
 
 /// Paired zero-transfer rollback across `worker_node` and web `i.node`.
 #[expect(
@@ -1395,7 +1414,12 @@ async fn roll_back_split(
         worker: None,
         ..given
     };
-    if let Err(refused) = paths::begin_first_write(state).await {
+    // Its first order stops the live worker's work.
+    let worker = Write {
+        last: false,
+        ..Write::only("worker")
+    };
+    if let Err(refused) = paths::begin(state, worker).await {
         jobs::abandon_instance_plan(&prepared).await?;
         return Err(refused);
     }
@@ -1513,7 +1537,7 @@ async fn roll_back_split(
         "runtime": spec.runtime,
     });
     let web_res = Box::pin(async {
-        paths::begin_write(state).await?;
+        paths::begin(state, WEB_SIDE).await?;
         send_step(
             state,
             &i.node,

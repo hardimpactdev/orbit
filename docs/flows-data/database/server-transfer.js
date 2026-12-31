@@ -68,6 +68,7 @@
       "    %%> - when a step fails, removes the container and the volume this import made",
       "    D-->>GW: Receipt · address · bridge address · version",
       "    Note over GW: Ownership switch<br/>one transaction: server node and addresses to destination · previous status back · record forward.switch",
+      "    %%> - the same transaction checks the opened paths again. When a switch to strict access came up on the destination since, the move waits until it is over, one minute at most because the source is stopped, and goes by the table that the destination has then. A refusal (`firewall.path_not_open`) changes no record, and the source serves again",
       "    %%> From the switch on, the destination serves the server and takes writes: the transfer never removes it and never goes back to the source.",
       "    %%> Each step after the switch records itself and is tried again with fresh order ids.",
       "    loop each attached Instance",

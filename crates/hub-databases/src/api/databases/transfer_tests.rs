@@ -1014,6 +1014,130 @@ async fn a_destination_that_is_switched_during_the_export_is_judged_before_the_m
     assert_eq!(held_paths::list().await.unwrap(), []);
 }
 
+/// The Hub restarts during the export of a move, or while the move waits for a switch of its destination that came meanwhile. The placement still goes by the
+/// table that the switch left, here the former one, and the export and the import are not done again.
+async fn a_move_restarts(app: Application, during_export: bool, denied: bool) {
+    use orbit_proto::firewall::exposure::Access;
+
+    let s = state(&app).await;
+    let [local, split] = consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let settled = async || {
+        snapshot::deliver(&s, "db2").await.unwrap();
+        let reported = crate::presence::test_report(&s, fake::report(&s, "db2"), Utc::now());
+        reported.await.unwrap();
+    };
+    db::set_nats_key("db2", "synthetic-db2").await.unwrap();
+    db::record_seal_key("db2", &agent.seal_key("db2"))
+        .await
+        .unwrap();
+    agent.firewall("db2", |f| f.tells_access = true);
+    fake::announce_access(&s, "db2");
+    settled().await;
+    let limit = std::time::Duration::from_secs(10);
+    let legacy = snapshot::switch::request(&s, "db2", Access::Legacy).await;
+    let legacy = operations::wait_settled(&s, legacy.unwrap().unwrap().id, limit).await;
+    assert!(legacy.is_ok_and(|ended| ended.status == db::Status::Succeeded));
+    if denied {
+        let deny = db::firewall::NewRule {
+            node: "db2",
+            action: "deny",
+            port: "5432",
+            protocol: "tcp",
+            source: WORKER,
+            label: None,
+        };
+        db::firewall::insert(&deny, Utc::now()).await.unwrap();
+        let held = "UPDATE firewall_rules SET status = 'active', held = 1";
+        db::sql(held).unwrap().statement().await.unwrap();
+    }
+    settled().await;
+    let before = work(&s).len();
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_EXPORT);
+    let plan = super::transfer::Plan {
+        server_id: server().await.id,
+        slug: "pg".into(),
+        driver: "pgsql".into(),
+        source: "db".into(),
+        destination: "db2".into(),
+        address: DB2.into(),
+        transfer: "restarted-0".into(),
+        previous: "active".into(),
+        instance_ids: vec![local, split],
+    };
+    let op = operations::record("db", super::kind::SERVER_TRANSFER, plan.input());
+    let op = op.await.unwrap();
+    let stops = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (stopped, job) = (stops.clone(), super::transfer::resume(&s, &op).unwrap());
+    operations::run(&s, op.clone(), |_| async move {
+        tokio::select! {
+            done = job => done,
+            () = stopped.notified() => std::future::pending().await,
+        }
+    });
+    agent.wait_for_held_receipt().await;
+    let turn = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "db2");
+    let _turn = s.locks.claim([turn], None).await.unwrap();
+    let switch = snapshot::switch::request(&s, "db2", Access::Strict).await;
+    switch.unwrap().unwrap();
+    if !during_export {
+        s.bus.release_held();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(server().await.node, "db", "the switch is not over");
+
+    // The former job is dropped where it is.
+    stops.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    agent.hold(false);
+    agent.drain_pending();
+    let hub = crate::AppState {
+        locks: crate::locks::Locks::default(),
+        operation_runs: Default::default(),
+        ..crate::AppState::clone(&s)
+    };
+    let resumed = operations::resume(&hub, |s, op| {
+        if op.kind == "firewall.access" {
+            let job = snapshot::switch::resume(s.clone(), op.clone());
+            return Some((Box::pin(job) as operations::Job).into());
+        }
+        super::transfer::resume(s, op).map(Into::into)
+    });
+    resumed.await.unwrap();
+    let Ok(done) = operations::wait_settled(&hub, op.id, limit).await else {
+        panic!("denied: {denied}: still open");
+    };
+    let sent: Vec<_> = work(&s).split_off(before);
+    let count = |kind: &str| sent.iter().filter(|(_, sent)| sent == kind).count();
+    assert_eq!(count(action::DATABASE_SERVER_TRANSFER_EXPORT), 1);
+    assert_eq!(count(action::DATABASE_SERVER_TRANSFER_IMPORT), 1);
+    let node = server().await.node;
+    if denied {
+        let refused = Some(paths::NOT_OPEN);
+        assert_eq!(done.error_code.as_deref(), refused, "{done:?}");
+        assert_eq!(node, "db");
+        assert_eq!(count(action::DATABASE_SERVER_TRANSFER_RESTORE), 1);
+    } else {
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        assert_eq!(node, "db2");
+    }
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_restarted_move_goes_by_the_deny_of_the_table_that_stayed(app: Application) {
+    a_move_restarts(app, false, true).await;
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_move_restarted_during_its_export_goes_by_that_deny_too(app: Application) {
+    a_move_restarts(app, true, true).await;
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_restarted_move_goes_on_by_the_table_that_stayed(app: Application) {
+    a_move_restarts(app, false, false).await;
+}
+
 /// Every node with an attached Instance, a worker's too, gets in at the destination before the source stops, and at the source until
 /// the move ended. A node without one never does. What another server on the source gives stays.
 #[laravel::test(app = moving_app)]

@@ -13,6 +13,7 @@ use orbit_proto::action;
 use orbit_proto::firewall::Snapshot;
 use orbit_proto::firewall::exposure::{Access, Source};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::api::instances::tests::instance_on;
 use crate::api::tests::{TestState, call, finished, state};
@@ -839,10 +840,7 @@ async fn overtaken(
         assert!(!db::firewall::becomes_strict("data").await.unwrap());
         assert_eq!(sent(), before, "{slow} comes first");
         if meanwhile == Queued {
-            let turn = Key::new(ResourceKind::FirewallSend, "data");
-            let busy = s.locks.claim([turn], None).await.unwrap();
-            let switch = snapshot::switch::request(s, "data", Access::Strict).await;
-            let switch = switch.unwrap().unwrap();
+            let (busy, switch) = queued(s).await;
             agent.hold(false);
             release_but(s, "none");
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -865,6 +863,79 @@ async fn overtaken(
         }
     };
     tokio::join!(job, watches).0
+}
+
+/// Somebody asks for strict access to `data` while another sender has its turn: the switch waits until that one is gone.
+async fn queued(s: &TestState) -> (impl Sized, db::Operation) {
+    let turn = Key::new(ResourceKind::FirewallSend, "data");
+    let busy = s.locks.claim([turn], None).await.unwrap();
+    let switch = snapshot::switch::request(s, "data", Access::Strict).await;
+    (busy, switch.unwrap().unwrap())
+}
+
+/// Runs `job`, holds its first receipt of `slow`, and queues a strict switch of `data` that nothing ends before the job does. Answers
+/// the job's Operation.
+async fn outwaited(s: &TestState, slow: &str, job: impl Future<Output = Value>) -> Value {
+    let agent = s.bus.agent().unwrap().clone();
+    settled(s).await;
+    agent.hold_kind(slow);
+    let queues = async {
+        agent.wait_for_held_receipt().await;
+        let (busy, switch) = queued(s).await;
+        agent.hold(false);
+        release_but(s, "none");
+        (busy, switch)
+    };
+    let job = async { tokio::time::timeout(Duration::from_secs(20), job).await };
+    let (done, (busy, switch)) = tokio::join!(job, queues);
+    let done = done.expect("the job ends before the switch");
+    assert!(db::firewall::becomes_strict("data").await.unwrap());
+    drop(busy);
+    let ended = operations::wait_settled(s, switch.id, Duration::from_secs(10)).await;
+    assert!(ended.is_ok_and(|ended| ended.status == db::Status::Succeeded));
+    done
+}
+
+/// The phases of the worker's cutover orders after the first `before` orders.
+fn phases(s: &TestState, before: usize) -> Vec<String> {
+    let runs = runs(s).split_off(before).into_iter();
+    let cutovers = runs.filter(|run| run.kind == action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    let phases = cutovers.map(|run| run.params["phase"].as_str().unwrap().to_owned());
+    phases.collect()
+}
+
+/// Runs the durable `kind` with `input` on `web` until its Hub `stops`, which drops the job where it is.
+async fn until(s: &TestState, stops: &Arc<Notify>, kind: &str, input: Value) -> db::Operation {
+    let op = operations::record("web", kind, input).await.unwrap();
+    let job = operations::resumable(s, &op).unwrap();
+    let stops = Arc::clone(stops);
+    operations::run(s, op.clone(), |_| async move {
+        tokio::select! {
+            done = job => done,
+            () = stops.notified() => std::future::pending().await,
+        }
+    });
+    op
+}
+
+/// The Hub `stops`, and starts again.
+async fn restarted(s: &TestState, stops: &Notify) -> crate::AppState {
+    stops.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let hub = crate::AppState {
+        locks: crate::locks::Locks::default(),
+        operation_runs: Default::default(),
+        ..crate::AppState::clone(s)
+    };
+    let resumed = operations::resume(&hub, |s, op| {
+        if op.kind == "firewall.access" {
+            let job: operations::Job = Box::pin(snapshot::switch::resume(s.clone(), op.clone()));
+            return Some(job.into());
+        }
+        operations::resumable(s, op).map(Into::into)
+    });
+    resumed.await.unwrap();
+    hub
 }
 
 /// `data` is legacy again, without the rule.
@@ -946,6 +1017,393 @@ async fn a_split_release_goes_by_a_switch_before_each_of_its_sides(app: Applicat
     let done = overtaken(&s, (prepare, web), Queued, deploy(&s, id, COMMIT)).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(admitted(&s), BOTH);
+}
+
+/// The live worker works on until its successor may go on: it stops for a release that nothing is in the way of any more.
+#[laravel::test(app = app)]
+async fn a_split_release_leaves_the_live_worker_at_work_until_the_switch_is_over(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = production("shop", Some("worker")).await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    let done = deploy(&s, id, COMMIT).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let prepare = action::INSTANCE_SPLIT_WORKER_PREPARE;
+    let writes = (prepare, action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    for meanwhile in [Strict, PutBack, Queued] {
+        let rule = deny(&s, "8080", "10.44.0.11").await;
+        let before = runs(&s).len();
+        let done = overtaken(&s, writes, meanwhile, deploy(&s, id, NEXT)).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{meanwhile:?}: {done}");
+        // The candidate goes. Nobody stopped the live worker.
+        assert_eq!(phases(&s, before), ["abort_candidate"], "{meanwhile:?}");
+        assert_eq!(positions(&s, action::INSTANCE_SPLIT_WEB_DEPLOY).len(), 1);
+        back_to_legacy(&s, Some(rule)).await;
+    }
+    let before = runs(&s).len();
+    let done = overtaken(&s, writes, Queued, deploy(&s, id, NEXT)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let cutover = ["quiesce_previous", "activate_candidate"];
+    assert_eq!(phases(&s, before), cutover);
+}
+
+/// Somebody asks for strict access once the live worker has stopped. The web side still goes by that switch, for a release and for a
+/// rollback, and a switch that does not end brings the live worker back to its work.
+#[laravel::test(app = app)]
+async fn a_stopped_worker_does_not_wait_for_a_switch_forever(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = production("shop", Some("worker")).await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    for commit in [COMMIT, NEXT] {
+        let done = deploy(&s, id, commit).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    let (cutover, web) = (
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        action::INSTANCE_SPLIT_WEB_DEPLOY,
+    );
+    let sent = positions(&s, web).len();
+    let path = format!("/api/v1/instances/{id}/rollback");
+    for (rolls_back, stopped) in [(false, "quiesce_previous"), (true, "rollback_prepare")] {
+        let job = async || {
+            if rolls_back {
+                operate(&s, &path, json!({})).await
+            } else {
+                deploy(&s, id, &"5".repeat(40)).await
+            }
+        };
+        let rule = deny(&s, "8080", "10.44.0.11").await;
+        for meanwhile in [Strict, PutBack, Queued] {
+            let before = runs(&s).len();
+            let done = overtaken(&s, (cutover, web), meanwhile, job()).await;
+            assert_eq!(done["error_code"], paths::NOT_OPEN, "{meanwhile:?}: {done}");
+            assert_eq!(phases(&s, before), [stopped, "abort_candidate"]);
+            back_to_legacy(&s, None).await;
+        }
+        allow(&s, rule).await;
+        let before = runs(&s).len();
+        let done = outwaited(&s, cutover, job()).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(phases(&s, before), [stopped, "abort_candidate"]);
+        assert_eq!(positions(&s, web).len(), sent);
+        back_to_legacy(&s, None).await;
+    }
+    let done = overtaken(&s, (cutover, web), Queued, deploy(&s, id, &"5".repeat(40))).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// The Hub restarts while a release waits between its two sides, for a strict switch that came during the worker's order `slow` and is
+/// still queued or `is_out`. The first is over then and leaves the former table, and the other one is confirmed. What the worker did
+/// stays done, and the web side goes by the table that came of it.
+async fn a_split_release_restarts(app: Application, slow: &str, is_out: bool, denied: bool) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = production("shop", Some("worker")).await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (prepare, web) = (
+        action::INSTANCE_SPLIT_WORKER_PREPARE,
+        action::INSTANCE_SPLIT_WEB_DEPLOY,
+    );
+    let live = deploy(&s, id, COMMIT).await;
+    assert_eq!(live["status"], "succeeded", "{live}");
+    if denied {
+        deny(&s, "8080", "10.44.0.11").await;
+    }
+    settled(&s).await;
+    let before = runs(&s).len();
+    let count = |kind: &str| {
+        let runs = runs(&s).split_off(before);
+        runs.iter().filter(|run| run.kind == kind).count()
+    };
+    agent.hold_kind(slow);
+    let stops = Arc::new(Notify::new());
+    let input = json!({"instance_id": id, "commit": NEXT, "origin": "manual"});
+    let op = until(&s, &stops, operations::kinds::instances::DEPLOY, input).await;
+    agent.wait_for_held_receipt().await;
+    let _turn = if is_out {
+        agent.hold_kind(action::FIREWALL_APPLY);
+        let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+        switch.unwrap().unwrap();
+        agent.wait_for_held_receipt().await;
+        let order = runs(&s).into_iter().rfind(|run| run.kind == slow);
+        assert!(s.bus.release_order(&order.unwrap().order));
+        None
+    } else {
+        let (turn, _) = queued(&s).await;
+        agent.hold(false);
+        release_but(&s, "none");
+        Some(turn)
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((count(prepare), count(web)), (1, 0));
+    let mut worker = Vec::new();
+    if slow != prepare {
+        worker.push("quiesce_previous");
+    }
+    assert_eq!(phases(&s, before), worker);
+
+    agent.hold(false);
+    agent.drain_pending();
+    let hub = restarted(&s, &stops).await;
+    settled_report(&hub).await;
+    let Ok(done) = operations::wait_settled(&hub, op.id, Duration::from_secs(15)).await else {
+        panic!("the release is still open");
+    };
+    let access = db::get_node("data").await.unwrap().unwrap();
+    assert_eq!(access.firewall.access == Access::Strict, is_out);
+    assert_eq!(count(prepare), 1);
+    if denied {
+        let refused = Some(paths::NOT_OPEN);
+        assert_eq!(done.error_code.as_deref(), refused, "{done:?}");
+        assert_eq!(count(web), 0);
+        worker.push("abort_candidate");
+        assert_eq!(phases(&s, before), worker);
+    } else {
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        assert_eq!(count(web), 1);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn a_restarted_split_release_goes_by_the_deny_of_the_table_that_stayed(app: Application) {
+    a_split_release_restarts(app, action::INSTANCE_SPLIT_WORKER_PREPARE, false, true).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_restart_with_a_stopped_worker_goes_by_that_deny_too(app: Application) {
+    a_split_release_restarts(app, action::INSTANCE_SPLIT_WORKER_CUTOVER, false, true).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_restarted_split_release_goes_by_the_deny_of_the_strict_table(app: Application) {
+    a_split_release_restarts(app, action::INSTANCE_SPLIT_WORKER_PREPARE, true, true).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_restarted_split_release_goes_on_by_the_table_that_stayed(app: Application) {
+    a_split_release_restarts(app, action::INSTANCE_SPLIT_WORKER_PREPARE, false, false).await;
+}
+
+#[laravel::test(app = app)]
+async fn a_restarted_split_release_goes_on_by_the_strict_table(app: Application) {
+    a_split_release_restarts(app, action::INSTANCE_SPLIT_WORKER_PREPARE, true, false).await;
+}
+
+fn moving_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(super::lifecycle_tests::production_transfer_answer);
+        s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+fn split_moving_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(super::lifecycle_tests::split_transfer_answer);
+        s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// An Instance on `web` that attaches a service on `data` and can move to `other`.
+async fn movable(s: &TestState, role: &str) -> i64 {
+    switchable(s).await;
+    for node in ["web", "worker", "other"] {
+        let active = db::set_role(node, role, "active", Utc::now());
+        active.await.unwrap();
+    }
+    let id = if role == "app-prod" {
+        super::lifecycle_tests::production_on("web", "shop").await
+    } else {
+        instance_on("web", "shop", "laravel-app", "active").await
+    };
+    attach_service(id, "10.44.0.10", 8080).await;
+    id
+}
+
+async fn transfer(s: &TestState, id: i64, to: &str) -> Value {
+    let path = format!("/api/v1/instances/{id}/transfer");
+    operate(s, &path, json!({"node": to})).await
+}
+
+/// Where `id` is, and the orders about it that each of the nodes got after the first `before` ones, without questions to them.
+async fn moves(s: &TestState, id: i64, before: usize) -> (String, Vec<(String, String)>) {
+    let moves = [
+        action::INSTANCE_TRANSFER_EXPORT,
+        action::INSTANCE_TRANSFER_IMPORT,
+        action::INSTANCE_TRANSFER_RESTORE,
+        action::INSTANCE_CONNECTION_ENVIRONMENT,
+        action::INSTANCE_WAKE,
+        action::INSTANCE_DESTROY,
+    ];
+    let runs = runs(s).split_off(before).into_iter();
+    let runs = runs.filter(|run| moves.contains(&run.kind.as_str()));
+    let node = idb::get(id).await.unwrap().unwrap().node;
+    (node, runs.map(|run| (run.node, run.kind)).collect())
+}
+
+/// The source came back as it was, and the destination got nothing at all.
+async fn put_back(s: &TestState, id: i64, before: usize, done: &Value) {
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    let (node, mut moves) = moves(s, id, before).await;
+    // A development Instance is restored asleep.
+    moves.retain(|(node, kind)| (node.as_str(), kind.as_str()) != ("web", action::INSTANCE_WAKE));
+    let source = |kind: &str| ("web".to_owned(), kind.to_owned());
+    let expected = [
+        source(action::INSTANCE_TRANSFER_EXPORT),
+        source(action::INSTANCE_TRANSFER_RESTORE),
+    ];
+    assert_eq!((node.as_str(), &*moves), ("web", &expected[..]));
+    assert_eq!(held_paths::list().await.unwrap(), []);
+}
+
+/// The import starts what the Instance runs, with its attachments. So it is the last order that a switch can still hold up or stop:
+/// one of the source's exports comes back, and what the destination wrote since is never thrown away for a rule.
+async fn moves_by_a_switch(s: &TestState, id: i64) {
+    let (export, import) = (
+        action::INSTANCE_TRANSFER_EXPORT,
+        action::INSTANCE_TRANSFER_IMPORT,
+    );
+    for meanwhile in [Strict, PutBack, Queued] {
+        let rule = deny(s, "8080", "10.44.0.13").await;
+        let before = runs(s).len();
+        let done = overtaken(s, (export, import), meanwhile, transfer(s, id, "other")).await;
+        put_back(s, id, before, &done).await;
+        back_to_legacy(s, Some(rule)).await;
+    }
+    // The source is down, so it does not wait for a switch that does not end.
+    let before = runs(s).len();
+    let done = outwaited(s, export, transfer(s, id, "other")).await;
+    put_back(s, id, before, &done).await;
+    back_to_legacy(s, None).await;
+
+    let done = overtaken(s, (export, import), Queued, transfer(s, id, "other")).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(moves(s, id, 0).await.0, "other");
+    back_to_legacy(s, None).await;
+
+    // Back again. The destination may have written by now.
+    let restore = action::INSTANCE_TRANSFER_RESTORE;
+    for (meanwhile, to, address) in [
+        (Strict, "web", "10.44.0.11"),
+        (PutBack, "other", "10.44.0.13"),
+        (Queued, "web", "10.44.0.11"),
+    ] {
+        let rule = deny(s, "8080", address).await;
+        let before = runs(s).len();
+        let done = overtaken(s, (import, restore), meanwhile, transfer(s, id, to)).await;
+        assert_eq!(done["status"], "succeeded", "{meanwhile:?}: {done}");
+        let (node, moves) = moves(s, id, before).await;
+        assert_eq!(node, to);
+        let destroyed = moves.iter().filter(|(_, k)| k == action::INSTANCE_DESTROY);
+        assert!(destroyed.clone().all(|(node, _)| node != to), "{moves:?}");
+        back_to_legacy(s, Some(rule)).await;
+    }
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_production_transfer_goes_by_a_switch_before_its_import(app: Application) {
+    let s = state(&app).await;
+    let id = movable(&s, "app-prod").await;
+    moves_by_a_switch(&s, id).await;
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_development_transfer_goes_by_a_switch_before_its_import(app: Application) {
+    let s = state(&app).await;
+    let id = movable(&s, "app-dev").await;
+    moves_by_a_switch(&s, id).await;
+}
+
+/// The retained worker keeps its services at the source until the destination may import, and works again when it may not.
+#[laravel::test(app = split_moving_app)]
+async fn a_split_transfer_goes_by_a_switch_before_the_worker_turns_to_the_destination(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = movable(&s, "app-prod").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let writes = (
+        action::INSTANCE_TRANSFER_EXPORT,
+        action::INSTANCE_TRANSFER_IMPORT,
+    );
+    for meanwhile in [Strict, PutBack, Queued] {
+        let rule = deny(&s, "8080", "10.44.0.13").await;
+        let before = runs(&s).len();
+        let done = overtaken(&s, writes, meanwhile, transfer(&s, id, "other")).await;
+        put_back(&s, id, before, &done).await;
+        assert_eq!(
+            phases(&s, before),
+            ["quiesce_previous", "restore_quiesced"],
+            "{meanwhile:?}"
+        );
+        back_to_legacy(&s, Some(rule)).await;
+    }
+    // The worker has stopped before the source does.
+    let before = runs(&s).len();
+    let cutover = action::INSTANCE_SPLIT_WORKER_CUTOVER;
+    let done = outwaited(&s, cutover, transfer(&s, id, "other")).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(phases(&s, before), ["quiesce_previous", "restore_quiesced"]);
+    assert_eq!(
+        positions(&s, action::INSTANCE_TRANSFER_EXPORT).len(),
+        3,
+        "nothing is exported"
+    );
+    back_to_legacy(&s, None).await;
+    let done = overtaken(&s, writes, Queued, transfer(&s, id, "other")).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// The Hub restarts while a transfer waits before its import.
+async fn a_transfer_restarts(app: Application, denied: bool) {
+    let s = state(&app).await;
+    let id = movable(&s, "app-prod").await;
+    let agent = s.bus.agent().unwrap().clone();
+    if denied {
+        deny(&s, "8080", "10.44.0.13").await;
+    }
+    settled(&s).await;
+    let before = runs(&s).len();
+    agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+    let stops = Arc::new(Notify::new());
+    let instance = idb::get(id).await.unwrap().unwrap();
+    let plan = super::transfer::production_plan(&s, &instance, "other", None).await;
+    let plan = plan.unwrap();
+    let op = until(
+        &s,
+        &stops,
+        operations::kinds::INSTANCE_TRANSFER,
+        plan.input(),
+    )
+    .await;
+    agent.wait_for_held_receipt().await;
+    let (_turn, _) = queued(&s).await;
+    agent.hold(false);
+    release_but(&s, "none");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hub = restarted(&s, &stops).await;
+    let Ok(op) = operations::wait_settled(&hub, op.id, Duration::from_secs(15)).await else {
+        panic!("the transfer is still open");
+    };
+    if denied {
+        put_back(&s, id, before, &json!({"error_code": op.error_code})).await;
+    } else {
+        assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+        assert_eq!(moves(&s, id, before).await.0, "other");
+    }
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_restarted_transfer_goes_by_the_deny_of_the_table_that_stayed(app: Application) {
+    a_transfer_restarts(app, true).await;
+}
+
+#[laravel::test(app = moving_app)]
+async fn a_restarted_transfer_goes_on_by_the_table_that_stayed(app: Application) {
+    a_transfer_restarts(app, false).await;
 }
 
 /// A default that sleeps wakes first, which takes its time as well.
@@ -1944,7 +2402,7 @@ async fn settled(s: &TestState) {
     settled_report(s).await;
 }
 
-async fn settled_report(s: &TestState) {
+async fn settled_report(s: &crate::AppState) {
     let report = fake::report(s, "data");
     let reported = crate::presence::test_report(s, report, Utc::now()).await;
     reported.unwrap();

@@ -112,12 +112,14 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         moving.push(instance);
     }
     if rollback {
-        paths::forget();
+        paths::forget().await?;
         let mut failure = None;
         for instance in &moving {
             let restored = async {
-                attach::open_rebind(&m.state, instance, listeners).await?;
                 let step = format!("restore-{}", instance.id);
+                if !paths::has_begun(&step).await? {
+                    attach::open_rebind(&m.state, instance, listeners).await?;
+                }
                 attach::rebind_websocket(&m.state, instance, listeners, &step).await
             };
             if let Err(error) = restored.await {
@@ -139,8 +141,7 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         let step = format!("switch-{}", instance.id);
         attach::rebind_websocket(&m.state, instance, listeners, &step).await?;
     }
-    paths::forget();
-    Ok(())
+    paths::forget().await
 }
 
 /// The step before the first order to Instance `id`.

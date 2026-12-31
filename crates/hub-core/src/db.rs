@@ -1570,6 +1570,36 @@ pub async fn put_operation_step(
     Ok(())
 }
 
+/// [`put_operation_step`] for a step whose result changes while the Operation runs.
+pub async fn replace_operation_step(
+    operation: Uuid,
+    step: &str,
+    result: &serde_json::Value,
+    done_at: DateTime<Utc>,
+) -> Result<()> {
+    sql(
+        "INSERT INTO operation_steps (operation, step, result, done_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (operation, step) DO UPDATE SET result = excluded.result, done_at = excluded.done_at",
+    )?
+    .bind(operation.to_string())
+    .bind(step)
+    .bind(result.to_string())
+    .bind(ts(done_at))
+    .insert()
+    .await?;
+    Ok(())
+}
+
+/// The running Operation no longer needs `step`.
+pub async fn delete_operation_step(operation: Uuid, step: &str) -> Result<()> {
+    sql("DELETE FROM operation_steps WHERE operation = ?1 AND step = ?2")?
+        .bind(operation.to_string())
+        .bind(step)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// The step [`put_operation_step`] recorded for a running Operation.
 pub async fn operation_step(operation: Uuid, step: &str) -> Result<Option<OperationStep>> {
     sql("SELECT result, done_at FROM operation_steps WHERE operation = ?1 AND step = ?2")?

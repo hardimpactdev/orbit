@@ -35,6 +35,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
+use futures::future::BoxFuture;
 use laravel::container::Inject;
 use orbit_proto::action;
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ use crate::{
     AppState,
     bulk::{Carrier, Kind, PeerArtifact},
     db::{self, databases as ddb},
-    firewall::paths,
+    firewall::paths::{self, Write},
     operations::{self, JobError, JobResult, attach, load_step, record_step, send_step},
 };
 
@@ -301,8 +302,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
         under_way,
     )
     .await?;
-    let is_open = load_step(STEP_PATHS_OPEN).await?.is_some();
-    if !is_open || operations::resumed() && !under_way && !paths::has_begun_write().await? {
+    if load_step(STEP_PATHS_OPEN).await?.is_none() {
         let (server, to) = (plan.server_id, &plan.destination);
         Box::pin(paths::open_moving_server(state, server, to, &plan.address)).await?;
         record_step(STEP_PATHS_OPEN, &json!({})).await?;
@@ -325,7 +325,11 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
                 }
                 Carrier::Bulk => asked.name_lane(&mut params),
             }
-            paths::begin_first_write(state).await?;
+            let export = Write {
+                last: false,
+                ..Write::only("export")
+            };
+            paths::begin(state, export).await?;
             record_step(STEP_EXPORT_STARTED, &json!({})).await?;
             let out = send_step(
                 state,
@@ -414,9 +418,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             out
         }
     };
-    // The archive took its time. Until the switch the source comes back as it was.
-    paths::begin_write(state).await?;
-    switch(plan, &imported).await
+    switch(state, plan, &imported).await
 }
 
 /// The destination refused the import because it already holds a container or volume for the slug, which is not this
@@ -429,8 +431,9 @@ fn import_refused(error: &JobError) -> bool {
 }
 
 /// The ownership switch: the server records the destination's node and the addresses the import bound, and its previous
-/// status, in one transaction that also records [`STEP_SWITCH`].
-async fn switch(plan: &Plan, imported: &Value) -> Result<(), JobError> {
+/// status, in one transaction that also records [`STEP_SWITCH`]. The archive took its time, so that transaction looks at the paths
+/// again: nobody has used the destination yet, and until then the source comes back as it was.
+async fn switch(state: &AppState, plan: &Plan, imported: &Value) -> Result<(), JobError> {
     let address = imported["addresses"][0]
         .as_str()
         .unwrap_or(&plan.address)
@@ -438,25 +441,31 @@ async fn switch(plan: &Plan, imported: &Value) -> Result<(), JobError> {
     let bridge_address = imported["bridge_address"].as_str().map(str::to_owned);
     let lan_address = imported["lan_address"].as_str().map(str::to_owned);
     let now = Utc::now();
-    db::transaction(async |_| {
-        let placement = ddb::Placement {
-            node: &plan.destination,
-            address: &address,
-            bridge_address: bridge_address.as_deref(),
-            lan_address: lan_address.as_deref(),
-            status: &plan.previous,
-        };
-        ddb::move_server(plan.server_id, &placement, now).await?;
-        // Scoped like every other step, so a relocation that moves several servers in one Operation finds each
-        // server's own switch when it resumes.
-        if let Some(op) = operations::current_operation() {
-            let step = operations::scoped_step(STEP_SWITCH);
-            db::put_operation_step(op, &step, &json!({"address": address}), now).await?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| db_err(e).into())
+    let placed = Write {
+        name: "switch",
+        stopped: true,
+        last: true,
+    };
+    let place = || -> BoxFuture<'_, db::Result<()>> {
+        Box::pin(async {
+            let placement = ddb::Placement {
+                node: &plan.destination,
+                address: &address,
+                bridge_address: bridge_address.as_deref(),
+                lan_address: lan_address.as_deref(),
+                status: &plan.previous,
+            };
+            ddb::move_server(plan.server_id, &placement, now).await?;
+            // Scoped like every other step, so a relocation that moves several servers in one Operation finds each
+            // server's own switch when it resumes.
+            if let Some(op) = operations::current_operation() {
+                let step = operations::scoped_step(STEP_SWITCH);
+                db::put_operation_step(op, &step, &json!({"address": address}), now).await?;
+            }
+            Ok(())
+        })
+    };
+    paths::begin_with(state, placed, place).await
 }
 
 /// The step name of an order the work after the switch sends on attempt `attempt`. The agent answers an order id it

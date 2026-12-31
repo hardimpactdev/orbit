@@ -96,7 +96,7 @@ use crate::{
         self, conn as cdb,
         instances::{self as idb, Instance},
     },
-    firewall::paths,
+    firewall::paths::{self, Write},
 };
 
 pub use orbit_hub_core::operations::kinds::INSTANCE_TRANSFER as TRANSFER;
@@ -472,7 +472,12 @@ async fn before_cutover<'a>(
                 }
                 Carrier::Bulk => asked.name_lane(&mut export),
             }
-            paths::begin_first_write(state).await?;
+            let sent = Write {
+                name: "export",
+                stopped: split.is_some(),
+                last: false,
+            };
+            paths::begin(state, sent).await?;
             let out = send_step(
                 state,
                 &plan.source,
@@ -574,6 +579,14 @@ async fn before_cutover<'a>(
                 let selection = super::instances::runtime_selection(&i).await?;
                 crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
                     .await?;
+                // The copy took its time. The import gives the destination the Instance's paths and starts its work there, which
+                // may write from then on. So nothing after it asks for the paths again: until here the source comes back as it was.
+                let sent = Write {
+                    name: "import",
+                    stopped: true,
+                    last: true,
+                };
+                paths::begin(state, sent).await?;
                 record_step(STEP_IMPORT_STARTED, &json!({})).await?;
             }
             let out = send_step(
@@ -594,13 +607,10 @@ async fn before_cutover<'a>(
         }
     };
     let (container, address) = imported_container(&imported)?;
-    // The copy took its time. Until the records move, the source comes back as it was.
-    paths::look_again(state).await?;
     if plan.production.is_some() {
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
         let cluster = plan.lock_routes(state).await?;
-        paths::begin_write(state).await?;
         let given = (&dest_env, &dest_access, &leftovers);
         move_records(plan, &container, &address, given).await?;
         return Ok(cluster);
@@ -653,7 +663,6 @@ async fn before_cutover<'a>(
         super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
     let cluster = plan.lock_routes(state).await?;
-    paths::begin_write(state).await?;
     let given = (&dest_env, &dest_access, &leftovers);
     move_records(plan, &container, &address, given).await?;
     Ok(cluster)
@@ -694,11 +703,7 @@ async fn open_paths(
     let served = routes.iter().any(|route| {
         route.publication == "public" && route.status == "active" && route.node == plan.source
     });
-    let asks = async |step: &str| {
-        let is_open = load_step(step).await?.is_some();
-        Ok::<_, JobError>(!is_open || super::resumed() && !paths::has_begun_write().await?)
-    };
-    if served && asks(STEP_WEB_OPEN).await? {
+    if served && load_step(STEP_WEB_OPEN).await?.is_none() {
         paths::open_moving_web(state, &plan.source, &plan.destination).await?;
         record_step(STEP_WEB_OPEN, &json!({})).await?;
     }
@@ -712,8 +717,7 @@ async fn open_leftovers(
     leftovers: &attach::Leftovers,
 ) -> Result<(), JobError> {
     let is_open = load_step(STEP_LEFTOVERS_OPEN).await?.as_ref() == Some(access);
-    let asks = !is_open || super::resumed() && !paths::has_begun_write().await?;
-    if leftovers.openings.is_empty() || !asks {
+    if leftovers.openings.is_empty() || is_open {
         return Ok(());
     }
     paths::open(state, leftovers.openings.clone()).await?;
@@ -802,7 +806,11 @@ async fn quiesce_worker(
         ("peer-identity", "peer-trust"),
     )
     .await?;
-    paths::begin_first_write(state).await?;
+    let quiesce = Write {
+        last: false,
+        ..Write::only("worker")
+    };
+    paths::begin(state, quiesce).await?;
     record_step(STEP_WORKER_QUIESCE_STARTED, &json!({})).await?;
     send_step(
         state,
@@ -837,6 +845,13 @@ async fn rebind_worker(
     .await?;
     let services = rebind_services(&current, peers);
     if !services.is_empty() {
+        // From here on the worker lets the destination in to them.
+        let rebind = Write {
+            name: "worker-rebind",
+            stopped: true,
+            last: false,
+        };
+        paths::begin(state, rebind).await?;
         send_step(
             state,
             worker,

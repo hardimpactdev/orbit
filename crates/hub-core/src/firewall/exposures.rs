@@ -25,6 +25,7 @@ use orbit_proto::firewall::exposure::{
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, MailTarget, is_hub_role};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::HubPorts;
@@ -52,7 +53,7 @@ const LEGACY_WEB_ROLES: [&str; 4] = ["ingress", "app-dev", "app-prod", "websocke
 const CONN_PORT: u16 = 3773;
 
 /// One port of `node` and one node that may use it. Openings of the same port are one exposure.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Opening {
     pub node: String,
     /// None is everyone in the zone.
@@ -244,7 +245,7 @@ pub(super) enum Dial {
 }
 
 /// A place of which no record says where it is, or how the proxy gets there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UnknownDial {
     /// It is one of these.
     pub nodes: Vec<String>,
