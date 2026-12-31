@@ -22,7 +22,12 @@ const PAGES = [
   ],
   ["routes", "routesState", ["item=ledger-dev", "item=orbit-reverb"]],
   ["firewall", "firewallState", ["item=rule-10", "item=rule-7"]],
-  ["runners", "runnersState", []],
+  [
+    "runners",
+    "runnersState",
+    ["section=runs", "item=mac-1", "item=mac-3", "item=mac-4", "item=builder-1", "item=relay-tests", "item=orbit-checks", "item=nobody"],
+    ["all well", "all idle", "GitHub refused", "200 jobs", "many runners", "no runners", "nothing yet", "no access", "loading", "error"],
+  ],
   ["projects", "projectsState", ["item=orbit", "item=lumen", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
   ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies", "item=orbit-production&section=deployment&sub=4131"]],
   ["processes", "processesState", ["item=node-1-caddy&section=overview", "item=harbor-production-queue", "item=ledger-dev-queue", "item=orbit-production-horizon&section=details"]],
@@ -699,6 +704,167 @@ const presses = async () => {
   return problems;
 };
 
+/**
+ * Runs in the page. The timetable of the runners: its lines stand still whatever is pointed at, what stands at their
+ * ends is the moment's, a job lights up all that was started with it, and the keyboard goes from job to job. The
+ * sentence over it, the lines and the list say the same, and so do a runner's and a workflow's own page.
+ */
+const runners = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 30)), 30));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
+  const show = async (address) => {
+    // Without a connection the clock stands still, and what is compared is one moment
+    await go(`panel=mission-control&view=runners&state.mission-control.connection=reconnecting${address}`);
+    for (let i = 0; i < 100 && !all(".mcx-runners-line, h2").length; i++) await settle();
+    await settle();
+  };
+  const state = (name) => `&state.mission-control.runnersState=${encodeURIComponent(name)}`;
+  const line = (id) => all(".mcx-runners-line").find((element) => element.dataset.line === id);
+  const ends = () => all(".mcx-runners-line > .mcx-runners-which").map(text);
+  const places = () => all(":is(.mcx-runners-line, .mcx-list-bar)").map((part) => part.getBoundingClientRect().top.toFixed(1)).join();
+  const slider = () => document.querySelector(".mc-page .mcx-runners-axis");
+  const press = async (key) => {
+    slider().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    await settle();
+  };
+  const point = async (element, share, height = 0.5) => {
+    const box = element.getBoundingClientRect();
+    element.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.left + share * box.width, clientY: box.top + height * box.height }));
+    await settle();
+  };
+
+  for (const hours of ["6h", "24h"])
+    for (const name of ["ready", "all idle", "many runners"]) {
+      await show(`&state.mission-control.runnersPeriod=${hours}${state(name)}`);
+      const where = `${name}, ${hours}`;
+      // Every line of a system is told: those that are online are as many as its head says
+      for (const head of all(".mcx-runners-line[data-head]")) {
+        const [online, of] = (/(\d+) of (\d+) online/.exec(text(head)) ?? []).slice(1).map(Number);
+        if (of === undefined) continue;
+        const own = [];
+        let folded = 0;
+        for (let next = head.nextElementSibling; next?.matches(".mcx-runners-line:not([data-head])"); next = next.nextElementSibling) {
+          if (!next.matches("[data-bare]")) own.push(text(next.querySelector(".mcx-runners-which")));
+          else if (/Idle/.test(text(next))) folded += parseInt(text(next));
+        }
+        const there = own.filter((words) => !words.startsWith("Offline")).length + folded;
+        if (there !== online || own.length + folded !== of) fail("agree", `${online} of ${of} online, but ${there} of ${own.length + folded} lines`, `${where}, ${head.dataset.line}`);
+      }
+      const [still, now] = [places(), ends().join("|")];
+      const track = all(".mcx-runners-when")[0];
+      const said = new Set();
+      for (const share of [0.02, 0.3, 0.55, 0.8, 0.97]) {
+        await point(track, share, 0.01);
+        if (places() !== still) fail("stands still", `the lines move at ${share} of the time`, where);
+        if (text(all(".mcx-runners-head > .mcx-runners-which")[0]) !== "Then") fail("moment", "the last heading still says now", where);
+        said.add(ends().join("|"));
+      }
+      if (said.size < 4 || said.has(now)) fail("moment", `${said.size} different moments in 5`, where);
+      const over = document.querySelector(".mc-page .mcx-runners-over > b").getBoundingClientRect();
+      const lines = all(".mcx-runners-lines")[0].getBoundingClientRect();
+      if (Math.abs(over.top - lines.top) > 1 || Math.abs(over.bottom - lines.bottom) > 1) fail("moment", "its line does not go through all lines", where);
+      document.querySelector(".mc-page .mcx-runners-time").dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+      await settle();
+      if (ends().join("|") !== now) fail("moment", "it does not go back to now", where);
+    }
+
+  // From job to job by the keys, and then to where it leads
+  await show("");
+  slider().focus();
+  await press("ArrowDown");
+  await press("ArrowDown");
+  const [first, before] = [slider().getAttribute("aria-valuetext"), text(line("mac-1").querySelector(".mcx-runners-which"))];
+  await press("ArrowLeft");
+  await press("ArrowLeft");
+  const spoken = slider().getAttribute("aria-valuetext");
+  if (!/on mac-1, (took|failed after|runs for) /.test(first) || spoken === first || text(line("mac-1").querySelector(".mcx-runners-which")) === before) fail("keys", `"${first}", two jobs before "${spoken}"`);
+  // Lit are the bars of its run, which stand over the ones that are back
+  if (all(".mcx-runners-track g[opacity]").length !== all(".mcx-runners-track").length) fail("lit", "a job that is pointed at does not put the others back");
+  if (all(".mcx-table tr[data-marked]").length !== 1) fail("lit", "a job that is pointed at marks no line of the list");
+  await press("Enter");
+  if (!/view=pull-requests|item=orbit-/.test(location.search)) fail("keys", `Enter leads to ${location.search}`);
+
+  // The sentence is what the lines and the list say
+  await show("");
+  const verdict = text(all(".mcx-runners-verdict h3")[0]);
+  const [, waits, missing] = /(.+?) waits for (\S+), which is offline/.exec(verdict) ?? [];
+  if (!waits || !text(line("macOS")).includes(`needs ${missing}`) || !text(line(missing)).includes("Offline")) fail("agree", `"${verdict}", but the lines say otherwise`);
+  const streak = /failed (\d+) times in a row/.exec(verdict)?.[1];
+  const listed = all(".mcx-table tbody tr").map(text);
+  if (!streak || !listed[0].includes(`Last ${streak} failed`)) fail("agree", `failed ${streak} times, but the list begins with "${listed[0]}"`);
+  const strip = all(".mcx-table tbody tr")[0].querySelectorAll('.mcx-runners-bar[data-tone="failed"]').length;
+  if (strip < Number(streak)) fail("agree", `failed ${streak} times, but ${strip} of its runs are red`);
+  // A link in the sentence shows what it speaks of
+  const link = all(".mcx-runners-verdict a")[0];
+  link.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, relatedTarget: document.body }));
+  await settle();
+  if (!all(".mcx-runners-track g[opacity]").length) fail("lit", "a link of the verdict does not show its job");
+  link.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+
+  // The search narrows both lists and moves nothing over them
+  for (const [address, words] of [["", "relay"], ["&section=runs", "#318"]]) {
+    await show(address);
+    const [many, still] = [all(".mcx-table tbody tr").length, places()];
+    const field = document.querySelector(".mc-page .mcx-list-bar input");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, words);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    const found = all(".mcx-table tbody tr").map(text);
+    if (!found.length || found.length >= many || !found.every((row) => row.includes(words))) fail("list", `"${words}" finds ${found.length} of ${many}`, address);
+    if (places() !== still) fail("list", "the timetable moves while the list is searched", address);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+  }
+
+  // Nothing moves when it is loaded, and what was not read is not drawn as nothing
+  await show(state("loading"));
+  const loading = places();
+  await show(state("ready"));
+  if (places() !== loading) fail("stands still", `at ${loading} while it loads, then at ${places()}`);
+  await show(state("GitHub refused"));
+  if (!/^At \d\d:\d\d$/.test(text(all(".mcx-runners-head > .mcx-runners-which")[0])) || all(".mcx-runners-gap").length !== 1) fail("gap", "it does not say that what it shows is old");
+  await show(state("200 jobs"));
+  if (all(".mcx-runners-gap").length !== 1) fail("gap", "it does not say that it knows less than the hours it shows");
+  await show(state("no runners"));
+  if (all(".mcx-runners-line").length !== 1 || /Linux|macOS/.test(all(".mcx-table tbody tr").map(text).join())) fail("no runners", "it shows some");
+
+  // A runner's days come to what it ran, and a workflow's columns to what failed
+  for (const runner of ["mac-1", "linux-2"]) {
+    await show(`&item=${runner}`);
+    const days = all(".mcx-runners-line > .mcx-runners-which").map(text);
+    if (days.length !== 7 || days.some((words) => !/^(\d+ jobs?|No jobs|Offline)/.test(words))) fail("days", days.join(", "), runner);
+    if (!all(".mcx-table")[0]?.querySelector("tbody tr")) fail("days", "nothing of what it runs", runner);
+  }
+  await show("&item=relay-tests");
+  const failed = parseInt(text(all(".mcx-runners-passes > .mcx-runners-what > span:last-child")[0]));
+  const red = all('.mcx-runners-passes .mcx-runners-bar[data-tone="failed"]').length;
+  if (failed !== red) fail("agree", `${failed} failed, but ${red} are red`, "relay-tests");
+  return problems;
+};
+
+/** Runs in the page. In the timetable no number is cut, at any width and in any state. */
+const timetable = async () => {
+  const problems = [];
+  for (const address of ["", "&state.mission-control.runnersState=many%20runners&state.mission-control.runnersPeriod=24h", "&state.mission-control.runnersState=no%20runners", "&item=mac-1", "&item=relay-tests"]) {
+    await go(`panel=mission-control&view=runners${address}`);
+    for (let i = 0; i < 100 && !document.querySelector(".mc-page :is(.mcx-runners-line, .mcx-runners-passes)"); i++) await new Promise((done) => setTimeout(done, 20));
+    await settle();
+    for (const part of document.querySelectorAll(".mc-page :is(.mcx-runners-what, .mcx-runners-which) :is(small, em, span, b)")) {
+      const words = part.textContent.trim();
+      // The words of a run may be cut, and what it is of goes to a line that is not seen
+      if (!/\d/.test(words) || !part.checkVisibility() || part.closest(".mcx-runners-pass > span:first-child") || part.matches(".mcx-runners-named")) continue;
+      if (part.scrollWidth > part.clientWidth + 1 && part.clientWidth) problems.push({ rule: "cut number", what: `"${words}" is cut`, where: address });
+    }
+    for (const line of document.querySelectorAll(".mc-page :is(.mcx-runners-line, .mcx-runners-passes)"))
+      if (line.scrollWidth > line.clientWidth + 1) problems.push({ rule: "sideways", what: `${line.scrollWidth - line.clientWidth}px past its line`, where: `${address} ${line.dataset.line ?? ""}` });
+  }
+  return problems;
+};
+
 /** The page's widths, from a phone to a large window. Columns drop out in between, and each time a row can change. */
 const WIDTHS = [2100, 1700, 1500, 1300, 1180, 1100, 1000, 900, 800, 700, 560, 440, 360];
 /** Every page whose list is a table. */
@@ -814,6 +980,8 @@ export function pageJobs({ results, crashes }) {
   };
 
   return {
+    "runners whole numbers": (page) => everywhere(page, "runners, whole numbers", timetable, [""]),
+    "runners row height": (page) => everywhere(page, "runners, one row height", heights, ["runners", "runners&section=runs"]),
     "page row height": (page) => everywhere(page, "one row height", heights, LISTS),
     "page whole numbers": (page) => everywhere(page, "whole numbers", numbers, ["dashboard", ...Object.keys(OPENS)]),
     "page still": (page) => everywhere(page, "stands still", still, Object.keys(OPENS), [2100, 1500, 1180, 1000, 700, 440]),
@@ -850,6 +1018,7 @@ export function pageJobs({ results, crashes }) {
         if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
+        if (view === "runners") await promised(page, "runners, one moment", runners);
         },
       ]),
     ),

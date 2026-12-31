@@ -1,172 +1,82 @@
-// The Runners page: the nodes that run CI jobs, the jobs they run and wait for, and how each runner did.
-import { useState, type ReactNode } from "react";
-import {
-  Card,
-  Cards,
-  EmptyState,
-  Failed,
-  Loading,
-  Page,
-  Status,
-  Table,
-  useLabChoice,
-  type Column,
-  type PageProps,
-  stateOf,
-} from "../shared";
-import { CiNodeCard, PlacesLegend } from "./CiNodeCard";
-import { CI_NODES, JOBS, WINDOW_HOURS, type Job } from "./fixture";
-import { ago, duration, percent } from "./words";
+// The Runners page: whether CI is well, a timetable of who ran what and what waits, and how each workflow did.
+import { useMemo, useState } from "react";
+import { EmptyState, Failed, Missing, Page, PanelBarButton, type PageProps } from "../shared";
+import { recordsOf } from "./reading";
+import { Board } from "./Board";
+import { PeriodChoice, useKnown } from "./known";
+import { inJob, RunList, WorkflowList } from "./Lists";
+import { RunnerDetail } from "./RunnerDetail";
+import type { Job } from "./schedule";
+import { Verdict } from "./Verdict";
+import { WorkflowDetail } from "./WorkflowDetail";
 import "./runners.css";
 
-const SPAN = `last ${WINDOW_HOURS} h`;
-const STATES = ["ready", "loading", "error", "empty", "refresh failed", "partly read", "stale"];
-
-const isActive = (job: Job) => job.state === "In progress" || job.state === "Queued";
-const JobState = ({ job }: { job: Job }) => (
-  <Status state={stateOf(job.state)}>{job.state}</Status>
-);
-const openJob = (job: Job) => window.open(`https://example.com/${job.repository}/actions/jobs/${job.id}`, "_blank", "noopener");
-
-const jobColumns: readonly Column<Job>[] = [
-  { key: "job", label: "Job", flex: true, cell: (job) => job.job },
-  { key: "repository", label: "Repository", flex: true, cell: (job) => job.repository, from: 720 },
-  { key: "workflow", label: "Workflow", flex: true, cell: (job) => job.workflow, from: 720 },
-  { key: "runner", label: "Runner", cell: (job) => job.runner ?? "—", from: 400 },
-];
-const activeColumns: readonly Column<Job>[] = [
-  ...jobColumns,
-  { key: "state", label: "State", cell: (job) => <JobState job={job} /> },
-  { key: "since", label: "Since", align: "end", cell: (job) => duration(job.since), sort: (job) => job.since ?? 0 },
-];
-const recentColumns: readonly Column<Job>[] = [
-  ...jobColumns,
-  { key: "result", label: "Result", cell: (job) => <JobState job={job} /> },
-  { key: "wait", label: "Wait", align: "end", cell: (job) => duration(job.wait), sort: (job) => job.wait ?? -1, from: 720 },
-  { key: "run", label: "Run", align: "end", cell: (job) => duration(job.run), sort: (job) => job.run ?? -1, from: 480 },
-  { key: "ended", label: "Ended", align: "end", cell: (job) => ago(job.ended ?? 0), sort: (job) => job.ended ?? 0 },
-];
-
-const RUNNERS = CI_NODES.flatMap((node) => node.runners.map((runner) => ({ ...runner, node: node.id })));
-type RunnerRow = (typeof RUNNERS)[number];
-const failureShare = (runner: RunnerRow) => (runner.jobs ? runner.failed / runner.jobs : 0);
-const busyShare = (runner: RunnerRow) => runner.busySeconds / (WINDOW_HOURS * 3600);
-const runnerColumns: readonly Column<RunnerRow>[] = [
-  { key: "runner", label: "Runner", flex: true, cell: (runner) => runner.name },
-  { key: "node", label: "Node", cell: (runner) => runner.node, from: 640 },
-  { key: "jobs", label: "Jobs", align: "end", cell: (runner) => runner.jobs, sort: (runner) => runner.jobs },
-  {
-    key: "failed",
-    label: "Failed",
-    align: "end",
-    cell: (runner) =>
-      runner.jobs ? (
-        <span data-failed={runner.failed > 0 || undefined} className="mcx-runners-failed">
-          {runner.failed} ({percent(failureShare(runner))})
-        </span>
-      ) : (
-        "—"
-      ),
-    sort: failureShare,
-    
-  },
-  { key: "wait", label: "Queue wait", align: "end", cell: (runner) => duration(runner.wait), sort: (runner) => runner.wait ?? -1, from: 480 },
-  { key: "run", label: "Run time", align: "end", cell: (runner) => duration(runner.run), sort: (runner) => runner.run ?? -1, from: 400 },
-  { key: "busy", label: "Busy", align: "end", cell: (runner) => percent(busyShare(runner)), sort: busyShare, from: 640 },
-];
-
-export default function RunnersPage({ open }: PageProps) {
-  const state = useLabChoice("Mission Control", "runnersState", "Runners", STATES);
+export default function RunnersPage({ item, section, open }: PageProps) {
+  const { state, known, period } = useKnown();
   const [search, setSearch] = useState("");
-  const [retried, setRetried] = useState(false);
-  const words = search.trim().toLowerCase();
-  const has = (...values: (string | undefined)[]) => !words || values.some((value) => value?.toLowerCase().includes(words));
-
-  if (state === "loading" || state === "empty" || (state === "error" && !retried)) {
+  const [pointed, setPointed] = useState<Job>();
+  const [listed, setListed] = useState<{ readonly has: (job: Job) => boolean }>();
+  const records = useMemo(() => recordsOf(known), [known]);
+  const runner = known.schedule.runners.find(({ name }) => name === item);
+  const record = records.find(({ workflow }) => workflow.id === item);
+  if (runner) return <RunnerDetail key={item} runner={runner} known={known} open={open} />;
+  if (record) return <WorkflowDetail key={item} record={record} known={known} open={open} />;
+  if (item)
+    return (
+      <Missing list="Runners" current={item} onBack={() => open({})}>
+        No runner and no workflow has this name.
+      </Missing>
+    );
+  if (state === "error" || state === "no access" || state === "nothing yet")
     return (
       <Page label="Runners">
-        {state === "loading" ? (
-          <Loading label="Loading runners…" />
-        ) : state === "empty" ? (
-          <EmptyState icon="workflow" title="No CI nodes">
-            No node has an active ci-runner role.
+        {state === "error" ? (
+          <Failed title="Runners not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        ) : state === "nothing yet" ? (
+          <EmptyState icon="workflow" title="Nothing has run yet">
+            Once GitHub Actions runs a job of one of your projects, it shows here with the runner that took it.
           </EmptyState>
         ) : (
-          <Failed title="Runners not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
+          <EmptyState icon="lock" title="Orbit cannot read GitHub Actions">
+            Its GitHub App needs to be allowed to read Actions and self-hosted runners.
+          </EmptyState>
         )}
       </Page>
     );
-  }
-
-  const jobs = JOBS.filter((job) => has(job.repository, job.workflow, job.job, job.runner, job.state));
-  const active = jobs.filter(isActive);
-  const recent = jobs.filter((job) => !isActive(job));
-  const runners = RUNNERS.filter((runner) => has(runner.name, runner.node));
-  // What the lists of jobs leave out, under each of them.
-  const note: ReactNode = state === "partly read" && (
-    <p className="mcx-runners-note">
-      <Status state="attention">Partly read: example-org/ledger</Status>
-    </p>
-  );
-  const where = (job: Job) => `${job.repository} · ${job.workflow}`;
+  const waiting = state === "loading";
+  const byRun = section === "runs";
+  const has = search.trim() ? (job: Job) => inJob(search, job) : undefined;
+  const runs = known.schedule.runs.filter((run) => run.at <= known.known && run.at >= known.since && (!has || run.jobs.some(has))).reverse();
+  const point = <T,>(of: T | undefined, test: (job: Job, of: T) => boolean) => setListed(of && { has: (job) => test(job, of) });
   return (
-    <Page label="Runners" line={false} search={search} onSearch={setSearch}>
-      {state === "refresh failed" && (
-        <p className="mcx-runners-note">
-          <Status state="attention">Refresh failed, showing the previous snapshot: the Hub did not answer in time.</Status>
-        </p>
+    <Page
+      label="Runners"
+      period={<PeriodChoice />}
+      rows={
+        <>
+          <Verdict known={known} records={records} refused={state === "GitHub refused"} waiting={waiting} onPoint={(has) => setListed(has && { has })} open={open} />
+          <Board known={known} period={period} lit={listed?.has ?? has} onPoint={setPointed} open={open} quiet={waiting} />
+        </>
+      }
+      line={false}
+      search={search}
+      onSearch={setSearch}
+      searchLabel="Search workflows and runs"
+      filters={<ListSwitch byRun={byRun} open={open} />}
+    >
+      {waiting ? null : byRun ? (
+        <RunList runs={runs} known={known} pointed={pointed} onPoint={(run) => point(run, (job, of) => job.run === of)} open={open} />
+      ) : (
+        <WorkflowList records={records.filter(({ passes }) => !has || passes.some(({ jobs }) => jobs.some(has)))} known={known} pointed={pointed} onPoint={(record) => point(record, (job, of) => job.workflow === of.workflow)} open={open} />
       )}
-      <div className="mcx-runners-nodes">
-        <Cards columns>
-          {CI_NODES.map((node, index) =>
-            state !== "stale" ? (
-              <CiNodeCard key={node.id} node={node} open={open} />
-            ) : index === 0 ? (
-              <CiNodeCard key={node.id} node={{ ...node, runners: [] }} open={open} stale="no runner state" metrics={false} />
-            ) : (
-              <CiNodeCard key={node.id} node={node} open={open} stale="metrics outdated" />
-            ),
-          )}
-        </Cards>
-        <PlacesLegend />
-      </div>
-      <Cards>
-        <Card title="Running and queued" count={active.length}>
-          <Table
-            label="Running and queued"
-            rows={active}
-            rowId={(job) => String(job.id)}
-            columns={activeColumns}
-            onOpen={openJob}
-            detail={where}
-            empty="No running or queued jobs."
-          />
-          {note}
-        </Card>
-        <Card title={`Runners, ${SPAN}`} count={runners.length}>
-          <Table
-            label={`Runners, ${SPAN}`}
-            rows={runners}
-            rowId={(runner) => runner.name}
-            columns={runnerColumns}
-            detail={(runner) => `${runner.node} · busy ${percent(busyShare(runner))}`}
-            empty="No runners."
-          />
-          {note}
-        </Card>
-        <Card title={`Recent jobs, ${SPAN}`} count={recent.length}>
-          <Table
-            label={`Recent jobs, ${SPAN}`}
-            rows={recent}
-            rowId={(job) => String(job.id)}
-            columns={recentColumns}
-            onOpen={openJob}
-            detail={(job) => `${where(job)} · wait ${duration(job.wait)}`}
-            empty="No completed jobs."
-          />
-          {note}
-        </Card>
-      </Cards>
     </Page>
   );
 }
+
+/** Two lists of the same jobs: how each workflow did, and what each push made run. */
+const ListSwitch = ({ byRun, open }: { byRun: boolean; open: PageProps["open"] }) =>
+  ["Workflows", "Runs"].map((name) => (
+    <PanelBarButton key={name} label={name} aria-pressed={byRun === (name === "Runs")} onClick={() => open(name === "Runs" ? { section: "runs" } : {})}>
+      {name}
+    </PanelBarButton>
+  ));

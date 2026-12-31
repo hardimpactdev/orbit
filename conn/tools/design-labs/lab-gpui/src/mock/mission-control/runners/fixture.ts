@@ -1,111 +1,168 @@
-// The Runners page's invented records: the CI nodes of the shared fleet with their runners, and the jobs of the
-// last 48 hours. Times are seconds, sizes GiB.
-import { PROJECTS } from "../shared/fleet";
+// The Runners page's invented records: the runners of the shared fleet, the workflows of its projects, and what started
+// them over a week. Nothing here says who waited or who was busy: `schedule.ts` works that out, one job after another.
+import { hash, MINUTES, THIS_HOUR } from "../recording/clock";
 
-export const WINDOW_HOURS = 48;
+export const SECOND = 1000;
+export const MINUTE = 60 * SECOND;
+export const HOUR = 60 * MINUTE;
+export const DAY = 24 * HOUR;
+/** The fixtures' clock when the page loads. */
+export const LOADED = THIS_HOUR + MINUTES * MINUTE;
+const before = (minutes: number) => LOADED - minutes * MINUTE;
 
-export interface Usage {
-  readonly used: number;
-  readonly total: number;
-}
-
+export type System = "macOS" | "Linux";
 export interface Runner {
   readonly name: string;
-  readonly state: "Busy" | "Idle" | "Stopped" | "Starting";
-  readonly version: string;
-  readonly jobs: number;
-  readonly failed: number;
-  /** The medians over the window; none without jobs. */
-  readonly wait?: number;
-  readonly run?: number;
-  readonly busySeconds: number;
+  readonly system: System;
+  /** The node it is on, where Orbit knows it. */
+  readonly nodeId?: string;
+  readonly labels: readonly string[];
+  /** How long it takes for what the others need 1 for. */
+  readonly pace?: number;
+  /** When it was not connected to GitHub: from, and to if it came back. */
+  readonly away: readonly (readonly [from: number, to?: number])[];
 }
+const runner = (name: string, system: System, nodeId: string | undefined, away: Runner["away"] = [], ...labels: string[]): Runner => ({
+  name,
+  system,
+  ...(nodeId && { nodeId }),
+  labels: ["self-hosted", system.toLowerCase(), system === "macOS" ? "arm64" : "x64", ...labels],
+  away,
+});
+/** Four Macs and four on Linux, and four that GitHub still lists though their machines are long gone. */
+export const RUNNERS: readonly Runner[] = [
+  runner("mac-1", "macOS", "node-2"),
+  runner("mac-2", "macOS", "node-2"),
+  runner("mac-3", "macOS", "node-2", [[before(320)]], "xcode-27"),
+  // It went with its machine, whose last heartbeat is two hours old
+  { ...runner("mac-4", "macOS", "node-4", [[before(121)]]), pace: 1.19 },
+  runner("linux-1", "Linux", "node-3"),
+  runner("linux-2", "Linux", "node-3"),
+  runner("linux-3", "Linux", "node-3", [[before(1475), before(1440)]]),
+  { ...runner("linux-4", "Linux", "node-3"), pace: 1.08 },
+  ...[8.4, 8.4, 11.2, 12.9].map((days, index) => runner(`builder-${index + 1}`, "Linux", undefined, [[LOADED - days * DAY]])),
+];
+/** What a larger fleet has more: the runners of its other nodes with that role. */
+export const MORE_RUNNERS: readonly Runner[] = [
+  ...[5, 6, 7, 8].map((at) => runner(`linux-${at}`, "Linux", "node-8")),
+  ...[5, 6].map((at) => runner(`mac-${at}`, "macOS", "node-10")),
+  ...[7, 8, 9].map((at) => runner(`mac-${at}`, "macOS", "node-11", at === 9 ? [[before(47)]] : [])),
+  ...[9, 10, 11, 12].map((at) => runner(`linux-${at}`, "Linux", "node-14")),
+];
 
-export interface CiNode {
+/** Where a job asks to run: on one of GitHub's machines, or on a runner of our own that has all of these labels. */
+export type Asks = "github" | readonly string[];
+const MAC = ["self-hosted", "macos"];
+const XCODE = ["self-hosted", "macos", "xcode-27"];
+const LINUX = ["self-hosted", "linux"];
+
+export interface Workflow {
   readonly id: string;
-  readonly places: number;
-  /** Instances that hold a place while a proof runs on them. */
-  readonly proofs: readonly string[];
-  readonly cpu: number;
-  readonly memory: Usage;
-  readonly disk: Usage;
-  readonly runners: readonly Runner[];
+  readonly project: string;
+  readonly name: string;
+  /** Its jobs: where each asks to run, and how many seconds it takes as a rule. */
+  readonly jobs: readonly (readonly [asks: Asks, seconds: number])[];
+}
+const workflow = (project: string, name: string, ...jobs: Workflow["jobs"]): Workflow => ({ id: `${project}-${name.toLowerCase().replaceAll(" ", "-")}`, project, name, jobs });
+const github = (...seconds: number[]) => seconds.map((value) => ["github", value] as const);
+const CHECKS = workflow("orbit", "Checks", ...github(22, 38, 64, 71, 118, 164, 236, 305, 412, 540, 610), [LINUX, 214], [LINUX, 486]);
+const MAC_APP = workflow("orbit", "Conn for Mac", [MAC, 850]);
+const IPHONE = workflow("orbit", "Conn for iPhone", [MAC, 560]);
+const SIMULATOR = workflow("orbit", "Simulator check", [XCODE, 390]);
+const LEDGER = workflow("ledger", "Tests", ...github(48, 96, 181, 265));
+const LEDGER_DEPLOY = workflow("ledger", "Deploy", ...github(54));
+const ATLAS = workflow("atlas", "Tests", [LINUX, 152], [LINUX, 188]);
+const HARBOR = workflow("harbor", "Tests", [LINUX, 212], [LINUX, 340]);
+const SEARCH = workflow("harbor", "Search index", [LINUX, 1270]);
+const RELAY = workflow("relay", "Tests", ...github(58, 131, 206));
+const LUMEN = workflow("lumen", "Tests", ...github(66, 142));
+const COMPASS = workflow("compass", "Tests", ...github(41, 187));
+export const WORKFLOWS: readonly Workflow[] = [CHECKS, MAC_APP, IPHONE, SIMULATOR, LEDGER, LEDGER_DEPLOY, ATLAS, HARBOR, SEARCH, RELAY, LUMEN, COMPASS];
+
+export type Event = "Pull request" | "Merge queue" | "Push" | "Schedule";
+/** What made workflows start: a change that was pushed, or the clock. */
+export interface Trigger {
+  readonly at: number;
+  readonly project: string;
+  readonly event: Event;
+  readonly pullRequest?: number;
+  readonly workflows: readonly Workflow[];
+  /** The jobs that fail, as `workflow id`:`place`. */
+  readonly fails?: readonly string[];
+  /** How much longer than as a rule it takes. */
+  readonly slow?: number;
 }
 
-export interface Job {
-  readonly id: number;
-  readonly repository: string;
-  readonly workflow: string;
-  readonly job: string;
-  readonly runner?: string;
-  readonly state: "In progress" | "Queued" | "Success" | "Failure" | "Cancelled";
-  /** Since it started, or since it was queued. */
-  readonly since?: number;
-  readonly wait?: number;
-  readonly run?: number;
-  /** How long ago it ended. */
-  readonly ended?: number;
+/** The last hour and a half, told one by one, so that what runs now is what the pull requests and nodes say of it. */
+const LATELY: readonly (readonly [minutes: number, event: Event, pullRequest: number | undefined, workflows: readonly Workflow[], more?: Pick<Trigger, "fails" | "slow">])[] = [
+  [91, "Merge queue", 4874, [CHECKS, MAC_APP]],
+  [86, "Pull request", 57, [LEDGER]],
+  [84, "Pull request", 1924, [CHECKS, IPHONE]],
+  [79, "Pull request", 318, [RELAY], { fails: ["relay-tests:1"] }],
+  [73, "Push", undefined, [LUMEN]],
+  [66, "Pull request", 4890, [CHECKS, MAC_APP]],
+  [58, "Pull request", 1924, [SIMULATOR]],
+  [55, "Merge queue", 4879, [CHECKS, IPHONE]],
+  [52, "Pull request", 1931, [CHECKS, MAC_APP, IPHONE]],
+  [48, "Pull request", 57, [LEDGER]],
+  [47, "Schedule", undefined, [SEARCH], { slow: 2.9 }],
+  [40, "Pull request", 4890, [CHECKS]],
+  [34, "Push", undefined, [HARBOR]],
+  [31, "Pull request", 4893, [CHECKS]],
+  [20, "Push", undefined, [CHECKS, MAC_APP, IPHONE]],
+  [19, "Pull request", 318, [RELAY], { fails: ["relay-tests:1", "relay-tests:2"] }],
+  [13, "Push", undefined, [ATLAS]],
+  [9, "Merge queue", 4885, [CHECKS, MAC_APP, IPHONE]],
+  [6, "Merge queue", 4887, [CHECKS, MAC_APP]],
+  [4, "Pull request", 1931, [CHECKS, MAC_APP, IPHONE]],
+  [2.6, "Push", undefined, [LEDGER, LEDGER_DEPLOY]],
+];
+const PROJECT_OF: Readonly<Record<number, string>> = { 57: "ledger", 318: "relay" };
+
+/** How much is pushed in an hour of the day: little at night, most in the afternoon, half of it at the weekend. */
+function rhythm(time: number) {
+  const date = new Date(time);
+  const hour = date.getUTCHours() + date.getUTCMinutes() / 60;
+  const day = Math.exp(-(((hour - 15) / 4.6) ** 2)) + 0.45 * Math.exp(-(((hour - 10) / 2) ** 2));
+  return (0.05 + day) * (date.getUTCDay() % 6 ? 1 : 0.45);
 }
+const ORBIT_PULLS = [4871, 4867, 4882, 4874, 4887, 4885, 4879, 1928, 4893];
+/** What was pushed before that, and what comes after, by chance and by the hour of the day. */
+function pushes(from: number, to: number, pace: number): readonly Trigger[] {
+  const found: Trigger[] = [];
+  for (let time = from, index = 0; time < to; time += 4 * MINUTE, index++) {
+    const at = time + hash(index, 1) * 4 * MINUTE;
+    if (hash(index, 2) > rhythm(at) * 0.98 * pace) continue;
+    const pick = hash(index, 3);
+    const chance = hash(index, 4);
+    const event: Event = chance < 0.5 ? "Pull request" : chance < 0.75 ? "Merge queue" : "Push";
+    const failed = hash(index, 5) < 0.07;
+    if (pick < 0.62) {
+      const app = hash(index, 6);
+      const workflows = [CHECKS, ...(app < 0.56 ? [MAC_APP] : []), ...(app > 0.24 && app < 0.72 ? [IPHONE] : []), ...(app > 0.95 && at < before(330) ? [SIMULATOR] : [])];
+      const broken = workflows[Math.floor(hash(index, 7) * workflows.length)]!;
+      const pullRequest = ORBIT_PULLS[Math.floor(hash(index, 8) * ORBIT_PULLS.length)]!;
+      found.push({ at, project: "orbit", event, ...(event !== "Push" && { pullRequest }), workflows, ...(failed && { fails: [`${broken.id}:${Math.floor(hash(index, 9) * broken.jobs.length)}`] }) });
+      continue;
+    }
+    const one = pick < 0.72 ? LEDGER : pick < 0.79 ? ATLAS : pick < 0.86 ? HARBOR : pick < 0.91 ? RELAY : pick < 0.96 ? LUMEN : COMPASS;
+    // Relay's tests fail since this morning
+    const fails = one === RELAY ? at > before(300) : failed;
+    const live = one === LEDGER && !failed && hash(index, 10) < 0.5;
+    found.push({ at, project: one.project, event: "Push", workflows: live ? [one, LEDGER_DEPLOY] : [one], ...(fails && { fails: [`${one.id}:1`] }) });
+  }
+  return found;
+}
+/** Four times a day, a quarter to. */
+const clockwork = (from: number, to: number): readonly Trigger[] => {
+  const found: Trigger[] = [];
+  for (let at = Math.ceil(from / (6 * HOUR)) * 6 * HOUR + (105 * MINUTE); at < to; at += 6 * HOUR) if (at < before(95) || at > before(-1)) found.push({ at, project: "harbor", event: "Schedule", workflows: [SEARCH] });
+  return found;
+};
 
-const HOUR = 3600;
-export const CI_NODES: readonly CiNode[] = [
-  {
-    id: "node-2",
-    places: 4,
-    proofs: ["ledger-proof-57"],
-    cpu: 38.4,
-    memory: { used: 27.8, total: 64 },
-    disk: { used: 412.6, total: 926.4 },
-    runners: [
-      { name: "mac-1", state: "Busy", version: "2.330.0", jobs: 41, failed: 3, wait: 6, run: 512, busySeconds: 21.4 * HOUR },
-      { name: "mac-2", state: "Busy", version: "2.330.0", jobs: 38, failed: 1, wait: 8, run: 468, busySeconds: 18.9 * HOUR },
-      { name: "mac-3", state: "Idle", version: "2.330.0", jobs: 12, failed: 0, wait: 5, run: 334, busySeconds: 4.2 * HOUR },
-    ],
-  },
-  {
-    id: "node-3",
-    places: 4,
-    proofs: [],
-    cpu: 12.1,
-    memory: { used: 13.6, total: 31.3 },
-    disk: { used: 1521.4, total: 1832.7 },
-    runners: [
-      { name: "linux-1", state: "Busy", version: "2.330.0", jobs: 96, failed: 7, wait: 4, run: 151, busySeconds: 9.8 * HOUR },
-      { name: "linux-2", state: "Idle", version: "2.330.0", jobs: 88, failed: 2, wait: 4, run: 143, busySeconds: 8.1 * HOUR },
-      { name: "linux-3", state: "Stopped", version: "2.329.0", jobs: 0, failed: 0, busySeconds: 0 },
-    ],
-  },
-];
-
-const [orbit, ledger, atlas, , harbor] = PROJECTS.map((project) => project.repository) as [string, string, string, string, string];
-const MINUTE = 60;
-const done = (
-  id: number,
-  repository: string,
-  workflow: string,
-  job: string,
-  runner: string,
-  [wait, run, ended]: readonly [number, number, number],
-  state: Job["state"] = "Success",
-): Job => ({ id, repository, workflow, job, runner, state, wait, run, ended: ended * MINUTE });
-
-export const JOBS: readonly Job[] = [
-  { id: 9120, repository: orbit, workflow: "Conn for Mac", job: "Build and sign", runner: "mac-1", state: "In progress", since: 724 },
-  { id: 9122, repository: orbit, workflow: "Conn for iPhone", job: "Simulator tests", runner: "mac-2", state: "In progress", since: 318 },
-  { id: 9124, repository: ledger, workflow: "Tests", job: "Browser tests", runner: "linux-1", state: "In progress", since: 46 },
-  { id: 9125, repository: orbit, workflow: "Conn for Mac", job: "Notarize", state: "Queued", since: 38 },
-  { id: 9126, repository: harbor, workflow: "Tests", job: "Search index", state: "Queued", since: 9 },
-  done(9119, ledger, "Tests", "Unit tests", "linux-2", [4, 96, 1]),
-  done(9118, orbit, "Checks", "Rust tests", "linux-1", [3, 642, 3]),
-  done(9117, orbit, "Checks", "Lint", "linux-2", [3, 71, 9]),
-  done(9112, atlas, "Tests", "Unit tests", "linux-1", [5, 188, 17], "Failure"),
-  done(9110, orbit, "Conn for Mac", "Build and sign", "mac-1", [6, 871, 24]),
-  done(9108, harbor, "Deploy", "Release", "linux-2", [2, 54, 41]),
-  done(9101, orbit, "Conn for iPhone", "Simulator tests", "mac-2", [11, 468, 58], "Cancelled"),
-  done(9094, ledger, "Tests", "Browser tests", "linux-1", [4, 265, 76]),
-  done(9087, atlas, "Deploy", "Release", "linux-2", [3, 61, 142]),
-  done(9080, orbit, "Checks", "Rust tests", "linux-1", [4, 655, 190]),
-  done(9071, orbit, "Conn for Mac", "Build and sign", "mac-3", [5, 334, 260]),
-  done(9052, harbor, "Tests", "Search index", "linux-1", [6, 212, 540], "Failure"),
-  done(9031, ledger, "Tests", "Unit tests", "linux-2", [4, 93, 1510]),
-];
+export const TRIGGERS_FROM = LOADED - 7.4 * DAY;
+/** Everything that starts workflows, from a week ago to some hours after the page has loaded. */
+export function triggers(pace: number): readonly Trigger[] {
+  const lately = LATELY.map(([minutes, event, pullRequest, workflows, more]): Trigger => ({ at: before(minutes), project: PROJECT_OF[pullRequest ?? 0] ?? workflows[0]!.project, event, ...(pullRequest && { pullRequest }), workflows, ...more }));
+  return [...pushes(TRIGGERS_FROM, before(95), pace), ...lately, ...pushes(before(-4), LOADED + 5 * HOUR, pace), ...clockwork(TRIGGERS_FROM, LOADED + 5 * HOUR)].sort((a, b) => a.at - b.at);
+}
