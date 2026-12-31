@@ -727,11 +727,11 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
     let claimed = fake::take_claim(at);
-    // An endpoint a test has the route close and bind again (`fake::rebinds`).
+    // An endpoint of the tests' own that the route had before (`fake::rebound`).
     #[cfg(test)]
     let rebound = fake::rebound(at);
     #[cfg(test)]
-    let unclaimed_wildcard = if claimed.is_some() || rebound {
+    let unclaimed_wildcard = if claimed.is_some() || fake::owned(at.port()) {
         fake::settled_wildcard
     } else {
         unclaimed_wildcard
@@ -741,12 +741,13 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     if let Some(socket) = claimed {
         #[cfg(target_os = "linux")]
         socket.set_reuseaddr(false).map_err(refuse)?;
+        fake::bound(at);
         return Ok(socket);
     }
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
     #[cfg(test)]
-    let at = fake::placed(at);
+    let (named, at) = (at, fake::placed(at));
     let bind = || socket.bind(at.into());
     #[cfg(test)]
     let bind = || {
@@ -757,6 +758,8 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
         }
     };
     bind().map_err(refuse)?;
+    #[cfg(test)]
+    fake::bound(named);
     // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
     #[cfg(all(test, target_os = "linux"))]
     socket.set_reuseaddr(false).map_err(refuse)?;
@@ -962,47 +965,105 @@ pub(crate) mod fake {
 
     use super::*;
 
-    /// Whether this host delivers connections to this test binary on none of its private addresses. macOS's Application
-    /// Firewall withholds them from an unsigned binary, whatever the route does.
-    fn withheld() -> bool {
-        static WITHHELD: OnceLock<bool> = OnceLock::new();
-        *WITHHELD.get_or_init(|| {
-            std::env::var_os("ORBIT_TEST_ROUTES_ON_LOOPBACK").is_some()
-                || !private_addresses().iter().any(|(_, addr)| usable(*addr))
-        })
+    /// The ports [`own_port`] gives out, in blocks: above every port Orbit gives a service of its own (Nightwatch's end at
+    /// 27999), and below the ephemeral range, which starts at 49152 on macOS and at 32768 on Linux.
+    const OWN_PORTS: std::ops::Range<u16> = if cfg!(target_os = "linux") {
+        28_160..32_640
+    } else {
+        28_160..48_000
+    };
+    const OWN_BLOCK: u16 = 64;
+
+    /// A block of ports this process keeps for good, with a UDP socket on its first port.
+    struct Block {
+        _held: std::net::UdpSocket,
+        ports: std::ops::Range<u16>,
+        /// How many of the ports are given out.
+        given: u16,
     }
 
-    /// Whether each address [`stand_in`] chose delivers connections. The first verdict stays: a test that runs keeps its
-    /// endpoints where they are, whatever the host's addresses do meanwhile.
-    static VERDICTS: Mutex<Option<HashMap<Ipv4Addr, bool>>> = Mutex::new(None);
+    static BLOCKS: Mutex<Vec<Block>> = Mutex::new(Vec::new());
 
-    /// Whether the endpoints on `addr` are on loopback instead. An address that delivers does not vouch for another:
-    /// when a VM stops, its bridge goes, and what is left may be an address the firewall withholds.
-    fn moved(addr: Ipv4Addr) -> bool {
-        let verdict = VERDICTS
+    /// A TCP port no other test has, in this process or in another that runs these tests beside it. The kernel gives it
+    /// to no socket that asks for any port, so it stays free while nothing is bound there.
+    pub(crate) fn own_port() -> u16 {
+        let mut blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while let Some(block) = blocks.last_mut().filter(|block| block.given < OWN_BLOCK) {
+                let port = block.ports.start + block.given;
+                block.given += 1;
+                // A server of this host may have it, on loopback or on a wildcard address of either family.
+                if refuses((Ipv4Addr::LOCALHOST, port).into())
+                    && (cfg!(target_os = "linux") || unclaimed_wildcard(port).is_ok())
+                {
+                    return port;
+                }
+            }
+            let count = OWN_PORTS.len() / usize::from(OWN_BLOCK);
+            let block = OWN_PORTS
+                .step_by(usize::from(OWN_BLOCK))
+                .cycle()
+                .skip(std::process::id() as usize % count)
+                .take(count)
+                .find_map(|first| {
+                    Some(Block {
+                        _held: std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, first)).ok()?,
+                        ports: first..first + OWN_BLOCK,
+                        given: 0,
+                    })
+                })
+                .expect("a block of ports no other test process holds");
+            blocks.push(block);
+        }
+    }
+
+    /// Whether `port` is this process's own ([`own_port`]). No test puts a wildcard socket on such a port, so one that is
+    /// there is a wildcard probe of this process: closed, and still held by a child that another test forked meanwhile.
+    pub(super) fn owned(port: u16) -> bool {
+        BLOCKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_default()
-            .get(&addr)
-            .copied();
-        addr.is_private() && verdict.map_or_else(withheld, |delivers| !delivers)
+            .iter()
+            .any(|block| block.ports.contains(&port))
+    }
+
+    /// The endpoints [`on_host`] leaves on the host's own address.
+    static ON_HOST: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+
+    /// Leaves the private endpoint `at` where it is, for a test of the binds there. Whether a connection arrives there is
+    /// up to the host: see [`placed`].
+    pub(crate) fn on_host(at: SocketAddrV4) -> SocketAddrV4 {
+        ON_HOST
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(at);
+        at
     }
 
     /// Where the endpoint `at` is on this host: the one place that says so, for the route under test, its holders and its
-    /// clients alike. That is `at` itself, unless the host withholds connections on its address ([`moved`]). Then the
-    /// endpoint has a loopback port of its own, which a firewall leaves alone, and the tests prove the same.
+    /// clients alike. A private endpoint has a loopback port of its own.
+    ///
+    /// A connection to an address of the host itself is not the kernel's alone to deliver. macOS's Application Firewall
+    /// completes the handshake and may then withhold the connection from an unsigned test binary, and an address goes when a
+    /// VM stops. No earlier probe of the address vouches for the next connection. Loopback is
+    /// exempt from all of that, and the route's sockets, conflicts and relay are the same there.
     pub(crate) fn placed(at: SocketAddrV4) -> SocketAddrV4 {
         static PLACES: Mutex<Option<HashMap<SocketAddrV4, u16>>> = Mutex::new(None);
-        if at.port() == 0 || !moved(*at.ip()) {
+        let stays = || {
+            ON_HOST
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&at)
+        };
+        if at.port() == 0 || !at.ip().is_private() || stays() {
             return at;
         }
         let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
-        let port = *places.get_or_insert_default().entry(at).or_insert_with(|| {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .and_then(|free| free.local_addr())
-                .expect("a free loopback port")
-                .port()
-        });
+        // Not `at`'s own port: the forward has that one on loopback.
+        let port = *places
+            .get_or_insert_default()
+            .entry(at)
+            .or_insert_with(own_port);
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
     }
 
@@ -1019,25 +1080,18 @@ pub(crate) mod fake {
         named.map_or(peer, |ip| SocketAddrV4::new(ip, peer.port()).into())
     }
 
-    /// `at` with a port the host picks now, when it is placed elsewhere and names none.
-    fn numbered(at: SocketAddrV4) -> std::io::Result<SocketAddrV4> {
-        if at.port() != 0 || !moved(*at.ip()) {
-            return Ok(at);
+    /// `at` with a port of its own ([`own_port`]), when it names none.
+    fn numbered(at: SocketAddrV4) -> SocketAddrV4 {
+        match at.port() {
+            0 => SocketAddrV4::new(*at.ip(), own_port()),
+            _ => at,
         }
-        let port = TcpListener::bind(at)?.local_addr()?.port();
-        Ok(SocketAddrV4::new(*at.ip(), port))
     }
 
     /// Another process's listener on a private endpoint of `listen`.
     pub(crate) fn holder(listen: Ipv4Addr) -> std::io::Result<(TcpListener, SocketAddrV4)> {
-        let at = numbered(SocketAddrV4::new(listen, 0))?;
-        let listener = TcpListener::bind(placed(at))?;
-        let port = if at.port() == 0 {
-            listener.local_addr()?.port()
-        } else {
-            at.port()
-        };
-        Ok((listener, SocketAddrV4::new(listen, port)))
+        let at = numbered(SocketAddrV4::new(listen, 0));
+        Ok((TcpListener::bind(placed(at))?, at))
     }
 
     /// The handshake can finish before macOS delivers the connection to the listener.
@@ -1141,7 +1195,7 @@ pub(crate) mod fake {
     }
 
     /// Binds `at` as the route binds an endpoint, and holds the socket for the route's next bind of the address. Port
-    /// `0` claims a port the system picks.
+    /// `0` claims a port of its own ([`own_port`]).
     ///
     /// # Errors
     /// Another socket holds `at` (`AddrInUse`), or the socket cannot be made.
@@ -1150,7 +1204,7 @@ pub(crate) mod fake {
         let mut tried = 1;
         loop {
             match claim_once(at) {
-                // The port that the system picked is taken where the route asks for a wildcard.
+                // The port is taken where the route asks for a wildcard.
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tried < picks => tried += 1,
                 claimed => return claimed,
             }
@@ -1158,21 +1212,13 @@ pub(crate) mod fake {
     }
 
     fn claim_once(at: SocketAddrV4) -> std::io::Result<Claim> {
-        let at = numbered(at)?;
+        let at = numbered(at);
         let socket = TcpSocket::new_v4()?;
         socket.set_reuseaddr(true)?;
         socket.bind(placed(at).into())?;
         // As `bind` does: Linux lets a second `SO_REUSEADDR` socket bind beside one that does not listen yet.
         #[cfg(target_os = "linux")]
         socket.set_reuseaddr(false)?;
-        let at = SocketAddrV4::new(
-            *at.ip(),
-            if at.port() == 0 {
-                socket.local_addr()?.port()
-            } else {
-                at.port()
-            },
-        );
         let claimed = Claimed {
             socket,
             _probed: hold_probed(at)?,
@@ -1224,10 +1270,12 @@ pub(crate) mod fake {
     /// that claim itself (`AddrInUse`). There the claim also holds the port without reuse until the route takes it, so
     /// probing it now would meet the test's own socket.
     fn wildcard_free(at: SocketAddrV4) -> Result<(), String> {
-        if cfg!(target_os = "macos") {
-            unclaimed_wildcard(at.port())
-        } else {
+        if cfg!(target_os = "linux") {
             Ok(())
+        } else if owned(at.port()) {
+            settled_wildcard(at.port())
+        } else {
+            unclaimed_wildcard(at.port())
         }
     }
 
@@ -1262,10 +1310,7 @@ pub(crate) mod fake {
         )
     }
 
-    /// Starts a fake guest, claims its port on `listen`, and opens `key` on `routes`. On macOS, a
-    /// concurrent ephemeral wildcard bind (`0.0.0.0:0` or `[::]:0`) in another test or process can
-    /// still claim the port in the narrow window between `claimed_guest` and `routes.open`; retrying
-    /// setup on `conn.listen_conflict` avoids that race without weakening `unclaimed_wildcard`.
+    /// Starts a fake guest, claims its port on `listen`, and opens `key` on `routes`.
     pub(crate) fn open_claimed_guest(
         routes: &Routes,
         listen: Ipv4Addr,
@@ -1273,18 +1318,10 @@ pub(crate) mod fake {
         environment: &str,
         tokens: &[&str],
     ) -> (FakeGuest, SocketAddrV4) {
-        let key = key.into();
-        let mut conflicts = Vec::new();
-        for _ in 0..CLAIM_ATTEMPTS {
-            let (guest, claim) = claimed_guest(listen, environment, tokens);
-            let at = claim.at;
-            match routes.open(key, at) {
-                Ok(()) => return (guest, at),
-                Err(e) if e.starts_with("conn.listen_conflict") => conflicts.push((at, e)),
-                Err(e) => panic!("failed to open route for {key:?} on {at}: {e}"),
-            }
-        }
-        panic!("route open conflicted in {CLAIM_ATTEMPTS} attempts: {conflicts:?}");
+        let (guest, claim) = claimed_guest(listen, environment, tokens);
+        let at = claim.at;
+        routes.open(key, at).expect("the claimed endpoint opens");
+        (guest, at)
     }
 
     /// Runs a test's `attempt` again, from its own setup, while one of its own sockets cannot get its address: another
@@ -1310,25 +1347,11 @@ pub(crate) mod fake {
         panic!("the test's sockets got no address in {CLAIM_ATTEMPTS} attempts");
     }
 
-    /// A port nothing holds on loopback or on `listen` now, for a test that must leave it unbound for a while.
-    pub(crate) fn unbound_port(listen: Ipv4Addr) -> u16 {
-        for _ in 0..CLAIM_ATTEMPTS {
-            let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
-            let port = held.local_addr().expect("address").port();
-            if TcpListener::bind((listen, port)).is_ok() {
-                return port;
-            }
-        }
-        panic!("no loopback port was also free on {listen} in {CLAIM_ATTEMPTS} attempts");
-    }
-
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
-    /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
-    ///
-    /// The first [`usable`] private address is taken, whatever order the host lists its interfaces in. When there is
-    /// none, any will do: [`placed`] keeps the tests' sockets off it.
+    /// interface. The route is told to listen there, beside VMPal's forward on `127.0.0.1` at the same port, and
+    /// [`placed`] says where the endpoint is.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
-        let found = chosen(&private_addresses(), |addr| !withheld() && usable(addr));
+        let found = private_addresses().into_iter().next();
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
@@ -1337,73 +1360,11 @@ pub(crate) mod fake {
         found
     }
 
-    /// [`stand_in`] among this host's `private` addresses, of which `usable` says what each delivers now. When none does,
-    /// one that never did is taken before one that running tests use as it is.
-    pub(super) fn chosen(
-        private: &[(String, Ipv4Addr)],
-        usable: impl Fn(Ipv4Addr) -> bool,
-    ) -> Option<(String, Ipv4Addr)> {
-        let usable = private.iter().find(|(_, addr)| usable(*addr));
-        let mut verdicts = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let verdicts = verdicts.get_or_insert_default();
-        let found = usable
-            .or_else(|| {
-                let unproven = |addr| verdicts.get(addr) != Some(&true);
-                private.iter().find(|(_, addr)| unproven(addr))
-            })
-            .or(private.first())?;
-        verdicts.entry(found.1).or_insert(usable.is_some());
-        Some(found.clone())
-    }
-
     fn private_addresses() -> Vec<(String, Ipv4Addr)> {
         interfaces()
             .into_iter()
             .filter(|(_, addr)| addr.is_private())
             .collect()
-    }
-
-    /// Whether the tests can prove a route on `addr` itself: it delivers a connection from each source address they
-    /// connect from, loopback and `addr`, and refuses a closed port. A host's own WireGuard tunnel address may drop a
-    /// connection to a closed port.
-    fn usable(addr: Ipv4Addr) -> bool {
-        refuses_a_closed_port(addr)
-            && accepts_from(Ipv4Addr::LOCALHOST, addr)
-            && accepts_from(addr, addr)
-    }
-
-    /// Whether a listener of this process on `addr` gets a connection made to it.
-    pub(crate) fn accepts(addr: Ipv4Addr) -> bool {
-        accepts_from(Ipv4Addr::UNSPECIFIED, addr)
-    }
-
-    /// Whether a listener of this process on `addr` gets a connection made to it from `from`. A firewall can complete the
-    /// handshake and still withhold the connection from the listener, so only the accept counts.
-    fn accepts_from(from: Ipv4Addr, addr: Ipv4Addr) -> bool {
-        let accepted = || -> std::io::Result<bool> {
-            let listener = TcpListener::bind((addr, 0))?;
-            listener.set_nonblocking(true)?;
-            let _client = connect_bound(from, listener.local_addr()?, Some(FREE_WAIT), |_| ())?;
-            let deadline = Instant::now() + FREE_WAIT;
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok(_) => return Ok(true),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(false)
-        };
-        accepted().unwrap_or(false)
-    }
-
-    /// Whether `addr` refuses a connection to a port that was just bound there and released.
-    fn refuses_a_closed_port(addr: Ipv4Addr) -> bool {
-        TcpListener::bind((addr, 0))
-            .and_then(|probe| probe.local_addr())
-            .is_ok_and(refuses)
     }
 
     /// Routes that admit only `listen`.
@@ -1418,7 +1379,7 @@ pub(crate) mod fake {
     }
 
     #[derive(Default)]
-    struct Sessions {
+    pub(super) struct Sessions {
         tokens: HashSet<String>,
         /// Open streams by token, so a revoke closes them.
         streams: Vec<(String, TcpStream)>,
@@ -1457,7 +1418,7 @@ pub(crate) mod fake {
             environment: &str,
             tokens: &[&str],
         ) -> std::io::Result<Self> {
-            let listener = bind_released(SocketAddrV4::new(addr, port))?;
+            let listener = bind_released(numbered(SocketAddrV4::new(addr, port)))?;
             let std::net::SocketAddr::V4(forward) = listener.local_addr().expect("address") else {
                 unreachable!()
             };
@@ -1509,7 +1470,7 @@ pub(crate) mod fake {
         }
     }
 
-    fn answer(mut stream: TcpStream, environment: &str, sessions: &Mutex<Sessions>) {
+    pub(super) fn answer(mut stream: TcpStream, environment: &str, sessions: &Mutex<Sessions>) {
         let mut reader = BufReader::new(stream.try_clone().expect("clone"));
         let mut head = Vec::new();
         loop {
@@ -1539,6 +1500,9 @@ pub(crate) mod fake {
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
+            // The client reads until the end. A child that another test starts can hold a copy of this socket, and
+            // closing ours alone would then end nothing.
+            let _ = stream.shutdown(Shutdown::Write);
         };
         if method == "GET" && path == orbit_agent::conn_guest::ENVIRONMENT_PATH {
             reply(
@@ -1626,19 +1590,17 @@ pub(crate) mod fake {
 
     /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
     ///
-    /// macOS routes no other address of the host to loopback. So where the host has `at` [`placed`] on loopback, the
-    /// connection comes from there too, and [`named_peer`] gives the route the peer it stands for.
+    /// macOS routes no other address of the host to loopback. So where `at` is [`placed`] there, the connection comes from
+    /// loopback too, and [`named_peer`] gives the route the peer it stands for.
     ///
     /// # Errors
     /// The host cannot bind `from` or connect it; [`retry_taken_port`] says when the test starts again.
     pub(crate) fn connect_from(from: Ipv4Addr, at: SocketAddrV4) -> std::io::Result<TcpStream> {
         let to = placed(at);
         if to == at || from.is_loopback() {
-            return connect_bound(from, to.into(), None, |_| ());
+            return connect_bound(from, to.into(), |_| ());
         }
-        // The host must still have the address, as when the connection came from it.
-        TcpListener::bind((from, 0)).map_err(|e| failed("bind", from, at.into(), e))?;
-        connect_bound(Ipv4Addr::LOCALHOST, to.into(), None, |client| {
+        connect_bound(Ipv4Addr::LOCALHOST, to.into(), |client| {
             NAMED_PEERS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1651,11 +1613,10 @@ pub(crate) mod fake {
         std::io::Error::new(e.kind(), format!("{call} from {from} to {to}: {e}"))
     }
 
-    /// Connects from `from` to `to`, within `limit`. `bound` gets the socket's own address before it connects.
+    /// Connects from `from` to `to`. `bound` gets the socket's own address before it connects.
     fn connect_bound(
         from: Ipv4Addr,
         to: SocketAddr,
-        limit: Option<Duration>,
         bound: impl FnOnce(SocketAddr),
     ) -> std::io::Result<TcpStream> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1668,12 +1629,9 @@ pub(crate) mod fake {
                 .bind(SocketAddrV4::new(from, 0).into())
                 .map_err(|e| failed("bind", from, to, e))?;
             bound(socket.local_addr()?);
-            let connecting = socket.connect(to);
-            let stream = match limit {
-                Some(limit) => tokio::time::timeout(limit, connecting).await?,
-                None => connecting.await,
-            };
-            stream
+            socket
+                .connect(to)
+                .await
                 .map_err(|e| failed("connect", from, to, e))?
                 .into_std()
         })?;
@@ -1761,9 +1719,9 @@ pub(crate) mod fake {
     const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(10);
     const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
 
-    /// The route's wildcard check for a port the test claimed. [`claimed`] probed the same wildcards just before, and a
-    /// child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check would
-    /// take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
+    /// The route's wildcard check for a port the test claimed or [`owned`]. This process probed the same wildcards before,
+    /// and a child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check
+    /// would take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
     pub(super) fn settled_wildcard(port: u16) -> Result<(), String> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
@@ -1791,33 +1749,25 @@ pub(crate) mod fake {
         released(|| claim(at)).unwrap_or_else(|e| panic!("{at} is not released: {e}"))
     }
 
-    /// Endpoints a test has the route under test close and bind again at once ([`rebinds`]).
-    static REBOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+    /// The [`owned`] endpoints a route has bound, or a test's holder that then let go.
+    static BOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
 
-    /// While it lives, the route's own bind of the endpoint `at` waits for a concurrent `fork()` child to let go of the
-    /// socket the route closed there just before. It waits on `AddrInUse` alone and for [`SOCKET_RELEASE_WAIT`] at most:
-    /// every other refusal, and every step before the bind, fails as it would in the agent.
-    pub(crate) fn rebinds(at: SocketAddrV4) -> Rebinds {
-        REBOUND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(at);
-        Rebinds(at)
-    }
-
-    pub(crate) struct Rebinds(SocketAddrV4);
-
-    impl Drop for Rebinds {
-        fn drop(&mut self) {
-            REBOUND
+    /// Records that a route bound `at`, or that a test closed its holder there: the closed socket may linger in a child.
+    pub(super) fn bound(at: SocketAddrV4) {
+        if owned(at.port()) {
+            BOUND
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .retain(|at| *at != self.0);
+                .push(at);
         }
     }
 
+    /// Whether this process had a socket on the [`owned`] endpoint `at` before ([`bound`]). The route's next bind there waits
+    /// for a concurrent `fork()` child to let go of the closed one. It waits on `AddrInUse` alone and for
+    /// [`SOCKET_RELEASE_WAIT`] at most: every other refusal, and the first bind of an endpoint, fails as it would in the
+    /// agent.
     pub(super) fn rebound(at: SocketAddrV4) -> bool {
-        REBOUND
+        BOUND
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&at)
@@ -1887,6 +1837,7 @@ mod tests {
 
     use super::fake::*;
     use super::*;
+    use std::net::TcpStream;
 
     const TOKEN: &str = "token-held";
 
@@ -2080,11 +2031,6 @@ mod tests {
     // descriptor until exec or exit. Run each case alone so the release checks
     // still require an immediate bind, with no grace period or retries.
     fn isolated_udp_test(check: fn()) {
-        isolated_test(&[], check);
-    }
-
-    /// Runs `check` as the calling test in a process of its own, with `settings` as its environment.
-    fn isolated_test(settings: &[(&str, &str)], check: fn()) {
         const CHILD: &str = "ORBIT_TEST_UDP_RELAY_CHILD";
         let thread = std::thread::current();
         let name = thread.name().expect("libtest test name");
@@ -2094,7 +2040,6 @@ mod tests {
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
-            .envs(settings.iter().copied())
             .env(CHILD, name)
             .args(["--exact", name])
             .output()
@@ -2936,7 +2881,9 @@ mod tests {
         // connection rather than refuse it, so the proof is that none is established.
         for (_, other) in interfaces() {
             if other != listen && !other.is_loopback() {
-                assert!(unreachable(SocketAddrV4::new(other, at.port())), "{other}");
+                let other = (other, placed(at).port()).into();
+                let connected = TcpStream::connect_timeout(&other, Duration::from_secs(1));
+                assert!(connected.is_err(), "{other}");
             }
         }
         routes.close(7);
@@ -3080,7 +3027,7 @@ mod tests {
         // starts again on a new port.
         retry_taken_port(|| {
             // A port nothing holds yet: the guest is still booting.
-            let port = unbound_port(listen);
+            let port = own_port();
             let at = SocketAddrV4::new(listen, port);
             let routes = routes_for(listen);
             assert!(routes.recover(7, at, "env-7").is_err());
@@ -3187,6 +3134,38 @@ mod tests {
         child.join().unwrap();
     }
 
+    /// The same for a route that closed and opens again, as a sleep and a wake do: a child can hold the wildcard probe or
+    /// the listener of the route before.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_closed_route_opens_again_after_an_inherited_probe_or_listener_is_gone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listen = Ipv4Addr::new(10, 99, 0, 1);
+        let routes = routes_for(listen);
+        let (_guest, at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, at.port());
+        for inherited in [wildcard, placed(at)] {
+            routes.close(7);
+            assert!(refused(at));
+            let copy = TcpSocket::new_v4().unwrap();
+            copy.set_reuseaddr(true).unwrap();
+            released(|| copy.bind(inherited.into())).unwrap();
+            let let_go = Arc::new(AtomicBool::new(false));
+            let letting_go = Arc::clone(&let_go);
+            let child = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                letting_go.store(true, Ordering::SeqCst);
+                drop(copy);
+            });
+            routes.open(7, at).unwrap();
+            assert!(let_go.load(Ordering::SeqCst), "never beside {inherited}");
+            child.join().unwrap();
+            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+        }
+        routes.close(7);
+    }
+
     #[test]
     fn disconnect_before_activation_rechecks_and_releases_held_endpoint() {
         use std::sync::Arc;
@@ -3227,26 +3206,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1, those that accept connections
-        // first. An address a firewall filters is still used when there is no other: the test then fails, never skips.
-        let pair = if StdListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok()
-            && StdListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).is_ok()
-        {
-            Some((Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)))
-        } else {
-            let mut addrs: Vec<Ipv4Addr> = interfaces()
-                .into_iter()
-                .map(|(_, ip)| ip)
-                .filter(|ip| ip.is_private())
-                .collect();
-            addrs.sort();
-            addrs.dedup();
-            addrs.sort_by_cached_key(|ip| !accepts(*ip));
-            (addrs.len() >= 2).then(|| (addrs[0], addrs[1]))
-        };
-        let Some((addr_a, addr_b)) = pair else {
-            return;
-        };
+        // Any two private addresses do, also ones this host lacks: their endpoints are on loopback.
+        let (addr_a, addr_b) = (Ipv4Addr::new(10, 99, 0, 2), Ipv4Addr::new(10, 99, 0, 3));
 
         struct SelectiveAdmit {
             allowed: Mutex<std::collections::HashSet<Ipv4Addr>>,
@@ -3422,63 +3383,120 @@ mod tests {
         );
     }
 
-    /// A Mac whose LAN address is firewalled runs these tests on a VM's bridge until the VM stops. The tests that start
-    /// then must not trust the LAN address because the bridge delivered before, and those that run keep their endpoints.
+    /// Whether this host delivers a connection on its private address, or has the address at all, says nothing of the
+    /// route. A firewall that withheld one connection there once timed out a request the route would have served.
     #[test]
-    fn a_stand_in_that_goes_away_leaves_no_test_on_an_address_that_never_delivered() {
-        isolated_test(&[], || {
-            // Neither address has to be this host's: an endpoint on the one is never bound, and on the other it is on
-            // loopback. So this proves the same on every host, also one with loopback alone.
-            let lan = ("en0".to_owned(), Ipv4Addr::new(10, 99, 0, 1));
-            let bridge = ("bridge100".to_owned(), Ipv4Addr::new(192, 168, 64, 1));
-            let on_loopback = |addr| placed(SocketAddrV4::new(addr, 4000)).ip().is_loopback();
+    fn no_route_test_depends_on_what_the_host_delivers_on_a_private_address() {
+        // Not an address of this host.
+        let listen = Ipv4Addr::new(10, 99, 0, 1);
+        let routes = routes_for(listen);
+        let (_guest, at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
+        assert_eq!(at.ip(), &listen);
+        assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+        assert_eq!(status(at, "/api/threads", Some("token-forged")), 401);
+        let (holder, taken) = holder(listen).unwrap();
+        let error = routes.open(8, taken).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict"), "{error}");
+        assert_holder_accepts(&holder, taken);
+        routes.close(7);
+        assert!(refused(at), "a closed route answers nothing");
+    }
 
-            let both = [lan.clone(), bridge.clone()];
-            assert_eq!(chosen(&both, |addr| addr == bridge.1), Some(bridge.clone()));
-            assert!(!on_loopback(bridge.1), "the bridge delivers");
+    /// The same binds on the host's own private address, where the route listens beside the forward on loopback at one
+    /// port. No connection is made there: a firewall may withhold it.
+    #[test]
+    fn the_route_binds_the_hosts_private_address_beside_its_forward_and_never_over_a_holder() {
+        retry_taken_port(|| {
+            let Some((_, listen)) = stand_in() else {
+                return Ok(());
+            };
+            let guest = FakeGuest::start("env-7", &[TOKEN]);
+            let at = on_host(SocketAddrV4::new(listen, guest.forward.port()));
+            assert_eq!(placed(at), at);
+            let taken = || StdListener::bind(at).unwrap_err().kind();
+            let routes = routes_for(listen);
 
-            // The VM stops.
-            assert_eq!(chosen(&both[..1], |_| false), Some(lan.clone()));
-            assert!(on_loopback(lan.1), "the LAN address delivers nothing");
-            let routes = routes_for(lan.1);
-            let (_guest, at) = open_claimed_guest(&routes, lan.1, 7, "env-1", &[TOKEN]);
-            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
-            assert!(!on_loopback(bridge.1), "a running test keeps its place");
+            let holder = StdListener::bind(at)?;
+            let error = routes.open(7, at).unwrap_err();
+            assert!(
+                error.starts_with("conn.listen_conflict: cannot listen on "),
+                "{error}"
+            );
+            assert_eq!(routes.at(7), None);
+            assert!(routes.instances().is_empty());
+            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the holder stays");
 
-            // Nor does an address change its place when it delivers later.
-            assert_eq!(chosen(&both, |_| true), Some(lan.clone()));
-            assert!(on_loopback(lan.1));
-            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+            // The holder lets go: the very endpoint that was refused opens. Only from here on may a child have a copy.
+            drop(holder);
+            bound(at);
+            routes.open(7, at).unwrap();
+            assert_eq!(routes.at(7), Some(at));
+            assert!(routes.active(7));
+            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the route has it");
+            assert_eq!(environment(guest.forward).unwrap().id, "env-7");
+            routes.close(7);
+            bind_released(at).map(drop)
         });
     }
 
-    /// A Mac whose firewall withholds its private addresses has every endpoint on loopback, which macOS reaches from no
-    /// other address of the host. The peers are still told apart there. Linux would route both, so the source is checked.
+    /// The proof that a holder keeps its endpoint fails when another socket gets the connection, or none does.
     #[test]
-    fn peers_are_told_apart_where_the_host_withholds_private_addresses() {
-        isolated_test(&[("ORBIT_TEST_ROUTES_ON_LOOPBACK", "1")], || {
-            retry_taken_port(|| {
-                let Some((_, listen)) = stand_in() else {
-                    return Ok(());
-                };
-                let routes = routes_for(listen);
-                let key = Key::remote_control(7);
-                let (_rc, at) = open_claimed_guest(&routes, listen, key, "env", &[TOKEN]);
-                let mut a = open_stream_from(PEER_A, at, TOKEN)?;
-                let mut b = open_stream_from(listen, at, TOKEN)?;
-                for stream in [&a, &b] {
-                    assert_eq!(stream.local_addr()?.ip(), Ipv4Addr::LOCALHOST);
-                    assert_eq!(stream.peer_addr()?.ip(), Ipv4Addr::LOCALHOST);
-                }
-                assert_eq!(routes.drop_peer(Some(7), listen), 1);
-                assert!(ended(&mut b), "the named peer's connection closes");
-                assert_eq!(echo(&mut a, b"other peer"), b"other peer");
-                assert!(refused_from(listen, at, TOKEN)?);
-                assert_eq!(routes.drop_peer(Some(7), PEER_A), 1);
-                assert!(ended(&mut a));
-                routes.close(7);
-                Ok(())
-            });
+    fn a_holder_that_lost_its_endpoint_does_not_pass_for_one_that_accepts() {
+        let listen = Ipv4Addr::new(10, 99, 0, 1);
+        let (owner, at) = holder(listen).unwrap();
+        let (other, _) = holder(listen).unwrap();
+        let passes = |holder: &StdListener| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_holder_accepts(holder, at);
+            }))
+            .is_ok()
+        };
+        assert!(passes(&owner));
+        assert!(!passes(&other), "the connection went to another socket");
+        drop(owner);
+        assert!(refused(at));
+        assert!(!passes(&other), "nothing listens there");
+    }
+
+    /// macOS marks an accepted socket close-on-exec only after the accept, so a child that another test starts meanwhile
+    /// keeps a copy. The client had the whole answer then and still waited for its end: `os error 35`.
+    #[test]
+    fn an_answer_ends_while_a_child_still_has_the_guests_socket() {
+        let listener = StdListener::bind(LOCAL).unwrap();
+        let SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let client = std::thread::spawn(move || status(at, "/api/threads", None));
+        let (stream, _) = listener.accept().unwrap();
+        let inherited = stream.try_clone().unwrap();
+        answer(stream, "env-7", &Mutex::default());
+        assert_eq!(client.join().expect("the request is answered"), 401);
+        drop(inherited);
+    }
+
+    /// Every endpoint of these tests is on loopback, which macOS reaches from no other address of the host. The peers are
+    /// still told apart there. Linux would route both, so the source is checked.
+    #[test]
+    fn peers_are_told_apart_on_loopback() {
+        retry_taken_port(|| {
+            let listen = Ipv4Addr::new(10, 99, 0, 1);
+            let routes = routes_for(listen);
+            let key = Key::remote_control(7);
+            let (_rc, at) = open_claimed_guest(&routes, listen, key, "env", &[TOKEN]);
+            let mut a = open_stream_from(PEER_A, at, TOKEN)?;
+            let mut b = open_stream_from(listen, at, TOKEN)?;
+            for stream in [&a, &b] {
+                assert_eq!(stream.local_addr()?.ip(), Ipv4Addr::LOCALHOST);
+                assert_eq!(stream.peer_addr()?.ip(), Ipv4Addr::LOCALHOST);
+            }
+            assert_eq!(routes.drop_peer(Some(7), listen), 1);
+            assert!(ended(&mut b), "the named peer's connection closes");
+            assert_eq!(echo(&mut a, b"other peer"), b"other peer");
+            assert!(refused_from(listen, at, TOKEN)?);
+            assert_eq!(routes.drop_peer(Some(7), PEER_A), 1);
+            assert!(ended(&mut a));
+            routes.close(7);
+            Ok(())
         });
     }
 
