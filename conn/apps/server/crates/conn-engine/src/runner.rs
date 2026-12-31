@@ -3366,6 +3366,12 @@ impl Inner {
                     }
                     self.request_continuation(&thread_id, &live, *request).await;
                 }
+                Translated::VoiceTurnTaken(turn) => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
+                    self.drop_voice_run(&thread_id, turn).await;
+                }
                 Translated::Terminal {
                     status,
                     failure,
@@ -5099,6 +5105,7 @@ enum Translated {
     },
     /// The provider has output with no turn running and asks for one.
     Continuation(Box<conn_provider::ContinuationRequest>),
+    VoiceTurnTaken(String),
     /// `subagent.updated`, then the child thread follows the subagent's model.
     Subagent(Draft, Value),
 }
@@ -5404,6 +5411,7 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
         ProviderEvent::ContinuationRequested(request) => {
             Translated::Continuation(Box::new(request))
         }
+        ProviderEvent::VoiceTurnTaken { voice_turn, .. } => Translated::VoiceTurnTaken(voice_turn),
         // Handled before translation.
         ProviderEvent::BackgroundWorkUpdated { .. } => Translated::Ignore,
     }

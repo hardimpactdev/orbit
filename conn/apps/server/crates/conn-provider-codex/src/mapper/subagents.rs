@@ -853,7 +853,8 @@ impl<E: Env> Mapper<E> {
     }
 
     /// `updateSubagentStates`: the children's states a collab call reports.
-    fn update_states(&mut self, item: &Value, out: &mut Vec<Out>) {
+    fn update_states(&mut self, turn_id: &str, item: &Value, out: &mut Vec<Out>) {
+        let told_in_voice = self.turns.get(turn_id).is_some_and(|turn| turn.voice);
         let Some(states) = item["agentsStates"].as_object() else {
             return;
         };
@@ -864,13 +865,11 @@ impl<E: Env> Mapper<E> {
             let Some(status) = collab_status(&state["status"]) else {
                 continue;
             };
-            let works = matches!(status, "pending" | "running" | "completed");
-            let result = (!state["message"].is_null()).then(|| {
-                if sub.parent.voice && !works {
-                    json!(super::voice::CHILD_FAILED)
-                } else {
-                    state["message"].clone()
-                }
+            let voice = told_in_voice || sub.parent.voice;
+            let result = (!state["message"].is_null()).then(|| match status {
+                "failed" if voice => json!(super::voice::CHILD_FAILED),
+                "interrupted" | "cancelled" if voice => json!(super::voice::CHILD_STOPPED),
+                _ => state["message"].clone(),
             });
             self.task_update(
                 native_thread,
@@ -921,7 +920,7 @@ impl<E: Env> Mapper<E> {
             return;
         }
         if kind == "collabAgentToolCall" && item["tool"] != "spawnAgent" {
-            self.update_states(item, out);
+            self.update_states(turn_id, item, out);
             return;
         }
         if !self.turns.contains_key(turn_id) {
@@ -930,7 +929,7 @@ impl<E: Env> Mapper<E> {
         self.mark_subagent_usage(turn_id);
         if kind == "collabAgentToolCall" {
             self.register_spawned(turn_id, item, out);
-            self.update_states(item, out);
+            self.update_states(turn_id, item, out);
         } else {
             self.subagent_activity(Some(turn_id), item, out);
         }

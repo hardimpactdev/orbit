@@ -307,8 +307,11 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   - A `turn/start` sent while the turn runs adds its text to it and answers with that turn's id.
   - The turn runs with the thread's settings: those of the last `turn/start`, or what
     `thread/settings/update` `{"threadId", "cwd", "model", "effort"?, "approvalPolicy",
-    "approvalsReviewer", "sandboxPolicy", "collaborationMode"}` set since. Conn sends that update after
-    each load for a call and waits for its `{}` before the offer.
+    "approvalsReviewer", "sandboxPolicy", "collaborationMode"}` set since. Its `{}` proves nothing: Codex
+    gives it for a folder that does not exist too. A load without permissions brings the last turn's back.
+    So a load for a call takes them along, the update follows, and `thread/resume` `{"threadId",
+    "excludeTurns": true}` on the loaded thread answers with the `approvalPolicy`, `approvalsReviewer` and
+    `sandbox` in force, which must be the wanted ones before the offer goes out.
   - `turnInputAccepted` `{"turnId", "mode": "start" | "steer", "handoffId", "sourceEventIds",
     "inputItemId", "input"}` says which turn took which segments: `sourceEventIds` are the item ids of
     their `transcriptSegment`s. 0.180.0 lists it in `thread/realtime/list` and was not seen to notify

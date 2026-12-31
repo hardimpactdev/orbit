@@ -576,7 +576,8 @@ async fn ready(
 
 /// Gives the loaded thread what a `turn/start` of Conn's would: its folder, approvals, reviewer,
 /// sandbox, model and interaction mode. Codex starts the turns of a call itself, with what the thread
-/// holds, and a load restores what its last turn had. A thread that does not take them gets no call.
+/// holds. Codex answers `{}` also when it did not take a setting, so the loaded thread is asked what
+/// is in force. One that does not hold these permissions gets no call.
 async fn apply_settings(
     inner: &Arc<Inner>,
     native: &str,
@@ -589,25 +590,51 @@ async fn apply_settings(
         &input.model_selection,
         &inner.listing(),
     );
+    let wanted = settings.clone();
     let applied = async {
-        let reply = inner
-            .server
-            .send_on(generation, "thread/settings/update", settings)
-            .await?;
-        reply.wait().await
+        let ask = async |method: &str, params: Value| {
+            let reply = inner.server.send_on(generation, method, params).await?;
+            reply.wait().await
+        };
+        ask("thread/settings/update", settings).await?;
+        ask(
+            "thread/resume",
+            json!({"threadId": native, "excludeTurns": true}),
+        )
+        .await
     };
     match tokio::time::timeout(inner.call_setup_timeout, applied).await {
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(held)) if holds_permissions(&held, &wanted) => Ok(()),
+        Ok(Ok(_)) => Err(CallFailure::Failed),
         Ok(Err(error)) => Err(refusal(&error)),
         Err(_) => Err(CallFailure::TimedOut),
     }
 }
 
+/// Whether a loaded thread (`held`, a `thread/resume` answer) has the approvals, reviewer and sandbox
+/// that `wanted` set. Codex adds the defaults of what was left out.
+fn holds_permissions(held: &Value, wanted: &Value) -> bool {
+    fn has(held: &Value, wanted: &Value) -> bool {
+        match wanted {
+            Value::Object(fields) => fields.iter().all(|(key, value)| has(&held[key], value)),
+            other => held == other,
+        }
+    }
+    [
+        ("approvalPolicy", "approvalPolicy"),
+        ("approvalsReviewer", "approvalsReviewer"),
+        ("sandbox", "sandboxPolicy"),
+    ]
+    .iter()
+    .all(|(held_as, set_as)| wanted[set_as].is_null() || has(&held[held_as], &wanted[set_as]))
+}
+
 /// Loads the call's thread and checks that no text runs there.
 async fn load(inner: &Arc<Inner>, input: &StartCallInput) -> Result<u64, CallFailure> {
     let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
+    let permissions = launch::load_permissions(&input.runtime_policy);
     let native = inner
-        .loaded_thread(Some(&input.runtime_policy), &model)
+        .loaded_thread_with(Some(&input.runtime_policy), &model, Some(permissions))
         .await
         .map_err(|_| CallFailure::Failed)?;
     let state = inner.lock();

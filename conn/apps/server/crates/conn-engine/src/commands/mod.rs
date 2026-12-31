@@ -224,7 +224,7 @@ pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), Comm
         }
         // The provider starts the call's turns itself, with the mode that the call began with.
         Some("thread.runtime-mode.set" | "thread.interaction-mode.set") => {
-            tx.voice_call_withholds(thread_id)
+            tx.voice_call_may_start_turns(thread_id)
         }
         Some("message.dispatch") => tx.in_voice_call(thread_id) && !message::is_non_human(command),
         Some("runtime-request.respond") => {

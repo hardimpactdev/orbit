@@ -354,6 +354,16 @@ pub trait Session: Send + Sync {
         self.resume_thread(input)
     }
 
+    /// Loads an existing native thread for a voice call. The provider starts that call's turns itself
+    /// and some start one as they load, so the load takes the thread's permissions along. Defaults to
+    /// [`Session::resume_thread`].
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        self.resume_thread(input)
+    }
+
     /// Stops what a restart load keeps running for `run_id`, once that run ended for good before
     /// its turn started (`endRestartLoad`). A load for another run is left alone.
     fn end_restart_load(&self, _input: RestartLoadInput) -> BoxFuture<'_, ()> {
@@ -1193,6 +1203,14 @@ pub enum ProviderEvent {
     /// shows the held output instead of sending a prompt.
     #[serde(rename = "continuation.requested")]
     ContinuationRequested(ContinuationRequest),
+    /// The voice turn of an earlier [`ContinuationRequest::voice_turn`] became the turn of a text's
+    /// run: the provider put the text into it. The run queued for it has nothing to take, and is
+    /// dropped before it starts.
+    #[serde(rename = "voice_turn.taken")]
+    VoiceTurnTaken {
+        thread_id: ThreadId,
+        voice_turn: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

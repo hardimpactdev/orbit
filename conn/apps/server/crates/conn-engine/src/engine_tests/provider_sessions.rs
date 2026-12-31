@@ -2062,4 +2062,54 @@ mod realtime_owner_lifetime {
         assert_eq!(after["runtimeMode"], "approval-required");
         assert_eq!(after["interactionMode"], "plan");
     }
+
+    /// The engine queued a run for a voice turn that then became a text's. That run is taken back
+    /// before anything starts it: nothing fails, shows or holds the queue. Another turn's run stays.
+    #[tokio::test]
+    async fn realtime_handoff_once_takes_back_a_run_whose_turn_is_a_texts() {
+        let db = TempDb::new("voice-handoff-taken");
+        let (engine, codex, _) = codex(&db).await;
+        dispatch(&engine, message("t1", "text", "hang")).await;
+        shows(&engine, 1, "running").await;
+        let later = json!({"type": "queue_after_active"});
+        dispatch(&engine, message_with("t1", "next", "next", later, None)).await;
+        let taken = |turn: &str| -> ProviderEvent {
+            from_json(json!({"type": "voice_turn.taken", "threadId": "t1", "voiceTurn": turn}))
+                .unwrap()
+        };
+        codex
+            .speak([started_itself("v1"), started_itself("v2"), taken("v1")])
+            .await;
+        let view = shows(&engine, 3, "cancelled").await;
+        assert_eq!(view["runs"][4]["status"], "queued");
+        dispatch(
+            &engine,
+            json!({"type": "run.interrupt", "commandId": "end", "threadId": "t1", "runId": "run:t1:2"}),
+        )
+        .await;
+        let done = run_to_end(&engine, "t1", "run:t1:3").await;
+        assert_eq!(done["runs"][2]["status"], "completed", "the queue goes on");
+        assert_eq!(done["runs"][4]["status"], "completed");
+        assert_eq!(said(&codex, "take v1"), 0);
+        assert_eq!(said(&codex, "take v2"), 1);
+        let notices = texts(&done);
+        let notices = notices.iter().filter(|text| *text == "Spoken request");
+        assert_eq!(notices.count(), 1, "only the one that ran");
+        let items = done["turnItems"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["type"] != "error"));
+    }
+
+    /// A call loads its thread for what Codex may start on it.
+    #[tokio::test]
+    async fn realtime_handoff_once_loads_the_thread_for_the_call() {
+        let db = TempDb::new("voice-handoff-load");
+        let (engine, codex, clock) = codex(&db).await;
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 0);
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        assert_eq!(said(&codex, "load native-1 for a call"), 1);
+        hang_up(&engine, &mut held).await;
+    }
 }

@@ -278,6 +278,8 @@ struct PendingTurn {
     provider_session_id: Value,
     runtime_mode: String,
     has_policy_override: bool,
+    /// Codex answers the start with the turn's id. It does not for a compaction.
+    answered: bool,
     /// [`Turn::voice`].
     voice: bool,
 }
@@ -305,6 +307,7 @@ impl PendingTurn {
                 .to_owned(),
             has_policy_override: is_set(&input.runtime_policy.approval_policy)
                 || is_set(&input.runtime_policy.sandbox_policy),
+            answered: true,
             voice: false,
         }
     }
@@ -604,9 +607,16 @@ impl<E: Env> Mapper<E> {
     pub fn begin_turn(&mut self, native_thread_id: &str, input: &TurnInput) {
         self.limited_item = None;
         self.remember_root_thread(native_thread_id, to_json(&input.provider_thread), false);
-        self.text_starts(native_thread_id);
         self.pending_turns
             .insert(native_thread_id.to_owned(), PendingTurn::of(input));
+    }
+
+    /// [`Self::begin_turn`] for `thread/compact/start`, whose answer names no turn.
+    pub fn begin_compaction(&mut self, native_thread_id: &str, input: &TurnInput) {
+        self.begin_turn(native_thread_id, input);
+        if let Some(pending) = self.pending_turns.get_mut(native_thread_id) {
+            pending.answered = false;
+        }
     }
 
     pub(crate) fn mark_prompt_sent(&mut self, native: &str) {
@@ -772,12 +782,14 @@ impl<E: Env> Mapper<E> {
                 .parked()
                 .is_some_and(|(_, parked)| parked == native_turn)
             {
-                self.unpark(pending, &mut out);
+                self.text_started();
+                self.text_takes(pending, &mut out);
                 return out;
             }
             let started_at = codex_time(&mut self.env, &turn["startedAt"]);
             self.register(native_thread_id, native_turn, pending, started_at, &mut out);
             self.pass_frames(&mut out);
+            self.text_started();
         }
         self.ask_for_run(&mut out);
         out
@@ -911,8 +923,12 @@ impl<E: Env> Mapper<E> {
 
     /// Whether a root turn on this native thread is running or starting, or waits for its run.
     pub fn thread_busy(&self, native_thread_id: &str) -> bool {
+        self.voice.parked_on(native_thread_id) || self.runs_or_starts(native_thread_id)
+    }
+
+    /// [`Self::thread_busy`] but for a voice turn that waits for its run: text can join that one.
+    pub fn runs_or_starts(&self, native_thread_id: &str) -> bool {
         self.pending_turns.contains_key(native_thread_id)
-            || self.voice.parked_on(native_thread_id)
             || self
                 .turns
                 .values()
@@ -1721,6 +1737,9 @@ impl<E: Env> Mapper<E> {
         let item = &p["item"];
         let id = item["id"].as_str().unwrap_or_default().to_owned();
         let kind = item["type"].as_str().unwrap_or_default();
+        if kind == "userMessage" {
+            self.voice_input(turn_id, item);
+        }
         if kind == "userMessage"
             && let Some(turn) = self.turns.get_mut(turn_id)
         {
@@ -2195,6 +2214,7 @@ impl<E: Env> Mapper<E> {
         input: &TurnInput,
         result: &Value,
     ) -> Vec<Out> {
+        let voice = self.is_voice_turn(old);
         let mut earlier = self
             .turns
             .get(old)
@@ -2211,6 +2231,7 @@ impl<E: Env> Mapper<E> {
             .and_then(|id| self.turns.get_mut(id))
         {
             next.continues = earlier;
+            next.voice |= voice;
         }
         self.publish_background(&mut out);
         out

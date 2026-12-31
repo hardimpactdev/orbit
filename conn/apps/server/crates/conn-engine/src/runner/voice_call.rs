@@ -161,6 +161,12 @@ impl VoiceCalls {
         lock(&self.requests).settling.contains_key(thread_id)
     }
 
+    /// Whether the provider may still start a turn for the thread's call. Decided on under the
+    /// store lock.
+    pub(crate) fn may_start_turns(&self, thread_id: &str) -> bool {
+        self.holds(thread_id) || self.settles(thread_id)
+    }
+
     /// Waits until nothing is left of the thread's last call.
     async fn settled(&self, thread_id: &str) {
         loop {
@@ -444,6 +450,27 @@ impl Inner {
         if let Err(error) = self.dispatch_value(command).await {
             eprintln!("conn-engine: could not start a run for a voice turn: {error}");
             live.session.refuse_voice_turn(native_turn).await;
+        }
+    }
+
+    /// A text's run owns the voice turn `native_turn` now. The run queued for that turn ends before
+    /// it starts, so it shows nothing and holds nothing.
+    pub(super) async fn drop_voice_run(&self, thread_id: &str, native_turn: String) {
+        let tid = thread_id.to_owned();
+        let dropped = self
+            .write(move |tx| {
+                for run in crate::commands::queued_runs(tx, &tid)? {
+                    if crate::commands::voice_turn(tx, &tid, &run)?.as_ref() == Some(&native_turn)
+                        && let Some(id) = run["id"].as_str()
+                    {
+                        crate::commands::finish_run(tx, &tid, id, "cancelled", None)?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = dropped {
+            eprintln!("conn-engine: could not drop the run of a voice turn: {error}");
         }
     }
 
@@ -839,7 +866,7 @@ impl Inner {
         } else {
             let resumed = live
                 .session
-                .resume_thread(ResumeThreadInput {
+                .resume_call_thread(ResumeThreadInput {
                     provider_thread: stored,
                     thread_id: Some(thread_id.into()),
                     model_selection: Some(model_selection.clone()),

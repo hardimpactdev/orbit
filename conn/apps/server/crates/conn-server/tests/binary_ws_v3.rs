@@ -896,7 +896,8 @@ async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
 /// Codex exits with it on stderr. Codex ends a spoken request's turn as it refuses a steer into it,
 /// with that diagnostic. A typed text that `joins` arrives as Codex takes a request, whose turn then
 /// answers it; one that comes `apart` gets its own turn after the request's. With `told`, Codex also
-/// says which turn took the request. Each thread gets its own native id; its turns complete at once.
+/// says which turn took the request. With `<script>.arm` it takes that request while Conn still
+/// reads its configuration for the text. Each thread gets its own native id; its turns complete at once.
 const VOICE_APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 field() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
@@ -932,17 +933,24 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"Conn/0.180.0 (x)\"}}" ;;
-    *'"method":"config/read"'*) emit "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
+    *'"method":"config/read"'*)
+      if [ -e "$0.arm" ]; then
+        rm "$0.arm"; early=1; th=th1; vt=early
+        emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"$vt\",\"status\":\"inProgress\",\"startedAt\":1}}}"
+      fi
+      emit "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
     *'"method":"thread/start"'*)
       n=$((n+1))
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
     *'"method":"turn/steer"'*)
       work_ends completed null
       emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"$DIAGNOSTIC\"}}" ;;
-    *'"method":"turn/start"'*'"text":"'[ja]*)
-      th=$(field threadId); vt="late$id"
+    *'"method":"turn/start"'*'"text":"joins'*|*'"method":"turn/start"'*'"text":"apart'*)
+      th=$(field threadId)
+      if [ "${early:-0}" = 1 ]; then vt=early; else vt="late$id"; fi
       case "$line" in *' told"'*) completed a9 "\"type\":\"turnInputAccepted\",\"handoffId\":\"d9\",\"turnId\":\"$vt\",\"mode\":\"start\",\"sourceEventIds\":[],\"inputItemId\":\"n9\",\"input\":\"WRAPPER\"" ;; esac
-      emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"$vt\",\"status\":\"inProgress\",\"startedAt\":1}}}"
+      if [ "${early:-0}" = 1 ]; then early=0
+      else emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"$vt\",\"status\":\"inProgress\",\"startedAt\":1}}}"; fi
       case "$line" in
         *'"text":"apart'*)
           turn_item completed "\"type\":\"agentMessage\",\"id\":\"$vt-a\",\"text\":\"Spoken answer.\",\"phase\":\"final_answer\""
@@ -956,6 +964,10 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$id\",\"startedAt\":null}}}"
       emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$(field threadId)\",\"turn\":{\"id\":\"tu$id\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+    *'"method":"thread/settings/update"'*)
+      held=$(printf '%s' "$line" | sed 's/.*"params":{\(.*\)}}$/,\1/; s/"sandboxPolicy"/"sandbox"/')
+      emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/resume"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$(field threadId)\"}${held:-}}}" ;;
     *'"method":"thread/realtime/start"'*)
       th=$(field threadId)
       emit "{\"id\":$id,\"result\":{}}"
@@ -1804,10 +1816,13 @@ async fn realtime_handoff_once() {
 #[tokio::test]
 async fn realtime_handoff_once_beside_a_starting_text() {
     use conn_engine::Engine;
-    let case = async |text: &str, own: bool| {
-        let name = format!("voice-beside-{}", text.replace(' ', "-"));
+    let case = async |text: &str, own: bool, early: bool| {
+        let name = format!("voice-beside-{}-{early}", text.replace(' ', "-"));
         let talk = Talk::patient(&name, Duration::from_millis(100)).await;
         talk.slow_call().await;
+        if early {
+            std::fs::write(talk.dir.join("codex.arm"), "").expect("arm");
+        }
         talk.send(text, "user").await;
         talk.completed(1).await;
         let runs = if own { 3 } else { 2 };
@@ -1840,11 +1855,41 @@ async fn realtime_handoff_once_beside_a_starting_text() {
         let _ = std::fs::remove_dir_all(&talk.dir);
     };
     tokio::join!(
-        case("joins", false),
-        case("joins told", false),
-        case("apart", true),
-        case("apart told", true),
+        case("joins", false, false),
+        case("joins told", false, false),
+        case("joins", false, true),
+        case("apart", true, false),
+        case("apart told", true, false),
+        case("apart", true, true),
     );
+}
+
+/// While Codex is slow to close a call it may still take a request, with the limits that the call
+/// began with. So the thread's mode stays until the call is closed, also once text goes on.
+#[tokio::test]
+async fn realtime_handoff_once_keeps_the_mode_until_codex_closed_the_call() {
+    use conn_engine::Engine;
+    let talk = Talk::patient("voice-mode", Duration::from_millis(100)).await;
+    talk.slow_call().await;
+    talk.send("more", "user").await;
+    talk.completed(1).await;
+    let mode = async || {
+        let lower = json!({
+            "type": "thread.runtime-mode.set", "commandId": "lower", "threadId": "t1",
+            "runtimeMode": "approval-required",
+        });
+        let lower = conn_contract::from_json(lower).expect("a command");
+        talk.engine.dispatch(lower).await.is_ok()
+    };
+    assert!(!mode().await, "Codex may still start work");
+    talk.release_tail();
+    soon("the mode changes after the call", async || mode().await).await;
+    assert_eq!(
+        talk.view().await["thread"]["runtimeMode"],
+        "approval-required"
+    );
+    talk.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&talk.dir);
 }
 
 /// What Codex says in a spoken request that goes wrong reaches no log. The run that writes them is a
@@ -2008,6 +2053,7 @@ async fn voice_history_puts_a_follow_up_after_a_slow_tail() {
                 assert!(!frame.to_string().contains("Deploy"), "nothing is replayed");
                 Some(frame["params"]["input"][0]["text"].as_str()?.to_owned())
             }
+            "thread/resume" if frame["params"]["config"].is_null() => None,
             "thread/inject_items" | "thread/resume" => Some("replayed".to_owned()),
             _ => None,
         })

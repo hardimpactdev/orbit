@@ -1170,6 +1170,18 @@ impl Session for FakeSession {
         })
     }
 
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        let thread = conn_contract::to_json(&input.provider_thread);
+        let native = thread["nativeThreadRef"]["nativeId"]
+            .as_str()
+            .unwrap_or("-");
+        crate::lock(&self.calls).push(format!("load {native} for a call"));
+        self.resume_thread(input)
+    }
+
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>> {
         #[cfg(test)]
         if let Some(turn) = input.message.voice_turn().map(str::to_owned) {

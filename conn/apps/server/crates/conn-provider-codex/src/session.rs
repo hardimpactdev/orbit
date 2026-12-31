@@ -190,10 +190,12 @@ struct State {
 }
 
 impl CodexSession {
+    /// `keeps_permissions`: Codex may start a turn on its own once the thread is loaded.
     async fn resume_thread_inner(
         &self,
         input: ResumeThreadInput,
         restart_continuation_run_id: Option<RunId>,
+        keeps_permissions: bool,
     ) -> ProviderResult<ProviderThread> {
         let inner = &self.inner;
         let native = native_thread_id(&input.provider_thread)
@@ -204,10 +206,11 @@ impl CodexSession {
             .as_ref()
             .map(|t| t.as_str().to_owned())
             .or_else(|| row["appThreadId"].as_str().map(str::to_owned));
-        let load_permissions = restart_continuation_run_id
+        let load_permissions = input
+            .runtime_policy
             .as_ref()
-            .zip(input.runtime_policy.as_ref())
-            .map(|(_, policy)| launch::load_permissions(policy));
+            .filter(|_| keeps_permissions)
+            .map(launch::load_permissions);
         let tracked_run_id = {
             let mut state = inner.lock();
             state.thread = Some((native.clone(), None));
@@ -348,9 +351,6 @@ impl CodexSession {
             )
             .await?;
         inner.check_open()?;
-        if inner.lock().mapper.thread_busy(&native) {
-            return Err(failed("start_turn", "the previous turn is still running"));
-        }
         // What was said in the last call is in the thread's context only once Codex closed it.
         let over = inner
             .unless_abandoned(run_id, async {
@@ -367,19 +367,22 @@ impl CodexSession {
         }
         {
             let mut state = inner.lock();
-            // Codex may have taken a last request while it closed the call.
-            if state.mapper.thread_busy(&native) {
+            if state.mapper.runs_or_starts(&native) {
                 return Err(failed("start_turn", "the previous turn is still running"));
             }
             if over {
                 state.mapper.end_call(&native);
             }
+            // Codex may have taken a last request as it closed the call, or takes one while this
+            // text starts. It puts the text into that turn, or gives it one of its own.
+            state.mapper.text_starting(&native);
         }
         if input.restart_continuation_of_run_id.is_none()
             && input.message.attachments.is_empty()
             && input.message.text.trim().eq_ignore_ascii_case("/compact")
         {
-            inner.lock().mapper.begin_turn(&native, &input);
+            inner.voice_turn_ended(run_id, &native).await?;
+            inner.lock().mapper.begin_compaction(&native, &input);
             let result = inner
                 .unless_abandoned(run_id, async {
                     inner
@@ -1258,6 +1261,29 @@ impl Inner {
         }
     }
 
+    /// Waits until Codex ended a voice turn that no run took yet: a compaction cannot join it.
+    async fn voice_turn_ended(&self, run_id: &str, native: &str) -> ProviderResult<()> {
+        let ended = self.unless_abandoned(run_id, async {
+            loop {
+                let progressed = self.progressed.notified();
+                tokio::pin!(progressed);
+                progressed.as_mut().enable();
+                if !self.lock().mapper.voice_turn_open(native) {
+                    return Ok(());
+                }
+                progressed.await;
+            }
+        });
+        tokio::time::timeout(ORPHAN_TURN_TIMEOUT, ended)
+            .await
+            .unwrap_or_else(|_| {
+                Err(failed(
+                    "start_turn",
+                    "A spoken request is still running. Try again after it ends.",
+                ))
+            })
+    }
+
     /// Fails once Stop abandoned `run_id`'s start; checked before each later request.
     fn ensure_not_abandoned(&self, run_id: &str) -> ProviderResult<()> {
         if self.start_abandoned(run_id) {
@@ -1598,6 +1624,16 @@ impl Inner {
         policy: Option<&conn_provider::RuntimePolicy>,
         model: &launch::ThreadModel,
     ) -> ProviderResult<String> {
+        self.loaded_thread_with(policy, model, None).await
+    }
+
+    /// [`Self::loaded_thread`], whose load takes `permissions` along.
+    async fn loaded_thread_with(
+        &self,
+        policy: Option<&conn_provider::RuntimePolicy>,
+        model: &launch::ThreadModel,
+        permissions: Option<serde_json::Map<String, Value>>,
+    ) -> ProviderResult<String> {
         let (native, loaded_on) = self
             .lock()
             .thread
@@ -1613,8 +1649,17 @@ impl Inner {
         }
         let app_thread = self.lock().app_thread_id.clone();
         let cwd = policy.and_then(|p| p.cwd.clone());
-        self.resume(&native, app_thread.as_deref(), cwd.as_deref(), model, false)
-            .await?;
+        self.resume_with_options(
+            &native,
+            app_thread.as_deref(),
+            cwd.as_deref(),
+            model,
+            false,
+            None,
+            None,
+            permissions,
+        )
+        .await?;
         Ok(native)
     }
 
@@ -3074,7 +3119,14 @@ impl Session for CodexSession {
         &self,
         input: ResumeThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
-        Box::pin(async move { self.resume_thread_inner(input, None).await })
+        Box::pin(async move { self.resume_thread_inner(input, None, false).await })
+    }
+
+    fn resume_call_thread(
+        &self,
+        input: ResumeThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        Box::pin(self.resume_thread_inner(input, None, true))
     }
 
     fn resume_restart_thread(
@@ -3083,7 +3135,7 @@ impl Session for CodexSession {
         restart_continuation_run_id: RunId,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
-            self.resume_thread_inner(input, Some(restart_continuation_run_id))
+            self.resume_thread_inner(input, Some(restart_continuation_run_id), true)
                 .await
         })
     }
@@ -3124,6 +3176,7 @@ impl Session for CodexSession {
                 if state.abandoned_run.as_deref() == Some(run_id.as_str()) {
                     state.abandoned_run = None;
                 }
+                state.mapper.text_started();
                 // A request that Codex took beside a start that came to nothing.
                 state.mapper.ask_for_run(&mut outs);
             }

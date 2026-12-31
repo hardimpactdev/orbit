@@ -430,6 +430,7 @@ impl<E: Env> Mapper<E> {
             provider_session_id: turn.provider_session_id.clone(),
             runtime_mode: turn.runtime_mode.clone(),
             has_policy_override: turn.has_policy_override,
+            answered: true,
             voice: turn.voice,
         };
         self.goals.holds.insert(

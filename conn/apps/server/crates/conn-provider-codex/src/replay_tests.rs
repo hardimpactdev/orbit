@@ -2728,6 +2728,14 @@ impl VoiceReplay {
         self.keep(outs.expect("the turn waits for its run"));
     }
 
+    /// Conn starts a text and Codex answers that it runs as `turn`.
+    fn text(&mut self, turn: &str, input: &TurnInput) {
+        self.mapper.begin_turn("th", input);
+        let answer = json!({"turn": {"id": turn, "startedAt": null}});
+        let outs = self.mapper.turn_start_result("th", &answer);
+        self.keep(outs);
+    }
+
     /// The turns the engine was asked to run.
     fn asked(&self) -> Vec<&str> {
         self.events
@@ -2930,7 +2938,7 @@ fn realtime_handoff_once() {
         // Typed text takes the next turn.
         let mut text = call.input.clone();
         text.run_id = "text-run".into();
-        call.mapper.begin_turn("th", &text);
+        call.text("t1", &text);
         call.feed(&[started("t1"), ended("t1", "completed", Value::Null)]);
         assert_eq!(call.asked(), ["v1"]);
         assert_eq!(call.statuses().len(), 2);
@@ -3018,7 +3026,6 @@ fn realtime_handoff_once_among_other_turns() {
     for named in [true, false] {
         let mut call = VoiceReplay::new();
         call.mapper.begin_turn("th", &text);
-        call.mapper.mark_prompt_sent("th");
         if named {
             call.feed(&[accepted("v1", "start", &["s1"])]);
         }
@@ -3044,7 +3051,6 @@ fn realtime_handoff_once_among_other_turns() {
     // The start comes to nothing: the request's turn still gets its run.
     let mut call = VoiceReplay::new();
     call.mapper.begin_turn("th", &text);
-    call.mapper.mark_prompt_sent("th");
     call.feed(&[started("v1")]);
     call.mapper.abandon_turn("th");
     let mut outs = Vec::new();
@@ -3158,7 +3164,7 @@ fn realtime_handoff_once_keeps_diagnostics_out() {
     // A failure of typed text still says what Codex said.
     let mut call = VoiceReplay::new();
     let text = call.input.clone();
-    call.mapper.begin_turn("th", &text);
+    call.text("t1", &text);
     call.feed(&[
         started("t1"),
         ended(
@@ -3315,7 +3321,7 @@ fn realtime_handoff_once_keeps_tool_and_child_errors_out() {
     // Typed text still shows why a tool failed.
     let mut call = VoiceReplay::new();
     let typed = call.input.clone();
-    call.mapper.begin_turn("th", &typed);
+    call.text("v1", &typed);
     call.feed(&[
         started("v1"),
         mcp(
@@ -3327,4 +3333,93 @@ fn realtime_handoff_once_keeps_tool_and_child_errors_out() {
     ]);
     let tool = &call.stored("dynamic_tool")[0];
     assert_eq!(tool["output"], json!({"error": "No such project."}));
+}
+
+/// Whose error it is does not matter, only where it is told: a voice turn that waits for a subagent
+/// of an earlier typed turn, a typed turn that a spoken request joined, and what goes on for either
+/// after an overloaded model keep it out as well.
+#[test]
+fn realtime_handoff_once_keeps_errors_out_of_joined_work() {
+    let item = |turn: &str, item: Value| json!({"method": "item/completed", "params": {"threadId": "th", "turnId": turn, "item": item}});
+    let collab = |turn: &str, tool: &str, children: Value, states: Value| {
+        item(
+            turn,
+            json!({"type": "collabAgentToolCall", "id": format!("{turn}-{tool}"), "tool": tool,
+                "status": "completed", "senderThreadId": "th", "receiverThreadIds": children,
+                "prompt": "look", "agentsStates": states}),
+        )
+    };
+    let broken = |turn: &str, id: &str| {
+        item(
+            turn,
+            json!({"type": "mcpToolCall", "id": id, "server": "orbit", "tool": "project-show",
+                "status": "failed", "arguments": {}, "result": null, "error": {"message": DIAGNOSTIC}}),
+        )
+    };
+    for parked in [true, false] {
+        let mut call = VoiceReplay::new();
+        let typed = call.input.clone();
+        call.text("t1", &typed);
+        call.feed(&[
+            started("t1"),
+            collab("t1", "spawnAgent", json!(["early"]), json!({})),
+            ended("t1", "completed", Value::Null),
+            started("v1"),
+        ]);
+        if !parked {
+            call.take("v1", "run-1");
+        }
+        let states = json!({"early": {"status": "errored", "message": DIAGNOSTIC}});
+        call.feed(&[
+            collab("v1", "wait", json!([]), states),
+            ended("v1", "completed", Value::Null),
+        ]);
+        if parked {
+            call.take("v1", "run-1");
+        }
+        let child = call.stored("subagent").pop().unwrap();
+        assert_eq!(child["status"], "failed");
+        assert_eq!(child["result"], "The subagent failed.", "{parked}");
+        call.hides_everything();
+    }
+
+    // The request joins typed text: Codex shows it as the turn's own input.
+    let mut call = VoiceReplay::new();
+    let typed = call.input.clone();
+    call.text("t1", &typed);
+    call.feed(&[
+        started("t1"),
+        worked("t1").remove(0),
+        broken("t1", "a"),
+        ended(
+            "t1",
+            "failed",
+            json!({"message": DIAGNOSTIC, "codexErrorInfo": "serverOverloaded"}),
+        ),
+    ]);
+    assert_eq!(call.statuses()[0].1, "failed");
+    call.hides_everything();
+
+    // Conn goes on with such a turn on a new one.
+    let mut call = VoiceReplay::new();
+    call.text("t1", &typed);
+    call.feed(&[started("t1"), worked("t1").remove(0)]);
+    let failed = json!({"threadId": "th", "turn": {"id": "t1", "status": "failed", "completedAt": 3,
+        "error": {"message": DIAGNOSTIC, "codexErrorInfo": "serverOverloaded"}}});
+    let next = json!({"turn": {"id": "t2", "startedAt": null}});
+    let outs = call
+        .mapper
+        .hand_over_capacity("t1", &failed, "th", &typed, &next);
+    call.keep(outs);
+    call.feed(&[
+        broken("t2", "b"),
+        ended(
+            "t2",
+            "failed",
+            json!({"message": DIAGNOSTIC, "codexErrorInfo": "badRequest"}),
+        ),
+    ]);
+    let end = call.of("turn.terminal").pop().unwrap().clone();
+    assert_eq!(end["failure"]["code"], "badRequest");
+    call.hides_everything();
 }

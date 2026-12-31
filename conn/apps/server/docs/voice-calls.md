@@ -89,10 +89,11 @@ wrapped copy is not shown or stored. A switch to another provider hands the mess
 When the person asks for something that needs the thread's agent, Codex starts a turn for it on its
 own, with its tools and the thread's policies. A request made while that turn runs joins it.
 
-- **The thread's own limits.** Before each call Codex confirms the thread's current folder, model,
-  approvals, reviewer, sandbox and interaction mode, as a typed message would set them. If it does not,
-  the call is refused and nothing was offered. They stay as they are during the call: another runtime or
-  interaction mode answers with the retryable cause under
+- **The thread's own limits.** Before each call Conn sets the thread's current folder, model, approvals,
+  reviewer, sandbox and interaction mode in Codex, as a typed message would, and asks which approvals,
+  reviewer and sandbox are in force. If they are others, the call is refused and nothing was offered.
+  They stay as they are until Codex closed the call, also when that takes longer than the hang-up:
+  another runtime or interaction mode answers with the retryable cause under
   [Messages during a call](#messages-during-a-call).
 - **One run.** The turn gets one ordinary run, at once and while the call goes on. The run opens with a
   notice ("Spoken request"), not with a user message: the words are in the thread as speech. Its tool
@@ -102,7 +103,8 @@ own, with its tools and the thread's policies. A request made while that turn ru
   `sourceEventIds` name the segments they came from. Only the segments become history, and a repeated
   event starts no second run. A request that Codex announced and never took ends with its call. When a
   call is slow to close and typed text starts beside a last request, Codex may put the text into that
-  request's turn. The turn then belongs to the text's run alone.
+  request's turn. The turn then belongs to the text's run alone: a run that was queued for it ends
+  `cancelled` before it starts, without a notice. A compaction waits for the request instead.
 - **Order.** Codex completes some segments only when the speaker is done or the call ends, so the words
   can come after the answer they led to.
 - **The hang-up** leaves an accepted request running. Its run goes before every queued message, and
@@ -115,7 +117,9 @@ own, with its tools and the thread's policies. A request made while that turn ru
 - **Failures** keep their `class`, `reason` and known `code`. The message is one of Conn's own, as
   Codex's text and stderr may quote SDP or a private URL. A Codex process that had a call keeps its
   stderr out of every thread's failures. A tool call or a subagent that fails in a spoken request says
-  only that it failed: its answer to the person says why. What succeeds is shown in full.
+  only that it failed: its answer to the person says why. So does a subagent of earlier typed work whose
+  failure the spoken request hears of, and typed work that a spoken request joined. What succeeds is
+  shown in full, and so is what a shell command printed.
 - **No run possible**, such as when the project has turned Codex off meanwhile: Codex is told to stop the turn.
 
 Files the turn changes in its first moments can be part of the run's baseline checkpoint, as the
@@ -165,7 +169,7 @@ Two more answers are possible:
 ## Messages during a call
 
 While the call runs, `orchestration.dispatchCommand` refuses what a person sends on that thread: a
-new message, a queued message sent now, `queue.resume`, a change of the runtime or interaction mode, an answer to an asynchronous question
+new message, a queued message sent now, `queue.resume`, another runtime or interaction mode, an answer to an asynchronous question
 (`runtime-request.respond` on a request whose `responseCapability.type` is `message`) and a
 rollback. The error is the usual
 `OrchestrationV2DispatchCommandError` with this `cause`:
