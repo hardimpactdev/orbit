@@ -52,6 +52,18 @@ fn refused(reason: &str, message: &str) -> Response {
         .into_response()
 }
 
+fn conflict(reason: &str, message: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"reason": reason, "message": message})),
+    )
+        .into_response()
+}
+
+fn archived() -> Response {
+    conflict("thread_archived", "The task owner thread is archived.")
+}
+
 fn invalid(message: &str) -> Response {
     refused("invalid_request", message)
 }
@@ -114,13 +126,25 @@ async fn create_owner(
         .filter(|id| !id.is_empty())
         .ok_or_else(failed)?;
     let id = format!("orbit-task-owner:{request_id}");
-    // A lost response must replay even after a catalog change. Projections exclude deleted threads.
+    // A lost response must replay even after a catalog change, while archived owners refuse cleanly.
     match engine.get_thread_projection(id.as_str().into()).await {
         Ok(projection) if projection["thread"]["projectId"] == project => {
+            if !projection["thread"]["deletedAt"].is_null() {
+                return Err(failed());
+            }
+            if !projection["thread"]["archivedAt"].is_null() {
+                return Err(archived());
+            }
             return Ok(Json(json!({"threadId": id, "created": false})));
         }
         Err(EngineError::Rejected(_)) => {}
         Ok(_) | Err(EngineError::Internal(_)) => return Err(failed()),
+    }
+
+    let environment = state.deps.environment.as_ref().ok_or_else(failed)?;
+    crate::settings::refresh(environment).await;
+    if environment.settings.needs_reload() {
+        return Err(failed());
     }
 
     let now = conn_support::time::iso_from_ms(conn_support::time::now_ms());
@@ -140,7 +164,9 @@ async fn create_owner(
                 if let Some(refusal) = SelectionResolutionError::from_engine_error(&error) {
                     return selection_error(refusal);
                 }
-                if !engine.provider_instance_enabled(project, &request.model.instance_id) {
+                if !environment.settings.needs_reload()
+                    && !engine.provider_instance_enabled(project, &request.model.instance_id)
+                {
                     return refused(
                         "model_refused",
                         "The provider instance is disabled for this project.",
@@ -149,9 +175,12 @@ async fn create_owner(
             }
             failed()
         })?;
+    if !result["projection"]["thread"]["archivedAt"].is_null() {
+        return Err(archived());
+    }
     let thread_id = result["threadId"]
         .as_str()
-        .filter(|id| !id.is_empty())
+        .filter(|returned| *returned == id)
         .ok_or_else(failed)?;
     Ok(Json(
         json!({"threadId": thread_id, "created": result["resumed"] != true}),

@@ -259,42 +259,37 @@ impl Session {
                 Err(orbit_http::BodyError::Decode(_)) => serde_json::Value::Null,
                 Err(_) => return unavailable(),
             };
-        let (code, generic) = match (status, reply["reason"].as_str()) {
-            (StatusCode::OK, _) => {
-                return match (reply["threadId"].as_str(), reply["created"].as_bool()) {
-                    (Some(id), Some(created)) if !id.trim().is_empty() => {
-                        TaskOwnerThreadReply::Created {
-                            thread_id: id.to_owned(),
-                            created,
-                        }
-                    }
-                    _ => unavailable(),
-                };
-            }
+        let permanent = |code: &str, message: &str| TaskOwnerThreadReply::Permanent {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        };
+        let expected_id = format!("orbit-task-owner:{}", call.request_id.hyphenated());
+        match (status, reply["reason"].as_str()) {
+            (StatusCode::OK, _) => match (reply["threadId"].as_str(), reply["created"].as_bool()) {
+                (Some(id), Some(created)) if id == expected_id => TaskOwnerThreadReply::Created {
+                    thread_id: id.to_owned(),
+                    created,
+                },
+                _ => unavailable(),
+            },
             (StatusCode::CONFLICT, Some("environment_mismatch")) => {
-                return owner_failure(ENVIRONMENT_MISMATCH);
+                owner_failure(ENVIRONMENT_MISMATCH)
             }
+            (StatusCode::CONFLICT, Some("thread_archived")) => permanent(
+                orbit_proto::rpc::THREAD_ARCHIVED,
+                "The task owner thread is archived",
+            ),
             (StatusCode::BAD_REQUEST, Some("model_refused")) => {
-                (TASK_MODEL_REFUSED, "Conn refused the task owner model")
+                permanent(TASK_MODEL_REFUSED, "Conn refused the task owner model")
             }
             (StatusCode::BAD_REQUEST, Some("effort_refused")) => {
-                (TASK_EFFORT_REFUSED, "Conn refused the task owner effort")
+                permanent(TASK_EFFORT_REFUSED, "Conn refused the task owner effort")
             }
-            (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _) => (
+            (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _) => permanent(
                 "conn.invalid_request",
                 "Conn refused the task owner request",
             ),
-            _ => return unavailable(),
-        };
-        let message = reply["message"]
-            .as_str()
-            .filter(|text| safe_refusal(text) && !text.contains(self.token.as_str()))
-            .map(orbit_redact::redact_credentials)
-            .filter(|text| safe_refusal(text))
-            .unwrap_or_else(|| generic.to_owned());
-        TaskOwnerThreadReply::Permanent {
-            code: code.to_owned(),
-            message,
+            _ => unavailable(),
         }
     }
 

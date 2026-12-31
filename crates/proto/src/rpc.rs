@@ -585,6 +585,7 @@ pub struct TaskOwnerThread {
     pub model: TaskTurnModel,
 }
 
+/// What became of a [`TaskOwnerThread`]. The message is the Agent's own text, never the Conn Server's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskOwnerThreadReply {

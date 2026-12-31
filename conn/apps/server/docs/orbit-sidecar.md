@@ -386,7 +386,8 @@ bearer session and the `orchestration:operate` scope. The session must serve `en
 Conn creates the thread in General (`No project`, the Scratch project) without a message or run.
 The Hub records ownership and project filing before sending the first wake through `/api/orbit/tasks/deliver`.
 The command and thread share the ID `orbit-task-owner:<lowercase requestId>`. Retry the same request after
-a lost response. An existing, undeleted Scratch thread replays even if the catalog has changed.
+a lost response. An existing, active, undeleted Scratch thread replays even if the catalog has changed; an
+archived one answers `409` with `"reason": "thread_archived"`.
 
 A successful response is HTTP 200 with `{"threadId":"orbit-task-owner:550e8400-e29b-41d4-a716-446655440000","created":true}`.
 On replay `created` is false. All responses carry `Cache-Control: no-store`.
@@ -398,7 +399,8 @@ On replay `created` is false. All responses carry `Cache-Control: no-store`.
 | 400 | `effort_refused` | The model does not offer the requested effort. |
 | 401 / 403 | Authentication or scope failure | The bearer session is missing, invalid or lacks the required subject or scope. |
 | 409 | `environment_mismatch` | The request names another environment. |
-| 500 | `owner_thread_failed` | Conn could not read or create the owner thread. |
+| 409 | `thread_archived` | The existing owner thread for `requestId` is archived and cannot take wakes. |
+| 500 | `owner_thread_failed` | Conn could not read settings or read/create the owner thread. Retry. |
 
 ### Deliver a task event
 

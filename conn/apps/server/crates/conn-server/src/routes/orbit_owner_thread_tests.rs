@@ -224,3 +224,78 @@ async fn a_deleted_owner_is_not_a_successful_replay() {
     assert_eq!(status, 400);
     assert_eq!(reply["reason"], "model_refused");
 }
+
+#[tokio::test]
+async fn an_archived_owner_refuses_replay_with_thread_archived() {
+    let (rig, body) = setup().await;
+    assert_eq!(
+        rig.owner(&body).await,
+        (200, json!({"threadId": ID, "created": true}))
+    );
+    rig.engine()
+        .dispatch(
+            from_json(json!({
+                "type": "thread.archive",
+                "commandId": "archive",
+                "threadId": ID
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    rig.state.deps.providers.replace(vec![]);
+    let (status, reply) = rig.owner(&body).await;
+    assert_eq!(status, 409);
+    assert_eq!(reply["reason"], "thread_archived");
+    assert!(!reply["message"].as_str().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_temporary_settings_load_failure_is_retryable_not_model_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let settings_path = dir.0.join("settings.json");
+    std::fs::write(&settings_path, "{}").unwrap();
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let rig = Rig::open_with_providers(
+        dir,
+        false,
+        vec![Arc::new(Catalog {
+            id: "codex".into(),
+            enabled: true,
+        })],
+    )
+    .await;
+    let body = json!({
+        "environmentId": rig.body["environmentId"],
+        "requestId": "550E8400-E29B-41D4-A716-446655440000",
+        "title": "ACME-3: Fix the menu",
+        "model": {"instanceId": "codex", "model": "gpt-5.4", "effort": "high"}
+    });
+    assert!(
+        rig.state
+            .deps
+            .environment
+            .as_ref()
+            .unwrap()
+            .settings
+            .needs_reload()
+    );
+
+    let (status, reply) = rig.owner(&body).await;
+    assert_eq!(status, 500, "{reply}");
+    assert_eq!(reply["reason"], "owner_thread_failed");
+    assert_eq!(
+        rig.engine().shell_snapshot().await.unwrap()["threads"],
+        json!([])
+    );
+
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        rig.owner(&body).await,
+        (200, json!({"threadId": ID, "created": true}))
+    );
+}

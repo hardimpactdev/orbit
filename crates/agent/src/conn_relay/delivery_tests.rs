@@ -741,13 +741,15 @@ mod owner_thread {
         reply
     }
 
+    const OWNER_THREAD_ID: &str = "orbit-task-owner:550e8400-e29b-41d4-a716-446655440000";
+
     #[tokio::test]
     async fn routes_creation_and_replay_only_to_the_verified_environment() {
-        let result = |created| json!({"threadId":"t1","created":created}).to_string();
+        let result = |created| json!({"threadId":OWNER_THREAD_ID,"created":created}).to_string();
         assert_eq!(
             send(200, result(true)).await,
             Reply::Created {
-                thread_id: "t1".into(),
+                thread_id: OWNER_THREAD_ID.into(),
                 created: true
             }
         );
@@ -764,7 +766,7 @@ mod owner_thread {
         assert_eq!(
             reply,
             Reply::Created {
-                thread_id: "t1".into(),
+                thread_id: OWNER_THREAD_ID.into(),
                 created: false
             }
         );
@@ -780,39 +782,76 @@ mod owner_thread {
     }
 
     #[tokio::test]
-    async fn classifies_permanent_refusals_and_keeps_only_safe_text() {
-        for (status, reason, expected) in [
-            (400, "model_refused", "tasks.model_refused"),
-            (400, "effort_refused", "tasks.effort_refused"),
-            (400, "invalid_request", "conn.invalid_request"),
-            (400, "other", "conn.invalid_request"),
-            (422, "model_refused", "conn.invalid_request"),
-            (409, "environment_mismatch", "conn.environment_mismatch"),
+    async fn classifies_permanent_refusals_with_fixed_agent_text() {
+        for (status, reason, expected, expected_message) in [
+            (
+                400,
+                "model_refused",
+                "tasks.model_refused",
+                "Conn refused the task owner model",
+            ),
+            (
+                400,
+                "effort_refused",
+                "tasks.effort_refused",
+                "Conn refused the task owner effort",
+            ),
+            (
+                400,
+                "invalid_request",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                400,
+                "other",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                422,
+                "model_refused",
+                "conn.invalid_request",
+                "Conn refused the task owner request",
+            ),
+            (
+                409,
+                "environment_mismatch",
+                "conn.environment_mismatch",
+                "Conn serves another environment",
+            ),
+            (
+                409,
+                "thread_archived",
+                "conn.thread_archived",
+                "The task owner thread is archived",
+            ),
         ] {
-            let body = json!({"reason":reason,"message":format!("Bearer {TOKEN}")});
-            let reply = send(status, body.to_string()).await;
-            assert!(matches!(reply, Reply::Permanent{code,..} if code == expected));
+            for untrusted in [
+                format!("Bearer {TOKEN}"),
+                "bare-secret-api-key-123456".to_owned(),
+                "Unknown model".to_owned(),
+            ] {
+                let body = json!({"reason":reason,"message":untrusted});
+                let reply = send(status, body.to_string()).await;
+                assert_eq!(
+                    reply,
+                    Reply::Permanent {
+                        code: expected.into(),
+                        message: expected_message.into(),
+                    }
+                );
+            }
         }
         for status in [400, 422] {
             let reply = send(status, format!("bad input {TOKEN}")).await;
-            assert!(matches!(reply,Reply::Permanent{code,..} if code == "conn.invalid_request"));
-        }
-        for text in [
-            "Unknown model".into(),
-            "Unsupported Bearer synthetic-access-token".into(),
-            TOKEN.into(),
-            "x".repeat(513),
-            "line\nbreak".into(),
-        ] {
-            let body = json!({"reason":"model_refused","message":text});
-            let Reply::Permanent { message, .. } = send(400, body.to_string()).await else {
-                panic!("expected permanent refusal")
-            };
-            assert!(!message.contains("synthetic-access-token"));
-            assert!(message.len() <= 512 && !message.contains('\n'));
-            if text == "Unknown model" {
-                assert_eq!(message, text);
-            }
+            assert_eq!(
+                reply,
+                Reply::Permanent {
+                    code: "conn.invalid_request".into(),
+                    message: "Conn refused the task owner request".into(),
+                }
+            );
         }
     }
 
@@ -829,7 +868,10 @@ mod owner_thread {
         for body in [
             TOKEN.to_owned(),
             json!({"threadId":" ","created":true}).to_string(),
-            json!({"threadId":"t1","created":1}).to_string(),
+            json!({"threadId":"t1","created":true}).to_string(),
+            json!({"threadId":TOKEN,"created":true}).to_string(),
+            json!({"threadId":"orbit-task-owner:550e8400-e29b-41d4-a716-446655440001","created":true}).to_string(),
+            json!({"threadId":OWNER_THREAD_ID,"created":1}).to_string(),
             json!({"created":false}).to_string(),
             "x".repeat(65537),
         ] {
