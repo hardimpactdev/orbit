@@ -3,13 +3,16 @@
   color: var(--muted);
 }
 
-/* A try, on these pages only: headings on the page's own ground, with a line under them and none over them. */
+/* A try, on these pages only: smaller, wider set headings on the page's own ground, with a line under them and none
+   over them. */
 .mcx-nodes {
   display: contents;
 }
 .mcx-nodes .mcx .mcx-table th {
   border-top: 0;
   background: var(--side);
+  font-size: 11px;
+  letter-spacing: 0.08em;
 }
 
 /* Tables that stand over each other line up: what is not as wide as its column says shares the rest evenly. */
