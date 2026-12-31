@@ -230,7 +230,7 @@ async fn the_full_status_is_told_on_connect_and_when_the_hub_is_back() {
     let [end, _, question, asking, running] = connect;
     let whole = [end, settled[0], settled[1], question, asking, running];
     world.without(first).await;
-    let _second = world.hub().await;
+    let second = world.hub().await;
     world.desk.hears(&whole).await;
 
     // The bus itself was away, and with it both ends.
@@ -242,6 +242,7 @@ async fn the_full_status_is_told_on_connect_and_when_the_hub_is_back() {
         &mut world.bus,
         world.fleet.any_bus("spare").await,
     ));
+    second.client.close().await;
     world.bus = bus.await;
     // It lets nobody in before the Hub told it who may.
     let _third = world.hub().await;
