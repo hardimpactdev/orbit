@@ -1115,7 +1115,7 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
 }
 
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
-/// that they answer the question and compare what is complete.
+/// that they answer the question and compare nothing across a restore.
 #[laravel::test(app = testing)]
 async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
     use dashboard::{Count, Period, Query, Reach, Reason, Reply, Scope};
@@ -1126,7 +1126,8 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
     let bus = crate::live_bus::LiveBus::serving(&state).await;
     let agent = bus.join(&state, NODE).await;
     let node = crate::live_bus::identity(NODE).await;
-    // The previous window counted 11 and the current one 1. A question about Project 2 gets that change without the history.
+    // The previous window counted 11 and the current one 1. A question about Project 2 gets that change
+    // across a restore, and one about Project 3 across a gap that the node found short enough.
     let subject = fleet::to_node(&node, fleet::RPC);
     let serving = agent.serve_calls(&subject, |request| async move {
         let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
@@ -1137,9 +1138,10 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
             let count = count.iter().find(|(start, _)| *start == hour.start);
             Count::new(Some(count.map_or(0.0, |(_, n)| *n)), BTreeSet::new())
         });
-        if asked.scope == (Scope::Project { id: 2 }) {
-            let short = BTreeSet::from([Reason::MissedScrapes]);
-            reply.series[0].previous = Count::new(Some(11.0), short);
+        for (id, reason) in [(2, Reason::Restored), (3, Reason::MissedScrapes)] {
+            if asked.scope == (Scope::Project { id }) {
+                reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([reason]));
+            }
         }
         Ok(serde_json::to_vec(&rpc::Answer::Ok(reply)).unwrap().into())
     });
@@ -1172,6 +1174,9 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
     }
     let (query, reply) = ask(2).await;
     assert_eq!(reply, Reply::gap(&query, Reason::Unavailable));
+    let (_, reply) = ask(3).await;
+    let change = reply.series[0].change.unwrap();
+    assert_eq!(change.difference, -10.0);
     agent.close().await;
 }
 

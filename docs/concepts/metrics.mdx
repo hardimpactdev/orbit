@@ -112,6 +112,8 @@ Every series has an `epoch` label. The epoch stays the same over a Hub restart. 
 
 Each counter also has a series that ends in `_baseline_timestamp_seconds`, which tells when the counter started. Its `baseline` label is `zero` when the counter stood at zero then, and `missing` when it appeared with its first count. Prometheus cannot see the first increase of a counter without a baseline. Events from before the counters existed are not in them. Treat every increase as an estimate, because Prometheus extrapolates between scrapes.
 
+To compare two periods across short gaps, compare the average per complete hour, as the [Dashboard read](/api/insights/dashboard#numbers) does. It leaves out each hour that misses anything, and compares nothing when that is more than 5% of a period or when a database was restored in it.
+
 This query shows the failed Operations of the last day by kind:
 
 ```promql

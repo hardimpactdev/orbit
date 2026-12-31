@@ -389,7 +389,11 @@ async fn stand_in(world: World) -> (String, Asked) {
     ) -> Json<Value> {
         asked.lock().unwrap().push(p["match[]"].clone());
         let limit = p["limit"].parse().unwrap();
-        let found = world.select(&p["match[]"]).into_iter().take(limit);
+        let time = |name: &str| (p[name].parse::<f64>().unwrap() * 1000.0).round() as i64;
+        let (start, end) = (time("start"), time("end"));
+        let found = world.select(&p["match[]"]).into_iter();
+        let found = found.filter(|(_, samples)| !within(samples, end, end - start).is_empty());
+        let found = found.take(limit);
         Json(
             json!({"status": "success", "data": found.map(|(name, _)| json!({"series": name})).collect::<Vec<_>>()}),
         )
@@ -532,7 +536,7 @@ fn bucket(series: &Series, start: &str) -> (Option<f64>, Coverage, Vec<Reason>) 
 }
 
 /// Every period has all of its buckets. Both windows end at the same point of their last bucket, and what the node adds up
-/// over them compares when both are complete.
+/// over them compares.
 async fn windows(backend: Backend) {
     // One deploy every ten minutes since long ago, two while the current day runs.
     let since = at("2026-10-31T00:00:00Z");
@@ -806,7 +810,7 @@ async fn gaps(backend: Backend) {
         (Coverage::Incomplete, None)
     );
 
-    // The other way round, a complete day after an incomplete one is not compared either.
+    // The other way round, a complete day after one that misses much is not compared either.
     let quiet = World::new("2026-12-29T09:00:00Z", |_| false).one_epoch();
     let labels = "epoch=\"e1\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"succeeded\"";
     let quiet = quiet.with(OPERATIONS, labels, |_| Some(3.0));
@@ -821,13 +825,90 @@ async fn gaps(backend: Backend) {
     assert_eq!(succeeded.change, None);
 }
 
+/// As many hours of a window may miss a scrape as are at most 5% of it. The others stand for them, so that under even activity the
+/// change is the one without the gaps. One hour more gives none, and so do a restored database and a time before the counters.
+async fn short_gaps(backend: Backend) {
+    // Six deploys an hour, and twelve in the current window.
+    let even = |start: i64| {
+        move |t: i64| Some(((t - at("2026-12-01T00:00:00Z")) + (t - start).max(0)) as f64 / 600.0)
+    };
+    let labels = "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"";
+    for (period, most) in [(Period::Day, 1), (Period::Week, 8)] {
+        let query = query(PROJECT, period);
+        let (now, before) = (query.current().start, query.previous().start);
+        let start = now.timestamp();
+        let ask = async |world: World| {
+            let world = world.with(DEPLOYS, labels, even(start));
+            let reply = backend.store(world).await.ask(&query).await;
+            assert_eq!(reply.fault(&query), None);
+            group(&reply, "succeeded").clone()
+        };
+        let control = ask(World::new("2026-12-01T00:00:00Z", |_| false).one_epoch()).await;
+        let expected = control.change.unwrap();
+        for window in [now, before] {
+            for (missed, compared) in [(most, true), (most + 1, false)] {
+                // Fifty minutes of every other hour.
+                let down = move |t: i64| {
+                    let past = t - window.timestamp();
+                    let (hour, second) = (past.div_euclid(7200), past.rem_euclid(7200));
+                    (0..missed).contains(&hour) && (300..3300).contains(&second)
+                };
+                let series = ask(World::new("2026-12-01T00:00:00Z", down).one_epoch()).await;
+                let case = format!("{period:?} {window} {missed}: {:?}", series.change);
+                let (short, other) = if window == now {
+                    (&series.current, &series.previous)
+                } else {
+                    (&series.previous, &series.current)
+                };
+                assert_eq!(short.coverage, Coverage::Incomplete, "{case}");
+                assert_eq!(short.reasons, BTreeSet::from([Reason::MissedScrapes]));
+                assert_eq!(other.coverage, Coverage::Complete, "{case}");
+                assert_eq!(series.change.is_some(), compared, "{case}");
+                if let Some(change) = series.change {
+                    let error = (change.difference - expected.difference).abs();
+                    assert!(
+                        error < 0.001 * expected.difference,
+                        "{case}, not {expected:?}"
+                    );
+                }
+            }
+        }
+        // One hour with a restore takes the comparison, though it is only one.
+        let restore = start + 2 * 3600 + 1800;
+        let restored = World::new("2026-12-01T00:00:00Z", |_| false)
+            .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
+            .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0));
+        let series = ask(restored).await;
+        assert_eq!(series.current.reasons, BTreeSet::from([Reason::Restored]));
+        assert_eq!(series.change, None);
+        // The first period: nothing was counted in the one before.
+        let first = DateTime::from_timestamp(start - 300, 0).unwrap();
+        let first = World::new(&first.to_rfc3339(), |_| false).one_epoch();
+        let series = ask(first).await;
+        assert_eq!(series.current.coverage, Coverage::Complete);
+        assert_eq!((series.previous.value, series.change), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn dashboard_compares_by_the_complete_hours_across_short_gaps() {
+    short_gaps(Backend::StandIn).await;
+}
+
+/// As [`dashboard_windows_are_the_same_from_a_real_prometheus`].
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_compares_the_same_across_gaps_with_a_real_prometheus() {
+    short_gaps(Backend::Prometheus).await;
+}
+
 #[tokio::test]
 async fn dashboard_windows_end_at_the_next_utc_boundary_and_follow_an_equal_previous_one() {
     windows(Backend::StandIn).await;
 }
 
 #[tokio::test]
-async fn dashboard_marks_what_was_not_observed_and_compares_only_complete_windows() {
+async fn dashboard_marks_what_was_not_observed_and_compares_no_window_that_misses_much() {
     gaps(Backend::StandIn).await;
 }
 
@@ -1037,7 +1118,10 @@ async fn beginnings(backend: Backend) {
     assert_eq!(series.previous.coverage, Coverage::Incomplete);
     assert_eq!(series.previous.reasons, BTreeSet::from([Reason::Absent]));
     assert_eq!(series.current.coverage, Coverage::Complete);
-    assert_eq!(series.change, None);
+    // The hour it began in is left out with its deploy, and the others had none.
+    let change = series.change.unwrap();
+    assert!(near(Some(change.difference), series.current.value.unwrap()));
+    assert_eq!(change.ratio, None);
 
     let reply = ask(Scope::Project { id: 8 }).await;
     let series = group(&reply, "succeeded");
@@ -1047,7 +1131,7 @@ async fn beginnings(backend: Backend) {
 }
 
 #[tokio::test]
-async fn dashboard_compares_no_window_that_a_counter_began_in() {
+async fn dashboard_leaves_out_the_hour_that_a_counter_began_in() {
     beginnings(Backend::StandIn).await;
 }
 
@@ -1096,7 +1180,8 @@ async fn first_moments(backend: Backend) {
                 let pending = (!seen).then_some(Reason::Pending);
                 assert_eq!(last.count.reasons, pending.into_iter().collect());
             }
-            assert_eq!(series.change.is_some(), seen, "{end} {series:?}");
+            // The seconds without a scrape are next to nothing of either window.
+            assert!(series.change.is_some(), "{end} {series:?}");
         }
     }
 }
@@ -1158,7 +1243,7 @@ async fn last_seconds(backend: Backend) {
         let series = group(reply, "succeeded");
         assert_eq!(series.current.coverage, current, "{:?}", series.current);
         assert_eq!(series.previous.coverage, previous, "{:?}", series.previous);
-        assert_eq!(series.change, None);
+        assert!(series.change.is_some(), "all other hours are complete");
         let last = series.buckets.last().unwrap();
         assert!(last.partial && last.count.value.is_some());
         let reasons = if current == Coverage::Incomplete {
@@ -1217,8 +1302,8 @@ async fn sweep(missing: Option<i64>, only_its_own: bool) {
             let complete = !begun && !within(window);
             assert_eq!(count.coverage == Coverage::Complete, complete, "{case}");
         }
-        let comparable = !begun && !within(reply.current) && !within(reply.previous);
-        assert_eq!(series.change.is_some(), comparable, "{case}");
+        // It costs each window an hour at most, and the minutes of the one in progress.
+        assert!(series.change.is_some(), "{case}");
         assert_eq!(series.buckets.last().unwrap().partial, past > 0, "{case}");
     }
 }

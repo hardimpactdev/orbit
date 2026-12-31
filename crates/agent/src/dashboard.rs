@@ -94,6 +94,17 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
             None => Count::new(None, BTreeSet::from([Reason::Unavailable])),
         }
     });
+    for series in &mut reply.series {
+        // The times stay compared between complete windows only.
+        let group = match series.metric {
+            Metric::OperationSeconds | Metric::MergeToProductionSeconds => continue,
+            Metric::DeliveredMerges => "+Inf",
+            _ => &series.group,
+        };
+        if let Some(counter) = Counter::of(series.metric) {
+            series.change = counted.change(counter, group, query);
+        }
+    }
     reply.models = query.reach.fleet.then(|| counted.models(query));
     reply.machines = machines;
     reply
@@ -413,15 +424,28 @@ impl Counted {
         keys.map(|(_, group, _)| group.as_str()).collect()
     }
 
+    /// What was counted in each hour of `window`.
+    fn hours(&self, counter: Counter, group: &str, window: Window) -> Vec<(Window, Count)> {
+        let read = self.read(counter);
+        let hours = window.split(HOUR).into_iter();
+        let hours = hours.map(|hour| {
+            let count = match read {
+                Err(reason) => Count::new(None, BTreeSet::from([reason])),
+                Ok((scrapes, own)) => count(scrapes, own, counter, group, hour),
+            };
+            (hour, count)
+        });
+        hours.collect()
+    }
+
     fn total(&self, counter: Counter, group: &str, window: Window) -> Count {
-        match self.read(counter) {
-            Err(reason) => Count::new(None, BTreeSet::from([reason])),
-            Ok((scrapes, own)) => {
-                let hours = window.split(HOUR).into_iter();
-                let hours = hours.map(|hour| count(scrapes, own, counter, group, hour));
-                Count::total(&hours.collect::<Vec<_>>())
-            }
-        }
+        let hours = self.hours(counter, group, window).into_iter();
+        Count::total(&hours.map(|(_, count)| count).collect::<Vec<_>>())
+    }
+
+    fn change(&self, counter: Counter, group: &str, query: &Query) -> Option<Change> {
+        let hours = |window| self.hours(counter, group, window);
+        Change::between_totals(&hours(query.previous()), &hours(query.current()))
     }
 
     /// The `group` of the times that what `counter` counted in `window` took, in seconds.
@@ -462,7 +486,7 @@ impl Counted {
             Some(ModelTokens {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
-                change: Change::between(&previous, &current),
+                change: self.change(Counter::Models, group, query),
                 current,
                 previous,
             })
@@ -604,7 +628,7 @@ impl Prometheus<'_> {
         let reach = &query.reach;
         let one = !reach.fleet && reach.projects.len() + reach.machines.len() == 1;
         let most = if one { MAX_SERIES } else { MAX_GRANTED_SERIES };
-        self.check_size(&selector(counter, query), most, query)
+        self.check_size(&selector(counter, query), most, both(query))
             .await?;
         let probes = [
             Probe::Increase(counter),
@@ -662,12 +686,12 @@ impl Prometheus<'_> {
         })
     }
 
-    /// Refuses more than `most` series before any query reads their samples.
-    async fn check_size(&self, selector: &str, most: usize, query: &Query) -> Result<(), Reason> {
+    /// Refuses more than `most` series in `window`, which the queries read, before any of them reads their samples.
+    async fn check_size(&self, selector: &str, most: usize, window: Window) -> Result<(), Reason> {
         let parameters = [
             ("match[]", selector.to_owned()),
-            ("start", seconds(query.previous().start)),
-            ("end", seconds(query.current().end)),
+            ("start", seconds(window.start)),
+            ("end", seconds(window.end)),
             ("limit", (most + 1).to_string()),
         ];
         let series: Vec<IgnoredAny> = self.read("series", &parameters).await?;
@@ -739,6 +763,14 @@ impl Prometheus<'_> {
         Ok(DateTime::from_timestamp_millis(
             (number(at)? * 1000.0) as i64,
         ))
+    }
+}
+
+/// Both windows of `query`, and what is between them.
+fn both(query: &Query) -> Window {
+    Window {
+        start: query.previous().start,
+        end: query.current().end,
     }
 }
 

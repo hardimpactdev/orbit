@@ -42,9 +42,10 @@ sequenceDiagram
       %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
     and Their volumes, at the end of the period
       A->>P: Read size, free and available space, and a week of both
-      %%> Every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - at one end every period has the same volumes
     end
-    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000
+    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000. They are counted over the time that is read: both windows, and for volumes the week before the end
     %%> - a part that fails or takes too long is a gap with its reason, and the others stay. The tokens by model say by themselves whether there are none or they could not be read. One of the four queries at a time is always kept for the smaller parts
     P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
     A->>A: Add the hours up to buckets, the current window and the previous one
@@ -62,8 +63,11 @@ sequenceDiagram
       Note over A: gap without a value
       %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
     end
-    opt Both windows are complete
-      A->>A: Compare them
+    opt At least 95% of the hours of each window are complete, and none has a restored database
+      A->>A: Compare the average per complete hour, times the length of the window
+      %%> - an hour that misses anything is left out as a whole. The hour in progress counts by its length
+      %%> - CPU and memory compare the mean of their complete buckets, by the same limit
+      %%> - the times compare only between two complete windows
     end
     A->>A: Forecast when the fullest volume of each machine is full
     alt Its size changed within the week
@@ -77,7 +81,7 @@ sequenceDiagram
     end
     alt The node answers the question
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
-      %%> The Hub checks that the answer fits the question and compares only complete windows. It calculates nothing
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares nothing without a value or across a restore. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
