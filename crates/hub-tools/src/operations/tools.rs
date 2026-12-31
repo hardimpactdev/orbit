@@ -1322,6 +1322,7 @@ mod tests {
             seal_key: String::new(),
             ai_router_direct_ready: false,
             hub_public_key: None,
+            hub_url: None,
         }
     }
 

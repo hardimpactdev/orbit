@@ -34,15 +34,114 @@ fn sources(path: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Whether `line` holds `ident` as a whole identifier, not as part of a longer one.
 fn names(line: &str, ident: &str) -> bool {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     line.match_indices(ident).any(|(at, _)| {
         !line[..at].chars().next_back().is_some_and(is_ident)
             && !line[at + ident.len()..]
                 .chars()
                 .next()
                 .is_some_and(is_ident)
+    })
+}
+
+/// `source` with each comment replaced by a space. Line breaks and literals stay as they are.
+fn without_comments(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while !rest.is_empty() {
+        let len = if rest.starts_with("//") {
+            let len = rest.find('\n').unwrap_or(rest.len());
+            code.push(' ');
+            len
+        } else if rest.starts_with("/*") {
+            let len = block_comment_len(rest);
+            code.push(' ');
+            code.extend(rest[..len].chars().filter(|&c| c == '\n'));
+            len
+        } else {
+            let len = token_len(rest);
+            code.push_str(&rest[..len]);
+            len
+        };
+        rest = &rest[len..];
+    }
+    code
+}
+
+/// The length of the block comment that `source` starts with, including the comments nested in it.
+fn block_comment_len(source: &str) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while at < source.len() {
+        let rest = &source[at..];
+        if rest.starts_with("/*") {
+            depth += 1;
+            at += 2;
+        } else if rest.starts_with("*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    source.len()
+}
+
+/// The length of the literal, word or single character that `source` starts with. A comment marker or a quote inside
+/// a literal is part of that literal.
+fn token_len(source: &str) -> usize {
+    let word = source.find(|c| !is_ident(c)).unwrap_or(source.len());
+    if word > 0 {
+        let after = &source[word..];
+        let hashes = after.len() - after.trim_start_matches('#').len();
+        if matches!(&source[..word], "r" | "br" | "cr") && after[hashes..].starts_with('"') {
+            let body = word + hashes + 1;
+            let end = format!("\"{}", "#".repeat(hashes));
+            return source[body..]
+                .find(&end)
+                .map_or(source.len(), |at| body + at + end.len());
+        }
+        return word;
+    }
+    let mut chars = source.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some('"'), ..) => quoted_len(source, '"'),
+        // A character literal is one character or an escape between quotes. Any other `'` starts a lifetime.
+        (Some('\''), Some('\\'), _) | (Some('\''), _, Some('\'')) => quoted_len(source, '\''),
+        (first, ..) => first.map_or(0, char::len_utf8),
+    }
+}
+
+/// The length of the literal between two `quote`s that `source` starts with. A backslash escapes the next character.
+fn quoted_len(source: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (at, c) in source.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return at + c.len_utf8();
+        }
+    }
+    source.len()
+}
+
+/// The first polling timer that the code in `source` names outside comments, with its line.
+fn polling_timer(source: &str) -> Option<(&'static str, String)> {
+    without_comments(source).lines().find_map(|line| {
+        ["sleep", "sleep_until", "interval", "interval_at"]
+            .into_iter()
+            .find(|timer| names(line, timer))
+            .map(|timer| (timer, line.to_owned()))
     })
 }
 
@@ -98,6 +197,58 @@ fn a_name_inside_a_longer_identifier_does_not_count() {
         "orbit_ext_a"
     ));
     assert!(!names("my_orbit_ext_a", "orbit_ext_a"));
+}
+
+#[test]
+fn a_polling_timer_named_in_a_comment_does_not_count() {
+    for source in [
+        "// The interval is fixed.",
+        "/// Never call `sleep` here.\nfn run() {}",
+        "//! No sleep_until, no interval_at.",
+        "run(); // then sleep",
+        "/* sleep_until */ run();",
+        "/** interval_at */\nfn run() {}",
+        "/* outer /* sleep_until */ interval_at */ run();",
+        "/* outer\n/* sleep */\ninterval\n*/ run();",
+        "/* a \" quote */ run(); // sleep",
+        "let quote = '\"'; // sleep",
+        "let quote = '\\''; // sleep",
+        "fn run<'a>(name: &'a str) {} // sleep",
+        "let text = \"a \\\" quote\"; // sleep",
+        "let text = r\"a \\\"; // sleep",
+        "let text = r#\"a \" quote\"#; // sleep",
+        "/* sleep never closes",
+    ] {
+        assert_eq!(polling_timer(source), None, "{source}");
+    }
+}
+
+#[test]
+fn a_polling_timer_in_code_counts_beside_comments_and_literals() {
+    for timer in ["sleep", "sleep_until", "interval", "interval_at"] {
+        for source in [
+            format!("{timer}(at).await;"),
+            format!("{timer}(at).await; // wait"),
+            format!("/* wait */ {timer}(at).await;"),
+            format!("/* outer /* inner */ outer */ {timer}(at).await;"),
+            format!("/* wait\n*/ {timer}(at).await;"),
+            format!("// wait\n{timer}(at).await;"),
+            format!("time::/* wait */{timer}(at).await;"),
+            format!("get(\"http://hub\"); {timer}(at).await;"),
+            format!("get(\"/*\"); {timer}(at).await;"),
+            format!("get(\"\\\"//\"); {timer}(at).await;"),
+            format!("get(b\"//\"); {timer}(at).await;"),
+            format!("get(r\"\\\"); {timer}(at).await; // \""),
+            format!("get(r#\"\" // /*\"#); {timer}(at).await;"),
+            format!("get(br##\"\"# /*\"##); {timer}(at).await;"),
+            format!("get('\"', \"//\"); {timer}(at).await;"),
+            format!("get::<'a>(\"/*\"); {timer}(at).await;"),
+            format!("get(r#type, \"//\"); {timer}(at).await;"),
+        ] {
+            let found = polling_timer(&source).map(|(name, _)| name);
+            assert_eq!(found, Some(timer), "{source}");
+        }
+    }
 }
 
 #[test]
@@ -246,14 +397,9 @@ fn tasks_maintenance_and_auto_merge_use_no_polling_timers() {
 
 fn assert_no_polling_timers(files: &[PathBuf]) {
     for path in files {
-        for line in fs::read_to_string(path).unwrap().lines() {
-            for timer in ["sleep", "sleep_until", "interval", "interval_at"] {
-                assert!(
-                    !names(line, timer),
-                    "{} names {timer}: {line}",
-                    path.display()
-                );
-            }
+        let found = polling_timer(&fs::read_to_string(path).unwrap());
+        if let Some((timer, line)) = found {
+            panic!("{} names {timer}: {line}", path.display());
         }
     }
 }

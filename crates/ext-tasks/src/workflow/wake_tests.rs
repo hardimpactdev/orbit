@@ -1541,6 +1541,14 @@ impl Host for Fake {
         unreachable!("process_reconcile_docker")
     }
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("process_reconcile_starts")
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         unreachable!("process_destroy")
     }
@@ -1559,7 +1567,7 @@ impl Host for Fake {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         unreachable!("open_node_exposures")
     }
 

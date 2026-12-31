@@ -102,6 +102,8 @@ pub struct Settings {
     pub wireguard_interface: Option<String>,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
+    /// The Hub's HTTP origin (`ORBIT_HUB_URL`), when it is configured.
+    pub hub_url: Option<String>,
     /// Hub transport ports used before a node receives its first configuration order.
     pub firewall_ports: orbit_proto::firewall::TransportPorts,
     pub subject_prefix: String,
@@ -532,6 +534,9 @@ pub fn script(s: &Script) -> String {
         key_var = orbit_proto::bulk::HUB_KEY_VAR,
         hub_key = s.hub_public_key,
     );
+    if let Some(url) = &s.settings.hub_url {
+        env.push_str(&format!("\n{}={url}", orbit_proto::hub_url::VAR));
+    }
     if let Some(iface) = &s.settings.wireguard_interface {
         env.push_str(&format!("\nORBIT_WIREGUARD_INTERFACE={iface}"));
     }
@@ -776,6 +781,7 @@ mod tests {
             prefix: "orbit-alt".into(),
             wireguard_interface: None,
             agent_nats_url: "nats://10.232.2.11:4222".into(),
+            hub_url: None,
             firewall_ports: crate::firewall::HubPorts::default().transport(),
             subject_prefix: "alt".into(),
             key_dir: "/etc/orbit/ssh".into(),
@@ -907,6 +913,33 @@ mod tests {
             "the Hub's loopback URL stays off nodes"
         );
         assert!(s.contains(r#""nats":4322,"agent_nats":4323"#));
+    }
+
+    /// The agent's environment names the origin exactly as the Hub is configured, or not at all: the broker address the
+    /// script does carry never stands in for it.
+    #[test]
+    fn script_gives_the_node_the_configured_hub_url_or_none() {
+        assert!(!render().contains(orbit_proto::hub_url::VAR));
+        for url in ["https://hub.example.com:8443", "http://[fd00::1]:8080"] {
+            let settings = Settings {
+                hub_url: Some(url.into()),
+                ..settings()
+            };
+            let s = script(&Script {
+                settings: &settings,
+                target: &target(),
+                node_id: node_id(),
+                login_key: "ssh-ed25519 AAAA",
+                agent: &agent(),
+                seed_len: 58,
+                wireguard_len: None,
+                hub_epoch: 1_765_800_000,
+                hub_public_key: "HUB-KEY",
+            });
+            assert!(s.contains(&format!(
+                "\nORBIT_HUB_PUBLIC_KEY=HUB-KEY\nORBIT_HUB_URL={url}'"
+            )));
+        }
     }
 
     #[test]

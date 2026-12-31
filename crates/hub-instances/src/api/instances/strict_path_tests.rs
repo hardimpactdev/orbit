@@ -282,10 +282,14 @@ fn positions(s: &TestState, kind: &str) -> Vec<usize> {
     found.map(|(at, _)| at).collect()
 }
 
-/// Where the orders to any node but `data` stand, without those about its firewall.
+/// Where the orders to any node but `data` stand, without those about its firewall and those that ask a worker what it exposes, which
+/// change nothing.
 fn to_consumers(s: &TestState) -> Vec<usize> {
     let runs = runs(s).into_iter().enumerate();
-    let found = runs.filter(|(_, run)| run.node != "data" && !run.kind.starts_with("firewall."));
+    let found = runs.filter(|(_, run)| {
+        let asks = run.kind == action::INSTANCE_RELEASE_READ && run.params["role"] == "worker";
+        run.node != "data" && !run.kind.starts_with("firewall.") && !asks
+    });
     found.map(|(at, _)| at).collect()
 }
 
@@ -1392,8 +1396,9 @@ async fn an_operation_that_goes_on_does_not_ask_for_its_open_paths_again(app: Ap
                 node: "web",
                 access: &access,
                 owners: Vec::new(),
+                untold: Vec::new(),
             };
-            operations::instances::open_paths(&state, &[side]).await
+            operations::instances::open_paths(&state, &[side], &[]).await
         };
         open(8080).await?;
         state.presence.forget("data");
@@ -2571,3 +2576,6 @@ async fn a_half_written_app_follows_a_listener_that_moved(app: Application) {
     );
     assert!(held_paths::unfinished(id).await.unwrap().is_empty());
 }
+
+#[path = "switch_order_tests.rs"]
+mod switch_order;

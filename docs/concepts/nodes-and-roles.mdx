@@ -109,6 +109,22 @@ Files that move between nodes or the Hub and a node (Instance and database serve
 
 Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first presence put reports the public half and the Hub records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next presence put records its new key.
 
+### Hub HTTP origin
+
+A node needs the Hub's HTTP origin to ask for a certificate for the message bus. Set it on the Hub as `ORBIT_HUB_URL`, with the scheme, the host, and the port unless it is the scheme's own:
+
+```ini
+ORBIT_HUB_URL=https://hub.example.com:8443
+```
+
+The Hub does not start with a value that is not an `http` or `https` origin, or that holds credentials, a path, a query, or a fragment. The error never repeats the value. While `ORBIT_HUB_URL` is unset, the Hub tells nodes no origin and does not derive one from a request, the broker address, or a default port. Enrollment works as before.
+
+Nodes learn the origin in three ways:
+
+- **New Linux nodes.** [`node:add`](/api/node/add) writes it to the agent's environment file.
+- **Peers that enroll themselves.** `GET /api/v1/nodes/whoami` and [`node:self-enroll`](/api/node/self-enroll) return it as `hub_url`.
+- **Installed nodes.** The next [`node:converge`](/api/node/converge) brings it to a node whose agent announces the capability `hub.url`. The Hub starts that itself for a Mac. An agent without the capability keeps its settings.
+
 ### Bulk lane
 
 The bulk lane moves files over TCP with mutual TLS under the Fleet Root CA, outside NATS. For each transfer the Hub looks at what every node that takes part last reported:

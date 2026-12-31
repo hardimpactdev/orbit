@@ -448,6 +448,52 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
     }
 }
 
+/// A node reads the Hub's origin from both whoami answers when the Hub has one, and its seed under both names only where the
+/// Hub issues it. An app built before either decodes the same required members as before.
+#[test]
+fn the_hub_url_and_the_node_seed_are_additive_and_a_seed_is_only_in_credentials() {
+    let doc = document();
+    let answer = |path: &str, method: &str| {
+        doc["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+            .clone()
+    };
+    let who = answer("/api/v1/nodes/whoami", "get");
+    let enrolled = answer("/api/v1/nodes/whoami/enroll", "post");
+    for schema in [&who, &enrolled] {
+        let data = &schema["properties"]["data"];
+        assert_eq!(data["properties"]["hub_url"]["type"], "string");
+        let required = data["required"].as_array().expect("required");
+        assert!(!required.contains(&json!("hub_url")));
+        assert!(required.contains(&json!("nats_url")));
+        assert!(!data.to_string().contains("_seed\""));
+    }
+    assert!(who["properties"].get("credentials").is_none());
+
+    let schemas = &doc["components"]["schemas"];
+    let credentials = &schemas["NodeCredentials"];
+    assert_eq!(credentials["required"], json!(["nats_seed", "node_seed"]));
+    let members = credentials["properties"].as_object().expect("properties");
+    assert_eq!(members.len(), 2);
+    let rekeyed = answer("/api/v1/nodes/{node}/credentials", "post");
+    for schema in [&enrolled, &rekeyed] {
+        assert_eq!(
+            schema["properties"]["credentials"]["$ref"],
+            "#/components/schemas/NodeCredentials"
+        );
+    }
+
+    let node = &schemas["Node"];
+    for absent in ["hub_url", "nats_seed", "node_seed"] {
+        assert!(node["properties"].get(absent).is_none(), "Node.{absent}");
+    }
+    assert_eq!(
+        node["properties"]["transport"]["enum"],
+        json!(["bus", "nats", null])
+    );
+    let required = node["required"].as_array().expect("required");
+    assert!(!required.contains(&json!("transport")));
+}
+
 /// Only a caller who can connect gets `rex_url`, and only a node that reported gets a status, so both stay optional.
 #[test]
 fn node_terminal_status_and_url_are_optional() {

@@ -111,6 +111,11 @@ export async function taskRecords(w: World, steps: Steps, project: any) {
   // An ended task answers its reads, and is archived once.
   await cancel(kept.id);
   await cancel(first.id);
+  const done = `/tasks?project_id=${project.id}&lane=done&limit=1`;
+  const latest = ok("GET", done + "&view=summary");
+  expect(latest.data[0].id).toBe(first.id);
+  expect(latest.meta.next_cursor).toBeString();
+  expect(ok("GET", done + "&cursor=" + latest.meta.next_cursor).data[0].id).toBe(kept.id);
   expect(show(first.id)).toMatchObject({ status: "cancelled", archived_at: null, hub: { instance_state: "unknown", available_actions: [] } });
   const { archived_at } = ok("POST", at + "/archive").data;
   expect(archived_at).toBeString();

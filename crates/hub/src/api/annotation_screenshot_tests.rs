@@ -207,46 +207,84 @@ async fn an_owner_uploads_downloads_and_replays_one_screenshot(app: Application)
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// The Hub took the capture, the upload was interrupted and the Hub was upgraded: Conn Server's replay gets the annotation
-/// and stores the screenshot.
-#[laravel::test(app = crate::app::testing)]
-async fn an_upload_interrupted_before_the_browser_surface_got_its_name_finishes(app: Application) {
-    fleet().await;
-    let root = store_root(&app).await;
+/// The Hub took the capture and restarted before its upload: Conn Server's retry gets the same annotation and stores one
+/// screenshot. Once removed, no retry brings either back.
+#[test]
+fn a_browser_capture_interrupted_by_a_restart_finishes_once_and_stays_removed() {
+    use laravel::crypt::{Cipher, Encrypter};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    // Each call is the Hub after another restart.
+    let hub = || {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        crate::app::testing_on(&path, &app_key, agent)
+    };
     let mut body = capture("t1", "cap-1", "Look", "shop.example.com");
     body["target"]["surface"] = json!("conn_browser");
     body["screenshot"] = json!("expected");
-    let (status, first) = create(&app, Some("cap-1"), body.clone()).await;
-    assert_eq!(status, StatusCode::CREATED, "{first}");
-    for statement in [
-        "UPDATE annotations SET surface = 'commander_browser'",
-        "DELETE FROM migrations WHERE migration = '2026_12_28_210000_annotation_conn_browser'",
-    ] {
-        db::sql(statement).unwrap().statement().await.unwrap();
-    }
-    crate::app::migrate().await.unwrap();
 
-    for key in ["cap-1", "another"] {
-        let (status, again) = create(&app, Some(key), body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{again}");
-        assert_eq!(again["meta"]["replayed"], true);
-        assert_eq!(again["data"]["id"], first["data"]["id"]);
-        assert_eq!(again["data"]["capture"]["surface"], "conn_browser");
-    }
-    let stored = upload(
-        &app,
-        &first["data"]["id"],
-        "t1",
-        "image/png",
-        fixtures::png(4, 3),
-    )
-    .await;
-    assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.json);
+    let app = hub();
+    let first = laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        fleet().await;
+        let (status, first) = create(&app, Some("cap-1"), body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        first["data"]["id"].clone()
+    }));
+    drop(app);
 
-    body["target"]["surface"] = json!("commander_browser");
-    let (status, refused) = create(&app, None, body).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    std::fs::remove_dir_all(&root).unwrap();
+    let app = hub();
+    laravel::testing::__run(app.scope(async || {
+        let root = store_root(&app).await;
+        for key in ["cap-1", "another"] {
+            let (status, again) = create(&app, Some(key), body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{again}");
+            assert_eq!(again["meta"]["replayed"], true);
+            assert_eq!(again["data"]["id"], first);
+            assert_eq!(again["data"]["capture"]["surface"], "conn_browser");
+        }
+        let png = fixtures::png(4, 3);
+        for status in [StatusCode::CREATED, StatusCode::OK] {
+            let stored = upload(&app, &first, "t1", "image/png", png.clone()).await;
+            assert_eq!(stored.status, status, "{}", stored.json);
+        }
+        assert_eq!((files(&root).len(), assets().await), (1, 1));
+
+        let mut changed = body.clone();
+        changed["capture"]["details"]["selector"] = json!("#other");
+        for (key, code) in [
+            (Some("cap-1"), "annotation.idempotency_conflict"),
+            (None, "annotation.capture_conflict"),
+        ] {
+            let (status, refused) = create(&app, key, changed.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["error"]["code"], code);
+        }
+        let mut unknown = body.clone();
+        unknown["target"]["surface"] = json!("unknown_browser");
+        let (status, refused) = create(&app, None, unknown).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+        let (status, removed) = remove(&app, &first, "t1").await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!((files(&root).len(), assets().await), (0, 0));
+        std::fs::remove_dir_all(&root).unwrap();
+    }));
+    drop(app);
+
+    let app = hub();
+    laravel::testing::__run(app.scope(async || {
+        for key in [Some("cap-1"), Some("another"), None] {
+            let (status, refused) = create(&app, key, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["error"]["code"], "annotation.capture_removed");
+        }
+        let (status, listed) =
+            super::annotations_tests::list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+        assert_eq!((status, &listed["data"]), (StatusCode::OK, &json!([])));
+        assert_eq!(assets().await, 0);
+    }));
 }
 
 #[laravel::test(app = crate::app::testing)]

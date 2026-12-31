@@ -58,12 +58,15 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
 const CUTOVER: &str = "cutover";
 const PREPARING: &str = "target.preparing";
 const ROLLBACK: &str = "target.rollback";
+/// The ways of a role that moves from node to node are open.
+const OPENED: &str = "paths.opened";
 const REMOVED: &str = "source.removed";
 
 /// What one role does at each point of the shared relocation lifecycle. Every hook but [`Self::role`] has a default
 /// that does nothing role-specific, so a playbook implements only what its role needs.
 ///
-/// The engine runs, in order: [`Self::admit`] at the request; `role.add` on the target, then [`Self::transfer`] and
+/// The engine runs, in order: [`Self::admit`] at the request; [`Self::open`] before either node changes; `role.add` on the target, then
+/// [`Self::transfer`] and
 /// [`Self::verify`]; [`Self::cutover`] inside the cutover transaction; then [`Self::retire`], which runs
 /// [`Self::fence`] before it removes the role from the source. A failure before the cutover runs [`Self::rollback`]
 /// before the role leaves the target. Each hook may run again after a Hub restart, so it records its own steps and
@@ -134,6 +137,17 @@ pub(crate) trait Playbook: Sync {
         _admission: Admission<'a>,
     ) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
         Box::pin(async { Ok(Map::new()) })
+    }
+
+    /// Opens every way that the relocation leads over to the two nodes, or takes its turn there, before it changes anything on them. The
+    /// engine keeps the admission until the Operation ended, also over a Hub restart: neither node gets strict access while the role is
+    /// between them. A resumed relocation without that admission does it again, so it answers none once it must not wait any more. By
+    /// default the steps of the playbook open what they use themselves.
+    fn open<'a>(
+        &'a self,
+        _movement: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Puts the role on the target. Answers the result's `target`. By default the target's `role.add`.
@@ -381,11 +395,9 @@ impl Movement {
                 require_online(state, from).await?;
             }
             require_online(state, to).await?;
-            if self.playbook.moves_row() {
-                // Before the first step: a resumed job may reach neither node while the fleet is between the two.
-                paths::open_moving_role(state, role, from, to).await?;
-            }
         }
+        // Before the first step: a resumed job may reach neither node while the fleet is between the two.
+        self.take_turn().await?;
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
             self.playbook.install(self).await?
@@ -419,6 +431,27 @@ impl Movement {
             orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
         }
         Ok(result)
+    }
+
+    /// Does [`Playbook::open`] unless the admission is on record, which alone says that the relocation has it: a Hub of an earlier release
+    /// left none for all that it did, and a relocation that another one continues gave its own back.
+    async fn take_turn(&self) -> Result<(), JobError> {
+        if load_step(db::firewall::ADMITTED).await?.is_none()
+            && let Some(admission) = self.playbook.open(self).await?
+        {
+            admission.lasts().await?;
+        }
+        Ok(())
+    }
+
+    /// [`Playbook::open`] of a role whose ports move with it, with what the move takes `beside` them.
+    async fn open_role(
+        &self,
+        beside: &[paths::Opening],
+    ) -> Result<Option<paths::Admission>, JobError> {
+        let nodes = (self.from.as_str(), self.to.as_str());
+        let opened = paths::open_moving_role(&self.state, OPENED, self.role, nodes, beside).await?;
+        Ok(Some(opened))
     }
 
     /// The shared target preparation every playbook's [`Playbook::install`] runs by default: `role.add` on the target.

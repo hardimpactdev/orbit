@@ -1609,9 +1609,26 @@ async fn new_credentials_replace_the_nats_key_and_forget_the_seal_key(app: Appli
     heartbeat("a").await;
     assert!(db::node_seal_key("a").await.unwrap().unwrap().is_some());
 
+    // A peer without a grant to the node gets no seed, and the node keeps its key.
+    db::access::insert_operator_node("phone", "10.44.0.42", "ios", Utc::now())
+        .await
+        .unwrap();
+    let refused = app
+        .post("/api/v1/nodes/a/credentials")
+        .with_ip([10, 44, 0, 42])
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused: Value = serde_json::from_str(&refused.text()).unwrap();
+    assert_eq!(refused["error"]["code"], "node_access.required");
+    assert!(!refused.to_string().contains("seed"), "{refused}");
+    let node = db::get_node("a").await.unwrap().unwrap();
+    assert_eq!(node.nats_key.as_ref(), Some(&first));
+
     let (status, body) = call(&state, Method::POST, "/api/v1/nodes/a/credentials", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let seed = body["credentials"]["nats_seed"].as_str().unwrap();
+    let issued = json!({"nats_seed": seed, "node_seed": seed});
+    assert_eq!(body["credentials"], issued);
     let public = nkeys::KeyPair::from_seed(seed).unwrap().public_key();
     assert_ne!(public, first);
     assert_eq!(body["data"]["nats_key"], public);

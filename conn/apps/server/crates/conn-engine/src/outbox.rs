@@ -670,6 +670,22 @@ impl Store {
                 [&now],
             )
             .map_err(err)?;
+        // A completed turn cannot confirm delivery of a lost steer. Match the
+        // current run too, so a rebound wake still settles after its follow-up.
+        if replay {
+            tx.execute(
+                "UPDATE orbit_task_completions AS c SET outcome = 'kept'
+                 WHERE c.outcome = 'pending' AND c.idle = 0
+                   AND c.run_id IS NOT NULL AND c.wake_id IS NOT NULL
+                   AND (SELECT e.status FROM effect_outbox e
+                        WHERE e.thread_id = c.thread_id AND e.effect_type = 'provider-turn.steer'
+                          AND e.payload ->> '$.runId' = c.run_id
+                          AND e.payload ->> '$.messageId' = c.wake_id
+                        ORDER BY e.id DESC LIMIT 1) IN ('cancelled', 'failed')",
+                [],
+            )
+            .map_err(err)?;
+        }
         let requeued = tx
             .execute(
                 "UPDATE effect_outbox

@@ -127,7 +127,7 @@ pub use host::{
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
     ExporterUnit, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts,
+    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OpenPorts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle, TaskPageAsk,

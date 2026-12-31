@@ -1136,6 +1136,7 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^CANDIDATE=.*|CANDIDATE=$tmp/candidate|" -e "s|^BUS_UNIT=.*|BUS_UNIT=$tmp/orbit-bus.service|" \
     -e "s|^RECORD=.*|RECORD=$tmp/record|" -e "s|^PENDING=.*|PENDING=$tmp/pending|" -e "s|^LOCK=.*|LOCK=$tmp/lock|" -e "s|^PROC = .*|PROC = \"$tmp/proc\"|" \
     -e "s|1000000, 1000000|$(id -u), $(id -g)|" -e "s|/proc/\$pid/exe|$tmp/proc/\$pid/exe|g" \
+    -e "s|/proc/\$1/environ|$tmp/proc/\$1/environ|g" \
     "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 # A unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
 mkdir -p "$tmp/stale/bin" "$tmp/proc/nats-server" "$tmp/proc/orbit-hub" "$tmp/lib/systemd"
@@ -1165,6 +1166,9 @@ case "$1" in
     echo "$2" >>"$RT_TEST/restarts"
     echo "restart $2" >>"$RT_TEST/events"
     ln -sfn "$(readlink -f "$RT_TEST/current/bin/$2")" "$RT_TEST/../proc/$2/exe"
+    # As its EnvironmentFile, for the Hub: what the file holds at the start.
+    [ "$2" != orbit-hub ] || [ ! -f "$RT_TEST/../etc/orbit/hub.env" ] \
+      || tr '\n' '\0' <"$RT_TEST/../etc/orbit/hub.env" >"$RT_TEST/../proc/$2/environ"
     ;;
   *) exit 1 ;;
 esac

@@ -2411,7 +2411,11 @@ fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob, extra_labels: &[
     let allowed = configured_self_hosted_macos_build_labels();
     (allowed.iter().any(|candidate| candidate == label)
         || extra_labels.iter().any(|candidate| candidate == label))
-        && job.runner_group_name.as_deref() == Some("Default")
+        // GitHub spells its one default group `Default` or `default`, depending on the runner.
+        && job
+            .runner_group_name
+            .as_deref()
+            .is_some_and(|group| group.eq_ignore_ascii_case("Default"))
 }
 
 fn is_trusted_hosted_runner_owned(job: &WorkflowJob, allowed_labels: &[String]) -> bool {
@@ -5365,33 +5369,46 @@ mod tests {
                 &make_job(&["xcode-27"], Some("GitHub Actions")),
                 RunnerPolicy::MacOsBuild(&[])
             ));
-            assert!(is_trusted_runner(
-                &make_job(&["macos-runner-a"], Some("Default")),
-                RunnerPolicy::MacOsBuild(&[])
-            ));
-            assert!(is_trusted_runner(
-                &make_job(&["macos-runner-b"], Some("Default")),
-                RunnerPolicy::MacOsBuild(&[])
-            ));
+            // GitHub reports the default group in either letter case.
+            for label in ["macos-runner-a", "macos-runner-b"] {
+                for group in ["Default", "default", "DEFAULT"] {
+                    assert!(
+                        is_trusted_runner(
+                            &make_job(&[label], Some(group)),
+                            RunnerPolicy::MacOsBuild(&[])
+                        ),
+                        "expected trust for label={label:?}, group={group:?}"
+                    );
+                }
+            }
 
             // Rejects missing/wrong runner group, extra labels, unconfigured labels, or self-hosted tags.
             for (labels, group) in [
                 (&["macos-runner-a"][..], None),
                 (&["macos-runner-a"][..], Some("GitHub Actions")),
                 (&["macos-runner-a"][..], Some("Custom Group")),
-                (&["macos-runner-a"][..], Some("default")),
+                (&["macos-runner-a"][..], Some("")),
+                (&["macos-runner-a"][..], Some("default ")),
+                (&["macos-runner-a"][..], Some("default-2")),
                 (&["macos-runner-b"][..], None),
                 (&["macos-runner-b"][..], Some("GitHub Actions")),
                 (&["macos-runner-b"][..], Some("Custom Group")),
-                (&["macos-runner-b"][..], Some("default")),
+                (&["macos-runner-b"][..], Some("")),
+                (&["macos-runner-b"][..], Some("default ")),
+                (&["macos-runner-b"][..], Some("default-2")),
                 (&["xcode-27"][..], Some("Default")),
                 (&["self-hosted", "macos-runner-a"][..], Some("Default")),
                 (&["self-hosted", "macos-runner-b"][..], Some("Default")),
                 (&["macos-runner-a", "macos-runner-b"][..], Some("Default")),
+                (&["macos-runner-a", "macos-runner-b"][..], Some("default")),
+                (&["self-hosted", "macos-runner-a"][..], Some("default")),
+                (&["xcode-27"][..], Some("default")),
                 (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),
                 (&["unconfigured-mac-vm"][..], Some("Default")),
+                (&["unconfigured-mac-vm"][..], Some("default")),
                 (&["ubuntu-24.04"][..], Some("GitHub Actions")),
                 (&[][..], Some("Default")),
+                (&[][..], Some("default")),
             ] {
                 assert!(
                     !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild(&[])),
@@ -5404,18 +5421,17 @@ mod tests {
                 &make_job(&["ubuntu-24.04"], Some("GitHub Actions")),
                 RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
             ));
-            assert!(!is_trusted_runner(
-                &make_job(&["macos-runner-a"], Some("Default")),
-                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-            ));
-            assert!(!is_trusted_runner(
-                &make_job(&["macos-runner-b"], Some("Default")),
-                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-            ));
-            assert!(!is_trusted_runner(
-                &make_job(&["ubuntu-24.04"], Some("Default")),
-                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-            ));
+            for label in ["macos-runner-a", "macos-runner-b", "ubuntu-24.04"] {
+                for group in ["Default", "default"] {
+                    assert!(
+                        !is_trusted_runner(
+                            &make_job(&[label], Some(group)),
+                            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+                        ),
+                        "expected hosted Linux rejection for label={label:?}, group={group:?}"
+                    );
+                }
+            }
         });
     }
 

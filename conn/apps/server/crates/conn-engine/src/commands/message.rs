@@ -66,6 +66,19 @@ pub(super) struct MessageDispatch {
 }
 
 impl MessageDispatch {
+    fn bind_orbit_wake(
+        &self,
+        tx: &mut Tx<'_>,
+        wake: Option<&crate::orbit_tasks::Wake>,
+        run_id: &str,
+    ) -> StoreResult<()> {
+        // A cross-provider promotion keeps the server message id but changes the command.
+        if self.active_wake || self.creation_source == "server" {
+            crate::orbit_tasks::bind_wake(tx, &self.thread_id, wake, &self.message_id, run_id)?;
+        }
+        Ok(())
+    }
+
     /// [`is_voice_request`], for a message that is not stored yet.
     fn is_voice_request(&self) -> bool {
         is_voice_request(&json!({
@@ -408,7 +421,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             return Ok(vec![]);
         }
     }
-    let orbit_wake = crate::orbit_tasks::wake_event(&command);
+    let orbit_wake = crate::orbit_tasks::wake_event(&command)?;
     let buffered = super::queue::is_buffered_provider_notification(&command);
     let mut c: MessageDispatch = decode(command)?;
     c.active_wake |= orbit_wake.is_some();
@@ -433,6 +446,12 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         && let Some(refusal) = crate::send_refusal(&thread)
     {
         return Err(CommandError::ThreadArchived(refusal));
+    }
+    // Both a late decline and end-of-turn recovery dispatch the same message again.
+    if c.steer_follow_up_of_run_id.is_some()
+        && crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)?
+    {
+        return Ok(vec![]);
     }
     // A steer fallback cannot create a second live or completed follow-up for the same
     // `(source run, message)` pair (e.g. if `end_run` and a late steer decline race). A
@@ -550,7 +569,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         delivery(tx, &mut c, goal.as_ref())?
     };
     if let Delivery::Steer(target) = delivery {
-        return steer_into(tx, &c, &target, orbit_wake.as_deref());
+        return steer_into(tx, &c, &target, orbit_wake.as_ref());
     }
     let delivery = match delivery {
         Delivery::Start if worktree_missing => Delivery::Queue { first: false },
@@ -841,11 +860,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         )?;
     }
     tx.append(draft("run.created", run))?;
-    if let Some(event_key) = &orbit_wake {
-        crate::orbit_tasks::bind_wake(tx.sql(), &c.thread_id, event_key, &c.command_id, &run_id)?;
-    } else {
-        crate::orbit_tasks::rebind_wake_run(tx.sql(), &c.thread_id, &c.message_id, &run_id)?;
-    }
+    c.bind_orbit_wake(tx, orbit_wake.as_ref(), &run_id)?;
     tx.append(draft(
         "node.updated",
         json!({
@@ -1161,7 +1176,7 @@ pub(super) fn steer_into(
     tx: &mut Tx<'_>,
     c: &MessageDispatch,
     target: &Value,
-    orbit_wake: Option<&str>,
+    orbit_wake: Option<&crate::orbit_tasks::Wake>,
 ) -> Outcome {
     let run_id = target["id"].as_str().unwrap_or_default().to_owned();
     let root = target["rootNodeId"].as_str().unwrap_or_default().to_owned();
@@ -1205,11 +1220,7 @@ pub(super) fn steer_into(
             &now,
         ),
     ))?;
-    if let Some(event_key) = orbit_wake {
-        crate::orbit_tasks::bind_wake(tx.sql(), &c.thread_id, event_key, &c.command_id, &run_id)?;
-    } else {
-        crate::orbit_tasks::rebind_wake_run(tx.sql(), &c.thread_id, &c.message_id, &run_id)?;
-    }
+    c.bind_orbit_wake(tx, orbit_wake, &run_id)?;
     Ok(vec![Effect::Steer {
         thread_id: c.thread_id.clone(),
         run_id,

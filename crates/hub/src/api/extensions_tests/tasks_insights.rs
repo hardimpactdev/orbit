@@ -1235,16 +1235,10 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
                 .unwrap(),
             1
         );
-        // The hold is recorded in the background, right after the merge.
-        let mut events = task_events(gamma).await;
-        for _ in 0..500 {
-            if events.get("attention/pull_request_merged").is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            events = task_events(gamma).await;
-        }
+        // A previous delivery may already have set the flag. Wait for this delivery too.
+        crate::extensions::settle_background().await;
         crate::api::tests::task_settled(&app, open).await;
+        let events = task_events(gamma).await;
         assert_eq!(events["merges"], 1, "{events}");
         assert_eq!(events["until/merge"], json!([1, hours(2)]));
         assert_eq!(events["attention/pull_request_merged"], 1);

@@ -56,15 +56,19 @@ async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
     ))
 }
 
-/// Waits until every red CI round sent so far has run.
-async fn rounds_settled(app: &Application, tasks: &[i64]) {
-    for op in operations("tasks.feedback_dispatch").await {
-        let host = app.resolve::<dyn Host>().await;
-        host.wait_operation(op.id, Duration::from_secs(5))
-            .await
-            .unwrap();
-    }
+/// A CI read can start a retry, a feedback round or admission for any pull request in the fixture.
+async fn ci_settled() {
+    super::reconcile::wait_operations(&[
+        "tasks.ci_retry",
+        "tasks.feedback_dispatch",
+        "tasks.pr_merge",
+    ])
+    .await;
     crate::extensions::settle_background().await;
+}
+
+async fn rounds_settled(app: &Application, tasks: &[i64]) {
+    ci_settled().await;
     for &task in tasks {
         crate::api::tests::task_settled(app, task).await;
     }
@@ -1905,6 +1909,7 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         }
         // First reconcile observes red CI on the approved draft and starts a repair round.
         tick().await;
+        rounds_settled(&app, &[task]).await;
         assert_eq!(repairs(&s, task).await.len(), 1);
         assert_eq!(github.lock().unwrap().ready_calls, 0);
 
@@ -1944,6 +1949,7 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         // A rerun turns CI green on the exact same HEAD.
         github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
         tick().await;
+        rounds_settled(&app, &[task]).await;
 
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
@@ -1984,6 +1990,7 @@ async fn green_ci_rerun_of_a_manual_task_pauses_for_the_feedback_that_waited() {
             shown["data"].clone()
         };
         tick().await;
+        rounds_settled(&app, &[task]).await;
         let shown = gate().await;
         assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
         db::sql(
@@ -1998,6 +2005,7 @@ async fn green_ci_rerun_of_a_manual_task_pauses_for_the_feedback_that_waited() {
 
         github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
         tick().await;
+        rounds_settled(&app, &[task]).await;
         let shown = gate().await;
         assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
         let detail = &shown["manual_gate_context"]["detail"];
@@ -2013,7 +2021,9 @@ async fn green_ci_rerun_of_a_manual_task_pauses_for_the_feedback_that_waited() {
         .flatten();
         assert_eq!(asleep, None, "the gate has its awake task instance");
         // The fixture's two other tasks are green too; this one stays out of the queue.
-        assert_eq!(github.lock().unwrap().enqueues, [62, 63]);
+        let mut enqueues = super::merge_queue::enqueues(&github);
+        enqueues.sort_unstable();
+        assert_eq!(enqueues, [62, 63]);
     })
     .await;
 }
@@ -2112,6 +2122,7 @@ async fn green_ci_rerun_completes_an_approved_conflict_round_and_enqueues() {
                 .unwrap()
         };
         tick().await;
+        rounds_settled(&app, &[task]).await;
         assert_eq!(repairs(&s, task).await.len(), 1);
         // A tick that still reads red CI changes nothing.
         tick().await;
@@ -2195,6 +2206,7 @@ async fn green_ci_rerun_completes_an_approved_conflict_round_and_enqueues() {
             github.actions = vec![("lint", "completed", Some("success"))];
         }
         tick().await;
+        rounds_settled(&app, &[task]).await;
         let (_, data) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(data["data"]["status"], "waiting_for_review", "{data}");
         assert_eq!(shown_checks(&s, task).await, passed);
@@ -2277,19 +2289,7 @@ async fn read_once(app: &Application, task: i64) {
         .task_published(task)
         .await
         .unwrap();
-    let host = app.resolve::<dyn Host>().await;
-    for kind in [
-        "tasks.ci_retry",
-        "tasks.feedback_dispatch",
-        "tasks.pr_merge",
-    ] {
-        for op in operations(kind).await {
-            host.wait_operation(op.id, Duration::from_secs(5))
-                .await
-                .unwrap();
-        }
-    }
-    crate::extensions::settle_background().await;
+    ci_settled().await;
 }
 
 /// The rerun rows as `(head, state)`, oldest first.

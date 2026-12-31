@@ -11,6 +11,7 @@
 //!
 //! A failed create or destroy leaves the Instance `failed`, to destroy and create again.
 
+use crate::api::routes as route_api;
 use crate::operations::JobError;
 
 use std::time::{Duration, Instant};
@@ -299,24 +300,25 @@ pub(super) async fn publish_routes(
         .iter()
         .any(|r| private(r) && matches!(r.status.as_str(), "pending" | "active"))
         .then_some(i.node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
     let pending: Vec<rdb::Route> = routes
         .into_iter()
         .filter(|r| r.status == "pending")
         .collect();
     if pending.is_empty() {
+        let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
         cluster.refresh().await?;
         return Ok(None);
     }
-    let published = async {
-        if pending.iter().any(private) {
-            cluster.open_members().await?;
-        }
-        crate::api::routes::publish_step(state, &i.node, &pending, "publish").await
+    let around = match member {
+        Some(_) => route_api::Around::Cluster,
+        None => route_api::Around::Nothing,
     };
-    published
-        .await
-        .map_err(|e: JobError| e.map_message(|text| format!("route: {text}")))?;
+    let failed = |e: JobError| e.map_message(|text| format!("route: {text}"));
+    // Kept until the Router follows, too.
+    let held = route_api::hold_publication(state, &i.node, &pending, around);
+    let mut held = held.await.map_err(failed)?;
+    let published = held.publish(state, &i.node, &pending, "publish").await;
+    published.map_err(failed)?;
     crate::db::transaction(async |_| {
         for route in &pending {
             rdb::set_status(route.id, "active", Utc::now()).await?;
@@ -325,7 +327,9 @@ pub(super) async fn publish_routes(
     })
     .await
     .map_err(db_err)?;
-    cluster.refresh().await?;
+    if let Some(cluster) = &held.cluster {
+        cluster.refresh().await?;
+    }
     Ok(i.domain.clone())
 }
 
@@ -425,7 +429,7 @@ pub(super) async fn withdraw_routes(
         .iter()
         .any(|r| r.publication == "private" && matches!(r.status.as_str(), "active" | "removing"))
         .then_some(node.as_str());
-    let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
+    let mut held = route_api::hold_withdrawal(state, member, &node, plan.contact).await?;
     for r in &routes {
         if r.status == "active" {
             rdb::set_status(r.id, "removing", Utc::now())
@@ -434,13 +438,13 @@ pub(super) async fn withdraw_routes(
         }
     }
     let res = if plan.contact {
-        let converge = crate::api::routes::converge_step(state, &node, step);
+        let converge = held.converge(state, &node, Some(step));
         phases.run_async("caddy", converge).await
     } else {
         Ok(Value::Null)
     };
     if res.is_ok() {
-        phases.run_async("cluster", cluster.refresh()).await?;
+        phases.run_async("cluster", held.cluster.refresh()).await?;
     }
     for r in &routes {
         match (&res, delete) {
@@ -655,8 +659,10 @@ async fn create_phases(
                 node: &i.node,
                 access: &attachments.order["access"],
                 owners: attachments.nodes.clone(),
+                untold: Vec::new(),
             };
-            open_paths(state, &[side]).await?;
+            // It publishes the ports of the Instance's Conn Server on its own node, too.
+            let _admission = open_paths(state, &[side], &[&i.node]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -1229,36 +1235,50 @@ pub(crate) struct Side<'a> {
     pub access: &'a Value,
     /// The nodes behind the endpoints of the databases and services in it.
     pub owners: Vec<EndpointNode>,
+    /// Where the container may get, too, though nobody tells ([`paths::Side`]).
+    pub untold: Vec<EndpointNode>,
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
-/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
-/// anything: an order that may run already waits for nobody.
+/// refusal sends none. The paths stay open until it ends, and no node on the way gets strict access while the caller keeps the answer: until
+/// the order that gives the access to the containers is answered. One that goes on after a Hub restart had them open before it sent
+/// anything: an order that may run already asks nobody again, unless a switch to strict access came since. `nodes` are those where the
+/// order makes a way in itself, which no switch comes to in between either.
 ///
 /// # Errors
 ///
 /// As [`paths::open`].
-pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(), JobError> {
+pub(crate) async fn open_paths(
+    state: &AppState,
+    sides: &[Side<'_>],
+    nodes: &[&str],
+) -> Result<Option<paths::Admission>, JobError> {
     let reaches = |access: &Value| {
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
-    if !sides.iter().any(|side| reaches(side.access)) {
-        return Ok(());
+    if !sides
+        .iter()
+        .any(|side| reaches(side.access) || !side.untold.is_empty())
+    {
+        return match nodes {
+            [] => Ok(None),
+            _ => paths::admit_again(state, nodes).await.map(Some),
+        };
     }
-    let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
-    let opened = json!(opened);
-    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
-        return Ok(());
-    }
+    let mut opened = Vec::new();
     for side in sides {
         let listener = attach::listener_node(side.node, side.access);
         let listener = listener.await.map_err(db_err)?;
-        let known: Vec<_> = side.owners.iter().cloned().chain(listener).collect();
-        paths::open_access(state, side.node, side.access, &known).await?;
+        opened.push(paths::Side {
+            consumer: side.node,
+            access: side.access,
+            known: side.owners.iter().cloned().chain(listener).collect(),
+            untold: side.untold.clone(),
+        });
     }
-    record_step(STEP_PATHS_OPEN, &opened).await?;
-    Ok(())
+    let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened, nodes);
+    Ok(Some(Box::pin(admission).await?))
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
@@ -1481,8 +1501,9 @@ async fn deploy_default(
                 node: &i.node,
                 access: &access,
                 owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
+                untold: Vec::new(),
             };
-            open_paths(state, &[side]).await?;
+            let _admission = open_paths(state, &[side], &[]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {

@@ -41,6 +41,7 @@ sequenceDiagram
       %%> - compares the node's latest state (`orbit_node_state` bucket, no max age, kept in memory) with its desired roles and Tools
       %%> - while the node is online, its last state stays current with no age cutoff; while offline, the response keeps the last reported state and marks `possibly_outdated: true` with `agent.since`
       %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `possibly_outdated`, `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
+      %%> - returns `transport`, what reaches the agent now: `bus` while the node is on the message bus, else `nats` while it has a live NATS connection, else `null`. It comes from the live connections alone, never from the node's report
       Note over GW: Read the latest kernel observation<br/>and the separate OS reboot flag
       %%> - Return the running release, newest applicable installed image and any newer Ubuntu security image. The agent compares package versions against the installed image.
       %%> - Keep the observation and security check times separate. Before any state report exists, return null for kernel and reboot_required; while offline, keep the last reported values with `possibly_outdated: true` and `agent.since`.
@@ -66,7 +67,7 @@ sequenceDiagram
         %% path: agent-online
         GW-->>C: 200 Recorded node<br/>online: true · possibly_outdated: false · agent.state: online · health · drift
         %%> Result:
-        %%> - live main NATS connection (or inside the 10 s disconnect grace window); the last state stays current with `possibly_outdated: false` and `health` is `healthy`, `drifted`, or `unverified`
+        %%> - live main NATS connection (or inside the 10 s disconnect grace window, when `transport` is `null`); the last state stays current with `possibly_outdated: false` and `health` is `healthy`, `drifted`, or `unverified`
       end
     end
   end

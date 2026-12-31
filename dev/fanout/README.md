@@ -26,8 +26,9 @@ Sizes: the base (and so every clone) has a 32 GiB memory limit, 12 GiB swap, and
 limit, and Orbit's capacity check admits a deploy beside a running live release only with 2 x 8 + 8 + 1 = 25 GiB available on
 the node, so a clone runs a dev Instance and a production Instance and deploys it. Limits are ceilings, not reservations: an
 idle clone holds a few GiB, and the guard's memory floor stops new clones before the host runs short. The inner Hub's
-`hub.env` has `ORBIT_DOMAIN_SUFFIX=test`, `ORBIT_REALTIME_URL=wss://10.232.2.11:8443`, and
-`ORBIT_NATS_WS_PEM=/etc/nats/ws.pem`, and the Fleet Root CA is trusted in `gateway`, `app-dev`, and `app-prod`.
+`hub.env` has `ORBIT_DOMAIN_SUFFIX=test`, `ORBIT_HUB_URL=http://10.232.2.11:8080`, `ORBIT_REALTIME_URL=wss://10.232.2.11:8443`, and
+`ORBIT_NATS_WS_PEM=/etc/nats/ws.pem`, and the Fleet Root CA is trusted in `gateway`, `app-dev`, and `app-prod`. A fleet seeded
+without `ORBIT_HUB_URL` gets it from the next publish of `orbit-runtime-refresh`, also when the outer agent deploys an Instance.
 
 The inner fleet is joined: `app-dev` and `app-prod` came in through `node:add`, run the Hub's agent from the
 shared `/opt/orbit-agent`, and have their roles active (`app-dev`: `app-dev`, `database`, `websocket`; `app-prod`: `app-prod`). Their

@@ -263,6 +263,7 @@ ${github}
 ${managed ? external(ip) : vault()}
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_AGENT_NATS_URL=nats://${ip}:4222
+ORBIT_HUB_URL=http://${ip}:8080
 ORBIT_SUBJECT_PREFIX=orbit
 ORBIT_SERVING_NODE=gateway
 ORBIT_SERVING_ADDRESS=${ip}

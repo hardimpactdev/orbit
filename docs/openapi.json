@@ -25833,7 +25833,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
+        "description": "Returns top-level tasks by descending ID. The done lane and finished spans show the latest end time first, with descending ID for ties. Tasks without an end time come last in the done lane. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
         "parameters": [
           {
             "name": "project_id",
@@ -29893,6 +29893,11 @@
                         "hub_public_key": {
                           "type": "string",
                           "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
+                        },
+                        "hub_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "description": "The HTTP origin the node reaches the Hub at, such as `https://hub.example.com:8443`: scheme, host and port, without a path. The port is left out where it is the scheme's own. The agent takes it as `ORBIT_HUB_URL`. Absent while the Hub has no `ORBIT_HUB_URL` of its own."
                         }
                       }
                     }
@@ -29992,6 +29997,11 @@
                         "hub_public_key": {
                           "type": "string",
                           "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
+                        },
+                        "hub_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "description": "The HTTP origin the node reaches the Hub at, such as `https://hub.example.com:8443`: scheme, host and port, without a path. The port is left out where it is the scheme's own. The agent takes it as `ORBIT_HUB_URL`. Absent while the Hub has no `ORBIT_HUB_URL` of its own."
                         }
                       }
                     },
@@ -34322,6 +34332,18 @@
           "private_route": {
             "$ref": "#/components/schemas/PrivateRouteHealth"
           },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "bus",
+              "nats",
+              null
+            ],
+            "description": "What reaches the node's agent now: `bus` while it is on the message bus, also when it is on NATS too, and otherwise `nats` while it has a live NATS connection. Null while neither reaches it: on an offline node, and within the 10 seconds after a lost connection, when `online` is still true."
+          },
           "ai_router_direct_ready": {
             "type": "boolean",
             "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and until the node has its router key."
@@ -38216,12 +38238,17 @@
       "NodeCredentials": {
         "type": "object",
         "required": [
-          "nats_seed"
+          "nats_seed",
+          "node_seed"
         ],
         "properties": {
           "nats_seed": {
             "type": "string",
             "description": "The node's NATS nkey seed (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
+          },
+          "node_seed": {
+            "type": "string",
+            "description": "The same seed as `nats_seed`, always equal to it, under the name that says nothing about what the node connects over. Shown only in this response."
           }
         }
       },

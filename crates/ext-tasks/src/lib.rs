@@ -630,7 +630,7 @@ impl Extension for Tasks {
         })
     }
 
-    /// Waits until every queued `todo` start has begun and every wake of a task queue sent so far has been drained.
+    /// Waits for queued starts, wakes, park checks and pull request follow-ups for this application.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
             lifecycle::starts_settled().await;

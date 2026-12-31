@@ -548,6 +548,36 @@ class ChangedPathsTests(unittest.TestCase):
                 self.git("clean", "-qfd")
 
 
+class HubContractTests(unittest.TestCase):
+    def test_generator_reuses_the_workspace_target_and_job_budget(self):
+        # Record Cargo's inputs without compiling. The negative copy's override must stay local.
+        script = r"""
+        set -euo pipefail
+        . contracts/check-hub-lib.sh
+        [[ ${cargo_cmd[0]} == "$repo/dev/cargo.sh" ]]
+        record() { echo "${PWD#"$repo"/}|${CARGO_TARGET_DIR-unset}|$CARGO_BUILD_JOBS|$CARGO_INCREMENTAL|$*"; }
+        cargo_cmd=(record)
+        gen
+        run_in "$repo/conn" /negative test --locked
+        gen --check --document served.json
+        run_in "$repo/conn" "" test --locked
+        """
+        for overrides, inherited, client in (
+            ({}, "unset", "unset"),
+            ({"CARGO_TARGET_DIR": "/warm"}, "/warm", "/warm"),
+            ({"CARGO_TARGET_DIR": "/warm", "CONN_HUB_API_TARGET": "/client"}, "/warm", "/client"),
+        ):
+            with self.subTest(overrides=overrides):
+                env = {"PATH": os.environ["PATH"], "CARGO_BUILD_JOBS": "5", **overrides}
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                generator = f"conn/apps/server/crates/conn-hub-api|{client}|5|0|run --locked -q --features gen --"
+                self.assertEqual(result.stdout.splitlines(), [
+                    generator, "conn|/negative|5|0|test --locked",
+                    generator + " --check --document served.json", f"conn|{inherited}|5|0|test --locked",
+                ])
+
+
 class SerialStepsTests(unittest.TestCase):
     def test_no_two_builds_or_tests_overlap(self):
         """Every step of a wide change that is not a quick static check runs alone, the static ones done."""
@@ -851,7 +881,7 @@ class TaskCheckTests(unittest.TestCase):
         # documented command changes to the checkout first.
         code, out, seen = self.run_check("--report", "rel.json")
         self.assertEqual((code, seen),
-                         (0, f"run --strict --task-check --since {self.first} --report {self.repo / 'rel.json'}"), out)
+                         (0, f"run --strict --task-check --since {self.first} --report {self.repo.resolve() / 'rel.json'}"), out)
 
     def test_environment_report_is_used_unless_explicit(self):
         default = self.tmp / "environment report.json"
