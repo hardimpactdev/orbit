@@ -66,7 +66,7 @@ With selected spokes, a change to the hub IP or port through `PATCH /vpn` stages
 
 ## How host rules sync
 
-Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mode, an active allow from a specific public address or public CIDR syncs automatically after the agent confirms the host input rule. A narrower exception precedes a broader deny. Protocol `any` means TCP and UDP. Orbit excludes failed rules, private and tunnel sources, bridge services, forwarding and translation-only rules.
+Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mode, an active allow from a specific public address or public CIDR syncs automatically after the agent confirms the host input rule. A narrower exception precedes a broader deny. Protocol `any` means TCP and UDP. Orbit excludes failed rules, allows that [wait on a shared host](/api/firewall-rule/create#keep-an-allow-for-a-shared-host), private and tunnel sources, bridge services, forwarding and translation-only rules.
 
 An unrestricted host allow (`any` or a zero-length prefix) can serve private traffic. In `coexist` mode, even a scoped allow left in the Orbit table cannot establish what the external firewall accepts. Orbit omits these ambiguous allows and lists their IDs in `pending_allow_ids` while other verified rules keep syncing. Verify the external firewall and public intent first. To publish a pending allow, include its existing ID in `public_allow_ids` in a fresh preview and review the resulting chain before selecting again. Include any earlier approvals you still want. Reusing an ID for a different rule does not carry approval forward. Orbit refuses conflicting management paths and plans over 1,000 rules.
 

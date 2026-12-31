@@ -16,6 +16,7 @@ sequenceDiagram
   Note over GW: Read the recorded rules<br/>per node, in table order
   %%> What it does:
   %%> - reads each rule: port, protocol, source, action, label, status, error code and its stored drift
+  %%> - marks an allow that waits for `ufw` to be retired with `waiting: true`. A `provisioning` rule whose change runs has `waiting: false`
   %%> - in the order the node's table checks them, so the first matching line wins
   %%> - without `live`, never contacts a node; works while the node is unreachable
   opt managed
@@ -32,7 +33,7 @@ sequenceDiagram
     %%> What it does:
     %%> - a rule whose lines match is `in_sync`; a line with the rule's name that differs is `changed_on_node`; no line is `missing_on_node`
     %%> - a line no rule explains is listed under `live.unmatched` as `unmanaged_on_node`
-    %%> - records each rule's drift, so later lists carry it
+    %%> - records each rule's drift, so later lists carry it. A waiting rule is not compared: it stays `unverifiable`
   end
   alt node read, or no live
     %% path: agents-online

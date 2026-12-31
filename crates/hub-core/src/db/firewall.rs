@@ -18,7 +18,7 @@ use crate::node_id::NodeId;
 
 /// Where a rule is in its lifecycle.
 pub mod status {
-    /// Recorded; the agent has not applied it yet.
+    /// Recorded; the agent has not applied it yet, or it waits ([`super::Rule::waiting`]).
     pub const PROVISIONING: &str = "provisioning";
     /// The agent applied it.
     pub const ACTIVE: &str = "active";
@@ -538,6 +538,9 @@ pub struct Rule {
     /// One port or a range `first:last`.
     pub port: String,
     pub status: String,
+    /// The rule is an allow for a node where an active `ufw` decides ([`wait`]). No Operation carries it out and no snapshot holds
+    /// it, until somebody creates it again on a node that takes it.
+    pub waiting: bool,
     pub error_code: Option<String>,
     pub drift: String,
     /// When the drift was last read from the node.
@@ -550,12 +553,13 @@ pub struct Rule {
     pub held: Option<bool>,
 }
 
-/// `SELECT <every column> FROM firewall_rules <tail>`.
+/// `SELECT <every column> FROM firewall_rules <tail>`. A Hub rolled back to a release that does not know `waiting` can have applied such
+/// a rule since, so only a `provisioning` one waits.
 macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, (SELECT name FROM nodes WHERE id = node), label, action, source, protocol, port, status, error_code, drift, drift_at, created_at, \
-             updated_at, held FROM firewall_rules ",
+             updated_at, held, waiting AND status = 'provisioning' FROM firewall_rules ",
             $tail
         )
     };
@@ -577,6 +581,7 @@ fn row(r: &Row) -> Result<Rule> {
         created_at: time(r, 11)?,
         updated_at: time(r, 12)?,
         held: r.try_get::<Option<i64>>(13)?.map(|held| held != 0),
+        waiting: r.try_get::<i64>(14)? != 0,
     })
 }
 
@@ -650,7 +655,7 @@ pub async fn insert(r: &NewRule<'_>, now: DateTime<Utc>) -> Result<i64> {
 
 /// A repeat of a rule's identity and action: `provisioning` again, with the new label when one is given.
 pub async fn reprovision(id: i64, label: Option<&str>, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE firewall_rules SET status = ?4, error_code = NULL, label = coalesce(?2, label), updated_at = ?3
+    sql("UPDATE firewall_rules SET status = ?4, waiting = 0, error_code = NULL, label = coalesce(?2, label), updated_at = ?3
          WHERE id = ?1")?
     .bind(id)
     .bind(label)
@@ -661,14 +666,27 @@ pub async fn reprovision(id: i64, label: Option<&str>, now: DateTime<Utc>) -> Re
     Ok(())
 }
 
-/// Sets the status; `error_code` is kept only for `failed`.
+/// Has rule `id`, which its node does not hold, wait ([`Rule::waiting`]). Whatever was read of the node says nothing about it.
+pub async fn wait(id: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE firewall_rules SET status = ?2, waiting = 1, error_code = NULL, drift = ?3, drift_at = NULL, updated_at = ?4
+         WHERE id = ?1")?
+    .bind(id)
+    .bind(status::PROVISIONING)
+    .bind(drift::UNVERIFIABLE)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Sets the status, and the rule waits no more; `error_code` is kept only for `failed`.
 pub async fn set_status(
     id: i64,
     status: &str,
     error_code: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE firewall_rules SET status = ?2, error_code = ?3, updated_at = ?4 WHERE id = ?1")?
+    sql("UPDATE firewall_rules SET status = ?2, waiting = 0, error_code = ?3, updated_at = ?4 WHERE id = ?1")?
         .bind(id)
         .bind(status)
         .bind(error_code)
@@ -881,18 +899,33 @@ async fn running(node: &str) -> Result<Vec<(String, Option<i64>)>> {
     .collect()
 }
 
+/// Whether the record of the rule of `change` is a later request's: another change of it runs, or it waits and the node does not
+/// turn out to hold it (`holds`).
+async fn superseded(node: &str, change: &Change, holds: bool) -> Result<bool> {
+    let superseded = sql(
+        "SELECT EXISTS (SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
+             AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove')
+             AND json_extract(params, '$.rule_id') = ?2 AND id <> ?3)
+         OR EXISTS (SELECT 1 FROM firewall_rules WHERE id = ?2 AND waiting AND status = 'provisioning' AND NOT ?4)",
+    )?
+    .bind(node)
+    .bind(change.rule)
+    .bind(change.operation.to_string())
+    .bind(i64::from(holds))
+    .scalar::<i64>()
+    .await?;
+    Ok(superseded == Some(1))
+}
+
 /// Ends the saved change of `node`: the rule takes its status and its place in the node's snapshot, and the change's
 /// Operation keeps how it ended ([`ended`]). When a later change of the same rule runs already, the record and its status
-/// are that one's: only the place counts.
+/// are that one's: only the place counts. A rule that waits since is a later request's too, unless the node turns out to hold it.
 pub async fn settle(node: &str, change: &Change, ended: &Ended) -> Result<()> {
     let step = serde_json::to_value(ended)
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall outcome: {e}")))?;
     super::transaction(async |_| {
-        let own = change.operation.to_string();
-        let later = running(node)
-            .await?
-            .iter()
-            .any(|(operation, rule)| *rule == Some(change.rule) && *operation != own);
+        let holds = matches!(ended, Ended::Applied(_)) && !change.removes;
+        let later = superseded(node, change, holds).await?;
         match ended {
             Ended::Applied(_) if later => set_held(change.rule, !change.removes).await?,
             Ended::Protected | Ended::Refused(_) if later => {}

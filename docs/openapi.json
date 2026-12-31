@@ -17860,7 +17860,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Records an allow or deny for one port or range on a Linux node and starts `firewall.allow` or `firewall.deny` to apply it.",
+        "description": "Records an allow or deny for one port or range on a Linux node and starts `firewall.allow` or `firewall.deny` to apply it. On a shared host where an active `ufw` decides, an allow waits instead: the Hub keeps it, the node gets no order and nothing opens. Create it again once the node reports `enforce` to apply it. Use a waiting allow for access from outside Orbit, never in place of a missing attachment.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -17920,7 +17920,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the `firewall.allow` or `firewall.deny` Operation; `input.rule_id` is the rule. An allow that only repeats Orbit's own access returns an Operation that already `succeeded`.",
+            "description": "Accepted. Returns the `firewall.allow` or `firewall.deny` Operation; `input.rule_id` is the rule. An allow that only repeats Orbit's own access returns an Operation that already `succeeded`. So does one that waits, with `result.outcome` `waiting`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17965,7 +17965,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Starts `firewall.remove` for one rule of the node. The record goes when the node no longer has the rule.",
+        "description": "Starts `firewall.remove` for one rule of the node. The record goes when the node no longer has the rule. A waiting rule goes at once, also while the node is away.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -17986,7 +17986,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `firewall.remove` Operation.",
+            "description": "Accepted. Returns the running `firewall.remove` Operation, or for a waiting rule one that already `succeeded`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18208,7 +18208,7 @@
         "tags": [
           "Firewall rules"
         ],
-        "description": "Lists the recorded rules by node, with their stored drift. `managed` and `live` need `node`.",
+        "description": "Lists the recorded rules by node, with their stored drift. `waiting` marks an allow that the Hub keeps for a shared host and that opens nothing. `managed` and `live` need `node`.",
         "parameters": [
           {
             "name": "node",
@@ -41132,6 +41132,10 @@
               "failed",
               "removing"
             ]
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "True for a `provisioning` allow that the Hub keeps for a shared host where an active `ufw` decides. No change runs, and the rule opens nothing. False for a `provisioning` rule whose change runs."
           },
           "error_code": {
             "type": [

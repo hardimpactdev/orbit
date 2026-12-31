@@ -26,6 +26,7 @@ sequenceDiagram
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
   %%> - a repeat of an active or failed rule reuses its record and checks the node in a new Operation; a new label replaces the old one
+  %%> - an allow on a node where an active `ufw` decides, by the mode the node last reported: it waits. A node that has not said its mode gets no waiting rule, and a rule the node holds, or may hold, is checked with it as usual
   alt refused
     %% path: refused
     %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the WireGuard peer.
@@ -42,6 +43,18 @@ sequenceDiagram
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Result:
     %%> - no rule and no Operation is recorded, and the node is not contacted
+  else an allow while ufw decides on the node
+    %% path: waiting
+    %% outcome: waiting-allow | GW | succeeded | waiting | An active ufw decides on the shared host. The Hub keeps the allow, and it opens nothing.
+    Note over GW: Commit the waiting rule and its finished Operation together<br/>provisioning · waiting: true
+    %%> What it does:
+    %%> - keeps an access that somebody outside Orbit needs, such as a LAN client of the shared host, for the time when `ufw` is retired. It stands for no attachment, role or grant, and makes none
+    %%> - an allow that failed before, for example with `firewall_rule.allow_unavailable`, waits from then on
+    %%> Result:
+    %%> - the Operation succeeds with `outcome: waiting`. The node gets no order, and neither its table nor a provider firewall changes
+    %%> - the rule is in no snapshot, so rule changes, converges and Hub restarts pass it by
+    %%> - it never applies by itself, also not once the node reports `enforce`. Creating it again then applies it like any other rule
+    GW-->>C: 202 Accepted<br/>Operation succeeded
   else admitted
     %% path: rule
     Note over GW: Commit the rule and Operation together<br/>provisioning · firewall.allow or firewall.deny
@@ -81,7 +94,7 @@ sequenceDiagram
         %%> - refuses a `strict` snapshot whose `admin` set is empty (`firewall.admin_set_empty`), that names a source set it does not carry (`firewall.source_set_unknown`), or whose zone no interface of the node is in (`firewall.zone_unresolved`), before the kernel changes
         %%> - a repeat of the applied snapshot succeeds with `changed: false` and does not touch the table; the agent repairs a table that drifted by itself
         %%> - checks only the added rule against its own policy, so a rule the node held before never blocks another
-        %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
+        %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`). The Hub sends one only when it did not know that mode
         %%> - refuses a `deny` overlapping any protected WireGuard port (`firewall.protected_port`)
         %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard on `vpn`, or another public role port, with no overlapping deny or stored rule of the same ID or identity) adds no rule when the snapshot it came with is valid and leaves that port open too: the node keeps its snapshot and sets `protected: true` on success
         %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere

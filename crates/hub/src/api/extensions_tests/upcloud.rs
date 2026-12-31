@@ -261,6 +261,131 @@ async fn adoption_staging_drift_recovery_and_opt_out(app: Application) {
     }
 }
 
+/// Every row of every table, except those that say what was asked of the Hub.
+async fn managed_records() -> std::collections::BTreeMap<String, Vec<String>> {
+    const ASKED: [&str; 7] = [
+        "activities",
+        "counter_labels",
+        "counters",
+        "firewall_rules",
+        "operations",
+        "upcloud_firewalls",
+        "upcloud_previews",
+    ];
+    let tables = db::sql("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+    let mut records = std::collections::BTreeMap::new();
+    for table in tables {
+        let table: String = table.try_get(0).unwrap();
+        if ASKED.contains(&table.as_str()) || table.starts_with("sqlite_") {
+            continue;
+        }
+        let columns = db::sql("SELECT group_concat('quote(\"' || name || '\")', ' || ''|'' || ') FROM pragma_table_info(?1)")
+            .unwrap()
+            .bind(&table)
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        let read = format!("SELECT {columns} FROM \"{table}\" ORDER BY 1");
+        let rows = laravel::db::default_connection()
+            .unwrap()
+            .query(laravel::db::AssertSqlSafe(read))
+            .select()
+            .await
+            .unwrap();
+        let rows = rows.iter().map(|row| row.try_get(0).unwrap()).collect();
+        records.insert(table, rows);
+    }
+    records
+}
+
+/// Clients of a media server on the shared host that is not Orbit's: one on the LAN, one network that the provider would let in once a
+/// rule for it is active, and everybody.
+#[laravel::test(app = fixture)]
+async fn waiting_allows_change_no_provider_rule_and_no_managed_record(app: Application) {
+    let s = state(&app).await;
+    seed(&s).await;
+    orbit_hub_core::firewall::fake::announce(&s, "edge");
+    let remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let staged = async {
+        seed_vpn(&s).await;
+        operator(&s, "deny", "tcp", "9001", "any").await;
+        let settings = json!({"manage_firewalls":true});
+        call(&s, Method::PUT, ROOT, Some(settings)).await;
+        let selected = select(&s, &preview(&s).await, true).await;
+        assert_eq!(selected["data"]["selected"], true, "{selected}");
+        tick().await;
+        let desired = preview(&s).await["desired"].clone();
+        let (rules, writes) = {
+            let remote = remote.lock().unwrap();
+            (remote.rules.clone(), remote.writes.len())
+        };
+        assert!(!rules.is_empty());
+        let list = "/api/v1/firewall-rules?node=edge&managed=true";
+        let managed = call(&s, Method::GET, list, None).await.1["data"][0]["managed"].clone();
+        let records = managed_records().await;
+
+        let mut waiting = Vec::new();
+        for source in ["10.20.0.15", "198.51.100.0/24", "any"] {
+            let body = json!({"node":"edge","action":"allow","port":"8096","protocol":"tcp","source":source,"label":"media server"});
+            let (created, error) = tool(&s, "firewall-rule-create", body).await;
+            assert!(!error, "{created}");
+            let operation = &created["operation"];
+            assert_eq!(operation["result"]["outcome"], "waiting", "{created}");
+            waiting.push(operation["input"]["rule_id"].clone());
+        }
+        tick().await;
+
+        let (listed, error) = tool(
+            &s,
+            "firewall-rule-list",
+            json!({"node":"edge","managed":true}),
+        )
+        .await;
+        assert!(!error, "{listed}");
+        let marked: Vec<Value> = listed["data"][0]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["waiting"] == true)
+            .map(|rule| rule["id"].clone())
+            .collect();
+        assert_eq!(marked.len(), 3, "{listed}");
+        assert!(waiting.iter().all(|id| marked.contains(id)));
+        assert_eq!(listed["data"][0]["managed"], managed);
+        assert_eq!(managed_records().await, records);
+
+        let show = call(&s, Method::GET, NODE, None).await.1;
+        let selection = &show["data"]["selection"];
+        assert_eq!(selection["status"], "configuration_matches", "{show}");
+        assert_eq!(selection["pending_allow_ids"], json!([]), "{show}");
+        assert_eq!(preview(&s).await["desired"], desired);
+        {
+            let remote = remote.lock().unwrap();
+            assert_eq!(remote.rules, rules);
+            assert_eq!(remote.writes.len(), writes);
+        }
+
+        // A rule whose change runs is not settled, so the profile is not checked past it.
+        let running = waiting[0].as_i64().unwrap();
+        db::firewall::reprovision(running, None, Utc::now())
+            .await
+            .unwrap();
+        let (_, refused) = call(&s, Method::POST, PREVIEW, Some(profile())).await;
+        assert_eq!(code(&refused), "upcloud.host", "{refused}");
+    };
+    tokio::select! {
+        result=axum::serve(listener,simulator(remote.clone())).into_future()=>panic!("simulator stopped: {result:?}"),
+        ()=with_test_server(addr, staged)=>{}
+    }
+}
+
 async fn report_peer(s: &TestState) {
     let input = orbit_hub_nodes::vpn::bootstrap_peer_input("edge")
         .await
