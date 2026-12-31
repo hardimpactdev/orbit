@@ -637,6 +637,27 @@ fn unowned_rules_keep_their_text_order_and_duplicates_whatever_their_numbers() {
     assert!(rules[0].ends_with(&long));
 }
 
+/// As `ufw` 0.36.2 printed them.
+#[test]
+fn rows_of_every_kind_that_ufw_prints_are_rules() {
+    let rows = [
+        "22/tcp                     ALLOW IN    Anywhere                   # ops",
+        "25/tcp                     DENY OUT    Anywhere                   (log, out)",
+        "192.0.2.7                  ALLOW OUT   53 on lo                   (out)",
+        "Anywhere on eth0           ALLOW FWD   Anywhere on eth1",
+        "Anywhere                   ALLOW IN    192.0.2.9/udp",
+        "25/tcp (v6)                DENY OUT    Anywhere (v6)              (log, out)",
+        "OpenSSH                    LIMIT IN    Anywhere                   (log-all)",
+    ];
+    let one = commented(&["x"]);
+    let heading = one.split("[ 1]").next().unwrap();
+    let numbered = rows.iter().enumerate();
+    let numbered = numbered.map(|(at, row)| format!("[ {}] {row}\n", at + 1));
+    let text = format!("{heading}{}\n", numbered.collect::<String>());
+    let read = unowned_rules(&text, "orbit", "orbitinst0");
+    assert_eq!(read.unwrap().unwrap(), rows);
+}
+
 #[test]
 fn only_the_exact_tags_of_this_installation_are_its_own() {
     let own = [
@@ -712,8 +733,9 @@ fn only_the_exact_tags_of_this_installation_are_its_own() {
 fn rules_that_ufw_did_not_print_whole_are_an_error_that_repeats_none() {
     let whole = commented(&["ops", "synthetic-word-1", "last"]);
     let read = |text: &str| unowned_rules(text, "orbit", "orbitinst0");
-    assert!(read(&whole).is_ok());
+    assert_eq!(read(&whole).unwrap().unwrap().len(), 3);
     assert_eq!(read("Status: inactive\n"), Ok(None));
+    assert_eq!(read("Status: active\n"), Ok(Some(Vec::new())));
     let heading = whole.split("[ 1]").next().unwrap();
     let rule = "22/tcp                     ALLOW IN    Anywhere";
     for wrong in [
@@ -721,9 +743,26 @@ fn rules_that_ufw_did_not_print_whole_are_an_error_that_repeats_none() {
         "Status: active".into(),
         "Status: later\n".into(),
         "Firewall not loaded\n".into(),
-        // Cut within the last rule, and after the heading.
+        // Cut within the last rule, after each whole one, and after the heading.
         whole.trim_end().into(),
+        whole.split("[ 2]").next().unwrap().into(),
+        whole.split("[ 3]").next().unwrap().into(),
+        whole.strip_suffix('\n').unwrap().into(),
         heading.into(),
+        // Without rules `ufw` prints one line, and not the empty one after it.
+        "Status: active\n\n".into(),
+        "Status: active\n\n\n".into(),
+        format!("{whole}\n"),
+        // A row without where to, without where from, or without both, with and without what `ufw` adds behind it.
+        whole.replace("22/tcp", "      "),
+        whole.replace("Anywhere", "        "),
+        whole.replace(
+            "Anywhere                  ",
+            "                           (log, out)",
+        ),
+        format!("{heading}[ 1] ALLOW IN\n\n"),
+        format!("{heading}[ 1] ALLOW IN # synthetic\n\n"),
+        format!("{heading}[ 1] 22/tcp ALLOW IN\n\n"),
         // The heading is another one, or not there.
         format!("Status: active\n\n[ 1] {rule}\n"),
         whole.replace("Action", "Aktion"),
@@ -862,6 +901,15 @@ fn fake_ufw_rules_are_read_whole_or_refused() {
     for (output, code) in [
         (&b"Status: inactive\n"[..], "firewall.ufw_inactive"),
         (b"Status: active\n\n     To", "firewall.ufw_unreadable"),
+        // Cut after a whole row.
+        (
+            commented(&["ops", "more"])
+                .split("[ 2]")
+                .next()
+                .unwrap()
+                .as_bytes(),
+            "firewall.ufw_unreadable",
+        ),
         (
             &[
                 b"Status: active\n\n[ 1] 22/tcp ALLOW IN Anywhere # ",

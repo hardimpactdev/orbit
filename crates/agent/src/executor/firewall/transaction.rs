@@ -280,6 +280,14 @@ impl<N: Copy> HostFirewall<'_, N> {
             && candidates.put_back(&node, &confirmed.facts) != *reverted)
     }
 
+    /// Whether the node still says something that was put back, so that its facts are not those of the `held` policy.
+    pub(super) fn has_put_back(&self, candidates: &Candidates, held: &Stored) -> bool {
+        held.rendered.as_ref().is_some_and(|rendered| {
+            let node = self.facts(rendered.facts.mode());
+            candidates.put_back(&node, &rendered.facts) != rendered.facts
+        })
+    }
+
     /// This change's turn: no other one runs, in this process or another, until the answer is dropped.
     pub(super) fn turn(&self, wait: Duration) -> Result<orbit_host::FileLock, String> {
         let folder = Path::new(&self.roles.state).join("firewall");

@@ -1,7 +1,7 @@
 //! The node of these tests has a `ufw`, a systemd and a kernel that can each fail, and an agent that can be killed after
 //! anything it does to one of them or to its files. At each of these moments something protects the node.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -40,12 +40,18 @@ impl Ufw for Untouched {
 thread_local! {
     /// The node whose agent runs on this thread and is watched.
     static WATCHED: Cell<Option<&'static Node>> = const { Cell::new(None) };
+    /// What a test on the real `ufw` does at each step of the agent on this thread.
+    static AT_EACH_STEP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 /// The agent did something that outlives it, or is about to.
 pub(in crate::executor::firewall) fn step() {
     if let Some(node) = WATCHED.get() {
         node.step();
+    }
+    if let Some(mut look) = AT_EACH_STEP.take() {
+        look();
+        AT_EACH_STEP.set(Some(look));
     }
 }
 
@@ -75,6 +81,8 @@ struct Node {
     active: Shared<bool>,
     will_not_stop: Shared<bool>,
     will_not_start: Shared<bool>,
+    /// Nobody can read it any more. It still does what it is told.
+    is_unreadable: Shared<bool>,
     /// What happened to `ufw`, with whether the enforced table was loaded then.
     calls: Shared<Vec<(&'static str, bool)>>,
     /// How many more steps the agent lives.
@@ -84,6 +92,9 @@ struct Node {
 impl Ufw for Node {
     fn unowned(&self, prefix: &str, bridge: &str) -> Result<Unowned, Failure> {
         assert_eq!((prefix, bridge), ("orbit", "orbitinst0"));
+        if self.is_unreadable.get() {
+            return Err(Failure::from("firewall.ufw_unreadable"));
+        }
         if !self.active.get() {
             return Err(Failure::from("firewall.ufw_inactive"));
         }
@@ -93,10 +104,14 @@ impl Ufw for Node {
     }
     fn is_active(&self) -> io::Result<bool> {
         self.call("status");
+        if self.is_unreadable.get() {
+            return Err(io::Error::other("unrecognized ufw status"));
+        }
         Ok(self.active.get())
     }
     fn disable(&self) -> io::Result<()> {
         self.call("disable");
+        self.assert_stop_is_marked();
         step();
         self.enabled.set(false);
         step();
@@ -109,6 +124,7 @@ impl Ufw for Node {
     }
     fn restore(&self) -> io::Result<()> {
         self.call("restore");
+        self.assert_stop_is_marked();
         step();
         self.enabled.set(false);
         self.active.set(false);
@@ -156,6 +172,7 @@ impl Node {
             active: Shared::default(),
             will_not_stop: Shared::default(),
             will_not_start: Shared::default(),
+            is_unreadable: Shared::default(),
             calls: Shared::default(),
             left: Shared::default(),
         }));
@@ -198,6 +215,12 @@ impl Node {
     fn call(&self, name: &'static str) {
         let enforces = self.enforces();
         self.calls.borrow_mut().push((name, enforces));
+    }
+
+    /// Whatever stops `ufw`, the next start has to know that it can find it half gone.
+    fn assert_stop_is_marked(&self) {
+        let held: Value = serde_json::from_str(&self.on_disk()).unwrap();
+        assert_eq!(held["attempt"]["stops_ufw"], true, "{held}");
     }
 
     fn called(&self, name: &str) -> usize {
@@ -606,6 +629,174 @@ fn failed_ufw_enable_keeps_the_enforce_table_and_reports_it() {
         host.retire(&order).unwrap_err().code(),
         "firewall.unconfirmed"
     );
+}
+
+/// `ufw` stops answering while the Hub confirms, before anybody told it to stop. That is no word that it is off.
+#[test]
+fn a_ufw_that_cannot_be_read_is_never_switched_off() {
+    for reboots in [false, true] {
+        let node = Node::shared();
+        *node.hub.meanwhile.lock().unwrap() = Some(Box::new(|_| node.is_unreadable.set(true)));
+        let order = node.order(2);
+        let error = node
+            .run(None, || node.host().retire(&order))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), "firewall.ufw_restore_failed");
+        let assert_blocked = || {
+            assert_eq!((node.called("disable"), node.called("restore")), (0, 0));
+            assert!(node.enabled.get() && node.active.get() && node.enforces());
+            let table = node.kernel.ruleset();
+            let mut rules = table.rules.iter();
+            assert!(rules.any(|rule| rule.comment.starts_with("floor:ssh")));
+            assert_eq!(node.host().boot_unit(), BootUnitState::Enabled.into());
+            let open = node.assert_pending().failure.unwrap();
+            assert_eq!(open.code, "firewall.ufw_restore_failed");
+            assert!(open.reason.contains("firewall.ufw_unreadable"), "{open:?}");
+        };
+        assert_blocked();
+        if reboots {
+            node.reboot();
+        }
+        node.run(None, || node.start()).unwrap();
+        assert_blocked();
+        for _ in 0..2 {
+            let next = only(snapshot(3, Vec::new(), Vec::new()));
+            let refused = node.run(None, || node.host().apply_snapshot(&next));
+            let refused = refused.unwrap().unwrap_err();
+            assert_eq!(refused.code(), "firewall.ufw_restore_failed");
+            assert_blocked();
+        }
+        // Once it answers again, it is found active, and nothing has to start it.
+        node.is_unreadable.set(false);
+        node.run(None, || node.host().repair(|| node.probe().ok()))
+            .unwrap()
+            .unwrap();
+        node.assert_undone("firewall.ufw_unreadable");
+        assert_eq!((node.called("disable"), node.called("restore")), (0, 0));
+    }
+}
+
+/// Somebody switched `ufw` off before the agent did, and every start of the agent is cut off while it brings it back.
+#[test]
+fn a_ufw_that_somebody_switched_off_comes_back_over_every_cut() {
+    let node = Node::shared();
+    let order = node.order(2);
+    *node.hub.meanwhile.lock().unwrap() = Some(Box::new(|_| {
+        node.active.set(false);
+        std::panic::resume_unwind(Box::new("the agent is killed"));
+    }));
+    assert_eq!(node.run(None, || node.host().retire(&order).is_ok()), None);
+    // A try that fails leaves on record that `ufw` can be half started by now.
+    node.will_not_start.set(true);
+    node.run(None, || node.start()).unwrap();
+    node.assert_stop_is_marked();
+    node.will_not_start.set(false);
+    for lives in 1.. {
+        if node.run(Some(lives), || node.start()).is_some() {
+            break;
+        }
+    }
+    assert!(node.called("restore") > 1);
+    node.assert_undone("firewall.ufw_retire_interrupted");
+}
+
+/// A role whose installation failed left its mark behind. Its ports are nobody's to open but the role's own order's or an
+/// operator's converge.
+#[test]
+fn a_retirement_opens_no_port_of_a_role_whose_installation_failed() {
+    let opened = |node: &Node| {
+        let table = node.kernel.table.borrow();
+        let rules = table.iter().flat_map(|table| &table.rules);
+        rules
+            .filter(|rule| rule.comment.starts_with("floor:role-http"))
+            .count()
+    };
+    for (is_cut_off, by_role) in [(false, true), (false, false), (true, true), (true, false)] {
+        let node = Node::shared();
+        let host = node.host();
+        host.begin_order().unwrap();
+        fs::write(Path::new(&node.roles.role_marks()).join("ingress"), "").unwrap();
+        if !is_cut_off {
+            host.end_order(true).unwrap();
+        }
+        let refused = |revision, code: &str| {
+            let order = node.order(revision);
+            let error = node.run(None, || node.host().retire(&order)).unwrap();
+            assert_eq!(error.unwrap_err().code(), code);
+            assert_eq!((opened(node), node.called("disable")), (0, 0));
+            assert!(node.active.get() && !node.enforces());
+        };
+        if is_cut_off {
+            refused(2, "firewall.busy");
+        }
+        for revision in [3, 4] {
+            host.repair(|| node.probe().ok()).unwrap();
+            refused(revision, "firewall.unconfirmed");
+            node.reboot();
+            node.start();
+        }
+        // The role's own order or an operator's converge settles it, and only then its ports open.
+        if by_role {
+            host.begin_order().unwrap();
+            host.configure(&Sent::Nothing, None, Part::Role("ingress"))
+                .unwrap();
+            host.end_order(false).unwrap();
+        } else {
+            host.configure(&Sent::Nothing, None, Part::All).unwrap();
+        }
+        let order = node.order(5);
+        node.run(None, || node.host().retire(&order))
+            .unwrap()
+            .unwrap();
+        node.assert_retired(&order);
+        assert!(opened(node) >= 2);
+    }
+}
+
+/// `ufw` prints less than it holds, or a row that is none, once somebody accepted its rules or before.
+#[test]
+fn a_fake_ufw_that_prints_a_part_of_its_rules_is_never_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let ufw = listing(&dir, &["synthetic-word-7"]);
+    let numbered = dir.path().join("numbered");
+    let whole = fs::read_to_string(&numbered).unwrap();
+    let row = whole.lines().find(|line| line.starts_with('[')).unwrap();
+    let more = format!("{row}\n{}\n", row.replace("[ 1]", "[ 2]"));
+    let longer = whole.replace(&format!("{row}\n"), &more);
+    // The first row alone, without what comes after it.
+    let cut = longer.split("[ 2]").next().unwrap().to_owned();
+    assert!(whole.starts_with(&cut));
+    let without = |what: &str| whole.replace(what, &" ".repeat(what.len()));
+    for wrong in [
+        cut,
+        without("443/tcp"),
+        without("Anywhere  "),
+        without("ALLOW IN"),
+    ] {
+        let node = Node::shared();
+        let host = HostFirewall {
+            ufw: &ufw,
+            ..node.host()
+        };
+        fs::write(&numbered, &whole).unwrap();
+        let accepted = host.preflight().unwrap();
+        assert_eq!(accepted.rules.len(), 1);
+        fs::write(&numbered, &wrong).unwrap();
+        let error = host.preflight().unwrap_err();
+        assert!(error.starts_with("firewall.ufw_unreadable: "), "{error}");
+        let order = Retire {
+            ufw_rules_sha256: accepted.ufw_rules_sha256,
+            ..node.order(2)
+        };
+        let refused = host.retire(&order).unwrap_err();
+        assert_eq!(refused.code(), "firewall.ufw_unreadable");
+        for text in [&error, refused.message(), &node.on_disk()] {
+            assert!(!text.contains("synthetic-word-7"), "{text}");
+        }
+        assert_eq!(node.hub.count.load(Ordering::SeqCst), 0);
+        assert!(!node.enforces() && node.systemd.on_disk().is_none());
+    }
 }
 
 /// Each of these fails after the attempt is marked.
@@ -1048,10 +1239,12 @@ fn listing(dir: &tempfile::TempDir, comments: &[&str]) -> Program {
             "Anywhere"
         );
     }
-    if comments.is_empty() {
-        text = "Status: active\n".into();
-    }
-    fs::write(path("numbered"), text + "\n").unwrap();
+    text = if comments.is_empty() {
+        "Status: active\n".into()
+    } else {
+        text + "\n"
+    };
+    fs::write(path("numbered"), text).unwrap();
     for name in ["conf", "default"] {
         fs::write(path(name), "").unwrap();
     }
@@ -1070,6 +1263,83 @@ fn listing(dir: &tempfile::TempDir, comments: &[&str]) -> Program {
     Program {
         ufw: path("ufw").display().to_string(),
         settings: ["conf", "default"].map(path),
+    }
+}
+
+/// The command itself: after the first confirmation it answers no status, or prints a part of its rules, and does all else.
+#[test]
+fn a_fake_ufw_that_stops_answering_after_the_first_confirmation_gets_no_disable() {
+    for is_cut in [false, true] {
+        let node = Node::shared();
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = listing(&dir, &["ops", "synthetic-word-8"]);
+        let folder = dir.path().to_owned();
+        let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$*" >> calls
+case "$*" in
+"status numbered") [ ! -e silent ] || exit 1; cat numbered ;;
+status) [ ! -e silent ] || exit 1; echo "Status: $(cat is)" ;;
+disable) echo inactive > is ;;
+"--force enable") echo active > is ;;
+*) exit 2 ;;
+esac
+"#;
+        fs::write(folder.join("script"), script).unwrap();
+        let install = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([folder.join("script"), folder.join("ufw")])
+            .status();
+        assert!(install.unwrap().success());
+        fs::write(folder.join("is"), "active\n").unwrap();
+        let whole = fs::read_to_string(folder.join("numbered")).unwrap();
+        let host = HostFirewall {
+            ufw: &ufw,
+            ..node.host()
+        };
+        let order = Retire {
+            ufw_rules_sha256: host.preflight().unwrap().ufw_rules_sha256,
+            ..node.order(2)
+        };
+        let (cut, at) = (
+            whole.split("[ 2]").next().unwrap().to_owned(),
+            folder.clone(),
+        );
+        *node.hub.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+            if is_cut {
+                fs::write(at.join("numbered"), &cut).unwrap();
+            } else {
+                fs::write(at.join("silent"), "").unwrap();
+            }
+        }));
+        let error = host.retire(&order).unwrap_err();
+        let assert_untouched = || {
+            let calls = fs::read_to_string(folder.join("calls")).unwrap();
+            assert!(
+                calls.lines().all(|call| call.starts_with("status")),
+                "{calls}"
+            );
+            assert_eq!(fs::read_to_string(folder.join("is")).unwrap(), "active\n");
+            assert!(!node.on_disk().contains("synthetic-word-8"));
+        };
+        assert_untouched();
+        if is_cut {
+            // Its status still says that it is active, so the attempt is over.
+            assert_eq!(error.code(), "firewall.ufw_unreadable");
+        } else {
+            assert_eq!(error.code(), "firewall.ufw_restore_failed");
+            host.restore(|| panic!("the mode is known")).unwrap();
+            assert!(node.enforces() && host.list().unwrap().pending);
+            assert_eq!(host.boot_unit(), BootUnitState::Enabled.into());
+            assert_untouched();
+            fs::remove_file(folder.join("silent")).unwrap();
+            host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+        }
+        let told = host.list().unwrap().retirement.unwrap();
+        assert_eq!(told.phase, Phase::Reverted);
+        assert_eq!(told.failure.unwrap().code, "firewall.ufw_unreadable");
+        assert!(!node.enforces() && node.systemd.on_disk().is_none());
+        assert_untouched();
     }
 }
 
@@ -1257,52 +1527,377 @@ fn sh(script: &str) -> String {
     String::from_utf8(ended.stdout).unwrap()
 }
 
-/// The real `ufw`, `iptables` and kernel, with chains as Docker makes them and a machine outside that tries a port nobody
-/// opened. An attempt fails at each answer of the Hub, is cut off with `ufw` off, and with `ufw`'s chains half gone.
-#[test]
-#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
-fn the_real_ufw_is_retired_and_comes_back_with_everything_it_had() {
-    use std::net::{TcpListener, TcpStream};
-    sh("ip netns add outside
-        ip link add eth9 type veth peer name eth0 netns outside
-        ip addr add 192.0.2.1/24 dev eth9; ip link set eth9 up
-        ip -n outside addr add 192.0.2.7/24 dev eth0; ip -n outside link set eth0 up
-        iptables -N DOCKER; iptables -N DOCKER-USER; iptables -A DOCKER -d 172.17.0.2/32 -p tcp --dport 80 -j ACCEPT
-        iptables -A FORWARD -j DOCKER-USER; iptables -A FORWARD -j DOCKER
-        iptables -t nat -N DOCKER; iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
-        iptables -t nat -A DOCKER -p tcp --dport 15432 -j DNAT --to-destination 172.17.0.2:80
-        ufw allow 22/tcp comment 'ops password=synthetic-secret-6'
-        ufw allow 8443/tcp comment 'orbit-proxy'; ufw allow 9443/tcp comment 'orbit:rule-9'");
-    ufw_shim::ensure_bridge("orbitinst0", "orbit").unwrap();
-    let _listeners = [22, 9999].map(|port| TcpListener::bind(("0.0.0.0", port)).unwrap());
-    // Without counters, which move.
-    let everything = || {
+/// A node with the real `ufw`, `iptables` and kernel, with chains as Docker makes them, and a machine outside that tries SSH
+/// and a port nobody opened.
+struct Outside {
+    _listeners: [std::net::TcpListener; 2],
+    /// All that `ufw` and Docker had in the beginning.
+    before: String,
+    docker: String,
+}
+
+impl Outside {
+    fn new() -> Self {
+        sh("ip netns add outside
+            ip link add eth9 type veth peer name eth0 netns outside
+            ip addr add 192.0.2.1/24 dev eth9; ip link set eth9 up
+            ip -n outside addr add 192.0.2.7/24 dev eth0; ip -n outside link set eth0 up
+            iptables -N DOCKER; iptables -N DOCKER-USER; iptables -A DOCKER -d 172.17.0.2/32 -p tcp --dport 80 -j ACCEPT
+            iptables -A FORWARD -j DOCKER-USER; iptables -A FORWARD -j DOCKER
+            iptables -t nat -N DOCKER; iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+            iptables -t nat -A DOCKER -p tcp --dport 15432 -j DNAT --to-destination 172.17.0.2:80
+            ufw allow 22/tcp comment 'ops password=synthetic-secret-6'
+            ufw allow 8443/tcp comment 'orbit-proxy'; ufw allow 9443/tcp comment 'orbit:rule-9'");
+        ufw_shim::ensure_bridge("orbitinst0", "orbit").unwrap();
+        let bind = |port| std::net::TcpListener::bind(("0.0.0.0", port)).unwrap();
+        let outside = Self {
+            _listeners: [22, 9999].map(bind),
+            before: Self::everything(),
+            docker: Self::docker(),
+        };
+        outside.protects("ufw alone");
+        outside
+    }
+
+    /// Without counters, which move.
+    fn everything() -> String {
         sh(
             "iptables-save | sed 's/ *\\[[0-9:]*\\]//; /^#/d'; ufw show added; grep ^ENABLED= /etc/ufw/ufw.conf",
         )
-    };
-    let docker = || sh("iptables-save | grep DOCKER | sed 's/ *\\[[0-9:]*\\]//'");
-    let reaches = |port: u16| {
+    }
+
+    fn docker() -> String {
+        sh("iptables-save | grep DOCKER | sed 's/ *\\[[0-9:]*\\]//'")
+    }
+
+    fn reaches(port: u16) -> bool {
         std::thread::spawn(move || {
             let outside = fs::File::open("/run/netns/outside").unwrap();
             let handle = std::os::fd::AsRawFd::as_raw_fd(&outside);
             // SAFETY: the descriptor is open, and only this thread, which ends here, changes its namespace.
             assert_eq!(unsafe { libc::setns(handle, libc::CLONE_NEWNET) }, 0);
             let to = ([192, 0, 2, 1], port).into();
-            TcpStream::connect_timeout(&to, std::time::Duration::from_millis(250)).is_ok()
+            let limit = std::time::Duration::from_millis(250);
+            std::net::TcpStream::connect_timeout(&to, limit).is_ok()
         })
         .join()
         .unwrap()
-    };
-    let (before, chains) = (everything(), docker());
+    }
+
+    fn protects(&self, when: &str) {
+        assert!(Self::reaches(22), "{when}: SSH is shut");
+        assert!(
+            !Self::reaches(9999),
+            "{when}: a port that nobody opened is open"
+        );
+        assert_eq!(Self::docker(), self.docker, "{when}");
+    }
+
+    /// The kernel forgets Orbit's table and `ufw`'s rules, `ufw` starts if it is enabled, and then the boot unit runs if
+    /// systemd has it.
+    fn reboot(&self, host: &HostFirewall<'_, NodeNetfilter>) {
+        sh(
+            "nft delete table inet orbit_firewall 2>/dev/null || true; ip link set eth9 down
+            /usr/lib/ufw/ufw-init force-stop; /usr/lib/ufw/ufw-init start; ip link set eth9 up",
+        );
+        if host.boot_unit().state == BootUnitState::Enabled {
+            host.restore_saved().unwrap();
+        }
+        self.protects("after a reboot");
+    }
+}
+
+/// The real `ufw`, with a step of the agent around each command. A way back is cut off between its two commands too.
+struct Stepped(Program);
+
+impl Ufw for Stepped {
+    fn unowned(&self, prefix: &str, bridge: &str) -> Result<Unowned, Failure> {
+        self.0.unowned(prefix, bridge)
+    }
+    fn is_active(&self) -> io::Result<bool> {
+        self.0.is_active()
+    }
+    fn disable(&self) -> io::Result<()> {
+        let done = self.0.disable();
+        step();
+        done
+    }
+    fn restore(&self) -> io::Result<()> {
+        self.0.disable()?;
+        step();
+        let done = self.0.restore();
+        step();
+        done
+    }
+}
+
+/// Where the agent was cut off, by what the disk, the kernel and `ufw` say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Moment {
+    is_marked: bool,
+    /// The enforced policy is in the node's files.
+    is_saved: bool,
+    is_undone: bool,
+    has_table: bool,
+    has_ufw: bool,
+}
+
+impl Moment {
+    fn now(roles: &roles::Settings) -> Self {
+        let read = |name: &str| -> Value {
+            let path = Path::new(&roles.state).join("firewall").join(name);
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        let candidates = read("candidates.json");
+        let live = orbit_firewall::store::Netfilter::read(&NodeNetfilter, "orbit_firewall");
+        Self {
+            is_marked: candidates["attempt"].is_object(),
+            is_saved: read("rules.json")["mode"] == "enforce",
+            is_undone: candidates["attempt"]["failure"].is_object(),
+            has_table: live.unwrap().present,
+            has_ufw: ufw_shim::is_active().unwrap(),
+        }
+    }
+}
+
+/// What the agent does when it is cut off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum During {
+    /// An order that the Hub confirms.
+    Retirement,
+    /// The way back of one that the Hub does not confirm with `ufw` off.
+    Undo,
+    /// The start after the policy was saved and before the mark was gone.
+    Recovery,
+}
+
+/// Has the agent cut off after each of its steps in turn. The machine outside looks at the node then, after the restart or
+/// the reboot, and in the end. Answers every moment it was cut off at.
+fn cut_off_at_each_step(during: During, reboots: bool) -> BTreeSet<Moment> {
+    const KILLED: &str = "the agent is killed";
+    let outside = Outside::new();
+    let mut moments = BTreeSet::new();
+    for steps in 0.. {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let systemd = TestSystemd::new();
+        let systemctl = |args: &[&str]| {
+            let answer = systemd.run(args);
+            step();
+            answer
+        };
+        let ufw = Stepped(Program::host());
+        // Before that the steps are another round's.
+        let counts = Arc::new(AtomicUsize::new(usize::from(during == During::Retirement)));
+        let (asked, begins) = (AtomicUsize::new(0), Arc::clone(&counts));
+        let confirm = move |_: Applied, _: Instant| {
+            let is_second = asked.fetch_add(1, Ordering::SeqCst) == 1;
+            if is_second && during == During::Undo {
+                begins.store(1, Ordering::SeqCst);
+                return Err("no answer".into());
+            }
+            Ok(())
+        };
+        let host = HostFirewall {
+            ufw: &ufw,
+            confirm: &confirm,
+            to_hub: &|| Ok(BTreeSet::new()),
+            systemd: Some(Systemd {
+                units: systemd.units.path().into(),
+                systemctl: &systemctl,
+            }),
+            ..HostFirewall::system_with(&roles, NodeNetfilter, None)
+        };
+        host.restore(probe_mode).unwrap();
+        // A node whose first snapshot changes no table asks nobody to confirm it.
+        host.apply_snapshot(&only(snapshot(1, Vec::new(), Vec::new())))
+            .unwrap();
+        let order = Retire {
+            order: "ufw-retire-2".into(),
+            snapshot: snapshot(2, vec![rule(2, Verdict::Allow, "8443")], Vec::new()),
+            allows: BTreeSet::from([2]),
+            ufw_rules_sha256: host.preflight().unwrap().ufw_rules_sha256,
+        };
+        let killed = |agent: &dyn Fn()| match catch_unwind(AssertUnwindSafe(agent)) {
+            Ok(()) => false,
+            Err(cause) if cause.downcast_ref::<&str>() == Some(&KILLED) => true,
+            Err(cause) => std::panic::resume_unwind(cause),
+        };
+        let cut_after = |steps: usize| {
+            let (mut left, counts) = (steps, Arc::clone(&counts));
+            AT_EACH_STEP.set(Some(Box::new(move || {
+                if counts.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                if left == 0 {
+                    std::panic::resume_unwind(Box::new(KILLED));
+                }
+                left -= 1;
+            })));
+        };
+        let start = || {
+            host.restore(|| panic!("the mode is known")).unwrap();
+        };
+        let was_killed = if during == During::Recovery {
+            let state = roles.clone();
+            AT_EACH_STEP.set(Some(Box::new(move || {
+                let now = Moment::now(&state);
+                if now.is_marked && now.is_saved {
+                    std::panic::resume_unwind(Box::new(KILLED));
+                }
+            })));
+            assert!(killed(&|| drop(host.retire(&order))));
+            moments.insert(Moment::now(&roles));
+            outside.protects("the policy is saved and still marked");
+            if reboots {
+                outside.reboot(&host);
+            }
+            counts.store(1, Ordering::SeqCst);
+            cut_after(steps);
+            killed(&start)
+        } else {
+            cut_after(steps);
+            killed(&|| drop(host.retire(&order)))
+        };
+        AT_EACH_STEP.set(None);
+
+        let name = format!("cut off after {steps} steps, reboot: {reboots}");
+        outside.protects(&name);
+        if was_killed {
+            let moment = Moment::now(&roles);
+            moments.insert(moment);
+            assert_eq!(host.list().unwrap().pending, moment.is_marked, "{name}");
+            if reboots {
+                outside.reboot(&host);
+            }
+            start();
+            outside.protects("the agent started");
+        }
+        let report = host.list().unwrap();
+        assert!(report.is_stable() && report.in_sync, "{name}: {report:?}");
+        let phase = report.retirement.unwrap().phase;
+        if phase == Phase::Confirmed {
+            assert!(during == During::Retirement, "{name}");
+            assert_eq!(report.mode, Some(PolicyMode::Enforce));
+            assert!(report.present && !ufw_shim::is_active().unwrap());
+            assert_eq!(host.boot_unit().state, BootUnitState::Enabled);
+            sh("ufw --force enable; nft delete table inet orbit_firewall");
+        } else {
+            assert_eq!(phase, Phase::Reverted, "{name}");
+            assert_eq!(report.mode, Some(PolicyMode::Coexist));
+            assert_eq!(report.applied.unwrap().revision, 1);
+            assert!(!report.present, "{name}");
+            assert_eq!(systemd.on_disk(), None, "{name}");
+        }
+        assert_eq!(Outside::everything(), outside.before, "{name}");
+        if !was_killed {
+            break;
+        }
+    }
+    moments
+}
+
+/// The moments of an attempt: marked, with the policy saved, being undone, the table and `ufw` there.
+fn moment([is_marked, is_saved, is_undone, has_table, has_ufw]: [bool; 5]) -> Moment {
+    Moment {
+        is_marked,
+        is_saved,
+        is_undone,
+        has_table,
+        has_ufw,
+    }
+}
+
+const T: bool = true;
+const F: bool = false;
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_a_retirement_cut_off_at_each_step_and_restarted() {
+    retirement_is_protected(false);
+}
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_a_retirement_cut_off_at_each_step_and_rebooted() {
+    retirement_is_protected(true);
+}
+
+fn retirement_is_protected(reboots: bool) {
+    let seen = cut_off_at_each_step(During::Retirement, reboots);
+    for (name, expected) in [
+        ("marked, before the table is loaded", [T, F, F, F, T]),
+        ("the table beside ufw", [T, F, F, T, T]),
+        ("ufw is off", [T, F, F, T, F]),
+        ("the policy is saved and still marked", [T, T, F, T, F]),
+        ("the mark is gone", [F, T, F, T, F]),
+    ] {
+        assert!(seen.contains(&moment(expected)), "{name}: {seen:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_an_undo_cut_off_at_each_step_and_restarted() {
+    undo_is_protected(false);
+}
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_an_undo_cut_off_at_each_step_and_rebooted() {
+    undo_is_protected(true);
+}
+
+fn undo_is_protected(reboots: bool) {
+    let seen = cut_off_at_each_step(During::Undo, reboots);
+    for (name, expected) in [
+        ("ufw is still off", [T, F, T, T, F]),
+        ("ufw is back beside the table", [T, F, T, T, T]),
+        ("the table is gone and still marked", [T, F, T, F, T]),
+        ("the mark is gone", [F, F, F, F, T]),
+    ] {
+        assert!(seen.contains(&moment(expected)), "{name}: {seen:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_a_recovery_cut_off_at_each_step_and_restarted() {
+    recovery_is_protected(false);
+}
+
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_or_the_table_protects_a_recovery_cut_off_at_each_step_and_rebooted() {
+    recovery_is_protected(true);
+}
+
+fn recovery_is_protected(reboots: bool) {
+    let seen = cut_off_at_each_step(During::Recovery, reboots);
+    for (name, expected) in [
+        ("the policy is saved and still marked", [T, T, F, T, F]),
+        ("its way back began", [T, T, T, T, F]),
+        ("ufw is back beside the table", [T, T, T, T, T]),
+        (
+            "the former policy is saved and still marked",
+            [T, F, T, F, T],
+        ),
+        ("the mark is gone", [F, F, F, F, T]),
+    ] {
+        assert!(seen.contains(&moment(expected)), "{name}: {seen:?}");
+    }
+}
+
+/// An attempt fails at each answer of the Hub, is cut off with `ufw` off, and with `ufw`'s chains half gone.
+#[test]
+#[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
+fn the_real_ufw_is_retired_and_comes_back_with_everything_it_had() {
+    let outside = Outside::new();
     let checks = AtomicUsize::new(0);
     let protects = |when: &str| {
-        assert!(reaches(22), "{when}: SSH is shut");
-        assert!(!reaches(9999), "{when}: a port that nobody opened is open");
-        assert_eq!(docker(), chains, "{when}");
+        outside.protects(when);
         checks.fetch_add(1, Ordering::SeqCst);
     };
-    protects("ufw alone");
 
     let dir = tempfile::tempdir().unwrap();
     let roles = settings(&dir);
@@ -1369,11 +1964,7 @@ fn the_real_ufw_is_retired_and_comes_back_with_everything_it_had() {
         if killed {
             assert!(host.list().unwrap().pending);
             if then == "reboot" {
-                // The kernel forgets both, `ufw` starts if it is enabled, and then the boot unit runs.
-                sh("nft delete table inet orbit_firewall; ip link set eth9 down
-                    /usr/lib/ufw/ufw-init force-stop; /usr/lib/ufw/ufw-init start; ip link set eth9 up");
-                host.restore_saved().unwrap();
-                protects("after a reboot");
+                outside.reboot(&host);
                 assert_eq!(ufw_shim::is_active().unwrap(), at == 1);
                 assert!(host.list().unwrap().pending);
             }
@@ -1393,7 +1984,7 @@ fn the_real_ufw_is_retired_and_comes_back_with_everything_it_had() {
         let report = host.list().unwrap();
         assert!(!report.present && report.is_stable(), "{report:?}");
         assert_eq!(report.retirement.unwrap().phase, Phase::Reverted);
-        assert_eq!(everything(), before, "attempt {revision}");
+        assert_eq!(Outside::everything(), outside.before, "attempt {revision}");
         assert_eq!(systemd.on_disk(), None);
         protects("ufw alone again");
     }

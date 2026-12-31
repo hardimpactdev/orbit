@@ -56,7 +56,7 @@ pub(super) struct Attempt {
     pub former: Stored,
     /// The policy that is to take its place, and protects the node until the attempt ends.
     pub candidate: Stored,
-    /// `ufw` was told to stop, or is about to be.
+    /// `ufw` was told to stop, or is about to be. It can be found half stopped or half started then.
     stops_ufw: bool,
     /// The node had no boot unit before.
     adds_unit: bool,
@@ -197,6 +197,14 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         if !input.allows.is_subset(&known) || new.any(|rule| !input.allows.contains(&rule.id)) {
             return Err(input_invalid());
         }
+        // The enforced table is rendered on all that the node says. What the Hub did not confirm of that, such as a role
+        // whose installation failed, has no effect while `ufw` decides, and must not get one by the way.
+        if self.has_put_back(&candidates, &former) {
+            return Err(ActionError::coded(
+                "firewall.unconfirmed",
+                "a change of the node's roles or settings failed and was put back: repeat it or converge the node first",
+            ));
+        }
         let facts = self.facts(PolicyMode::Enforce);
         let candidate = render(former.with(snapshot, self.zones)?, facts, None);
         let planned = self.confirmed_firewall(&candidate);
@@ -237,12 +245,9 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         applied: Applied,
         accepted: Digest,
     ) -> Result<(), ActionError> {
-        let mark = |attempt: &Attempt| {
-            self.record(|candidates| candidates.attempt = Some(Box::new(attempt.clone())))
-        };
         let protect = |attempt: &Attempt| self.load_kernel(&attempt.candidate).map(drop);
         let before = self.live(&attempt.former).map_err(store_failure)?;
-        mark(attempt).map_err(store_failure)?;
+        self.mark(attempt).map_err(store_failure)?;
         protect(attempt).map_err(store_failure)?;
         self.verify_unit()?;
         self.ask(applied, Instant::now() + self.limit)
@@ -252,7 +257,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         self.accepts(accepted)?;
         protect(attempt).map_err(store_failure)?;
         attempt.stops_ufw = true;
-        mark(attempt).map_err(store_failure)?;
+        self.mark(attempt).map_err(store_failure)?;
         self.ufw
             .disable()
             .map_err(|error| ActionError::coded("firewall.ufw_disable_failed", error))?;
@@ -328,11 +333,11 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// Undoes `attempt`, which failed with `failure`. When that is not possible yet, the attempt stays marked and the
     /// retirement pending, with the reason for that.
     fn undo(&self, attempt: &Attempt, failure: Failure) -> Result<(), String> {
-        let attempt = Attempt {
+        let mut attempt = Attempt {
             failure: Some(failure.clone()),
             ..attempt.clone()
         };
-        let still_open = |failure: Option<Failure>| {
+        let still_open = |attempt: &Attempt, failure: Option<Failure>| {
             self.record(|candidates| {
                 candidates.attempt = Some(Box::new(attempt.clone()));
                 if let Some(retirement) = &mut candidates.retirement {
@@ -341,44 +346,68 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 }
             })
         };
-        if let Err(error) = still_open(None) {
+        if let Err(error) = still_open(&attempt, None) {
             tracing::warn!(%error, "cannot record why the retirement of ufw is undone");
         }
         let undone = self
-            .go_back(&attempt)
+            .go_back(&mut attempt)
             .and_then(|()| self.end_retirement(Phase::Reverted, Some(failure.clone())));
         if let Err(error) = &undone {
             let blocked = failure_of(&store_failure(format!(
                 "{error}; the retirement was undone because of {}",
                 failure.reason
             )));
-            if let Err(error) = still_open(Some(blocked)) {
+            if let Err(error) = still_open(&attempt, Some(blocked)) {
                 tracing::warn!(%error, "cannot record why the retirement of ufw cannot be undone");
             }
         }
         undone.map_err(|error| redacted(&error))
     }
 
+    /// Makes sure that `ufw` is active with all of its rules, and has the enforced table loaded for as long as it may not be.
+    ///
+    /// Starting `ufw` anew stops it first. So that is only for one that was told to stop, or that says itself that it is
+    /// off. An answer that cannot be read says neither: then `ufw` is left as it is.
+    fn bring_ufw_back(&self, attempt: &mut Attempt) -> Result<(), String> {
+        if !attempt.stops_ufw {
+            match self.ufw.is_active() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    self.load_kernel(&attempt.candidate)?;
+                    return Err(format!("cannot tell whether ufw is active: {error}"));
+                }
+            }
+        }
+        if let Err(error) = self.load_kernel(&attempt.candidate)
+            && !matches!(self.ufw.is_active(), Ok(false))
+        {
+            // `ufw` may still protect the node, and nothing else would while it starts anew.
+            return Err(error);
+        }
+        // From here on `ufw` can be found half started, which looks like an active one.
+        attempt.stops_ufw = true;
+        self.mark(attempt)?;
+        self.ufw.restore().map_err(|error| error.to_string())
+    }
+
+    /// Keeps `attempt` on record, for whoever has to undo it.
+    fn mark(&self, attempt: &Attempt) -> Result<(), String> {
+        self.record(|candidates| candidates.attempt = Some(Box::new(attempt.clone())))
+    }
+
     /// Brings everything back as it was before `attempt`: `ufw` first, and the enforced table goes only once `ufw` is
     /// active.
-    fn go_back(&self, attempt: &Attempt) -> Result<(), String> {
-        let is_active = || matches!(self.ufw.is_active(), Ok(true));
-        if attempt.stops_ufw || !is_active() {
-            let restored = match self.load_kernel(&attempt.candidate) {
-                // `ufw` stops before it starts anew, and nothing else would be there.
-                Err(error) if is_active() => Err(error),
-                _ => self.ufw.restore().map_err(|error| error.to_string()),
-            };
-            if let Err(error) = restored {
-                if let Some(systemd) = &self.systemd
-                    && let Err(error) = systemd.install(&self.roles.prefix)
-                {
-                    tracing::warn!(%error, "cannot keep the firewall boot unit");
-                }
-                return Err(format!(
-                    "firewall.ufw_restore_failed: ufw does not protect this node again, and Orbit's own table stays in its place: {error}"
-                ));
+    fn go_back(&self, attempt: &mut Attempt) -> Result<(), String> {
+        if let Err(error) = self.bring_ufw_back(attempt) {
+            if let Some(systemd) = &self.systemd
+                && let Err(error) = systemd.install(&self.roles.prefix)
+            {
+                tracing::warn!(%error, "cannot keep the firewall boot unit");
             }
+            return Err(format!(
+                "firewall.ufw_restore_failed: nobody can tell that ufw protects this node again, so Orbit's own table stays: {error}"
+            ));
         }
         self.load_kernel(&attempt.former)?;
         self.keep(&attempt.former)?;

@@ -273,7 +273,8 @@ pub const FIREWALL_ACCESS_CAPABILITY: &str = "firewall.access";
 
 /// The agent reads the rules in `ufw` that are not Orbit's ([`rpc::FirewallUfwPreflight`]), retires a shared host's `ufw`
 /// ([`action::FIREWALL_UFW_RETIRE`]) and reports its mode and what became of that ([`firewall::Report::retirement`]). The
-/// Hub sends neither to an agent without it.
+/// Hub sends neither to an agent without it. Only a Linux agent has the handlers, and adds this to its
+/// [`state::NodeState::extra_capabilities`]; every agent reports [`CAPABILITIES`].
 pub const FIREWALL_UFW_RETIRE_CAPABILITY: &str = "firewall.ufw_retire";
 
 /// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
@@ -301,7 +302,6 @@ pub const CAPABILITIES: &[&str] = &[
     FIREWALL_STRICT_CAPABILITY,
     FIREWALL_ACCESS_CAPABILITY,
     FIREWALL_GRANTS_CAPABILITY,
-    FIREWALL_UFW_RETIRE_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
     PROCESS_STARTUP_CHECK_CAPABILITY,
 ];

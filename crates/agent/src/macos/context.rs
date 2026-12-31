@@ -436,6 +436,21 @@ pub(super) mod tests {
         }
     }
 
+    /// No Mac has a `ufw`, and this agent refuses both the order and the call.
+    #[test]
+    fn a_mac_does_not_announce_that_it_retires_ufw() {
+        let mut ctx = ctx();
+        for awaiting_fixed_path in [false, true] {
+            ctx.awaiting_fixed_path = awaiting_fixed_path;
+            for state in [ctx.fast_baseline_node_state(), ctx.build_node_state()] {
+                let state = serde_json::to_value(state).unwrap();
+                let known: orbit_proto::state::KnownRoles = serde_json::from_value(state).unwrap();
+                assert!(!known.capabilities.is_empty());
+                assert!(!known.supports(orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY));
+            }
+        }
+    }
+
     #[test]
     fn build_node_state_advertises_drift_scan_while_fast_baseline_and_awaiting_fixed_path_omit_it()
     {

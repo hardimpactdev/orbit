@@ -628,38 +628,35 @@ fn unowned_rules(
     prefix: &str,
     bridge: &str,
 ) -> Result<Option<Vec<String>>, &'static str> {
-    let whole = printed.strip_suffix('\n').ok_or("ufw's output is cut")?;
-    let mut lines = whole.split('\n');
-    match lines.next().map(str::trim) {
-        Some("Status: active") => {}
-        Some("Status: inactive") => return Ok(None),
+    let table = match printed.split_once('\n') {
+        Some(("Status: inactive", "")) => return Ok(None),
+        // Without a rule that line is all.
+        Some(("Status: active", "")) => return Ok(Some(Vec::new())),
+        Some(("Status: active", table)) => table,
         _ => return Err("ufw printed no known status"),
-    }
-    let words = |line: &str, expected: [&str; 3]| line.split_whitespace().eq(expected);
-    let mut lines = lines.skip_while(|line| line.trim().is_empty());
-    let Some(head) = lines.next() else {
-        return Ok(Some(Vec::new()));
     };
-    // The heading comes only with a rule.
-    if !words(head, ["To", "Action", "From"])
-        || !lines
+    // An empty line comes before the heading and another one after the last rule. Without that one, rules are missing.
+    let table = table
+        .strip_prefix('\n')
+        .and_then(|table| table.strip_suffix("\n\n"))
+        .ok_or("ufw's output is cut")?;
+    let mut lines = table.split('\n');
+    let mut is_heading = |expected: [&str; 3]| {
+        lines
             .next()
-            .is_some_and(|line| words(line, ["--", "------", "----"]))
-    {
+            .is_some_and(|line| line.split_whitespace().eq(expected))
+    };
+    if !is_heading(["To", "Action", "From"]) || !is_heading(["--", "------", "----"]) {
         return Err("ufw printed no known heading");
     }
-    let (mut rules, mut count, mut ended) = (Vec::new(), 0_usize, false);
+    let (mut rules, mut count) = (Vec::new(), 0_usize);
     for line in lines {
-        if line.trim().is_empty() {
-            ended = true;
-            continue;
-        }
         let numbered = line
             .strip_prefix('[')
             .and_then(|line| line.split_once("] "))
             .filter(|(number, _)| number.trim_start().parse() == Ok(count + 1));
         let (_, rule) = numbered
-            .filter(|(_, rule)| !ended && is_rule(rule))
+            .filter(|(_, rule)| is_rule(rule))
             .ok_or("ufw printed a line that is no rule")?;
         count += 1;
         if !is_own(rule, prefix, bridge) {
@@ -675,13 +672,15 @@ fn unowned_rules(
 /// Between a rule and its comment.
 const COMMENT: &str = " # ";
 
-/// Whether `rule` says what it does and in which direction, before any comment.
+/// Whether `rule` says where to, what it does in which direction, and where from. A comment and what `ufw` adds in brackets,
+/// such as `(log, out)`, are neither.
 fn is_rule(rule: &str) -> bool {
     let rule = rule.split(COMMENT).next().unwrap_or_default();
     let words: Vec<_> = rule.split_whitespace().collect();
-    words.windows(2).any(|pair| {
-        matches!(pair[0], "ALLOW" | "DENY" | "REJECT" | "LIMIT")
-            && matches!(pair[1], "IN" | "OUT" | "FWD")
+    words.windows(4).any(|part| {
+        matches!(part[1], "ALLOW" | "DENY" | "REJECT" | "LIMIT")
+            && matches!(part[2], "IN" | "OUT" | "FWD")
+            && !part[3].starts_with('(')
     })
 }
 
