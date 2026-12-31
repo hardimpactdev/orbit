@@ -191,7 +191,8 @@
   height: 14px;
   background: var(--line);
 }
-.panel-bar .panel-bar-button[data-text]:has(~ .panel-bar-divider) {
+/* Words alone keep their room at both sides. The condition adds no weight: other rules take this room away. */
+.panel-bar .panel-bar-button[data-text]:where(:has(> [data-glyph="chevron-down"])):has(~ .panel-bar-divider) {
   padding-right: 2px;
 }
 .panel-bar .panel-bar-text:has(~ .panel-bar-divider) {

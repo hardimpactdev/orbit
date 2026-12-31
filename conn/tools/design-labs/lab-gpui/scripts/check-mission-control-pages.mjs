@@ -80,6 +80,12 @@ const look = () => {
     }
   }
 
+  // A button that is words alone has the same room at both sides of them: chosen, it is filled.
+  for (const button of root.querySelectorAll(".panel-bar-button[data-text]:not(:has(svg, img))")) {
+    const { paddingLeft, paddingRight } = getComputedStyle(button);
+    if (visible(button) && paddingLeft !== paddingRight) fail("bar", `${paddingLeft} before its words and ${paddingRight} after them`, button);
+  }
+
   // Words and icons start on one line: 12px from the page's edge, or where a table's words do.
   const drawn = (element) => {
     const found = [];
