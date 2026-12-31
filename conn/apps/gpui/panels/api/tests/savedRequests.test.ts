@@ -464,6 +464,87 @@ describe("saved requests", () => {
     expect(host.posts).toEqual([]);
   });
 
+  // The key the desktop app gives a panel that has no owner, thread or project.
+  const hostContext = { ownerKey: DEFAULT_OWNER_KEY, threadId: null, projectId: null };
+
+  function mountBeforeContext() {
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    startSavedRequestsSync();
+  }
+
+  test("a delivered context with the placeholder's key loads, saves and reloads General", async () => {
+    const host = fakeHost();
+    host.show(GENERAL);
+    host.file[GENERAL] = structuredClone(NATIVE["proj-b"]);
+    mountBeforeContext();
+    await savedRequestsIdle();
+    expect(host.urls).toEqual([]);
+    useApiPanelStore.getState().setContext(hostContext);
+    await savedRequestsIdle();
+    expect(ids(DEFAULT_OWNER_KEY)).toEqual(["req00003"]);
+
+    useApiPanelStore.getState().updateUrl(DEFAULT_OWNER_KEY, "req00003", "https://general.test/edit");
+    await savedRequestsIdle();
+    expect(host.posts.map((post) => post.scope)).toEqual([GENERAL]);
+
+    // A fresh page, whose context came before it started to sync, has only the file.
+    sessionStorage.removeItem(`conn-api-unsaved:${DEFAULT_OWNER_KEY}\u0000`);
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    useApiPanelStore.getState().setContext(hostContext);
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+    expect(shown(DEFAULT_OWNER_KEY).active?.url).toBe("https://general.test/edit");
+    expect(host.posts).toHaveLength(1);
+  });
+
+  test("a delivered context with the placeholder's key and no scope saves nothing", async () => {
+    const host = fakeHost();
+    mountBeforeContext();
+    useApiPanelStore.getState().setContext(hostContext);
+    await savedRequestsIdle();
+    useApiPanelStore.getState().addTab(DEFAULT_OWNER_KEY);
+    await savedRequestsIdle();
+    expect(host.urls).toHaveLength(1);
+    expect(host.posts).toEqual([]);
+    expect(host.file).toEqual(NATIVE);
+    expect(sessionStorage.getItem(`conn-api-unsaved:${DEFAULT_OWNER_KEY}\u0000`)).toBeNull();
+  });
+
+  test("a General draft typed during the first read survives a refused save and a reload", async () => {
+    for (const existing of [false, true]) {
+      const host = fakeHost();
+      host.show(GENERAL);
+      if (existing) host.file[GENERAL] = structuredClone(NATIVE["proj-b"]);
+      let release = () => {};
+      host.gates.set(GENERAL, new Promise((resolve) => (release = resolve)));
+      const owner = `window-${existing}`;
+      boot(owner, null);
+      const draft = ids(owner)[0];
+      useApiPanelStore.getState().updateUrl(owner, draft, "https://general.test/pasted");
+      host.postFails = true;
+      let refused = false;
+      host.onPost = () => (refused = true);
+      release();
+      await savedRequestsIdle();
+      expect(refused).toBe(true);
+      expect(host.posts).toEqual([]);
+
+      host.postFails = false;
+      reload(owner, null);
+      await savedRequestsIdle();
+      expect(shown(owner).active?.url).toBe("https://general.test/pasted");
+      const saved = (host.file[GENERAL] as Project).requests.map((r) => r.id);
+      expect(saved).toEqual(existing ? ["req00003", draft] : [draft]);
+      expect(sessionStorage.getItem(`conn-api-unsaved:${owner}\u0000`)).toBeNull();
+      stopSavedRequestsSync();
+      resetStore();
+    }
+  });
+
   test("a General page's refused save comes back after a reload, and close reports it", async () => {
     const host = fakeHost();
     host.show(GENERAL);

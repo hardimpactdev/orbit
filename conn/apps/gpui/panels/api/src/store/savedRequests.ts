@@ -6,13 +6,7 @@
 // memory: a missing project alone never means General. Auth settings are never saved, nor are the
 // rows of a form that are off: the file has only its body.
 import { parseQueryParamsFromUrl } from "@/lib/utils";
-import {
-  createDraft,
-  DEFAULT_OWNER_KEY,
-  defaultAuth,
-  type OwnerBucket,
-  useApiPanelStore,
-} from "@/store/apiStore";
+import { createDraft, defaultAuth, type OwnerBucket, useApiPanelStore } from "@/store/apiStore";
 import type { ApiRequestDraft, BodyMode, ConnPanelBridgeConfig, KeyValueRow } from "@/types";
 
 const SAVE_DELAY_MS = 300;
@@ -452,7 +446,7 @@ async function loadActive(): Promise<void> {
   const projectId = state.context.projectId?.trim() || null;
   const bridge = state.bridge;
   // Before the host's first context the page shows nobody's requests, so it has no scope to ask for.
-  if (!bridge || (!projectId && ownerKey === DEFAULT_OWNER_KEY)) return;
+  if (!bridge || !state.context.delivered) return;
   const key = bindingKey(ownerKey, projectId);
   scopeless.delete(key);
   // Drafts a reload, refused save or failed read left behind come back with their own baseline.
@@ -508,6 +502,8 @@ async function loadActive(): Promise<void> {
       // Edits against this owner's own baseline: the store merges them; the reply brings the rest.
       baselines.set(key, baseline);
     }
+    // Typed before the host named General, so no session copy exists yet if this save is refused.
+    if (projectId === null) backup(ownerKey, projectId);
     saveBinding(key);
     return;
   }
@@ -547,6 +543,7 @@ export function startSavedRequestsSync(): void {
     const contextChanged =
       state.activeOwnerKey !== prev.activeOwnerKey ||
       projectId !== (prev.context.projectId?.trim() || null) ||
+      state.context.delivered !== prev.context.delivered ||
       state.bridge !== prev.bridge;
     if (contextChanged) {
       switchContext(state.activeOwnerKey, projectId);
