@@ -4,13 +4,9 @@ Use the [documentation index](../README.md#documentation) to find the owner of a
 
 ## Checks
 
-Before committing, run one command:
+Orbit runs `./monorepo/task-check.sh` automatically at handoff. For standalone development or diagnosis, run it directly or use `./monorepo/task-check.sh --plan` to inspect the selection.
 
-```sh
-./monorepo/task-check.sh
-```
-
-It checks the branch's commits since `origin/main` together with every staged, unstaged and untracked change, so nothing has to be committed first. It runs `contracts/check-hub-api.sh` itself when a Hub API file changed, edits no tracked file, and runs builds and tests one at a time. `./monorepo/task-check.sh --plan` prints the selection only. [Task check](#task-check-task_check) has the details.
+The check covers the branch's commits since `origin/main` and every staged, unstaged and untracked change. It runs `contracts/check-hub-api.sh` when a Hub API file changed, edits no tracked file, and runs builds and tests one at a time. [Task check](#task-check-task_check) has the details.
 
 To verify a proposed combined commit in full:
 
@@ -28,7 +24,7 @@ For a Hub contract change, inspect both the [Orbit API document](../docs/openapi
 ```sh
 python3 monorepo/check.py api-drift         # generated ids served, unsupported ids not, the Hub inventory
 contracts/check-hub-api.sh                  # the one command: export twice from source and compare, served bytes and their digest header, Orbit's and Conn's tests
-(cd contracts && cargo test --locked -j2) && python3 contracts/check_boundaries.py
+(cd contracts && ../dev/cargo.sh test --locked) && python3 contracts/check_boundaries.py
 python3 monorepo/check.py typescript        # the TypeScript bridge export, if contracts/typescript/ or the document changed
 ```
 
@@ -43,7 +39,7 @@ A Project's `task_check` runs with `bash -e` in the Instance's application folde
 - **Linux** ([`instance/check.rs`](../crates/agent/src/executor/instance/check.rs)). The command runs as `agent` from a fresh environment: `HOME`, `USER`, `LOGNAME`, Conn Server's non-secret unit variables (such as `CARGO_BUILD_JOBS`) and the system `PATH`. It then reads Orbit's runtime profile (`/etc/profile.d/90-<prefix>-runtime.sh`), which puts Orbit's runtime folders, with `node`, first and sets the proxy and package cache variables. No other profile is read, so rustup's `~/.cargo/bin` is not on that `PATH`.
 - **macOS** ([`vmpal/check.rs`](../crates/agent/src/macos/vmpal/check.rs)). `vmpal exec` runs the command in the guest account, with `~/.vite-plus/bin`, `~/.local/bin`, `~/.local/share/orbit-python/bin`, `~/.cargo/bin`, `~/.bun/bin` and Homebrew ahead of VMPal's own `PATH`.
 
-For this repository, use the helper:
+Orbit uses this project command:
 
 ```sh
 cd /srv/workspace && monorepo/task-check.sh
@@ -68,6 +64,15 @@ cd /srv/workspace && monorepo/task-check.sh
 - Read a failed task check by its class. A check failure needs a code change. A setup failure needs the environment fixed. In neither case rerun the check on unchanged code or push an empty commit to retry it: CI's investigation rules apply here too.
 - On Linux, some selections need more tools on the helper's `PATH`. A full `check.py run` (without `--task-check`) and full server checks need `musl-gcc` for the x86_64 musl production build; `--task-check` defers `musl release build` (`cargo build-musl-release`) to hosted CI. Every change to `monorepo/` (except this guide), `tools/ci-plan/` or the CI definitions runs the full check. The tooling checks need `actionlint`. The helper installs nothing: a missing tool fails its step. On macOS the musl build is reported as `INAPPLICABLE (platform)`, since it is Linux-only by design.
 - **Target discovery for name-filtered Rust tests:** before running a name-filtered test, list exact test names with `-- --list` and confirm the filter actually matched tests instead of reporting `0 passed`. For crates whose unit tests live on binary targets, pass the binary explicitly (for example `dev/cargo.sh test --locked -p orbit-agent --bin orbit-agent -- --list` or `dev/cargo.sh test --locked -p orbit-hub --bin orbit-hub -- --list`). In `orbit-hub`, [`crates/hub/src/api/tasks_extension_tests.rs`](../crates/hub/src/api/tasks_extension_tests.rs) mounts sibling test files under module aliases via `#[path = ...]`, so check `-- --list` when filenames and module paths differ.
+  - To search several packages for the same names, use `--lib --bins` to include both libraries and binary-only crates such as `orbit-hub`.
+    ```sh
+    dev/cargo.sh test --locked -p orbit-hub -p orbit-hub-core --lib --bins -- dashboard insights
+    ```
+  - For different filters per package, Linux task instances include `cargo-nextest`. This example runs up to four tests at once.
+    ```sh
+    dev/cargo.sh nextest run --locked --test-threads 4 -p orbit-hub -p orbit-ext-tasks -E '(package(orbit-hub) & test(insights)) | (package(orbit-ext-tasks) & test(deploy_tests))'
+    ```
+  - Confirm each intended filter matched at least one test. Reuse the existing `CARGO_TARGET_DIR` to avoid a second cold build. Let one Cargo build finish before starting another in the same checkout.
 - On Linux, `--task-check` also runs the unit tests (`cargo test --locked --lib --bins`) of the directly changed crates in Orbit's root workspace, `conn/` and `contracts/`, when at most four crates changed. `orbit-hub`'s whole suite always stays in hosted CI: only the unit tests of its changed modules run (`cargo test --locked -p orbit-hub --bin orbit-hub -- <module>::`), when they are at most 80 tests together. A changed module with more tests than that, such as `crates/hub/src/api/mod.rs`, is left out. So is one that can see a `macro_rules!` macro that writes tests, since its count is unknown: the module that defines it, its ancestors and its descendants, or every module once the macro is exported, re-exported or under `#[macro_use]`. In the same crates, `orbit-hub` included, the changed integration test targets run too (`cargo test --locked -p <crate> --test <target>`), when at most eight targets changed. A target changed when any file of its module tree did. Targets are the ones Cargo builds: the `[[test]]` entries of the crate's `Cargo.toml` and, unless `autotests = false`, those in `tests/`. A module or target without a test that runs on Linux with the crate's default features and without `--ignored` starts nothing. `check.py` reads modules, targets and test counts from the sources, before any build. Every other integration test stays in hosted CI. So do doctests, live NATS tests and the tests of reverse dependents. A change over the limit, or one that touches a workspace's `Cargo.toml` or `Cargo.lock`, its toolchain or lint configuration, or `tools/ci-plan/`, runs no crate tests locally. The deferred `test` step is reported as `skipped`, and its reason names the limit or the cross-cutting change.
 - On Linux, a change that reaches `conn-orbit` also runs [`tests/live-bus.sh`](../conn/crates/conn-orbit/tests/live-bus.sh), with `--task-check` too: all its realtime tests with an `orbit-bus` built from the same commit. No CI job runs the `live_bus_*` ones, which a plain `cargo test` ignores, so this step is never deferred.
 - On Linux, `--task-check` also runs the agent bus proof when one of the bus modules changed (`crates/agent/src/bus.rs`, `bus_orders.rs`, `hub_calls.rs`, `crates/ai-forwarder/src/uplink.rs`, their tests or `test_bus.rs`), also in a cross-cutting change. `AGENT_BUS_PROOF_SUITES` in `check.py` lists its suites, each its own step: modules of `orbit-agent`'s library and binary, `orbit-ai-forwarder`'s `uplink`, what `orbit-hub-core` makes of a node's state, and the comparison of every call over the bus and NATS. The bus suites start real `orbit_bus::Bus` servers. The comparison starts the `nats-server` that `ORBIT_TEST_NATS_SERVER` or `PATH` names, and a strict run without one fails. A suite that is missing, runs no test, fails, or lacks a test that its list names fails the check. The report and the end of the log give each suite's commit and counts, such as `agent bus proof lane at 0123456789ab: 6 passed, 0 failed, 0 ignored`. It replaces no other step: the workspace's `test` step stays deferred to hosted CI.
