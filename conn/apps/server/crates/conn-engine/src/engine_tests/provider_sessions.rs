@@ -1252,17 +1252,7 @@ mod realtime_owner_lifetime {
         assert_eq!(before, (json!("queued"), json!(true)));
 
         let mut held = call(&engine, 1, "c", "t1", "one");
-        // The stopped turn's own effects may still settle.
-        let mut first = heard(&mut held).await;
-        for _ in 0..200 {
-            if first != Err(VoiceCallRefusal::Busy) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            held = call(&engine, 1, "c", "t1", "one");
-            first = heard(&mut held).await;
-        }
-        assert!(matches!(first, Ok(VoiceCallEvent::Answer(_))), "{first:?}");
+        answered(&mut held).await;
 
         let prompts = crate::lock(&codex.prompts).len();
         in_call(&engine, message("t1", "during", "during")).await;
@@ -1593,19 +1583,131 @@ mod realtime_owner_lifetime {
         }
     }
 
-    /// A call right after a turn, whose own effects may still settle.
+    /// A call right after a turn. Whatever of the turn still settles, it is not refused.
     async fn settled_call(engine: &SqliteEngine) -> Call {
-        for _ in 0..500 {
-            let mut next = call(engine, 2, "c", "t1", "two");
-            match heard(&mut next).await {
-                Ok(VoiceCallEvent::Answer(_)) => return next,
-                Err(VoiceCallRefusal::Busy) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                other => panic!("no answer: {other:?}"),
-            }
-        }
-        panic!("the thread stays busy")
+        let mut next = call(engine, 2, "c", "t1", "two");
+        answered(&mut next).await;
+        next
+    }
+
+    /// Holds the next `provider-turn.start` right before its row settles, runs a turn to its end
+    /// and returns what lets that row settle.
+    async fn ended_before_its_start_settled(
+        engine: &SqliteEngine,
+        run: u32,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let (entered, settling) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).settle_pause =
+            Some(("provider-turn.start", entered, held));
+        let text = format!("text {run}");
+        dispatch(engine, message("t1", &text, &text)).await;
+        timeout(Duration::from_secs(5), settling)
+            .await
+            .expect("the start returns")
+            .unwrap();
+        let view = run_to_end(engine, "t1", &format!("run:t1:{run}")).await;
+        assert_eq!(view["runs"][run as usize - 1]["status"], "completed");
+        release
+    }
+
+    /// The call neither starts nor is refused.
+    async fn waits(call: &mut Call) {
+        let early = timeout(Duration::from_millis(100), call.recv()).await;
+        assert!(early.is_err(), "the call waits: {early:?}");
+    }
+
+    /// A run shows its end before the outbox row that started it settles. The thread is idle by
+    /// then, so a call waits for that row and is not refused as busy. Its owner can still leave.
+    #[tokio::test]
+    async fn a_call_waits_for_the_start_of_a_turn_that_ended() {
+        let db = TempDb::new("voice-start-settles");
+        let (engine, codex, _) = codex(&db).await;
+        let release = ended_before_its_start_settled(&engine, 2).await;
+
+        let mut left = call(&engine, 1, "left", "t1", "one");
+        waits(&mut left).await;
+        engine.stop_voice_call(1, "t1", "left").unwrap();
+        assert_eq!(ended(&mut left).await, CallEnd::Stopped);
+        assert_eq!(said(&codex, "call native-1"), 0, "Codex never hears it");
+
+        let mut next = call(&engine, 1, "c", "t1", "two");
+        waits(&mut next).await;
+        assert!(!engine.inner().voice_calls.holds("t1"), "text may go first");
+        release.send(()).unwrap();
+        answered(&mut next).await;
+        assert_eq!(said(&codex, "call native-1"), 1);
+        // Work that goes on still refuses a call at once.
+        let mut other = call(&engine, 2, "c", "t1", "three");
+        assert_eq!(heard(&mut other).await, Err(VoiceCallRefusal::Busy));
+    }
+
+    /// Text that comes while a call waits goes first, and refuses the call.
+    #[tokio::test]
+    async fn text_goes_before_a_call_that_waits_for_an_ended_turn() {
+        let db = TempDb::new("voice-start-settles-text");
+        let (engine, codex, _) = codex(&db).await;
+        let release = ended_before_its_start_settled(&engine, 2).await;
+        let mut late = call(&engine, 1, "c", "t1", "one");
+        waits(&mut late).await;
+        dispatch(&engine, message("t1", "hang", "hang")).await;
+        release.send(()).unwrap();
+        assert_eq!(heard(&mut late).await, Err(VoiceCallRefusal::Busy));
+        assert_eq!(said(&codex, "call native-1"), 0);
+    }
+
+    /// A shutdown may leave the row for the next process, so a call does not wait for it then.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_wait_for_an_ended_turn() {
+        let db = TempDb::new("voice-start-settles-shutdown");
+        let (engine, codex, _) = codex(&db).await;
+        let _release = ended_before_its_start_settled(&engine, 2).await;
+        let mut waiting = call(&engine, 1, "c", "t1", "one");
+        waits(&mut waiting).await;
+        engine.begin_shutdown();
+        assert_eq!(heard(&mut waiting).await, Err(VoiceCallRefusal::Failed));
+        let mut later = call(&engine, 1, "d", "t1", "two");
+        assert_eq!(heard(&mut later).await, Err(VoiceCallRefusal::Failed));
+        assert_eq!(said(&codex, "call native-1"), 0);
+    }
+
+    /// A rollback settles its own row, and that wakes a waiting call too.
+    #[tokio::test]
+    async fn a_call_waits_for_a_rollback_under_way() {
+        let db = TempDb::new("voice-rollback");
+        let repo = super::super::checkpoint_tests::Repo::new("voice-rollback");
+        let (engine, codex, _) = codex_in(&db, &repo.root(), true).await;
+        dispatch(&engine, message("t1", "second", "second")).await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+        let view = projection(&engine, "t1").await;
+        let checkpoints = view["checkpoints"].as_array().unwrap();
+        let first = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint["ordinalWithinScope"] == 1)
+            .expect("a checkpoint of the first run");
+        let (entered, starting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).run_pause =
+            Some(("provider-thread.rollback", entered, held));
+        dispatch(
+            &engine,
+            json!({
+                "type": "checkpoint.rollback", "commandId": "rollback", "threadId": "t1",
+                "scopeId": first["scopeId"], "checkpointId": first["id"], "restoreFiles": false,
+            }),
+        )
+        .await;
+        timeout(Duration::from_secs(5), starting)
+            .await
+            .expect("the rollback begins")
+            .unwrap();
+        let mut next = call(&engine, 1, "c", "t1", "one");
+        waits(&mut next).await;
+        assert_eq!(said(&codex, "call native-1"), 0);
+        release.send(()).unwrap();
+        answered(&mut next).await;
+        let view = projection(&engine, "t1").await;
+        assert_eq!(view["runs"][1]["status"], "rolled_back");
     }
 
     /// An answer to an async question is a message from the user, so a call keeps it out like
@@ -1828,17 +1930,9 @@ mod realtime_owner_lifetime {
         )
         .await;
         run_to_end(engine, "t1", "run:t1:2").await;
-        for _ in 0..500 {
-            let mut held = call(engine, 1, "c", "t1", "one");
-            match heard(&mut held).await {
-                Ok(VoiceCallEvent::Answer(_)) => return held,
-                Err(VoiceCallRefusal::Busy) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                other => panic!("no answer: {other:?}"),
-            }
-        }
-        panic!("the thread stays busy")
+        let mut held = call(engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        held
     }
 
     fn send_now(command: &str, run: u32) -> Value {

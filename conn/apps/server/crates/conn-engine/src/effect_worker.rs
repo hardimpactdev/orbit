@@ -299,10 +299,11 @@ impl Inner {
                 }
             }
             self.settle_ran(id, outcome.err()).await;
-            self.effect_settled.notify_waiters();
             #[cfg(test)]
             crate::lock(&self.worker_hooks).settled.notify_waiters();
         }
+        // A rollback settled its row itself, with its result.
+        self.effect_settled.notify_waiters();
         self.effects_wake.notify_one();
     }
 

@@ -392,7 +392,7 @@ pub(crate) struct Inner {
     pub(crate) idle_session: IdleTimeout,
     /// Raised when outbox rows may be claimable (`outbox.rs`); the effect worker waits on it.
     pub(crate) effects_wake: Arc<tokio::sync::Notify>,
-    /// Notified after each effect's row settles ([`Inner::schedules_disabled`]).
+    /// Notified after each effect that ran, once its row settled ([`Inner::schedules_disabled`]).
     pub(crate) effect_settled: tokio::sync::Notify,
     /// The effect worker started ([`Inner::ensure_effect_worker`]).
     pub(crate) effect_worker: std::sync::atomic::AtomicBool,
