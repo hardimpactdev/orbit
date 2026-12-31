@@ -157,7 +157,7 @@ pub struct MarkdownOptions<'a> {
     /// Optional callback invoked when a user clicks a workspace file link or inline file path.
     pub on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
     /// Optional callback invoked when a user clicks an external web URL (`http://` / `https://`).
-    /// Return `true` if handled inside the app (e.g. opening a PR link in the Pull requests panel);
+    /// Return `true` if handled inside the app (e.g. opening a PR link in Mission Control);
     /// returning `false` falls back to `cx.open_url(url)`.
     pub on_open_url: Option<OpenUrlCallback>,
     /// Optional callback invoked with the link and the window position when a user right-clicks a

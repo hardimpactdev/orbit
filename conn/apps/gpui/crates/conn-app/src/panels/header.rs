@@ -88,7 +88,6 @@ pub(crate) fn panel_tab_label<'a>(tab: &'a RightPanelTab, addons: &'a [PanelAddo
         RightPanelTab::Terminal => "Terminal",
         RightPanelTab::Browser => "Browser",
         RightPanelTab::Database => "Database",
-        RightPanelTab::PullRequests => "Pull requests",
         RightPanelTab::Device => "Device",
         RightPanelTab::File => "File",
         RightPanelTab::Addon(id) => addons
@@ -151,7 +150,7 @@ fn surface_icon(asset: &'static str, color: Hsla) -> gpui_kit::AnyElement {
 
 /// Icon asset for a right-panel tab: superheroicons 16/solid through Conn's manifest
 /// (`Globe` browser (globe with grid), `Database`, `TerminalSquare`,
-/// `Files`, `FileDiff`, pull request, `Smartphone`); an add-on uses its manifest icon.
+/// `Files`, `FileDiff`, `Smartphone`); an add-on uses its manifest icon.
 #[must_use]
 pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) -> &'static str {
     match tab {
@@ -160,7 +159,6 @@ pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) ->
         RightPanelTab::Terminal => "superhero/terminal-window.svg",
         RightPanelTab::Browser => "superhero/globe.svg",
         RightPanelTab::Database => "superhero/database.svg",
-        RightPanelTab::PullRequests => "superhero/pull-request.svg",
         RightPanelTab::Device => "superhero/phone.svg",
         RightPanelTab::File => "superhero/file.svg",
         RightPanelTab::Addon(id) => addons
@@ -260,11 +258,6 @@ pub(crate) fn panel_menu_items(
     // Control add-ons keep their `R`, `I`, `L` and `K` shortcuts (`RightPanelTab::menu_shortcut`).
     for addon in addons {
         if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
-            continue;
-        }
-        // `RightPanelTab::PullRequests` (`P`) already owns its canonical menu slot and mounts
-        // `pull-request-addon`.
-        if addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -1666,7 +1659,6 @@ mod tests {
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
-                ("Pull requests", "P"),
                 ("Device", "M"),
             ]
         );
@@ -1674,10 +1666,7 @@ mod tests {
             RightPanelTab::from_menu_shortcut("q"),
             Some(RightPanelTab::Database)
         );
-        assert_eq!(
-            RightPanelTab::from_menu_shortcut("p"),
-            Some(RightPanelTab::PullRequests)
-        );
+        assert_eq!(RightPanelTab::from_menu_shortcut("p"), None);
         // The catalog add-ons keep their letters; they are not built-ins.
         for (id, key) in [
             ("api-addon", "R"),
@@ -1699,8 +1688,9 @@ mod tests {
         }
         let empty = panel_menu_items(&RightPanelTab::MENU_ORDER, &[], true);
         assert!(empty.iter().all(|row| row.tab.addon_id().is_none()));
-        // Built-ins still resolve, Pull requests on `P` among them.
-        assert_eq!(resolve("p", &[]), Some(RightPanelTab::PullRequests));
+        // Built-ins still resolve. Pull requests have no row or letter of their own.
+        assert_eq!(resolve("m", &[]), Some(RightPanelTab::Device));
+        assert_eq!(resolve("p", &[]), None);
 
         let installed = vec![
             sample_addon("api-addon", "API", Some("webhook"), false),
@@ -1771,11 +1761,6 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(available, ["Browser", "Diff"]);
-        let pull_requests = items
-            .iter()
-            .find(|item| item.tab == RightPanelTab::PullRequests)
-            .expect("pull requests item");
-        assert_eq!(pull_requests.slug(), "pull-requests");
         assert_eq!(
             items[0].icon,
             panel_tab_icon_path(&RightPanelTab::Browser, &[])
@@ -2155,49 +2140,6 @@ mod tests {
             .map(|row| (row.label.as_str(), row.shortcut))
             .collect();
         assert_eq!(addon_rows, [("Radar", ""), ("Linked items", "L")]);
-    }
-
-    #[test]
-    fn bundled_pull_request_addon_deduplicates_menu_slots() {
-        let manifest: super::super::addons::PanelAddonManifest = serde_json::from_str(
-            include_str!("../../../../panels/pull-request/conn-panel.json"),
-        )
-        .expect("shipped pull-request conn-panel.json should parse");
-        assert_eq!(manifest.id, "pull-request-addon");
-        assert_eq!(manifest.name, "Pull requests");
-        assert_eq!(manifest.icon.as_deref(), Some("pull-request"));
-        assert!(!manifest.needs_project);
-
-        let shipped_pr = PanelAddon {
-            manifest,
-            root_dir: None,
-            entry_rel_path: Some("dist/index.html".to_owned()),
-            synced: false,
-            bundled: true,
-            placeholder: None,
-        };
-        let addons = vec![shipped_pr];
-        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
-        available.push(RightPanelTab::Addon("pull-request-addon".to_owned()));
-
-        for has_project in [true, false] {
-            let items = panel_menu_items(&available, &addons, has_project);
-            assert!(
-                !items
-                    .iter()
-                    .any(|item| item.tab == RightPanelTab::Addon("pull-request-addon".to_owned())),
-                "bundled pull-request-addon must not appear as a duplicate add-on row"
-            );
-            let pr_rows: Vec<_> = items
-                .iter()
-                .filter(|item| item.tab == RightPanelTab::PullRequests)
-                .collect();
-            assert_eq!(pr_rows.len(), 1, "has_project={has_project}");
-            assert_eq!(
-                pr_rows[0].shortcut,
-                RightPanelTab::PullRequests.menu_shortcut()
-            );
-        }
     }
 
     #[test]

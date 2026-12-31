@@ -174,7 +174,7 @@ def panel_steps(panels: list[str]) -> list[Step]:
 TYPESCRIPT = "contracts/typescript"
 # The lane's Bun: the panels lane installs this pin (conn-checks.yml `bun-version-file`), and the
 # TypeScript contract runs there. A pin of its own, once it declares one, must be the same Bun.
-LANE_BUN = "apps/gpui/panels/pull-request"
+LANE_BUN = "apps/gpui/panels/linked-items"
 
 
 def typescript_bun_pin() -> str:

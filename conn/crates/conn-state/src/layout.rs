@@ -23,10 +23,12 @@ pub const MCP_ADDON_ID: &str = "mcp-addon";
 /// Catalog id of the Linked items add-on (formerly the built-in `"linked-items"` surface).
 pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
 /// Catalog id of the Mission Control add-on (the Orbit panel registry's `"orbit"` panel). It
-/// holds the Tasks board, task pages and insights and keeps their `K` shortcut.
+/// holds the Tasks board, task pages, insights and pull requests, and keeps their `K` shortcut.
 pub const MISSION_CONTROL_ADDON_ID: &str = "orbit";
-/// Catalog id of the bundled Pull request add-on, whose surface is [`RightPanelTab::PullRequests`].
-pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
+/// Id of the retired Pull requests add-on. Mission Control shows pull requests now: every saved
+/// or shared tab of it reads as a Mission Control tab ([`RightPanelTab::from_serialized_str`],
+/// [`crate::translate_retired_tabs`]).
+pub const RETIRED_PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
 /// Id of the retired Tasks add-on. Saved `"tasks"` and `"addon:tasks-addon"` tabs decode to it
 /// so older layouts still load; the desktop drops such tabs when it restores them.
 pub const RETIRED_TASKS_ADDON_ID: &str = "tasks-addon";
@@ -39,8 +41,6 @@ pub enum RightPanelTab {
     Terminal,
     Browser,
     Database,
-    /// Unified Orbit Hub-backed pull requests surface (inbox overview + detail view).
-    PullRequests,
     Device,
     /// A file opened from the Files tree (Conn's `file` surface); its path lives in
     /// [`PanelSurface::File`]. Not offered in the add menu.
@@ -72,11 +72,16 @@ impl RightPanelTab {
             Self::Terminal => Cow::Borrowed("terminal"),
             Self::Browser => Cow::Borrowed("browser"),
             Self::Database => Cow::Borrowed("database"),
-            Self::PullRequests => Cow::Borrowed("pull-requests"),
             Self::Device => Cow::Borrowed("device"),
             Self::File => Cow::Borrowed("file"),
             Self::Addon(id) => Cow::Owned(format!("{}{id}", Self::ADDON_PREFIX)),
         }
+    }
+
+    /// Whether `raw` is a name the retired pull request surfaces were saved under.
+    pub(crate) fn names_retired_pull_requests(raw: &str) -> bool {
+        matches!(raw, "pull-request" | "pull-requests")
+            || raw.strip_prefix(Self::ADDON_PREFIX) == Some(RETIRED_PULL_REQUEST_ADDON_ID)
     }
 
     /// Parses the wire/storage representation produced by [`Self::as_serialized_str`].
@@ -84,7 +89,8 @@ impl RightPanelTab {
     /// The retired built-in strings `"api"`, `"mcp"` and `"linked-items"` decode straight into
     /// their catalog add-ons, so a saved session restores one canonical identity. The retired
     /// `"tasks"` surface decodes as the retired Tasks add-on ([`RETIRED_TASKS_ADDON_ID`]), which
-    /// clients drop on restore.
+    /// clients drop on restore. The retired pull request surfaces (`"pull-request"`,
+    /// `"pull-requests"` and their add-on) decode as Mission Control, which shows pull requests.
     #[must_use]
     pub fn from_serialized_str(raw: &str) -> Option<Self> {
         match raw {
@@ -96,8 +102,9 @@ impl RightPanelTab {
             "database" => Some(Self::Database),
             "mcp" => Some(Self::Addon(MCP_ADDON_ID.to_owned())),
             "tasks" => Some(Self::Addon(RETIRED_TASKS_ADDON_ID.to_owned())),
-            // Legacy `"pull-request"` sessions and tabs migrate directly into the unified tab.
-            "pull-request" | "pull-requests" => Some(Self::PullRequests),
+            raw if Self::names_retired_pull_requests(raw) => {
+                Some(Self::Addon(MISSION_CONTROL_ADDON_ID.to_owned()))
+            }
             "linked-items" => Some(Self::Addon(LINKED_ITEMS_ADDON_ID.to_owned())),
             "device" => Some(Self::Device),
             "file" => Some(Self::File),
@@ -182,13 +189,12 @@ impl RightPanelTab {
     /// Only real built-ins are listed. The API, MCP, Linked items and Mission Control surfaces
     /// are catalog add-ons; they keep their `R`, `I`, `L` and `K` shortcuts through
     /// [`Self::menu_shortcut`].
-    pub const MENU_ORDER: [Self; 7] = [
+    pub const MENU_ORDER: [Self; 6] = [
         Self::Browser,
         Self::Database,
         Self::Terminal,
         Self::Files,
         Self::Diff,
-        Self::PullRequests,
         Self::Device,
     ];
 
@@ -201,7 +207,6 @@ impl RightPanelTab {
             Self::Terminal => "T",
             Self::Files => "F",
             Self::Diff => "D",
-            Self::PullRequests => "P",
             Self::Device => "M",
             Self::Addon(id) => match id.as_str() {
                 API_ADDON_ID => "R",
@@ -423,7 +428,6 @@ mod surface_tests {
             (RightPanelTab::Terminal, "\"terminal\""),
             (RightPanelTab::Browser, "\"browser\""),
             (RightPanelTab::Database, "\"database\""),
-            (RightPanelTab::PullRequests, "\"pull-requests\""),
             (RightPanelTab::Device, "\"device\""),
             (RightPanelTab::File, "\"file\""),
             (
@@ -438,14 +442,13 @@ mod surface_tests {
                 serde_json::from_str(expected_json).expect("deserialize tab");
             assert_eq!(decoded, tab, "deserialize {expected_json}");
         }
-        // Legacy persisted `"pull-request"` migrates cleanly into `PullRequests`.
-        let legacy_pr: RightPanelTab =
-            serde_json::from_str("\"pull-request\"").expect("deserialize legacy pull-request");
-        assert_eq!(legacy_pr, RightPanelTab::PullRequests);
-        assert_eq!(
-            RightPanelTab::from_menu_shortcut("p"),
-            Some(RightPanelTab::PullRequests)
-        );
+        // Every retired pull request surface reads as Mission Control and is never written again.
+        for legacy in ["pull-request", "pull-requests", "addon:pull-request-addon"] {
+            let tab = RightPanelTab::from_serialized_str(legacy).expect(legacy);
+            assert_eq!(tab.addon_id(), Some(MISSION_CONTROL_ADDON_ID), "{legacy}");
+            assert_eq!(tab.as_serialized_str(), "addon:orbit", "{legacy}");
+        }
+        assert_eq!(RightPanelTab::from_menu_shortcut("p"), None);
         assert!(
             serde_json::from_str::<RightPanelTab>("\"addon:\"").is_err(),
             "empty addon id must fail deserialization"
@@ -501,15 +504,13 @@ mod surface_tests {
     }
 
     #[test]
-    fn menu_order_lists_only_real_builtins_and_keeps_pull_requests() {
-        assert_eq!(RightPanelTab::MENU_ORDER.len(), 7);
+    fn menu_order_lists_only_real_builtins() {
+        assert_eq!(RightPanelTab::MENU_ORDER.len(), 6);
         assert!(
             RightPanelTab::MENU_ORDER
                 .iter()
                 .all(|tab| tab.addon_id().is_none() && *tab != RightPanelTab::File)
         );
-        assert!(RightPanelTab::MENU_ORDER.contains(&RightPanelTab::PullRequests));
-        assert_eq!(RightPanelTab::PullRequests.menu_shortcut(), "P");
     }
 }
 

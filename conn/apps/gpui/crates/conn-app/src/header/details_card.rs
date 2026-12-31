@@ -849,6 +849,7 @@ fn render_version_control_section(
             let pr_url = pr.url.clone();
             rows = rows.child(
                 row_base(("thread-details-pr", idx), tokens)
+                    .test_support()
                     .a11y_button(
                         format!("thread-details.pr.{idx}"),
                         format!("Pull request {line}"),
@@ -857,11 +858,12 @@ fn render_version_control_section(
                     .hover(move |s| s.bg(highlight))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.toggle_thread_details(window, cx);
-                        app.open_pull_request_detail(
-                            pr_host.clone(),
-                            pr_repo.clone(),
+                        app.open_pull_request_link(
+                            pr_host.as_deref(),
+                            &pr_repo,
                             pr_number,
-                            pr_url.clone(),
+                            &pr_url,
+                            window,
                             cx,
                         );
                     }))
@@ -874,6 +876,7 @@ fn render_version_control_section(
         if rest > 0 {
             rows = rows.child(
                 row_base("thread-details-pr-toggle", tokens)
+                    .test_support()
                     .a11y_button(
                         "thread-details.pr.toggle",
                         if expanded {

@@ -97,8 +97,10 @@ impl PanelsFile {
             file.panels.name_browser_pages();
         }
         normalize_retired_panel_tabs(&mut file.panels);
+        file.sharing.tabs_sync.translate_retired_tabs();
         for other in &mut file.sharing.other_profiles {
             normalize_retired_panel_tabs(&mut other.panels);
+            other.sync.translate_retired_tabs();
         }
         Some(file)
     }
@@ -797,34 +799,24 @@ mod tests {
         assert!(saved_tasks_only.threads[0].tabs.is_empty());
         assert_eq!(saved_tasks_only.threads[0].active, None);
 
-        // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequests and deduplicates cleanly.
-        let pr_addon =
-            RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
-        let mut saved_pr = saved_with(
-            vec![
-                SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequests,
-                },
-                SavedSurface::Panel { tab: pr_addon },
-                SavedSurface::Panel {
-                    tab: RightPanelTab::Files,
-                },
-            ],
-            Some(2),
-        );
+        // Every retired pull request tab joins Mission Control's.
+        let mission_control = SavedSurface::Panel {
+            tab: RightPanelTab::Addon(conn_state::MISSION_CONTROL_ADDON_ID.to_owned()),
+        };
+        let files = SavedSurface::Panel {
+            tab: RightPanelTab::Files,
+        };
+        let retired = ["pull-requests", "addon:pull-request-addon", "pull-request"];
+        let mut tabs: Vec<_> = retired
+            .map(|raw| SavedSurface::Panel {
+                tab: legacy_tab(raw),
+            })
+            .into();
+        tabs.insert(1, files.clone());
+        let mut saved_pr = saved_with(tabs, Some(3));
         normalize_retired_panel_tabs(&mut saved_pr);
-        assert_eq!(
-            saved_pr.threads[0].tabs,
-            vec![
-                SavedSurface::Panel {
-                    tab: RightPanelTab::PullRequests,
-                },
-                SavedSurface::Panel {
-                    tab: RightPanelTab::Files,
-                },
-            ]
-        );
-        assert_eq!(saved_pr.threads[0].active, Some(1));
+        assert_eq!(saved_pr.threads[0].tabs, vec![mission_control, files]);
+        assert_eq!(saved_pr.threads[0].active, Some(0));
     }
 
     #[test]
@@ -833,6 +825,10 @@ mod tests {
             ("api", crate::panels::addons::API_CLIENT_ADDON_ID),
             ("mcp", crate::panels::addons::MCP_ADDON_ID),
             ("linked-items", crate::panels::addons::LINKED_ITEMS_ADDON_ID),
+            (
+                "pull-requests",
+                crate::panels::addons::MISSION_CONTROL_ADDON_ID,
+            ),
         ] {
             let canonical = RightPanelTab::Addon(id.to_owned());
             // An older app saved the retired built-in string next to the add-on.

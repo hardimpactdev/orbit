@@ -706,7 +706,6 @@ fn right_panel_tab_icon(tab: &RightPanelTab) -> IconName {
         RightPanelTab::Browser => IconName::Globe,
         RightPanelTab::Database => IconName::Database,
         RightPanelTab::Addon(_) => IconName::Plug,
-        RightPanelTab::PullRequests => IconName::GitPullRequest,
         RightPanelTab::Device => IconName::Smartphone,
         RightPanelTab::File => IconName::File,
     }

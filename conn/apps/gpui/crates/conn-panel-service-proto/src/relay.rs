@@ -115,10 +115,8 @@ pub enum HostPanelAction {
         url: String,
     },
     OpenPullRequestsInbox,
-    /// The pull request page holds a comment or an edit that is not sent, or no longer does. While
-    /// it does, it refuses to follow its tab or to close with it, and Conn asks again after `false`.
-    /// That is all this does: it can be late or lost, so it permits nothing. Never says what the text
-    /// is.
+    /// A page's report of text that is not sent, from the retired Pull requests panel. Conn accepts
+    /// it and does nothing. It stays on the wire so that this version still reads an older service.
     PullRequestDraft {
         unsent: bool,
     },
@@ -419,7 +417,7 @@ pub enum ForwardOutcome {
     },
     /// The Conn server answered with a domain error.
     RpcDomainError { error: Value },
-    /// The connection to the Conn server failed.
+    /// The connection to the Conn server failed, or the page a host action reached did not do it.
     UpstreamConnectionError { error: String },
     /// The panel's thread has no Conn server connection.
     NoConnection,
