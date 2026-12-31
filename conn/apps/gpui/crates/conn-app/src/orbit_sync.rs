@@ -196,6 +196,17 @@ pub(crate) fn device_refusal(error: &ProfileError) -> Option<TasksErrorReason> {
     }
 }
 
+/// The Hub refused this device. It stands until the Hub admits the device, also while the user has Conn ask again: a Mac
+/// may read its profile and its own nodes without access to the Hub itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) reason: TasksErrorReason,
+    /// The follower was refused, so only the Hub's answer to it ends this. Otherwise Conn's own next read does.
+    pub(crate) of_follower: bool,
+    /// The user had Conn ask again, and the Hub has not decided yet.
+    pub(crate) asked_again: bool,
+}
+
 /// How long to wait before the fleet is read again after `failures` earlier waits: 1, 2, 4, 8,
 /// then 15 seconds.
 #[must_use]
@@ -642,8 +653,8 @@ pub(crate) struct OrbitSyncState {
     pub(crate) fleet_generation: u64,
     /// The last fleet read got no answer, so what else a notice asked for may be old as well.
     pub(crate) fleet_away: bool,
-    /// The Hub refused this device: nothing asks it in the background until the user does.
-    pub(crate) refused: Option<TasksErrorReason>,
+    /// The Hub refused this device: nothing asks it in the background until it admits the device again.
+    pub(crate) refused: Option<Refusal>,
     pub(crate) sessions: OrbitSessionStore,
     pub(crate) active_server_id: Option<String>,
     pub(crate) connecting_server_id: Option<String>,

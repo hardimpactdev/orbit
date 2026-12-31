@@ -98,6 +98,12 @@ impl OrbitTasksRuntime {
         self.refusal.clone()
     }
 
+    /// Changes each time the Hub admits this device ([`TasksFollower::admitted`]). `None` without a follower.
+    #[must_use]
+    pub fn admitted(&self) -> Option<watch::Receiver<u64>> {
+        self.follower.as_ref().map(TasksFollower::admitted)
+    }
+
     /// Lets the follower ask the Hub again once this device's access was refreshed.
     pub fn retry_after_access_refresh(&self) {
         if let Some(follower) = &self.follower {

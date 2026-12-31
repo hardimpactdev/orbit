@@ -437,6 +437,8 @@ struct Outage {
     answers: std::sync::Mutex<Answers>,
     /// Lets the answers of [`Answers::Grants`] but the refusal go.
     opens: tokio::sync::watch::Sender<bool>,
+    /// Whether `/realtime` is answered. Until then it is only asked for.
+    decides: tokio::sync::watch::Sender<bool>,
     /// The panels of the profile this device is bound to, if it is.
     panels: std::sync::Mutex<Option<serde_json::Value>>,
     asked: std::sync::Mutex<Vec<String>>,
@@ -473,6 +475,7 @@ impl HubTransport for Outage {
         let answers = *self.answers.lock().unwrap();
         let waits = matches!(answers, Answers::Grants(_)) && request.path != "/realtime";
         let mut opens = self.opens.subscribe();
+        let decides = (request.path == "/realtime").then(|| self.decides.subscribe());
         let answer = match answers {
             Answers::Grants(_) if request.path == "/realtime" => answer(
                 403,
@@ -531,7 +534,11 @@ impl HubTransport for Outage {
                             contract[if bound { "bound" } else { "unbound" }].clone(),
                         )
                     }
-                    "/realtime" => answer(503, json!({"error": {"code": "unavailable"}})),
+                    // It admits this device, and has nothing to follow it with.
+                    "/realtime" => answer(
+                        200,
+                        json!({"data": {"auth_endpoint": "/api/v1/realtime/auth", "url": null}}),
+                    ),
                     _ => answer(200, json!({"data": []})),
                 }
             }
@@ -539,6 +546,9 @@ impl HubTransport for Outage {
         Box::pin(async move {
             if waits {
                 let _ = opens.wait_for(|open| *open).await;
+            }
+            if let Some(mut decides) = decides {
+                let _ = decides.wait_for(|decides| *decides).await;
             }
             answer
         })
@@ -560,6 +570,7 @@ impl Away {
         let hub = Arc::new(Outage {
             answers: std::sync::Mutex::new(Answers::Lists("mini")),
             opens: tokio::sync::watch::channel(false).0,
+            decides: tokio::sync::watch::channel(true).0,
             panels: std::sync::Mutex::default(),
             asked: std::sync::Mutex::default(),
         });
@@ -1057,6 +1068,76 @@ fn refreshing_devices_lists_the_simulators_of_a_granted_mac(cx: &mut TestAppCont
     relay_task.abort();
 }
 
+/// Refresh asks for access again, and the profile and the fleet may come before the Hub decides. Until it has, the refusal
+/// stands: the one list of the Refresh is not read again, nor retried, and nothing else is asked.
+#[gpui_kit::test]
+fn a_refresh_leaves_the_refusal_until_the_hub_decides(cx: &mut TestAppContext) {
+    use crate::orbit_sync::OrbitSyncStatus;
+    const TOKEN: &str = "/nodes/mini/devices/token";
+    let away = Away::open(cx);
+    let drops = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (relay, relay_task) = simulator_relay(drops.clone());
+    cx.update(|cx| {
+        let panel = away.app.read(cx).right_panel_for_test().clone();
+        let device = panel.read(cx).device_for_test().expect("Devices").clone();
+        device.update(cx, |device, _| device.set_relay_for_test(relay));
+    });
+    away.hub.answer(Answers::Grants("mini"));
+    away.hub.opens.send_replace(true);
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+        })
+    });
+    let refused = OrbitSyncStatus::Refused(conn_desktop::orbit::TasksErrorReason::AccessRequired);
+    wait_until(cx, |cx| away.says(cx) == refused);
+    let refresh = |cx: &mut TestAppContext| {
+        away.hub.decides.send_replace(false);
+        let read = away.hub.asked_for("/me");
+        click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+        wait_until(cx, |cx| {
+            away.hub.asked_for("/me") > read
+                && matches!(away.says(cx), OrbitSyncStatus::Unbound { .. })
+        });
+        for _ in 0..3 {
+            away.settle(cx);
+        }
+    };
+    let look_around = |cx: &mut TestAppContext| {
+        away.reconnects();
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        away.is_quiet(cx);
+    };
+    for (round, relay_drops) in [false, true].into_iter().enumerate() {
+        drops.store(relay_drops, std::sync::atomic::Ordering::SeqCst);
+        refresh(cx);
+        assert_eq!(away.hub.asked_for(TOKEN), round + 1, "one list each");
+        let asked = away.hub.asked();
+        look_around(cx);
+        assert_eq!(away.hub.asked(), asked, "undecided");
+        away.hub.decides.send_replace(true);
+        wait_until(cx, |cx| away.says(cx) == refused);
+        away.settle(cx);
+        assert_eq!(away.hub.asked_for(TOKEN), round + 1, "refused again");
+    }
+
+    // The Hub admits it: everything goes on by itself.
+    away.hub.answer(Answers::Lists("nick"));
+    refresh(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    let asked = away.hub.asked();
+    look_around(cx);
+    assert_eq!(away.hub.asked(), asked, "undecided");
+    away.hub.decides.send_replace(true);
+    wait_until(cx, |_| away.hub.asked() > asked);
+    away.settle(cx);
+    away.reconnects_and_reads(cx);
+    relay_task.abort();
+}
+
 /// The route menu of a hosted panel lists the Instances of its Project, read at each opening. After a refusal it shows
 /// the ones it had.
 #[gpui_kit::test]
@@ -1411,6 +1492,7 @@ fn an_agent_shows_a_granted_mac_after_a_refusal_from_another_tab(cx: &mut TestAp
     let refusing = Arc::new(Outage {
         answers: std::sync::Mutex::new(Answers::Refuses("node_access.required")),
         opens: tokio::sync::watch::channel(false).0,
+        decides: tokio::sync::watch::channel(true).0,
         panels: std::sync::Mutex::default(),
         asked: std::sync::Mutex::default(),
     });

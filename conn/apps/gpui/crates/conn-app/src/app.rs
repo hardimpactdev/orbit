@@ -1439,7 +1439,7 @@ impl ConnMacApp {
             if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
                 Self::pump_panel_route_invalidations(rx, cx);
             }
-            Self::pump_orbit_refusals(app.orbit_tasks.refusal(), cx);
+            Self::pump_orbit_access(&app.orbit_tasks, cx);
             Self::start_orbit_profile_channel_renewal(cx);
             Self::start_project_sync_refresh(cx);
         }

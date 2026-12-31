@@ -5,7 +5,7 @@ use gpui_kit::Context;
 use super::ConnMacApp;
 use super::tab_sync::worth_retrying;
 use crate::orbit_sync::{
-    OrbitSyncStatus, ProfileFetchDone, ProfileRequest, ProfileTrigger, device_refusal,
+    OrbitSyncStatus, ProfileFetchDone, ProfileRequest, ProfileTrigger, Refusal, device_refusal,
     fleet_retry_pause,
 };
 use conn_desktop::orbit::{ProfileError, ProfileResult, TasksErrorReason};
@@ -71,17 +71,18 @@ impl ConnMacApp {
         .detach();
     }
 
-    /// Takes over each refusal of this device that the shared follower meets.
-    pub(super) fn pump_orbit_refusals(
-        mut refusal: tokio::sync::watch::Receiver<Option<TasksErrorReason>>,
+    /// Takes over what the shared follower learns of this device's access: each refusal, and each time the Hub admits it.
+    pub(super) fn pump_orbit_access(
+        tasks: &crate::orbit_tasks::OrbitTasksRuntime,
         cx: &mut Context<'_, Self>,
     ) {
+        let mut refusal = tasks.refusal();
         cx.spawn(async move |this, cx| {
             loop {
                 let reason = *refusal.borrow_and_update();
                 if let Some(reason) = reason
                     && this
-                        .update(cx, |app, cx| app.device_refused(reason, cx))
+                        .update(cx, |app, cx| app.device_refused(reason, true, cx))
                         .is_err()
                 {
                     break;
@@ -92,12 +93,33 @@ impl ConnMacApp {
             }
         })
         .detach();
+        let Some(mut admitted) = tasks.admitted() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while admitted.changed().await.is_ok() {
+                if this.update(cx, |app, cx| app.device_admitted(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// The Hub refused this device: Conn says so, keeps what it shows, and asks nothing by itself
-    /// until [`Self::retry_orbit_access`].
-    fn device_refused(&mut self, reason: TasksErrorReason, cx: &mut Context<'_, Self>) {
-        self.orbit.refused = Some(reason);
+    /// until the Hub admits this device again. `of_follower` says who was refused ([`Refusal`]).
+    fn device_refused(
+        &mut self,
+        reason: TasksErrorReason,
+        of_follower: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let before = self.orbit.refused.is_some_and(|before| before.of_follower);
+        self.orbit.refused = Some(Refusal {
+            reason,
+            of_follower: of_follower || before,
+            asked_again: false,
+        });
         self.orbit.status = OrbitSyncStatus::Refused(reason);
         if reason == TasksErrorReason::NotANode {
             // Whose Projects these are is no longer known. A Mac without Hub authority may still
@@ -112,13 +134,33 @@ impl ConnMacApp {
     }
 
     /// The user has Conn ask the Hub again, so this device's access may have been refreshed. The
-    /// follower that stopped goes on; no other one starts. Returns whether the Hub had refused it.
+    /// follower that stopped goes on; no other one starts. The refusal stands until the Hub decided.
+    /// Returns whether there is one.
     fn retry_orbit_access(&mut self) -> bool {
-        let refused = self.orbit.refused.take().is_some();
-        if refused {
-            self.orbit_tasks.retry_after_access_refresh();
+        let Some(refused) = &mut self.orbit.refused else {
+            return false;
+        };
+        refused.asked_again = true;
+        // What a read from before still answers says nothing of the access now.
+        self.orbit.fleet_generation += 1;
+        self.orbit_tasks.retry_after_access_refresh();
+        true
+    }
+
+    /// The Hub admits this device, which ends a refusal the user had Conn ask about again.
+    fn device_admitted(&mut self, cx: &mut Context<'_, Self>) {
+        if !self
+            .orbit
+            .refused
+            .is_some_and(|refused| refused.asked_again)
+        {
+            return;
         }
-        refused
+        self.orbit.refused = None;
+        self.sync_device_fleet(cx);
+        if self.orbit.fleet_away {
+            self.refresh_orbit_fleet(cx);
+        }
     }
 
     /// Checks the current profile binding periodically so the follower can pick up changes.
@@ -358,7 +400,7 @@ impl ConnMacApp {
             }
             Err(err) => {
                 if let Some(reason) = device_refusal(&err) {
-                    self.device_refused(reason, cx);
+                    self.device_refused(reason, false, cx);
                     return false;
                 }
                 let again = worth_retrying(&err);
@@ -411,7 +453,8 @@ impl ConnMacApp {
     ) {
         self.orbit.install_profile_hub(hub);
         self.orbit_tasks = std::sync::Arc::new(tasks);
-        Self::pump_orbit_refusals(self.orbit_tasks.refusal(), cx);
+        let tasks = std::sync::Arc::clone(&self.orbit_tasks);
+        Self::pump_orbit_access(&tasks, cx);
     }
 
     #[cfg(test)]
@@ -502,7 +545,7 @@ impl ConnMacApp {
     /// Syncs workspaces, appearance, and desktop settings from Orbit Hub on `live::RT`. One
     /// read runs at a time: a request while one runs is read once right after it
     /// ([`crate::orbit_sync::ProfileFetches`]). After the Hub refused this device only a read the
-    /// user asked for starts, and it ends the refusal.
+    /// user asked for starts, and it asks for access again.
     pub(crate) fn sync_orbit_profile(
         &mut self,
         allow_theme_adopt: bool,
@@ -595,6 +638,8 @@ impl ConnMacApp {
                 app.finish_profile_fetch(generation, request, outcome, cx);
                 // Another Hub identity starts its own.
                 if fleet_unread && fleet_generation == app.orbit.fleet_generation {
+                    // Read once the Hub admits this device, if it has not decided yet.
+                    app.orbit.fleet_away |= app.orbit.refused.is_some();
                     app.refresh_orbit_fleet(cx);
                 }
             });
@@ -619,7 +664,16 @@ impl ConnMacApp {
             ProfileTrigger::Bind | ProfileTrigger::Create
         ) && let Some(reason) = outcome.as_ref().err().and_then(device_refusal)
         {
-            self.device_refused(reason, cx);
+            self.device_refused(reason, false, cx);
+        }
+        // Without a refused follower this answer is the Hub's decision.
+        if outcome.is_ok()
+            && self
+                .orbit
+                .refused
+                .is_some_and(|refused| refused.asked_again && !refused.of_follower)
+        {
+            self.orbit.refused = None;
         }
         // Most notices are about another section, such as a tab opened elsewhere: they say nothing
         // about the theme shown here.
@@ -634,7 +688,8 @@ impl ConnMacApp {
             && appearance == Some((snapshot.profile_id, snapshot.appearance_version));
         self.finish_orbit_fetch(outcome, request.allow_theme_adopt && !same_theme, cx);
         if let Some((generation, next)) = next {
-            if self.orbit.refused.is_some() {
+            let asks = |refused: Refusal| refused.asked_again && !next.trigger.is_background();
+            if self.orbit.refused.is_some_and(|refused| !asks(refused)) {
                 let _ = self.orbit.profile_fetches.finish(generation);
             } else {
                 self.start_profile_read(generation, next, cx);
@@ -756,9 +811,9 @@ impl ConnMacApp {
                 self.advance_draft_machine(cx);
             }
         }
-        if let Some(reason) = self.orbit.refused {
+        if let Some(refused) = self.orbit.refused.filter(|refused| !refused.asked_again) {
             // A read from before the refusal is shown, but the refusal still stands.
-            self.orbit.status = OrbitSyncStatus::Refused(reason);
+            self.orbit.status = OrbitSyncStatus::Refused(refused.reason);
         }
         // Another profile, Hub or account hides the brief submissions made under the old one.
         self.push_brief_submissions(cx);
