@@ -102,15 +102,26 @@ fn repository(p: &Project) -> Result<Repository, SourceError> {
     }
 }
 
-/// An installation token of the stored App with `contents: read` on the repository; none when no App is stored or
-/// it is not installed there, or GitHub refuses (Orbit's `RepositoryReadAccess`).
-async fn contents_token(app_state: &AppState, repository: &Repository) -> Option<String> {
-    crate::github::read_cache::resolve()
-        .await
-        .ok()?
+/// An installation token of the stored App with `contents: read` on the repository.
+///
+/// Returns `Ok(None)` only when no App is stored or it is not installed on `repository`, so public repositories can
+/// still be read without a credential. Transient mint or key failures stay errors instead of falling back to
+/// unauthenticated GitHub requests and burning the unauthenticated IP quota.
+async fn contents_token(
+    app_state: &AppState,
+    repository: &Repository,
+) -> Result<Option<String>, GitHubError> {
+    let Ok(cache) = crate::github::read_cache::resolve().await else {
+        return Ok(None);
+    };
+    match cache
         .token(&app_state.github_api, repository, Permission::Contents)
         .await
-        .ok()
+    {
+        Ok(token) => Ok(Some(token)),
+        Err(GitHubError::Missing | GitHubError::NotInstalled) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A GET of GitHub's API with the walk's read token when the App gives one. Answers the status and the body.
@@ -164,7 +175,7 @@ async fn get_query(
         .map_err(|e| format!("GitHub: {}", redact_api_error(&e)))?;
     let status = res.status().as_u16();
     if token.is_some()
-        && matches!(status, 401 | 403 | 404)
+        && matches!(status, 401 | 403)
         && res.rate_limit().is_none()
         && let Ok(cache) = crate::github::read_cache::resolve().await
     {
@@ -212,7 +223,9 @@ pub async fn head(app_state: &AppState, p: &Project, branch: &str) -> Result<Str
         repository.name,
         branch_path(branch)
     );
-    let token = contents_token(app_state, &repository).await;
+    let token = contents_token(app_state, &repository)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
     match get(app_state, &repository, token.as_deref(), &path).await {
         Ok((200, body)) => body["object"]["sha"]
             .as_str()
@@ -265,7 +278,9 @@ pub async fn commits(
     base: &str,
 ) -> Result<Commits, SourceError> {
     let repository = repository(p)?;
-    let token = contents_token(app_state, &repository).await;
+    let token = contents_token(app_state, &repository)
+        .await
+        .map_err(|e| SourceError::GateUnavailable(e.to_string()))?;
     let repo = format!("{}/{}", repository.owner, repository.name);
     let rows: Vec<GitHubCommit> = serde_json::from_value(
         get_ok_query(
@@ -322,7 +337,10 @@ pub async fn is_ancestor(
         return Some(true);
     }
     let repository = repository(p).ok()?;
-    let token = contents_token(app_state, &repository).await?;
+    let token = contents_token(app_state, &repository)
+        .await
+        .ok()
+        .flatten()?;
     let path = format!(
         "/repos/{}/{}/compare/{ancestor}...{descendant}",
         repository.owner, repository.name
@@ -589,6 +607,58 @@ mod tests {
         assert_eq!(err, SourceError::GateUnreadable);
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn only_auth_failures_evict_source_and_check_tokens() {
+        use crate::github::{checks::required_check, read_cache};
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+
+        store_app(TEST_KEY).await;
+        let state = app_state().await;
+        let repo = Repository::parse("a/shop").unwrap();
+        let cache = read_cache::resolve().await.unwrap();
+        for (permission, grant) in [
+            (Permission::Contents, "contents"),
+            (Permission::Checks, "checks"),
+        ] {
+            cache.clear();
+            let http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with("*/access_tokens", json!({
+                    "token": "ghs_read",
+                    "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                    "permissions": {(grant): "read"},
+                }))
+                .with("*/commits/*", client::sequence().push(404).push(500).push(401).push(403))
+                .prevent_stray_requests();
+            let read = || cache.token(&state.github_api, &repo, permission);
+            for (status, expected_mints) in [(404, 1), (500, 1), (401, 2), (403, 3)] {
+                if permission == Permission::Contents {
+                    let token = read().await.unwrap();
+                    assert_eq!(
+                        get(&state, &repo, Some(&token), "/repos/a/shop/commits/main")
+                            .await
+                            .unwrap()
+                            .0,
+                        status
+                    );
+                } else {
+                    assert!(required_check(&state, &repo, &sha(1), "CI").await.is_err());
+                }
+                read().await.unwrap();
+                for suffix in ["/installation", "/access_tokens"] {
+                    assert_eq!(
+                        http.sent()
+                            .iter()
+                            .filter(|r| r.url().ends_with(suffix))
+                            .count(),
+                        expected_mints,
+                        "{permission:?} {status} {suffix}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A compare GitHub answers `404` with the App's token cannot tell: never `Some(false)`, so a caller does not act
     /// on a commit GitHub has not indexed yet.
     #[laravel::test(app = crate::app::testing)]
@@ -601,6 +671,35 @@ mod tests {
         assert_eq!(is_ancestor(&app_state, &p, &sha(1), &sha(2)).await, None);
         // The compare was read with a token, so the `404` is GitHub's answer to it.
         assert_eq!(github.mints().len(), 1);
+    }
+
+    /// A transient token-mint outage fails `head` and `commits` directly instead of falling back to unauthenticated
+    /// GitHub API requests that burn the 60/hr unauthenticated IP quota.
+    #[laravel::test(app = crate::app::testing)]
+    async fn token_mint_failure_does_not_fall_back_to_unauthenticated_source_reads() {
+        use crate::github::read_cache;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+
+        store_app(TEST_KEY).await;
+        let state = app_state().await;
+        read_cache::resolve().await.unwrap().clear();
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", client::response().status(503))
+            .prevent_stray_requests();
+        let p = project("github_app", "github.com/a/shop");
+
+        let err = head(&state, &p, "main").await.unwrap_err();
+        assert_eq!(err.code(), "source.head_unavailable");
+        let err = commits(&state, &p, "main", &sha(1)).await.unwrap_err();
+        assert_eq!(err.code(), "instance.auto_deploy_gate_unavailable");
+        assert!(
+            http.sent()
+                .iter()
+                .all(|r| r.url().ends_with("/installation") || r.url().ends_with("/access_tokens")),
+            "source reads must not run unauthenticated after token-mint failure: {:?}",
+            http.sent().iter().map(|r| r.url()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

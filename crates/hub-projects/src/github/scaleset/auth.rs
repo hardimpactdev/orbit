@@ -82,7 +82,7 @@ pub async fn verify_org_installation(
     organization: &str,
     expected_installation_id: i64,
 ) -> Result<OrgInstallation, ScaleSetError> {
-    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let jwt = Zeroizing::new(credentials.jwt().await.map_err(map_cred_err)?);
     let path = format!("/orgs/{organization}/installation");
     let response = send(request(Method::GET, api, &path).token(jwt.as_str()))
         .await
@@ -171,7 +171,7 @@ pub async fn verify_repo_installation(
             "private repository proof requires a positive pinned repository ID".into(),
         ));
     }
-    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let jwt = Zeroizing::new(credentials.jwt().await.map_err(map_cred_err)?);
     let path = format!(
         "/repos/{}/{}/installation",
         target.organization, target.repository_name
@@ -292,7 +292,7 @@ async fn mint_restricted_for_private_repo(
             "private repository token mint requires a positive pinned repository ID".into(),
         ));
     }
-    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let jwt = Zeroizing::new(credentials.jwt().await.map_err(map_cred_err)?);
     let body = json!({
         "repository_ids": [target.repository_id],
         "permissions": wanted,
@@ -539,7 +539,7 @@ async fn mint_restricted(
     repository_name: Option<&str>,
     wanted: &BTreeMap<String, String>,
 ) -> Result<RedactedSecret, ScaleSetError> {
-    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let jwt = Zeroizing::new(credentials.jwt().await.map_err(map_cred_err)?);
     let body = match repository_name {
         Some(repo) => json!({"repositories": [repo], "permissions": wanted}),
         None => json!({"permissions": wanted}),
