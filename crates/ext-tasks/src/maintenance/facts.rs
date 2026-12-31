@@ -62,7 +62,7 @@ struct Complete {
     at: DateTime<Utc>,
 }
 
-/// How old [`Complete`] may be for a scrape: one interval between two. [`tick`] renews it every [`PERIOD`], so it only gets old
+/// How old [`Complete`] may be for a scrape: the time from one to the next. [`tick`] renews it every [`PERIOD`], so it only gets old
 /// when the node cannot follow.
 const EXPIRES: TimeDelta = TimeDelta::seconds(SCRAPE_SECONDS);
 
