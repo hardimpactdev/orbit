@@ -271,13 +271,15 @@ impl Delivery {
         lines
     }
 
-    /// The attached files as data for a reviewer's prompt, one line each. A path passes the redaction every shown text does.
+    /// The attached files as data for a reviewer's prompt, one line each. A path passes the redaction every shown text does,
+    /// so it may not name the file: the ID does. It counts from E1 in the receipt's order, as Conn Server's list does.
     pub(crate) fn attachment_lines(&self) -> Vec<String> {
         self.attachments
             .iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(index, file)| {
                 let path = orbit_redact::redact_credentials(&file.path);
-                format!("{path} ({} bytes)", file.bytes)
+                format!("E{}: {path} ({} bytes)", index + 1, file.bytes)
             })
             .collect()
     }
@@ -1864,8 +1866,24 @@ mod tests {
         assert_eq!(
             delivery.attachment_lines(),
             [
-                "logs/test.log (12 bytes)",
-                "screenshots/home.png (34 bytes)"
+                "E1: logs/test.log (12 bytes)",
+                "E2: screenshots/home.png (34 bytes)"
+            ]
+        );
+        // Two files named by their digest, as a content-addressed tool names them, stay apart without showing the digest.
+        let named = [("a1", 1), ("b2", 2)].map(|(digits, bytes)| {
+            file(
+                &format!("screenshots/{}.png", digits.repeat(32)),
+                bytes,
+                "a",
+            )
+        });
+        let hashed = read(json!(named)).unwrap().attachment_lines();
+        assert_eq!(
+            hashed,
+            [
+                "E1: screenshots/[REDACTED].png (1 bytes)",
+                "E2: screenshots/[REDACTED].png (2 bytes)"
             ]
         );
         // What Orbit stores reads back the same, and a receipt without files stays as it was.
@@ -1902,6 +1920,47 @@ mod tests {
             assert!(read(refused.clone()).is_err(), "{refused}");
         }
     }
+
+    /// A 2x2 RGB image, one red and one blue row.
+    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x11IDATx\xdac8!'\x07D\x0c`\xf2\x04\x00\x1c~\x04\x11\xf03\xd5\x06\x00\x00\x00\x00IEND\xaeB`\x82";
+
+    /// Decodes `png` down to its pixels and answers its size and raw rows. An image that nobody can show fails.
+    fn decode_png(png: &[u8]) -> String {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        const DECODE: &str = r#"
+import struct, sys, zlib
+data = sys.stdin.buffer.read()
+assert data[:8] == b"\x89PNG\r\n\x1a\n", "signature"
+at, kinds, body = 8, [], {}
+while at < len(data):
+    size, kind = struct.unpack(">I4s", data[at:at + 8])
+    content = data[at + 8:at + 8 + size]
+    assert struct.unpack(">I", data[at + 8 + size:at + 12 + size])[0] == zlib.crc32(kind + content), "checksum"
+    kinds.append(kind)
+    body[kind] = content
+    at += 12 + size
+assert kinds == [b"IHDR", b"IDAT", b"IEND"], "chunks"
+width, height, depth, colour = struct.unpack(">IIBB", body[b"IHDR"][:10])
+pixels = zlib.decompress(body[b"IDAT"])
+assert (depth, colour, len(pixels)) == (8, 2, height * (1 + 3 * width)), "pixels"
+print(width, height, pixels.hex())
+"#;
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", DECODE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(png).unwrap();
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "the image does not decode");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    const PIXELS: &str = "2 2 00c81e1ec81e1e001e1ec81e1ec8";
 
     /// Runs the installed helper in `checkout` and answers its output, or its errors.
     fn helper(checkout: &Path, id: &str, receipt: &Value) -> Result<String, String> {
@@ -1948,7 +2007,8 @@ mod tests {
         git(&checkout, &["commit", "-q", "--allow-empty", "-m", "init"]);
         let head = git(&checkout, &["rev-parse", "HEAD"]);
         let log = "3 passed\n".repeat(20_000);
-        let png = b"\x89PNG\r\n\x1a\nsynthetic image".as_slice();
+        let png = PNG;
+        assert_eq!(decode_png(png), PIXELS);
         std::fs::write(sources.join("run.log"), &log).unwrap();
         std::fs::write(sources.join("home.png"), png).unwrap();
         let attach =

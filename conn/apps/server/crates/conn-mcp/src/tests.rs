@@ -17,6 +17,50 @@ use crate::{
 
 const ROOT: &str = "/tmp/conn-mcp-test-project";
 
+/// A 2x2 RGB image, one red and one blue row.
+pub(crate) const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x11IDATx\xdac8!'\x07D\x0c`\xf2\x04\x00\x1c~\x04\x11\xf03\xd5\x06\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// [`PNG`] with its rows the other way round.
+pub(crate) const OTHER_PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x11IDATx\xdac\x90\x93;\x01D\x0c'\xc04\x00\x1c~\x04\x11\xb3K3e\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// Decodes `png` down to its pixels and answers its size and raw rows. An image that nobody can show fails.
+pub(crate) fn decode_png(png: &[u8]) -> String {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    const DECODE: &str = r#"
+import struct, sys, zlib
+data = sys.stdin.buffer.read()
+assert data[:8] == b"\x89PNG\r\n\x1a\n", "signature"
+at, kinds, body = 8, [], {}
+while at < len(data):
+    size, kind = struct.unpack(">I4s", data[at:at + 8])
+    content = data[at + 8:at + 8 + size]
+    assert struct.unpack(">I", data[at + 8 + size:at + 12 + size])[0] == zlib.crc32(kind + content), "checksum"
+    kinds.append(kind)
+    body[kind] = content
+    at += 12 + size
+assert kinds == [b"IHDR", b"IDAT", b"IEND"], "chunks"
+width, height, depth, colour = struct.unpack(">IIBB", body[b"IHDR"][:10])
+pixels = zlib.decompress(body[b"IDAT"])
+assert (depth, colour, len(pixels)) == (8, 2, height * (1 + 3 * width)), "pixels"
+print(width, height, pixels.hex())
+"#;
+    let mut child = Command::new("python3")
+        .args(["-I", "-c", DECODE])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(png).unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "the image does not decode");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+pub(crate) const PIXELS: &str = "2 2 00c81e1ec81e1e001e1ec81e1ec8";
+
 pub(crate) struct Fixture {
     pub(crate) service: Arc<McpService>,
     dir: PathBuf,

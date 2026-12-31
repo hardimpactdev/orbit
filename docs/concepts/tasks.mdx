@@ -310,7 +310,7 @@ The helper copies each file to `<git-common-dir>/orbit/evidence/<handoff-id>/`, 
 
 A symbolic link, an empty file or a file outside these limits refuses the whole receipt, and nothing is written.
 
-The review prompt lists the files of the delivery it checks, and the reviewer opens them with `orbit_review_read`. The review is bound to that delivery's handoff ID, its commit and the digest of its files. A retry of the review reads the same files. A repair is a new delivery, so its reviewer sees only what the repair attached. A file that is missing or was changed after Orbit accepted the delivery is refused, and the review goes on without it.
+The review prompt lists the files of the delivery it checks with an ID such as `E1`, and the reviewer passes that ID to `orbit_review_read` to open one. A name that looks like a credential, such as a digest, is redacted in the list, but its ID still opens the file. The review is bound to that delivery's handoff ID, its commit and the digest of its files. A retry of the review reads the same files. A repair is a new delivery, so its reviewer sees only what the repair attached. A file that is missing or was changed after Orbit accepted the delivery is refused, and the review goes on without it.
 
 These files are the implementer's claims. Orbit redacts credentials from a log as the reviewer reads it, but it cannot redact a screenshot, so sanitize files before attaching them. They never count as a verified check. They stay in the task instance and are gone when it is removed.
 

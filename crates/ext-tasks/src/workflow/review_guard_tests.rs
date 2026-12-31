@@ -233,6 +233,15 @@ pub(super) async fn deliver_receipt(task: i64, run: &str, receipt: &Value) {
 /// The check Operation as `check::start` runs it, minus the node: a refused delivery fails with the refusal, any
 /// other passes. Returns the check's failure.
 pub(super) async fn run_check(task: i64) -> Option<Refusal> {
+    run_check_as(task, task_checks::Kind::Command).await
+}
+
+/// [`run_check`] of a check of `kind`. One without a command only verifies the commit and prints nothing.
+pub(super) async fn run_check_as(task: i64, kind: task_checks::Kind) -> Option<Refusal> {
+    let printed = match kind {
+        task_checks::Kind::Command => "ok",
+        task_checks::Kind::Verification => "",
+    };
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refused = check::refusal(task, &pending).await.unwrap();
     let result = Ok(Checked {
@@ -240,11 +249,11 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code: i64::from(refused.is_some()),
-        output: refused.unwrap_or("ok").into(),
+        output: refused.unwrap_or(printed).into(),
         report: None,
     });
     let run = task_checks::Run {
-        kind: task_checks::Kind::Command,
+        kind,
         refusal: refused,
     };
     Box::pin(tasks::transaction(async {

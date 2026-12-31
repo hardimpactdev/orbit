@@ -1274,7 +1274,7 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     assert_eq!(ready["readOnly"], true);
     // The implementer's helper stores a log and an image beside the receipt of its own handoff.
     let delivery = conn_support::uuid_v4();
-    let png = b"\x89PNG\r\n\x1a\nsynthetic image";
+    let png = super::PNG;
     let sources = r.f.dir.join("evidence-sources");
     std::fs::create_dir(&sources).unwrap();
     std::fs::write(sources.join("run.log"), "3 passed\n").unwrap();
@@ -1432,20 +1432,35 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     assert_eq!(log["text"], "3 passed\n");
     assert_eq!(log["delivery"], json!(delivery));
     assert_ne!(log["delivery"], json!(key));
-    let shot = json!({"name":"orbit_review_read","arguments":{"view":"evidence","path":"screenshots/home.png"}});
+    let list = reviewer
+        .ok("orbit_review_read", json!({"view":"evidence"}))
+        .await;
+    assert_eq!(list["files"][1]["path"], "screenshots/home.png");
+    let shot = json!({"name":"orbit_review_read","arguments":{"view":"evidence","path":list["files"][1]["id"]}});
     let shot = reviewer.request("tools/call", shot).await["result"].take();
     assert_eq!(shot["isError"], false);
+    let image = &shot["content"][1];
     assert_eq!(
-        shot["content"][1],
-        json!({"type":"image","mimeType":"image/png","data":conn_support::base64::encode(png)})
+        (&image["type"], &image["mimeType"]),
+        (&json!("image"), &json!("image/png"))
     );
+    // The bytes that arrive are the known image, and it decodes to its pixels.
+    let received = conn_support::base64::decode(image["data"].as_str().unwrap()).unwrap();
+    assert_eq!(received, png);
+    assert_eq!(super::decode_png(&received), super::PIXELS);
     assert!(shot["structuredContent"].is_null());
-    assert!(
-        shot["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(&commit)
+    let about = shot["content"][0]["text"].as_str().unwrap();
+    assert!(about.contains(&commit) && about.contains(&delivery));
+    // Having seen both, the same review submits its verdict for this commit under its own handoff.
+    let verdict = repo.join(format!(".git/orbit/receipts/{key}.json"));
+    std::fs::remove_file(&verdict).unwrap();
+    assert_eq!(submit("claudeAgent").await.unwrap()["commit"], commit);
+    let verdict: Value = serde_json::from_slice(&std::fs::read(&verdict).unwrap()).unwrap();
+    assert_eq!(
+        (&verdict["verdict"], &verdict["commit"]),
+        (&json!("approved"), &json!(commit))
     );
+    assert_ne!(key, delivery);
     gate.add_permits(1);
     for name in [
         "delegate_task",
