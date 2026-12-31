@@ -339,47 +339,115 @@ async fn a_restart_at_any_moment_settles_from_the_node_and_sends_nothing_again(a
     }
 }
 
-/// The node waits for the Hub's first or second answer when that restarts. It gets both, for this candidate alone.
+/// The Hub as it starts: with the records alone, and an answer for the nodes that ask it to confirm their firewall.
+fn starts(state: &AppState) -> AppState {
+    let hub = AppState {
+        asks: Default::default(),
+        operation_runs: Arc::default(),
+        ..restarted(state)
+    };
+    crate::node_requests::answer_firewall_confirmation(&hub);
+    hub
+}
+
+/// `n1` asks `hub` to confirm the snapshot that its retirement waits with, and goes on only with an answer to that very question.
+async fn asks_to_confirm(hub: &AppState, candidate: Applied, answers: u8) {
+    use crate::node_requests::test_confirmation;
+    use orbit_proto::firewall::confirm::Request;
+
+    assert_eq!(on(hub, |f| f.asks_for()), Some((candidate, answers)));
+    let asked = Request::fresh(candidate);
+    let id = async |node: &str| db::node_ids::require(node).await.unwrap().to_string();
+    let (own, other) = (id("n1").await, id("n2").await);
+    for reply in test_confirmation(hub, "n1", asked).await {
+        let reply = reply.expect("the Hub answers the node");
+        assert!(asked.confirmed_by(&own, &reply), "to it and its question");
+        assert!(!asked.confirmed_by(&other, &reply), "to no other node");
+        let earlier = Request::fresh(candidate);
+        assert!(!earlier.confirmed_by(&own, &reply), "to no other question");
+    }
+    // The reservation is for this node and this snapshot alone.
+    assert_eq!(test_confirmation(hub, "n2", asked).await, [None, None]);
+    let another = Applied {
+        revision: candidate.revision + 1,
+        ..candidate
+    };
+    let another = Request::fresh(another);
+    assert_eq!(test_confirmation(hub, "n1", another).await, [None, None]);
+    on(hub, Node::hears_the_hub);
+}
+
+/// The Hub stops while the node waits for its first answer, and the next one while it waits for the second. Each time the Hub that starts
+/// then answers, and the node keeps the retirement only with both.
 #[laravel::test(app = app)]
 async fn both_confirmations_are_answered_across_a_restart(app: Application) {
     let state = &*crate::testing::state(&app).await;
     shared_node(state, &[]).await;
+    node(state, "n2").await;
     let allow = waits("8096").await;
-    let former = on(state, |f| f.clone());
-    let operation = unanswered(state).await;
-    let kept = on(state, |f| f.clone());
-    let candidate = kept.applied().unwrap();
-    on(state, |f| {
-        *f = Node {
-            retirement: kept.retirement.clone().map(|told| Retirement {
-                phase: Phase::Pending,
-                ..told
-            }),
-            pending: true,
-            ..former.clone()
-        };
-    });
-    let mut hub = state.clone();
-    for confirmation in ["first", "second"] {
-        hub = restarts(&hub).await;
-        reports(&hub, "n1").await;
-        assert!(
-            fdb::issued("n1", candidate).await.unwrap(),
-            "{confirmation}"
-        );
-        let other = Applied {
-            revision: candidate.revision + 1,
-            ..candidate
-        };
-        assert!(!fdb::issued("n1", other).await.unwrap());
-        assert!(is_running(&operation).await, "{confirmation}");
-        assert_eq!(place(allow).await, is_waiting());
+    on(state, |f| f.asks_the_hub = true);
+    let before = numbered("n1").await;
+    let agent = state.bus.agent().unwrap();
+    let input = json!({"ufw_rules_sha256": digest(state)});
+    let queued = operations::record_waiting("n1", kinds::firewall::UFW_RETIRE, input);
+    let operation = queued.await.unwrap();
+
+    // The first Hub sends the order and stops: its job is dropped where it waits for the answer to it.
+    agent.hold_kind(action::FIREWALL_UFW_RETIRE);
+    tokio::select! {
+        ended = Box::pin(resume(starts(state), operation.clone())) => panic!("it has no answer: {ended:?}"),
+        () = agent.wait_for_held_receipt() => {}
     }
-    on(state, |f| *f = kept);
+    agent.hold(false);
+    agent.drain_pending();
+    let open = numbered("n1").await.switch.unwrap();
+    let candidate = open.candidate.applied;
+    let still_open = async |moment: &str| {
+        let row = numbered("n1").await;
+        assert_eq!(row.switch.as_deref(), Some(&*open), "{moment}");
+        assert_eq!((row.wanted, row.access), (before.wanted, before.access));
+        assert!(is_running(&operation).await, "{moment}");
+        assert_eq!(place(allow).await, is_waiting(), "{moment}");
+        assert_eq!(applied(state), before.wanted, "{moment}");
+        assert_eq!(sent(state).len(), 1, "{moment}");
+    };
+    still_open("before the first answer").await;
+
+    // The second Hub takes the Operation up, gives the first answer, and stops too.
+    let hub = starts(state);
+    let running = db::get_operation(operation.id).await.unwrap().unwrap();
+    let confirms = async {
+        reports(&hub, "n1").await;
+        asks_to_confirm(&hub, candidate, 0).await;
+        reports(&hub, "n1").await;
+        still_open("before the second answer").await;
+    };
+    tokio::select! {
+        ended = Box::pin(resume(hub.clone(), running)) => panic!("one answer ends nothing: {ended:?}"),
+        () = confirms => {}
+    }
+
+    // The third one gives the second answer. The node keeps the retirement then, and only its word of that ends the Operation.
+    let hub = starts(state);
+    operations::resume(&hub, |state, operation| {
+        let job: Job = Box::pin(resume(state.clone(), operation.clone()));
+        Some(Resumed::claiming(job))
+    })
+    .await
+    .unwrap();
     reports(&hub, "n1").await;
-    assert_eq!(over(&operation).await.status, Status::Succeeded);
+    still_open("after another restart").await;
+    asks_to_confirm(&hub, candidate, 1).await;
+    assert!(is_running(&operation).await);
+    assert_eq!(place(allow).await, is_waiting());
+    assert_eq!(numbered("n1").await.wanted, before.wanted);
+    reports(&hub, "n1").await;
+    let ended = over(&operation).await;
+    assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
     assert_eq!(place(allow).await, is_active());
-    assert_eq!(sent(state).len(), 1);
+    let row = numbered("n1").await;
+    assert_eq!((row.wanted, row.switch), (Some(candidate), None));
+    assert_eq!((applied(state), sent(state).len()), (Some(candidate), 1));
 }
 
 /// Each report below leaves something out or contradicts itself. None ends the retirement, and nothing else goes to the node.

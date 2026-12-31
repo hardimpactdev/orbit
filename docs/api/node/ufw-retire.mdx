@@ -7,17 +7,29 @@ description: "Let Orbit's own firewall decide on a shared host in place of an ac
 
 On a shared host, an active `ufw` decides who gets in and Orbit's firewall only sits beside it. This switches `ufw` off on one node and lets Orbit's table decide. The node ends in `enforce` mode with legacy access. [Strict access](/architecture/firewall-access) is a separate step.
 
+<Warning>
+**Don't send any request yet, not even one without a digest.** It isn't a preview: when `ufw` holds no rules that Orbit didn't create, it starts the retirement at once. Orbit's table with legacy access opens the whole WireGuard interface and **doesn't block public SSH**.
+
+First complete the first two steps of [Retire UFW on a node](/guides/retire-ufw):
+
+- Every configured SSH port, custom ones included, is [closed to the public](/guides/retire-ufw#protect-ssh-and-your-way-in) on IPv4 and IPv6, without `ufw` and without Orbit's table.
+- A fresh private SSH login works, and so does the node's console.
+- You [reviewed what the node exposes](/guides/retire-ufw#review-what-the-node-exposes).
+
+If you can't verify one of these, stop.
+</Warning>
+
+Then ask for the retirement:
+
 ```bash
 curl -s -X POST "$HUB/api/v1/nodes/node-a/ufw/retire"
 ```
 
-The MCP tool is `node-ufw-retire`. You need Hub authority: a grant to the node isn't enough.
-
-<Warning>Orbit's table with legacy access opens the whole WireGuard interface and **doesn't block public SSH**. Before you send the digest, follow [Retire UFW on a node](/guides/retire-ufw).</Warning>
+The MCP tool is `node-ufw-retire`, and the same applies to it. You need Hub authority: a grant to the node isn't enough.
 
 ## Accept the rules you lose
 
-`ufw` may hold rules that Orbit didn't create. They stop applying, and Orbit doesn't translate them. The first request then changes nothing and answers `409 firewall.ufw_rules_unowned` with all of them:
+`ufw` may hold rules that Orbit didn't create. They stop applying, and Orbit doesn't translate them. A request without their digest then changes nothing and answers `409 firewall.ufw_rules_unowned` with all of them:
 
 ```json
 {
@@ -40,7 +52,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
   "$HUB/api/v1/nodes/node-a/ufw/retire"
 ```
 
-The digest covers the lines as `ufw` prints them. Credentials in comments are redacted in `rules` only. When a rule changes, the digest no longer matches. The Hub compares it again when the retirement has its turn, and the node does so right before it switches `ufw` off. A list without foreign rules needs no digest.
+The digest covers the lines as `ufw` prints them. Credentials in comments are redacted in `rules` only. When a rule changes, the digest no longer matches. The Hub compares it again when the retirement has its turn, and the node does so right before it switches `ufw` off. A list without foreign rules needs no digest, so the first request already retires `ufw`.
 
 ### Which rules count as Orbit's
 

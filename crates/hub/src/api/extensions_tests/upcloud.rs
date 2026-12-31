@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, extract::State, routing::get};
 use chrono::Utc;
 use orbit_hub_core::upcloud_client::with_test_server;
+use orbit_proto::firewall::Applied;
 use tokio::net::TcpListener;
 
 use crate::{bus, db, extensions, presence};
@@ -3065,8 +3066,37 @@ async fn retires(s: &TestState) -> Result<Value, String> {
     told
 }
 
-/// Has the Hub stop once the node carried the order out, with the answer lost, and start again: the resumed job ends the retirement.
-async fn retires_across_a_restart(s: &TestState) -> Result<Value, String> {
+/// What the Hub has on record of `edge`: its confirmed and its reserved snapshot, the highest number, the mode and the selection of the
+/// profile, and whether each of its rules is active and on the node, or waits.
+#[derive(Debug, Clone, PartialEq)]
+struct Durable {
+    confirmed: Option<Applied>,
+    reserved: Option<(Applied, Applied)>,
+    highest: u64,
+    mode: Value,
+    selection: String,
+    rules: Vec<(i64, String, bool, Option<bool>)>,
+}
+
+async fn durable() -> Durable {
+    let row = db::get_node("edge").await.unwrap().unwrap().firewall;
+    let rules = db::firewall::list(Some("edge")).await.unwrap();
+    let (mode, selection, _) = kept_profile().await;
+    Durable {
+        confirmed: row.wanted,
+        reserved: row.switch.map(|open| (open.former, open.candidate.applied)),
+        highest: row.highest,
+        mode,
+        selection,
+        rules: rules
+            .into_iter()
+            .map(|rule| (rule.id, rule.status, rule.waiting, rule.held))
+            .collect(),
+    }
+}
+
+/// Has the Hub stop once the node carried the order of a retirement out, with the answer lost. Answers the Operation as it is on record.
+async fn stops_during_a_retirement(s: &TestState) -> db::Operation {
     use orbit_hub_core::{firewall::snapshot::switch::retire, operations};
     let agent = s.bus.agent().unwrap();
     let digest = orbit_proto::firewall::Digest::of(b"");
@@ -3082,13 +3112,19 @@ async fn retires_across_a_restart(s: &TestState) -> Result<Value, String> {
     }
     agent.hold(false);
     agent.drain_pending();
+    let op = db::get_operation(queued.id).await.unwrap().unwrap();
+    assert_eq!(op.status, db::Status::Running);
+    op
+}
+
+/// Has a Hub that starts with the records alone take up `op`, and answers how that ended.
+async fn resumes_after_a_restart(s: &TestState, mut op: db::Operation) -> Result<Value, String> {
+    use orbit_hub_core::{firewall::snapshot::switch::retire, operations};
     let hub = crate::AppState {
         locks: Default::default(),
         firewall_attempts: Default::default(),
         ..(**s).clone()
     };
-    let mut op = db::get_operation(queued.id).await.unwrap().unwrap();
-    assert_eq!(op.status, db::Status::Running);
     let ended = Box::pin(retire::resume(hub, op.clone())).await;
     let told = ended.clone().map_err(|error| error.code().to_owned());
     operations::conclude(&mut op, ended);
@@ -3200,8 +3236,38 @@ async fn a_profile_follows_a_retirement_of_ufw_and_nothing_less(app: Application
         });
         assert_eq!(retires(&s).await.unwrap_err(), "firewall.unconfirmed");
         assert_eq!(untouched("an undo").await, 1);
-        let again = retires_across_a_restart(&s).await;
+        // The answer to an undo is lost, and the Hub starts again.
+        let held = || agent.firewall("edge", |f| f.applied());
+        let settled = durable().await;
+        let waits = |id| (id, "provisioning".to_owned(), true, Some(false));
+        assert_eq!(settled.rules, [waits(scoped), waits(anyone)]);
+        assert_eq!((&settled.mode, settled.reserved), (&json!("coexist"), None));
+        let former = settled.confirmed.unwrap();
+        let op = stops_during_a_retirement(&s).await;
+        let open = durable().await;
+        let (began, aborted) = open.reserved.unwrap();
+        assert_eq!((began, aborted.revision), (former, settled.highest + 1));
+        assert_eq!(
+            open,
+            Durable {
+                reserved: Some((former, aborted)),
+                highest: aborted.revision,
+                ..settled.clone()
+            },
+            "only the reservation is new"
+        );
+        assert_eq!(held(), Some(former), "the node went back");
+        let again = resumes_after_a_restart(&s, op).await;
         assert_eq!(again.unwrap_err(), "firewall.unconfirmed");
+        assert_eq!(
+            durable().await,
+            Durable {
+                highest: aborted.revision,
+                ..settled
+            },
+            "what was confirmed stays, and the number is taken"
+        );
+        assert!(!db::firewall::issued("edge", aborted).await.unwrap());
         assert_eq!(untouched("an undo that a new Hub hears of").await, 2);
         assert_eq!(kept_profile().await.1, before.1, "the selection stays");
         for id in [scoped, anyone] {
@@ -3218,6 +3284,11 @@ async fn a_profile_follows_a_retirement_of_ufw_and_nothing_less(app: Application
             let row = db::get_node("edge").await.unwrap().unwrap().firewall;
             let candidate = row.switch.clone().unwrap().candidate.applied;
             assert_ne!(row.wanted, Some(candidate));
+            assert_eq!(
+                candidate.revision,
+                aborted.revision + 1,
+                "an aborted number never comes again"
+            );
             let set = async |profile: String| {
                 let update = db::sql("UPDATE upcloud_firewalls SET profile = ?1").unwrap();
                 update.bind(profile).statement().await.unwrap();
@@ -3247,6 +3318,11 @@ async fn a_profile_follows_a_retirement_of_ufw_and_nothing_less(app: Application
         let (ended, candidate) = tokio::join!(retires(&s), settles);
         let ended = ended.unwrap();
         assert_eq!(ended["revision"], candidate.revision);
+        let recorded = durable().await;
+        assert_eq!(
+            (recorded.confirmed, recorded.reserved),
+            (Some(candidate), None)
+        );
         assert_eq!(
             (&ended["mode"], &ended["access"]),
             (&json!("enforce"), &json!("legacy"))
@@ -3304,14 +3380,44 @@ async fn a_profile_follows_a_retirement_of_ufw_and_nothing_less(app: Application
             .statement()
             .await
             .unwrap();
-        let former = kept_profile().await.1;
-        let ended = retires_across_a_restart(&s).await.unwrap();
-        assert_eq!(ended["mode"], "enforce");
-        let now = kept_profile().await;
-        assert_eq!(now.0, "enforce");
-        assert_ne!(now.1, former);
-        let rule = db::firewall::get("edge", scoped).await.unwrap().unwrap();
-        assert_eq!((rule.waiting, rule.held), (false, Some(true)));
+        let settled = durable().await;
+        assert_eq!(settled.rules, [waits(scoped), waits(anyone)]);
+        assert_eq!((&settled.mode, settled.reserved), (&json!("coexist"), None));
+        let former = settled.confirmed.unwrap();
+        assert_eq!(held(), Some(former));
+        let op = stops_during_a_retirement(&s).await;
+        let open = durable().await;
+        let (began, candidate) = open.reserved.unwrap();
+        assert_eq!((began, candidate.revision), (former, settled.highest + 1));
+        assert_eq!(
+            open,
+            Durable {
+                reserved: Some((former, candidate)),
+                highest: candidate.revision,
+                ..settled.clone()
+            },
+            "the node kept it, and the records say nothing of that yet"
+        );
+        assert_eq!(held(), Some(candidate));
+        let ended = resumes_after_a_restart(&s, op).await.unwrap();
+        assert_eq!(
+            ended,
+            json!({"mode": "enforce", "access": "legacy", "revision": candidate.revision})
+        );
+        let now = durable().await;
+        assert_ne!(now.selection, settled.selection);
+        let is_active = |id| (id, "active".to_owned(), false, Some(true));
+        assert_eq!(
+            now,
+            Durable {
+                confirmed: Some(candidate),
+                reserved: None,
+                highest: candidate.revision,
+                mode: json!("enforce"),
+                selection: now.selection.clone(),
+                rules: vec![is_active(scoped), is_active(anyone)],
+            }
+        );
     });
     tokio::select! {
         result=axum::serve(listener,simulator(remote.clone())).into_future()=>panic!("simulator stopped: {result:?}"),

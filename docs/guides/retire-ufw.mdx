@@ -11,6 +11,8 @@ The examples use the node `node-a` with the WireGuard address `10.44.0.5` and th
 
 <Warning>
 **Orbit's table with legacy access doesn't block public SSH, and it opens the whole WireGuard interface.** A rule in `ufw` that keeps the public away from SSH stops working the moment `ufw` is off. The Hub doesn't check any of this. The checks in step 1 are yours, and unknown evidence means stop.
+
+**There is no preview.** When `ufw` holds no rules that Orbit didn't create, the first request retires it at once, also without a digest. Send none before you have finished steps 1 and 2.
 </Warning>
 
 ## Before you start
@@ -65,15 +67,13 @@ The examples use the node `node-a` with the WireGuard address `10.44.0.5` and th
   </Step>
 
   <Step title="Review what the node exposes" titleSize="h2">
-    Ask for the retirement without a digest. When `ufw` holds rules that Orbit didn't create, this changes nothing and lists all of them:
+    Read the rules on the node itself. This changes nothing and shows every rule, Orbit's own included:
 
     ```bash
-    curl -s -X POST "$HUB/api/v1/nodes/node-a/ufw/retire"
+    ufw status numbered
     ```
 
-    Without such rules the request starts the retirement at once, so finish this review first. `ufw status numbered` on the node shows the same rules beside Orbit's own.
-
-    Read the complete list before you accept it. [`firewall:audit`](/api/firewall/audit) shows the listeners and flows behind it, but its list of rules can be shortened.
+    [Which rules count as Orbit's](/api/node/ufw-retire#which-rules-count-as-orbits) depends on their comments. Every other one stops applying. [`firewall:audit`](/api/firewall/audit) shows the listeners and flows behind the rules, but its own list of them can be shortened.
 
     - **Remove listeners nobody needs.** Stop the service, or keep it on loopback, a Unix socket or a private container network.
     - **Check access that Orbit manages against its records.** When an Instance or another node of the fleet depends on a rule in `ufw`, its relationship is missing in Orbit. Attach the database or service, or fix the Route, role or grant.
@@ -84,14 +84,24 @@ The examples use the node `node-a` with the WireGuard address `10.44.0.5` and th
   </Step>
 
   <Step title="Retire UFW" titleSize="h2">
-    Send the digest of the list you reviewed and [follow the Operation](/guides/follow-an-operation):
+    <Warning>**The next request can switch `ufw` off.** It does so right away when `ufw` holds no rules that Orbit didn't create. Go on only when every check of step 1 passed and the review of step 2 is done.</Warning>
+
+    Ask for the retirement:
+
+    ```bash
+    curl -s -X POST "$HUB/api/v1/nodes/node-a/ufw/retire"
+    ```
+
+    A `202` means that the retirement has started: [follow the Operation](/guides/follow-an-operation).
+
+    A `409 firewall.ufw_rules_unowned` has changed nothing. It has the complete list of the rules you lose, and their digest. Compare the whole list with your review, and go back to step 2 for anything you didn't see there. Then accept it by sending its digest, and follow the Operation:
 
     ```bash
     curl -s -X POST -H 'Content-Type: application/json' \
       -d '{"ufw_rules_sha256":"<digest>"}' "$HUB/api/v1/nodes/node-a/ufw/retire"
     ```
 
-    A new `409 firewall.ufw_rules_unowned` means the list changed. Review it again.
+    Another `409 firewall.ufw_rules_unowned` means the list changed. Review it again.
 
     The node asks the Hub twice, before and after it switches `ufw` off, and brings `ufw` back when either answer is missing. When the Operation fails, `ufw` decides again: repeat the checks of step 1, then look for the reason.
 

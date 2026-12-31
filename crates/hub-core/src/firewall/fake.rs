@@ -81,6 +81,10 @@ pub struct Node {
     pub cannot_restore: bool,
     /// It refuses a retirement with this code before it writes anything down.
     pub refuses_retirement: Option<&'static str>,
+    /// It keeps a retirement only once it was told of both answers of the Hub ([`Node::hears_the_hub`]).
+    pub asks_the_hub: bool,
+    /// The snapshot of a retirement that waits for an answer, and how many it had.
+    pub attempt: Option<(Snapshot, u8)>,
 }
 
 impl Node {
@@ -222,6 +226,13 @@ impl Node {
             self.pending = true;
         } else if refused.is_some() {
             told.phase = Phase::Reverted;
+        } else if self.asks_the_hub {
+            told.phase = Phase::Pending;
+            self.pending = true;
+            self.attempt = Some((order.snapshot, 0));
+            self.retirement = Some(told);
+            // It answers the order in the end only, so nobody gets to read this.
+            return Err(ActionError::coded("firewall.busy", "it waits for the Hub"));
         } else {
             self.held = Some(order.snapshot);
             self.coexists = false;
@@ -243,6 +254,26 @@ impl Node {
                 Err(error.with_details(json!({ "retirement": told })))
             }
         }
+    }
+
+    /// The snapshot that it asks the Hub to confirm now, and how many answers it had for it.
+    pub fn asks_for(&self) -> Option<(Applied, u8)> {
+        let attempt = self.attempt.as_ref();
+        attempt.map(|(snapshot, answers)| (snapshot.applied(), *answers))
+    }
+
+    /// The Hub confirmed what it asked for. After the first answer it switches `ufw` off and asks again, after the second one it keeps
+    /// the retirement.
+    pub fn hears_the_hub(&mut self) {
+        let (snapshot, answers) = self.attempt.take().expect("it asks the Hub");
+        if answers == 0 {
+            self.attempt = Some((snapshot, 1));
+            return;
+        }
+        self.held = Some(snapshot);
+        self.coexists = false;
+        self.pending = false;
+        self.retirement.as_mut().expect("it retires ufw").phase = Phase::Confirmed;
     }
 
     /// Lets a retirement that it could not undo end: `ufw` is back.
