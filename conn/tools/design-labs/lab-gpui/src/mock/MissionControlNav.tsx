@@ -53,7 +53,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
       { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
       { id: "processes", label: "Processes", icon: "cpu", count: 30, problem: "error" },
       { id: "schedules", label: "Schedules", icon: "scheduled", count: 15, problem: "error" },
-      { id: "databases", label: "Databases", icon: "database", count: 6, problem: "error" },
+      { id: "databases", label: "Databases", icon: "database", count: 12, problem: "error" },
     ],
   },
   {

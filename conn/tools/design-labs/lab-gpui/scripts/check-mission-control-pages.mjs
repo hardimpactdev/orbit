@@ -27,7 +27,7 @@ const PAGES = [
   ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies", "item=orbit-production&section=deployment&sub=4131"]],
   ["processes", "processesState", ["item=node-1-caddy&section=overview", "item=harbor-production-queue", "item=ledger-dev-queue", "item=orbit-production-horizon&section=details"]],
   ["schedules", "schedulesState", ["item=node-1-dump-databases", "item=node-1-dump-databases&section=log"]],
-  ["databases", "databasesState", ["item=ledger"]],
+  ["databases", "databasesState", ["item=ledger", "item=kite", "item=postgres-main&section=server", "item=postgres-dev&section=server"], [...LIST_STATES, "no servers"]],
   ["operations", "operationsState", ["item=8838", "item=8838&section=log"]],
   ["activity", "activityState", ["item=48231"]],
   ["ai-router", "aiRouterState", ["item=claude", "item=kimi"]],
@@ -275,6 +275,7 @@ const OPENS = {
   firewall: { own: ["blocked", "rules"], search: "node-3", state: "ready" },
   processes: { own: ["restarts", "cpu", "memory"], search: "horizon", state: "ready" },
   schedules: { own: ["runs", "longest"], search: "backup", state: "ready" },
+  databases: { own: ["connections", "slow"], search: "ledger", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -343,7 +344,7 @@ const opened = async (OPENS) => {
 
   // What is inside a thing comes to its number, and an instance says of itself what its node says of it.
   const parts = {};
-  for (const address of ["view=nodes&item=node-1", "view=nodes&item=node-3", "view=nodes&item=node-2&state.mission-control.eachInstance=not%20measured", "view=instances&item=orbit-instance-filters"]) {
+  for (const address of ["view=nodes&item=node-1", "view=nodes&item=node-3", "view=nodes&item=node-2&state.mission-control.eachInstance=not%20measured", "view=instances&item=orbit-instance-filters", "view=databases&item=postgres-main&section=server"]) {
     await show(address, "ready", "24h");
     for (const track of all('.mcx-recording-track[data-form="lines"]')) {
       const values = [...track.querySelectorAll(".mcx-recording-value")].map((value) => parseInt(value.textContent) || 0);

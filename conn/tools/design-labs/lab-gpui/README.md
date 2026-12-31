@@ -616,6 +616,10 @@ The rows of the pages that are not approved yet:
 | CPU and memory of a process | Prometheus: cAdvisor, of Docker processes only. What runs under systemd inside an instance is not measured by itself anywhere ([the page then](http://127.0.0.1:5800/?panel=mission-control&view=processes&state.mission-control.eachInstance=not%20measured)) |
 | Runs, and how long they take | the Hub's own facts, for a Schedule that came from a Project schedule: `project:schedule:runs` has each run with when it started and ended, and how. Of any other Schedule only the last run is kept. To count them by hour the Hub would answer sums, not pages of runs |
 | Next run | the Hub has `next_run_at` of what it starts itself. A machine's timer has its own, which the agent could report beside `timer_state` |
+| Connections of a server | not measured. The machine's agent has the server's admin login and could ask it once a minute (`pg_stat_activity`, `Threads_connected`, `INFO clients`) for the node exporter, or each server gets its own exporter. Known today is what its container takes of CPU and memory, by cAdvisor |
+| Slow queries | not measured. PostgreSQL has them with `pg_stat_statements`, MySQL in its status counters and slow log. As figures by database, never the queries: those can hold what people wrote |
+| Size of a database | not kept. It can be asked for at the same time as the connections |
+| Last backup | not known. Orbit backs up only the Hub's own database. A backup of a project is a Schedule whose command means nothing to Orbit: it would have to be told which databases a Schedule copies, and then has its last run |
 | Rules not in place | the Hub's own `drift` of each rule, with when that was last read. How many there were earlier is not kept |
 
 Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, the last table on the 31st.
