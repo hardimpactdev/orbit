@@ -36,6 +36,7 @@ pub(crate) use self::actions::{FollowUpBehavior, SendDispatch};
 pub(crate) use self::branch_picker::{BranchAction, BranchContext};
 pub(crate) use self::context_meter::ContextWindowSnapshot;
 pub(crate) use self::machine_picker::{MachineChoice, MachinePicker, MachineState};
+pub(super) use self::menus::goal_command_supported;
 
 use std::collections::HashMap;
 use std::fmt;
