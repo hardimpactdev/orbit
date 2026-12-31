@@ -16,7 +16,7 @@ mod workflows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use conn_contract::{AppThread, from_json};
+use conn_contract::{AppThread, UserInputAnswers, from_json};
 use conn_provider::{
     ContinuationRequest, ProviderError, ProviderEvent, RuntimeRequestResponse, SteerStatus,
     ThreadDisposition, TurnInput, TurnStatus, TurnTerminal,
@@ -115,6 +115,7 @@ impl AutoFallback {
 const WAKE_FRAME_CAP: usize = 512;
 /// Steers in flight in one turn.
 const STEER_CAP: usize = 64;
+const RESUME_QUESTION_ID: &str = "resume";
 const RESUME_COMPACT_ANSWER: &str = "Compact and resume";
 const RESUME_NEVER_ANSWER: &str = "Don't ask again";
 
@@ -2355,7 +2356,7 @@ impl<E: Env> Mapper<E> {
             "This session has been idle for {minutes} minutes and holds about {tokens} tokens. Compact it before resuming?"
         );
         let questions = json!([{
-            "id": question,
+            "id": RESUME_QUESTION_ID,
             "header": "Resume session",
             "question": question,
             "options": [
@@ -2453,11 +2454,7 @@ impl<E: Env> Mapper<E> {
             .as_ref()
             .map(conn_contract::to_json)
             .and_then(|v| v.as_str().map(str::to_string));
-        let answers = response
-            .answers
-            .as_ref()
-            .map(conn_contract::to_json)
-            .unwrap_or_else(|| json!({}));
+        let answers = response.answers.clone().unwrap_or_default();
         let reply = match &pending.kind {
             PendingKind::Approval {
                 tool_name,
@@ -2486,7 +2483,7 @@ impl<E: Env> Mapper<E> {
                 "behavior": "allow",
                 "updatedInput": {
                     "questions": input.get("questions").cloned().unwrap_or(Value::Null),
-                    "answers": sdk_answers(&answers),
+                    "answers": sdk_answers(input, answers),
                 },
                 "toolUseID": tool_use_id,
             }),
@@ -2496,11 +2493,11 @@ impl<E: Env> Mapper<E> {
                 _ => json!({"action": "decline"}),
             },
             PendingKind::ResumeDialog { question } => {
-                let picked = sdk_answers(&answers)
-                    .get(question)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let picked = answers
+                    .get(RESUME_QUESTION_ID)
+                    .or_else(|| answers.get(question))
+                    .map(answer_text)
+                    .unwrap_or_default();
                 let result = match picked.as_str() {
                     RESUME_COMPACT_ANSWER => "compact",
                     RESUME_NEVER_ANSWER => "never",
@@ -3385,21 +3382,25 @@ fn cancel_answer(kind: &PendingKind) -> Value {
     }
 }
 
-/// `claudeUserInputQuestions`.
-fn user_input_questions(input: &Value) -> Value {
-    let list = input
+/// Number only questions shown to the user. The SDK keys answers by the untrimmed text.
+fn indexed_questions(input: &Value) -> impl Iterator<Item = (String, &Value, &str)> {
+    input
         .get("questions")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let questions: Vec<Value> = list
-        .iter()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let text = q.get("question")?.as_str()?;
+            (!text.trim().is_empty()).then_some((q, text))
+        })
         .enumerate()
-        .filter_map(|(index, q)| {
-            let question = q.get("question")?.as_str()?.trim();
-            if question.is_empty() {
-                return None;
-            }
+        .map(|(index, (q, text))| (format!("q{index}"), q, text))
+}
+
+fn user_input_questions(input: &Value) -> Value {
+    let questions = indexed_questions(input)
+        .enumerate()
+        .map(|(index, (id, q, question))| {
             let header = q
                 .get("header")
                 .and_then(Value::as_str)
@@ -3430,35 +3431,48 @@ fn user_input_questions(input: &Value) -> Value {
                     Some(option)
                 })
                 .collect();
-            Some(json!({
-                "id": question, "header": header, "question": question, "options": options,
+            json!({
+                "id": id, "header": header, "question": question.trim(), "options": options,
                 "multiSelect": q.get("multiSelect") == Some(&json!(true)),
-            }))
+            })
         })
         .collect();
-    json!(questions)
+    Value::Array(questions)
 }
 
-/// `claudeSdkUserInputAnswers`: every answer becomes a string; lists join with ", ".
-fn sdk_answers(answers: &Value) -> Map<String, Value> {
-    answers
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(question, answer)| {
-            let text = match answer {
-                Value::Array(items) => items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Value::String(s) => s.clone(),
-                Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            (question.clone(), json!(text))
-        })
-        .collect()
+fn sdk_answers(input: &Value, mut answers: UserInputAnswers) -> Map<String, Value> {
+    let mut result = Map::new();
+    // Claim short IDs first, even if a different question's text is itself an ID.
+    let mut remaining = Vec::new();
+    for (id, _, text) in indexed_questions(input) {
+        if let Some(answer) = answers.remove(&id) {
+            result.insert(text.to_owned(), Value::String(answer_text(&answer)));
+        } else {
+            remaining.push(text);
+        }
+    }
+    for text in remaining {
+        // Older clients received the trimmed display text as the ID.
+        if let Some(answer) = answers.get(text).or_else(|| answers.get(text.trim())) {
+            result
+                .entry(text)
+                .or_insert_with(|| Value::String(answer_text(answer)));
+        }
+    }
+    result
+}
+
+fn answer_text(answer: &Value) -> String {
+    match answer {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 /// `claudeMcpElicitationAcceptance`, reduced: only a form with no fields can be accepted
