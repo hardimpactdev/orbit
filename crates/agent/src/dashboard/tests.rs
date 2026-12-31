@@ -62,6 +62,7 @@ const NODE: Scope = Scope::Node {
 const EARLIER: Uuid = Uuid::from_u128(0xe1);
 const LATER: Uuid = Uuid::from_u128(0xe2);
 
+mod kinds;
 mod machines;
 mod projects;
 mod reach;
@@ -275,10 +276,19 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             };
             let found = found.into_iter();
             found.map(move |(names, group, value)| {
-                (format!("{names}, part"), format!("{group}\n{label}"), value)
+                if names.is_empty() {
+                    ("part".to_owned(), label.to_owned(), value)
+                } else {
+                    (format!("{names}, part"), format!("{group}\n{label}"), value)
+                }
             })
         });
         return found.collect();
+    }
+    // One that leaves out the hours without anything.
+    if let Some(all) = expression.strip_suffix(" * 3600000 / 3660000 > 0") {
+        let all = evaluate(world, &format!("{all} * 3600000 / 3660000"), t);
+        return all.into_iter().filter(|(.., value)| *value > 0.0).collect();
     }
     let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
@@ -321,6 +331,18 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         });
         for (_, _, sum) in &mut sums {
             *sum = *sum * number(&p[5]) as f64 / range as f64;
+        }
+        return sums;
+    }
+    // For a window that has no value after a reset.
+    if let Some(p) = form("sum by (LABEL) (increase(SERIES[Nms])) * N / N") {
+        assert_eq!(p[2], p[4]);
+        let range = number(&p[2]);
+        let mut sums = grouped(&p[0], &p[1], &|samples| {
+            increase(within(samples, t, range), t, range)
+        });
+        for (_, _, sum) in &mut sums {
+            *sum = *sum * number(&p[3]) as f64 / range as f64;
         }
         return sums;
     }

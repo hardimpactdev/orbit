@@ -115,6 +115,63 @@
       "more": false,
       "reasons": []
     },
+    "operation_kinds": {
+      "found": [
+        {
+          "kind": "tool.update",
+          "finished": {
+            "current": {"value": 4.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": 1.0}
+          },
+          "failed": {
+            "current": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": null}
+          },
+          "p50": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "change": null
+          }
+        },
+        {
+          "kind": "process.start",
+          "finished": {
+            "current": {"value": 9.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 6.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 3.0, "ratio": 0.5}
+          },
+          "failed": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0.0, "ratio": 0.0}
+          },
+          "p50": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "mean": {
+        "current": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+        "previous": {"value": null, "coverage": "gap", "reasons": ["fleet_access_required"]},
+        "change": null
+      },
+      "reasons": []
+    },
     "machines": [
       {
         "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},

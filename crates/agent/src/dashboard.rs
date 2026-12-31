@@ -29,6 +29,7 @@ use orbit_proto::{
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 use tokio::{sync::Semaphore, time::Instant};
 
+mod kinds;
 mod machines;
 
 /// The milliseconds between two scrapes.
@@ -115,6 +116,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     }
     reply.models = query.reach.fleet.then(|| counted.models(query));
     reply.projects = Some(counted.projects(query));
+    reply.operation_kinds = Some(counted.kinds(query));
     reply.machines = machines;
     reply
 }
@@ -137,6 +139,14 @@ enum Counter {
     ProjectDeploys,
     /// The `completed` ones of [`Self::Tasks`], by Project.
     ProjectTasks,
+    /// The same Operations as [`Self::Operations`], by kind too.
+    KindOperations,
+    /// The same times as [`Self::Durations`], by kind too.
+    KindDurations,
+    /// All times of a kind together, in seconds. It is a part of the histogram of [`Self::KindDurations`].
+    KindSums,
+    /// How many times of a kind there are, likewise.
+    KindCounts,
 }
 
 /// What the series of a counter say about whose they are.
@@ -168,8 +178,10 @@ impl Counter {
             Self::Deploys | Self::ProjectDeploys => "orbit_production_deploys_total",
             Self::Deliveries => "orbit_merge_to_production_seconds_bucket",
             Self::Tasks | Self::ProjectTasks => "orbit_task_results_total",
-            Self::Operations => "orbit_operations_total",
-            Self::Durations => "orbit_operation_duration_seconds_bucket",
+            Self::Operations | Self::KindOperations => "orbit_operations_total",
+            Self::Durations | Self::KindDurations => "orbit_operation_duration_seconds_bucket",
+            Self::KindSums => "orbit_operation_duration_seconds_sum",
+            Self::KindCounts => "orbit_operation_duration_seconds_count",
             Self::Tokens | Self::Models => "orbit_task_tokens_total",
             Self::UnattributedTokens => "orbit_task_unattributed_tokens_total",
         }
@@ -184,16 +196,64 @@ impl Counter {
             Self::Tokens | Self::UnattributedTokens => &["type"],
             Self::Models => &["provider", "model"],
             Self::ProjectDeploys | Self::ProjectTasks => &["project_id"],
+            Self::KindOperations => &["kind", "status"],
+            Self::KindDurations => &["kind", "le"],
+            Self::KindSums | Self::KindCounts => &["kind"],
         }
     }
 
-    /// The counter that has the good results of this one by Project.
-    const fn by_project(self) -> Option<Self> {
+    /// Whether it is read for a window at once ([`kinds::TIMES`]).
+    const fn at_once(self) -> bool {
+        matches!(
+            self,
+            Self::KindDurations | Self::KindSums | Self::KindCounts
+        )
+    }
+
+    /// Those of its series whose scrapes are counted, by [`Self::observed_by`]. The Hub has every status of a kind on a node from
+    /// the same scrape on, so one of them says it for all.
+    fn observed(self, query: &Query) -> String {
+        let series = selector(self, query);
         match self {
-            Self::Deploys => Some(Self::ProjectDeploys),
-            Self::Tasks => Some(Self::ProjectTasks),
+            Self::KindOperations => {
+                format!("{},status=\"failed\"}}", series.trim_end_matches('}'))
+            }
+            _ => series,
+        }
+    }
+
+    /// The labels that its scrapes are counted by.
+    const fn observed_by(self) -> &'static [&'static str] {
+        match self {
+            Self::KindOperations => &["kind"],
+            _ => self.labels(),
+        }
+    }
+
+    /// The one of [`Self::observed_by`] that has the scrapes of `group`.
+    fn observed_in(self, group: &str) -> &str {
+        match (self, group.split_once('\n')) {
+            (Self::KindOperations, Some((kind, _))) => kind,
+            _ => group,
+        }
+    }
+
+    /// The counter that has some of the same series for a list: the good results by Project, or everything by kind.
+    fn listed(self, query: &Query) -> Option<Self> {
+        let projects = !query.reach.projects.is_empty();
+        match self {
+            Self::Deploys => projects.then_some(Self::ProjectDeploys),
+            Self::Tasks => projects.then_some(Self::ProjectTasks),
+            Self::Operations => Some(Self::KindOperations),
+            Self::Durations => Some(Self::KindDurations),
             _ => None,
         }
+    }
+
+    /// Whether the whole hours in which nothing was counted are left out of an answer. Most kinds do nothing in most hours, and
+    /// with a number for each of them the hours of a month would not fit into one.
+    const fn leaves_out_zeros(self) -> bool {
+        matches!(self, Self::KindOperations)
     }
 
     /// The one result it counts, for a counter by Project.
@@ -221,16 +281,26 @@ impl Counter {
             | Self::Tasks
             | Self::ProjectDeploys
             | Self::ProjectTasks => Owner::Project,
-            Self::Operations => Owner::Node,
-            Self::Durations | Self::Tokens | Self::UnattributedTokens | Self::Models => {
-                Owner::Nobody
-            }
+            Self::Operations | Self::KindOperations => Owner::Node,
+            Self::Durations
+            | Self::KindDurations
+            | Self::KindSums
+            | Self::KindCounts
+            | Self::Tokens
+            | Self::UnattributedTokens
+            | Self::Models => Owner::Nobody,
         }
     }
 
     const fn load(self) -> Load {
         match self {
-            Self::Operations | Self::Durations | Self::Deliveries => Load::Heavy,
+            Self::Operations
+            | Self::Durations
+            | Self::Deliveries
+            | Self::KindOperations
+            | Self::KindDurations
+            | Self::KindSums
+            | Self::KindCounts => Load::Heavy,
             Self::Deploys
             | Self::Tasks
             | Self::Tokens
@@ -244,6 +314,7 @@ impl Counter {
     /// Whether an answer has a place for `group`.
     fn has(self, group: &str) -> bool {
         let known = |metric: Metric| metric.groups().contains(&group);
+        let known_status = |status| Metric::Operations.groups().contains(&status);
         match self {
             Self::Deploys => known(Metric::ProductionDeploys),
             Self::Tasks => known(Metric::TaskResults),
@@ -252,6 +323,15 @@ impl Counter {
             Self::Tokens | Self::UnattributedTokens => known(Metric::Tokens),
             Self::Models => true,
             Self::ProjectDeploys | Self::ProjectTasks => group.parse::<i64>().is_ok(),
+            Self::KindOperations => {
+                let status = group.split_once('\n').map(|(_, status)| status);
+                status.is_some_and(known_status)
+            }
+            Self::KindDurations => {
+                let bound = group.split_once('\n').map(|(_, bound)| bound);
+                bound.is_some_and(|bound| bound.parse::<f64>().is_ok())
+            }
+            Self::KindSums | Self::KindCounts => true,
         }
     }
 }
@@ -324,6 +404,14 @@ impl Run {
             step: 1,
         }
     }
+
+    /// All of `window` as one span.
+    fn whole(window: Window) -> Self {
+        Self {
+            length: (window.end - window.start).num_milliseconds(),
+            ..Self::moment(window.end)
+        }
+    }
 }
 
 /// The parts of `window` between the multiples of `step`: the whole ones, and the one it ends in.
@@ -366,10 +454,10 @@ enum Probe {
 impl Probe {
     const fn labels(self) -> &'static [&'static str] {
         match self {
-            Self::Increase(counter)
-            | Self::Observed(counter)
-            | Self::Resets(counter)
-            | Self::UnknownStart(counter) => counter.labels(),
+            Self::Increase(counter) | Self::Resets(counter) | Self::UnknownStart(counter) => {
+                counter.labels()
+            }
+            Self::Observed(counter) => counter.observed_by(),
             Self::Sources => &["epoch"],
             Self::Scrapes | Self::Minutes => &[],
         }
@@ -386,6 +474,11 @@ impl Probe {
         let of = |counter: Counter| (selector(counter, query), counter.labels().join(", "));
         let scrapes = |by: &str, series: &str| Due::of(length).expression(by, series);
         match self {
+            // With a reset such a window has no value at all, and [`Self::Resets`] says that there was one.
+            Self::Increase(counter) if counter.at_once() => {
+                let (series, group) = of(counter);
+                format!("sum by ({group}) (increase({series}[{range}ms])) * {length} / {range}")
+            }
             // After a reset `increase` takes all that a counter stands at for new.
             Self::Increase(counter) => {
                 let (series, group) = of(counter);
@@ -394,8 +487,8 @@ impl Probe {
                 )
             }
             Self::Observed(counter) => {
-                let (series, group) = of(counter);
-                scrapes(&format!("max by ({group}) "), &series)
+                let group = counter.observed_by().join(", ");
+                scrapes(&format!("max by ({group}) "), &counter.observed(query))
             }
             Self::Resets(counter) => {
                 let (series, group) = of(counter);
@@ -503,7 +596,15 @@ impl Counted {
 
     /// Both windows of `query` as a whole.
     fn compared(&self, counter: Counter, group: &str, query: &Query) -> Compared {
-        let hours = |window| self.hours(counter, group, window);
+        self.compared_by(query, |window| self.hours(counter, group, window))
+    }
+
+    /// As [`Self::compared`], for what `hours` finds in each hour of a window.
+    fn compared_by(
+        &self,
+        query: &Query,
+        hours: impl Fn(Window) -> Vec<(Window, Count)>,
+    ) -> Compared {
         let (previous, current) = (hours(query.previous()), hours(query.current()));
         let total = |hours: &[(Window, Count)]| {
             let counts = hours.iter().map(|(_, count)| count.clone());
@@ -642,23 +743,52 @@ fn quantile(share: f64, mut buckets: Vec<(f64, f64)>) -> Option<f64> {
     Some(below)
 }
 
+/// What `probe` found in `hour` about the target that all counters are.
+fn target(scrapes: &Found, probe: Probe, hour: Window) -> f64 {
+    let at = hour.end.timestamp_millis();
+    let found = scrapes.get(&(probe, String::new(), at));
+    found.copied().unwrap_or(0.0)
+}
+
+/// Why no counter is completely observed in `hour`, if so.
+fn target_reasons(scrapes: &Found, hour: Window) -> BTreeSet<Reason> {
+    let expected = Due::of((hour.end - hour.start).num_milliseconds()).scrapes() as f64;
+    let reasons = [
+        (
+            target(scrapes, Probe::Scrapes, hour) < expected,
+            Reason::MissedScrapes,
+        ),
+        (
+            target(scrapes, Probe::Sources, hour) > 1.0,
+            Reason::Restored,
+        ),
+    ];
+    let reasons = reasons.into_iter();
+    reasons
+        .filter_map(|(found, reason)| found.then_some(reason))
+        .collect()
+}
+
 /// What the `group` of `counter` counted in `hour`.
 fn count(scrapes: &Found, own: &Found, counter: Counter, group: &str, hour: Window) -> Count {
     let at = hour.end.timestamp_millis();
     let get = |probe| own.get(&(probe, group.to_owned(), at)).copied();
     let number = |probe| get(probe).unwrap_or(0.0);
-    let target = |probe| scrapes.get(&(probe, String::new(), at)).copied();
-    let target = |probe| target(probe).unwrap_or(0.0);
+    let observed = own.get(&(
+        Probe::Observed(counter),
+        counter.observed_in(group).to_owned(),
+        at,
+    ));
+    let observed = observed.copied().unwrap_or(0.0);
+    let target = |probe| target(scrapes, probe, hour);
     let length = (hour.end - hour.start).num_milliseconds();
     let expected = Due::of(length).scrapes() as f64;
-    let scrapes = target(Probe::Scrapes);
-    let restored = target(Probe::Sources) > 1.0;
-    let reasons = [
-        (scrapes < expected, Reason::MissedScrapes),
-        (restored, Reason::Restored),
+    let mut reasons = target_reasons(scrapes, hour);
+    let restored = reasons.contains(&Reason::Restored);
+    let own_reasons = [
         // Each epoch has only its part of the hour in which another one starts.
         (
-            !restored && number(Probe::Observed(counter)) < scrapes.min(expected),
+            !restored && observed < target(Probe::Scrapes).min(expected),
             Reason::Absent,
         ),
         (number(Probe::Resets(counter)) > 0.0, Reason::Reset),
@@ -667,13 +797,17 @@ fn count(scrapes: &Found, own: &Found, counter: Counter, group: &str, hour: Wind
             Reason::UnknownStart,
         ),
     ];
-    let mut reasons: BTreeSet<_> = reasons
-        .into_iter()
-        .filter_map(|(found, reason)| found.then_some(reason))
-        .collect();
+    let own_reasons = own_reasons.into_iter();
+    reasons.extend(own_reasons.filter_map(|(found, reason)| found.then_some(reason)));
     // Over a hole of more than five minutes the increase would only bridge what nobody saw.
     let whole = target(Probe::Minutes) >= (length / SCRAPE) as f64;
-    let value = get(Probe::Increase(counter)).filter(|_| whole);
+    // A whole hour with two scrapes of the counter, of which the newest is counted twice, has an increase, unless that was zero.
+    let zero = counter.leaves_out_zeros()
+        && hour.end - hour.start == HOUR
+        && observed > 2.0
+        && number(Probe::Resets(counter)) == 0.0;
+    let value = get(Probe::Increase(counter)).or(zero.then_some(0.0));
+    let value = value.filter(|_| whole);
     if value.is_none() && reasons.is_empty() {
         reasons.insert(Reason::Pending);
     }
@@ -770,8 +904,8 @@ impl Prometheus<'_> {
         Ok((found, newest, epochs.len() > 1))
     }
 
-    /// What is found of `counter`, and of the one that has some of the same series by Project. Either can fail alone, unless there
-    /// are too many series.
+    /// What is found of `counter`, and of the one that has some of the same series for a list ([`Counter::listed`]). Either can
+    /// fail alone, unless there are too many series.
     async fn counter(
         &self,
         counter: Counter,
@@ -780,22 +914,22 @@ impl Prometheus<'_> {
         let reach = &query.reach;
         let one = !reach.fleet && reach.projects.len() + reach.machines.len() == 1;
         let most = if one { MAX_SERIES } else { MAX_GRANTED_SERIES };
-        let by_project = counter.by_project();
-        let by_project = by_project.filter(|_| !reach.projects.is_empty());
+        let listed = counter.listed(query);
         let selector = selector(counter, query);
         let size = self.check_size(&selector, most, both(query));
         if let Err(reason) = self.part(counter.name(), size).await {
-            let all = [Some(counter), by_project].into_iter().flatten();
+            let all = [Some(counter), listed].into_iter().flatten();
             return all.map(|counter| (counter, Err(reason))).collect();
         }
         let probes = counter.probes();
         let own = self.part(counter.name(), self.probes(&probes, query));
-        let Some(by_project) = by_project else {
+        let Some(listed) = listed else {
             return vec![(counter, own.await)];
         };
-        let windows = self.part("Projects", self.windows(by_project, query));
+        let name = format!("{listed:?}");
+        let windows = self.part(&name, self.windows(listed, query));
         let (own, windows) = join!(own, windows);
-        vec![(counter, own), (by_project, windows)]
+        vec![(counter, own), (listed, windows)]
     }
 
     /// As [`Self::probes`] for those of `counter`, with one query for each window.
@@ -808,25 +942,33 @@ impl Prometheus<'_> {
     }
 
     /// Every probe of `counter` is a part of the query, once for the whole hours of `window` and once for the hour it ends in. That
-    /// one is of another length, so it is read at its own end, and only the last step has it.
+    /// one is of another length, so it is read at its own end, and only the last step has it. The times by kind are read once for
+    /// all of `window` instead ([`kinds::TIMES`]).
     async fn window(
         &self,
         counter: Counter,
         query: &Query,
         window: Window,
     ) -> Result<Samples, Reason> {
-        let runs = runs(window, HOUR);
+        let (probes, runs) = if counter.at_once() {
+            (kinds::TIMES.to_vec(), vec![Run::whole(window)])
+        } else {
+            (counter.probes().to_vec(), runs(window, HOUR))
+        };
         let Some(&hours) = runs.first() else {
             return Ok(Vec::new());
         };
         let parts = runs.iter().enumerate();
         let parts = parts.flat_map(|(at, &run)| {
-            let probes = counter.probes().into_iter();
-            probes.map(move |probe| (probe, (at > 0).then_some(run)))
+            let probes = probes.iter();
+            probes.map(move |&probe| (probe, (at > 0).then_some(run)))
         });
         let parts: Vec<_> = parts.collect();
         let expression = parts.iter().enumerate().map(|(at, (probe, alone))| {
             let own = match alone {
+                None if counter.leaves_out_zeros() && *probe == Probe::Increase(counter) => {
+                    format!("{} > 0", probe.expression(query, hours.length))
+                }
                 None => probe.expression(query, hours.length),
                 Some(run) => format!(
                     "last_over_time(({})[1ms:1ms] @ {}) and on() (vector(time()) == {})",
