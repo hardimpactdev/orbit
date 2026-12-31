@@ -25,7 +25,7 @@ or worded per run: Orbit checks their form and compares every other field and ke
 `check_naming_audit.py` checks every tracked path, symbolic links included, and the text of every tracked file. It refuses a retired product name (Gateway, Station, Commander, Technician, Factory, T3 and the identifiers made from them), and it fails when the product stops defining or writing a current Orbit Agent or Conn identifier. CI's `lint` job runs it first on every pull request, and `monorepo/check.py run` and `monorepo/task-check.sh` run it on every change, whatever the change selects.
 
 - **A refused name:** use the current one from [AGENTS.md](../AGENTS.md#names).
-- **`ALLOWED`** in the script holds what is true wherever it appears, such as HTTP 502, as whole identifiers, and files that are a record as a whole, such as the migrations that ran before the names changed. That list of migrations does not grow.
+- **`ALLOWED`** in the script holds what is true wherever it appears, such as HTTP 502, as whole identifiers, and files that are a record as a whole, such as the migrations that ran before the names changed. That list takes no migration written after the names changed.
 - **`naming-exceptions.json`** holds every other use that stays: per reason, each file with the exact symbols and how often it has them. One use more fails, in a listed file as in a new one. When you remove some, run `python3 contracts/check_naming_audit.py --shrink`, which only lowers counts. When you move a listed file, move its key by hand. Raise a count by hand only when the use belongs under that reason.
 
 [naming-handoff.md](naming-handoff.md) has the fallbacks that wait for the fleet and the documents outside this repository.

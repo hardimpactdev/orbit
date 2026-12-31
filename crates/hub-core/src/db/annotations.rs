@@ -242,17 +242,12 @@ fn sha256(value: &Value) -> String {
 
 /// The fingerprint of a capture's immutable content.
 ///
-/// Conn's browser is hashed under the name its surface had first. Live rows, tombstones and request receipts keep only the
-/// digest, and a comment or payload may have changed since, so none can be computed again: hashing the present name would
-/// turn every replay of an earlier capture into a conflict. The name is no input: the API refuses it as a surface.
+/// Live rows, tombstones and request receipts keep only the digest, and a comment or payload may have changed since, so
+/// none can be computed again: a change to these inputs turns every replay of an earlier capture into a conflict.
 #[must_use]
 pub fn capture_fingerprint(capture: &Capture) -> String {
-    let surface = match capture.surface.as_str() {
-        "conn_browser" => "commander_browser",
-        surface => surface,
-    };
     sha256(&json!({
-        "surface": surface,
+        "surface": capture.surface,
         "comment": capture.comment,
         "payload": capture.payload,
     }))
@@ -2050,62 +2045,139 @@ mod tests {
         request
     }
 
-    /// Puts what the release before the surface's present name stored for [`browser`]'s captures in place, with the
-    /// digests that release computed, and upgrades.
-    async fn upgrade_browser_captures() {
-        for statement in [
-            "UPDATE annotations SET surface = 'commander_browser' WHERE surface = 'conn_browser'",
-            "UPDATE annotations SET capture_fingerprint = '3635a06016bcc6de2c9e663bd0e860a4d8e88960ca601645b39031f65cc83693'
-             WHERE surface = 'commander_browser'",
-            "UPDATE annotation_tombstones
-             SET capture_fingerprint = '3635a06016bcc6de2c9e663bd0e860a4d8e88960ca601645b39031f65cc83693'",
-            "UPDATE annotation_requests
-             SET fingerprint = '1b502094fbb9c71e6caab4039f563cb7da1b806153d8098131f8901fdcc8c7b0'
-             WHERE capture_id = 'cap-1'",
-            "DELETE FROM migrations WHERE migration = '2026_12_28_210000_annotation_conn_browser'",
-        ] {
-            sql(statement).unwrap().statement().await.unwrap();
-        }
-        crate::app::migrate().await.unwrap();
+    /// The capture and request digests stored for [`browser`]'s `cap-1`.
+    async fn digests() -> (String, String) {
+        let row = sql(
+            "SELECT a.capture_fingerprint, r.fingerprint FROM annotations a
+             JOIN annotation_requests r ON r.capture_id = a.capture_id WHERE r.key = 'k1'",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        (row.try_get(0).unwrap(), row.try_get(1).unwrap())
     }
 
+    #[test]
+    fn a_browser_capture_replays_and_stays_removed_across_restarts() {
+        use laravel::crypt::{Cipher, Encrypter};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        // Each call is the Hub after another restart.
+        let hub = || {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+            crate::testing::file_builder(&path, &app_key, agent).create()
+        };
+        // Other content under the used key, another key and none.
+        let refuses_other_content = async |request: &NewAnnotation| {
+            let (mut comment, mut payload, mut surface) =
+                (request.clone(), request.clone(), request.clone());
+            comment.capture.comment = "Other".into();
+            payload.capture.payload.insert("x".into(), 1.into());
+            surface.capture.surface = "chrome".into();
+            for other in [comment, payload, surface] {
+                for (k, answer) in [
+                    (Some(key("k1")), Intake::KeyConflict),
+                    (Some(key("k3")), Intake::CaptureConflict),
+                    (None, Intake::CaptureConflict),
+                ] {
+                    let refused = intake(&other, k.as_ref(), &NoTasks, Utc::now()).await;
+                    assert_eq!(refused.unwrap(), answer);
+                }
+            }
+        };
+
+        let app = hub();
+        let (request, first) = laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let request = browser(project("shop", "SHP").await, "cap-1");
+            let first = intake(&request, Some(&key("k1")), &NoTasks, Utc::now()).await;
+            // Fixed, so a changed algorithm or input shows here before it breaks stored records.
+            assert_eq!(
+                digests().await,
+                (
+                    "e9899d732e8b1a798266f5fa69943b9c9958e997774f01492ad6f78bea4fe5f6".into(),
+                    "c820cad86ca891330b7b815a41be11479b9b19fd31b77d9b1c4b7d6fe617f6a3".into()
+                )
+            );
+            (request, created(first.unwrap()))
+        }));
+        drop(app);
+
+        let app = hub();
+        laravel::testing::__run(app.scope(async || {
+            // The interrupted request again, then the same capture under another key.
+            for k in ["k1", "k2"] {
+                let again = intake(&request, Some(&key(k)), &NoTasks, Utc::now()).await;
+                let Intake::Replayed(a) = again.unwrap() else {
+                    panic!("{k} replays");
+                };
+                assert_eq!((a.id, a.surface.as_str()), (first.id, "conn_browser"));
+                assert_eq!(a.screenshot_state, "expected", "its upload is still due");
+            }
+            refuses_other_content(&request).await;
+            assert_eq!(count("annotations").await, 1);
+            remove(first.id, &owner("t1"), Utc::now()).await.unwrap();
+        }));
+        drop(app);
+
+        let app = hub();
+        laravel::testing::__run(app.scope(async || {
+            for k in [Some(key("k1")), Some(key("k2")), Some(key("k4")), None] {
+                let again = intake(&request, k.as_ref(), &NoTasks, Utc::now()).await;
+                assert_eq!(again.unwrap(), Intake::Removed);
+            }
+            refuses_other_content(&request).await;
+            assert_eq!(count("annotations").await, 0);
+            assert_eq!(count("annotation_tombstones").await, 1);
+        }));
+    }
+
+    /// Records whose digests hash the surface's former name are refused, never replayed, duplicated or revived.
     #[laravel::test(app = crate::testing::testing)]
-    async fn a_browser_capture_from_before_the_upgrade_replays_under_the_present_surface() {
-        let p = project("shop", "SHP").await;
-        let request = browser(p, "cap-1");
+    async fn a_browser_capture_with_a_pre_transition_digest_conflicts_without_a_duplicate() {
+        let request = browser(project("shop", "SHP").await, "cap-1");
         let first = created(
             intake(&request, Some(&key("k1")), &NoTasks, Utc::now())
                 .await
                 .unwrap(),
         );
-        upgrade_browser_captures().await;
-
-        // The interrupted request again, then the same capture under another key.
-        for k in ["k1", "k2"] {
-            let again = intake(&request, Some(&key(k)), &NoTasks, Utc::now()).await;
-            let Intake::Replayed(a) = again.unwrap() else {
-                panic!("{k} replays");
-            };
-            assert_eq!((a.id, a.surface.as_str()), (first.id, "conn_browser"));
-            assert_eq!(a.screenshot_state, "expected", "its upload is still due");
+        for statement in [
+            "UPDATE annotations
+             SET capture_fingerprint = '3635a06016bcc6de2c9e663bd0e860a4d8e88960ca601645b39031f65cc83693'",
+            "UPDATE annotation_requests
+             SET fingerprint = '1b502094fbb9c71e6caab4039f563cb7da1b806153d8098131f8901fdcc8c7b0'",
+        ] {
+            assert_eq!(sql(statement).unwrap().update().await.unwrap(), 1);
         }
-        assert_eq!(count("annotations").await, 1);
+        let stored = digests().await;
 
-        // Other content is a conflict still, under the used key, another key and another surface.
-        let mut changed = request.clone();
-        changed.capture.comment = "Other".into();
-        let mut chrome = request.clone();
-        chrome.capture.surface = "chrome".into();
-        for other in [changed, chrome] {
-            for (k, answer) in [("k1", Intake::KeyConflict), ("k3", Intake::CaptureConflict)] {
-                let refused = intake(&other, Some(&key(k)), &NoTasks, Utc::now()).await;
-                assert_eq!(refused.unwrap(), answer);
+        let refused = async || {
+            for (k, answer) in [
+                (Some(key("k1")), Intake::KeyConflict),
+                (Some(key("k2")), Intake::CaptureConflict),
+                (None, Intake::CaptureConflict),
+            ] {
+                let again = intake(&request, k.as_ref(), &NoTasks, Utc::now()).await;
+                assert_eq!(again.unwrap(), answer);
             }
-        }
+            assert_eq!(count("annotation_requests").await, 1);
+        };
+        refused().await;
+        assert_eq!(count("annotations").await, 1);
+        assert_eq!(digests().await, stored, "a refusal rewrites no record");
+
+        // The tombstone takes the stored digest over.
+        remove(first.id, &owner("t1"), Utc::now()).await.unwrap();
+        refused().await;
+        assert_eq!(count("annotations").await, 0);
+        assert_eq!(count("annotation_tombstones").await, 1);
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn an_edited_moved_or_removed_browser_capture_keeps_its_answer_after_the_upgrade() {
+    async fn an_edited_moved_or_removed_browser_capture_keeps_its_answer() {
         let p = project("shop", "SHP").await;
         let mut rows = Vec::new();
         for capture_id in ["edited", "moved", "removed"] {
@@ -2127,7 +2199,6 @@ mod tests {
             .await
             .unwrap();
         remove(rows[2].id, &from, now).await.unwrap();
-        upgrade_browser_captures().await;
 
         let replay = async |id: &str| {
             intake(&browser(p, id), None, &NoTasks, Utc::now())
