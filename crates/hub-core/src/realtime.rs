@@ -1454,13 +1454,23 @@ mod tests {
             let back = tokio::time::timeout(LIMIT, client.connected()).await;
             back.unwrap_or_else(|_| panic!("{name} is not back"));
         }
-        // A subscription opens again a moment after its connection.
+        // A subscription opens again a moment after its connection. The node that came back is news as well.
+        let mut deleted = async || {
+            loop {
+                let (_, notice) = heard(&mut changes).await;
+                match notice["type"].as_str() {
+                    Some("instance.deleted") => return notice["id"].as_i64().unwrap(),
+                    Some("node.updated") if notice["id"] == "nick" => {}
+                    _ => panic!("unexpected: {notice}"),
+                }
+            }
+        };
         let again = async {
             for id in 31.. {
                 state.events.send(instance_deleted(id));
                 let soon = Duration::from_millis(200);
-                if let Ok((_, notice)) = tokio::time::timeout(soon, heard(&mut changes)).await {
-                    return notice["id"].as_i64().unwrap();
+                if let Ok(id) = tokio::time::timeout(soon, deleted()).await {
+                    return id;
                 }
             }
             unreachable!()
