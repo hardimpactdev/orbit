@@ -3002,22 +3002,65 @@ fn realtime_handoff_once_among_other_turns() {
     text.run_id = "text-run".into();
     call.mapper.begin_turn("th", &text);
     call.feed(&[accepted("v1", "start", &["s1"]), started("v1")]);
-    assert_eq!(call.asked(), ["v1"]);
+    assert!(call.asked().is_empty(), "the start may turn out to be it");
     assert_eq!(call.of("provider_turn.updated").len(), 0);
-    // Codex put the text into that very turn, so both are the text's run now.
+    // Codex put the text into that very turn, so the text's run is its one run.
     let outs = call
         .mapper
         .turn_start_result("th", &json!({"turn": {"id": "v1", "startedAt": null}}));
     call.keep(outs);
     call.feed(&[ended("v1", "completed", Value::Null)]);
     assert_eq!(call.statuses().len(), 1);
-    let voice = call.run("v1", "voice-run");
-    assert!(call.mapper.take_voice_turn("v1", &voice).is_none());
+    assert!(call.asked().is_empty());
     assert!(!call.mapper.thread_busy("th"));
+
+    // The request's turn came and went before the text got its own. Codex may name it or not.
+    for named in [true, false] {
+        let mut call = VoiceReplay::new();
+        call.mapper.begin_turn("th", &text);
+        call.mapper.mark_prompt_sent("th");
+        if named {
+            call.feed(&[accepted("v1", "start", &["s1"])]);
+        }
+        call.feed(&[started("v1")]);
+        call.feed(&worked("v1"));
+        call.feed(&[ended("v1", "completed", Value::Null), started("t1")]);
+        assert!(call.events.is_empty(), "{:?}", call.events);
+        let outs = call
+            .mapper
+            .turn_start_result("th", &json!({"turn": {"id": "t1", "startedAt": null}}));
+        call.keep(outs);
+        assert_eq!(call.asked(), ["v1"], "now it is another turn's");
+        // The text's run does not wait for the request's, which queues behind it.
+        call.feed(&[ended("t1", "completed", Value::Null)]);
+        assert_eq!(call.statuses().len(), 1);
+        assert!(call.stored("dynamic_tool").is_empty());
+        call.take("v1", "voice-run");
+        assert_eq!(call.statuses().len(), 2);
+        assert_eq!(call.stored("dynamic_tool")[0]["runId"], "voice-run");
+        assert!(!call.mapper.thread_busy("th"));
+    }
+
+    // The start comes to nothing: the request's turn still gets its run.
     let mut call = VoiceReplay::new();
+    call.mapper.begin_turn("th", &text);
+    call.mapper.mark_prompt_sent("th");
+    call.feed(&[started("v1")]);
+    call.mapper.abandon_turn("th");
+    let mut outs = Vec::new();
+    call.mapper.ask_for_run(&mut outs);
+    call.keep(outs);
+    assert_eq!(call.asked(), ["v1"]);
+
+    // After the call, only typed text and what Conn starts runs.
+    let mut call = VoiceReplay::new();
+    call.feed(&[handed_over()]);
+    call.mapper.end_call("th");
+    call.feed(&[handed_over()]);
     call.mapper.begin_turn("th", &text);
     call.feed(&[started("t1"), ended("t1", "completed", Value::Null)]);
     assert!(call.asked().is_empty(), "typed text is no spoken request");
+    assert_eq!(call.statuses().len(), 1);
 
     // Codex continues the goal that a voice turn set, in that turn's run.
     let mut call = VoiceReplay::new();
@@ -3165,4 +3208,123 @@ fn realtime_handoff_once_stops_a_turn_without_a_run() {
     call.take("v1", "run-1");
     assert_eq!(call.statuses()[0].1, "failed");
     assert!(!call.mapper.thread_busy("th"));
+}
+
+/// A tool call or a subagent that fails in a spoken request says that it failed. What it said when it
+/// did stays out of its items. What succeeds is shown as it is.
+#[test]
+fn realtime_handoff_once_keeps_tool_and_child_errors_out() {
+    let item = |item: Value| json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "v1", "item": item}});
+    let mcp = |id: &str, status: &str, result: Value, error: Value| {
+        item(
+            json!({"type": "mcpToolCall", "id": id, "server": "orbit", "tool": "project-show",
+            "status": status, "arguments": {}, "result": result, "error": error}),
+        )
+    };
+    let text = |text: &str| json!([{"type": "text", "text": text}]);
+    let collab = |id: &str, tool: &str, children: Value, states: Value| {
+        item(
+            json!({"type": "collabAgentToolCall", "id": id, "tool": tool, "status": "completed",
+            "senderThreadId": "th", "receiverThreadIds": children, "prompt": "look",
+            "agentsStates": states}),
+        )
+    };
+    let child = |method: &str, id: &str, status: &str| {
+        json!({"method": method, "params": {"threadId": id,
+        "turn": {"id": format!("{id}-t"), "status": status, "startedAt": 1, "completedAt": 2}}})
+    };
+    for parked in [true, false] {
+        let mut call = VoiceReplay::new();
+        call.feed(&[started("v1")]);
+        if !parked {
+            call.take("v1", "run-1");
+        }
+        call.feed(&[
+            mcp(
+                "ok",
+                "completed",
+                json!({"content": text("Project synthetic"), "structuredContent": null}),
+                Value::Null,
+            ),
+            mcp("a", "failed", Value::Null, json!({"message": DIAGNOSTIC})),
+            mcp(
+                "b",
+                "failed",
+                json!({"content": text(DIAGNOSTIC)}),
+                json!({"message": DIAGNOSTIC}),
+            ),
+            mcp(
+                "c",
+                "failed",
+                json!({"content": text(DIAGNOSTIC), "isError": true}),
+                Value::Null,
+            ),
+            item(
+                json!({"type": "dynamicToolCall", "id": "d", "tool": "show", "status": "failed",
+                "arguments": {}, "success": false,
+                "contentItems": [{"type": "inputText", "text": DIAGNOSTIC}]}),
+            ),
+            collab("s1", "spawnAgent", json!(["good"]), json!({})),
+            collab("s2", "spawnAgent", json!(["bad"]), json!({})),
+            collab("s3", "spawnAgent", json!(["gone"]), json!({})),
+            child("turn/started", "good", "inProgress"),
+            child("turn/started", "bad", "inProgress"),
+            collab(
+                "w1",
+                "wait",
+                json!([]),
+                json!({
+                    "good": {"status": "completed", "message": "Found it."},
+                    "bad": {"status": "errored", "message": DIAGNOSTIC},
+                    "gone": {"status": "notFound", "message": DIAGNOSTIC},
+                }),
+            ),
+            ended("v1", "completed", Value::Null),
+            child("turn/completed", "good", "completed"),
+            child("turn/completed", "bad", "failed"),
+        ]);
+        if parked {
+            call.take("v1", "run-1");
+        }
+        let tools: Vec<_> = call
+            .stored("dynamic_tool")
+            .iter()
+            .map(|tool| (tool["status"].clone(), tool["output"].clone()))
+            .collect();
+        assert_eq!(tools.len(), 5);
+        assert_eq!(tools[0].0, "completed");
+        assert_eq!(tools[0].1["content"], text("Project synthetic"));
+        for (status, output) in &tools[1..] {
+            assert_eq!(status, "failed");
+            assert_eq!(*output, json!({"error": "The tool call failed."}));
+        }
+        let mut children: Vec<_> = call
+            .stored("subagent")
+            .iter()
+            .map(|child| json!([child["status"], child["result"]]))
+            .collect();
+        children.sort_by_key(Value::to_string);
+        let failed = json!(["failed", "The subagent failed."]);
+        assert_eq!(
+            children,
+            [json!(["completed", "Found it."]), failed.clone(), failed],
+            "{parked}"
+        );
+        call.hides_everything();
+    }
+    // Typed text still shows why a tool failed.
+    let mut call = VoiceReplay::new();
+    let typed = call.input.clone();
+    call.mapper.begin_turn("th", &typed);
+    call.feed(&[
+        started("v1"),
+        mcp(
+            "a",
+            "failed",
+            Value::Null,
+            json!({"message": "No such project."}),
+        ),
+    ]);
+    let tool = &call.stored("dynamic_tool")[0];
+    assert_eq!(tool["output"], json!({"error": "No such project."}));
 }

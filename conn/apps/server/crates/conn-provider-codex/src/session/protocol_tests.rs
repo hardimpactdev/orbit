@@ -903,7 +903,9 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
 /// second only once `<script>.go` exists. For `s=stubborn` Codex is behind as well and refuses the first
 /// stop, so the call goes on. For `s=unload` it ends the call by unloading the thread. `s=doomed` refuses it and exits. `<script>.hold` keeps a
 /// `thread/resume` waiting, and all input behind it. In an `s=asks` call Codex starts the turn
-/// `vt<n>` for a spoken request by itself, and takes no steer into it.
+/// `vt<n>` for a spoken request by itself, and takes no steer into it: one that says `too late`
+/// finds the turn ended. In an `s=hints` call it only announces a request that it never takes, and
+/// says so again when a compaction starts. While `<script>.strict` exists it refuses settings.
 const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       n=$((${n:-0} + 1))
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
@@ -978,6 +980,7 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
               asked=$((${asked:-0} + 1))
               ok; started; answer asks
               emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"vt$asked\",\"status\":\"inProgress\",\"startedAt\":1}}}" ;;
+            *'s=hints'*) ok; started; answer hints; say itemAdded ',"item":{"type":"handoff_request","handoff_id":"d1"}' ;;
             *'s=silent'*) ok ;;
             *'s=mute'*) ;;
             *'s=late'*) behind=$th; missed=all; ok ;;
@@ -997,6 +1000,18 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
     *'"method":"thread/resume"'*)
       while [ -e "$0.hold" ]; do sleep 0.02; done
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"}}}" ;;
+    *'"method":"thread/settings/update"'*)
+      if [ -e "$0.strict" ]; then emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"synthetic-secret\"}}"
+      else emit "{\"id\":$id,\"result\":{}}"; fi ;;
+    *'"method":"thread/compact/start"'*)
+      emit '{"method":"thread/realtime/itemAdded","params":{"threadId":"th1","item":{"type":"handoff_request","handoff_id":"d1"}}}'
+      emit "{\"id\":$id,\"result\":{}}"
+      emit '{"method":"turn/started","params":{"threadId":"th1","turn":{"id":"compact"}}}'
+      emit '{"method":"item/completed","params":{"threadId":"th1","turnId":"compact","item":{"id":"cc","type":"contextCompaction"}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"compact","status":"completed"}}}' ;;
+    *'"method":"turn/steer"'*'too late'*)
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th1\",\"turn\":{\"id\":\"vt$asked\",\"status\":\"completed\",\"completedAt\":4}}}"
+      emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"synthetic-secret v=0 a=candidate:1\"}}" ;;
     *'"method":"turn/steer"'*)
       emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"synthetic-secret v=0\"}}" ;;
     *'"method":"turn/start"'*'hold'*)
@@ -1113,6 +1128,153 @@ async fn realtime_handoff_once_on_the_wire() {
             json!(["turn/start", "-"]),
         ]
     );
+    f.finish().await;
+}
+
+/// Codex starts a spoken request's turn with what the thread holds. So the thread's current mode is
+/// in force before every offer, also after a reload, and a thread that does not take it gets no call.
+#[tokio::test]
+async fn realtime_handoff_once_under_the_current_policy() {
+    let script = script_with("null", &[], REALTIME);
+    let mut f = Fixture::open("policy", &script, Duration::from_secs(1)).await;
+    let mode = |runtime: &str, interaction: &str| -> conn_provider::RuntimePolicy {
+        from_json(json!({"runtimeMode": runtime, "interactionMode": interaction, "cwd": "/tmp"}))
+            .unwrap()
+    };
+    let mut wide = turn(&f.thread, 1, "typed");
+    wide.runtime_policy = mode("full-access", "default");
+    f.session.start_turn(wide).await.unwrap();
+    f.until_terminal().await;
+
+    // `call` asks with `approval-required`. Codex ends the first call by unloading the thread.
+    std::fs::write(f.dir.join("codex.go"), "").unwrap();
+    let first = f.session.start_call(call(&f, 1, "unload"));
+    let stop = async {
+        while count(&f, "thread/realtime/start") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        f.session.stop_call(1).await;
+    };
+    let (ended, ()) = tokio::join!(first, stop);
+    assert!(ended.is_err());
+    let mut plan = call(&f, 2, "asks");
+    plan.runtime_policy = mode("auto-accept-edits", "plan");
+    let up = f.session.start_call(plan).await.unwrap();
+    f.session.stop_call(2).await;
+    end(up).await;
+    let watched = [
+        "turn/start",
+        "thread/resume",
+        "thread/settings/update",
+        "thread/realtime/start",
+    ];
+    let order: Vec<_> = all_frames(&f)
+        .into_iter()
+        .filter(|frame| watched.contains(&frame["method"].as_str().unwrap_or_default()))
+        .map(|frame| {
+            let params = &frame["params"];
+            json!([
+                frame["method"],
+                params["approvalPolicy"].as_str(),
+                params["approvalsReviewer"],
+                params["sandboxPolicy"]["type"],
+                params["collaborationMode"]["mode"]
+            ])
+        })
+        .collect();
+    let bare = |method: &str| json!([method, null, null, null, null]);
+    assert_eq!(
+        order,
+        [
+            json!(["turn/start", null, "user", "dangerFullAccess", "default"]),
+            json!([
+                "thread/settings/update",
+                "untrusted",
+                "user",
+                "readOnly",
+                "default"
+            ]),
+            bare("thread/realtime/start"),
+            bare("thread/resume"),
+            json!([
+                "thread/settings/update",
+                "on-request",
+                "user",
+                "workspaceWrite",
+                "plan"
+            ]),
+            bare("thread/realtime/start"),
+        ]
+    );
+
+    f.finish().await;
+
+    let f = Fixture::open("policy-refused", &script, Duration::from_secs(1)).await;
+    std::fs::write(f.dir.join("codex.strict"), "").unwrap();
+    let refused = f.session.start_call(call(&f, 1, "asks")).await;
+    assert_eq!(
+        refused.unwrap_err(),
+        conn_provider::realtime::CallFailure::Failed
+    );
+    assert_eq!(count(&f, "thread/settings/update"), 1);
+    assert_eq!(count(&f, "thread/realtime/start"), 0, "no offer");
+    f.finish().await;
+}
+
+/// A request that Codex announced and never took ends with its call. A compaction that follows is
+/// nobody's spoken request, also when Codex announces the old one again.
+#[tokio::test]
+async fn realtime_handoff_once_forgets_a_request_with_its_call() {
+    let script = script_with("null", &[], REALTIME);
+    let mut f = Fixture::open("hints", &script, Duration::from_secs(1)).await;
+    let up = f.session.start_call(call(&f, 1, "hints")).await.unwrap();
+    f.session.stop_call(1).await;
+    end(up).await;
+    f.session
+        .start_turn(turn(&f.thread, 1, "/compact"))
+        .await
+        .unwrap();
+    let events = f.until_terminal().await;
+    let asked = |event: &Value| event["type"] == "continuation.requested";
+    assert!(!events.iter().any(asked));
+    assert_eq!(events.last().unwrap()["status"], "completed");
+    let compactions = events.iter().filter(|event| {
+        event["turnItem"]["type"] == "compaction" && event["turnItem"]["status"] == "completed"
+    });
+    assert_eq!(compactions.count(), 1);
+    f.finish().await;
+}
+
+/// The steer of a spoken request stays one when the turn ends before Codex refuses it.
+#[tokio::test]
+async fn realtime_handoff_once_keeps_a_late_steers_refusal_private() {
+    let script = script_with("null", &[], REALTIME);
+    let mut f = Fixture::open("steer", &script, Duration::from_secs(1)).await;
+    let up = f.session.start_call(call(&f, 1, "asks")).await.unwrap();
+    f.session.stop_call(1).await;
+    end(up).await;
+    let mut spoken = turn(&f.thread, 1, "Spoken request");
+    spoken.message.message_id = conn_provider::realtime::turn_message_id("vt1")
+        .as_str()
+        .into();
+    spoken.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    spoken.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
+    f.session.start_turn(spoken).await.unwrap();
+    let steer = conn_provider::SteerInput {
+        thread_id: "t1".into(),
+        run_id: "r1".into(),
+        provider_thread: f.thread.clone(),
+        provider_turn_id: ids::provider_turn_id(DRIVER, "vt1").as_str().into(),
+        message: conn_provider::TurnMessage::user("steer".into(), "too late".into(), vec![]),
+        model_selection: None,
+        app_context: vec![],
+    };
+    let shown = f.session.steer_turn(steer).await.unwrap_err().to_string();
+    for leak in ["synthetic", "v=0", "candidate"] {
+        assert!(!shown.contains(leak), "{shown}");
+    }
+    let events = f.until_terminal().await;
+    assert_eq!(events.last().unwrap()["status"], "completed");
     f.finish().await;
 }
 

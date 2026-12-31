@@ -201,7 +201,8 @@ pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// Refuses what a person starts, or takes back, on a thread in a voice call: a new message, a
-/// queued one sent now, an answer that goes out as a message, a rollback. The queue and every other
+/// queued one sent now, an answer that goes out as a message, a rollback, another runtime or
+/// interaction mode. The queue and every other
 /// setting stay as they are. After the call, while the provider still completes what was said in it, a
 /// message or an answer queues, and only what cannot wait in the queue is refused.
 pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
@@ -219,6 +220,10 @@ pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), Comm
     }
     let refused = match command["type"].as_str() {
         Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => {
+            tx.voice_call_withholds(thread_id)
+        }
+        // The provider starts the call's turns itself, with the mode that the call began with.
+        Some("thread.runtime-mode.set" | "thread.interaction-mode.set") => {
             tx.voice_call_withholds(thread_id)
         }
         Some("message.dispatch") => tx.in_voice_call(thread_id) && !message::is_non_human(command),

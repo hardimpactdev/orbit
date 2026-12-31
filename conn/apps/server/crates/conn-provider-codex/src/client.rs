@@ -62,7 +62,7 @@ const UNROUTED_KEPT: usize = 32;
 
 /// The child threads a frame names (`withCodexReplayChildMetadata` reads the same fields): a
 /// `subAgentActivity` item's agent thread, a `collabAgentToolCall` item's receivers.
-fn named_children(params: &Value) -> Vec<String> {
+pub(crate) fn named_children(params: &Value) -> Vec<String> {
     let item = &params["item"];
     match item["type"].as_str() {
         Some("subAgentActivity") => item["agentThreadId"]

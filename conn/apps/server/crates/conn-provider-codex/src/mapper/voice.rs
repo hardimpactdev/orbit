@@ -10,13 +10,22 @@
 //! the run takes the turn ([`Mapper::take_voice_turn`]). From then on it is an ordinary turn of
 //! that run. Nothing is sent to Codex for any of this.
 //!
+//! One turn has one run. While a `turn/start` of Conn's is under way, a new turn may be the text's own,
+//! or a request's that Codex puts the text into. So it is parked, but the engine hears of it only
+//! once the start's answer names another turn ([`Mapper::ask_for_run`]).
+//!
+//! What Codex announces before it takes a request is a hint, and ends with the call or with the next
+//! text ([`Mapper::end_call`]). Only a hint-free signal, the turn's own id in `turnInputAccepted`,
+//! outranks a start of Conn's.
+//!
 //! What was said is history only as `transcriptSegment` items (`speech.rs`). The turn repeats it in
 //! two wrapped copies: its own `userMessage`, and `turnInputAccepted`, whose `sourceEventIds` are the
 //! item ids of the segments. Neither adds anything to the thread. `turnInputAccepted` says which turn
 //! is a voice turn, and may come before or after that turn starts, or not at all.
 //!
-//! The failure of a voice turn keeps its class, reason and known code. Its text may quote SDP or
-//! what a private service said, so it is replaced ([`safe_failure`]).
+//! What fails in a voice turn keeps its class, reason and known code. Codex's text may quote SDP or
+//! what a private service said, so it is replaced where it is read: the turn's failure
+//! ([`safe_failure`]), a tool's ([`TOOL_FAILED`]) and a subagent's ([`CHILD_FAILED`]).
 
 use std::collections::{HashSet, VecDeque};
 
@@ -38,15 +47,17 @@ const HELD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Voice {
-    /// The root threads that had a call.
+    /// The root threads with a call, or with one that ended since their last text.
     called: HashSet<String>,
     /// The threads where a request was handed over while no turn ran: the next turn is its turn.
     requested: HashSet<String>,
     /// Turns that `turnInputAccepted` named before they started, oldest first.
     accepted: VecDeque<String>,
     parked: Option<Parked>,
-    /// Every frame since the parked turn started, in order.
+    /// The parked turn's frames, and what else came that may belong to it, in order.
     held: VecDeque<Inbound>,
+    /// The subagents that the held frames name.
+    held_children: HashSet<String>,
     held_bytes: usize,
     /// The process ended while the turn was parked.
     exited: bool,
@@ -56,6 +67,8 @@ struct Parked {
     native_thread: String,
     native_turn: String,
     started_at: String,
+    /// The engine was asked for its run.
+    asked: bool,
     /// Too much was held: the turn was told to stop.
     overflowed: bool,
 }
@@ -99,6 +112,10 @@ pub(crate) fn is_handoff(method: &str, params: &Value) -> bool {
     (method == "thread/realtime/itemAdded" && kind == Some("handoff_request"))
         || (method == "thread/realtime/item/completed" && kind == Some("turnInputAccepted"))
 }
+
+/// What stands for the error of a tool, or of a subagent, in a voice turn.
+pub(super) const TOOL_FAILED: &str = "The tool call failed.";
+pub(super) const CHILD_FAILED: &str = "The subagent failed.";
 
 /// The text that stands for a voice turn's failure of this class and code.
 fn safe_text(class: &str, code: Option<&str>) -> &'static str {
@@ -165,22 +182,41 @@ impl<E: Env> Mapper<E> {
         self.voice.requested.remove(native_thread);
     }
 
-    /// Whether the turn answers something said in a call. Its failure text stays out of errors
-    /// and logs.
+    /// The thread's call is over and all its frames are here: from now on Codex starts nothing for
+    /// it, and what it announced and never took is void.
+    pub fn end_call(&mut self, native_thread: &str) {
+        self.voice.called.remove(native_thread);
+        self.voice.requested.remove(native_thread);
+    }
+
+    /// Text starts on the thread: what a slow call announced before it says nothing about it.
+    pub(super) fn text_starts(&mut self, native_thread: &str) {
+        self.voice.requested.remove(native_thread);
+    }
+
+    /// Whether [`Self::end_call`] is still due.
+    pub fn had_call(&self, native_thread: &str) -> bool {
+        self.voice.called.contains(native_thread)
+    }
+
+    /// Whether the turn, running or completed with commands left, answers something said in a
+    /// call. Codex's text about it stays out of errors and logs. Ask before a request about the
+    /// turn goes out: it may be gone when the answer comes.
     pub fn is_voice_turn(&self, native_turn: &str) -> bool {
-        self.turns.get(native_turn).is_some_and(|turn| turn.voice)
+        let settled = self.settled.iter().map(|settled| &settled.turn);
+        self.turns
+            .values()
+            .chain(settled)
+            .any(|turn| turn.voice && turn.native_turn_id == native_turn)
     }
 
     /// Codex handed a request over (`thread/realtime/itemAdded`). With a turn running it joins
-    /// that turn, else its own turn comes next.
+    /// that turn, else its own turn comes next. Beside a start of Conn's it says nothing certain.
     pub(super) fn voice_requested(&mut self, p: &Value) {
         let Some(thread) = p["threadId"].as_str() else {
             return;
         };
-        if self.voice.called.contains(thread)
-            && !self.runs_turn(thread)
-            && !self.voice.parked_on(thread)
-        {
+        if self.voice.called.contains(thread) && !self.thread_busy(thread) {
             self.voice.requested.insert(thread.to_owned());
         }
     }
@@ -191,8 +227,8 @@ impl<E: Env> Mapper<E> {
         let Some(native_turn) = p["item"]["turnId"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if let Some(turn) = self.turns.get_mut(native_turn) {
-            turn.voice = true;
+        if self.turns.contains_key(native_turn) {
+            self.mark_voice(native_turn);
             return;
         }
         let parked = self.voice.parked.as_ref();
@@ -206,6 +242,15 @@ impl<E: Env> Mapper<E> {
             self.voice.accepted.pop_front();
         }
         self.voice.accepted.push_back(native_turn.to_owned());
+    }
+
+    /// The running turn, and what it spawned, answers something said in a call.
+    fn mark_voice(&mut self, native_turn: &str) {
+        let children = self.mark_voice_children(native_turn);
+        for turn in self.turns.values_mut() {
+            turn.voice |= turn.native_turn_id == native_turn
+                || turn.subagent.as_ref().is_some_and(|c| children.contains(c));
+        }
     }
 
     /// Whether `turnInputAccepted` named this turn before it was registered.
@@ -240,28 +285,54 @@ impl<E: Env> Mapper<E> {
         let requested = self.voice.requested.remove(native_thread);
         let named = self.voice_named(native_turn) || requested;
         // Text that starts here, and a goal Codex continues, start turns too. What a held run
-        // continues with is that run's, whoever asked for it.
-        if self.goal_holds(native_thread)
-            || (!named
-                && (self.pending_turns.contains_key(native_thread)
-                    || self.goal_continues(native_thread)))
-        {
+        // continues with is that run's, whoever asked for it. A `turn/start` gets its turn's id as
+        // its answer, which decides later. Another start, such as a compaction's, has no such id.
+        let starting = self.pending_turns.get(native_thread);
+        let theirs = match starting {
+            Some(pending) => !pending.has_prompt,
+            None => self.goal_continues(native_thread),
+        };
+        if self.goal_holds(native_thread) || (!named && theirs) {
             if named {
                 self.voice.accepted.push_back(native_turn.to_owned());
             }
             return false;
         }
-        let Some(thread) = self.root_thread(native_thread) else {
+        if self.root_thread(native_thread).is_none() {
             return false;
-        };
-        let id = |key: &str| thread[key].as_str().unwrap_or_default().to_owned();
-        let (thread_id, provider_thread_id) = (id("appThreadId"), id("id"));
+        }
         self.voice.parked = Some(Parked {
             native_thread: native_thread.to_owned(),
             native_turn: native_turn.to_owned(),
             started_at: started_at.to_owned(),
+            asked: false,
             overflowed: false,
         });
+        self.ask_for_run(out);
+        true
+    }
+
+    /// Asks the engine for the parked turn's run, once no start of Conn's can turn out to be it.
+    pub fn ask_for_run(&mut self, out: &mut Vec<Out>) {
+        let Some(parked) = self.voice.parked.as_ref().filter(|parked| !parked.asked) else {
+            return;
+        };
+        let unnamed_start = self
+            .abandoned
+            .as_ref()
+            .is_some_and(|start| start.native_turn_id.is_none());
+        if unnamed_start || self.pending_turns.contains_key(&parked.native_thread) {
+            return;
+        }
+        let Some(thread) = self.root_thread(&parked.native_thread) else {
+            return;
+        };
+        let id = |key: &str| thread[key].as_str().unwrap_or_default().to_owned();
+        let (thread_id, provider_thread_id) = (id("appThreadId"), id("id"));
+        let native_turn = parked.native_turn.clone();
+        if let Some(parked) = &mut self.voice.parked {
+            parked.asked = true;
+        }
         out.push(Out::Event(ProviderEvent::ContinuationRequested(
             ContinuationRequest {
                 thread_id: thread_id.into(),
@@ -269,15 +340,44 @@ impl<E: Env> Mapper<E> {
                 detail: None,
                 notification: None,
                 delivery: None,
-                voice_turn: Some(native_turn.to_owned()),
+                voice_turn: Some(native_turn),
             },
         )));
-        true
+    }
+
+    /// Whether a frame waits with the parked turn: its own, its subagents', and what names no turn
+    /// that is known. A turn that has its run goes on. Once one runs on the parked turn's thread,
+    /// that turn has ended, so nothing unknown is its any more.
+    fn waits(&self, parked: &Parked, method: &str, params: &Value) -> bool {
+        let turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if turn == Some(parked.native_turn.as_str()) {
+            return true;
+        }
+        if turn.is_some_and(|turn| self.turns.contains_key(turn)) {
+            return false;
+        }
+        let thread = params["threadId"].as_str().unwrap_or_default();
+        if self.voice.held_children.contains(thread) {
+            return true;
+        }
+        let starts = method == "turn/started" && thread == parked.native_thread;
+        let start = self.pending_turns.get(&parked.native_thread);
+        let compacts = starts && start.is_some_and(|start| !start.has_prompt);
+        !compacts && (starts || !self.runs_turn(&parked.native_thread))
     }
 
     /// Keeps a frame for the parked turn. Gives it back when nothing is parked, or when it does
-    /// not wait for a run: what was said, and which turn took it.
+    /// not wait for a run: another turn's, what was said, and which turn took it.
     pub(super) fn hold_frame(&mut self, inbound: Inbound, out: &mut Vec<Out>) -> Option<Inbound> {
+        if let Some(parked) = &self.voice.parked
+            && let Inbound::Notification { method, params }
+            | Inbound::Request { method, params, .. } = &inbound
+            && !self.waits(parked, method, params)
+        {
+            return Some(inbound);
+        }
         let Some(parked) = &mut self.voice.parked else {
             return Some(inbound);
         };
@@ -316,6 +416,9 @@ impl<E: Env> Mapper<E> {
             self.voice.held_bytes = 0;
             return None;
         }
+        self.voice
+            .held_children
+            .extend(crate::client::named_children(params));
         self.voice.held_bytes = self.voice.held_bytes.saturating_add(bytes);
         self.voice.held.push_back(inbound);
         None
@@ -357,6 +460,14 @@ impl<E: Env> Mapper<E> {
         self.release_frames(out);
     }
 
+    /// A start of Conn's got a turn of its own beside the parked one: what was held of it goes on.
+    pub(super) fn pass_frames(&mut self, out: &mut Vec<Out>) {
+        self.voice.held_bytes = 0;
+        for frame in std::mem::take(&mut self.voice.held) {
+            self.take(frame, out);
+        }
+    }
+
     /// No run takes the parked turn `native_turn`: Codex is told to stop it, and none of its
     /// frames become events. The next start waits for its end, as after a Stop that abandoned a
     /// start.
@@ -396,6 +507,7 @@ impl<E: Env> Mapper<E> {
         }
         if self.voice.parked.is_none() {
             self.voice.held_bytes = 0;
+            self.voice.held_children.clear();
             if std::mem::take(&mut self.voice.exited) {
                 out.extend(self.on_exit(false, ""));
             }

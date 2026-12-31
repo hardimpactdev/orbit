@@ -1078,6 +1078,14 @@ mod realtime_owner_lifetime {
 
     /// A Codex thread `t1` whose first turn ended, on a clock the test moves.
     async fn codex(db: &TempDb) -> (SqliteEngine, Arc<FakeProvider>, Arc<crate::ManualClock>) {
+        codex_in(db, ROOT, false).await
+    }
+
+    async fn codex_in(
+        db: &TempDb,
+        root: &str,
+        checkpoints: bool,
+    ) -> (SqliteEngine, Arc<FakeProvider>, Arc<crate::ManualClock>) {
         let clock = Arc::new(crate::ManualClock::at(1_800_000_000_000));
         let codex = Arc::new(
             FakeProvider::new("codex")
@@ -1087,14 +1095,16 @@ mod realtime_owner_lifetime {
         let mut config = EngineConfig::new(db.path());
         config.projects = vec![ProjectConfig {
             title: "Project".into(),
-            workspace_root: ROOT.into(),
+            workspace_root: root.into(),
         }];
+        config.checkpoints = checkpoints;
         config.clock = clock.clone();
         config.providers = vec![Arc::new(FakeProvider::new("claudeAgent")), codex.clone()];
         config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
         let engine = SqliteEngine::open(config).unwrap();
         let mut created = create("t1", "create");
         created["modelSelection"] = json!({"instanceId": "codex", "model": "m"});
+        created["projectId"] = json!(SqliteEngine::project_id_for(root));
         dispatch(&engine, created).await;
         dispatch(&engine, message("t1", "first", "hello")).await;
         run_to_end(&engine, "t1", "run:t1:1").await;
@@ -1977,5 +1987,79 @@ mod realtime_owner_lifetime {
         dispatch(&engine, message("t1", "typed", "typed")).await;
         let last = run_to_end(&engine, "t1", "run:t1:5").await;
         assert_eq!(last["runs"][4]["status"], "completed");
+    }
+
+    /// On a settled thread the end of a run closes the session. A request that Codex took meanwhile
+    /// works in that very session, so the close waits for it: past the hang-up, and also while the
+    /// first run still waits for a busy checkout.
+    #[tokio::test]
+    async fn realtime_handoff_once_keeps_the_session_for_the_next_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for busy in [false, true] {
+            let db = TempDb::new("voice-handoff-settled");
+            let repo = super::super::checkpoint_tests::Repo::new("voice-handoff-settled");
+            let (engine, codex, _) = codex_in(&db, &repo.root(), busy).await;
+            let settle =
+                |id: &str| json!({"type": "thread.settle", "commandId": id, "threadId": "t1"});
+            dispatch(&engine, settle("settle")).await;
+            let mut held = settled_call(&engine).await;
+            let (opened, closed) = (codex.sessions.load(SeqCst), codex.closed.load(SeqCst));
+            codex.speak([started_itself("hang-1")]).await;
+            shows(&engine, 1, "running").await;
+            let locks = engine.inner().checkpoints.clone();
+            let lease = if let Some(locks) = &locks {
+                let lease = locks.workspace(&repo.root()).await;
+                codex.finish_background.notify_one();
+                shows(&engine, 1, "waiting").await;
+                Some(lease)
+            } else {
+                None
+            };
+            codex.speak([started_itself("hang-2")]).await;
+            shows(&engine, 2, "queued").await;
+            engine.stop_voice_call(2, "t1", "c").unwrap();
+            assert_eq!(ended(&mut held).await, CallEnd::Stopped);
+
+            match lease {
+                Some(lease) => drop(lease),
+                None => codex.finish_background.notify_one(),
+            }
+            let view = shows(&engine, 2, "running").await;
+            assert_eq!(view["runs"][1]["status"], "completed", "{busy}");
+            assert_eq!(codex.closed.load(SeqCst), closed, "{busy}");
+            codex.finish_background.notify_one();
+            shows(&engine, 2, "completed").await;
+            assert_eq!(said(&codex, "take hang-1"), 1);
+            assert_eq!(said(&codex, "take hang-2"), 1);
+            assert_eq!(codex.sessions.load(SeqCst), opened, "one session");
+            until("the session closes after the last one", || {
+                codex.closed.load(SeqCst) == closed + 1
+            })
+            .await;
+        }
+    }
+
+    /// The provider starts spoken requests with the mode that the call began with, so the mode stays
+    /// as it is until the call ends.
+    #[tokio::test]
+    async fn realtime_handoff_once_keeps_the_mode_of_the_call() {
+        let db = TempDb::new("voice-handoff-mode");
+        let (engine, _codex, _) = codex(&db).await;
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        let before = projection(&engine, "t1").await["thread"].clone();
+        let runtime = json!({"type": "thread.runtime-mode.set", "commandId": "mode",
+            "threadId": "t1", "runtimeMode": "approval-required"});
+        let plan = json!({"type": "thread.interaction-mode.set", "commandId": "plan",
+            "threadId": "t1", "interactionMode": "plan"});
+        in_call(&engine, runtime.clone()).await;
+        in_call(&engine, plan.clone()).await;
+        assert_eq!(projection(&engine, "t1").await["thread"], before);
+        hang_up(&engine, &mut held).await;
+        dispatch(&engine, runtime).await;
+        dispatch(&engine, plan).await;
+        let after = projection(&engine, "t1").await["thread"].clone();
+        assert_eq!(after["runtimeMode"], "approval-required");
+        assert_eq!(after["interactionMode"], "plan");
     }
 }

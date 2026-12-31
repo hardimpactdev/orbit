@@ -893,7 +893,10 @@ async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
 /// goes on reading. In an `s=offer-asks` call someone asks for the project: Codex starts a turn
 /// for it on its own, as CLI 0.180.0 does, which ends once `<script>.work` exists. In an
 /// `s=offer-asks-fails` one it fails with a private diagnostic, and in an `s=offer-asks-dies` one
-/// Codex exits with it on stderr. Each thread gets its own native id; its turns complete at once.
+/// Codex exits with it on stderr. Codex ends a spoken request's turn as it refuses a steer into it,
+/// with that diagnostic. A typed text that `joins` arrives as Codex takes a request, whose turn then
+/// answers it; one that comes `apart` gets its own turn after the request's. With `told`, Codex also
+/// says which turn took the request. Each thread gets its own native id; its turns complete at once.
 const VOICE_APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 field() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
@@ -933,6 +936,23 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*)
       n=$((n+1))
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
+    *'"method":"turn/steer"'*)
+      work_ends completed null
+      emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"$DIAGNOSTIC\"}}" ;;
+    *'"method":"turn/start"'*'"text":"'[ja]*)
+      th=$(field threadId); vt="late$id"
+      case "$line" in *' told"'*) completed a9 "\"type\":\"turnInputAccepted\",\"handoffId\":\"d9\",\"turnId\":\"$vt\",\"mode\":\"start\",\"sourceEventIds\":[],\"inputItemId\":\"n9\",\"input\":\"WRAPPER\"" ;; esac
+      emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"$vt\",\"status\":\"inProgress\",\"startedAt\":1}}}"
+      case "$line" in
+        *'"text":"apart'*)
+          turn_item completed "\"type\":\"agentMessage\",\"id\":\"$vt-a\",\"text\":\"Spoken answer.\",\"phase\":\"final_answer\""
+          work_ends completed null
+          vt="tu$id"
+          emit "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"$vt\",\"status\":\"inProgress\",\"startedAt\":1}}}" ;;
+      esac
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$vt\",\"startedAt\":null}}}"
+      turn_item completed "\"type\":\"agentMessage\",\"id\":\"$vt-b\",\"text\":\"Typed answer.\",\"phase\":\"final_answer\""
+      work_ends completed null ;;
     *'"method":"turn/start"'*)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$id\",\"startedAt\":null}}}"
       emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$(field threadId)\",\"turn\":{\"id\":\"tu$id\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
@@ -1773,6 +1793,115 @@ async fn realtime_handoff_once() {
         "HANDOFF",
     ] {
         assert!(!stored.contains(hidden), "{hidden} is stored");
+    }
+    talk.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&talk.dir);
+}
+
+/// Codex is slow to close a call, so typed text goes on before it. A request that Codex takes just
+/// then has one owner: the text's run when Codex puts the text into that turn, else a run of its own.
+/// Either way nothing fails, waits or holds the queue afterwards.
+#[tokio::test]
+async fn realtime_handoff_once_beside_a_starting_text() {
+    use conn_engine::Engine;
+    let case = async |text: &str, own: bool| {
+        let name = format!("voice-beside-{}", text.replace(' ', "-"));
+        let talk = Talk::patient(&name, Duration::from_millis(100)).await;
+        talk.slow_call().await;
+        talk.send(text, "user").await;
+        talk.completed(1).await;
+        let runs = if own { 3 } else { 2 };
+        if own {
+            talk.completed(2).await;
+        }
+        talk.release_tail();
+        talk.send("more", "user").await;
+        soon("the next text runs", async || {
+            let view = talk.view().await;
+            let all = view["runs"].as_array().expect("runs");
+            all.len() == runs + 1 && all.iter().all(|run| run["status"] == "completed")
+        })
+        .await;
+        let view = talk.view().await;
+        let items = view["turnItems"].as_array().expect("items");
+        assert!(items.iter().all(|item| item["type"] != "error"), "{text}");
+        let answers = |answer: &str| -> Vec<Value> {
+            let said = items.iter().filter(|item| item["text"] == answer);
+            said.map(|item| item["runId"].clone()).collect()
+        };
+        assert_eq!(answers("Typed answer."), [view["runs"][1]["id"].clone()]);
+        let spoken = if own {
+            vec![view["runs"][2]["id"].clone()]
+        } else {
+            vec![]
+        };
+        assert_eq!(answers("Spoken answer."), spoken, "{text}");
+        talk.engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&talk.dir);
+    };
+    tokio::join!(
+        case("joins", false),
+        case("joins told", false),
+        case("apart", true),
+        case("apart told", true),
+    );
+}
+
+/// What Codex says in a spoken request that goes wrong reaches no log. The run that writes them is a
+/// copy of this test, whose stderr the test reads.
+#[tokio::test]
+async fn realtime_handoff_once_logs_nothing_private() {
+    use conn_engine::Engine;
+    const CHILD: &str = "CONN_TEST_VOICE_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "realtime_handoff_once_logs_nothing_private",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("the copy runs");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("steer_turn failed"), "the refusal is logged");
+        for private in ["synthetic", "v=0", "ice-pwd", "candidate"] {
+            assert!(!log.contains(private), "{private} is logged");
+        }
+        return;
+    }
+    let talk = Talk::new("voice-log").await;
+    let mut events = talk.call("c", "asks");
+    answered(&mut events).await;
+    soon("the request runs", async || {
+        let view = talk.view().await;
+        let turns = view["providerTurns"].as_array().expect("turns");
+        turns.iter().any(|turn| turn["status"] == "running")
+    })
+    .await;
+    talk.engine.stop_voice_call(1, "t1", "c").expect("stop");
+    while events.recv().await.is_some() {}
+    let view = talk.view().await;
+    let steer = json!({
+        "type": "message.dispatch", "commandId": "steer", "threadId": "t1", "messageId": "m steer",
+        "text": "steer", "attachments": [], "createdBy": "user", "creationSource": "web",
+        "dispatchMode": {"type": "steer_active", "targetRunId": view["runs"][1]["id"]},
+    });
+    let steer = conn_contract::from_json(steer).expect("a command");
+    talk.engine.dispatch(steer).await.expect("accepted");
+    // Refused, the message runs on its own.
+    talk.completed(1).await;
+    talk.completed(2).await;
+    for (run, kind) in [(3, "asks-fails"), (4, "asks-dies")] {
+        let mut events = talk.call(kind, kind);
+        answered(&mut events).await;
+        soon("the request fails", async || {
+            talk.view().await["runs"][run]["status"] == "failed"
+        })
+        .await;
+        let _ = talk.engine.stop_voice_call(1, "t1", kind);
+        while events.recv().await.is_some() {}
     }
     talk.engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&talk.dir);

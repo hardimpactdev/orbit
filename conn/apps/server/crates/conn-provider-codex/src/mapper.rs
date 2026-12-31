@@ -604,6 +604,7 @@ impl<E: Env> Mapper<E> {
     pub fn begin_turn(&mut self, native_thread_id: &str, input: &TurnInput) {
         self.limited_item = None;
         self.remember_root_thread(native_thread_id, to_json(&input.provider_thread), false);
+        self.text_starts(native_thread_id);
         self.pending_turns
             .insert(native_thread_id.to_owned(), PendingTurn::of(input));
     }
@@ -648,6 +649,14 @@ impl<E: Env> Mapper<E> {
         if self.turns.contains_key(native_turn_id) || self.ended.iter().any(|t| t == native_turn_id)
         {
             return out;
+        }
+        // Codex put the abandoned text into the parked turn, or that turn is the text's own.
+        if self
+            .voice
+            .parked()
+            .is_some_and(|(_, parked)| parked == native_turn_id)
+        {
+            return self.refuse_voice_turn(native_turn_id);
         }
         if let Some(abandoned) = self.abandoned.as_mut().filter(|a| a.id == id) {
             abandoned.native_turn_id = Some(native_turn_id.to_owned());
@@ -727,6 +736,10 @@ impl<E: Env> Mapper<E> {
                 let unknown = !method.starts_with("thread/")
                     && !self.turns.contains_key(turn)
                     && !self.ended.iter().any(|t| t == turn)
+                    && !self
+                        .voice
+                        .parked()
+                        .is_some_and(|(_, parked)| parked == turn)
                     && !self.pending_turns.contains_key(&abandoned.native_thread_id);
                 if !unknown {
                     return false;
@@ -764,7 +777,9 @@ impl<E: Env> Mapper<E> {
             }
             let started_at = codex_time(&mut self.env, &turn["startedAt"]);
             self.register(native_thread_id, native_turn, pending, started_at, &mut out);
+            self.pass_frames(&mut out);
         }
+        self.ask_for_run(&mut out);
         out
     }
 
@@ -1119,6 +1134,7 @@ impl<E: Env> Mapper<E> {
         for (_, terminal) in std::mem::take(&mut self.deferred_terminals) {
             push_event(&mut out, terminal);
         }
+        self.ask_for_run(&mut out);
         self.publish_background(&mut out);
         out
     }
@@ -1128,6 +1144,7 @@ impl<E: Env> Mapper<E> {
     pub fn handle(&mut self, inbound: Inbound) -> Vec<Out> {
         let mut out = Vec::new();
         self.take(inbound, &mut out);
+        self.ask_for_run(&mut out);
         self.publish_background(&mut out);
         out
     }
@@ -3586,7 +3603,13 @@ fn tool_rows(
         .collect::<Vec<_>>()
         .join(".")
     };
-    let output = if item["type"] == "mcpToolCall" {
+    let errored = item_status == "failed"
+        || !item["error"].is_null()
+        || item["result"]["isError"] == true
+        || item["success"] == false;
+    let output = if turn.voice && completed && errored {
+        Some(json!({ "error": voice::TOOL_FAILED }))
+    } else if item["type"] == "mcpToolCall" {
         match (&item["result"], item["error"]["message"].as_str()) {
             (Value::Null, None) => None,
             (result, None) => Some(

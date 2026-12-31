@@ -766,6 +766,32 @@ pub fn turn_start_params(
     params
 }
 
+/// `thread/settings/update` with what [`turn_start_params`] sets for a turn, for the turns that Codex
+/// starts itself.
+pub fn thread_settings(
+    native_thread_id: &str,
+    policy: &RuntimePolicy,
+    selection: &ModelSelection,
+    catalog: &Value,
+) -> Value {
+    let mut settings = turn_start_params(
+        native_thread_id,
+        Value::Null,
+        policy,
+        selection,
+        catalog,
+        None,
+        None,
+        &[],
+    );
+    if let Some(fields) = settings.as_object_mut() {
+        // Only a turn has input, and its summary is read from Codex's own configuration.
+        fields
+            .retain(|key, value| !matches!(key.as_str(), "input" | "summary") && !value.is_null());
+    }
+    settings
+}
+
 /// The program for a model whose entry in `listing` offers one: the selection's, else the
 /// default. A model that `reported`, Codex's own list, does not have (it left the list, or there
 /// is no list yet) runs with the program the thread saved: admission took it while the model

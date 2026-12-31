@@ -841,19 +841,37 @@ impl<E: Env> Mapper<E> {
         );
     }
 
+    /// Marks the subagents that `native_turn` spawned as a voice turn's, and names them.
+    pub(super) fn mark_voice_children(&mut self, native_turn: &str) -> HashSet<String> {
+        let spawned = |sub: &Sub| sub.parent.native_turn_id == native_turn;
+        let mut children = HashSet::new();
+        for (child, sub) in self.subagents.iter_mut().filter(|(_, sub)| spawned(sub)) {
+            sub.parent.voice = true;
+            children.insert(child.clone());
+        }
+        children
+    }
+
     /// `updateSubagentStates`: the children's states a collab call reports.
     fn update_states(&mut self, item: &Value, out: &mut Vec<Out>) {
         let Some(states) = item["agentsStates"].as_object() else {
             return;
         };
         for (native_thread, state) in states {
-            if !self.subagents.contains_key(native_thread) {
+            let Some(sub) = self.subagents.get(native_thread) else {
                 continue;
-            }
+            };
             let Some(status) = collab_status(&state["status"]) else {
                 continue;
             };
-            let result = (!state["message"].is_null()).then(|| state["message"].clone());
+            let works = matches!(status, "pending" | "running" | "completed");
+            let result = (!state["message"].is_null()).then(|| {
+                if sub.parent.voice && !works {
+                    json!(super::voice::CHILD_FAILED)
+                } else {
+                    state["message"].clone()
+                }
+            });
             self.task_update(
                 native_thread,
                 TaskUpdate {

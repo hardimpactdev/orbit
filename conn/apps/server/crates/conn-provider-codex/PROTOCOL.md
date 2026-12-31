@@ -305,14 +305,19 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   - The turn goes on after `thread/realtime/closed`. A request that Codex has not accepted by the stop
     starts no turn.
   - A `turn/start` sent while the turn runs adds its text to it and answers with that turn's id.
+  - The turn runs with the thread's settings: those of the last `turn/start`, or what
+    `thread/settings/update` `{"threadId", "cwd", "model", "effort"?, "approvalPolicy",
+    "approvalsReviewer", "sandboxPolicy", "collaborationMode"}` set since. Conn sends that update after
+    each load for a call and waits for its `{}` before the offer.
   - `turnInputAccepted` `{"turnId", "mode": "start" | "steer", "handoffId", "sourceEventIds",
     "inputItemId", "input"}` says which turn took which segments: `sourceEventIds` are the item ids of
     their `transcriptSegment`s. 0.180.0 lists it in `thread/realtime/list` and was not seen to notify
     it, so a turn is known as a voice turn without it.
   - The JSON schema names these fields in snake case. The wire and the TypeScript types use camel case.
 
-  Conn parks the turn, holds the session's frames in order, asks the engine for a run and hands both
-  over to it. It never answers a handoff with `turn/start`, and does not retry such a turn when Codex
+  Conn parks the turn, holds its frames in order, asks the engine for a run and hands both over to it.
+  While a `turn/start` of Conn's is under way it waits for the answer first: the same id makes the turn
+  the text's. A `handoff_request` alone proves nothing, and is void once the call is closed. It never answers a handoff with `turn/start`, and does not retry such a turn when Codex
   is overloaded.
 
 ## Exit and errors

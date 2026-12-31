@@ -352,19 +352,28 @@ impl CodexSession {
             return Err(failed("start_turn", "the previous turn is still running"));
         }
         // What was said in the last call is in the thread's context only once Codex closed it.
-        inner
+        let over = inner
             .unless_abandoned(run_id, async {
-                realtime::settled(&inner.server, &native).await;
-                Ok(())
+                let over = realtime::settled(&inner.server, &native).await;
+                if inner.lock().mapper.had_call(&native) {
+                    realtime::drained(&inner.server, &inner.inbox).await;
+                }
+                Ok(over)
             })
             .await?;
         inner.check_open()?;
         if inner.server.read_realtime(|lines| lines.busy(&native)) {
             return Err(failed("start_turn", "a voice call is active on the thread"));
         }
-        // Codex may have taken a last request while it closed the call.
-        if inner.lock().mapper.thread_busy(&native) {
-            return Err(failed("start_turn", "the previous turn is still running"));
+        {
+            let mut state = inner.lock();
+            // Codex may have taken a last request while it closed the call.
+            if state.mapper.thread_busy(&native) {
+                return Err(failed("start_turn", "the previous turn is still running"));
+            }
+            if over {
+                state.mapper.end_call(&native);
+            }
         }
         if input.restart_continuation_of_run_id.is_none()
             && input.message.attachments.is_empty()
@@ -779,13 +788,7 @@ impl CodexSession {
             .is_ok();
         match sent {
             Ok(_) | Err(CallError::Stopped) => {}
-            // The engine logs this.
-            Err(_) if voice => {
-                return Err(failed(
-                    "interrupt_turn",
-                    "Codex refused to stop the spoken request.",
-                ));
-            }
+            Err(e) if voice => return Err(call_failed_about(voice, "interrupt_turn")(e)),
             Err(e) => return Err(failed("interrupt_turn", e.to_string())),
         }
         // `deferToActiveRoots`: past the deadline, a root Codex already ended no longer
@@ -2487,7 +2490,9 @@ async fn watch_abandoned_start(
                     Some(turn) => state.mapper.abandoned_start_answered(id, &native, turn),
                     None => {
                         state.mapper.abandoned_start_settled(id);
-                        Vec::new()
+                        let mut outs = Vec::new();
+                        state.mapper.ask_for_run(&mut outs);
+                        outs
                     }
                 }
             };
@@ -2636,6 +2641,18 @@ fn failed(operation: &'static str, detail: impl Into<String>) -> ProviderError {
 /// A start Stop abandoned (`abandon_turn_start`) before Codex took it.
 fn abandoned_start() -> ProviderError {
     failed("start_turn", "Stop ended the turn before Codex started it.")
+}
+
+/// [`call_failed`] for a request about a turn that may be a voice turn. The engine logs and stores
+/// these, so then Codex's own text is left out.
+fn call_failed_about(voice: bool, operation: &'static str) -> impl Fn(CallError) -> ProviderError {
+    move |e| match e {
+        CallError::Rpc(rpc) if voice => failed(
+            operation,
+            format!("Codex refused this for a spoken request ({})", rpc.code),
+        ),
+        other => call_failed(operation)(other),
+    }
 }
 
 fn call_failed(operation: &'static str) -> impl Fn(CallError) -> ProviderError {
@@ -3101,10 +3118,16 @@ impl Session for CodexSession {
         Box::pin(async move {
             let run_id = input.run_id.as_str().to_owned();
             let result = self.start_turn_inner(input).await;
-            let mut state = self.inner.lock();
-            if state.abandoned_run.as_deref() == Some(run_id.as_str()) {
-                state.abandoned_run = None;
+            let mut outs = Vec::new();
+            {
+                let mut state = self.inner.lock();
+                if state.abandoned_run.as_deref() == Some(run_id.as_str()) {
+                    state.abandoned_run = None;
+                }
+                // A request that Codex took beside a start that came to nothing.
+                state.mapper.ask_for_run(&mut outs);
             }
+            self.inner.deliver(outs).await;
             result
         })
     }
@@ -3137,12 +3160,14 @@ impl Session for CodexSession {
         Box::pin(async move {
             let inner = &self.inner;
             capacity::wait_for_continuation(inner, input.run_id.as_str()).await;
-            let (native_turn, native_thread) = {
+            let (native_turn, native_thread, voice) = {
                 let state = inner.lock();
-                (
-                    state.mapper.native_turn(input.provider_turn_id.as_str()),
-                    state.thread.as_ref().map(|(t, _)| t.clone()),
-                )
+                let turn = state.mapper.native_turn(input.provider_turn_id.as_str());
+                // Kept from here on: the turn may end before Codex answers.
+                let voice = turn
+                    .as_deref()
+                    .is_some_and(|turn| state.mapper.is_voice_turn(turn));
+                (turn, state.thread.as_ref().map(|(t, _)| t.clone()), voice)
             };
             let (Some(turn), Some(thread)) = (native_turn, native_thread) else {
                 return Err(failed("steer_turn", "that turn is not running"));
@@ -3211,7 +3236,7 @@ impl Session for CodexSession {
                     }),
                 )
                 .await
-                .map_err(call_failed("steer_turn"));
+                .map_err(call_failed_about(voice, "steer_turn"));
             if let Err(err) = steer_result {
                 // A steer Codex did not take is not waiting to be read; the caller handles it.
                 let removed = pending_steers
@@ -3227,13 +3252,6 @@ impl Session for CodexSession {
                             at_prompt_start: None,
                         })
                         .await;
-                }
-                // The engine logs this.
-                if inner.lock().mapper.is_voice_turn(&turn) {
-                    return Err(failed(
-                        "steer_turn",
-                        "Codex took no message into the spoken request.",
-                    ));
                 }
                 return Err(err);
             }
@@ -3272,8 +3290,11 @@ impl Session for CodexSession {
     }
 
     fn refuse_voice_turn(&self, native_turn: String) -> BoxFuture<'_, ()> {
-        self.refuse(native_turn);
-        Box::pin(async {})
+        Box::pin(async move {
+            self.refuse(native_turn);
+            // Text may start right after this, and must find the thread free of the turn.
+            realtime::drained(&self.inner.server, &self.inner.inbox).await;
+        })
     }
 
     fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
@@ -3377,6 +3398,7 @@ impl Session for CodexSession {
             };
             let targets = self.inner.lock().mapper.idle_targets(&native);
             for (thread, turn, id, process) in targets {
+                let voice = self.inner.lock().mapper.is_voice_turn(&turn);
                 let process = process.ok_or_else(|| {
                     failed(
                         "stop_background_work",
@@ -3414,7 +3436,7 @@ impl Session for CodexSession {
                             "stop_background_work",
                             "Codex did not confirm termination",
                         )),
-                        Err(e) => Err(call_failed("stop_background_work")(e)),
+                        Err(e) => Err(call_failed_about(voice, "stop_background_work")(e)),
                     }
                 };
                 tokio::time::timeout(Duration::from_secs(10), stop)

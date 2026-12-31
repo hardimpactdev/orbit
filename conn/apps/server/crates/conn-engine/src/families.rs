@@ -410,18 +410,19 @@ pub fn monitor_runs(messages: &[Value]) -> Vec<Value> {
 
 /// The close of a settled thread's provider sessions, for the write that ends its run: nothing
 /// the turn started survives it. The thread's effects run in order, so a run started after this
-/// write opens its own session. `None` while a run is active: its session stays until its end. So
-/// does a voice call's, whose end closes it.
+/// write opens its own session. `None` while something still needs the session: an active run, a
+/// voice call, or a voice turn that works in it and waits for its run. Their end closes it.
 pub(crate) fn close_settled(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Option<Effect>> {
     let settled = tx
         .thread(thread_id)?
         .is_some_and(|thread| crate::is_settled(&thread));
-    Ok(
-        (settled && active_run(tx, thread_id)?.is_none() && !tx.voice_call_withholds(thread_id))
-            .then(|| Effect::CloseThreadSessions {
-                thread_id: thread_id.to_owned(),
-            }),
-    )
+    Ok((settled
+        && active_run(tx, thread_id)?.is_none()
+        && !tx.voice_call_withholds(thread_id)
+        && !commands::voice_turn_waits(tx, thread_id)?)
+    .then(|| Effect::CloseThreadSessions {
+        thread_id: thread_id.to_owned(),
+    }))
 }
 
 /// Called in the write that ends a run: [`close_settled`], then [`deliver_run_end`], which may

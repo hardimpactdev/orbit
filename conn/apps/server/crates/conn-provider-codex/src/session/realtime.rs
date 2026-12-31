@@ -468,7 +468,7 @@ pub(super) async fn start(
             let row = conn_contract::to_json(&input.provider_thread);
             state.mapper.remember_root_thread(&native, row, false);
         }
-        // Codex may start turns there from now on.
+        // Codex may start turns there from now on, until text comes after the call.
         state.mapper.begin_call(&native);
     }
     let (answer_tx, mut answer) = oneshot::channel();
@@ -558,7 +558,11 @@ async fn ready(
             .await
             .map_err(|_| CallFailure::TimedOut)?;
         if server.generation() == Some(generation) && server.is_loaded(native) {
-            return Ok(generation);
+            apply_settings(inner, native, generation, input).await?;
+            // The settings are the loaded thread's, so they are gone if it was unloaded since.
+            if server.generation() == Some(generation) && server.is_loaded(native) {
+                return Ok(generation);
+            }
         }
         // Codex unloaded the thread meanwhile, or its process ended: the thread loads again.
         if let Some((held, loaded_on)) = &mut inner.lock().thread
@@ -568,6 +572,35 @@ async fn ready(
         }
     }
     Err(CallFailure::Failed)
+}
+
+/// Gives the loaded thread what a `turn/start` of Conn's would: its folder, approvals, reviewer,
+/// sandbox, model and interaction mode. Codex starts the turns of a call itself, with what the thread
+/// holds, and a load restores what its last turn had. A thread that does not take them gets no call.
+async fn apply_settings(
+    inner: &Arc<Inner>,
+    native: &str,
+    generation: u64,
+    input: &StartCallInput,
+) -> Result<(), CallFailure> {
+    let settings = launch::thread_settings(
+        native,
+        &input.runtime_policy,
+        &input.model_selection,
+        &inner.listing(),
+    );
+    let applied = async {
+        let reply = inner
+            .server
+            .send_on(generation, "thread/settings/update", settings)
+            .await?;
+        reply.wait().await
+    };
+    match tokio::time::timeout(inner.call_setup_timeout, applied).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(refusal(&error)),
+        Err(_) => Err(CallFailure::TimedOut),
+    }
 }
 
 /// Loads the call's thread and checks that no text runs there.
@@ -762,7 +795,7 @@ pub(super) async fn settled(server: &AppServer, native: &str) -> bool {
 }
 
 /// Waits until the session has sent every event for the frames that came so far.
-async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
+pub(super) async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
     let (done, drained) = oneshot::channel();
     server.deliver(inbox, SessionMsg::Drained(done));
     // Dropped unanswered when the session is gone or could not keep up.
