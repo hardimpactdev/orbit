@@ -252,6 +252,25 @@ private func state(client: AgentClient, enrolled: [Bool]) throws -> OrbitState {
     #expect(!state.hasBeenEnrolled && !state.showingOnboardingDone)
 }
 
+/// An answer without a node key, or with two, reaches neither the agent nor the app's state.
+@MainActor
+@Test(arguments: ["{}", #"{"nats_seed":"synthetic-seed","node_seed":"synthetic-other"}"#])
+func anUnusableEnrollmentStopsBeforeTheAgent(credentials: String) async throws {
+    let agent = try EnrollmentAgent()
+    defer { agent.stop() }
+    let hub = EnrollmentHub.client(
+        socketPath: agent.path, status: 200,
+        answer: #"{"data":{"node":"mac","ip":"10.6.0.7","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit"},"credentials":\#(credentials)}"#)
+    let state = try state(client: hub.client, enrolled: [false])
+    let error = await #expect(throws: AgentClientError.self) { try await state.enroll() }
+    #expect(error?.localizedDescription.contains("node key") == true)
+    #expect(!String(reflecting: error).contains("synthetic"))
+    #expect(hub.received().count == 1)
+    #expect(agent.received.isEmpty)
+    #expect(state.whoami == nil && state.status == nil && state.lastError == nil)
+    #expect(!state.hasBeenEnrolled && !state.showingOnboardingDone)
+}
+
 @MainActor
 @Test func anEnrolledMacAsksNeitherTheHubNorTheAgent() async throws {
     let agent = try EnrollmentAgent()

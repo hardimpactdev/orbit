@@ -48,4 +48,5 @@ sequenceDiagram
     %%> - `credentials.node_seed`, the same seed as `nats_seed` under a name that does not depend on what the node connects over. No other answer than this one and that of `node:credentials` holds a seed
     %%> Next:
     %%> - install the seed as the file `ORBIT_NATS_CREDENTIALS` names (root, mode `0600`), write `agent.env` with `data.id` as `ORBIT_NODE_ID` and `data.hub_url`, when there is one, as `ORBIT_HUB_URL`, and start `orbit-agent`; the first presence put marks the node online so `conn.host_session_issue` can mint held sessions
+    %%> - on a Mac, `Orbit.app` hands the answer to `orbit-agent` over its local socket. The agent takes an answer with `data.nats_url` and `credentials.nats_seed`, and one without either when it has `data.hub_url`, `data.hub_public_key` and `credentials.node_seed`. It refuses two seeds that differ and a `data.hub_url` that is no HTTP origin, and then writes nothing. It keeps the one seed in `nats.nkey` (mode `0600`) and the rest in `config.json`. A Mac enrolled without NATS fields is not online until its agent can reach the message bus
   end
