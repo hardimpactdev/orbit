@@ -1780,8 +1780,11 @@ async fn realtime_direct_tail_once() {
     tokio::time::timeout(Duration::from_secs(45), async {
         tokio::join!(
             Box::pin(sends_the_tail_before_the_end()),
-            Box::pin(sends_a_slow_tail(false)),
-            Box::pin(sends_a_slow_tail(true)),
+            Box::pin(sends_a_slow_tail(After::Call)),
+            Box::pin(sends_a_slow_tail(After::Turn)),
+            Box::pin(sends_a_slow_tail(After::Close)),
+            Box::pin(a_close_waits_for_its_own_slow_stop(true)),
+            Box::pin(a_close_waits_for_its_own_slow_stop(false)),
         );
     })
     .await
@@ -1836,10 +1839,18 @@ async fn sends_the_tail_before_the_end() {
     let _ = std::fs::remove_dir_all(&f.dir);
 }
 
-/// Codex completes the last words only after the stop gave up on it, and the session goes on
-/// (or closes) meanwhile.
-async fn sends_a_slow_tail(close: bool) {
-    use conn_provider::realtime::CallEnd;
+/// What comes after a call that Codex is slow to end.
+#[derive(PartialEq)]
+enum After {
+    Call,
+    Turn,
+    Close,
+}
+
+/// Codex completes the last words only after the stop gave up on it. What comes next on the thread
+/// waits for them.
+async fn sends_a_slow_tail(after: After) {
+    use conn_provider::realtime::{CallEnd, CallTail};
     let mut f = Fixture::open(
         "realtime-slow-tail",
         &script_with("null", &[], REALTIME),
@@ -1851,23 +1862,62 @@ async fn sends_a_slow_tail(close: bool) {
         .start_call(call(&f, 1, "speaks slowly"))
         .await
         .unwrap();
+    let mut tail = slow.tail.clone();
     f.session.stop_call(1).await;
     assert_eq!(end(slow).await, CallEnd::Stopped);
+    assert_eq!(*tail.borrow_and_update(), CallTail::Open);
     assert_eq!(speech(&mut f), spoken(1)[..3]);
-    let go = f.dir.join("codex.go");
-    if close {
-        tokio::join!(f.session.close(), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            std::fs::write(&go, "").unwrap();
-        });
-    } else {
-        std::fs::write(&go, "").unwrap();
-        // The next call waits for the end of this one.
-        let next = f.session.start_call(call(&f, 2, "after")).await.unwrap();
-        f.session.stop_call(2).await;
-        assert_eq!(end(next).await, CallEnd::Stopped);
-        f.session.close().await;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(realtime_starts(&f, "th1"), 1);
+        assert_eq!(count(&f, "turn/start"), 0);
+        std::fs::write(f.dir.join("codex.go"), "").unwrap();
+    };
+    match after {
+        After::Call => {
+            let (next, ()) = tokio::join!(f.session.start_call(call(&f, 2, "after")), release);
+            f.session.stop_call(2).await;
+            assert_eq!(end(next.unwrap()).await, CallEnd::Stopped);
+        }
+        After::Turn => {
+            let (started, ()) =
+                tokio::join!(f.session.start_turn(turn(&f.thread, 1, "go on")), release);
+            started.unwrap();
+            assert_eq!(count(&f, "turn/start"), 1);
+        }
+        After::Close => drop(tokio::join!(f.session.close(), release)),
     }
+    let closed = tail.wait_for(|tail| *tail == CallTail::Closed);
+    closed.await.expect("the tail closes");
     assert_eq!(speech(&mut f), spoken(1)[3..]);
+    f.finish().await;
+}
+
+/// The session's close is what stops the call, and Codex answers it late, or never.
+async fn a_close_waits_for_its_own_slow_stop(comes: bool) {
+    let mut f = Fixture::open(
+        "realtime-slow-close",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    let slow = f
+        .session
+        .start_call(call(&f, 1, "speaks slowly"))
+        .await
+        .unwrap();
+    let closing = tokio::time::timeout(Duration::from_secs(10), f.session.close());
+    let (closed, ()) = tokio::join!(closing, async {
+        // Past the stop's own two seconds.
+        tokio::time::sleep(Duration::from_millis(2_300)).await;
+        if comes {
+            std::fs::write(f.dir.join("codex.go"), "").unwrap();
+        }
+    });
+    closed.expect("the close ends");
+    assert_eq!(end(slow).await, conn_provider::realtime::CallEnd::Lost);
+    let said = spoken(1);
+    let sent = if comes { said.len() } else { 3 };
+    assert_eq!(speech(&mut f), said[..sent]);
     let _ = std::fs::remove_dir_all(&f.dir);
 }

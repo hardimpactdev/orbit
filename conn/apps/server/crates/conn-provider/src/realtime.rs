@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use conn_contract::{ModelSelection, ProviderThread};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::RuntimePolicy;
 
@@ -86,10 +86,25 @@ pub struct StartCallInput {
 #[derive(Debug)]
 pub struct StartedCall {
     pub answer: Sdp,
-    /// Resolves once, when the provider holds the call no longer and the session has sent every
-    /// [`crate::ProviderEvent::Speech`] it got before that. A dropped sender means
-    /// [`CallEnd::Lost`].
+    /// Resolves once, when the call is over for its owner. A slow provider may still have its
+    /// last words then: [`Self::tail`]. A dropped sender means [`CallEnd::Lost`].
     pub ended: oneshot::Receiver<CallEnd>,
+    /// Whether more of the call may come. [`CallTail::Closed`] already when `ended` resolves,
+    /// unless the provider is slow. A dropped sender means [`CallTail::Closed`].
+    pub tail: watch::Receiver<CallTail>,
+}
+
+/// What is left of a call after its end. It only moves down this list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallTail {
+    /// The provider has yet to complete the last words, or to keep them for the next turn: text
+    /// waits.
+    Open,
+    /// The provider took too long: text goes on. The last words may still come, so the next call
+    /// cannot know them yet.
+    Overdue,
+    /// The session has sent every [`crate::ProviderEvent::Speech`] of the call.
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

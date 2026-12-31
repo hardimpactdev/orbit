@@ -888,13 +888,24 @@ async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
 /// A Codex app-server that answers a realtime start with SDP naming the thread, and ends the
 /// call on a stop. An `s=offer-late` start puts it behind: every frame of that call comes after
 /// its stop once `<script>.go` exists or the next call starts. In an `s=offer-speaks` call people
-/// talk, and Codex completes the last words only after the stop. Each thread gets its own native
+/// talk, and Codex completes the last words and saves them for the next turn (`SAVED` in the log)
+/// only after the stop; in an `s=offer-speaks-late` one only once `<script>.tail` exists, while it
+/// goes on reading. Each thread gets its own native
 /// id; its turns complete at once.
 const VOICE_APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 field() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 completed() { emit "{\"method\":\"thread/realtime/item/completed\",\"params\":{\"threadId\":\"$th\",\"item\":{\"id\":\"$1\",\"realtimeSessionId\":\"rt-$$-$calls\",$2}}}"; }
 segment() { completed "$1" "\"type\":\"transcriptSegment\",\"role\":\"$2\",\"text\":\"$3\""; }
+closed() { emit "{\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"$th\",\"reason\":\"requested\"}}"; }
+last_words() {
+  segment i3 user 'Yes.'
+  segment i4 user 'Yes.'
+  segment i4 user 'Yes.'
+  completed i5 '"type":"sessionInputSaved","reason":"sessionEnd","sourceEventIds":["e1"],"inputItemId":"n1","input":"<realtime_delegation>WRAPPER"'
+  printf '%s\n' '{"method":"SAVED"}' >> "$0.stdin"
+  closed
+}
 n=0
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$0.stdin"
@@ -922,6 +933,7 @@ while IFS= read -r line; do
       emit "{\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"$th\",\"sdp\":\"v=0\\r\\ns=answer-$th\\r\\na=ice-pwd:synthetic-answer\\r\\n\"}}"
       case "$line" in *'s=offer-speaks'*)
         speaks=1
+        case "$line" in *'s=offer-speaks-late'*) speaks=late ;; esac
         segment i1 user 'Deploy it, api_key=synthetic-key'
         segment i1 user 'Deploy it, api_key=synthetic-key'
         segment i2 assistant 'Sure.' ;;
@@ -939,15 +951,12 @@ while IFS= read -r line; do
         continue
       fi
       th=$(field threadId)
-      if [ "${speaks:-0}" = 1 ]; then
-        speaks=0
-        sleep 0.1
-        segment i3 user 'Yes.'
-        segment i4 user 'Yes.'
-        segment i4 user 'Yes.'
-        completed i5 '"type":"sessionInputSaved","reason":"sessionEnd","sourceEventIds":["e1"],"inputItemId":"n1","input":"<realtime_delegation>WRAPPER"'
-      fi
-      emit "{\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"$th\",\"reason\":\"requested\"}}" ;;
+      case "${speaks:-0}" in
+        1) sleep 0.1; last_words ;;
+        late) ( while [ ! -e "$0.tail" ]; do sleep 0.02; done; last_words ) & ;;
+        *) closed ;;
+      esac
+      speaks=0 ;;
     '{"id":'*'"method":'*) emit "{\"id\":$id,\"result\":{}}" ;;
   esac
 done
@@ -1523,4 +1532,343 @@ async fn voice_history_outlives_the_call_and_a_restart() {
     }
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Codex thread `t1` with one message, on an engine that a test may open again.
+struct Talk {
+    dir: std::path::PathBuf,
+    engine: Arc<conn_engine::SqliteEngine>,
+}
+
+/// What an `offer-speaks` call says before its stop, and after it.
+const SPOKEN: [&str; 2] = ["Deploy it, api_key=[REDACTED]", "Sure."];
+const LAST_WORDS: [&str; 2] = ["Yes.", "Yes."];
+/// How long a stop waits in these tests before the owner hears the end.
+const OWNER_WAIT: Duration = Duration::from_millis(300);
+
+impl Talk {
+    async fn new(name: &str) -> Self {
+        Self::patient(name, Duration::from_secs(15)).await
+    }
+
+    /// [`Self::new`], with how long text and a shutdown wait for a slow tail.
+    async fn patient(name: &str, tail: Duration) -> Self {
+        use conn_engine::Engine;
+        let dir = temp_state_dir(name);
+        std::fs::create_dir_all(dir.join("project")).expect("project folder");
+        conn_support::test_util::executable(&dir.join("codex"), VOICE_APP_SERVER)
+            .expect("write script");
+        let engine = Self::open(&dir, tail);
+        let create = json!({
+            "type": "thread.create", "commandId": "create", "threadId": "t1",
+            "projectId": conn_engine::SqliteEngine::project_id_for(&dir.join("project").to_string_lossy()),
+            "title": "T", "modelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
+        });
+        let create = conn_contract::from_json(create).expect("a command");
+        engine.dispatch(create).await.expect("accepted");
+        let talk = Self { dir, engine };
+        talk.send("text 0", "user").await;
+        talk.completed(0).await;
+        talk
+    }
+
+    fn open(dir: &std::path::Path, tail: Duration) -> Arc<conn_engine::SqliteEngine> {
+        let codex = conn_provider_codex::CodexProvider::new(
+            "codex".into(),
+            conn_provider_codex::CodexConfig {
+                binary: dir.join("codex"),
+                home_path: Some(dir.to_owned()),
+                status_probe: false,
+                model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
+                call_stop_timeout: OWNER_WAIT,
+                call_tail_timeout: tail,
+                ..Default::default()
+            },
+        );
+        let mut config = conn_engine::EngineConfig::new(dir.join("engine.sqlite"));
+        config.projects = vec![conn_engine::ProjectConfig {
+            title: "P".into(),
+            workspace_root: dir.join("project").to_string_lossy().into_owned(),
+        }];
+        config.providers = vec![Arc::new(codex)];
+        Arc::new(conn_engine::SqliteEngine::open(config).expect("open engine"))
+    }
+
+    /// Sends `text`, which the thread must take at once.
+    async fn send(&self, text: &str, author: &str) {
+        use conn_engine::Engine;
+        let command = json!({
+            "type": "message.dispatch", "commandId": format!("send {text}"), "threadId": "t1",
+            "messageId": format!("m {text}"), "text": text, "attachments": [],
+            "dispatchMode": {"type": "start_immediately"},
+            "createdBy": author, "creationSource": if author == "user" { "web" } else { "server" },
+        });
+        let command = conn_contract::from_json(command).expect("a command");
+        self.engine.dispatch(command).await.expect("accepted");
+    }
+
+    async fn view(&self) -> Value {
+        use conn_engine::Engine;
+        let view = self.engine.get_thread_projection("t1".into()).await;
+        conn_contract::to_json(&view.expect("projection"))
+    }
+
+    async fn completed(&self, run: usize) {
+        soon("the turn completes", async || {
+            self.view().await["runs"][run]["status"] == "completed"
+        })
+        .await;
+    }
+
+    /// The thread's timeline, as its texts.
+    async fn timeline(&self) -> Vec<String> {
+        let view = self.view().await;
+        let rows = view["visibleTurnItems"].as_array().expect("timeline");
+        rows.iter()
+            .filter_map(|row| row["item"]["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn call(
+        &self,
+        id: &str,
+        kind: &str,
+    ) -> conn_engine::Subscription<conn_engine::VoiceCallEvent, conn_engine::VoiceCallRefusal> {
+        use conn_engine::Engine;
+        self.engine.start_voice_call(conn_engine::StartVoiceCall {
+            owner: 1,
+            call_id: id.into(),
+            thread_id: "t1".into(),
+            offer: conn_provider::realtime::Sdp::new(format!("v=0\r\ns=offer-{kind}\r\n")),
+        })
+    }
+
+    /// A call whose last words Codex holds back, up to where its owner hears the end.
+    async fn slow_call(&self) {
+        use conn_engine::Engine;
+        let mut events = self.call("slow", "speaks-late");
+        answered(&mut events).await;
+        self.engine.stop_voice_call(1, "t1", "slow").expect("stop");
+        let end = conn_engine::VoiceCallEvent::Ended(conn_provider::realtime::CallEnd::Stopped);
+        assert_eq!(
+            events.recv().await,
+            Some(Ok(end)),
+            "the owner hears the end"
+        );
+    }
+
+    /// Lets Codex complete a slow call.
+    fn release_tail(&self) {
+        std::fs::write(self.dir.join("codex.tail"), "").expect("release the tail");
+    }
+
+    /// What Codex read, and when it saved the last words, in order.
+    fn log(&self) -> Vec<Value> {
+        let log = std::fs::read_to_string(self.dir.join("codex.stdin")).expect("stdin log");
+        log.lines()
+            .map(|line| serde_json::from_str(line).expect("frame"))
+            .collect()
+    }
+
+    fn count(&self, method: &str) -> usize {
+        let log = self.log();
+        log.iter().filter(|frame| frame["method"] == method).count()
+    }
+}
+
+async fn answered(
+    events: &mut conn_engine::Subscription<
+        conn_engine::VoiceCallEvent,
+        conn_engine::VoiceCallRefusal,
+    >,
+) {
+    let first = events.recv().await;
+    let answer = matches!(first, Some(Ok(conn_engine::VoiceCallEvent::Answer(_))));
+    assert!(answer, "no answer: {first:?}");
+}
+
+async fn soon(what: &str, done: impl AsyncFn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("in time: {what}"));
+}
+
+/// Codex is still busy with a call when the server stops: the stop of the call is the shutdown's
+/// own, or one that its owner began. Either way the last words are stored and saved natively.
+#[tokio::test]
+async fn voice_history_keeps_a_slow_tail_through_a_shutdown() {
+    use conn_engine::Engine;
+    for joins in [false, true] {
+        let talk = Talk::new("voice-slow-shutdown").await;
+        let mut events = talk.call("c", "speaks-late");
+        answered(&mut events).await;
+        if joins {
+            talk.engine.stop_voice_call(1, "t1", "c").expect("stop");
+            soon("the stop reaches Codex", async || {
+                talk.count("thread/realtime/stop") == 1
+            })
+            .await;
+        }
+        tokio::join!(
+            async {
+                talk.engine.begin_shutdown();
+                talk.engine.shutdown().await;
+            },
+            async {
+                tokio::time::sleep(OWNER_WAIT * 3).await;
+                talk.release_tail();
+            }
+        );
+        assert_eq!(talk.count("SAVED"), 1, "joins: {joins}");
+        assert_eq!(talk.count("thread/realtime/stop"), 1);
+        drop(events);
+        let Talk { dir, engine } = talk;
+        soon("the engine is let go", async || {
+            Arc::strong_count(&engine) == 1
+        })
+        .await;
+        drop(engine);
+        let engine = Talk::open(&dir, Duration::from_secs(15));
+        let talk = Talk { dir, engine };
+        let expected = [&["text 0"][..], &SPOKEN, &LAST_WORDS].concat();
+        assert_eq!(talk.timeline().await, expected, "joins: {joins}");
+        talk.engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&talk.dir);
+    }
+}
+
+/// Text sent right after a slow call, and text that queued during it, waits for Codex to save the
+/// last words, and stands after them.
+#[tokio::test]
+async fn voice_history_puts_a_follow_up_after_a_slow_tail() {
+    use conn_engine::Engine;
+    let talk = Talk::new("voice-slow-follow-up").await;
+    let mut events = talk.call("c", "speaks-late");
+    answered(&mut events).await;
+    talk.send("queued", "agent").await;
+    talk.engine.stop_voice_call(1, "t1", "c").expect("stop");
+    let end = conn_engine::VoiceCallEvent::Ended(conn_provider::realtime::CallEnd::Stopped);
+    assert_eq!(events.recv().await, Some(Ok(end)));
+    talk.send("follow-up", "user").await;
+    // What cannot queue is refused as during the call.
+    let resume = json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"});
+    let resume = conn_contract::from_json(resume).expect("a command");
+    let refused = talk.engine.dispatch(resume).await.expect_err("refused");
+    let conn_engine::EngineError::Rejected(refused) = refused else {
+        panic!("a refusal, got {refused:?}")
+    };
+    let refused = conn_contract::to_json(&refused);
+    assert_eq!(refused["cause"]["_tag"], conn_engine::IN_VOICE_CALL_ERROR);
+    tokio::time::sleep(OWNER_WAIT).await;
+    assert_eq!(talk.count("turn/start"), 1, "no turn before the carryover");
+    talk.release_tail();
+    talk.completed(2).await;
+    let order: Vec<String> = talk
+        .log()
+        .iter()
+        .filter_map(|frame| match frame["method"].as_str()? {
+            "SAVED" => Some("saved".to_owned()),
+            "turn/start" => {
+                assert_eq!(frame["params"]["threadId"], "th1");
+                assert!(!frame.to_string().contains("Deploy"), "nothing is replayed");
+                Some(frame["params"]["input"][0]["text"].as_str()?.to_owned())
+            }
+            "thread/inject_items" | "thread/resume" => Some("replayed".to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["text 0", "saved", "queued", "follow-up"]);
+    let expected = [
+        &["text 0"][..],
+        &SPOKEN,
+        &LAST_WORDS,
+        &["queued", "follow-up"],
+    ]
+    .concat();
+    assert_eq!(talk.timeline().await, expected);
+    talk.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&talk.dir);
+}
+
+/// A call asked for right after a slow one starts from all that was said in it.
+#[tokio::test]
+async fn voice_history_seeds_a_redial_with_a_slow_tail() {
+    use conn_engine::Engine;
+    let talk = Talk::new("voice-slow-redial").await;
+    talk.slow_call().await;
+    let mut events = talk.call("again", "plain");
+    tokio::time::sleep(OWNER_WAIT).await;
+    assert_eq!(talk.count("thread/realtime/start"), 1, "the offer waits");
+    talk.release_tail();
+    answered(&mut events).await;
+    let log = talk.log();
+    let start = log
+        .iter()
+        .rfind(|frame| frame["method"] == "thread/realtime/start");
+    let seeds = start.expect("a start")["params"]["initialItems"].clone();
+    let said = |role: &str, text: &str| json!({"role": role, "text": text});
+    assert_eq!(
+        seeds,
+        json!([
+            said("user", "text 0"),
+            said("user", SPOKEN[0]),
+            said("assistant", SPOKEN[1]),
+            said("user", LAST_WORDS[0]),
+            said("user", LAST_WORDS[1]),
+        ])
+    );
+    let expected = [&["text 0"][..], &SPOKEN, &LAST_WORDS].concat();
+    assert_eq!(
+        talk.timeline().await,
+        expected,
+        "the seeds are not stored again"
+    );
+    talk.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&talk.dir);
+}
+
+/// A Codex that does not close a call holds neither text nor a shutdown for good. A new call still
+/// waits, as it could not know the last words.
+#[tokio::test]
+async fn voice_history_goes_on_without_a_tail_that_never_comes() {
+    use conn_engine::Engine;
+    let talk = Talk::patient("voice-no-tail", OWNER_WAIT * 2).await;
+    talk.slow_call().await;
+    talk.send("follow-up", "user").await;
+    talk.completed(1).await;
+    assert_eq!(talk.count("SAVED"), 0, "the turn went on without them");
+    let mut events = talk.call("again", "plain");
+    tokio::time::sleep(OWNER_WAIT).await;
+    assert_eq!(talk.count("thread/realtime/start"), 1);
+    talk.release_tail();
+    answered(&mut events).await;
+    let log = talk.log();
+    let start = log
+        .iter()
+        .rfind(|frame| frame["method"] == "thread/realtime/start");
+    let seeds: Vec<_> = start.expect("a start")["params"]["initialItems"]
+        .as_array()
+        .expect("seeds")
+        .iter()
+        .map(|item| item["text"].as_str().expect("text"))
+        .collect();
+    let expected = [&["text 0"][..], &SPOKEN, &["follow-up"], &LAST_WORDS].concat();
+    assert_eq!(seeds, expected);
+    talk.engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&talk.dir);
+
+    let talk = Talk::patient("voice-no-tail-shutdown", OWNER_WAIT * 2).await;
+    let mut events = talk.call("c", "speaks-late");
+    answered(&mut events).await;
+    tokio::time::timeout(Duration::from_secs(8), talk.engine.shutdown())
+        .await
+        .expect("the shutdown ends");
+    assert_eq!(talk.count("SAVED"), 0);
+    let _ = std::fs::remove_dir_all(&talk.dir);
 }

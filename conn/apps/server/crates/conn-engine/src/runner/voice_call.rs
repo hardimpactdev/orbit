@@ -18,11 +18,18 @@
 //! stored again. What is said in it becomes messages without a run
 //! ([`Inner::store_speech`]). They are stored before the thread is free, so the next turn
 //! comes after them. The provider's own conversation holds the same words by then.
+//!
+//! A slow provider completes the last words only after the call ended for its owner
+//! ([`CallTail`]). The thread then settles: text is taken and queues, and a new call waits before
+//! it reads the thread. Text waits no longer than the provider says
+//! ([`CallTail::Overdue`]), a call no longer than [`TAIL_WAIT`].
 
 use std::collections::HashMap;
 
 use conn_contract::{ConversationMessage, TurnItem, to_json};
-use conn_provider::realtime::{CallEnd, CallFailure, CallMessage, CallRole, Sdp, StartCallInput};
+use conn_provider::realtime::{
+    CallEnd, CallFailure, CallMessage, CallRole, CallTail, Sdp, StartCallInput, StartedCall,
+};
 use conn_provider::{EventRedactor, ProviderEvent};
 use rusqlite::params;
 use tokio::sync::watch;
@@ -39,6 +46,8 @@ use crate::store::{Draft, Instance, StoreResult, Tx};
 /// provider's own limits are not wider.
 const RECENT_MESSAGES: usize = 128;
 const RECENT_BYTES: usize = 128 * 1024;
+/// How long a new call waits for the last words of the one before.
+const TAIL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A client's request for a call.
 #[derive(Clone, Debug)]
@@ -85,7 +94,11 @@ impl From<CallFailure> for VoiceCallRefusal {
 
 /// The calls asked for and the threads that hold one. Bounded by the open request streams.
 #[derive(Default)]
-pub(crate) struct VoiceCalls(Mutex<Requests>);
+pub(crate) struct VoiceCalls {
+    requests: Mutex<Requests>,
+    /// Signalled when a thread has settled.
+    settled: tokio::sync::Notify,
+}
 
 #[derive(Default)]
 struct Requests {
@@ -94,13 +107,16 @@ struct Requests {
     stops: HashMap<(u64, String), (String, watch::Sender<bool>)>,
     /// The owner of each thread's call.
     held: HashMap<String, u64>,
+    /// The threads whose call is over, but not all of it is stored; `true` once text no longer
+    /// waits for that.
+    settling: HashMap<String, bool>,
 }
 
 impl VoiceCalls {
     /// `None` while this owner runs a call of the same id.
     fn request(&self, input: &StartVoiceCall) -> Option<watch::Receiver<bool>> {
         use std::collections::hash_map::Entry;
-        match lock(&self.0)
+        match lock(&self.requests)
             .stops
             .entry((input.owner, input.call_id.clone()))
         {
@@ -114,24 +130,65 @@ impl VoiceCalls {
     }
 
     fn forget(&self, owner: u64, call_id: String) {
-        lock(&self.0).stops.remove(&(owner, call_id));
+        lock(&self.requests).stops.remove(&(owner, call_id));
     }
 
     /// Whether the thread is in a call. Decided on under the store lock.
     pub(crate) fn holds(&self, thread_id: &str) -> bool {
-        lock(&self.0).held.contains_key(thread_id)
+        lock(&self.requests).held.contains_key(thread_id)
     }
 
     fn hold(&self, thread_id: &str, owner: u64) {
-        lock(&self.0).held.insert(thread_id.to_owned(), owner);
+        lock(&self.requests)
+            .held
+            .insert(thread_id.to_owned(), owner);
     }
 
-    fn release(&self, thread_id: &str) {
-        lock(&self.0).held.remove(thread_id);
+    /// Whether a turn has to wait for the thread's call, or for what is left of it. Decided on
+    /// under the store lock.
+    pub(crate) fn withholds(&self, thread_id: &str) -> bool {
+        let requests = lock(&self.requests);
+        requests.held.contains_key(thread_id) || requests.settling.get(thread_id) == Some(&false)
+    }
+
+    fn settles(&self, thread_id: &str) -> bool {
+        lock(&self.requests).settling.contains_key(thread_id)
+    }
+
+    /// Waits until nothing is left of the thread's last call.
+    async fn settled(&self, thread_id: &str) {
+        loop {
+            let settled = self.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if !self.settles(thread_id) {
+                return;
+            }
+            settled.await;
+        }
+    }
+
+    /// The call is over for its owner, and the thread waits for the rest of it.
+    fn settle(&self, thread_id: &str) {
+        let mut requests = lock(&self.requests);
+        requests.held.remove(thread_id);
+        requests.settling.insert(thread_id.to_owned(), false);
+    }
+
+    /// Lets text go on. With `closed`, nothing is left of the call either.
+    fn release(&self, thread_id: &str, closed: bool) {
+        let mut requests = lock(&self.requests);
+        requests.held.remove(thread_id);
+        if closed {
+            requests.settling.remove(thread_id);
+            self.settled.notify_waiters();
+        } else if let Some(overdue) = requests.settling.get_mut(thread_id) {
+            *overdue = true;
+        }
     }
 
     fn stop(&self, owner: u64, thread_id: &str, call_id: &str) -> Result<(), VoiceCallRefusal> {
-        let requests = lock(&self.0);
+        let requests = lock(&self.requests);
         if requests.held.get(thread_id).is_some_and(|o| *o != owner) {
             return Err(VoiceCallRefusal::NotOwner);
         }
@@ -155,7 +212,14 @@ struct CallContext {
     history: Vec<CallMessage>,
 }
 
-type Admission = Result<CallContext, VoiceCallRefusal>;
+/// `None` while the thread settles after its last call.
+type Admission = Result<Option<CallContext>, VoiceCallRefusal>;
+
+/// What a call left to come: the session it comes from, and when it is all there.
+struct Rest {
+    live: Arc<LiveThread>,
+    tail: watch::Receiver<CallTail>,
+}
 
 /// The thread's session, ready for a call. It knows nothing of the call's offer.
 struct Loaded {
@@ -276,6 +340,9 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
     if !tx.provider_enabled(thread["projectId"].as_str(), &instance) {
         return Ok(Err(Unsupported("Codex is turned off for this project.")));
     }
+    if calls.settles(tid) {
+        return Ok(Ok(None));
+    }
     if calls.holds(tid)
         || crate::commands::active_run(tx, tid)?.is_some()
         || tx.session_effect_pending(tid)?
@@ -311,14 +378,14 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
     })??;
     let history = recent_messages(tx, tid)?;
     calls.hold(tid, owner);
-    Ok(Ok(CallContext {
+    Ok(Ok(Some(CallContext {
         history,
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
         provider_thread,
         directory,
         instance,
-    }))
+    })))
 }
 
 /// Whether the owner stopped the call or left.
@@ -400,35 +467,72 @@ impl Inner {
         if given_up(stopped, events) {
             return Ok(CallEnd::Stopped);
         }
-        let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
-        let admitting = self.db(move |store| {
-            let tx = store.tx()?;
-            let admitted = admit(&tx, &calls, owner, &tid);
-            tx.rollback();
-            admitted
-        });
-        tokio::pin!(admitting);
-        let admitted = tokio::select! {
-            biased;
-            () = gives_up(stopped.clone(), events) => {
-                drop(offer);
-                // The store may take the thread for the call all the same.
-                if matches!(admitting.await, Ok(Ok(_))) {
-                    self.release_voice_call(thread_id).await;
+        let deadline = tokio::time::Instant::now() + TAIL_WAIT;
+        let context = loop {
+            tokio::select! {
+                biased;
+                () = gives_up(stopped.clone(), events) => return Ok(CallEnd::Stopped),
+                settled = tokio::time::timeout_at(deadline, self.voice_calls.settled(thread_id)) => {
+                    settled.map_err(|_| VoiceCallRefusal::TimedOut)?;
                 }
-                return Ok(CallEnd::Stopped);
             }
-            admitted = &mut admitting => admitted,
+            let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
+            let admitting = self.db(move |store| {
+                let tx = store.tx()?;
+                let admitted = admit(&tx, &calls, owner, &tid);
+                tx.rollback();
+                admitted
+            });
+            tokio::pin!(admitting);
+            let admitted = tokio::select! {
+                biased;
+                () = gives_up(stopped.clone(), events) => {
+                    drop(offer);
+                    // The store may take the thread for the call all the same.
+                    if matches!(admitting.await, Ok(Ok(Some(_)))) {
+                        self.release_voice_call(thread_id, true).await;
+                    }
+                    return Ok(CallEnd::Stopped);
+                }
+                admitted = &mut admitting => admitted,
+            };
+            if let Some(context) = admitted.unwrap_or(Err(VoiceCallRefusal::Failed))? {
+                break context;
+            }
         };
-        let context = admitted.unwrap_or(Err(VoiceCallRefusal::Failed))?;
         let end = self
             .hold_voice_call(thread_id, offer, context, stopped, events)
             .await;
-        self.release_voice_call(thread_id).await;
+        let (end, rest) = match end {
+            Ok((end, rest)) => (Ok(end), rest),
+            Err(refusal) => (Err(refusal), None),
+        };
+        match rest {
+            Some(rest) => {
+                self.voice_calls.settle(thread_id);
+                tokio::spawn(Arc::clone(self).settle_voice_call(thread_id.to_owned(), rest));
+            }
+            None => self.release_voice_call(thread_id, true).await,
+        }
         end
     }
 
-    /// The call from the loaded thread to its end. The provider holds nothing of it afterwards.
+    /// Frees a thread whose provider is slow to end the call: for text at the provider's limit at
+    /// the latest, for the next call once all that was said is stored.
+    async fn settle_voice_call(self: Arc<Self>, thread_id: String, rest: Rest) {
+        let Rest { live, mut tail } = rest;
+        // A dropped sender sends nothing more either.
+        let overdue = tail.wait_for(|tail| *tail != CallTail::Open).await;
+        if overdue.is_ok_and(|tail| *tail == CallTail::Overdue) {
+            self.release_voice_call(&thread_id, false).await;
+            let _ = tail.wait_for(|tail| *tail == CallTail::Closed).await;
+        }
+        self.stored(&live).await;
+        self.release_voice_call(&thread_id, true).await;
+    }
+
+    /// The call from the loaded thread to its end, and what may still come of it. The provider
+    /// holds nothing else of it afterwards.
     async fn hold_voice_call(
         self: &Arc<Self>,
         thread_id: &str,
@@ -436,11 +540,11 @@ impl Inner {
         mut context: CallContext,
         stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
-    ) -> Result<CallEnd, VoiceCallRefusal> {
+    ) -> Result<(CallEnd, Option<Rest>), VoiceCallRefusal> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let call = NEXT.fetch_add(1, Ordering::Relaxed);
         if given_up(stopped, events) {
-            return Ok(CallEnd::Stopped);
+            return Ok((CallEnd::Stopped, None));
         }
         let leaves = gives_up(stopped.clone(), events);
         tokio::pin!(leaves);
@@ -449,7 +553,7 @@ impl Inner {
         tokio::spawn(Arc::clone(self).load_for_call(thread_id.to_owned(), context, call, done));
         let loaded = tokio::select! {
             biased;
-            () = &mut leaves => return Ok(CallEnd::Stopped),
+            () = &mut leaves => return Ok((CallEnd::Stopped, None)),
             loaded = loaded => loaded,
         };
         let Loaded {
@@ -466,7 +570,7 @@ impl Inner {
         }
         // Nothing waits between this and the first poll of the start.
         if given_up(stopped, events) {
-            return Ok(CallEnd::Stopped);
+            return Ok((CallEnd::Stopped, None));
         }
         let started = {
             let mut starting = live.session.start_call(StartCallInput {
@@ -484,23 +588,28 @@ impl Inner {
                 started = &mut starting => started?,
                 () = &mut leaves => {
                     let _ = tokio::join!(live.session.stop_call(call), &mut starting);
-                    return Ok(CallEnd::Stopped);
+                    return Ok((CallEnd::Stopped, None));
                 }
             }
         };
-        let conn_provider::realtime::StartedCall { answer, mut ended } = started;
+        let StartedCall {
+            answer,
+            mut ended,
+            tail,
+        } = started;
         let _ = events.try_send(Ok(VoiceCallEvent::Answer(answer)));
         let end = tokio::select! {
             end = &mut ended => end.unwrap_or(CallEnd::Lost),
             () = &mut leaves => {
                 live.session.stop_call(call).await;
-                // The last words come with the end.
+                // The last words come before the end, unless the provider is slow.
                 let _ = ended.await;
                 CallEnd::Stopped
             }
         };
+        let closed = *tail.borrow() == CallTail::Closed;
         self.stored(&live).await;
-        Ok(end)
+        Ok((end, (!closed).then_some(Rest { live, tail })))
     }
 
     /// Stores something said in a call, once: a repeat of what the thread has changes nothing.
@@ -707,15 +816,16 @@ impl Inner {
         }
     }
 
-    /// Frees the thread and starts what queued meanwhile.
-    async fn release_voice_call(&self, thread_id: &str) {
+    /// Frees the thread and starts what queued meanwhile. Without `closed`, the next call still
+    /// waits.
+    async fn release_voice_call(&self, thread_id: &str, closed: bool) {
         self.release_live(thread_id);
         let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
         let start_queued = !self.shutting_down();
         let released = self
             .db(move |store| -> Result<(), String> {
                 // First, so the thread is free even when the store fails.
-                calls.release(&tid);
+                calls.release(&tid, closed);
                 if !start_queued {
                     return Ok(());
                 }

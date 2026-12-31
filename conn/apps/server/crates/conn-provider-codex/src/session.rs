@@ -109,6 +109,8 @@ struct Inner {
     call_setup_timeout: Duration,
     /// `CodexConfig::call_stop_timeout`.
     call_stop_timeout: Duration,
+    /// `CodexConfig::call_tail_timeout`.
+    call_tail_timeout: Duration,
     server: Arc<AppServer>,
     /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
     catalog: Arc<Mutex<Value>>,
@@ -346,6 +348,14 @@ impl CodexSession {
         if inner.lock().mapper.thread_busy(&native) {
             return Err(failed("start_turn", "the previous turn is still running"));
         }
+        // What was said in the last call is in the thread's context only once Codex closed it.
+        inner
+            .unless_abandoned(run_id, async {
+                realtime::settled(&inner.server, &native).await;
+                Ok(())
+            })
+            .await?;
+        inner.check_open()?;
         if inner.server.read_realtime(|lines| lines.busy(&native)) {
             return Err(failed("start_turn", "a voice call is active on the thread"));
         }
@@ -1086,6 +1096,7 @@ impl CodexSession {
             goal_continuation_grace: config.goal_continuation_grace,
             call_setup_timeout: config.call_setup_timeout,
             call_stop_timeout: config.call_stop_timeout,
+            call_tail_timeout: config.call_tail_timeout,
             server,
             catalog,
             model_manifest: config.model_manifest.clone(),

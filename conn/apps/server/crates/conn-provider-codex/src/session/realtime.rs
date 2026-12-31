@@ -20,16 +20,20 @@
 //! What was said is the exception ([`is_speech`]). Codex completes the last segments of a call
 //! after its stop and before the `closed`, so they are read whenever they come, by the thread's
 //! session. Codex itself keeps the same words for the next turn (`sessionInputSaved`), without a
-//! turn or a model call. `flushTranscriptTailOnSessionEnd` stays off, as it may start one.
+//! turn or a model call. So the thread takes text again only once the old call is closed, or a
+//! deadline passed ([`Owed::by`]), and a session that closes waits as long.
+//! `flushTranscriptTailOnSessionEnd` stays off, as it may start a turn.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use conn_provider::realtime::{
-    CallEnd, CallFailure, CallMessage, CallRole, MAX_SDP_BYTES, Sdp, StartCallInput, StartedCall,
+    CallEnd, CallFailure, CallMessage, CallRole, CallTail, MAX_SDP_BYTES, Sdp, StartCallInput,
+    StartedCall,
 };
 use conn_provider_support::redact::redact;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use super::{Inner, State, native_thread_id};
 use crate::client::{AppServer, CallError, SessionMsg};
@@ -143,9 +147,16 @@ pub(crate) struct Lines(HashMap<String, Line>);
 struct Line {
     call: Option<Call>,
     /// The call whose stop still owes its `closed`.
-    owes: Option<u64>,
+    owes: Option<Owed>,
     /// A start is on its way to the process; a stop goes out after it.
     writing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Owed {
+    call: u64,
+    /// Until when text and a closing session wait for it.
+    by: Instant,
 }
 
 struct Call {
@@ -160,6 +171,7 @@ struct Call {
     answer: Option<oneshot::Sender<Result<Sdp, CallFailure>>>,
     ended: oneshot::Sender<CallEnd>,
     stop_timeout: Duration,
+    tail_timeout: Duration,
 }
 
 impl Call {
@@ -241,6 +253,16 @@ impl Lines {
             .is_some_and(|line| line.owes.is_some() || line.writing)
     }
 
+    /// Until when to wait for the `closed` of an earlier call; `None` when nothing is owed.
+    fn owed_until(&self, native: &str) -> Option<Instant> {
+        self.0.get(native)?.owes.map(|owed| owed.by)
+    }
+
+    /// Whether the thread owes the `closed` of the call `id`.
+    fn owes_call(&self, native: &str, id: u64) -> bool {
+        self.0.get(native).is_some_and(|line| line.owes_call(id))
+    }
+
     /// The call `id` sends its offer to the process `generation` now. `false`: it was given up.
     fn offer(&mut self, id: u64, generation: u64) -> bool {
         let Some((_, line)) = self.line(id) else {
@@ -266,7 +288,7 @@ impl Lines {
             return;
         };
         line.writing = false;
-        if line.owes == Some(id) {
+        if line.owes_call(id) {
             self.settle(native, id);
         } else if let Some(call) = line.call.as_mut().filter(|call| call.id == id) {
             call.offered = None;
@@ -293,7 +315,10 @@ impl Lines {
         if let Some(answer) = call.answer.take() {
             let _ = answer.send(Err(failure_of(end)));
         }
-        line.owes = Some(id);
+        line.owes = Some(Owed {
+            call: id,
+            by: Instant::now() + call.stop_timeout + call.tail_timeout,
+        });
         Stop::First(native, generation, call.stop_timeout)
     }
 
@@ -302,7 +327,7 @@ impl Lines {
         let Some(line) = self.0.get_mut(native) else {
             return;
         };
-        if line.owes == Some(id) {
+        if line.owes_call(id) {
             line.owes = None;
         }
         self.end(id, CallEnd::Closed);
@@ -315,7 +340,7 @@ impl Lines {
         let line = self.0.get_mut(native)?;
         if let Some(owed) = line.owes {
             if method == CLOSED && params["reason"] == "requested" {
-                self.settle(native, owed);
+                self.settle(native, owed.call);
             }
             return None;
         }
@@ -363,6 +388,10 @@ impl Lines {
 }
 
 impl Line {
+    fn owes_call(&self, id: u64) -> bool {
+        self.owes.is_some_and(|owed| owed.call == id)
+    }
+
     fn lose(&mut self) {
         if let Some(call) = self.call.take_if(|call| call.offered.is_some()) {
             call.finish(CallEnd::Lost);
@@ -440,6 +469,7 @@ pub(super) async fn start(
         answer: Some(answer_tx),
         ended: ended_tx,
         stop_timeout: inner.call_stop_timeout,
+        tail_timeout: inner.call_tail_timeout,
     };
     if !inner
         .server
@@ -465,15 +495,31 @@ pub(super) async fn start(
     match negotiated {
         Ok(answer) => {
             let (told, heard) = oneshot::channel();
+            let (tail, rest) = watch::channel(CallTail::Open);
             let (server, inbox) = (Arc::clone(&inner.server), inner.inbox.clone());
             tokio::spawn(async move {
                 let end = ended.await.unwrap_or(CallEnd::Lost);
+                let owed = |lines: &Lines| lines.owes_call(&native, input.call);
+                let late = server.read_realtime(owed);
                 drained(&server, &inbox).await;
+                if !late {
+                    tail.send_replace(CallTail::Closed);
+                }
                 let _ = told.send(end);
+                if !late {
+                    return;
+                }
+                if !settled(&server, &native).await {
+                    tail.send_replace(CallTail::Overdue);
+                    until(&server, |lines| !owed(lines)).await;
+                }
+                drained(&server, &inbox).await;
+                tail.send_replace(CallTail::Closed);
             });
             Ok(StartedCall {
                 answer,
                 ended: heard,
+                tail: rest,
             })
         }
         Err(failure) => {
@@ -635,7 +681,7 @@ pub(super) async fn stop(server: &Arc<AppServer>, id: u64, end: CallEnd) {
     };
     let gone = until(server, |lines| !lines.holds(id));
     if tokio::time::timeout(timeout, gone).await.is_err() {
-        // The thread still owes the `closed`, which the next call waits for.
+        // The thread still owes the `closed`, which its next text and call wait for.
         server.update_realtime(|lines| lines.end(id, end));
     }
 }
@@ -645,7 +691,7 @@ pub(super) async fn stop(server: &Arc<AppServer>, id: u64, end: CallEnd) {
 async fn write_stop(server: Arc<AppServer>, native: String, generation: u64, id: u64) {
     let mut pause = STOP_RETRY;
     loop {
-        let owed = |lines: &Lines| lines.0.get(&native).is_some_and(|l| l.owes == Some(id));
+        let owed = |lines: &Lines| lines.owes_call(&native, id);
         until(&server, |lines| {
             !owed(lines) || !lines.0.get(&native).is_some_and(|line| line.writing)
         })
@@ -693,6 +739,15 @@ pub(crate) fn on_notification(server: &Arc<AppServer>, method: &str, params: &Va
     }
 }
 
+/// Waits until the thread owes nothing for an earlier call. `false`: Codex took too long.
+pub(super) async fn settled(server: &AppServer, native: &str) -> bool {
+    let Some(by) = server.read_realtime(|lines| lines.owed_until(native)) else {
+        return true;
+    };
+    let closed = until(server, |lines| lines.owed_until(native).is_none());
+    tokio::time::timeout_at(by, closed).await.is_ok()
+}
+
 /// Waits until the session has sent every event for the frames that came so far.
 async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
     let (done, drained) = oneshot::channel();
@@ -705,15 +760,17 @@ async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
 /// one that Codex is still slow to close, is sent.
 pub(super) async fn close(inner: &Arc<Inner>, native: Option<&str>) {
     let server = &inner.server;
-    if let Some(id) = server.read_realtime(|lines| lines.of_session(&inner.id)) {
+    let call = server.read_realtime(|lines| lines.of_session(&inner.id));
+    if let Some(id) = call {
         stop(server, id, CallEnd::Lost).await;
-    } else if let Some(native) = native.filter(|n| server.read_realtime(|lines| lines.owes(n))) {
-        let settled = until(server, |lines| !lines.owes(native));
-        let _ = tokio::time::timeout(inner.call_stop_timeout, settled).await;
-    } else {
-        return;
     }
-    drained(server, &inner.inbox).await;
+    let late = native.filter(|native| server.read_realtime(|lines| lines.owes(native)));
+    if let Some(native) = late {
+        settled(server, native).await;
+    }
+    if call.is_some() || late.is_some() {
+        drained(server, &inner.inbox).await;
+    }
 }
 
 /// [`close`] without waiting for it.
@@ -734,3 +791,6 @@ const LOADS: usize = 3;
 const STOP_RETRY: Duration = Duration::from_millis(250);
 /// How long a stop waits for Codex to confirm it.
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much longer the thread waits for what such a call still owes, before text goes on without
+/// it or the session closes. A server that stops waits as long, at most.
+pub(crate) const TAIL_TIMEOUT: Duration = Duration::from_secs(15);

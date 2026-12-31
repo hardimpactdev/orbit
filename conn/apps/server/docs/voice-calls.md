@@ -40,7 +40,8 @@ reason. A call that is stopped while it starts ends without an answer.
 | `failed` | Codex reported an error on it. |
 | `lost` | The thread's Codex session went away: the process stopped, or the thread was archived, deleted or switched. |
 
-After `ended` the thread is free: a new call or message works at once.
+After `ended` the thread takes a new call or message at once. When Codex is still completing the call
+([What is said](#what-is-said)), the message queues and the call waits.
 
 ## Context
 
@@ -66,9 +67,19 @@ usual subscription, and is stored under the thread, the realtime session and the
 changes nothing while the same words said twice stay twice.
 
 Codex completes the last segments only after the stop. They are stored before the call's stream
-reports `ended`, before the next turn starts, and before the server stops. When Codex takes longer
-than five seconds to close a call, `ended` comes first and the last segments follow once Codex sends
-them.
+reports `ended`, before the next turn starts, and before the server stops.
+
+When Codex takes longer than five seconds to close a call, `ended` comes first and the thread waits
+for the rest:
+
+- A message, or an answer sent as one, queues. It starts once Codex has closed the call, so it stands
+  after the last segments and Codex knows them. After 15 more seconds it starts without them.
+- A new call waits, so it starts from the last segments too. After 30 seconds it is refused as
+  `timed-out`.
+- Sending a queued message now, resuming the queue and a rollback are refused as during the call.
+- A server that stops, or a thread whose session closes, waits for the same 15 seconds.
+
+Segments that come later still are stored when they come.
 
 Codex keeps the same words in its own conversation (`sessionInputSaved`, reason `sessionEnd`), so the
 next text turn knows them. Conn sends nothing for that, the hang-up starts no turn, and Codex's
