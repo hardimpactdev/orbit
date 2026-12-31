@@ -82,59 +82,76 @@ pub(crate) struct PullRequestCall {
 impl PullRequestCall {
     #[must_use]
     pub(crate) fn new(target: PullRequestTarget) -> Self {
+        Self::with(INSPECT, target)
+    }
+
+    /// The whole call: the contract's fields for `tool`, all from `target`.
+    fn with(tool: &'static str, target: PullRequestTarget) -> Self {
+        let (property, value) = Self::asks(tool);
         let args = json!({
-            "kind": KIND,
+            property: value,
             "host": target.host.as_str(),
             "repository": target.repository.as_str(),
             "number": target.number,
         });
-        Self {
-            target,
-            tool: INSPECT,
-            args,
+        Self { target, tool, args }
+    }
+
+    /// The property that makes `tool` show pull requests, and its value.
+    fn asks(tool: &str) -> (&'static str, &'static str) {
+        match tool {
+            NAVIGATE => ("tab", TAB),
+            _ => ("kind", KIND),
         }
     }
 
-    /// An agent's own call of tool `name`, when it asks for one pull request. Mission Control gets
-    /// it as the agent wrote it. `None` for any other call, the overview's included.
+    /// An agent's own call of tool `name`, when it asks for one pull request. Mission Control gets the
+    /// contract's fields for it and no others: a filter or section the agent added does not apply to
+    /// one pull request. A field that names another one is refused. `None` for any other call, the
+    /// overview's included.
     pub(crate) fn of_agent(name: &str, args: &Value) -> Option<Result<Self, PullRequestFailure>> {
-        let text = |name: &str| args.get(name).and_then(Value::as_str);
+        let field = |name: &str| args.get(name).filter(|value| !value.is_null());
+        let text = |name: &str| field(name).and_then(Value::as_str);
         let tool = match name {
             INSPECT if text("kind") == Some(KIND) => INSPECT,
             NAVIGATE if text("tab") == Some(TAB) => {
-                let names = |name: &str| args.get(name).is_some();
-                if !names("repository") && !names("number") {
+                if field("repository").is_none() && field("number").is_none() {
                     return None;
                 }
                 NAVIGATE
             }
             _ => return None,
         };
-        let host = match args.get("host") {
+        let host = match field("host") {
             None => Some(None),
             Some(host) => host.as_str().map(Some),
         };
-        let target = host.and_then(|host| {
-            PullRequestTarget::new(host, text("repository")?, args.get("number")?.as_i64()?)
-        });
-        Some(match target {
-            Some(target) => Ok(Self {
-                target,
-                tool,
-                args: args.clone(),
-            }),
-            None => Err(PullRequestFailure::new(PullRequestError::Invalid, None)),
-        })
+        let target = host
+            .and_then(|host| {
+                let number = field("number")?.as_i64()?;
+                PullRequestTarget::new(host, text("repository")?, number)
+            })
+            .filter(|target| {
+                // `orbit_inspect` takes these to name what it shows.
+                let same_id = field("id").is_none_or(|id| id.as_u64() == Some(target.number.get()));
+                let same_name = field("name").is_none_or(|name| {
+                    let name = name.as_str().unwrap_or_default();
+                    name.eq_ignore_ascii_case(target.repository.as_str())
+                });
+                same_id && same_name
+            });
+        Some(
+            target
+                .map(|target| Self::with(tool, target))
+                .ok_or_else(|| PullRequestFailure::new(PullRequestError::Invalid, None)),
+        )
     }
 
     /// Whether a page that offers `tools` takes this call. An older Mission Control has the tool
     /// without this kind or tab, and could show something else for it.
     #[must_use]
     pub(crate) fn offered_by(&self, tools: &[PanelAddonTool]) -> bool {
-        let (property, value) = match self.tool {
-            NAVIGATE => ("tab", TAB),
-            _ => ("kind", KIND),
-        };
+        let (property, value) = Self::asks(self.tool);
         tools
             .iter()
             .find(|tool| tool.name == self.tool)
@@ -459,10 +476,13 @@ mod tests {
             ),
         ] {
             let call = of(tool, &args).expect("one pull request").expect("valid");
+            let (property, value) = PullRequestCall::asks(tool);
+            let exact = json!({property: value, "host": "github.com", "repository": "acme/app",
+                               "number": 7});
             assert_eq!(
-                (call.tool, &call.args),
-                (tool, &args),
-                "as the agent wrote it"
+                (call.tool, call.args),
+                (tool, exact),
+                "the contract's fields alone"
             );
             assert_eq!(call.target.to_string(), "acme/app#7");
         }

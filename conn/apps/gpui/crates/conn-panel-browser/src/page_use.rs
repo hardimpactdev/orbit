@@ -7,8 +7,7 @@
 pub(crate) struct PageUse {
     /// The user or an agent here opened or used the page since it last followed another Mac.
     used: bool,
-    /// Text went into the page since its document started: a form that may not be sent yet. Also
-    /// when an earlier Conn had the page, which could have seen some.
+    /// Text went into the page since its document started: a form that may not be sent yet.
     typed: bool,
     /// Another Mac moved the tab on while this page had typed text, so the page stayed.
     left_behind: bool,
@@ -41,8 +40,8 @@ impl PageUse {
         self.touch()
     }
 
-    /// The page is one an earlier Conn left. It may hold text typed then.
-    pub(crate) fn took_over(&mut self) {
+    /// The page is one an earlier Conn left, which saw text typed into it.
+    pub(crate) fn typed_before(&mut self) {
         self.typed = true;
     }
 

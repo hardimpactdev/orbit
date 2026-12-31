@@ -1421,6 +1421,8 @@ pub struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
+    /// Waiters for the page itself ([`Self::wait_for_load`]).
+    pending_load_waiters: Vec<(u64, oneshot::Sender<()>)>,
     /// Live `Connection` handle the panel's forwarded Conn calls and streams use (for primary or
     /// linked environments).
     connection_tx: tokio::sync::watch::Sender<Option<conn_client::Connection>>,
@@ -1721,6 +1723,7 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
+            pending_load_waiters: Vec::new(),
             connection_tx,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
@@ -1856,6 +1859,7 @@ impl WebPanelHost {
         match event {
             SurfaceEvent::UserInput { typed } => {
                 let first = if *typed {
+                    self.note_typed(true, cx);
                     self.page_use.type_text()
                 } else {
                     self.page_use.touch()
@@ -1876,6 +1880,7 @@ impl WebPanelHost {
             SurfaceEvent::PageLoaded { url } => {
                 self.page_loaded = true;
                 self.load_failure = None;
+                self.note_typed(false, cx);
                 let by_itself = self.page_use.document_started();
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
@@ -1894,6 +1899,7 @@ impl WebPanelHost {
                 self.flush_pending_notices(cx);
                 self.sync_preview_handles(cx);
                 self.schedule_tools_waiter_flush(cx);
+                self.flush_load_waiters();
                 self.record_page(cx);
                 cx.emit(WebPanelEvent::PageChanged);
             }
@@ -1916,6 +1922,15 @@ impl WebPanelHost {
                 self.record_page(cx);
             }
             SurfaceEvent::UserInput { .. } => {}
+        }
+    }
+
+    /// Keeps the record of typed text for the Conn after this one up to date.
+    fn note_typed(&self, typed: bool, cx: &mut Context<'_, Self>) {
+        if typed != self.page_use.is_unsaved()
+            && let Some(session) = &self.session
+        {
+            crate::panel_session::PanelSessions::note_typed(session.session_id, typed, cx);
         }
     }
 
@@ -2124,6 +2139,9 @@ impl WebPanelHost {
                 self.webmcp_invoke_key = key.0;
             }
             self.recovered = Some(snapshot.config.clone());
+            if crate::panel_session::PanelSessions::typed(snapshot.session_id, cx) {
+                self.page_use.typed_before();
+            }
         }
         self.session = Some(snapshot);
         self.session_suspended = false;
@@ -2222,8 +2240,6 @@ impl WebPanelHost {
         );
         self.page_loaded = true;
         self.load_failure = None;
-        // The document outlived the Conn that saw its keys, so text may wait in it.
-        self.page_use.took_over();
         let url = self.target_url.clone();
         // The live address, a same-document route (`#/tasks`) included: the page was not
         // loaded again, so the configured URL is only a fallback.
@@ -2251,6 +2267,7 @@ impl WebPanelHost {
         self.flush_pending_tool_calls(cx);
         self.flush_pending_notices(cx);
         self.schedule_tools_waiter_flush(cx);
+        self.flush_load_waiters();
         self.show_route(cx);
         self.sync_preview_handles(cx);
         self.record_page(cx);
@@ -2866,6 +2883,39 @@ impl WebPanelHost {
         rx
     }
 
+    /// Resolves once a call would not wait for the page any more, or `timeout` elapsed. The page can
+    /// report its tools before that.
+    pub fn wait_for_load(
+        &mut self,
+        timeout: Duration,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        if !self.is_loading(cx) {
+            let _ = tx.send(());
+            return rx;
+        }
+        let id = self.next_tools_waiter_id;
+        self.next_tools_waiter_id = self.next_tools_waiter_id.wrapping_add(1);
+        self.pending_load_waiters.push((id, tx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timeout).await;
+            // Dropping its sender ends the wait.
+            let _ = this.update(cx, |host, _| {
+                host.pending_load_waiters
+                    .retain(|(waiter, _)| *waiter != id);
+            });
+        })
+        .detach();
+        rx
+    }
+
+    fn flush_load_waiters(&mut self) {
+        for (_, waiter) in std::mem::take(&mut self.pending_load_waiters) {
+            let _ = waiter.send(());
+        }
+    }
+
     fn handle_surface_message(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
         match value.get("type").and_then(Value::as_str) {
             Some("webmcp:reset") => {
@@ -3156,10 +3206,10 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
-    /// Whether a page that an earlier Conn left may still come: what was typed in it is not known.
+    /// Whether a call made now would wait for the page to load.
     #[must_use]
-    pub fn may_recover_page(&self) -> bool {
-        self.session_opening || self.recovered.is_some()
+    pub fn is_loading(&self, cx: &gpui_kit::App) -> bool {
+        !self.page_loaded && self.page_unavailable_reason(cx).is_none()
     }
 
     /// The address the page is at or loads next.
@@ -3446,11 +3496,17 @@ impl WebPanelHost {
     /// Stands in for the surface taking over `page`, which an earlier Conn left with its document.
     #[cfg(any(test, feature = "test-support"))]
     pub fn taken_over_for_test(&mut self, page: u64, cx: &mut Context<'_, Self>) {
+        self.taken_over_at_for_test(page, "", cx);
+    }
+
+    /// [`Self::taken_over_for_test`], the document being at `url` by then.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn taken_over_at_for_test(&mut self, page: u64, url: &str, cx: &mut Context<'_, Self>) {
         let record = crate::isolated_surface::PageRecord {
             page: conn_web_proto::PageId(page),
             document: None,
             nav_seq: 0,
-            url: String::new(),
+            url: url.to_owned(),
             incarnation: None,
         };
         self.surface_event(&SurfaceEvent::Reattached(record), cx);
@@ -3735,6 +3791,7 @@ impl WebPanelHost {
     pub fn busy(&self) -> bool {
         self.calls != 0
             || !self.pending_tools_waiters.is_empty()
+            || !self.pending_load_waiters.is_empty()
             || self
                 .preview_handles
                 .iter()

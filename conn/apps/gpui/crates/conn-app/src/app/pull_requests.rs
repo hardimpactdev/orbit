@@ -5,9 +5,12 @@
 //! - It only counts as open once the page proves that exactly this pull request shows. Anything else
 //!   is a failure: the caller gets it, and the thread's panel says so above a page that stays as it
 //!   was. Nothing falls back to the list of pull requests or to a browser.
-//! - A later request in the same thread replaces it.
+//! - A later request in the same thread replaces it. Only the latest is ever sent: each waits for the
+//!   page here, never in the page's queue, where it could not be taken back.
+//! - An open pull request has a tab in the thread and profile that asked, whatever shows by then.
 
-use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
+use conn_state::thread_tabs::Destination;
+use conn_state::{PanelOwner, PanelSurface, RightPanelTab, RightPanelTabs};
 use gpui_kit::{Context, Entity, Window};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -22,6 +25,9 @@ use crate::panels::web_panel::{
     HostActionAnswer, HostActionFailure, PAGE_LOAD_WAIT_TIMEOUT, TOOL_CALL_TIMEOUT,
     ToolCallContextScope, WebPanelHost,
 };
+
+/// How long a page that is not there yet may take to load.
+const LOAD_WAIT: std::time::Duration = PAGE_LOAD_WAIT_TIMEOUT.saturating_mul(2);
 
 /// What Mission Control showed, or why the pull request is not there.
 type Opened = Result<Value, PullRequestFailure>;
@@ -112,15 +118,22 @@ impl ConnMacApp {
             panel.begin_pull_request(owner.clone(), call.clone(), cx)
         });
         let page = self.mission_control_page(owner.as_ref(), shown, &call, window, cx);
-        let tools = page.as_ref().map(|page| {
+        let waits = page.as_ref().map(|page| {
             page.update(cx, |page, cx| {
                 page.make_page_for_agent(cx);
-                page.wait_for_tools(PAGE_LOAD_WAIT_TIMEOUT, cx)
+                if page.load_failure().is_some() {
+                    // Nothing else would load it again. There is no document that could hold text.
+                    page.reload(cx);
+                }
+                (
+                    page.wait_for_tools(LOAD_WAIT, cx),
+                    page.wait_for_load(LOAD_WAIT, cx),
+                )
             })
         });
-        let tools = tools.map_err(Clone::clone);
+        let waits = waits.map_err(Clone::clone);
         let page = page.map(|page| page.downgrade());
-        let scope = self.tab_sync.page_scope();
+        let profile = self.tab_sync.profile;
         cx.spawn(async move |this, cx| {
             let latest = |cx: &mut gpui_kit::AsyncApp| {
                 this.read_with(cx, |app, cx| {
@@ -130,7 +143,10 @@ impl ConnMacApp {
             };
             let outcome: Opened = async {
                 // A page that reports no tools in time still gets the call: it answers for itself.
-                let offered = tools?.await.ok().flatten();
+                let (tools, loaded) = waits?;
+                let offered = tools.await.ok().flatten();
+                let _ = loaded.await;
+                let page = page.as_ref().map_err(Clone::clone)?;
                 if !latest(cx) {
                     return Err(call.failed(PullRequestError::Superseded));
                 }
@@ -140,12 +156,16 @@ impl ConnMacApp {
                     ));
                 }
                 let args = call.args.clone();
-                let answer = page?.update(cx, |page, cx| {
+                let answer = page.update(cx, |page, cx| {
                     let any = ToolCallContextScope::Any;
-                    page.invoke_tool_with(call.tool, args, TOOL_CALL_TIMEOUT, any, cx)
+                    (!page.is_loading(cx))
+                        .then(|| page.invoke_tool_with(call.tool, args, TOOL_CALL_TIMEOUT, any, cx))
                 });
                 let gone = || call.failed(PullRequestError::Superseded);
-                let answer = answer.map_err(|_| gone())?.await.map_err(|_| gone())?;
+                let answer = answer
+                    .map_err(|_| gone())?
+                    .ok_or_else(|| call.failed(PullRequestError::Timeout))?;
+                let answer = answer.await.map_err(|_| gone())?;
                 if !latest(cx) {
                     return Err(gone());
                 }
@@ -155,19 +175,29 @@ impl ConnMacApp {
                 }
             }
             .await;
+            let outcome = this
+                .update(cx, |app, cx| {
+                    let outcome = outcome.and_then(|answer| {
+                        let page = page.ok().and_then(|page| page.upgrade());
+                        let kept = page.is_some_and(|page| {
+                            app.keep_mission_control_tab(owner.as_ref(), profile, &page, cx)
+                        });
+                        let lost = || {
+                            call.failed(PullRequestError::Failed)
+                                .because("The thread that asked has no place for it any more.")
+                        };
+                        if kept { Ok(answer) } else { Err(lost()) }
+                    });
+                    let failure = outcome.as_ref().err().cloned();
+                    app.right_panel.update(cx, |panel, cx| {
+                        panel.finish_pull_request(&ticket, failure, cx);
+                    });
+                    outcome
+                })
+                .unwrap_or_else(|_| Err(call.failed(PullRequestError::Superseded)));
             if let Err(failure) = &outcome {
                 log::warn!("did not open {}: {}", call.target, failure.error.code());
             }
-            let _ = this.update(cx, |app, cx| {
-                let failure = outcome.as_ref().err().cloned();
-                app.right_panel.update(cx, |panel, cx| {
-                    panel.finish_pull_request(&ticket, failure, cx);
-                });
-                // Another profile's tabs are not the ones it opened in.
-                if outcome.is_ok() && app.tab_sync.page_scope() == scope {
-                    app.keep_mission_control_tab(owner.as_ref(), cx);
-                }
-            });
             let _ = tx.send(outcome);
         })
         .detach();
@@ -224,25 +254,60 @@ impl ConnMacApp {
         })
     }
 
-    /// The pull request shows in thread `owner`'s page: its tab is open there, as in the thread on
-    /// screen, and is saved with where the page went.
-    fn keep_mission_control_tab(&mut self, owner: Option<&PanelOwner>, cx: &mut Context<'_, Self>) {
+    /// The pull request shows in `page`, thread `owner`'s in profile `profile`: its tab is open there
+    /// too, and is saved with where the page went. In the thread on screen that is as if it had been
+    /// there from the start. Whether there was a place for it.
+    fn keep_mission_control_tab(
+        &mut self,
+        owner: Option<&PanelOwner>,
+        profile: Option<i64>,
+        page: &Entity<WebPanelHost>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(owner) = owner else {
+            // The tabs beside no thread are every profile's, and it opened there at the start.
+            self.save_thread_panels(cx);
+            return true;
+        };
         let tab = RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned());
-        if let Some(owner) = owner
-            && self.thread_panels.owner() != Some(owner)
-        {
-            let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
-            let surface = PanelSurface::Kind(tab.clone());
-            if tabs.is_none_or(|tabs| tabs.id_of(&surface).is_none()) {
-                self.thread_panels
-                    .prepare(owner, tab, &mut self.right_panel_tabs);
+        let surface = PanelSurface::Kind(tab.clone());
+        let is_open =
+            |tabs: Option<&RightPanelTabs>| tabs.is_some_and(|tabs| tabs.id_of(&surface).is_some());
+        // The first profile a Mac binds takes the tabs from before it.
+        let profile = profile.or(self.tab_sync.first_profile);
+        if profile == self.tab_sync.profile {
+            if !is_open(self.thread_panels.tabs(owner, &self.right_panel_tabs)) {
+                if self.thread_panels.owner() == Some(owner) {
+                    self.select_right_panel_tab(tab, cx);
+                } else {
+                    self.thread_panels
+                        .prepare(owner, tab, &mut self.right_panel_tabs);
+                }
             }
-            self.right_panel.update(cx, |panel, cx| {
-                panel.keep_page(owner, MISSION_CONTROL_ADDON_ID, cx);
-            });
+            page.update(cx, |page, _| page.set_tab_open(true));
             self.sync_preview_host(cx);
+            self.save_thread_panels(cx);
+            return true;
         }
-        self.save_thread_panels(cx);
+        let route = page.read(cx).own_route();
+        let other = profile.and_then(|profile| self.tab_sync.others.get_mut(&profile));
+        let Some(other) = other else {
+            return false;
+        };
+        // None of that profile's threads shows.
+        let shown = &mut RightPanelTabs::default();
+        if !is_open(other.panels.tabs(owner, shown)) {
+            other.panels.prepare(owner, tab, shown);
+        }
+        if let Some(tabs) = other.panels.tabs_mut(owner, shown)
+            && let Some(id) = tabs.id_of(&surface).cloned()
+            && let Some(route) = route.as_deref().and_then(Destination::route)
+        {
+            tabs.navigate(&id, Some(route));
+        }
+        page.update(cx, |page, _| page.set_tab_open(true));
+        self.save_adopted_panels(cx);
+        true
     }
 
     /// Shows the list of pull requests, for a page that asked for just that.

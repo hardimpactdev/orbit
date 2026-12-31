@@ -1246,11 +1246,6 @@ impl RightPanel {
         pages.get(&RightPanelTab::Addon(id.to_owned()))
     }
 
-    /// Whether add-on `id` of thread `owner` has its page here already.
-    pub(crate) fn has_page(&self, owner: &conn_state::PanelOwner, id: &str) -> bool {
-        self.addon_host_of(owner, id).is_some()
-    }
-
     /// Whether closing `surface` of thread `owner` could lose typed text or stop a running call.
     pub(crate) fn has_unsaved_work(
         &self,
@@ -1263,12 +1258,8 @@ impl RightPanel {
                 .live_browser(*id, cx)
                 .is_some_and(|browser| browser.read(cx).has_unsaved_text()),
             PanelSurface::Kind(tab) => surface_addon_id(tab).is_some_and(|id| {
-                self.addon_host_of(owner, id).is_some_and(|host| {
-                    let host = host.read(cx);
-                    // A comment on a pull request may wait in a page that is not taken over yet.
-                    let unknown = id == addons::MISSION_CONTROL_ADDON_ID && host.may_recover_page();
-                    unknown || host.has_unsaved_work()
-                })
+                self.addon_host_of(owner, id)
+                    .is_some_and(|host| host.read(cx).has_unsaved_work())
             }),
             // Closing these only closes a view.
             PanelSurface::File(_) | PanelSurface::OrbitDocument(_) => false,
@@ -4778,18 +4769,6 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) -> Option<Entity<web_panel::WebPanelHost>> {
         self.ensure_addon_host(addons::MISSION_CONTROL_ADDON_ID, window, cx)
-    }
-
-    /// Add-on `id`'s page of thread `owner`, made for an agent, has a tab now and stays.
-    pub(crate) fn keep_page(
-        &self,
-        owner: &conn_state::PanelOwner,
-        id: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(host) = self.addon_host_of(owner, id) {
-            host.update(cx, |host, _| host.set_tab_open(true));
-        }
     }
 
     /// The failure that shows for the thread on screen.

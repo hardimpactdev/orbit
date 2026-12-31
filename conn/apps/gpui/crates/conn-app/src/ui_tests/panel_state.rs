@@ -1013,6 +1013,7 @@ fn a_recovered_panel_waits_for_its_linked_thread_and_mounts_once_the_shell_syncs
     let mut ledger = SessionLedger {
         service: Some(service.identity()),
         sessions: std::collections::BTreeMap::new(),
+        ..SessionLedger::default()
     };
     ledger.sessions.insert(owner_key, recovered_id);
     ledger.sessions.insert(orphan_key.clone(), orphan_id);

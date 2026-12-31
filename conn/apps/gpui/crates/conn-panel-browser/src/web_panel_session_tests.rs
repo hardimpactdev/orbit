@@ -1942,3 +1942,58 @@ fn answers_go_only_to_the_connection_their_request_came_on(cx: &mut TestAppConte
     );
     assert_eq!(session_of(&hosts[0], cx), session, "reattached in place");
 }
+
+/// What the next Conn learns of typed text: that there is some, from the first key until the page's
+/// next document, and also when it was typed after that Conn had read the ledger.
+#[gpui_kit::test]
+fn the_ledger_says_which_page_holds_typed_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("panel-sessions.json");
+    let service = AutoService::new();
+    install(cx, &service, Some(path.clone()));
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (remote_panel(), context("env:a")),
+            (remote_panel(), context("env:b")),
+        ],
+    );
+    let session = session_of(&hosts[0], cx);
+    let key = hosts[0].read_with(cx, |host, _| host.owner_panel_key().to_owned());
+    let event = |cx: &mut TestAppContext, event: SurfaceEvent| {
+        hosts[0].update(cx, |host, cx| host.surface_event_for_test(&event, cx));
+    };
+    event(cx, SurfaceEvent::UserInput { typed: false });
+    assert!(ledger_on_disk(&path).typed.is_empty(), "a click is no text");
+    event(cx, SurfaceEvent::UserInput { typed: true });
+    assert!(
+        ledger_on_disk(&path).typed.iter().eq([&session]),
+        "one page"
+    );
+    let url = "https://panel.test/next".to_owned();
+    event(cx, SurfaceEvent::PageLoaded { url });
+    assert!(ledger_on_disk(&path).typed.is_empty(), "a new document");
+
+    // The next Conn reads the ledger, and connects only once this one is gone.
+    let next = AutoService::new();
+    next.leave_running(vec![service.session(session).expect("it lives")]);
+    let mut ledger = ledger_on_disk(&path);
+    ledger.service = Some(next.identity());
+    ledger.save(&path).expect("saved");
+    install(cx, &next, Some(path.clone()));
+    let holds = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::panel_session::PanelSessions::holds_text(&key, cx))
+    };
+    assert!(!holds(cx));
+    ledger.typed.insert(session);
+    ledger.save(&path).expect("saved");
+    crate::panel_session::ServiceTransport::recover(&*next);
+    cx.run_until_parked();
+    assert!(holds(cx), "what was typed last counts");
+    cx.update(|cx| crate::panel_session::PanelSessions::forget_session(session, cx));
+    assert!(!holds(cx));
+    assert!(
+        ledger_on_disk(&path).typed.is_empty(),
+        "it goes with its session"
+    );
+}

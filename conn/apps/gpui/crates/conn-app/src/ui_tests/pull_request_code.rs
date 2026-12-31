@@ -13,6 +13,7 @@ use futures::channel::oneshot;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::{Value, json};
 
+use super::mission_control_pr::{document, locked, script_pages};
 use super::{
     kitchen_sink_shell, linked_environments::mission_control_addon, mount_app, render_twice,
 };
@@ -237,15 +238,31 @@ fn mission_control_page(
     })
 }
 
-/// How often Mission Control's page was asked for a pull request.
-fn asked(cx: &mut TestAppContext, f: &Fixture) -> usize {
-    render_twice(cx, f.window);
-    cx.executor()
-        .advance_clock(crate::panels::web_panel::PAGE_LOAD_WAIT_TIMEOUT);
-    cx.run_until_parked();
-    mission_control_page(cx, f).map_or(0, |page| {
-        cx.read(|cx| page.read(cx).invoked_tools_for_test().len())
-    })
+/// The calls that reached Mission Control's page since the last look, as they arrived there.
+fn asked(cx: &mut TestAppContext, f: &Fixture) -> Vec<(String, Value)> {
+    // The page answers on another thread.
+    for _ in 0..20 {
+        render_twice(cx, f.window);
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let document = document("thread-selected");
+    std::mem::take(&mut locked(&document).calls)
+}
+
+/// The call for the pull request of [`body`].
+fn exact_call() -> (String, Value) {
+    let args = json!({"kind": "pull-request", "host": "github.com", "repository": "nckrtl/conn",
+                      "number": 715});
+    ("orbit_inspect".to_owned(), args)
+}
+
+fn shows(what: &str) {
+    locked(&document("thread-selected")).shows = Some(what.to_owned());
+}
+
+fn shown() -> Option<String> {
+    locked(&document("thread-selected")).shows.clone()
 }
 
 /// The open tabs, the shown one, and where Back goes: what a refused request leaves alone.
@@ -265,28 +282,37 @@ fn state(cx: &mut TestAppContext, f: &Fixture) -> impl PartialEq + std::fmt::Deb
 /// the overview.
 #[gpui_kit::test]
 fn open_pull_request_code_back_returns_to_the_same_pull_request(cx: &mut TestAppContext) {
+    const PR: &str = "\"nckrtl/conn\"#715";
+    script_pages(cx, true);
     let f = fixture(cx);
     show_mission_control(cx, &f);
     let page = mission_control_page(cx, &f).expect("mounted");
+    let failure =
+        |cx: &mut TestAppContext| cx.read(|cx| f.panel.read(cx).pull_request_failure_for_test());
     let goes = |cx: &mut TestAppContext, route: &str| {
         let address = cx.read(|cx| page.read(cx).resting_url());
         let address = format!("{address}#/pull-requests/conn/{route}");
         cx.update(|cx| page.update(cx, |page, cx| page.address_changed_for_test(&address, cx)));
     };
     goes(cx, "715");
+    shows(PR);
     dispatch(cx, &f, &decode(body(&f.environment)));
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
-    assert_eq!(asked(cx, &f), 0, "it is there still");
+    assert_eq!(asked(cx, &f), [], "it is there still");
+    assert_eq!(cx.read(|cx| page.read(cx).reloads_for_test()), 0);
 
     // An agent took the page to another pull request meanwhile.
     dispatch(cx, &f, &decode(body(&f.environment)));
     goes(cx, "9");
+    shows("\"nckrtl/conn\"#9");
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
-    assert_eq!(asked(cx, &f), 1);
-    let tools = cx.read(|cx| page.read(cx).invoked_tools_for_test().to_vec());
-    assert_eq!(tools, ["orbit_inspect"]);
+    assert_eq!(asked(cx, &f), [exact_call()]);
+    assert_eq!(shown().as_deref(), Some(PR), "and it is there again");
+    assert_eq!(failure(cx), None);
+    assert_eq!(cx.read(|cx| page.read(cx).reloads_for_test()), 0);
+    goes(cx, "715");
 
     // Its tab was closed meanwhile.
     dispatch(cx, &f, &decode(body(&f.environment)));
@@ -296,9 +322,12 @@ fn open_pull_request_code_back_returns_to_the_same_pull_request(cx: &mut TestApp
             .update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
     });
     assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    locked(&document("thread-selected")).shows = None;
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
-    assert_eq!(asked(cx, &f), 1, "a new page, asked once");
+    assert_eq!(asked(cx, &f), [exact_call()], "a new page, asked once");
+    assert_eq!(shown().as_deref(), Some(PR));
+    assert_eq!(failure(cx), None);
     let new = mission_control_page(cx, &f).expect("mounted");
     assert_ne!(new.entity_id(), page.entity_id());
 
@@ -366,7 +395,7 @@ fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     assert_eq!(tab(cx, &f), RightPanelTab::Diff);
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
-    assert_eq!(asked(cx, &f), 0, "the page was not asked for anything");
+    assert_eq!(asked(cx, &f), [], "the page was not asked for anything");
     // Back with nothing open does nothing.
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());

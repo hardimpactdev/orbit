@@ -21,6 +21,8 @@ pub fn random_tab_id() -> TabId {
 /// - It points where the selected one of them did, else where Mission Control already did, else at
 ///   the saved pull request. A saved inbox named no pull request, so it points nowhere.
 /// - The retired tabs count as closed, so a merge brings none of them back.
+/// - A retired tab that an older app closed is this one here, so it counts as closed too, unless
+///   Mission Control has a tab of its own next to it.
 ///
 /// Answers the ids of the tabs that joined and the id of the one that stands for them. Reading twice
 /// changes nothing more.
@@ -31,8 +33,13 @@ pub fn translate_retired_tabs(thread: &mut ThreadTabs) -> Option<(Vec<TabId>, Ta
         _ => false,
     };
     let kind = TabKind::Addon(MISSION_CONTROL_ADDON_ID.to_owned());
-    let first = thread.tabs.iter().position(retired)?;
     let own = thread.tabs.iter().position(|tab| tab.kind == kind);
+    let Some(first) = thread.tabs.iter().position(retired) else {
+        if own.is_none() {
+            close_with_retired_tab(&mut thread.closed, &kind);
+        }
+        return None;
+    };
     let place = own.map_or(first, |own| own.min(first));
     let selected = thread.selected.take();
     let (joined, mut tabs): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut thread.tabs)
@@ -87,6 +94,23 @@ pub fn translate_retired_tabs(thread: &mut ThreadTabs) -> Option<(Vec<TabId>, Ta
     thread.closed.splice(0..0, gone.iter().cloned());
     thread.closed.truncate(MAX_CLOSED);
     Some((ids, id))
+}
+
+/// Adds the tab of `kind` to `closed` when a retired tab, which reads as it, is there.
+fn close_with_retired_tab(closed: &mut Vec<TabId>, kind: &TabKind) {
+    let retired_addon = TabKind::Addon(RETIRED_PULL_REQUEST_ADDON_ID.to_owned());
+    let retired = [TabKind::PullRequests.name(), retired_addon.name()];
+    // Every device names a tab that opens once after its kind.
+    let at = closed
+        .iter()
+        .position(|id| retired.iter().any(|name| name == id.as_str()));
+    if let Some(at) = at
+        && let Some(id) = TabId::new(&kind.name())
+        && !closed.contains(&id)
+    {
+        closed.insert(at, id);
+        closed.truncate(MAX_CLOSED);
+    }
 }
 
 /// Mission Control's route to one pull request, which it resolves with or without a local project.

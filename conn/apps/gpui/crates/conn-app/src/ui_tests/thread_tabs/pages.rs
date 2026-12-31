@@ -1236,13 +1236,344 @@ fn a_remote_close_starts_no_terminal(cx: &mut TestAppContext) {
     }
 }
 
+/// `page` and its session outlive the Conn that shows them, as in an update. The next Conn finds them
+/// by the ledger that Conn wrote at `ledger`.
+fn leave_running(
+    cx: &mut TestAppContext,
+    service: &conn_panel_browser::panel_session::AutoService,
+    ledger: &std::path::Path,
+    page: &Entity<WebPanelHost>,
+) -> conn_panel_browser::panel_service::BridgeSessionId {
+    use conn_panel_browser::panel_service::{CefHostIncarnation, SessionLedger};
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    let session = cx
+        .read(|cx| page.read(cx).session_id())
+        .expect("its session");
+    service.edit_session(session, |session| {
+        session.config.cef_page_id = Some(7);
+        session.config.cef_host_incarnation = Some(CefHostIncarnation {
+            pid: 1,
+            start_time_us: 1,
+        });
+    });
+    let left = service.session(session).expect("it lives");
+    let service = AutoService::new();
+    service.leave_running(vec![left]);
+    let mut sessions = SessionLedger::load(ledger);
+    assert!(sessions.sessions.values().any(|id| *id == session));
+    sessions.service = Some(service.identity());
+    sessions.save(ledger).expect("saved");
+    cx.update(|cx| PanelSessions::install(service, Some(ledger.to_owned()), cx));
+    session
+}
+
+/// The next Conn takes over the page an earlier one left at `address`.
+fn takes_over(cx: &mut TestAppContext, page: &Entity<WebPanelHost>, address: &str) {
+    cx.update(|cx| page.update(cx, |page, cx| page.taken_over_at_for_test(7, address, cx)));
+    settle(cx);
+}
+
+/// An update finds Mission Control's live page on a task, and an older app's pull request tab in front
+/// of it. Nobody typed in the page, so the one tab shows the pull request.
+#[gpui_kit::test]
+fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    for typed in [false, true] {
+        let folder = tempfile::tempdir().expect("a folder");
+        let ledger = folder.path().join("panel-sessions.json");
+        let service = AutoService::new();
+        let (hub, _nick, studio) = two_macs(cx);
+        let owner = thread();
+        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        studio.hear(cx);
+        studio.update(cx, |app, cx| {
+            app.select_thread(THREAD, cx);
+            app.select_right_panel_surface(addon(ORBIT), cx);
+        });
+        let before = mission_control(cx, &studio, &owner);
+        cx.update(|cx| before.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+        goes(cx, &before, "/#/tasks/42");
+        if typed {
+            types(cx, &before);
+        }
+        let session = leave_running(cx, &service, &ledger, &before);
+
+        // What the older app saved: the pull request tab shows, in front of the task.
+        let path = folder.path().join("thread-panels.json");
+        let file = path.clone();
+        studio.update(cx, |app, cx| app.save_thread_panels_as_for_test(file, cx));
+        let saved = std::fs::read_to_string(&path).expect("saved");
+        let mut saved: Value = serde_json::from_str(&saved).expect("json");
+        let panel = &mut saved["threads"][0];
+        assert_eq!(panel["owner"]["thread"], THREAD);
+        let last = panel["tabs"].as_array().map_or(0, Vec::len);
+        panel["active"] = json!(last);
+        for (list, tab) in [
+            ("/tabs", json!({"kind": "panel", "tab": "pull-requests"})),
+            (
+                "/shared/tabs",
+                json!({"id": "pull-requests", "kind": "pull-requests", "destination": {
+                    "type": "pullRequest", "host": "github.com",
+                    "repository": "acme/app", "number": 7}}),
+            ),
+        ] {
+            let tabs = panel.pointer_mut(list).and_then(Value::as_array_mut);
+            tabs.expect("the tabs").push(tab);
+        }
+        panel["shared"]["selected"] = json!("pull-requests");
+        std::fs::write(&path, saved.to_string()).expect("written");
+
+        let (window, app) = mount_two_thread_app(cx);
+        let studio = Mac::new(window, app, &hub);
+        studio.start(cx, Some(path), Some(THREAD.to_owned()));
+        studio.hear(cx);
+        assert_eq!(studio.tabs(cx, &owner), [addon(ORBIT)], "one tab");
+        let page = mission_control(cx, &studio, &owner);
+        let now = cx.read(|cx| page.read(cx).session_id());
+        assert_eq!(now, Some(session), "the page that was there");
+        takes_over(cx, &page, &format!("{ORBIT_URL}/#/tasks/42"));
+        let route = "/#/pull-requests/github.com/acme/app/7";
+        assert_eq!(place(cx, &studio, &owner), Destination::route(route));
+        assert_eq!(route_of(cx, &page) == route, !typed, "typed: {typed}");
+        assert_eq!(cx.read(|cx| page.read(cx).has_unsaved_work()), typed);
+    }
+}
+
+/// An add-on's page that an earlier Conn left, in which nobody typed, still goes where another Mac
+/// takes its tab, and with it. One with typed text does neither, whatever the add-on.
+#[gpui_kit::test]
+fn pages_an_earlier_conn_left_follow_unless_typed_in(cx: &mut TestAppContext) {
+    use conn_panel_browser::panel_session::{AutoService, PanelSessions};
+
+    const URL: &str = "https://radar.test/app";
+    for (typed, closed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("typed: {typed}, closed: {closed}");
+        let folder = tempfile::tempdir().expect("a folder");
+        let ledger = folder.path().join("panel-sessions.json");
+        let service = AutoService::new();
+        let (hub, nick, studio) = two_macs(cx);
+        let row = json!({
+            "id": RADAR, "driver": "orbit", "name": "Radar", "url": format!("{URL}/"),
+            "needsProject": false, "capabilities": ["api.send"],
+        });
+        locked(&hub.radar).insert(7, vec![row]);
+        let owner = thread();
+        nick.hear(cx);
+        nick.pick(cx, "right-panel-add-Files");
+        nick.pick(cx, "right-panel-add-addon.radar");
+        settle(cx);
+        // Only studio's page gets a ledger: in one process nick's would have the same key.
+        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        studio.hear(cx);
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+        render_frames(cx, studio.window);
+        let before = addon_page(cx, &studio, &owner, RADAR);
+        cx.update(|cx| before.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+        if typed {
+            types(cx, &before);
+        }
+        settle(cx);
+        leave_running(cx, &service, &ledger, &before);
+        let studio = studio.restart(cx, folder.path());
+        studio.hear(cx);
+        studio.update(cx, |app, cx| {
+            app.select_right_panel_surface(addon(RADAR), cx)
+        });
+        let page = addon_page(cx, &studio, &owner, RADAR);
+        assert_ne!(page.entity_id(), before.entity_id());
+        takes_over(cx, &page, &format!("{URL}/"));
+
+        nick.hear(cx);
+        if closed {
+            nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(RADAR), cx));
+        } else {
+            let mine = addon_page(cx, &nick, &owner, RADAR);
+            let input =
+                conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: false };
+            cx.update(|cx| {
+                mine.update(cx, |page, cx| {
+                    page.surface_event_for_test(&input, cx);
+                    page.address_changed_for_test(&format!("{URL}/runs"), cx);
+                });
+            });
+        }
+        settle(cx);
+        studio.hear(cx);
+        settle(cx);
+        let open = studio.tabs(cx, &owner).contains(&addon(RADAR));
+        assert_eq!(open, typed || !closed, "{case}");
+        if !closed {
+            let at = cx.read(|cx| page.read(cx).page_url_for_test(cx));
+            assert_eq!(at == format!("{URL}/runs"), !typed, "{case}: {at}");
+        }
+    }
+}
+
+/// During a rolling upgrade another Mac's older app closes the pull request tab that this version
+/// shows as Mission Control's. It goes here too, before and after a restart, and nothing brings it
+/// back. Mission Control's own tab, on a task, was not what closed.
+#[gpui_kit::test]
+fn legacy_pr_tab_restore_takes_an_older_apps_close(cx: &mut TestAppContext) {
+    let files = json!({"id": "files", "kind": "files"});
+    let task = json!({"id": "addon:orbit", "kind": "addon:orbit",
+                      "destination": {"type": "route", "route": "/#/tasks/42"}});
+    let pull = json!({"id": "pull-requests", "kind": "pull-requests", "destination": {
+        "type": "pullRequest", "host": "github.com", "repository": "acme/app", "number": 7}});
+    let kept = addon(ORBIT);
+    let only_files = PanelSurface::Kind(RightPanelTab::Files);
+    for with_task in [false, true] {
+        for restarts in [false, true] {
+            let case = format!("with a task: {with_task}, restarts: {restarts}");
+            let (hub, _nick, studio) = two_macs(cx);
+            let owner = thread();
+            // The older app writes the tabs it has, and what it closed.
+            let older = |tabs: Value, selected: &str, closed: Value| {
+                let mut profiles = locked(&hub.profiles);
+                let profile = profiles.entry(7).or_default();
+                profile.tabs = Some(json!({"schema": 1, "threads": [{
+                    "environmentId": NICK, "threadId": THREAD, "tabs": tabs,
+                    "selected": selected, "closed": closed,
+                }]}));
+                profile.version += 1;
+                profile.section += 1;
+            };
+            let rest = if with_task {
+                json!([files, task])
+            } else {
+                json!([files])
+            };
+            let mut all = rest.clone();
+            all.as_array_mut().expect("tabs").push(pull.clone());
+            older(all, "pull-requests", json!([]));
+            studio.hear(cx);
+            assert_eq!(studio.tabs(cx, &owner), [only_files.clone(), kept.clone()]);
+
+            let folder = tempfile::tempdir().expect("a folder");
+            let mut studio = studio;
+            if restarts {
+                studio = studio.restart(cx, folder.path());
+            }
+            older(rest, "files", json!(["pull-requests"]));
+            let expected = if with_task {
+                vec![only_files.clone(), kept.clone()]
+            } else {
+                vec![only_files.clone()]
+            };
+            for round in 0..3 {
+                studio.hear(cx);
+                settle(cx);
+                assert_eq!(studio.tabs(cx, &owner), expected, "{case}, {round}");
+                if with_task {
+                    let tasks = Destination::route("/#/tasks/42");
+                    assert_eq!(place(cx, &studio, &owner), tasks, "{case}, {round}");
+                }
+                assert_eq!(hub.writes(), 0, "{case}, {round}: nothing is pushed back");
+                studio = studio.restart(cx, folder.path());
+            }
+        }
+    }
+}
+
+/// A pull request that opened while another profile was bound has its one tab in the profile that
+/// asked, also after a restart. The other profile has none.
+#[gpui_kit::test]
+fn mission_control_pr_open_is_kept_in_the_profile_that_asked(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    static DRAWN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    struct SlowPage;
+    impl Cdp for SlowPage {
+        fn send(&self, method: &str, params: Value) -> CdpFuture {
+            let answer = MissionControlPage.send(method, params);
+            Box::pin(async move {
+                DRAWN.acquire().await.expect("open").forget();
+                answer.await
+            })
+        }
+
+        fn on_event(&self, _: EventListener) -> Subscription {
+            Subscription::new(|| {})
+        }
+    }
+    let (hub, nick, _studio) = two_macs(cx);
+    let owner = thread();
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(SlowPage),
+            loaded: false,
+        });
+    });
+    nick.hear(cx);
+    nick.pick(cx, "right-panel-add-Files");
+    settle(cx);
+    // The thread does not show when its agent asks.
+    nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+    let args = json!({"kind": "pull-request", "repository": "acme/app", "number": 7});
+    let request = json!({
+        "requestId": "agent-pr", "threadId": THREAD, "panel": "addon", "addonId": ORBIT,
+        "addonAction": "call_tool", "addonTool": "orbit_inspect", "addonArgs": args,
+        "focusWindow": false,
+    });
+    let mut reply = nick.update(cx, |app, cx| {
+        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
+    });
+    let page = mission_control(cx, &nick, &owner);
+    nick.read(cx, nick.settings(8));
+    let route = "/#/pull-requests/app/7";
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.page_loaded_for_test(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.address_changed_for_test(&format!("{ORBIT_URL}{route}"), cx);
+        });
+    });
+    settle(cx);
+    DRAWN.add_permits(1);
+    let mut answer = None;
+    wait_for(cx, "answer", |_| {
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    let answer = answer.expect("an answer").panel;
+    assert!(answer.ok, "{:?}", answer.error);
+    assert!(nick.tabs(cx, &owner).is_empty(), "the other profile's tabs");
+    assert!(hub.thread(8, &owner).is_none());
+
+    let check = |cx: &mut TestAppContext, mac: &Mac, step: &str| {
+        let tabs = mac.tabs(cx, &owner);
+        let count = tabs.iter().filter(|tab| **tab == addon(ORBIT)).count();
+        assert_eq!((tabs.len(), count), (2, 1), "{step}: {tabs:?}");
+        assert_eq!(place(cx, mac, &owner), Destination::route(route), "{step}");
+    };
+    // Conn quits before the profile that asked is bound again.
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("thread-panels.json");
+    let file = path.clone();
+    nick.update(cx, |app, cx| app.save_thread_panels_as_for_test(file, cx));
+    nick.hear(cx);
+    check(cx, &nick, "back in it");
+    let again = mission_control(cx, &nick, &owner);
+    assert_eq!(again.entity_id(), page.entity_id(), "its page was kept");
+    let (window, app) = mount_app(cx);
+    let mut restarted = Mac::new(window, app, &hub);
+    restarted.on_nick = true;
+    restarted.start(cx, Some(path), None);
+    restarted.hear(cx);
+    check(cx, &restarted, "after a restart");
+    cx.update(|cx| cx.remove_global::<TestPanelPages>());
+}
+
 /// Conn restarts, as for an update, while Mission Control's page holds a comment and another Mac moves
-/// or closes the tab. The next Conn takes the same document over and never saw the comment typed. The
+/// or closes the tab. The next Conn takes the same document over and knows that text was typed in it. The
 /// page stays all the same, until its next document, which has no comment.
 #[gpui_kit::test]
 fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
     use conn_panel_browser::isolated_surface::SurfaceEvent;
-    use conn_panel_browser::panel_service::{CefHostIncarnation, SessionLedger};
     use conn_panel_browser::panel_session::{AutoService, PanelSessions};
 
     for closed in [false, true] {
@@ -1270,27 +1601,7 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         settle(cx);
 
         // The service and the document outlive this Conn.
-        let session = cx
-            .read(|cx| before.read(cx).session_id())
-            .expect("its session");
-        service.edit_session(session, |session| {
-            session.config.cef_page_id = Some(7);
-            session.config.cef_host_incarnation = Some(CefHostIncarnation {
-                pid: 1,
-                start_time_us: 1,
-            });
-        });
-        let left = service.session(session).expect("it lives");
-        let key = left.config.owner_panel_key.clone().expect("a key");
-        let service = AutoService::new();
-        service.leave_running(vec![left]);
-        let mut sessions = SessionLedger {
-            service: Some(service.identity()),
-            sessions: BTreeMap::new(),
-        };
-        sessions.sessions.insert(key, session);
-        sessions.save(&ledger).expect("saved");
-        cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        let session = leave_running(cx, &service, &ledger, &before);
         nick.hear(cx);
         if closed {
             nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(ORBIT), cx));
@@ -1314,8 +1625,7 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         let now = cx.read(|cx| page.read(cx).session_id());
         assert_eq!(now, Some(session), "the same session");
         let at = route_of(cx, &page);
-        cx.update(|cx| page.update(cx, |page, cx| page.taken_over_for_test(7, cx)));
-        settle(cx);
+        takes_over(cx, &page, &format!("{ORBIT_URL}/#/pull-requests/app/7"));
         studio.hear(cx);
         assert_eq!(route_of(cx, &page), at, "the document is not sent anywhere");
         assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));

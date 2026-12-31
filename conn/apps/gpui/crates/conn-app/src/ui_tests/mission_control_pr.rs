@@ -39,16 +39,20 @@ enum Reply {
     Throws(String),
     /// It answers this, whatever it was asked.
     Answers(Value),
-    /// It waits for the test, then opens what it was asked for.
-    Waits(oneshot::Receiver<()>),
+    /// It draws what it was asked for at once, and its answer is late.
+    AnswersLate(oneshot::Receiver<()>),
+    /// It is slow to draw. By the contract, a newer request it gets meanwhile replaces this one,
+    /// which then draws nothing and says so.
+    DrawsLate(oneshot::Receiver<()>),
 }
 
 /// One thread's Mission Control document. It outlives its calls, as a page does.
 #[derive(Default)]
-struct Document {
+pub(super) struct Document {
     /// What it shows: a pull request, or where it started.
-    shows: Option<String>,
-    calls: Vec<(String, Value)>,
+    pub(super) shows: Option<String>,
+    /// Every call that reached it, exactly as it arrived.
+    pub(super) calls: Vec<(String, Value)>,
     next: VecDeque<Reply>,
 }
 
@@ -58,11 +62,11 @@ std::thread_local! {
     static DOCUMENTS: RefCell<Documents> = RefCell::default();
 }
 
-fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn document(thread: &str) -> Arc<Mutex<Document>> {
+pub(super) fn document(thread: &str) -> Arc<Mutex<Document>> {
     DOCUMENTS.with(|documents| {
         let mut documents = documents.borrow_mut();
         Arc::clone(documents.entry(thread.to_owned()).or_default())
@@ -70,6 +74,22 @@ fn document(thread: &str) -> Arc<Mutex<Document>> {
 }
 
 struct Page(Arc<Mutex<Document>>);
+
+/// Mission Control pages show the [`document`] of their thread, `loaded` at once or when the test
+/// says.
+pub(super) fn script_pages(cx: &mut TestAppContext, loaded: bool) {
+    cx.executor().allow_parking();
+    DOCUMENTS.with(|documents| documents.borrow_mut().clear());
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |context| {
+                let thread = context.thread_id.clone().unwrap_or_default();
+                Arc::new(Page(document(&thread)))
+            },
+            loaded,
+        });
+    });
+}
 
 /// What the contract answers once pull request `args` is drawn.
 fn drawn(args: &Value) -> Value {
@@ -93,10 +113,12 @@ impl Cdp for Page {
         };
         let (tool, args) = (tool.clone(), args.clone());
         let document = Arc::clone(&self.0);
-        let next = {
+        let draws = args["repository"].is_string();
+        let what = format!("{}#{}", args["repository"], args["number"]);
+        let (next, call) = {
             let mut document = locked(&document);
             document.calls.push((tool.clone(), args.clone()));
-            document.next.pop_front()
+            (document.next.pop_front(), document.calls.len())
         };
         Box::pin(async move {
             match next {
@@ -105,14 +127,24 @@ impl Cdp for Page {
                     return Ok(json!({"exceptionDetails": thrown}));
                 }
                 Some(Reply::Answers(answer)) => return Ok(json!({"result": {"value": answer}})),
-                Some(Reply::Waits(go)) => {
+                Some(Reply::AnswersLate(go)) => {
+                    locked(&document).shows = Some(what);
                     let _ = go.await;
+                    return Ok(json!({"result": {"value": drawn(&args)}}));
+                }
+                Some(Reply::DrawsLate(go)) => {
+                    let _ = go.await;
+                    if locked(&document).calls.len() != call {
+                        let error = "Error: pull_request.superseded: a newer one was opened";
+                        let thrown = json!({"exception": {"description": error}});
+                        return Ok(json!({"exceptionDetails": thrown}));
+                    }
                 }
                 None => {}
             }
             let mut document = locked(&document);
-            if args["repository"].is_string() {
-                document.shows = Some(format!("{}#{}", args["repository"], args["number"]));
+            if draws {
+                document.shows = Some(what);
                 return Ok(json!({"result": {"value": drawn(&args)}}));
             }
             document.shows = Some(
@@ -163,17 +195,7 @@ impl World {
     /// The app on [`THREAD`], which links pull request 7 of two repositories, with Mission Control
     /// and Linked items in its profile. A page is `loaded` at once, or when the test says.
     fn new(cx: &mut TestAppContext, loaded: bool) -> Self {
-        cx.executor().allow_parking();
-        DOCUMENTS.with(|documents| documents.borrow_mut().clear());
-        cx.update(|cx| {
-            cx.set_global(TestPanelPages {
-                make_page: |context| {
-                    let thread = context.thread_id.clone().unwrap_or_default();
-                    Arc::new(Page(document(&thread)))
-                },
-                loaded,
-            });
-        });
+        script_pages(cx, loaded);
         let (window, app) = mount_app(cx);
         let mut shell = two_project_shell();
         for (id, project) in [(OTHER, "proj-other"), (GENERAL, "proj-scratch")] {
@@ -470,11 +492,7 @@ fn mission_control_pr_open_shows_the_exact_pull_request_from_every_source(cx: &m
                 world.load(cx, THREAD);
             }
             wait_until_it_shows(cx, THREAD, &format!("\"{repository}\"#7"));
-            let (tool, mut args) = calls(THREAD).pop().expect("called");
-            if let Source::Agent = source {
-                args["host"] = json!("github.com"); // the contract's default
-            }
-            assert_eq!((tool, args), exact(repository), "{case}");
+            assert_eq!(calls(THREAD).last(), Some(&exact(repository)), "{case}");
             assert_eq!(
                 calls(THREAD).len(),
                 1 + usize::from(warm),
@@ -529,10 +547,23 @@ fn forward(
     session_id: conn_panel_browser::panel_service::BridgeSessionId,
     repository: &str,
 ) -> conn_panel_browser::panel_service::ServiceToShell {
-    let action = json!({
+    forward_number(id, session_id, repository, 7)
+}
+
+fn open_action(repository: &str, number: i64) -> Value {
+    json!({
         "action": "openPullRequest", "host": "github.com", "repository": repository,
-        "number": 7, "url": format!("https://github.com/{repository}/pull/7"),
-    });
+        "number": number, "url": format!("https://github.com/{repository}/pull/{number}"),
+    })
+}
+
+fn forward_number(
+    id: u64,
+    session_id: conn_panel_browser::panel_service::BridgeSessionId,
+    repository: &str,
+    number: i64,
+) -> conn_panel_browser::panel_service::ServiceToShell {
+    let action = open_action(repository, number);
     from_json(json!({
         "type": "forward_request", "forward_id": id, "session_id": session_id,
         "request": {"kind": "host_action", "action": action},
@@ -795,12 +826,13 @@ fn mission_control_pr_open_a_later_request_replaces_an_earlier_one(cx: &mut Test
         .collect();
     assert_eq!(asked, ["acme/lib"]);
 
-    // On a page that is there, the first one's late failure and late success change nothing.
-    for late in ["success", "failure"] {
+    // On a page that is there, the first one's late answer changes nothing, whether it was drawn
+    // before the second or never got to.
+    for late in ["answer", "draw"] {
         let (go, waits) = oneshot::channel();
         let reply = match late {
-            "success" => Reply::Waits(waits),
-            _ => Reply::Throws("Error: pull_request.superseded: newer".to_owned()),
+            "answer" => Reply::AnswersLate(waits),
+            _ => Reply::DrawsLate(waits),
         };
         locked(&document(THREAD)).next.push_back(reply);
         let before = calls(THREAD).len();
@@ -815,13 +847,16 @@ fn mission_control_pr_open_a_later_request_replaces_an_earlier_one(cx: &mut Test
             "{late}: {error}"
         );
         assert_eq!(world.failure(cx), None, "{late}");
+        assert_eq!(shows(THREAD).as_deref(), Some("\"acme/lib\"#7"), "{late}");
+        let asked = calls(THREAD).split_off(before);
+        assert_eq!(asked, [exact("acme/app"), exact("acme/lib")], "{late}");
     }
 
     // Closing the tab gives the request up, and reopening it starts clean.
     let (_go, waits) = oneshot::channel();
     locked(&document(THREAD))
         .next
-        .push_back(Reply::Waits(waits));
+        .push_back(Reply::AnswersLate(waits));
     let before = calls(THREAD).len();
     let reply = world.agent_opens(cx, THREAD, "acme/app");
     wait_for(cx, "call", |_| calls(THREAD).len() == before + 1);
@@ -849,11 +884,13 @@ fn mission_control_pr_open_leaves_other_agent_calls_alone(cx: &mut TestAppContex
     assert!(error.starts_with("pull_request.invalid: "), "{error}");
     assert!(calls(THREAD).is_empty());
 
-    let exact = json!({"tab": "pull-requests", "repository": "acme/app", "number": 7});
     for (tool, args) in [
         ("orbit_navigate", json!({"tab": "pull-requests"})),
+        (
+            "orbit_navigate",
+            json!({"tab": "pull-requests", "query": "mine"}),
+        ),
         ("orbit_inspect", json!({"kind": "task", "id": 42})),
-        ("orbit_navigate", exact),
     ] {
         let reply = world.agent(cx, THREAD, id, tool, args.clone());
         answer(cx, reply).expect("it opened");
@@ -863,6 +900,38 @@ fn mission_control_pr_open_leaves_other_agent_calls_alone(cx: &mut TestAppContex
             "as written"
         );
     }
+    // One pull request gets the contract's fields and no others, whatever else the agent wrote.
+    let inspect = json!({"kind": "pull-request", "repository": "acme/app", "number": 7});
+    let navigate = json!({"tab": "pull-requests", "repository": "acme/app", "number": 7});
+    let with = |args: &Value, more: Value| {
+        let mut args = args.clone();
+        let fields = args.as_object_mut().expect("fields");
+        fields.extend(more.as_object().expect("fields").clone());
+        args
+    };
+    let more = json!({"logs": true, "subroute": "checks", "id": 7, "name": "acme/app"});
+    let filters = json!({"query": "x", "node": "n", "project": "p", "status": "open",
+                         "subroute": "checks", "host": "GitHub.com"});
+    for (tool, args, sent) in [
+        ("orbit_inspect", inspect.clone(), &inspect),
+        ("orbit_inspect", with(&inspect, more), &inspect),
+        ("orbit_navigate", navigate.clone(), &navigate),
+        ("orbit_navigate", with(&navigate, filters), &navigate),
+    ] {
+        let sent = with(sent, json!({"host": "github.com"}));
+        let reply = world.agent(cx, THREAD, id, tool, args);
+        answer(cx, reply).expect("it opened");
+        assert_eq!(calls(THREAD).last(), Some(&(tool.to_owned(), sent)));
+    }
+    // A field that names something else is a contradiction, not an extra.
+    let before = calls(THREAD).len();
+    for other in [json!({"id": 8}), json!({"name": "acme/lib"})] {
+        let reply = world.agent(cx, THREAD, id, "orbit_inspect", with(&inspect, other));
+        let error = answer(cx, reply).expect_err("which one is meant?");
+        assert!(error.starts_with("pull_request.invalid: "), "{error}");
+    }
+    assert_eq!(calls(THREAD).len(), before);
+
     let args = json!({"repository": "acme/app", "number": 7});
     let retired = conn_state::RETIRED_PULL_REQUEST_ADDON_ID;
     let reply = world.agent(cx, THREAD, retired, "open_pull_request", args);
@@ -899,4 +968,203 @@ fn mission_control_pr_open_and_tasks_take_turns(cx: &mut TestAppContext) {
     });
     wait_until_it_shows(cx, THREAD, "task");
     assert_eq!(world.failure(cx), None);
+}
+
+/// An agent opens a pull request in a thread that does not show, and the user goes there before the
+/// page has loaded. The pull request has its one tab there, as if the thread had stayed behind.
+#[gpui_kit::test]
+fn mission_control_pr_open_has_a_tab_in_a_thread_shown_meanwhile(cx: &mut TestAppContext) {
+    let tab = PanelSurface::Kind(mission_control());
+    for back_again in [false, true] {
+        let world = World::new(cx, false);
+        let before = world.tabs(cx, THREAD);
+        let reply = world.agent_opens(cx, OTHER, "acme/app");
+        world.show(cx, OTHER);
+        if back_again {
+            world.show(cx, THREAD);
+        }
+        world.load(cx, OTHER);
+        let opened = answer(cx, reply).expect("it opened");
+        assert_eq!(opened["repository"], "acme/app");
+        let page = world
+            .page(cx, OTHER, MISSION_CONTROL_ADDON_ID)
+            .expect("kept");
+        let route = "/#/pull-requests/app/7";
+        let address = cx.read(|cx| page.read(cx).resting_url());
+        let address = format!("{}{route}", address.trim_end_matches('/'));
+        cx.update(|cx| page.update(cx, |page, cx| page.address_changed_for_test(&address, cx)));
+        cx.run_until_parked();
+
+        let count = |tabs: Vec<PanelSurface>| tabs.into_iter().filter(|t| *t == tab).count();
+        assert_eq!(count(world.tabs(cx, OTHER)), 1, "back again: {back_again}");
+        assert_eq!(
+            world.tabs(cx, THREAD),
+            before,
+            "the other thread is as it was"
+        );
+        world.show(cx, OTHER);
+        assert_eq!(world.tab(cx), mission_control(), "back again: {back_again}");
+        assert_eq!(world.page(cx, OTHER, MISSION_CONTROL_ADDON_ID), Some(page));
+        let shared = cx.read(|cx| world.app.read(cx).shared_tabs_for_test(&owner(OTHER)));
+        let place = shared.expect("shared").tabs[0].destination.clone();
+        assert_eq!(place, conn_state::thread_tabs::Destination::route(route));
+        assert_eq!(shows(OTHER).as_deref(), Some("\"acme/app\"#7"));
+        assert!(calls(THREAD).is_empty());
+    }
+}
+
+/// The page failed to load, so it cannot answer. Retry above it loads it again and opens the same
+/// pull request once, however often the load failed before. A page that is there is not reloaded.
+#[gpui_kit::test]
+fn mission_control_pr_open_retry_recovers_a_page_that_did_not_load(cx: &mut TestAppContext) {
+    use super::panels_load_errors::{deliver, load, net_failure};
+
+    let world = World::new(cx, false);
+    world.click_link(cx, "acme/app", 7);
+    let page = world
+        .page(cx, THREAD, MISSION_CONTROL_ADDON_ID)
+        .expect("mounted");
+    let address = cx.read(|cx| page.read(cx).resting_url());
+    deliver(cx, &page, net_failure(&address, -106));
+    let give_up = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+        }
+        wait_for(cx, "failure", |cx| world.failure(cx).is_some());
+    };
+    give_up(cx);
+    for attempt in 1..=2 {
+        world.click(cx, RETRY);
+        let reloads = cx.read(|cx| page.read(cx).reloads_for_test());
+        assert_eq!(reloads, attempt, "Retry loads the page");
+        if attempt == 1 {
+            // The network is still away.
+            deliver(cx, &page, net_failure(&address, -106));
+            give_up(cx);
+        }
+    }
+    assert!(calls(THREAD).is_empty(), "nothing was there to ask");
+    load(cx, &page, &address);
+    world.pass(cx, Duration::from_millis(250));
+    wait_until_it_shows(cx, THREAD, "\"acme/app\"#7");
+    world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+    assert_eq!(calls(THREAD), [exact("acme/app")], "once");
+    assert_eq!(world.failure(cx), None);
+    assert!(cx.read(|cx| page.read(cx).load_failure().is_none()));
+
+    // The page is fine and holds text now, and Mission Control refuses the next one.
+    let typed = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: true };
+    cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&typed, cx)));
+    let gone = "Error: pull_request.offline: away".to_owned();
+    locked(&document(THREAD))
+        .next
+        .push_back(Reply::Throws(gone));
+    world.click_link(cx, "acme/lib", 7);
+    wait_for(cx, "failure", |cx| world.failure(cx).is_some());
+    world.click(cx, RETRY);
+    wait_until_it_shows(cx, THREAD, "\"acme/lib\"#7");
+    let (reloads, unsent) = cx.read(|cx| {
+        let page = page.read(cx);
+        (page.reloads_for_test(), page.has_unsaved_work())
+    });
+    assert_eq!((reloads, unsent), (2, true), "left alone");
+}
+
+/// The page takes longer than one wait to load, and another pull request is asked for by then. Only
+/// that one reaches the page, also when it fails there.
+#[gpui_kit::test]
+fn mission_control_pr_open_never_sends_a_replaced_request(cx: &mut TestAppContext) {
+    for newer_fails in [false, true] {
+        let world = World::new(cx, false);
+        let first = world.agent_opens(cx, THREAD, "acme/app");
+        world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+        let second = world.agent_opens(cx, THREAD, "acme/lib");
+        world.pass(cx, Duration::from_secs(1));
+        if newer_fails {
+            let gone = "Error: pull_request.not_found: gone".to_owned();
+            locked(&document(THREAD))
+                .next
+                .push_back(Reply::Throws(gone));
+        }
+        world.load(cx, THREAD);
+        let error = answer(cx, first).expect_err("replaced");
+        assert!(error.starts_with("pull_request.superseded: "), "{error}");
+        assert_eq!(answer(cx, second).is_err(), newer_fails);
+        world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+        assert_eq!(
+            calls(THREAD),
+            [exact("acme/lib")],
+            "newer fails: {newer_fails}"
+        );
+        let there = (!newer_fails).then(|| "\"acme/lib\"#7".to_owned());
+        assert_eq!(shows(THREAD), there);
+        let failure = world.failure(cx);
+        assert_eq!(failure.is_some(), newer_fails);
+        assert!(failure.is_none_or(|failure| failure.contains("acme/lib#7")));
+    }
+}
+
+/// A page reports its tools while it still loads. The pull request waits for the page, and is not
+/// given up as late.
+#[gpui_kit::test]
+fn mission_control_pr_open_waits_for_a_page_that_reports_tools_early(cx: &mut TestAppContext) {
+    let world = World::new(cx, false);
+    let reply = world.agent_opens(cx, THREAD, "acme/app");
+    let page = world
+        .page(cx, THREAD, MISSION_CONTROL_ADDON_ID)
+        .expect("mounted");
+    let tools = json!({"type": "webmcp:tools_changed", "tools": [{
+        "name": "orbit_inspect", "description": "",
+        "inputSchema": {"type": "object", "properties": {"kind": {"enum": ["pull-request"]}}},
+    }]});
+    cx.update(|cx| page.update(cx, |page, cx| page.webmcp_message_for_test(&tools, cx)));
+    world.pass(cx, Duration::from_secs(3));
+    assert!(calls(THREAD).is_empty(), "it is not there yet");
+    world.load(cx, THREAD);
+    answer(cx, reply).expect("it opened");
+    assert_eq!(calls(THREAD), [exact("acme/app")]);
+    assert_eq!(world.failure(cx), None);
+}
+
+/// The bridge itself refuses an `openPullRequest` that names no pull request, before anything opens
+/// or any page is asked.
+#[gpui_kit::test]
+fn mission_control_pr_open_with_number_zero_stops_at_the_bridge(cx: &mut TestAppContext) {
+    use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
+
+    let service = AutoService::new();
+    cx.update(|cx| PanelSessions::install(service.clone(), None, cx));
+    let world = World::new(cx, true);
+    let linked = RightPanelTab::Addon(LINKED_ITEMS_ADDON_ID.to_owned());
+    world.update(cx, |app, cx| app.select_right_panel_tab(linked.clone(), cx));
+    let page = world
+        .page(cx, THREAD, LINKED_ITEMS_ADDON_ID)
+        .expect("mounted");
+    let session = cx
+        .read(|cx| page.read(cx).session_id())
+        .expect("its bridge");
+    let tabs = world.tabs(cx, THREAD);
+    let capabilities = ["api.send".to_owned()].into_iter().collect();
+    for (id, number) in [(1, 0), (2, -1)] {
+        let action = open_action("acme/app", number);
+        let decoded: HostPanelAction = from_json(action).expect("decodes");
+        let refused = Err((400, "Invalid pull request target"));
+        assert_eq!(validate_host_action(&capabilities, &decoded), refused);
+        service.inject(&RuntimeEvent::Message(
+            forward_number(id, session, "acme/app", number),
+            service.reply_handle(),
+        ));
+        render_frames(cx, world.window);
+        let reply = forward_reply(&service, id).expect("refused at once");
+        assert_eq!(
+            reply,
+            (400, json!({"error": "Invalid pull request target"}))
+        );
+        assert_eq!(world.tab(cx), linked, "{number}");
+        assert_eq!(world.tabs(cx, THREAD), tabs, "{number}");
+        assert_eq!(world.failure(cx), None);
+        assert!(world.page(cx, THREAD, MISSION_CONTROL_ADDON_ID).is_none());
+        assert!(calls(THREAD).is_empty());
+        assert!(crate::panels::external_opens::take().is_empty());
+    }
 }

@@ -967,6 +967,85 @@ mod tests {
         }
     }
 
+    /// The opposite direction: the older app closes the tab this one reads as Mission Control's. It
+    /// goes here and is not pushed back, also from the state an app restarts with. Mission Control's
+    /// own tab next to it, and tabs opened here since, stay.
+    #[tokio::test]
+    async fn legacy_pr_tab_restore_takes_an_older_apps_close() {
+        let mission_control = |route: &str| Tab {
+            id: TabId::new("addon:orbit").expect("an id"),
+            kind: TabKind::Addon("orbit".to_owned()),
+            title: None,
+            destination: Destination::route(route),
+        };
+        for with_task in [false, true] {
+            let wire = wire();
+            let mut older = thread("t1", &["a"]);
+            if with_task {
+                older.tabs.push(mission_control("/#/tasks/42"));
+            }
+            let mut with_pull = older.clone();
+            with_pull.tabs.push(Tab {
+                id: TabId::new("pull-requests").expect("an id"),
+                kind: TabKind::PullRequests,
+                title: None,
+                destination: Destination::pull_request("github.com", "acme/app", 7),
+            });
+            Mac::new(&wire, vec![with_pull])
+                .await
+                .push()
+                .await
+                .expect("an older app shares");
+            let mut studio = Mac::new(&wire, Vec::new()).await;
+            assert!(!studio.pull().await);
+            assert_eq!(studio.ids("t1"), ["a", "addon:orbit"]);
+            let saved = serde_json::to_string(&studio.sync).expect("json");
+            let mut restarted = Mac::new(&wire, studio.local.clone()).await;
+            restarted.sync = serde_json::from_str(&saved).expect("json");
+            restarted.sync.translate_retired_tabs();
+            restarted.thread("t1").tabs.push(tab("opened-here"));
+
+            older.closed = vec![TabId::new("pull-requests").expect("an id")];
+            {
+                let mut hub = wire.0.lock().expect("hub");
+                let section = ThreadTabsSection::new(vec![older.clone()]);
+                hub.section = Some(serde_json::to_value(section).expect("json"));
+                hub.version += 1;
+            }
+            let stays: &[&str] = if with_task {
+                &["a", "addon:orbit"]
+            } else {
+                &["a"]
+            };
+            for _ in 0..2 {
+                assert!(!studio.pull().await, "nothing to push back");
+                assert_eq!(studio.ids("t1"), stays);
+            }
+            assert!(restarted.pull().await, "only what was opened here");
+            assert_eq!(
+                restarted.ids("t1").last().map(String::as_str),
+                Some("opened-here")
+            );
+            assert_eq!(restarted.ids("t1").len(), stays.len() + 1);
+            restarted.push().await.expect("shares");
+            studio.pull().await;
+            assert_eq!(studio.ids("t1").len(), stays.len() + 1);
+            if with_task {
+                let tasks = Destination::route("/#/tasks/42");
+                assert_eq!(studio.thread("t1").tabs[1].destination, tasks);
+                continue;
+            }
+            // Opened again here, it is a new tab, whatever was closed before.
+            let new = mission_control("/#/tasks/1");
+            studio.thread("t1").tabs.push(new.clone());
+            studio.push().await.expect("shares");
+            for _ in 0..2 {
+                assert!(!studio.pull().await);
+                assert_eq!(studio.thread("t1").tabs.last(), Some(&new));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_section_this_build_cannot_read_is_left_alone() {
         let wire = wire();

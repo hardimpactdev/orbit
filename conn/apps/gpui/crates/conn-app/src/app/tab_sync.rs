@@ -522,19 +522,30 @@ impl ConnMacApp {
     ) -> bool {
         let owner = PanelOwner::new(thread.environment_id.as_str(), thread.thread_id.as_str());
         let shown = self.thread_panels.owner() == Some(&owner);
-        // A comment may wait in a page that an earlier Conn left and that is not mounted yet.
-        let id = crate::panels::addons::MISSION_CONTROL_ADDON_ID;
-        let left = crate::panels::addon_page_key(&owner, self.tab_sync.page_scope(), id);
-        let left = conn_panel_browser::panel_session::PanelSessions::recorded(&left, cx).is_some();
+        // Text may wait in a page that an earlier Conn left and that is not mounted yet.
+        let scope = self.tab_sync.page_scope();
+        let open = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
+        let ids = open.into_iter().flat_map(|tabs| tabs.tabs());
+        let ids: Vec<String> = ids
+            .filter_map(|surface| surface.kind().addon_id().map(str::to_owned))
+            .collect();
+        let left: HashSet<String> = ids
+            .into_iter()
+            .filter(|id| {
+                let key = crate::panels::addon_page_key(&owner, scope, id);
+                conn_panel_browser::panel_session::PanelSessions::holds_text(&key, cx)
+            })
+            .collect();
         let panel = self.right_panel.clone();
         let adopted = {
             let panel = panel.read(cx);
-            let left = left && !panel.has_page(&owner, id);
             self.thread_panels
                 .adopt(mine, thread, &mut self.right_panel_tabs, |surface| {
-                    let mission_control =
-                        matches!(surface, PanelSurface::Kind(tab) if tab.addon_id() == Some(id));
-                    (left && mission_control) || panel.has_unsaved_work(&owner, surface, cx)
+                    let held = surface
+                        .kind()
+                        .addon_id()
+                        .is_some_and(|id| left.contains(id));
+                    held || panel.has_unsaved_work(&owner, surface, cx)
                 })
         };
         let tabs = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
