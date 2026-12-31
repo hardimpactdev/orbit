@@ -19,6 +19,7 @@ annotations_claim
 annotations_complete
 annotations_release
 panel_open
+panel_close
 database_query
 mcp_connect
 mcp_call

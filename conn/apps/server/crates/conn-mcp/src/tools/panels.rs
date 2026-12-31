@@ -1,14 +1,37 @@
-//! Thread-scoped panel display on connected desktops; browser tab automation needs preview.
+//! Panels on connected desktops: the calling thread's own, and those in windows, which belong to
+//! no thread. Browser tab automation needs preview.
 
 use super::{Args, Cx, ToolError, ToolResult, bool_arg, fail, str_arg};
-use conn_contract::{AgentPanelKind, AgentPanelRequest, AgentPanelTarget, from_json};
+use crate::ports::{OpenPanels, PanelGroupReply, PanelsPort};
+use conn_contract::{
+    AgentPanelKind, AgentPanelRequest, AgentPanelTarget, from_json,
+    source::{
+        OpenPanel, PanelGroupAction, PanelGroupAnswer, PanelIdKind, PanelWindow, WindowPanelKind,
+    },
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let mut decoded = args.clone();
-    super::trim_non_blank(&mut decoded, &["url", "tabId", "profileId"])?;
+    super::trim_non_blank(
+        &mut decoded,
+        &[
+            "url",
+            "tabId",
+            "profileId",
+            "panelId",
+            "window",
+            "mac",
+            "addonId",
+        ],
+    )?;
     let args = &decoded;
+    if !args.contains_key("panel") && !args.contains_key("panelId") {
+        return Err(ToolError::InvalidParams(
+            "Missing key\n  at [\"panel\"]".into(),
+        ));
+    }
     let caller = cx.require_thread("This tool")?;
     cx.writing_caller().await?;
     let broker = cx
@@ -17,9 +40,31 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .panels
         .as_deref()
         .ok_or_else(|| fail("capability_denied", "Panel requests are not supported."))?;
-    let panel = str_arg(args, "panel").unwrap_or_default();
-    let browser = panel == "browser";
     let invalid = |message: &str| ToolError::Message(message.to_owned());
+    if let Some(id) = str_arg(args, "panelId") {
+        if args
+            .keys()
+            .any(|key| !matches!(key.as_str(), "panelId" | "focusWindow"))
+        {
+            return Err(invalid(
+                "panelId shows a panel that is open. Pass it alone or with focusWindow.",
+            ));
+        }
+        return show_entry(broker, caller, id, args).await;
+    }
+    let panel = str_arg(args, "panel").unwrap_or_default();
+    if let Some(window) = str_arg(args, "window") {
+        return open_in_window(cx, broker, caller, panel, window, args).await;
+    }
+    if args.contains_key("mac") {
+        return Err(invalid("mac applies with window \"new\" only."));
+    }
+    if panel == "addon" || args.contains_key("addonId") {
+        return Err(invalid(
+            "addon and addonId open an add-on in a window: pass both with window. In this thread, panel_call_tool opens an add-on.",
+        ));
+    }
+    let browser = panel == "browser";
     if !browser
         && ["url", "tabId", "profileId"]
             .iter()
@@ -81,6 +126,272 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     let shown = shown.map_err(|e| ToolError::Message(e.message))?;
     Ok(json!({"panel":panel,"shownOn":shown.device_name.unwrap_or_else(|| "Conn desktop".into())}))
+}
+
+const PANEL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The request around a [`PanelGroupAction`], which says the rest.
+fn group_request(
+    caller: &crate::ThreadCaller,
+    panel: AgentPanelKind,
+    focus_window: bool,
+) -> AgentPanelRequest {
+    AgentPanelRequest {
+        request_id: "pending".into(),
+        thread_id: caller.thread_id.clone(),
+        panel,
+        tab_id: None,
+        sql: None,
+        connection: None,
+        run: None,
+        mcp_server: None,
+        mcp_call: None,
+        addon_id: None,
+        addon_action: None,
+        addon_tool: None,
+        addon_args: None,
+        target: None,
+        focus_window,
+    }
+}
+
+/// The id of one open tab or panel, as a tool that needs one takes it.
+fn entry_id(id: &str) -> Result<String, ToolError> {
+    match PanelIdKind::of(id) {
+        Some(PanelIdKind::Tab | PanelIdKind::Panel) => Ok(id.to_owned()),
+        Some(PanelIdKind::Group) => Err(ToolError::Message(format!(
+            "{id} is a whole window. Pass the id of one of its panels, from panel_list_tools."
+        ))),
+        None => Err(ToolError::Message(format!(
+            "{id} is not the id of an open panel. Those start with tab- or panel-, and panel_list_tools lists them."
+        ))),
+    }
+}
+
+/// `panelId` when it is an open panel's, or `None` when it is an add-on's.
+fn open_entry(id: Option<&str>) -> Result<Option<String>, ToolError> {
+    id.filter(|id| PanelIdKind::of(id).is_some())
+        .map(entry_id)
+        .transpose()
+}
+
+/// A Mac answered an action with the answer to another one.
+fn mismatched(mac: &str) -> ToolError {
+    ToolError::Message(format!(
+        "{mac} answered with something else than was asked. It may run another version of Conn."
+    ))
+}
+
+async fn show_entry(
+    broker: &dyn PanelsPort,
+    caller: &crate::ThreadCaller,
+    id: &str,
+    args: &Args,
+) -> ToolResult {
+    let action = PanelGroupAction::Show { id: entry_id(id)? };
+    let focus = bool_arg(args, "focusWindow").unwrap_or(true);
+    let PanelGroupReply { mac, answer } = broker
+        .ask_owner(
+            group_request(caller, AgentPanelKind::Addon, focus),
+            action,
+            PANEL_TIMEOUT,
+        )
+        .await
+        .map_err(|e| ToolError::Message(e.message))?;
+    match answer {
+        PanelGroupAnswer::Shown => Ok(json!({"panelId": id, "shownOn": mac})),
+        _ => Err(mismatched(&mac)),
+    }
+}
+
+/// `panel_open` with `window`: a new panel in a new window on one Mac, or in the window of a group.
+async fn open_in_window(
+    cx: &Cx<'_>,
+    broker: &dyn PanelsPort,
+    caller: &crate::ThreadCaller,
+    panel: &str,
+    window: &str,
+    args: &Args,
+) -> ToolResult {
+    let invalid = |message: &str| ToolError::Message(message.to_owned());
+    if ["sql", "target", "tabId", "profileId"]
+        .iter()
+        .any(|key| args.contains_key(*key))
+    {
+        return Err(invalid(
+            "sql, target, tabId and profileId do not apply with window.",
+        ));
+    }
+    let url = str_arg(args, "url").map(str::to_owned);
+    if panel != "browser" && url.is_some() {
+        return Err(invalid("url applies to the browser panel only."));
+    }
+    let addon = str_arg(args, "addonId").map(str::to_owned);
+    if panel != "addon" && addon.is_some() {
+        return Err(invalid("addonId applies to the addon panel only."));
+    }
+    let (kind, wanted) = match panel {
+        "browser" => (AgentPanelKind::Browser, WindowPanelKind::Browser { url }),
+        "database" => (AgentPanelKind::Database, WindowPanelKind::Database),
+        "mcp" => (AgentPanelKind::Mcp, WindowPanelKind::Mcp),
+        "devices" => (AgentPanelKind::Devices, WindowPanelKind::Devices),
+        "addon" => {
+            let addon_id = addon
+                .filter(|id| PanelIdKind::of(id).is_none())
+                .ok_or_else(|| {
+                    invalid("addon needs addonId: the id of an add-on from panel_list_tools.")
+                })?;
+            (AgentPanelKind::Addon, WindowPanelKind::Addon { addon_id })
+        }
+        _ => {
+            return Err(ToolError::Message(format!(
+                "{panel} belongs to a thread, so it cannot be in a window of its own. Open it without window."
+            )));
+        }
+    };
+    let mac = str_arg(args, "mac").map(str::to_owned);
+    let new = window == "new";
+    if !new && PanelIdKind::of(window) != Some(PanelIdKind::Group) {
+        return Err(invalid(
+            "window takes \"new\" or the id of a group, which starts with group-. panel_list_tools lists the groups.",
+        ));
+    }
+    if !new && mac.is_some() {
+        return Err(invalid(
+            "mac applies with window \"new\" only. A group is on one Mac already.",
+        ));
+    }
+    if args.contains_key("url") {
+        cx.require_preview()?;
+    }
+    let focus = bool_arg(args, "focusWindow").unwrap_or(true);
+    let request = group_request(caller, kind, focus);
+    let opened = if new {
+        let action = PanelGroupAction::Open {
+            window: PanelWindow::New,
+            panel: wanted,
+        };
+        broker.open_window(request, action, mac, PANEL_TIMEOUT)
+    } else {
+        let action = PanelGroupAction::Open {
+            window: PanelWindow::Group { id: window.into() },
+            panel: wanted,
+        };
+        broker.ask_owner(request, action, PANEL_TIMEOUT)
+    };
+    let PanelGroupReply { mac, answer } =
+        opened.await.map_err(|e| ToolError::Message(e.message))?;
+    match answer {
+        PanelGroupAnswer::Opened { panel_id, group_id } => Ok(json!({
+            "panel": panel,
+            "panelId": panel_id,
+            "groupId": group_id,
+            "shownOn": mac,
+        })),
+        _ => Err(mismatched(&mac)),
+    }
+}
+
+pub(super) async fn close(cx: &Cx<'_>, args: &Args) -> ToolResult {
+    let mut decoded = args.clone();
+    super::trim_non_blank(&mut decoded, &["panelId", "groupId"])?;
+    let args = &decoded;
+    let caller = cx.require_thread("panel_close")?;
+    cx.writing_caller().await?;
+    let broker = cx
+        .config()
+        .features
+        .panels
+        .as_deref()
+        .ok_or_else(|| fail("capability_denied", "Panel requests are not supported."))?;
+    let (key, id) = match (str_arg(args, "panelId"), str_arg(args, "groupId")) {
+        (Some(panel), None) => ("panelId", entry_id(panel)?),
+        (None, Some(group)) if PanelIdKind::of(group) == Some(PanelIdKind::Group) => {
+            ("groupId", group.to_owned())
+        }
+        (None, Some(group)) => {
+            return Err(ToolError::Message(format!(
+                "{group} is not the id of a group. Those start with group-, and panel_list_tools lists them."
+            )));
+        }
+        _ => {
+            return Err(ToolError::Message(
+                "Pass either panelId, for one panel, or groupId, for a whole window.".into(),
+            ));
+        }
+    };
+    let PanelGroupReply { mac, answer } = broker
+        .ask_owner(
+            group_request(caller, AgentPanelKind::Addon, false),
+            PanelGroupAction::Close { id: id.clone() },
+            PANEL_TIMEOUT,
+        )
+        .await
+        .map_err(|e| ToolError::Message(e.message))?;
+    match answer {
+        PanelGroupAnswer::Closed { window_closed } => {
+            Ok(json!({(key): id, "mac": mac, "windowClosed": window_closed}))
+        }
+        _ => Err(mismatched(&mac)),
+    }
+}
+
+/// `open` in the answer of `panel_list_tools`.
+fn open_json(open: OpenPanels) -> Value {
+    fn entry(panel: OpenPanel) -> Value {
+        conn_contract::to_json(&panel)
+    }
+    let (mut tabs, mut groups) = (Vec::new(), Vec::new());
+    for on in open.macs {
+        tabs.extend(on.tabs.into_iter().map(|tab| {
+            let mut tab = entry(tab);
+            tab["mac"] = json!(on.mac);
+            tab
+        }));
+        groups.extend(on.groups.into_iter().map(|group| {
+            json!({
+                "id": group.id,
+                "mac": on.mac,
+                "display": group.display,
+                "panels": group.panels.into_iter().map(entry).collect::<Vec<_>>(),
+            })
+        }));
+    }
+    let unanswered: Vec<_> = open
+        .unanswered
+        .into_iter()
+        .map(|silent| json!({"mac": silent.mac, "reason": silent.reason}))
+        .collect();
+    json!({"tabs": tabs, "groups": groups, "unanswered": unanswered})
+}
+
+/// The tools of one open tab or panel, in the shape of the add-on catalog.
+async fn list_entry_tools(
+    broker: &dyn PanelsPort,
+    caller: &crate::ThreadCaller,
+    id: String,
+) -> ToolResult {
+    let PanelGroupReply { mac, answer } = broker
+        .ask_owner(
+            group_request(caller, AgentPanelKind::Addon, false),
+            PanelGroupAction::ListTools { id: id.clone() },
+            ADDON_LIST_TOOLS_TIMEOUT,
+        )
+        .await
+        .map_err(|e| ToolError::Message(e.message))?;
+    let PanelGroupAnswer::Tools { panel } = answer else {
+        return Err(mismatched(&mac));
+    };
+    Ok(json!({
+        "panels": [{
+            "id": id,
+            "name": panel.title,
+            "kind": panel.kind,
+            "needsProject": panel.needs_project,
+            "tools": panel.tools,
+        }],
+        "shownOn": mac,
+    }))
 }
 
 /// The Mac `panel_open` connects Devices to. The desktop resolves it: it alone knows which Mac
@@ -165,6 +476,9 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "No Conn desktop app is connected to this server, so Conn cannot list panel tools. Ask the user to open Conn on their Mac.".into(),
         ));
     }
+    if let Some(id) = open_entry(str_arg(args, "panelId"))? {
+        return list_entry_tools(broker, caller, id).await;
+    }
     let panel_filter = str_arg(args, "panelId").map(str::to_owned);
     let request = AgentPanelRequest {
         request_id: "pending".into(),
@@ -183,9 +497,19 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         target: None,
         focus_window: false,
     };
-    let shown = broker
-        .show(request, ADDON_LIST_TOOLS_TIMEOUT)
-        .await
+    let open = async {
+        if panel_filter.is_some() {
+            return Ok(None);
+        }
+        let list = group_request(caller, AgentPanelKind::Addon, false);
+        match broker.open_panels(list, ADDON_LIST_TOOLS_TIMEOUT).await {
+            Ok(open) => Ok(Some(open_json(open))),
+            // Only older desktops are connected: the answer stays the add-ons alone.
+            Err(e) if e.reason == "no_desktop" => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let (shown, open) = tokio::try_join!(broker.show(request, ADDON_LIST_TOOLS_TIMEOUT), open)
         .map_err(|e| ToolError::Message(e.message))?;
     let raw = shown.addon_result.ok_or_else(|| {
         ToolError::Message(
@@ -222,11 +546,15 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         };
         panels.retain(|entry| entry.get("id").and_then(Value::as_str) == Some(resolved));
     }
-    Ok(json!({
+    let mut result = json!({
         "panels": panels,
         "panelsVersion": version,
         "shownOn": shown.device_name.unwrap_or_else(|| "Conn desktop".into()),
-    }))
+    });
+    if let Some(open) = open {
+        result["open"] = open;
+    }
+    Ok(result)
 }
 
 pub(super) async fn call_tool(cx: &Cx<'_>, args: &Args) -> ToolResult {
@@ -250,6 +578,32 @@ pub(super) async fn call_tool(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .ok_or_else(|| ToolError::Message("panelId is required.".into()))?;
     let tool_name =
         str_arg(args, "tool").ok_or_else(|| ToolError::Message("tool is required.".into()))?;
+    if let Some(id) = open_entry(Some(panel_id))? {
+        let arguments = args.get("arguments").and_then(Value::as_object);
+        let action = PanelGroupAction::CallTool {
+            id,
+            tool: tool_name.to_owned(),
+            arguments: arguments.cloned().unwrap_or_default(),
+        };
+        let focus = bool_arg(args, "focusWindow").unwrap_or(true);
+        let PanelGroupReply { mac, answer } = broker
+            .ask_owner(
+                group_request(caller, AgentPanelKind::Addon, focus),
+                action,
+                ADDON_CALL_TOOL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| ToolError::Message(e.message))?;
+        let PanelGroupAnswer::Called { result } = answer else {
+            return Err(mismatched(&mac));
+        };
+        return Ok(json!({
+            "panelId": panel_id,
+            "tool": tool_name,
+            "shownOn": mac,
+            "result": result,
+        }));
+    }
     let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let request = AgentPanelRequest {
         request_id: "pending".into(),
@@ -305,6 +659,11 @@ pub(super) async fn set_route(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     let panel_id = str_arg(args, "panelId")
         .ok_or_else(|| ToolError::Message("panelId is required.".into()))?;
+    if PanelIdKind::of(panel_id).is_some() {
+        return Err(ToolError::Message(format!(
+            "{panel_id} is an open panel. panel_set_route takes the id of an add-on, from panels in panel_list_tools."
+        )));
+    }
     let next_url: Option<String> = match args.get("url") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
@@ -375,7 +734,7 @@ const DESKTOP_TAB_WAIT: Duration = Duration::from_secs(10);
 /// `tabId` drive it. Never falls back to the server's own browser.
 async fn browser_tab(
     cx: &Cx<'_>,
-    broker: &dyn crate::ports::PanelsPort,
+    broker: &dyn PanelsPort,
     caller: &crate::ThreadCaller,
     args: &Args,
 ) -> ToolResult {

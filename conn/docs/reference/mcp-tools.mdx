@@ -1,6 +1,6 @@
 ---
 title: "MCP Tools Reference"
-description: "Streamable HTTP /mcp server in conn-mcp: caller scoping, deferred tool exposure, and the 112-tool catalog by subsystem."
+description: "Streamable HTTP /mcp server in conn-mcp: caller scoping, deferred tool exposure, and the 113-tool catalog by subsystem."
 ---
 
 Conn Server runs a native **Model Context Protocol (MCP)** server over **Streamable HTTP at `/mcp`** (`apps/server/crates/conn-mcp`). Both coding agents running inside Conn threads and external orchestrators (such as Orbit automation or linked peer Conn servers) call `/mcp` directly.
@@ -16,13 +16,13 @@ Every `/mcp` request carries a bearer token resolved by `McpService::resolve_thr
 
 ## Deferred exposure (`tool_search`)
 
-To keep prompt context compact across **112 total tools**, `conn-mcp/src/exposure.rs` lists only a curated direct set (`DIRECT`) upfront for sessions that use deferred loading. Agents can discover additional tools on demand via `tool_search`, which scores tool names and descriptions and adds matched tools to that session's loaded set (bounded by `MAX_SESSIONS`).
+To keep prompt context compact across **113 total tools**, `conn-mcp/src/exposure.rs` lists only a curated direct set (`DIRECT`) upfront for sessions that use deferred loading. Agents can discover additional tools on demand via `tool_search`, which scores tool names and descriptions and adds matched tools to that session's loaded set (bounded by `MAX_SESSIONS`).
 
 For ACP providers that drop structured MCP responses, `conn_provider::McpToolResults` retains each thread call's compact tool output.
 
-## Tool catalog (112 tools)
+## Tool catalog (113 tools)
 
-Tools come from five hand-owned JSONL catalogs inside `apps/server/crates/conn-mcp/src/`: `catalog.jsonl` (103), `source-tools.jsonl` (3), `addon-panel-tools.jsonl` (3), `attach-subagent-tools.jsonl` (2), and `preview-run-tools.jsonl` (1).
+Tools come from five hand-owned JSONL catalogs inside `apps/server/crates/conn-mcp/src/`: `catalog.jsonl` (103), `source-tools.jsonl` (3), `addon-panel-tools.jsonl` (4), `attach-subagent-tools.jsonl` (2), and `preview-run-tools.jsonl` (1).
 
 | Category | Tools |
 | --- | --- |
@@ -34,12 +34,33 @@ Tools come from five hand-owned JSONL catalogs inside `apps/server/crates/conn-m
 | **Files & Laravel LSP (`source-tools.jsonl`)** | `files_selection`, `files_reveal`, `files_definition` |
 | **Collaborative browser & HTML** | `preview_open`, `preview_status`, `preview_navigate`, `preview_resize`, `preview_set_appearance`, `preview_evaluate`, `preview_dialog`, `preview_cdp_endpoint`, `conn_preview_close`, `conn_preview_list`, `preview_snapshot`, `preview_act`, `preview_wait_for`, `preview_run`, `preview_recording_start`, `preview_recording_stop`, `html_preview`, `html_render` |
 | **Credentials & secrets** | `request_secret`, `save_test_login`, `request_credentials`, `fill_credential` |
-| **Desktop & web panels** | `panel_open`, `database_query`, `mcp_connect`, `mcp_call`, `panel_list_tools`, `panel_call_tool`, `panel_set_route` |
+| **Desktop & web panels** | `panel_open`, `panel_close`, `database_query`, `mcp_connect`, `mcp_call`, `panel_list_tools`, `panel_call_tool`, `panel_set_route` |
 | **Devices (iOS / Android)** | `device_list`, `device_open`, `device_screenshot`, `device_close` |
 | **Annotations** | `annotations_list`, `annotations_claim`, `annotations_complete`, `annotations_release` |
 | **Pull requests & CI** | `link_pull_request`, `link_pull_requests`, `unlink_pull_request`, `unlink_pull_requests`, `list_thread_pull_requests`, `watch_pull_request`, `unwatch_pull_request`, `read_pull_request_guide`, `write_pull_request_guides`, `pull_request_read`, `pull_request_list`, `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `pull_request_merge`, `ci_logs`, `ci_rerun` |
 | **Issue tracker** | `list_issues`, `read_issue`, `create_issue`, `comment_on_issue`, `set_issue_state`, `link_issue`, `unlink_issue`, `list_thread_issues` |
 | **Scheduled tasks** | `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, `run_scheduled_task_now` |
+
+### Open tabs and panels in windows
+
+`panel_list_tools` also answers `open`: what is open on every connected Mac that supports it.
+
+- **`tabs`:** the calling thread's tabs, each with `id`, `mac`, `kind`, `title` and `active`.
+- **`groups`:** the windows with panels of their own, each with `id`, `mac`, `display` and `panels`. A group belongs to no thread: every thread may see, use and close it.
+- **`unanswered`:** the Macs that are missing from the list, each with a `reason`. The list waits for every Mac, but at most 2 seconds after the first one answers.
+
+An `id` names one tab, panel or group on one Mac. Take it from `open`, and do not build one.
+
+| Call | Does |
+| --- | --- |
+| `panel_open(panel, window: "new", mac?)` | Opens `browser` (with an optional `url`), `database`, `mcp`, `devices` or `addon` (with `addonId`) in a new window and answers `panelId` and `groupId`. `mac` is needed when several Macs are connected. |
+| `panel_open(panel, window: "group-…")` | Adds the panel to that window. |
+| `panel_open(panelId)` | Shows that tab or panel. |
+| `panel_list_tools(panelId)`, `panel_call_tool(panelId, tool)` | Lists or runs the tools of exactly that tab or panel. |
+| `panel_close(panelId)` | Closes that tab or panel. Closing the last panel of a group closes its window. |
+| `panel_close(groupId)` | Closes the window with all its panels. |
+
+`diff`, `files` and `terminal` belong to a thread and cannot be in a window. The `preview_*` tools and `database_query` work on the thread's own tabs only, and `panel_set_route` takes add-on ids only. Ids that start with `tab-`, `group-` or `panel-` are never an add-on's. Without a Conn for Mac that supports this, `open` is left out and the other calls say that it must be opened or updated.
 
 ## Adding a new `/mcp` tool
 

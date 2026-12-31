@@ -241,6 +241,7 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `device_screenshot` | served | readsAsCaller | `conn-devices` | D |
 | `device_close` | served | actsAsCaller | `conn-devices` | |
 | `panel_open` | served | actsAsCaller | Desktop panel broker, plus `preview` for `url` or `tabId` | |
+| `panel_close` | served (new) | actsAsCaller | Desktop panel broker, desktops that answer group actions only | |
 | `database_query` | served | actsAsCaller | desktop client: panels (the database panel) | |
 | `mcp_connect` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
 | `mcp_call` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
@@ -441,6 +442,18 @@ tab current for the agent.
 resolves it, because only the desktop knows which Mac hosts this server and which Macs Devices
 lists. A desktop that refuses, or stays silent for 15 seconds, is `failed`. A missing desktop fails
 the call.
+
+A window of its own holds a group of panels, which belongs to no thread. The desktop makes one id for
+each of the calling thread's tabs (`tab-…`), each group (`group-…`) and each panel in one
+(`panel-…`), unique across Macs. `panel_list_tools` lists them in `open`. It waits for every Mac, but
+at most 2 seconds after the first answer, and names in `unanswered` the ones that are missing.
+`panel_open` with `panelId`, `panel_list_tools`, `panel_call_tool` and `panel_close` take the ids. The
+server knows them by those prefixes, so any other `panelId` is an add-on's and goes to every
+desktop as before. A request with an id also goes to every Mac, but only the one that has it acts, and
+its answer or refusal is the result. `panel_open` with `window: "new"` goes to exactly one Mac, by its
+name in `mac` when several are connected. All of this reaches only desktops whose subscription
+says `hostsPanelGroups`: an older one would open a tab in the thread. `url` with `window` needs
+`preview` too.
 
 `mcp_call` and `mcp_connect` go through the same panel broker, with upstream's 90-second action
 timeout.
