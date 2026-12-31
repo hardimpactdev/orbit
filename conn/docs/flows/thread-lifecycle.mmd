@@ -32,11 +32,16 @@ sequenceDiagram
   %%> - A person's message is accepted and the thread stays settled
   %%> - Every other message is refused in the same write: scheduled tasks, notifications, delegated results, usage-limit and restart continuations, and any agent or system send, `conn_thread_send` included
   %%> - The refusal starts no run and is not retried or replayed after an unsettle. A scheduled run records it as its error; provider continuations and delegated wakes are dropped
-  %%> Threads in a voice call (`orchestration.startVoiceCall`, off in production until ORB-1004):
+  %%> Threads in a voice call (`orchestration.startVoiceCall`):
   %%> - A call starts only on an idle Codex thread: a running turn, an active goal or another call answers `busy`
+  %%> - Codex starts spoken requests itself, with what the thread holds. So Conn sets the thread's current folder, model, approvals, reviewer, sandbox and interaction mode before each offer, on a reload too, and asks Codex what is in force. A thread that does not hold these approvals, reviewer and sandbox gets no call
+  %%> - Until Codex closed the call, however long that takes, a change of the runtime or interaction mode is refused, as Codex may still start work under it
   %%> - While it runs, a person's message, a queued message sent now, `queue.resume`, an answer to an asynchronous question and a rollback are refused before the write, with `cause._tag` `OrchestrationThreadInVoiceCallError` and `retryable: true`. The refusal is not recorded: the same command goes through after the call
   %%> - Other sends (agents, schedules, wakes) queue. Messages queued before the call keep their place and their hold
-  %%> - The end of the call starts the next queued run that is not held
+  %%> - A spoken request can make Codex start a turn on its own. That turn gets one ordinary run at once, during the call and past every hold, on settled threads too. Conn sends Codex no text and no `turn/start` for it. If no run can take the turn, Codex is told to stop it. When Codex puts a typed text into the turn of a request it took just then, the text's run is that turn's one run, and a run that was queued for the turn is dropped before it starts
+  %%> - An accepted spoken request outlives the hang-up. Until its run shows its turn, `queued-run.start` and `queue.resume` are refused with the same retryable cause, no hold changes, and the same command sends the chosen message later. Its queued run cannot be cancelled or held
+  %%> - The failure of a spoken request keeps its class, reason and known code. Codex's own text is replaced, also that of a failed tool call or subagent told in it, whoever started the subagent
+  %%> - The end of the call starts the next queued run that is not held. On a settled thread the sessions close once no run is left and no accepted spoken request waits for one
   Server->>Engine: Commit run<br/>runs · messages
   %%> What it does:
   %%> - Writes the new run row and user message item inside one SQLite transaction

@@ -95,9 +95,6 @@ pub struct Deps {
     /// Graceful shutdown coordinator that signals active WebSockets to send Close `1012`
     /// (`"service restart"`) and lets `serve.rs` wait briefly for close frames to flush.
     pub shutdown: Option<crate::session::Shutdown>,
-    /// Admits voice calls from clients (`voice_calls`). The one switch, off in production until
-    /// ORB-1004 tracks the turns a spoken request starts; tests turn it on.
-    pub voice_calls: bool,
 }
 
 impl std::fmt::Debug for Deps {

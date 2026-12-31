@@ -19,8 +19,7 @@ use crate::{ClientError, Connection, SessionStream};
 
 const TAG_START: &str = "orchestration.startVoiceCall";
 const TAG_STOP: &str = "orchestration.stopVoiceCall";
-/// `conn-server`'s defect for a method it does not serve, as an older one, or one with voice
-/// calls off, answers.
+/// `conn-server`'s defect for a method it does not serve, as an older one answers.
 const NOT_SUPPORTED: &str = "ConnServerNotSupported";
 
 /// Why a call did not start, or its stop failed. No variant holds SDP or a server's raw answer.

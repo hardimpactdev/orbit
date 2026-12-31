@@ -452,6 +452,10 @@ impl Inner {
         // commits later sees the start accepted and interrupts the provider turn instead.
         let accepted = result.is_ok();
         let (tid, rid) = (thread_id.clone(), run_id.clone());
+        // Before anything else can start on the thread.
+        if matches!(&result, Err(e) if !matches!(e, StartError::ShuttingDown)) {
+            self.refuse_voice_run(&thread_id, &run_id).await;
+        }
         let abandoned = self
             .write(move |tx| {
                 let abandoned = tx.start_abandoned(&rid, true);
@@ -518,6 +522,8 @@ impl Inner {
                 run_id: run_id.into(),
             })
             .await;
+        // Its start may never have begun. A turn the run took already is interrupted instead.
+        self.refuse_voice_run(thread_id, run_id).await;
     }
 
     /// The start of a run Stop ended returned. A turn the provider accepted anyway gets
@@ -1413,6 +1419,25 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
+        let voice = crate::commands::is_voice_request(&context.message);
+        if voice {
+            // The turn works in the call's session already, on the native thread loaded there.
+            // Another session, another load or text would end it or miss it. What waits for the
+            // thread's next text stays for that.
+            let here = self
+                .live_thread(thread_id)
+                .is_some_and(|live| context.run["providerInstanceId"] == live.instance.as_str());
+            if !here {
+                return Err(StartError::Failed(
+                    "The session of the spoken request ended before its run started.".into(),
+                ));
+            }
+            context.recover_history = false;
+            context.leaves_side_conversation = false;
+            context.fork = None;
+            context.side_note = None;
+            context.ready.clear();
+        }
         self.session_loaded(thread_id).await;
         // Upstream starts a turn under the checkout's lease, which worktree cleanup removes it under:
         // a start waits out a removal, and cleanup's last read sees a started run.
@@ -1559,7 +1584,7 @@ impl Inner {
         // A fresh run releases the session too: each holds one native conversation
         // (`sessionsReleasedByFreshContext`). One still running background work stays open
         // beside the new session, as closing it would end that work.
-        if let Some(live) = self.live_thread(thread_id) {
+        if let Some(live) = self.live_thread(thread_id).filter(|_| !voice) {
             let changed_policy = live
                 .grok_launch_mode
                 .as_ref()
@@ -1660,7 +1685,7 @@ impl Inner {
                         })
                         .await;
                 }
-                if lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
+                if voice || lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
                     stored
                 } else {
                     let resume_input = ResumeThreadInput {
@@ -2786,7 +2811,8 @@ impl Inner {
         // Held turn items whose position is taken (upstream's `reservedHeldTurnItemIds`), with ordinal.
         let mut reserved: Vec<(String, String, Option<i64>)> = Vec::new();
         // Events read ahead of the one being stored, to find continuation requests among them.
-        let mut ahead: std::collections::VecDeque<ProviderEvent> =
+        // `None`: dealt with ahead of its turn. It still counts as taken in its place.
+        let mut ahead: std::collections::VecDeque<Option<ProviderEvent>> =
             std::collections::VecDeque::new();
         // Events taken so far, and who waits for the count to reach a mark.
         let mut taken: u64 = 0;
@@ -2806,10 +2832,10 @@ impl Inner {
             let drain = ahead.is_empty() || marks.iter().any(|(mark, _)| *mark <= taken);
             let output_next = matches!(
                 ahead.front(),
-                Some(
+                Some(Some(
                     ProviderEvent::CommandOutputDelta { .. }
                         | ProviderEvent::BackgroundTaskProgress
-                )
+                ))
             );
             // An output batch needs the membership and roster published just before it.
             if !pending_drafts.is_empty() && (drain || output_next) {
@@ -2835,7 +2861,11 @@ impl Inner {
                 let _ = waiter.send(());
             }
             let next = match (ahead.pop_front(), wake, closing) {
-                (Some(event), _, _) => Next::Event(Some(event)),
+                (Some(Some(event)), _, _) => Next::Event(Some(event)),
+                (Some(None), _, _) => {
+                    taken += 1;
+                    continue;
+                }
                 (None, _, Some(closed)) => match events.try_recv() {
                     Ok(event) => Next::Event(Some(redactor.event(event))),
                     Err(_) if closed == conn_provider::Closed::RuntimeShared => Next::Drained,
@@ -2906,36 +2936,6 @@ impl Inner {
             }
             let event = self.capture_app_event(&live, event).await;
             taken += 1;
-            // Upstream's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
-            // from their event stream, and `ProviderContinuationService` dispatches it at once:
-            // ahead of the events the adapter sent before it that are not stored yet. Those
-            // are the ones already in the channel.
-            while ahead.len() < LOOKAHEAD
-                && let Ok(next) = events.try_recv()
-            {
-                ahead.push_back(redactor.event(next));
-            }
-            if !self.shutting_down() {
-                let mut kept = std::collections::VecDeque::with_capacity(ahead.len());
-                for next in ahead.drain(..) {
-                    match next {
-                        ProviderEvent::ContinuationRequested(request) => {
-                            if !pending_drafts.is_empty() {
-                                self.commit(std::mem::take(&mut pending_drafts)).await;
-                            }
-                            self.request_continuation(
-                                &thread_id,
-                                request.detail,
-                                request.notification,
-                                request.delivery,
-                            )
-                            .await;
-                        }
-                        other => kept.push_back(other),
-                    }
-                }
-                ahead = kept;
-            }
             // Belongs to no run, so it is stored during a shutdown too: the next start could not
             // recover it.
             let event = match event {
@@ -2948,6 +2948,54 @@ impl Inner {
                 }
                 event => event,
             };
+            // Upstream's adapters offer a continuation to `ProviderContinuationRequests`, a queue apart
+            // from their event stream, and `ProviderContinuationService` dispatches it at once:
+            // ahead of the events the adapter sent before it that are not stored yet. Those
+            // are the ones already in the channel.
+            while ahead.len() < LOOKAHEAD
+                && let Ok(next) = events.try_recv()
+            {
+                ahead.push_back(Some(redactor.event(next)));
+            }
+            if !self.shutting_down() {
+                let mut ends = matches!(event, ProviderEvent::TurnTerminal(_));
+                for at in 0..ahead.len() {
+                    let request = match ahead.get_mut(at) {
+                        Some(Some(ProviderEvent::TurnTerminal(_))) => {
+                            ends = true;
+                            continue;
+                        }
+                        // A voice turn's run keeps its place behind what was said, unless a turn
+                        // ends before it: then a queued message would start between the two.
+                        Some(Some(ProviderEvent::ContinuationRequested(request)))
+                            if request.voice_turn.is_some() && !ends =>
+                        {
+                            continue;
+                        }
+                        Some(slot @ Some(ProviderEvent::ContinuationRequested(_))) => slot.take(),
+                        _ => continue,
+                    };
+                    let Some(ProviderEvent::ContinuationRequested(request)) = request else {
+                        continue;
+                    };
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
+                    let said = ahead.iter_mut().take(at).filter_map(|slot| match slot {
+                        Some(ProviderEvent::Speech { .. }) if request.voice_turn.is_some() => {
+                            slot.take()
+                        }
+                        _ => None,
+                    });
+                    for speech in said.collect::<Vec<_>>() {
+                        if let ProviderEvent::Speech { message, turn_item } = speech {
+                            self.store_speech(&thread_id, &live.instance, &message, &turn_item)
+                                .await;
+                        }
+                    }
+                    self.request_continuation(&thread_id, &live, request).await;
+                }
+            }
             // Once shutdown began, nothing else a closing session reports is stored: upstream
             // writes nothing after its runtime is interrupted, and the next start recovers the
             // live run (`restart.rs`). Stored, the close's turn end would end the run here.
@@ -3312,12 +3360,17 @@ impl Inner {
                     }
                     self.steer_declined(&thread_id, run_id, message_id).await;
                 }
-                Translated::Continuation(detail, notification, delivery) => {
+                Translated::Continuation(request) => {
                     if !pending_drafts.is_empty() {
                         self.commit(std::mem::take(&mut pending_drafts)).await;
                     }
-                    self.request_continuation(&thread_id, detail, notification, delivery)
-                        .await;
+                    self.request_continuation(&thread_id, &live, *request).await;
+                }
+                Translated::VoiceTurnTaken(turn) => {
+                    if !pending_drafts.is_empty() {
+                        self.commit(std::mem::take(&mut pending_drafts)).await;
+                    }
+                    self.drop_voice_run(&thread_id, turn).await;
                 }
                 Translated::Terminal {
                     status,
@@ -3622,10 +3675,18 @@ impl Inner {
     async fn request_continuation(
         self: &Arc<Self>,
         thread_id: &str,
-        detail: Option<String>,
-        notification: Option<Value>,
-        delivery: Option<String>,
+        live: &LiveThread,
+        request: conn_provider::ContinuationRequest,
     ) {
+        if let Some(turn) = request.voice_turn {
+            return self.request_voice_turn(thread_id, live, turn).await;
+        }
+        let conn_provider::ContinuationRequest {
+            detail,
+            notification,
+            delivery,
+            ..
+        } = request;
         let id = thread_id.to_owned();
         match self.read(move |store| store.thread(&id)).await {
             Ok(Some(thread)) if crate::is_settled(&thread) => return,
@@ -5043,7 +5104,8 @@ enum Translated {
         message_id: String,
     },
     /// The provider has output with no turn running and asks for one.
-    Continuation(Option<String>, Option<Value>, Option<String>),
+    Continuation(Box<conn_provider::ContinuationRequest>),
+    VoiceTurnTaken(String),
     /// `subagent.updated`, then the child thread follows the subagent's model.
     Subagent(Draft, Value),
 }
@@ -5347,8 +5409,9 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             message_id: message_id.as_str().to_owned(),
         },
         ProviderEvent::ContinuationRequested(request) => {
-            Translated::Continuation(request.detail, request.notification, request.delivery)
+            Translated::Continuation(Box::new(request))
         }
+        ProviderEvent::VoiceTurnTaken { voice_turn, .. } => Translated::VoiceTurnTaken(voice_turn),
         // Handled before translation.
         ProviderEvent::BackgroundWorkUpdated { .. } => Translated::Ignore,
     }

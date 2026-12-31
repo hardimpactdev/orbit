@@ -5,9 +5,8 @@ media: microphone, speaker and peer connection. Conn Server passes the SDP offer
 own Codex session and the answer back, and holds the call until it ends. No key, audio or ICE
 credential stays on the server or the phone.
 
-**Voice calls are off in production.** `Deps::voice_calls` (`crates/conn-server/src/methods/mod.rs`)
-is the one switch and defaults to off, so both methods answer "not supported". ORB-1004 turns it
-on, once Conn tracks the turns a spoken request starts.
+Every server that runs the engine takes calls. What a caller asks for can start work on the thread:
+see [Spoken requests](#spoken-requests).
 
 ## Start
 
@@ -85,7 +84,46 @@ Codex keeps the same words in its own conversation (`sessionInputSaved`, reason 
 next text turn knows them. Conn sends nothing for that, the hang-up starts no turn, and Codex's
 wrapped copy is not shown or stored. A switch to another provider hands the messages over with the run they followed.
 
-Only direct speech is covered. A spoken request that starts a turn is ORB-1004.
+## Spoken requests
+
+When the person asks for something that needs the thread's agent, Codex starts a turn for it on its
+own, with its tools and the thread's policies. A request made while that turn runs joins it.
+
+- **The thread's own limits.** Before each call Conn sets the thread's current folder, model, approvals,
+  reviewer, sandbox and interaction mode in Codex, as a typed message would, and asks which approvals,
+  reviewer and sandbox are in force. If they are others, the call is refused and nothing was offered.
+  They stay as they are until Codex closed the call, also when that takes longer than the hang-up:
+  another runtime or interaction mode answers with the retryable cause under
+  [Messages during a call](#messages-during-a-call).
+- **One run.** The turn gets one ordinary run, at once and while the call goes on. The run opens with a
+  notice ("Spoken request"), not with a user message: the words are in the thread as speech. Its tool
+  calls, approvals, answer, Stop and usage work as in every run. Conn sends Codex nothing for it: no
+  text, no transcript and no `turn/start`.
+- **Once.** Codex repeats the words in the turn's own input and in `turnInputAccepted`, whose
+  `sourceEventIds` name the segments they came from. Only the segments become history, and a repeated
+  event starts no second run. A request that Codex announced and never took ends with its call. When a
+  call is slow to close and typed text starts beside a last request, Codex may put the text into that
+  request's turn. The turn then belongs to the text's run alone: a run that was queued for it ends
+  `cancelled` before it starts, without a notice. A compaction waits for the request instead.
+- **Order.** Codex completes some segments only when the speaker is done or the call ends, so the words
+  can come after the answer they led to.
+- **The hang-up** leaves an accepted request running. Its run goes before every queued message, and
+  no hold stops it. A new call and new text wait for its end as for any run's. A settled thread keeps
+  its session until the last accepted request is through.
+- **Until its run shows its turn**, `queued-run.start` and `queue.resume` answer with the retryable
+  cause under [Messages during a call](#messages-during-a-call), also after the hang-up. Nothing
+  changes in the queue, so the same command sends that very message later. The queued run of a spoken
+  request cannot be cancelled: stop it once it runs.
+- **Failures** keep their `class`, `reason` and known `code`. The message is one of Conn's own, as
+  Codex's text and stderr may quote SDP or a private URL. A Codex process that had a call keeps its
+  stderr out of every thread's failures. A tool call or a subagent that fails in a spoken request says
+  only that it failed: its answer to the person says why. So does a subagent of earlier typed work whose
+  failure the spoken request hears of, and typed work that a spoken request joined. What succeeds is
+  shown in full, and so is what a shell command printed.
+- **No run possible**, such as when the project has turned Codex off meanwhile: Codex is told to stop the turn.
+
+Files the turn changes in its first moments can be part of the run's baseline checkpoint, as the
+turn works before its run starts.
 
 ## Stop
 
@@ -115,7 +153,7 @@ A start that fails ends the stream with this error in place of an item:
 | --- | --- | --- |
 | `unsupported` | no | The thread is not on Codex, has no conversation yet, or the installed Codex has no voice calls. |
 | `thread-not-found` | no | The thread does not exist or is archived. |
-| `busy` | yes | A turn, an active goal or another call runs on the thread. It is left alone. |
+| `busy` | yes | A turn (a spoken request's too), an active goal or another call runs on the thread. It is left alone. |
 | `not-owner` | no | Only for a stop: another connection owns the call. |
 | `timed-out` | yes | Codex sent no answer within 30 seconds, or has not confirmed the end of the thread's last call. |
 | `failed` | yes | Codex or its session refused the call. |
@@ -125,13 +163,13 @@ A start that fails ends the stream with this error in place of an item:
 Two more answers are possible:
 
 - `EnvironmentAuthorizationError`: the session lacks the scope.
-- A defect named `ConnServerNotSupported`: an older server, or one with voice calls off. Hide or
+- A defect named `ConnServerNotSupported`: an older server. Hide or
   disable the call button. A payload over a limit is a defect too.
 
 ## Messages during a call
 
 While the call runs, `orchestration.dispatchCommand` refuses what a person sends on that thread: a
-new message, a queued message sent now, `queue.resume`, an answer to an asynchronous question
+new message, a queued message sent now, `queue.resume`, another runtime or interaction mode, an answer to an asynchronous question
 (`runtime-request.respond` on a request whose `responseCapability.type` is `message`) and a
 rollback. The error is the usual
 `OrchestrationV2DispatchCommandError` with this `cause`:

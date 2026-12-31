@@ -141,7 +141,11 @@ fn initial_items(history: &[CallMessage]) -> Vec<Value> {
 /// The calls on one app-server, by native thread. A thread with no call that owes nothing has
 /// no entry.
 #[derive(Default)]
-pub(crate) struct Lines(HashMap<String, Line>);
+pub(crate) struct Lines {
+    lines: HashMap<String, Line>,
+    /// An offer went to the process, so what it writes from then on may quote a call.
+    offered: bool,
+}
 
 #[derive(Default)]
 struct Line {
@@ -203,12 +207,14 @@ enum Stop {
 
 impl Lines {
     pub(crate) fn busy(&self, native: &str) -> bool {
-        self.0.get(native).is_some_and(|line| line.call.is_some())
+        self.lines
+            .get(native)
+            .is_some_and(|line| line.call.is_some())
     }
 
     /// Takes the thread for `call`. `false` when another call holds it.
     fn hold(&mut self, native: &str, call: Call) -> bool {
-        let line = self.0.entry(native.to_owned()).or_default();
+        let line = self.lines.entry(native.to_owned()).or_default();
         if line.call.is_some() {
             return false;
         }
@@ -217,18 +223,18 @@ impl Lines {
     }
 
     fn line(&mut self, id: u64) -> Option<(&String, &mut Line)> {
-        self.0
+        self.lines
             .iter_mut()
             .find(|(_, line)| line.call.as_ref().is_some_and(|call| call.id == id))
     }
 
     fn holds(&self, id: u64) -> bool {
-        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        let mut calls = self.lines.values().filter_map(|line| line.call.as_ref());
         calls.any(|call| call.id == id)
     }
 
     fn of_session(&self, session: &str) -> Option<u64> {
-        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        let mut calls = self.lines.values().filter_map(|line| line.call.as_ref());
         calls.find(|call| call.session == session).map(|c| c.id)
     }
 
@@ -242,25 +248,27 @@ impl Lines {
     }
 
     fn tidy(&mut self) {
-        self.0
+        self.lines
             .retain(|_, line| line.call.is_some() || line.owes.is_some() || line.writing);
     }
 
     /// Whether the thread owes the `closed` of an earlier call.
     fn owes(&self, native: &str) -> bool {
-        self.0
+        self.lines
             .get(native)
             .is_some_and(|line| line.owes.is_some() || line.writing)
     }
 
     /// Until when to wait for the `closed` of an earlier call; `None` when nothing is owed.
     fn owed_until(&self, native: &str) -> Option<Instant> {
-        self.0.get(native)?.owes.map(|owed| owed.by)
+        self.lines.get(native)?.owes.map(|owed| owed.by)
     }
 
     /// Whether the thread owes the `closed` of the call `id`.
     fn owes_call(&self, native: &str, id: u64) -> bool {
-        self.0.get(native).is_some_and(|line| line.owes_call(id))
+        self.lines
+            .get(native)
+            .is_some_and(|line| line.owes_call(id))
     }
 
     /// The call `id` sends its offer to the process `generation` now. `false`: it was given up.
@@ -272,11 +280,12 @@ impl Lines {
         if let Some(call) = &mut line.call {
             call.offered = Some(generation);
         }
+        self.offered = true;
         true
     }
 
     fn written(&mut self, native: &str) {
-        if let Some(line) = self.0.get_mut(native) {
+        if let Some(line) = self.lines.get_mut(native) {
             line.writing = false;
         }
         self.tidy();
@@ -284,7 +293,7 @@ impl Lines {
 
     /// The offer of the call `id` did not go out, so Codex hears no stop of it either.
     fn withdraw(&mut self, native: &str, id: u64) {
-        let Some(line) = self.0.get_mut(native) else {
+        let Some(line) = self.lines.get_mut(native) else {
             return;
         };
         line.writing = false;
@@ -324,7 +333,7 @@ impl Lines {
 
     /// The stop of call `id` got its `closed`, or Codex holds nothing that it could end.
     fn settle(&mut self, native: &str, id: u64) {
-        let Some(line) = self.0.get_mut(native) else {
+        let Some(line) = self.lines.get_mut(native) else {
             return;
         };
         if line.owes_call(id) {
@@ -337,7 +346,7 @@ impl Lines {
     /// stop ends it. Nothing of what the others carry is read, kept or logged.
     fn on_notification(&mut self, method: &str, params: &Value) -> Option<u64> {
         let native = params["threadId"].as_str()?;
-        let line = self.0.get_mut(native)?;
+        let line = self.lines.get_mut(native)?;
         if let Some(owed) = line.owes {
             if method == CLOSED && params["reason"] == "requested" {
                 self.settle(native, owed.call);
@@ -369,21 +378,23 @@ impl Lines {
 
     /// Codex unloaded the thread, after every frame it had for it.
     pub(crate) fn thread_closed(&mut self, native: &str) {
-        if let Some(line) = self.0.get_mut(native) {
+        if let Some(line) = self.lines.get_mut(native) {
             line.owes = None;
             line.lose();
         }
         self.tidy();
     }
 
-    /// The process is gone with its calls. One that has not sent its offer goes on.
-    pub(crate) fn process_ended(&mut self) {
-        for line in self.0.values_mut() {
+    /// The process is gone with its calls. One that has not sent its offer goes on. Returns
+    /// whether the process ever had an offer: then nothing it wrote may be shown.
+    pub(crate) fn process_ended(&mut self) -> bool {
+        for line in self.lines.values_mut() {
             line.owes = None;
             line.writing = false;
             line.lose();
         }
         self.tidy();
+        std::mem::take(&mut self.offered)
     }
 }
 
@@ -457,6 +468,8 @@ pub(super) async fn start(
             let row = conn_contract::to_json(&input.provider_thread);
             state.mapper.remember_root_thread(&native, row, false);
         }
+        // Codex may start turns there from now on, until text comes after the call.
+        state.mapper.begin_call(&native);
     }
     let (answer_tx, mut answer) = oneshot::channel();
     let (ended_tx, ended) = oneshot::channel();
@@ -545,7 +558,11 @@ async fn ready(
             .await
             .map_err(|_| CallFailure::TimedOut)?;
         if server.generation() == Some(generation) && server.is_loaded(native) {
-            return Ok(generation);
+            apply_settings(inner, native, generation, input).await?;
+            // The settings are the loaded thread's, so they are gone if it was unloaded since.
+            if server.generation() == Some(generation) && server.is_loaded(native) {
+                return Ok(generation);
+            }
         }
         // Codex unloaded the thread meanwhile, or its process ended: the thread loads again.
         if let Some((held, loaded_on)) = &mut inner.lock().thread
@@ -557,11 +574,67 @@ async fn ready(
     Err(CallFailure::Failed)
 }
 
+/// Gives the loaded thread what a `turn/start` of Conn's would: its folder, approvals, reviewer,
+/// sandbox, model and interaction mode. Codex starts the turns of a call itself, with what the thread
+/// holds. Codex answers `{}` also when it did not take a setting, so the loaded thread is asked what
+/// is in force. One that does not hold these permissions gets no call.
+async fn apply_settings(
+    inner: &Arc<Inner>,
+    native: &str,
+    generation: u64,
+    input: &StartCallInput,
+) -> Result<(), CallFailure> {
+    let settings = launch::thread_settings(
+        native,
+        &input.runtime_policy,
+        &input.model_selection,
+        &inner.listing(),
+    );
+    let wanted = settings.clone();
+    let applied = async {
+        let ask = async |method: &str, params: Value| {
+            let reply = inner.server.send_on(generation, method, params).await?;
+            reply.wait().await
+        };
+        ask("thread/settings/update", settings).await?;
+        ask(
+            "thread/resume",
+            json!({"threadId": native, "excludeTurns": true}),
+        )
+        .await
+    };
+    match tokio::time::timeout(inner.call_setup_timeout, applied).await {
+        Ok(Ok(held)) if holds_permissions(&held, &wanted) => Ok(()),
+        Ok(Ok(_)) => Err(CallFailure::Failed),
+        Ok(Err(error)) => Err(refusal(&error)),
+        Err(_) => Err(CallFailure::TimedOut),
+    }
+}
+
+/// Whether a loaded thread (`held`, a `thread/resume` answer) has the approvals, reviewer and sandbox
+/// that `wanted` set. Codex adds the defaults of what was left out.
+fn holds_permissions(held: &Value, wanted: &Value) -> bool {
+    fn has(held: &Value, wanted: &Value) -> bool {
+        match wanted {
+            Value::Object(fields) => fields.iter().all(|(key, value)| has(&held[key], value)),
+            other => held == other,
+        }
+    }
+    [
+        ("approvalPolicy", "approvalPolicy"),
+        ("approvalsReviewer", "approvalsReviewer"),
+        ("sandbox", "sandboxPolicy"),
+    ]
+    .iter()
+    .all(|(held_as, set_as)| wanted[set_as].is_null() || has(&held[held_as], &wanted[set_as]))
+}
+
 /// Loads the call's thread and checks that no text runs there.
 async fn load(inner: &Arc<Inner>, input: &StartCallInput) -> Result<u64, CallFailure> {
     let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
+    let permissions = launch::load_permissions(&input.runtime_policy);
     let native = inner
-        .loaded_thread(Some(&input.runtime_policy), &model)
+        .loaded_thread_with(Some(&input.runtime_policy), &model, Some(permissions))
         .await
         .map_err(|_| CallFailure::Failed)?;
     let state = inner.lock();
@@ -693,7 +766,7 @@ async fn write_stop(server: Arc<AppServer>, native: String, generation: u64, id:
     loop {
         let owed = |lines: &Lines| lines.owes_call(&native, id);
         until(&server, |lines| {
-            !owed(lines) || !lines.0.get(&native).is_some_and(|line| line.writing)
+            !owed(lines) || !lines.lines.get(&native).is_some_and(|line| line.writing)
         })
         .await;
         if !server.read_realtime(owed) {
@@ -749,7 +822,7 @@ pub(super) async fn settled(server: &AppServer, native: &str) -> bool {
 }
 
 /// Waits until the session has sent every event for the frames that came so far.
-async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
+pub(super) async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
     let (done, drained) = oneshot::channel();
     server.deliver(inbox, SessionMsg::Drained(done));
     // Dropped unanswered when the session is gone or could not keep up.

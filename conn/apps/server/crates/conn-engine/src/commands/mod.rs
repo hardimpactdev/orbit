@@ -27,8 +27,8 @@ pub(crate) use pull_requests::{
     pull_request_watch_checks_reopen, pull_request_watch_sync, thread_pull_request_link,
 };
 pub(crate) use queue::{
-    Held, cancel_buffered_notifications, hold_queue, hold_queued, referenced_attachment_ids,
-    release_unattended_holds,
+    Held, cancel_buffered_notifications, hold_queue, hold_queued, is_voice_request,
+    referenced_attachment_ids, release_unattended_holds, voice_turn, voice_turn_waits,
 };
 pub(crate) use request::can_steer_delegated_wake;
 pub(crate) use run::{
@@ -201,14 +201,30 @@ pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// Refuses what a person starts, or takes back, on a thread in a voice call: a new message, a
-/// queued one sent now, an answer that goes out as a message, a rollback. The queue and every other
+/// queued one sent now, an answer that goes out as a message, a rollback, another runtime or
+/// interaction mode. The queue and every other
 /// setting stay as they are. After the call, while the provider still completes what was said in it, a
 /// message or an answer queues, and only what cannot wait in the queue is refused.
 pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
     let thread_id = command["threadId"].as_str().unwrap_or_default();
+    // A turn the call started may outlive it. Until its run shows it, the queue waits as it is.
+    if matches!(
+        command["type"].as_str(),
+        Some("queued-run.start" | "queue.resume")
+    ) && !tx.voice_call_withholds(thread_id)
+        && queue::voice_turn_waits(tx, thread_id)?
+    {
+        return Err(CommandError::InVoiceCall(
+            "A spoken request is about to run on this thread. Try again after it ends.".into(),
+        ));
+    }
     let refused = match command["type"].as_str() {
         Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => {
             tx.voice_call_withholds(thread_id)
+        }
+        // The provider starts the call's turns itself, with the mode that the call began with.
+        Some("thread.runtime-mode.set" | "thread.interaction-mode.set") => {
+            tx.voice_call_may_start_turns(thread_id)
         }
         Some("message.dispatch") => tx.in_voice_call(thread_id) && !message::is_non_human(command),
         Some("runtime-request.respond") => {
