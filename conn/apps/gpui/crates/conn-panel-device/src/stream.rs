@@ -391,11 +391,25 @@ impl Session {
 
     /// An attempt at the video is over. One that had a picture starts the wait for the next one anew; one that had none
     /// leaves `deadline` as it is, however often and quickly it fails.
-    fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) {
-        if self.got_picture.swap(false, Ordering::Relaxed) {
+    /// Answers whether it had one.
+    fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) -> bool {
+        let had_picture = self.got_picture.swap(false, Ordering::Relaxed);
+        if had_picture {
             *deadline = picture_deadline();
             backoff.reset();
         }
+        had_picture
+    }
+
+    /// The video ended without the picture it was asked for, so another format is another attempt. Answers whether it is
+    /// made: after a refusal the stream ends here, and Reconnect starts over.
+    async fn tries_another_format(&self) -> bool {
+        self.source.lost.store(true, Ordering::Release);
+        if self.source.is_refused() {
+            self.status(StreamStatus::Error(NO_VIDEO.to_owned())).await;
+            return false;
+        }
+        true
     }
 }
 
@@ -713,7 +727,7 @@ async fn run_avcc_loop(session: &Session) -> bool {
     let mut deadline = picture_deadline();
     loop {
         if Instant::now() >= deadline {
-            return true;
+            return session.tries_another_format().await;
         }
         let access = match session.source.access(DeviceAccess::Read).await {
             Ok(access) => access,
@@ -747,9 +761,14 @@ async fn run_avcc_loop(session: &Session) -> bool {
         };
         drop(chunk_tx);
         let _ = decoder.await;
-        session.end_attempt(&mut deadline, &mut backoff);
-        let Some(ended) = ended.filter(|_| !unusable.load(Ordering::Relaxed)) else {
+        let had_picture = session.end_attempt(&mut deadline, &mut backoff);
+        let unusable = unusable.load(Ordering::Relaxed);
+        if unusable && ended.is_some() && !had_picture {
+            // Found out at once, as with an engine that has no such stream: still the same attempt.
             return true;
+        }
+        let Some(ended) = ended.filter(|_| !unusable) else {
+            return session.tries_another_format().await;
         };
         let failure = match ended {
             Ok(()) => Failure::Retry(

@@ -1382,6 +1382,59 @@ fn an_agent_on_mini_shows_minis_live_screen_on_studio(cx: &mut TestAppContext) {
     assert_eq!(studio.asked(), ["mini", "mini"]);
 }
 
+/// The Hub refuses studio its notices and grants it Mini. An agent's request from a thread on another tab shows Mini's
+/// screen with one grant. Neither the screen the thread had before nor Mini connects by coming into view.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn an_agent_shows_a_granted_mac_after_a_refusal_from_another_tab(cx: &mut TestAppContext) {
+    use conn_contract::AgentPanelDevicesStatus::Live;
+    let studio = Studio::open(cx);
+    studio.nick.show_picture();
+    studio.screen.show_picture();
+    let before = studio.ask(cx, MINI_ENV, node("nick"));
+    assert_eq!(studio.answer(cx, before), Ok(Live));
+    studio.select_tab(cx, RightPanelTab::Files);
+    let expire = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_mins(6));
+        cx.run_until_parked();
+    };
+    expire(cx);
+
+    let refusing = Arc::new(Outage {
+        answers: std::sync::Mutex::new(Answers::Refuses("node_access.required")),
+        opens: tokio::sync::watch::channel(false).0,
+        panels: std::sync::Mutex::default(),
+        asked: std::sync::Mutex::default(),
+    });
+    cx.update(|cx| {
+        studio.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(refusing.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(refusing.clone(), runtime, cx);
+        })
+    });
+    wait_until(cx, |cx| {
+        let status = cx.read(|cx| studio.app.read(cx).orbit_status_for_test().clone());
+        matches!(status, crate::orbit_sync::OrbitSyncStatus::Refused(_))
+    });
+    studio.select_tab(cx, RightPanelTab::Device);
+    studio.settle(cx);
+    assert_eq!(studio.asked(), ["nick"], "coming into view asks nothing");
+    studio.select_tab(cx, RightPanelTab::Files);
+
+    let screen = studio.ask(cx, MINI_ENV, node("mini"));
+    assert_eq!(studio.answer(cx, screen), Ok(Live));
+    assert!(studio.shows_devices(cx));
+    assert_eq!(studio.asked(), ["nick", "mini"], "one grant, for Mini");
+    assert_eq!(studio.viewers(), 1);
+
+    studio.select_tab(cx, RightPanelTab::Files);
+    expire(cx);
+    studio.select_tab(cx, RightPanelTab::Device);
+    studio.settle(cx);
+    assert_eq!(studio.asked(), ["nick", "mini"], "coming into view");
+}
+
 /// A stream slower than the wait answers `connecting`, and still arrives.
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]

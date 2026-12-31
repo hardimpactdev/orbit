@@ -119,8 +119,9 @@ pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
     /// The user looked for VMs, so an empty result shows "No Mac VMs found on your nodes" instead of nothing.
     pub(super) searched: bool,
-    /// The user opened the shown target or pressed Reconnect just now.
-    asked: bool,
+    /// The target that was asked for by name: its row, Reconnect or an agent's request. It connects once it is shown, which
+    /// ends the request, as does looking elsewhere.
+    pub(super) asked: Option<TargetKey>,
 
     /// The last generation handed out. It only grows, so none ever repeats.
     next_gen: u64,
@@ -224,7 +225,7 @@ impl VmState {
         Self {
             entries: Vec::new(),
             searched: false,
-            asked: false,
+            asked: None,
             next_gen: 0,
             sessions: HashMap::new(),
             shown: None,
@@ -450,6 +451,9 @@ impl DevicePanel {
         // A menu belongs to the thread it was opened in, also when the next one has the same id
         // on another environment.
         self.vm_dismiss_switcher(cx);
+        if self.vm.owner != owner || !shown {
+            self.vm.asked = None;
+        }
         self.vm.owner = owner;
         if self.screen_visible && !shown {
             self.vm.searched = false;
@@ -553,8 +557,8 @@ impl DevicePanel {
         }
         self.vm
             .selected_by_thread
-            .insert(self.vm.owner.clone(), key);
-        self.vm.asked = true;
+            .insert(self.vm.owner.clone(), key.clone());
+        self.vm.asked = Some(key);
         self.vm_follow_selection(cx);
         cx.notify();
     }
@@ -607,7 +611,7 @@ impl DevicePanel {
                 stream.reconnect_now();
             }
         }
-        self.vm.asked = true;
+        self.vm.asked = self.vm.shown.clone();
         self.vm_sync_sessions(cx);
         cx.notify();
     }
@@ -615,12 +619,13 @@ impl DevicePanel {
     /// Puts the selected target's session on screen exactly while the panel shows, and parks the
     /// one that leaves it.
     fn vm_sync_sessions(&mut self, cx: &mut Context<'_, Self>) {
-        let asked = std::mem::take(&mut self.vm.asked);
-        let waits = self.hub.fleet.refused && !asked;
         let next = self
             .screen_visible
             .then(|| self.vm.selected_key().cloned())
             .flatten();
+        // An agent's Mac is selected before Devices shows: the request waits for that.
+        let asked = next.is_some() && self.vm.asked.take() == next;
+        let waits = self.hub.fleet.refused && !asked;
         if self.vm.shown != next {
             self.vm_park_shown(cx);
             // Another thread's panel, or this one shown again, may have another size: the first

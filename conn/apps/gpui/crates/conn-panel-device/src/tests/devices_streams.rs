@@ -25,11 +25,17 @@ struct Mac {
     state: Mutex<State>,
     /// Ends the open input sockets.
     dropped: tokio::sync::Notify,
+    /// Lets devices that [`State::boots_slowly`] finish.
+    booted: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct State {
     issued: usize,
+    /// Of those, the ones to read with.
+    reads: usize,
+    /// A start waits for [`Mac::booted`].
+    boots_slowly: bool,
     /// Tokens nobody used yet, with their scope.
     live: Vec<(String, String)>,
     /// The Hub's answer to a token request instead of a token.
@@ -40,6 +46,8 @@ struct State {
     drops_video: bool,
     /// Video connections open and stay silent.
     silent: bool,
+    /// So does H.264 video alone.
+    silent_avcc: bool,
     /// Video and input connections are refused with `502` once this many were let through, as with a wedged engine.
     engine_fails_after: Option<usize>,
     engine_failures: usize,
@@ -68,6 +76,7 @@ impl HubTransport for Mac {
                 state.issued += 1;
                 let token = format!("synthetic-token-{}", state.issued);
                 let scope = request.query["scope"].clone();
+                state.reads += usize::from(scope == "read");
                 state.live.push((token.clone(), scope));
                 let url = "http://10.44.0.9:3790";
                 (
@@ -204,7 +213,12 @@ impl Mac {
             };
         }
         let _ = tcp.read(&mut [0; 8192]).await;
-        if target.contains("/stream.") && self.state.lock().unwrap().silent {
+        let silent = {
+            let state = self.state.lock().unwrap();
+            (state.silent && target.contains("/stream."))
+                || (state.silent_avcc && target.contains("/stream.avcc"))
+        };
+        if silent {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: video/x\r\nConnection: close\r\n\r\n";
             let _ = tcp.write_all(head.as_bytes()).await;
             let _ = tcp.read(&mut [0; 16]).await;
@@ -230,6 +244,9 @@ impl Mac {
                 "text/event-stream",
                 format!("data: {entry}\n\n").into_bytes(),
             )
+        } else if target.contains("/stream.mjpeg") {
+            // Enough to wake the helper for the input socket.
+            ("multipart/x-mixed-replace", b"--frame".to_vec())
         } else {
             ("text/plain", Vec::new())
         };
@@ -254,6 +271,10 @@ impl Mac {
             }
             if request["op"] == "inventory" && self.state.lock().unwrap().inventory_hangs {
                 std::future::pending::<()>().await;
+            }
+            let boots = request["start"] == true && self.state.lock().unwrap().boots_slowly;
+            if boots {
+                self.booted.notified().await;
             }
             let reply = match request["op"].as_str().unwrap() {
                 "inventory" => {
@@ -491,7 +512,9 @@ async fn devices_a_started_emulator_is_found_under_its_new_id() {
         "id": "Pixel_9", "name": "Pixel_9", "platform": "android", "running": false,
     }))
     .unwrap();
-    let running = crate::fleet::start_device(&source, &stopped).await.unwrap();
+    let started = crate::fleet::start_device(&source, &stopped).await;
+    assert_eq!(started.listed.unwrap().unwrap().len(), 2);
+    let running = started.device.unwrap();
     assert!(running.running);
     assert_eq!(running.id, "emulator-5558");
     assert_eq!(mac.served("/v1/devices"), ["operate", "read"]);
@@ -1013,6 +1036,90 @@ fn devices_one_threads_command_never_connects_anothers_simulator(cx: &mut TestAp
     on.wait(cx, "input again", |p| p.input_connected);
 }
 
+/// The user goes back while a device boots. The one list that its start reads afterwards settles its row: a list that
+/// fails is not read again, and nothing connects the device they left.
+#[gpui_kit::test]
+fn devices_a_start_the_user_left_reads_one_list(cx: &mut TestAppContext) {
+    for (drops, hidden) in [(false, false), (false, true), (true, false), (true, true)] {
+        let on = Panel::open(cx);
+        on.mac.lists(&[
+            ("emulator-5554", "Pixel_9", "android", true),
+            ("Pixel_8", "Pixel_8", "android", false),
+        ]);
+        on.registry(cx, true);
+        show(cx, &on.panel, true);
+        on.listed(cx);
+        on.hand_over(cx, true, true);
+        settle(cx);
+        on.mac.state.lock().unwrap().boots_slowly = true;
+        let before = on.asked().0;
+        on.click(cx, "device-open-mini-Pixel_8");
+        on.wait(cx, "the start", |_| on.asked().0 == before + 1);
+        cx.update(|cx| on.panel.update(cx, |p, cx| p.return_to_list(cx)));
+        if hidden {
+            show(cx, &on.panel, false);
+        }
+        settle(cx);
+        let reads = || on.mac.state.lock().unwrap().reads;
+        let before = reads();
+        on.mac.state.lock().unwrap().inventory_drops = drops;
+        on.mac.booted.notify_one();
+        on.wait(cx, "the list", |_| reads() > before);
+        settle(cx);
+        settle(cx);
+        for shown in [false, true] {
+            show(cx, &on.panel, shown);
+            settle(cx);
+        }
+        assert_eq!(reads(), before + 1, "drops: {drops}, hidden: {hidden}");
+        assert!(cx.read(|cx| on.panel.read(cx).open_device().is_none()));
+        assert_eq!(on.mac.served("/serve-emu/ws"), Vec::<String>::new());
+        if drops {
+            on.mac.state.lock().unwrap().inventory_drops = false;
+            on.click(cx, "device-refresh");
+            on.wait(cx, "the list", |_| reads() == before + 2);
+            on.listed(cx);
+        }
+        assert!(on.shows(cx, "Open Pixel_8 on mini"));
+        assert!(on.shows(cx, "Open Pixel_9 on mini"), "the other emulator");
+    }
+}
+
+/// A simulator that sends no picture ends with a reason after a refusal: the wait for the picture does not end in another
+/// request for it in another format. Reconnect starts over.
+#[gpui_kit::test]
+fn devices_a_refused_silent_stream_asks_for_nothing_when_its_wait_ends(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.hand_over(cx, true, true);
+    on.mac.state.lock().unwrap().silent_avcc = true;
+    let opened = Instant::now();
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "every connection", |p| {
+        p.input_connected
+            && !on.mac.served("/appstate").is_empty()
+            && !on.mac.served("stream.avcc").is_empty()
+    });
+    let asked = on.asked();
+    assert!(opened.elapsed() < Duration::from_millis(1500), "in time");
+    // The input socket wakes the helper with one.
+    assert_eq!(on.mac.served("stream.mjpeg").len(), 1);
+    on.wait(cx, "the end of the wait", |p| {
+        matches!(p.stream_status, StreamStatus::Error(_)) || on.asked() != asked
+    });
+    settle(cx);
+    assert_eq!(on.asked(), asked, "asked again");
+    assert_eq!(on.mac.served("stream.mjpeg").len(), 1);
+
+    on.mac.state.lock().unwrap().silent_avcc = false;
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.reconnect_device(cx)));
+    on.wait(cx, "a picture", |p| {
+        p.stream_status == StreamStatus::Streaming && p.stream_frame.is_some()
+    });
+}
+
 /// Reconnect connects while the user waits for it. One who left finds the simulator as they left it.
 #[gpui_kit::test]
 fn devices_a_reconnect_the_user_left_connects_nothing_later(cx: &mut TestAppContext) {
@@ -1372,6 +1479,36 @@ fn connected(panel: &DevicePanel) -> bool {
         .vm
         .selected_session()
         .is_some_and(|session| session.connected() && session.config.is_some())
+}
+
+/// After a refusal an agent's Mac connects once Devices shows it. A request that never came to be shown is over: opening
+/// Devices later connects nothing.
+#[gpui_kit::test]
+fn devices_an_agents_request_ends_unless_it_is_shown(cx: &mut TestAppContext) {
+    for comes in [true, false] {
+        let on = ScreenPanel::open(cx, None);
+        view(cx, &on.panel, Some(on.owner()), false, false);
+        let owner = on.owner();
+        let shown = crate::DeviceView {
+            owner: Some(owner.clone()),
+            shown: true,
+            uncovered: true,
+        };
+        cx.update(|cx| {
+            on.panel.update(cx, |p, cx| {
+                p.hub.fleet.refused = true;
+                p.select_host_screen(&owner, "mini", cx).expect("ready");
+                if comes {
+                    p.set_view(shown.clone(), cx);
+                }
+                p.await_host_screen(&owner, "mini", cx).detach();
+                p.set_view(shown, cx);
+            });
+        });
+        settle(cx);
+        let asked = on.hub.asked.lock().unwrap().len();
+        assert_eq!(asked, usize::from(comes), "shown: {comes}");
+    }
 }
 
 /// Connected is not live: only the painted frame is, and a stream slower than the wait answers `Connecting`.
