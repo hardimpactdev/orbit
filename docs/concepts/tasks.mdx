@@ -322,7 +322,7 @@ These files are the implementer's claims. Orbit redacts credentials from a log a
 For tasks of the `orbit` Project, the brief's Proof section and each objective's `verify_note` define the proof, and both roles work from it:
 
 - **The implementer** extends and runs the targeted Rust operation proofs, confirms that the filter matched tests, and fixes failures until they pass. Each delivery and repair reports the command, match count and result for every objective ID. Required native and offline checks still run. Live Bun lifecycle proofs run only on request, and deployment checks stay with their owner.
-- **The reviewer** checks that proof on the exact candidate. The prompt shows what the matching delivery claims, bounded and redacted, as untrusted claims apart from Orbit's verified observations. A required proof that failed, is missing, or was skipped, empty or stale blocks approval, and so does a weakened test or guard. Pending hosted checks, style, extra coverage and unrelated defects do not.
+- **The reviewer** checks each delivery claim against the exact candidate's tests and assertions, changed behavior and verified Hub observations. Orbit bounds and redacts claims. Attachments are optional and untrusted. Missing, failed, skipped, empty or stale required proof and weakened assertions, tests, jobs or guards block approval. A suite deferred to hosted CI or missing raw test stdout or logs alone never blocks approval. Pending hosted checks, style, extra coverage and unrelated defects do not block.
 
 Other Projects keep the common rules.
 
@@ -390,7 +390,9 @@ A Project's `task_mode` ([`project:update`](/api/project/update)) is the mode of
 | `review_finished` | The independent reviewer approved the commit or requested changes. | `implement`, and `publish` while the check covers the objectives. |
 | `post_publish_attention` | Red CI, a merge conflict or requested changes reached the published pull request. The task instance is woken first. | `implement`. |
 
-At a gate you can also change the brief and objectives with [`task:update`](/api/task/update). A changed objective command needs a new commit that passes it before a review or publication, whatever the reviewer or an override said. Any other change of the objectives after the review needs a new commit and review before a publication. `interventions` on [`task:show`](/api/task/show) records each time a caller steered, overrode or edited the task, and [task insights](/api/task/task-insights) counts them per Project. A Project whose manual tasks are mostly untouched is ready for `autopilot`.
+Use [`task:update`](/api/task/update) to edit a manual task's brief before the first turn, during implementation, retries or checks, while waiting for `task:finish` or at a gate. A queued implementer prompt picks up the new brief. A running turn keeps its original prompt. Review and publication lock the brief.
+
+Omit `objectives` unless the workflow is idle with no pending retry. At a gate you can change both fields. A changed objective command needs a new commit that passes it before a review or publication, whatever the reviewer or an override said. Any other change of the objectives after the review needs a new commit and review before a publication. `interventions` on [`task:show`](/api/task/show) records each time a caller steered, overrode or edited the task, and [task insights](/api/task/task-insights) counts them per Project. A Project whose manual tasks are mostly untouched is ready for `autopilot`.
 
 A manual task parks after its publication and after ten idle minutes at a gate. [`task:park`](/api/task/park) parks it at once.
 

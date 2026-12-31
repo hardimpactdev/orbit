@@ -368,8 +368,164 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
     );
 }
 
+async fn edit_refused(task: i64, body: &Value, status: u16, code: &str) {
+    let refusal = tasks::update(task, body).await.unwrap_err();
+    assert_eq!((refusal.status, refusal.code), (status, code), "{body}");
+}
+
+async fn objectives_locked(task: i64) {
+    let both = objectives("New proof", "cargo test --test new");
+    let only = json!({"objectives": both["objectives"]});
+    for edit in [only, both] {
+        edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+    }
+}
+
+async fn change_brief(task: i64, problem: &str) -> Value {
+    let brief = READY.replace("It is broken.", problem);
+    let shown = tasks::update(task, &json!({"brief": brief})).await.unwrap();
+    assert_eq!(shown["brief"], brief);
+    shown
+}
+
 #[laravel::test(app = app)]
-async fn the_brief_and_objectives_change_at_a_gate_and_not_during_a_turn(_app: Application) {
+async fn a_manual_brief_edit_before_the_first_turn_records_a_version_without_a_gate(
+    _app: Application,
+) {
+    let task = task_with_instance().await.id;
+    set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", task).await;
+    let _fake = fake("awake").await;
+    objectives_locked(task).await;
+    let shown = change_brief(task, "Before the first turn").await;
+    assert!(store::workflow(task).await.unwrap().is_none());
+    let history = interventions::view(task).await.unwrap();
+    let edits = history.as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["kind"], "brief_edit");
+    assert_eq!(edits[0]["gate"], Value::Null);
+    let version = shown["brief_review"]["version"].as_i64().unwrap();
+    let same = change_brief(task, "Before the first turn").await;
+    assert_eq!(same["brief_review"]["version"], version);
+    assert_eq!(interventions::view(task).await.unwrap(), history);
+    let next = change_brief(task, "Another correction").await;
+    assert_eq!(next["brief_review"]["version"], version + 1);
+    assert_eq!(next["brief_review"]["state"], "pending");
+}
+
+#[laravel::test(app = app)]
+async fn only_an_unsent_implementer_prompt_picks_up_the_new_brief(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    objectives_locked(task).await;
+    change_brief(task, "Queued correction").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let sent = fake.prompts.lock().unwrap()[0].clone();
+    assert!(sent.contains("Queued correction") && !sent.contains("Fix checkout"));
+    let state = raw_state(task).await;
+    objectives_locked(task).await;
+    change_brief(task, "While running").await;
+    assert_eq!(raw_state(task).await, state);
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+
+    edit_refused(
+        task,
+        &json!({"brief": "Incomplete"}),
+        422,
+        "tasks.brief_invalid",
+    )
+    .await;
+    let edit = json!({"brief": READY});
+    fake.busy.lock().unwrap().push(task.to_string());
+    edit_refused(task, &edit, 409, "extension.busy").await;
+    fake.busy.lock().unwrap().clear();
+    set("UPDATE tasks SET mode = NULL WHERE id = ?1", task).await;
+    edit_refused(task, &edit, 409, "tasks.not_in_backlog").await;
+    assert!(
+        tasks::find(task)
+            .await
+            .unwrap()
+            .brief
+            .contains("While running")
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_brief_edit_keeps_a_private_follow_up_prompt_absent(_app: Application) {
+    let task = manual().await;
+    let _fake = fake("awake").await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending { prompt, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a pending turn");
+    };
+    *prompt = None;
+    store::save(task, &workflow).await.unwrap();
+    let before = raw_state(task).await;
+    change_brief(task, "Private follow-up").await;
+    assert_eq!(raw_state(task).await, before);
+}
+
+#[laravel::test(app = app)]
+async fn implementer_retries_lock_only_objectives(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let task = manual().await;
+    let fake = fake("awake").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted {
+            terminal, run_id, ..
+        },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent turn");
+    };
+    *terminal = true;
+    let run = run_id.clone();
+    store::save(task, &workflow).await.unwrap();
+    change_brief(task, "Terminal turn").await;
+    retries::schedule_failed_turn(task, &run, "failed", Utc::now())
+        .await
+        .unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "Failed turn").await;
+    assert!(retries::failed_turn_waits(task).await.unwrap());
+    retries::unschedule_failed_turn(task).await.unwrap();
+    retries::record(task, RetryKind::StalledTurn, "stalled", None)
+        .await
+        .unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "Stalled turn").await;
+    assert!(retries::pending_stalled_turn(task).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_publication_locks_the_brief_even_before_the_operation_starts(_app: Application) {
+    let task = manual().await;
+    let fake = fake("awake").await;
+    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    change_brief(task, "At the approval gate").await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(workflow.step, Step::Approved(_)));
+    assert!(workflow.gate.is_some());
+    let edit = json!({"brief": READY});
+    workflow.publish_operation = Some(Uuid::now_v7());
+    store::save(task, &workflow).await.unwrap();
+    edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+    workflow.publish_operation = None;
+    workflow.gate = None;
+    store::save(task, &workflow).await.unwrap();
+    edit_refused(task, &edit, 409, "tasks.step_in_flight").await;
+}
+
+#[laravel::test(app = app)]
+async fn a_combined_edit_waits_for_a_gate_and_refreshes_the_held_reviewer_prompt(
+    _app: Application,
+) {
     let task = manual().await;
     let fake = fake("awake").await;
     let edit = json!({
@@ -720,13 +876,10 @@ async fn an_override_stands_only_for_the_objectives_it_was_given_for(_app: Appli
     assert!(approved().await.is_none());
 }
 
-/// Between the delivery and its check's start, and while another command holds the task, the text stays as it is.
 #[laravel::test(app = app)]
-async fn no_edit_comes_between_a_delivery_and_its_check(_app: Application) {
+async fn checks_lock_objectives_and_review_also_locks_the_brief(_app: Application) {
     let task = manual().await;
     let fake = fake("awake").await;
-    let edit = objectives("Check checkout", "cargo test --test new");
-    let code = || async { tasks::update(task, &edit).await.unwrap_err().code };
     deliver(task, "deliver-1", &sha(1)).await;
     assert!(
         pending_check(task)
@@ -736,27 +889,60 @@ async fn no_edit_comes_between_a_delivery_and_its_check(_app: Application) {
             .operation
             .is_none()
     );
-    assert_eq!(code().await, "tasks.step_in_flight");
+    objectives_locked(task).await;
+    change_brief(task, "Before the check").await;
+    let operation = Uuid::now_v7();
+    record_check(task, operation).await.unwrap();
+    objectives_locked(task).await;
+    change_brief(task, "During the check").await;
+    assert_eq!(
+        pending_check(task).await.unwrap().unwrap().operation,
+        Some(operation)
+    );
     assert!(run_check(task).await.is_none());
+    assert!(
+        gate::held_prompt(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("During the check")
+    );
 
     fake.busy.lock().unwrap().push(task.to_string());
-    assert_eq!(code().await, "extension.busy");
+    let edit = objectives("Check checkout", "cargo test --test new");
+    edit_refused(task, &edit, 409, "extension.busy").await;
     // An edit of nothing the task's steps are sent needs no lock.
     tasks::update(task, &json!({"owner": null})).await.unwrap();
     fake.busy.lock().unwrap().clear();
 
-    // A review that failed goes on for the objectives the commit was checked against.
+    change_brief(task, "Ready for review").await;
     step(&fake, task, json!({"action": "review"}))
         .await
         .unwrap();
+    assert!(
+        fake.prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("Ready for review")
+    );
+    let brief = json!({"brief": READY});
+    edit_refused(task, &brief, 409, "tasks.step_in_flight").await;
+    objectives_locked(task).await;
+    // A failed review resumes against the same brief and objectives.
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
-    if let Step::Agent(active) = &mut workflow.step
-        && let Turn::Accepted { terminal, .. } = &mut active.turn
-    {
-        *terminal = true;
-    }
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { terminal, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected a sent review");
+    };
+    *terminal = true;
     store::save(task, &workflow).await.unwrap();
-    assert_eq!(code().await, "tasks.step_in_flight");
+    edit_refused(task, &brief, 409, "tasks.step_in_flight").await;
+    objectives_locked(task).await;
 }
 
 async fn raw_state(task: i64) -> Value {
@@ -1209,19 +1395,20 @@ async fn an_override_needs_a_review_of_the_objectives_as_they_are(_app: Applicat
 }
 
 #[laravel::test(app = app)]
-async fn an_edit_loop_keeps_its_text_while_a_delivery_waits_for_finish(_app: Application) {
+async fn an_idle_edit_loop_accepts_brief_changes_even_while_a_delivery_waits_for_finish(
+    _app: Application,
+) {
     let task = manual().await;
     let _fake = fake("awake").await;
     crate::annotation::created_for_test(task).await;
     let edit = objectives("Check checkout", "cargo test --test new");
     let delivered = idle_step(task, Some(&sha(1))).await;
     in_edit_loop(task, None, Some(delivered)).await;
-    assert_eq!(
-        tasks::update(task, &edit).await.unwrap_err().code,
-        "tasks.step_in_flight"
-    );
+    objectives_locked(task).await;
+    change_brief(task, "Waiting for finish").await;
     let idle = idle_step(task, None).await;
     in_edit_loop(task, None, Some(idle)).await;
+    change_brief(task, "Idle without a delivery").await;
     tasks::update(task, &edit).await.unwrap();
 }
 
