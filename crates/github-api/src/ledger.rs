@@ -29,7 +29,7 @@ const MAX_BACKOFF_SECS: i64 = 24 * 60 * 60;
 /// Current rate-limit state observed from GitHub headers for one `(Scope, Bucket)`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct QuotaEntry {
-    /// Quota scope (installation ID, token fingerprint, or unauthenticated host).
+    /// Quota scope (App ID, installation ID, token fingerprint, or unauthenticated host).
     pub scope: String,
     /// GitHub rate-limit bucket (`core`, `graphql`, `search`, `other`).
     pub bucket: Bucket,
@@ -145,9 +145,24 @@ pub(crate) fn fingerprint(token: &str) -> u64 {
     ])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundScope {
+    App(i64),
+    Installation(i64),
+}
+
+impl BoundScope {
+    fn into_scope(self) -> Scope {
+        match self {
+            Self::App(id) => Scope::App(id),
+            Self::Installation(id) => Scope::Installation(id),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    token_installations: HashMap<u64, i64>,
+    token_scopes: HashMap<u64, BoundScope>,
     token_order: VecDeque<u64>,
     quotas: HashMap<(Scope, Bucket), QuotaEntry>,
     /// Scope-wide secondary backoff deadlines (GitHub applies secondary limits to the whole actor).
@@ -183,40 +198,55 @@ impl Ledger {
         self.in_flight.clear();
     }
 
+    fn bind_token_scope(&mut self, token: &str, scope: BoundScope) {
+        let key = fingerprint(token);
+        if self.token_scopes.contains_key(&key) {
+            self.token_order.retain(|existing| *existing != key);
+        } else {
+            while self.token_scopes.len() >= MAX_TOKEN_BINDINGS {
+                let Some(oldest) = self.token_order.pop_front() else {
+                    break;
+                };
+                self.token_scopes.remove(&oldest);
+            }
+        }
+        self.token_order.push_back(key);
+        self.token_scopes.insert(key, scope);
+    }
+
     pub(crate) fn bind_token_installation(&mut self, token: &str, installation_id: i64) {
         if token.is_empty() || installation_id <= 0 {
             return;
         }
-        let key = fingerprint(token);
-        if self.token_installations.contains_key(&key) {
-            self.token_order.retain(|existing| *existing != key);
-        } else {
-            while self.token_installations.len() >= MAX_TOKEN_BINDINGS {
-                let Some(oldest) = self.token_order.pop_front() else {
-                    break;
-                };
-                self.token_installations.remove(&oldest);
-            }
+        self.bind_token_scope(token, BoundScope::Installation(installation_id));
+    }
+
+    pub(crate) fn bind_token_app(&mut self, token: &str, app_id: i64) {
+        if token.is_empty() || app_id <= 0 {
+            return;
         }
-        self.token_order.push_back(key);
-        self.token_installations.insert(key, installation_id);
+        self.bind_token_scope(token, BoundScope::App(app_id));
     }
 
     pub(crate) fn resolve_scope(
         &mut self,
         explicit_installation: Option<i64>,
+        explicit_app: Option<i64>,
         token: Option<&str>,
         host: &str,
     ) -> Scope {
         if let Some(id) = explicit_installation.filter(|id| *id > 0) {
             return Scope::Installation(id);
         }
+        if let Some(id) = explicit_app.filter(|id| *id > 0) {
+            return Scope::App(id);
+        }
         if let Some(token) = token.filter(|t| !t.is_empty()) {
             let hash = fingerprint(token);
-            if let Some(&id) = self.token_installations.get(&hash) {
+            if let Some(&bound) = self.token_scopes.get(&hash) {
                 self.token_order.retain(|existing| *existing != hash);
                 self.token_order.push_back(hash);
-                return Scope::Installation(id);
+                return bound.into_scope();
             }
             return Scope::Token(hash);
         }

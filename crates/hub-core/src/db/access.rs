@@ -169,7 +169,7 @@ pub async fn granted(consumer: NodeId) -> Result<Vec<uuid::Uuid>> {
 }
 
 /// All that node `consumer` reaches, for the Dashboard: the whole `fleet`, or else itself, the nodes it has a grant to and the
-/// Projects on them. An iPad runs no exporter, so it is no machine there.
+/// Projects on them. The fleet has every Project, also one that is on no node. An iPad runs no exporter, so it is no machine there.
 pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {
     let machines = sql("SELECT id, name, wireguard_ip, created_at FROM nodes
          WHERE platform <> 'ipados'
@@ -179,22 +179,18 @@ pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {
     .bind(fleet)
     .select()
     .await?;
-    let mut projects = Vec::new();
-    if !fleet {
-        let rows = sql("SELECT DISTINCT p.id FROM projects p
-             JOIN (SELECT id, node FROM projects UNION SELECT project_id, node FROM instances) n ON n.id = p.id
-             WHERE n.node = ?1 OR n.node IN (SELECT serving FROM node_access WHERE consumer = ?1)
-             ORDER BY p.id")?
-        .bind(consumer.to_string())
-        .select()
-        .await?;
-        for row in rows {
-            projects.push(row.try_get(0)?);
-        }
-    }
+    let projects = sql("SELECT DISTINCT p.id FROM projects p
+         LEFT JOIN (SELECT id, node FROM projects UNION SELECT project_id, node FROM instances) n ON n.id = p.id
+         WHERE ?2 OR n.node = ?1 OR n.node IN (SELECT serving FROM node_access WHERE consumer = ?1)
+         ORDER BY p.id")?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let projects = projects.iter().map(|row| row.try_get(0));
     Ok(Reach {
         fleet,
-        projects,
+        projects: projects.collect::<Result<_>>()?,
         machines: machines.iter().map(machine_of).collect::<Result<_>>()?,
     })
 }

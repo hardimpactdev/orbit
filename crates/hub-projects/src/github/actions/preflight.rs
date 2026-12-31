@@ -238,7 +238,10 @@ async fn identify(api: &str, expected: &Expected) -> Result<(ActionsClient, Stri
     let credentials = Credentials::stored()
         .await
         .map_err(|error| format!("{error}"))?;
-    let jwt = credentials.jwt().map_err(|error| format!("{error}"))?;
+    let jwt = credentials
+        .jwt()
+        .await
+        .map_err(|error| format!("{error}"))?;
     let answer = send(
         request(
             Method::GET,

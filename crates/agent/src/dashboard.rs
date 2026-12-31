@@ -21,7 +21,8 @@ use futures::{
 use orbit_http::{BodyError, hardened_client, read_bounded_bytes};
 use orbit_proto::{
     dashboard::{
-        Change, Count, MAX_MODELS, Metric, ModelTokens, Models, Query, Reason, Reply, Window,
+        Change, Compared, Count, MAX_MODELS, MAX_PROJECTS, Metric, ModelTokens, Models,
+        ProjectResults, Projects, Query, Reason, Reply, Window,
     },
     metrics::{EVENT_COUNTERS_JOB, SCRAPE_SECONDS},
 };
@@ -39,6 +40,8 @@ const MAX_SERIES: usize = 1000;
 const MAX_GRANTED_SERIES: usize = 3000;
 /// The most bytes of one answer of Prometheus. The tokens of every model over 30 days in hours take most of it.
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// The label that says which part of a query a series answers, in [`Prometheus::window`].
+const PART: &str = "part";
 /// How many queries run at once.
 const CONCURRENCY: usize = 4;
 
@@ -66,10 +69,11 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     let asked = counters(query);
     let (scrapes, counted, machines) = join!(
         prometheus.part("scrapes", prometheus.scrapes(query)),
-        join_all(asked.iter().map(|&counter| async move {
-            let read = prometheus.counter(counter, query);
-            (counter, prometheus.part(counter.name(), read).await)
-        })),
+        join_all(
+            asked
+                .iter()
+                .map(|&counter| prometheus.counter(counter, query))
+        ),
         machines::read(prometheus, query),
     );
     let (scrapes, newest, restored) = match scrapes {
@@ -79,7 +83,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     let counted = Counted {
         scrapes,
         restored,
-        counters: counted.into_iter().collect(),
+        counters: counted.into_iter().flatten().collect(),
     };
     let mut reply = Reply::assemble(query, newest, |metric, group, window| {
         match Counter::of(metric) {
@@ -110,6 +114,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         }
     }
     reply.models = query.reach.fleet.then(|| counted.models(query));
+    reply.projects = Some(counted.projects(query));
     reply.machines = machines;
     reply
 }
@@ -128,6 +133,10 @@ enum Counter {
     UnattributedTokens,
     /// The same tokens as [`Self::Tokens`], by model.
     Models,
+    /// The `succeeded` ones of [`Self::Deploys`], by Project.
+    ProjectDeploys,
+    /// The `completed` ones of [`Self::Tasks`], by Project.
+    ProjectTasks,
 }
 
 /// What the series of a counter say about whose they are.
@@ -156,9 +165,9 @@ impl Counter {
 
     const fn name(self) -> &'static str {
         match self {
-            Self::Deploys => "orbit_production_deploys_total",
+            Self::Deploys | Self::ProjectDeploys => "orbit_production_deploys_total",
             Self::Deliveries => "orbit_merge_to_production_seconds_bucket",
-            Self::Tasks => "orbit_task_results_total",
+            Self::Tasks | Self::ProjectTasks => "orbit_task_results_total",
             Self::Operations => "orbit_operations_total",
             Self::Durations => "orbit_operation_duration_seconds_bucket",
             Self::Tokens | Self::Models => "orbit_task_tokens_total",
@@ -174,12 +183,44 @@ impl Counter {
             Self::Durations | Self::Deliveries => &["le"],
             Self::Tokens | Self::UnattributedTokens => &["type"],
             Self::Models => &["provider", "model"],
+            Self::ProjectDeploys | Self::ProjectTasks => &["project_id"],
         }
+    }
+
+    /// The counter that has the good results of this one by Project.
+    const fn by_project(self) -> Option<Self> {
+        match self {
+            Self::Deploys => Some(Self::ProjectDeploys),
+            Self::Tasks => Some(Self::ProjectTasks),
+            _ => None,
+        }
+    }
+
+    /// The one result it counts, for a counter by Project.
+    const fn result(self) -> Option<&'static str> {
+        match self {
+            Self::ProjectDeploys => Some("succeeded"),
+            Self::ProjectTasks => Some("completed"),
+            _ => None,
+        }
+    }
+
+    const fn probes(self) -> [Probe; 4] {
+        [
+            Probe::Increase(self),
+            Probe::Observed(self),
+            Probe::Resets(self),
+            Probe::UnknownStart(self),
+        ]
     }
 
     const fn owner(self) -> Owner {
         match self {
-            Self::Deploys | Self::Deliveries | Self::Tasks => Owner::Project,
+            Self::Deploys
+            | Self::Deliveries
+            | Self::Tasks
+            | Self::ProjectDeploys
+            | Self::ProjectTasks => Owner::Project,
             Self::Operations => Owner::Node,
             Self::Durations | Self::Tokens | Self::UnattributedTokens | Self::Models => {
                 Owner::Nobody
@@ -194,7 +235,9 @@ impl Counter {
             | Self::Tasks
             | Self::Tokens
             | Self::UnattributedTokens
-            | Self::Models => Load::Light,
+            | Self::Models
+            | Self::ProjectDeploys
+            | Self::ProjectTasks => Load::Light,
         }
     }
 
@@ -208,6 +251,7 @@ impl Counter {
             Self::Durations | Self::Deliveries => group.parse::<f64>().is_ok(),
             Self::Tokens | Self::UnattributedTokens => known(Metric::Tokens),
             Self::Models => true,
+            Self::ProjectDeploys | Self::ProjectTasks => group.parse::<i64>().is_ok(),
         }
     }
 }
@@ -234,16 +278,19 @@ fn one_of(label: &str, values: &[String]) -> String {
 
 /// The series of `counter` that belong to what `query` reaches. The labels hold the identities: for a node its ID, not its name,
 /// and for a Project its number within the epoch, as an earlier epoch can have another one's under it. The whole fleet has the
-/// Operations on several nodes too, whose label is no node's ID.
+/// Operations on several nodes too, whose label is no node's ID. By Project it has only those that the Hub has.
 fn selector(counter: Counter, query: &Query) -> String {
     let reach = &query.reach;
     let mut own = vec![format!("job=\"{EVENT_COUNTERS_JOB}\"")];
     match counter.owner() {
         Owner::Project => {
             own.push(format!("epoch=\"{}\"", query.epoch.simple()));
-            if !reach.fleet {
+            if !reach.fleet || counter.result().is_some() {
                 let ids: Vec<_> = reach.projects.iter().map(i64::to_string).collect();
                 own.push(one_of("project_id", &ids));
+            }
+            if let Some(result) = counter.result() {
+                own.push(format!("result=\"{result}\""));
             }
         }
         Owner::Node if !reach.fleet => {
@@ -402,8 +449,12 @@ impl Due {
     }
 }
 
-/// The answers, by probe, group and the end of the hour in milliseconds.
-type Found = HashMap<(Probe, String, i64), f64>;
+/// The probe, the group and the end of the hour in milliseconds that an answer is about.
+type Place = (Probe, String, i64);
+/// The answers of one query.
+type Samples = Vec<(Place, f64)>;
+/// The answers of all queries, by what they are about.
+type Found = HashMap<Place, f64>;
 
 /// What the Hub counted, or why that is not known.
 struct Counted {
@@ -450,12 +501,24 @@ impl Counted {
         Count::total(&hours.map(|(_, count)| count).collect::<Vec<_>>())
     }
 
-    fn change(&self, counter: Counter, group: &str, query: &Query) -> Option<Change> {
-        if self.restored {
-            return None;
-        }
+    /// Both windows of `query` as a whole.
+    fn compared(&self, counter: Counter, group: &str, query: &Query) -> Compared {
         let hours = |window| self.hours(counter, group, window);
-        Change::between_totals(&hours(query.previous()), &hours(query.current()))
+        let (previous, current) = (hours(query.previous()), hours(query.current()));
+        let total = |hours: &[(Window, Count)]| {
+            let counts = hours.iter().map(|(_, count)| count.clone());
+            Count::total(&counts.collect::<Vec<_>>())
+        };
+        let compared = (!self.restored).then(|| Change::between_totals(&previous, &current));
+        Compared {
+            current: total(&current),
+            previous: total(&previous),
+            change: compared.flatten(),
+        }
+    }
+
+    fn change(&self, counter: Counter, group: &str, query: &Query) -> Option<Change> {
+        self.compared(counter, group, query).change
     }
 
     /// The `group` of the times that what `counter` counted in `window` took, in seconds.
@@ -491,14 +554,13 @@ impl Counted {
         let models = self.groups(Counter::Models).into_iter();
         let models = models.filter_map(|group| {
             let (provider, model) = group.split_once('\n')?;
-            let total = |window| self.total(Counter::Models, group, window);
-            let (current, previous) = (total(query.current()), total(query.previous()));
+            let both = self.compared(Counter::Models, group, query);
             Some(ModelTokens {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
-                change: self.change(Counter::Models, group, query),
-                current,
-                previous,
+                current: both.current,
+                previous: both.previous,
+                change: both.change,
             })
         });
         Models {
@@ -506,6 +568,54 @@ impl Counted {
             reasons: BTreeSet::new(),
         }
     }
+
+    fn projects(&self, query: &Query) -> Projects {
+        // Nothing is read about the Projects of a question that reaches none.
+        if query.reach.projects.is_empty() {
+            return Projects::default();
+        }
+        let (tasks, deploys) = (Counter::ProjectTasks, Counter::ProjectDeploys);
+        let unread = [tasks, deploys].map(|counter| self.read(counter).err());
+        let ids = [tasks, deploys].map(|counter| self.groups(counter));
+        let ids: BTreeSet<_> = ids.into_iter().flatten().collect();
+        let (found, more) = most(ids.into_iter().filter_map(|group| {
+            Some(ProjectResults {
+                id: group.parse().ok()?,
+                completed_tasks: self.compared(tasks, group, query),
+                succeeded_deploys: self.compared(deploys, group, query),
+            })
+        }));
+        Projects {
+            found,
+            more,
+            reasons: unread.into_iter().flatten().collect(),
+        }
+    }
+}
+
+/// The Projects of `all` in which anything was counted, those with most in the current window first. Between equal ones the previous
+/// window decides, and then the ID.
+fn most(all: impl Iterator<Item = ProjectResults>) -> (Vec<ProjectResults>, bool) {
+    let sums = |one: &ProjectResults| {
+        let (tasks, deploys) = (&one.completed_tasks, &one.succeeded_deploys);
+        let sum = |a: &Count, b: &Count| a.value.unwrap_or(0.0) + b.value.unwrap_or(0.0);
+        (
+            sum(&tasks.current, &deploys.current),
+            sum(&tasks.previous, &deploys.previous),
+        )
+    };
+    let ranked = all.map(|one| (sums(&one), one));
+    let mut ranked: Vec<_> = ranked
+        .filter(|((current, previous), _)| current + previous > 0.0)
+        .collect();
+    ranked.sort_by(|((now, before), one), ((other_now, other_before), other)| {
+        let order = other_now.total_cmp(now);
+        let order = order.then(other_before.total_cmp(before));
+        order.then(one.id.cmp(&other.id))
+    });
+    let more = ranked.len() > MAX_PROJECTS;
+    ranked.truncate(MAX_PROJECTS);
+    (ranked.into_iter().map(|(_, one)| one).collect(), more)
 }
 
 /// The time that `share` of the observations took at most, by how many took at most each bound. It is estimated as
@@ -608,6 +718,22 @@ impl Line {
         let values: Option<Vec<_>> = values.map(|value| value.map(String::as_str)).collect();
         Ok(values.ok_or(Reason::Unavailable)?.join("\n"))
     }
+
+    /// What it says as an answer to `probe`.
+    fn found(self, probe: Probe) -> Result<Samples, Reason> {
+        let group = self.group(probe.labels())?;
+        // Leaving out a group that the answer has no place for would hide what it counted.
+        if let Probe::Increase(counter) = probe
+            && !counter.has(&group)
+        {
+            return Err(Reason::Unavailable);
+        }
+        let values = self.values.into_iter().map(|(at, value)| {
+            let at = (at * 1000.0).round() as i64;
+            Ok(((probe, group.clone(), at), number(&value)?))
+        });
+        values.collect()
+    }
 }
 
 impl Prometheus<'_> {
@@ -644,19 +770,85 @@ impl Prometheus<'_> {
         Ok((found, newest, epochs.len() > 1))
     }
 
-    async fn counter(&self, counter: Counter, query: &Query) -> Result<Found, Reason> {
+    /// What is found of `counter`, and of the one that has some of the same series by Project. Either can fail alone, unless there
+    /// are too many series.
+    async fn counter(
+        &self,
+        counter: Counter,
+        query: &Query,
+    ) -> Vec<(Counter, Result<Found, Reason>)> {
         let reach = &query.reach;
         let one = !reach.fleet && reach.projects.len() + reach.machines.len() == 1;
         let most = if one { MAX_SERIES } else { MAX_GRANTED_SERIES };
-        self.check_size(&selector(counter, query), most, both(query))
-            .await?;
-        let probes = [
-            Probe::Increase(counter),
-            Probe::Observed(counter),
-            Probe::Resets(counter),
-            Probe::UnknownStart(counter),
-        ];
-        self.probes(&probes, query).await
+        let by_project = counter.by_project();
+        let by_project = by_project.filter(|_| !reach.projects.is_empty());
+        let selector = selector(counter, query);
+        let size = self.check_size(&selector, most, both(query));
+        if let Err(reason) = self.part(counter.name(), size).await {
+            let all = [Some(counter), by_project].into_iter().flatten();
+            return all.map(|counter| (counter, Err(reason))).collect();
+        }
+        let probes = counter.probes();
+        let own = self.part(counter.name(), self.probes(&probes, query));
+        let Some(by_project) = by_project else {
+            return vec![(counter, own.await)];
+        };
+        let windows = self.part("Projects", self.windows(by_project, query));
+        let (own, windows) = join!(own, windows);
+        vec![(counter, own), (by_project, windows)]
+    }
+
+    /// As [`Self::probes`] for those of `counter`, with one query for each window.
+    async fn windows(&self, counter: Counter, query: &Query) -> Result<Found, Reason> {
+        let (current, previous) = try_join!(
+            self.window(counter, query, query.current()),
+            self.window(counter, query, query.previous()),
+        )?;
+        Ok(current.into_iter().chain(previous).collect())
+    }
+
+    /// Every probe of `counter` is a part of the query, once for the whole hours of `window` and once for the hour it ends in. That
+    /// one is of another length, so it is read at its own end, and only the last step has it.
+    async fn window(
+        &self,
+        counter: Counter,
+        query: &Query,
+        window: Window,
+    ) -> Result<Samples, Reason> {
+        let runs = runs(window, HOUR);
+        let Some(&hours) = runs.first() else {
+            return Ok(Vec::new());
+        };
+        let parts = runs.iter().enumerate();
+        let parts = parts.flat_map(|(at, &run)| {
+            let probes = counter.probes().into_iter();
+            probes.map(move |probe| (probe, (at > 0).then_some(run)))
+        });
+        let parts: Vec<_> = parts.collect();
+        let expression = parts.iter().enumerate().map(|(at, (probe, alone))| {
+            let own = match alone {
+                None => probe.expression(query, hours.length),
+                Some(run) => format!(
+                    "last_over_time(({})[1ms:1ms] @ {}) and on() (vector(time()) == {})",
+                    probe.expression(query, run.length),
+                    seconds(run.last),
+                    seconds(hours.last)
+                ),
+            };
+            format!("label_replace({own}, \"{PART}\", \"{at}\", \"\", \"\")")
+        });
+        let expression = expression.collect::<Vec<_>>().join(" or ");
+        let mut found = Vec::new();
+        for line in self.range(expression, hours, counter.load()).await? {
+            let part = line.group(&[PART])?.parse::<usize>().ok();
+            let part = part.and_then(|part| parts.get(part));
+            let &(probe, alone) = part.ok_or(Reason::Unavailable)?;
+            let end = alone.map(|run| run.last.timestamp_millis());
+            for ((probe, group, at), value) in line.found(probe)? {
+                found.push(((probe, group, end.unwrap_or(at)), value));
+            }
+        }
+        Ok(found)
     }
 
     /// What `probes` find in every hour of both windows.
@@ -737,12 +929,7 @@ impl Prometheus<'_> {
         Ok(matrix.result)
     }
 
-    async fn probe(
-        &self,
-        probe: Probe,
-        query: &Query,
-        run: Run,
-    ) -> Result<Vec<((Probe, String, i64), f64)>, Reason> {
+    async fn probe(&self, probe: Probe, query: &Query, run: Run) -> Result<Samples, Reason> {
         let load = match probe {
             Probe::Increase(counter)
             | Probe::Observed(counter)
@@ -752,21 +939,9 @@ impl Prometheus<'_> {
         };
         let expression = probe.expression(query, run.length);
         let lines = self.range(expression, run, load).await?;
-        let mut found = Vec::new();
-        for line in lines {
-            let group = line.group(probe.labels())?;
-            // Leaving out a group that the answer has no place for would hide what it counted.
-            if let Probe::Increase(counter) = probe
-                && !counter.has(&group)
-            {
-                return Err(Reason::Unavailable);
-            }
-            for (at, value) in line.values {
-                let at = (at * 1000.0).round() as i64;
-                found.push(((probe, group.clone(), at), number(&value)?));
-            }
-        }
-        Ok(found)
+        let found = lines.into_iter().map(|line| line.found(probe));
+        let found: Vec<_> = found.collect::<Result<_, _>>()?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// When the counters were last scraped, looking back five minutes from `end` as any query does.
