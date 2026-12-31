@@ -1,4 +1,5 @@
-// The AI router page's invented records: the providers whose accounts it pools, and what is left of each quota.
+// The AI router page's invented records: the providers whose accounts it pools, and how much of their limits is left, as each of them
+// reports it. The pages say how much is used.
 
 /** A quota that starts again after `hours`. */
 export interface QuotaWindow {
@@ -81,4 +82,5 @@ export const PROVIDERS: readonly Provider[] = [
   },
 ];
 
-export const COLLECTED_AT = "29 Dec 2026, 14:02";
+/** When the accounts were asked last. */
+export const COLLECTED_AT = Date.parse("2026-12-29T14:02:00Z");

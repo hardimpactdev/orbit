@@ -204,7 +204,7 @@ and one opens the page to look something up. How they look and work is
 | Projects | production deployments, project vulnerabilities | the same, then tasks finished or visitors: three at most |
 | Instances | visitors, production deployments | the same in production, in development CPU and memory |
 | Operations | operations, with the failed ones | – |
-| AI router | tokens, the week ahead | the same of its models and accounts |
+| AI router | tokens, the week ahead; a limit says how much is used, never what is left | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
 | Schedules | runs, with the failed ones; longest run | – |
 | Databases | fullest server, slow queries | of a server: its connections by database, slow queries |

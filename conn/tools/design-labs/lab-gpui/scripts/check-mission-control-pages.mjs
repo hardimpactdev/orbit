@@ -540,6 +540,32 @@ const lists = async () => {
 };
 
 /**
+ * Runs in the page. A limit says how much of it is used, wherever it stands: the row over the list and the list have the
+ * same providers in the same order with the same number, and nothing says what is left.
+ */
+const limits = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  for (const address of ["", "&item=codex", "&item=claude"])
+    for (const state of ["ready", "all clear"]) {
+      await go(`panel=mission-control&view=ai-router${address}&state.mission-control.dashboardState=${encodeURIComponent(state)}`);
+      for (let i = 0; i < 100 && !all(".mcx-table tbody tr").length; i++) await settle();
+      await settle();
+      const where = `${address || "the list"}, ${state}`;
+      const heads = all(".mcx-table th").map((head) => head.textContent.trim());
+      const said = all(".mcx-table tbody tr").map((line) => `${line.children[0].textContent.trim()} ${line.children[heads.indexOf("Long limit used")].textContent.trim()}`);
+      const over = all(".mcx-recording-ahead .mcx-recording-entry").map((entry) => `${entry.querySelector(".mcx-recording-name").textContent} ${entry.querySelector(".mcx-recording-value").textContent.replace(" ", "")}`);
+      const missing = over.filter((words) => !said.includes(words));
+      if (!over.length || missing.length) fail("agree", `"${missing[0]}" over the list, which has ${said.join(", ")}`, where);
+      if (!address && over.join() !== said.slice(0, over.length).join()) fail("agree", `the list has another order: ${said.join(", ")}`, where);
+      if (/remaining|\bleft\b/i.test(document.querySelector(".mc-page").textContent)) fail("used", "says what is left", where);
+    }
+  return problems;
+};
+
+/**
  * One job for each page. `look` is the main script's own way to add a view to its results, `crashes` what the
  * browser threw or logged.
  */
@@ -612,6 +638,7 @@ export function pageJobs({ results, crashes }) {
           for (const value of OPENS[view] && state !== "dashboardState" ? ["all safe", "new", "one part failed", "loading", "error"] : [])
             await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
+        if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
         },
       ]),

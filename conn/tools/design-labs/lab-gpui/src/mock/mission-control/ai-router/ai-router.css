@@ -10,74 +10,31 @@
   height: 14px;
 }
 
-/* A line per quota window; the lines of two columns stand beside each other. */
-.mcx-ai-router-lines {
-  display: grid;
-  gap: 2px;
-  /* As far from the lines between the rows as other words. */
-  padding: 7px 0 8px;
-  font-variant-numeric: tabular-nums;
+/* A meter takes the room of its column, and the tracks of all rows start and end on one line. */
+.mcx-ai-router-limit .mcx-meter {
+  display: flex;
+  line-height: 20px;
 }
-.mcx-ai-router-quota {
-  display: grid;
-  grid-template-columns: minmax(34px, max-content) minmax(24px, 1fr) 36px;
-  align-items: center;
-  gap: 8px;
-  max-width: 360px;
-  color: var(--muted);
+.mcx-ai-router-limit .mcx-meter > i {
+  flex: 1;
 }
-.mcx-ai-router-quota > span:last-child {
-  color: var(--ink);
+.mcx-ai-router-limit .mcx-meter > span:first-child {
+  min-width: 2ch;
+}
+.mcx-ai-router-limit .mcx-meter > span:last-child {
+  min-width: 4ch;
   text-align: right;
-}
-.mcx-ai-router-quota > i {
-  position: relative;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--line);
-}
-.mcx-ai-router-quota b {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--ink);
-}
-/* The even pace: a line through the track, cut out of it. */
-.mcx-ai-router-quota u {
-  position: absolute;
-  top: -3px;
-  width: 2px;
-  height: 10px;
-  margin-left: -1px;
-  background: var(--ink);
-  box-shadow: 0 0 0 2px var(--side);
-}
-.mcx-ai-router-quota[data-behind] > span:last-child {
-  color: var(--state-warning);
-}
-.mcx-ai-router-quota[data-behind] b {
-  background: var(--state-warning);
 }
 .mcx-ai-router-switch {
   display: inline-flex;
   vertical-align: middle;
 }
-.mcx-ai-router-error {
-  color: var(--state-bad);
-}
 .mcx .mcx-ai-router-foot {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0 16px;
   margin: 0;
   /* Under the table's words. */
   padding: 8px calc(var(--control-inset) + var(--field-pad) + 2px);
   color: var(--muted);
   font-size: 12px;
-}
-.mcx .mcx-cards > .mcx-ai-router-foot {
-  padding: 0 var(--mcx-text);
 }
 .mcx-ai-router-code {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;

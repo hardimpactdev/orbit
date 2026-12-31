@@ -1,5 +1,5 @@
 // What is coming: when a disk is full and when an AI provider's limit is used up, each at the rate of now.
-import { PROVIDERS, type Account } from "../ai-router/fixture";
+import { PROVIDERS, type Account, type Provider } from "../ai-router/fixture";
 import { NODE_RECORDS } from "../nodes/fixture";
 
 const MINUTE = 60_000;
@@ -62,20 +62,25 @@ function limitOf(accounts: readonly Account[], label: string): Limit {
   };
 }
 
-/** The providers that report a limit, the fullest first. `calm` is a week in which none of them runs out. */
-export const outlooks = (calm = false): readonly Outlook[] => inOrder(PROVIDERS.map(({ id, name, accounts }) => ({ id, name, accounts: accountsIn(accounts, calm) })));
+/** The limits of the accounts that are on, together: shortest window first. */
+export function limitsOf(accounts: readonly Account[]): readonly Limit[] {
+  const on = accounts.filter((account) => !account.disabled && account.windows.length > 0);
+  return [...new Set(on.flatMap((account) => account.windows.map((window) => window.label)))].map((label) => limitOf(on, label));
+}
+/** The providers as the state of the fleet has them: in a calm week none of them runs out. */
+export const providersIn = (calm: boolean): readonly Provider[] => PROVIDERS.map((provider) => ({ ...provider, accounts: accountsIn(provider.accounts, calm) }));
+/** Those that report a limit, the fullest first. */
+export const outlooks = (providers: readonly Provider[]): readonly Outlook[] => inOrder(providers);
 /** The same of each account by itself. */
-export const accountOutlooks = (accounts: readonly Account[], calm = false): readonly Outlook[] =>
-  inOrder(accountsIn(accounts, calm).map((account) => ({ id: account.id, name: account.id, accounts: [account] })));
+export const accountOutlooks = (accounts: readonly Account[]): readonly Outlook[] => inOrder(accounts.map((account) => ({ id: account.id, name: account.id, accounts: [account] })));
 
-export const accountsIn = (accounts: readonly Account[], calm: boolean): readonly Account[] =>
-  calm ? accounts.map((account) => ({ ...account, windows: account.windows.map((window) => ({ ...window, remaining: Math.max(window.remaining, 62 + (window.remaining % 20)) })) })) : accounts;
+const accountsIn = (accounts: readonly Account[], calm: boolean): readonly Account[] =>
+  calm ? accounts.map(({ error: _, ...account }) => ({ ...account, windows: account.windows.map((window) => ({ ...window, remaining: Math.max(window.remaining, 62 + (window.remaining % 20)) })) })) : accounts;
 function inOrder(all: readonly { readonly id: string; readonly name: string; readonly accounts: readonly Account[] }[]): readonly Outlook[] {
   return all
     .flatMap(({ id, name, accounts }): Outlook[] => {
-      const on = accounts.filter((account) => !account.disabled && account.windows.length > 0);
-      const labels = [...new Set(on.flatMap((account) => account.windows.map((window) => window.label)))];
-      return labels.length ? [{ id, name, limits: labels.map((label) => limitOf(on, label)) }] : [];
+      const limits = limitsOf(accounts);
+      return limits.length ? [{ id, name, limits }] : [];
     })
     .sort((a, b) => b.limits.at(-1)!.used - a.limits.at(-1)!.used);
 }

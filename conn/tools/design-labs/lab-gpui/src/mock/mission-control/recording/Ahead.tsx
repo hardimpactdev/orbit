@@ -13,7 +13,8 @@ const DAY = 86_400_000;
 const SPAN = AHEAD_DAYS * DAY;
 /** How far along the week a time is, as a length in the cell. */
 const along = (time: number) => `calc(var(--control-inset) + ${Math.min(1, Math.max(0, (time - NOW) / SPAN))} * (100% - 2 * var(--control-inset)))`;
-const left = (time: number) => {
+/** How long until then: "2h 50m", "3d 14h". */
+export const until = (time: number) => {
   const all = (time - NOW) / 1000;
   return all >= 86_400 ? `${Math.floor(all / 86_400)}d ${Math.round((all % 86_400) / 3600)}h` : seconds(all);
 };
@@ -51,7 +52,7 @@ export function Ahead({
   const shorter = ({ limits }: Outlook) =>
     limits
       .slice(0, -1)
-      .map(({ label, resets, out }) => [`${label} limit`, out && `used up in ${left(out)}`, resets && `starts again in ${left(resets)}`].filter(Boolean).join(", "))
+      .map(({ label, resets, out }) => [`${label} limit`, out && `used up in ${until(out)}`, resets && `starts again in ${until(resets)}`].filter(Boolean).join(", "))
       .join(". ");
   const what = (
     <>

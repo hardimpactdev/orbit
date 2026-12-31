@@ -24,7 +24,7 @@ import { HUB, isVulnerability, urgency, useIssues, withSafety, type Issue, type 
 import { PERIODS } from "../recording/clock";
 import { PeriodFilter, useFleet, type Fleet, type FleetState } from "../recording/fleet";
 import type { History } from "../recording/history";
-import { fillingOf, NOW, outlooks, worstLimit, type Outlook } from "../recording/outlook";
+import { fillingOf, NOW, outlooks, providersIn, worstLimit, type Outlook } from "../recording/outlook";
 import { linkTo, Recording } from "../recording/Recording";
 import { NotLoaded } from "../recording/Rows";
 import { safetyOf, standingOf } from "../recording/safety";
@@ -80,7 +80,7 @@ function Overview({ fleet, issues, open }: { fleet: Fleet; issues: Issues; open:
   const calm = !!scene.calm;
   const all = useMemo(() => withSafety(issues, history.safety), [issues, history]);
   const [retried, setRetried] = useState(false);
-  const providers = useMemo(() => (state === "new" ? [] : outlooks(calm)), [state, calm]);
+  const providers = useMemo(() => (state === "new" ? [] : outlooks(providersIn(calm))), [state, calm]);
   const waiting = state === "loading";
   const notes: Record<string, ReactNode> = {};
   if (state === "one part failed" && !retried)
