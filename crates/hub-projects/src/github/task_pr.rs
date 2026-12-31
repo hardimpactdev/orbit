@@ -110,15 +110,14 @@ struct PullRepo {
 }
 
 #[derive(Serialize)]
-struct Text<'a> {
-    title: &'a str,
+struct Update<'a> {
     body: &'a str,
 }
 
 #[derive(Serialize)]
 struct Open<'a> {
-    #[serde(flatten)]
-    text: Text<'a>,
+    title: &'a str,
+    body: &'a str,
     head: &'a str,
     base: &'a str,
     draft: bool,
@@ -345,10 +344,6 @@ async fn publish(
 ) -> HostResult<Pull> {
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(api, token, method, path);
-    let text = Text {
-        title: &review.title,
-        body: &review.body,
-    };
     let commit = review.commit.as_str();
     let open = branch
         .open_pull(commit, &HEAD_LAG, || list(api, token, branch))
@@ -358,7 +353,8 @@ async fn publish(
             send(
                 call(Method::POST, &path)
                     .json_body(&Open {
-                        text,
+                        title: &review.title,
+                        body: &review.body,
                         head: branch.head,
                         base: branch.base,
                         draft: review.draft,
@@ -367,11 +363,11 @@ async fn publish(
             )
             .await?
         }
-        // Only edit the review text. An existing draft stays under its owner’s control.
+        // Preserve the existing title and draft status, including edits made on GitHub.
         Target::Update(number) => {
             send(
                 call(Method::PATCH, &format!("{path}/{number}"))
-                    .json_body(&text)
+                    .json_body(&Update { body: &review.body })
                     .map_err(|_| failed())?,
             )
             .await?
@@ -434,19 +430,29 @@ mod tests {
         (result, reads.get())
     }
 
-    #[tokio::test]
-    async fn draft_publication_requires_the_task_repository_and_base() {
+    #[test]
+    fn only_opening_a_pull_request_sets_its_title() {
         let payload = serde_json::to_value(Open {
-            text: Text {
-                title: "Checked branch",
-                body: "Review pending",
-            },
+            title: "Checked branch",
+            body: "Review pending",
             head: "task-1",
             base: "main",
             draft: true,
         })
         .unwrap();
-        assert_eq!(payload["draft"], true);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "title": "Checked branch", "body": "Review pending",
+                "head": "task-1", "base": "main", "draft": true
+            })
+        );
+        let update = serde_json::to_value(Update { body: "Reviewed" }).unwrap();
+        assert_eq!(update, serde_json::json!({"body": "Reviewed"}));
+    }
+
+    #[tokio::test]
+    async fn draft_publication_requires_the_task_repository_and_base() {
         for alter in [
             (|p: &mut Pull| p.base.name = "release".into()) as fn(&mut Pull),
             |p| p.head.repo.as_mut().unwrap().full_name = "fork/shop".into(),

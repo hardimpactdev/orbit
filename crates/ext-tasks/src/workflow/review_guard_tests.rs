@@ -3783,7 +3783,18 @@ async fn assumptions_show_on_the_review_and_the_pull_request_of_their_delivery(_
         "{context}"
     );
     assert!(!policy.contains("Kept the label."));
+    tasks_store::sql("UPDATE tasks SET number = 928 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
     let draft = publication(task).await.unwrap().unwrap();
+    assert!(
+        draft.body.starts_with("Orbit task PPP-928."),
+        "{}",
+        draft.body
+    );
     assert!(
         draft.body.contains(
             "are pending.\n\nReversible assumptions of this delivery:\n\n    Sorted by name. ``` "

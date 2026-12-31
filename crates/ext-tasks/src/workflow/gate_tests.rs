@@ -332,6 +332,7 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
         "validation_failed"
     );
 
+    set("UPDATE tasks SET number = 927 WHERE id = ?1", task).await;
     let reason = "The name follows the module.";
     let outcome = step(
         &fake,
@@ -358,7 +359,9 @@ async fn an_override_publishes_a_rejected_commit_with_its_reason_recorded(_app: 
             .unwrap()
             .is_none()
     );
-    assert!(!fake.pull_text.lock().unwrap().contains(reason));
+    let body = fake.pull_text.lock().unwrap().clone();
+    assert!(body.starts_with("Orbit task PPP-927."), "{body}");
+    assert!(!body.contains(reason));
     assert_eq!(
         kinds(task).await,
         [("review_override".into(), Some(reason.into()))]

@@ -18,11 +18,11 @@ Keep the receipt out of the working tree.
 EOF
 ```
 
-Describe what you verified in `verification_summary`. On a repair, name every
-finding ID from the prompt with what you changed and the evidence that its
-condition holds. Omit `candidate_commit`
-to use the checkout's `HEAD`. The optional `check_results` field defaults to
-`[]`. Each entry needs a nonblank `command` and a `status` of `passed`,
+Describe what you verified in `verification_summary`. Report only commands
+you ran yourself. On a repair, name every finding ID from the prompt with
+what you changed and the evidence that its condition holds. Omit
+`candidate_commit` to use the checkout's `HEAD`. The optional `check_results`
+field defaults to `[]`. Each entry needs a nonblank `command` and a `status` of `passed`,
 `failed` or `skipped`. Never claim an unrun command passed.
 
 When the brief leaves a minor, reversible choice open, pick a sensible default,
@@ -65,9 +65,13 @@ objective its evidence as text. Follow what the Project's own proof rules ask.
 
 Include `objective_evidence` in deliveries and approved reviews, including
 repairs. Give each saved objective ID exactly once with nonblank evidence.
-Orbit refuses a delivery with a missing, blank, repeated or unknown ID, then
-runs the configured objective commands itself. Uncommitted work, an unusable
-receipt and a failed objective command share one correction before review.
+Orbit refuses a delivery with a missing, blank, repeated or unknown ID.
+After delivery, Orbit automatically runs the Project's configured checks
+(`task_check`) and objective commands. Reviewers must distinguish these
+results from hosted CI.
+
+Uncommitted work, an unusable receipt and a failed objective command share
+one correction before review.
 Reviewers assess each criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
 
@@ -148,6 +152,9 @@ Reviewers have no shell, write or delegation access.
 
 - `approved`: you verified the commit and it has no blocking defect. Include
   an empty `blocking_findings` list and the pull request `title` and `body`.
+  Both must describe the full task change across the whole pull request.
+  On repair reviews and CI fixes after approval, never narrow either field
+  to the latest commit.
 - `changes_requested`: the commit has a blocking defect with both a real
   trigger (normal use or one likely failure) and a material effect (data loss,
   security hole, crash/hang, stopping live work, broken contract/required

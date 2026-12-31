@@ -794,6 +794,8 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 let pull = gh.pulls.get_mut(&61).unwrap();
                 pull["head"]["sha"] = json!(MOVED);
                 pull["draft"] = json!(draft);
+                pull["title"] = json!("Edited on GitHub");
+                pull["body"] = json!("Previous review");
                 gh.ci_reads
             };
             let updated = host
@@ -816,7 +818,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 let gh = github.lock().unwrap();
                 assert_eq!(
                     (&gh.pulls[&61]["title"], &gh.pulls[&61]["body"]),
-                    (&json!("Ready"), &json!("Reviewed"))
+                    (&json!("Edited on GitHub"), &json!("Reviewed"))
                 );
             }
             assert_eq!(github.lock().unwrap().ci_reads, reads);

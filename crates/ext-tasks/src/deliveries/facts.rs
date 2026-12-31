@@ -36,9 +36,7 @@ pub(super) struct Facts {
 
 impl Facts {
     pub(super) async fn read(row: &Row) -> HostResult<Self> {
-        let project = store::project(row.project_id).await?.ok_or_else(|| {
-            crate::database_error(laravel::Error::msg("the task's Project is gone"))
-        })?;
+        let project = row.project().await?;
         let status = tasks::status_of(row)?;
         let place = match &row.owner {
             Some(owner) => Place::of(owner, row.id).await?,
@@ -50,7 +48,7 @@ impl Facts {
         let gate = standing.gate;
         let task = DeliveredTask {
             task_id: row.id,
-            task_key: key(&project.code, row.number),
+            task_key: store::task_key(&project.code, row.number),
             project_slug: project.slug,
             title: row.title.clone(),
             mode: row.mode.as_str().to_owned(),
@@ -276,11 +274,6 @@ pub(super) async fn live(
     })
 }
 
-fn key(code: &str, number: Option<i64>) -> String {
-    // Only a historical subtask has no number, and none has an owner.
-    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
-}
-
 /// The task's bound task instance.
 struct Instance {
     id: i64,
@@ -445,7 +438,7 @@ impl Place {
         .map(|row| {
             Ok(Link {
                 id: row.try_get(0)?,
-                key: key(&row.try_get::<String>(1)?, row.try_get(2)?),
+                key: store::task_key(&row.try_get::<String>(1)?, row.try_get(2)?),
                 ended: row.try_get(3)?,
                 blockers: serde_json::from_str(&row.try_get::<String>(4)?)
                     .map_err(|error| laravel::Error::msg(format!("task blockers: {error}")))?,

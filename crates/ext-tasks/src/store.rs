@@ -112,7 +112,22 @@ pub(crate) struct Row {
     pub deploy: Box<Deploy>,
 }
 
+/// Only historical subtasks lack a Project number.
+pub(crate) fn task_key(code: &str, number: Option<i64>) -> String {
+    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+}
+
 impl Row {
+    pub(crate) async fn project(&self) -> Result<Project> {
+        Ok(project(self.project_id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("the task's Project is gone"))?)
+    }
+
+    pub(crate) async fn key(&self) -> Result<String> {
+        Ok(task_key(&self.project().await?.code, self.number))
+    }
+
     /// The attention that holds the task's work: any but one that is only about its owner
     /// ([`AttentionReason::owner_unreachable`]). Whatever decides if work goes on asks this, never `attention` itself.
     pub(crate) fn hold(&self) -> Option<&Attention> {
