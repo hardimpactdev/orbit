@@ -1117,8 +1117,8 @@ pub(crate) async fn clear_wake(task: i64) -> Result<bool> {
     Ok(waited)
 }
 
-/// Records, in the caller's transaction, why the task's requested wake waits for slots, keeping the first time it began
-/// to. A task without a requested wake records nothing. Answers whether the wait or its message changed.
+/// Records, in the caller's transaction, why the requested wake waits, keeping the time it first began waiting.
+/// A task without a requested wake records nothing. Answers whether the wait or its message changed.
 pub(crate) async fn defer_wake(
     task: i64,
     code: &str,
@@ -1140,7 +1140,7 @@ pub(crate) async fn defer_wake(
         > 0)
 }
 
-/// The task's wake waits for slots no more. Answers whether it did.
+/// Clears any wake wait. Answers whether it changed.
 pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
     Ok(sql(
         "UPDATE task_instances SET wake_waiting_code = NULL, wake_waiting_message = NULL,
@@ -1159,17 +1159,18 @@ pub(crate) struct LinuxWake {
     pub instance: i64,
     pub requested_at: String,
     /// It was refused its slots and waits for them.
-    pub waiting: bool,
+    pub waiting_for_slots: bool,
 }
 
 /// The requested Linux wakes, in request order.
 pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
     sql(
-        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS NOT NULL
+        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS ?1
          FROM task_instances
          WHERE wake_requested_at IS NOT NULL AND host IS NULL AND instance_id IS NOT NULL
          ORDER BY wake_requested_at, task_id",
     )?
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
     .await?
     .iter()
@@ -1178,7 +1179,7 @@ pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
             task: r.try_get(0)?,
             instance: r.try_get(1)?,
             requested_at: r.try_get(2)?,
-            waiting: r.try_get(3)?,
+            waiting_for_slots: r.try_get(3)?,
         })
     })
     .collect()
@@ -1195,8 +1196,8 @@ pub(crate) async fn wake_operation(task: i64) -> Result<Option<String>> {
     )
 }
 
-/// Records the task's running `tasks.wake` Operation; `None` once it ended. An admitted wake waits for slots no more:
-/// call it in the transaction that admits it. Answers whether the wake waited for them.
+/// Records the task's running `tasks.wake` Operation; `None` once it ended. An admitted wake no longer waits:
+/// call it in the transaction that admits it. Answers whether the wake was waiting.
 pub(crate) async fn set_wake_operation(task: i64, operation: Option<&str>) -> Result<bool> {
     let waited = operation.is_some() && clear_wake_waiting(task).await?;
     sql("UPDATE task_instances SET wake_operation_id = ?2 WHERE task_id = ?1")?

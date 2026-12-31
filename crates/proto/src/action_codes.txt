@@ -630,6 +630,7 @@ instance.lifecycle_conflict
 instance.limits_unreadable
 instance.log_unreadable
 instance.logs
+instance.logs_unsupported
 instance.mail_unreachable
 instance.mailpit_setup
 instance.nested_detach_unsafe
