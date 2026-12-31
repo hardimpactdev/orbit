@@ -1458,12 +1458,16 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         c.owner = None;
     }
     let before = task.clone();
-    // Only a manual task that waits takes a new brief or objectives after its start.
     let edits = current.active() && (c.brief.is_some() || c.objectives.is_some());
-    if edits && task.mode.is_manual() {
-        crate::workflow::gate::check_edit(&task).await?;
-    } else if edits {
-        return Err(not_in_backlog());
+    if edits {
+        if !task.mode.is_manual() {
+            return Err(not_in_backlog());
+        }
+        if c.objectives.is_some() {
+            crate::workflow::gate::check_objective_edit(&task).await?;
+        } else {
+            crate::workflow::gate::check_brief_edit(&task).await?;
+        }
     }
     if c.blocked_by.is_some() && !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
         return Err(Refusal::conflict(

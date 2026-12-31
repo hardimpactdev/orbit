@@ -189,6 +189,7 @@ pub struct ScriptedHost {
     sent: Receiver<ClientToHost>,
     page: PageId,
     document: u64,
+    revision: u64,
 }
 
 impl std::fmt::Debug for ScriptedHost {
@@ -218,6 +219,7 @@ impl Default for ScriptedHost {
             sent,
             page: PageId(0),
             document: 1,
+            revision: 1,
         }
     }
 }
@@ -320,6 +322,26 @@ impl ScriptedHost {
         });
     }
 
+    /// The page's snapshot says from now on that it is at `url`.
+    pub fn show(&mut self, url: &str) {
+        self.revision += 1;
+        let shown = snapshot(self.page, self.revision, url, "one", false);
+        push(&mut self.fx.host, &HostToClient::Snapshot(shown));
+        // A snapshot is no event. The next event comes after it.
+        self.console("");
+    }
+
+    /// The next load a view asks for.
+    pub fn next_navigation(&mut self) -> SentNavigation {
+        loop {
+            match must(self.sent.recv_timeout(STEP), "host recv") {
+                ClientToHost::Navigate { url, .. } => return SentNavigation::To(url),
+                ClientToHost::History { delta: 0, .. } => return SentNavigation::Reload,
+                _ => {}
+            }
+        }
+    }
+
     /// The next script a view sends.
     pub fn next_script(&mut self) -> SentScript {
         loop {
@@ -361,6 +383,15 @@ impl ScriptedHost {
             },
         );
     }
+}
+
+/// A load a view asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentNavigation {
+    /// Going to an address, which starts no document when only its `#` part is new.
+    To(String),
+    /// Loading the shown document again.
+    Reload,
 }
 
 /// Which frame of a page a load belongs to.

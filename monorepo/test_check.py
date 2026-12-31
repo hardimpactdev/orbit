@@ -2673,7 +2673,8 @@ esac
             "calls beside NATS": suite("orbit-agent", library, "hub_calls::tests::live_nats_", limit, "--ignored"),
             "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
             "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
-                                          "executor::database::", "executor::bus::", limit),
+                                          "executor::database::", "executor::bus::",
+                                          "executor::hub_switch::bus_tests::", limit),
             "agent settings": suite("orbit-agent", binary, "egress_policy::", "observer::websocket_apps::",
                                     "ai_forwarder::", "github_credentials::", "wake::", limit,
                                     *(part for name in check.AGENT_BUS_PROOF_SUITES["agent settings"].skip

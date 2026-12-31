@@ -11,6 +11,7 @@ pub const INPUT_FIELDS: &[(&str, &[&str])] = &[
     ("node:add", &["name", "platform"]),
     ("node:update", &["name", "platform"]),
     ("node:action", &["kind"]),
+    ("node:firewall-access:set", &["access"]),
     ("node:role:add", &["role"]),
     ("node:role:remove", &["purge_data"]),
     ("node:pool:expand", &["pool", "size"]),

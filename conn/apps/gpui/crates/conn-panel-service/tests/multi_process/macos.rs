@@ -131,6 +131,14 @@ const SCENARIOS: &[(&str, fn())] = &[
         relays::event_streams_survive_a_killed_shell_and_recover_on_attach,
     ),
     (
+        "a_new_event_stream_starts_with_what_was_pushed_before_it",
+        relays::a_new_event_stream_starts_with_what_was_pushed_before_it,
+    ),
+    (
+        "a_hub_read_answers_again_after_an_outage_on_the_same_bridge",
+        relays::a_hub_read_answers_again_after_an_outage_on_the_same_bridge,
+    ),
+    (
         "the_grace_queue_rechecks_and_bounds_waiting_requests",
         relays::the_grace_queue_rechecks_and_bounds_waiting_requests,
     ),

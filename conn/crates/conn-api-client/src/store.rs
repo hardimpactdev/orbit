@@ -456,10 +456,15 @@ pub fn read_project_from_file(path: &Path, project_key: &str) -> Option<ApiProje
     load_store_file(path).by_project_key.remove(project_key)
 }
 
-/// The on-disk bucket for one environment's API requests. Only the primary
-/// environment may claim requests saved before buckets included an environment.
+/// The scope value General's requests are read and saved under, where a project's scope has its
+/// project id. Project ids are trimmed, so none can start with a space and equal it.
+pub const GENERAL_REQUESTS_SCOPE: &str = " general";
+
+/// The on-disk bucket for API requests: one environment's project, or General on this Mac. Only
+/// the primary environment may claim requests saved before buckets included an environment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiProjectScope {
+    /// The project id, or [`GENERAL_REQUESTS_SCOPE`].
     pub project: String,
     key: String,
     primary: bool,
@@ -478,6 +483,29 @@ impl ApiProjectScope {
             key: format!("env/{}/{environment}/{project}", environment.len()),
             primary,
         })
+    }
+
+    /// General: requests that belong to no project, kept per Mac. Only a panel that was made for
+    /// General has this scope; a missing project never leads here.
+    #[must_use]
+    pub fn general() -> Self {
+        Self {
+            project: GENERAL_REQUESTS_SCOPE.to_owned(),
+            // A project's key names its environment, which is never empty. The `env/` start also
+            // keeps the bucket from being claimed as a legacy one, whatever a project is called.
+            key: "env/0//general".to_owned(),
+            primary: false,
+        }
+    }
+
+    /// The scope a shell names to the panel service by its parts: General has no environment and
+    /// [`GENERAL_REQUESTS_SCOPE`] as its project, anything else is a project ([`Self::new`]).
+    #[must_use]
+    pub fn from_parts(environment: &str, project: &str, primary: bool) -> Option<Self> {
+        if environment.is_empty() && project == GENERAL_REQUESTS_SCOPE {
+            return Some(Self::general());
+        }
+        Self::new(environment, project, primary)
     }
 
     #[must_use]
@@ -1022,5 +1050,76 @@ mod tests {
             Some("r2"),
             "untouched selection yields"
         );
+    }
+
+    fn one_request(url: &str) -> ApiProjectRequests {
+        let request = ApiRequestDraft {
+            url: url.to_owned(),
+            ..ApiRequestDraft::new(None)
+        };
+        ApiProjectRequests {
+            selected_id: Some(request.id.clone()),
+            requests: vec![request],
+        }
+    }
+
+    #[test]
+    fn general_requests_scope_is_no_project_and_takes_no_legacy_bucket() {
+        let general = ApiProjectScope::general();
+        assert_eq!(
+            ApiProjectScope::from_parts("", GENERAL_REQUESTS_SCOPE, false),
+            Some(general.clone()),
+            "named by its parts"
+        );
+        assert_eq!(
+            ApiProjectScope::from_parts("env-a", "proj", true),
+            ApiProjectScope::new("env-a", "proj", true),
+            "a project by its parts"
+        );
+        for project in ["", " "] {
+            assert_eq!(ApiProjectScope::new("env-a", project, true), None);
+            assert_eq!(ApiProjectScope::from_parts("env-a", project, true), None);
+            assert_eq!(ApiProjectScope::from_parts("", project, true), None);
+        }
+        assert_eq!(
+            ApiProjectScope::new("", GENERAL_REQUESTS_SCOPE, true),
+            None,
+            "an older service knows no such scope, so it saves nothing"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api-requests.json");
+        write_project_to_file(
+            &path,
+            general.key(),
+            None,
+            one_request("https://general.test"),
+        )
+        .expect("a saved General request");
+        // Projects called like General's scope or key, in the environment that may claim legacy
+        // buckets: each has a bucket of its own and none takes General's.
+        for name in ["general", GENERAL_REQUESTS_SCOPE, general.key()] {
+            let project = ApiProjectScope::new("env-a", name, true).expect("a project scope");
+            assert_ne!(project.key(), general.key(), "{name:?}");
+            assert_ne!(project.project, general.project, "{name:?}");
+            project.migrate_legacy(&path).expect("migration");
+            assert_eq!(
+                read_project_from_file(&path, project.key()),
+                None,
+                "{name:?}"
+            );
+        }
+        // Buckets saved before keys had an environment stay where they are.
+        for legacy in ["general", "", "default", "env:/repo"] {
+            write_project_to_file(&path, legacy, None, one_request("https://legacy.test"))
+                .expect("a legacy bucket");
+        }
+        let before = load_store_file(&path);
+        general.migrate_legacy(&path).expect("nothing to migrate");
+        let after = load_store_file(&path);
+        assert_eq!(after, before);
+        let kept = after.project(general.key()).expect("General's bucket");
+        assert_eq!(kept.requests.len(), 1);
+        assert_eq!(kept.requests[0].url, "https://general.test");
     }
 }

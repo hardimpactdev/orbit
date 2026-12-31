@@ -54,8 +54,10 @@ fn ssh_ports(host: &HostFirewall<'_, &TestKernel>) -> Vec<u16> {
     state.ssh_ports.unwrap().into_iter().collect()
 }
 
+/// Where the node says it stands, in its state report and in its answer alike.
 fn standing(host: &HostFirewall<'_, &TestKernel>) -> Option<Unconfirmed> {
     let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+    assert_eq!(host.list().unwrap().unconfirmed, state.unconfirmed);
     state.unconfirmed
 }
 
@@ -917,7 +919,7 @@ fn a_rejected_local_candidate_is_not_retried_in_a_loop() {
     assert!(opens(&kernel.ruleset(), "floor:role-https"));
 }
 
-fn credentials(dir: &tempfile::TempDir) -> PathBuf {
+pub(in crate::executor) fn credentials(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("nats.nkey");
     let seed = nkeys::KeyPair::new_user().seed().unwrap();
     fs::write(&path, format!("{seed}\n")).unwrap();
@@ -927,8 +929,7 @@ fn credentials(dir: &tempfile::TempDir) -> PathBuf {
 
 fn hub(dir: &tempfile::TempDir, url: String) -> Hub {
     Hub::over(Broker {
-        bootstrap: url,
-        switch: crate::hub_switch::Store::in_state_dir(dir.path()),
+        active: crate::executor::hub_switch::Broker::new(&url),
         credentials: credentials(dir),
         node: "n1".into(),
         prefix: "orbit".into(),
@@ -1065,7 +1066,7 @@ fn path_to(broker: &str) -> Way {
 }
 
 /// Answers the confirmation requests of `node` with what `change` makes of the right answer.
-async fn answers(
+pub(in crate::executor) async fn answers(
     client: &async_nats::Client,
     node: &str,
     change: impl Fn(Value) -> Value + Send + 'static,

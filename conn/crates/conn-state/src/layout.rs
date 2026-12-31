@@ -78,6 +78,12 @@ impl RightPanelTab {
         }
     }
 
+    /// Whether `raw` is a name the retired pull request surfaces were saved under.
+    pub(crate) fn names_retired_pull_requests(raw: &str) -> bool {
+        matches!(raw, "pull-request" | "pull-requests")
+            || raw.strip_prefix(Self::ADDON_PREFIX) == Some(RETIRED_PULL_REQUEST_ADDON_ID)
+    }
+
     /// Parses the wire/storage representation produced by [`Self::as_serialized_str`].
     ///
     /// The retired built-in strings `"api"`, `"mcp"` and `"linked-items"` decode straight into
@@ -96,7 +102,7 @@ impl RightPanelTab {
             "database" => Some(Self::Database),
             "mcp" => Some(Self::Addon(MCP_ADDON_ID.to_owned())),
             "tasks" => Some(Self::Addon(RETIRED_TASKS_ADDON_ID.to_owned())),
-            "pull-request" | "pull-requests" => {
+            raw if Self::names_retired_pull_requests(raw) => {
                 Some(Self::Addon(MISSION_CONTROL_ADDON_ID.to_owned()))
             }
             "linked-items" => Some(Self::Addon(LINKED_ITEMS_ADDON_ID.to_owned())),
@@ -105,10 +111,6 @@ impl RightPanelTab {
             other => other
                 .strip_prefix(Self::ADDON_PREFIX)
                 .filter(|id| !id.is_empty())
-                .map(|id| match id {
-                    RETIRED_PULL_REQUEST_ADDON_ID => MISSION_CONTROL_ADDON_ID,
-                    id => id,
-                })
                 .map(|id| Self::Addon(id.to_owned())),
         }
     }

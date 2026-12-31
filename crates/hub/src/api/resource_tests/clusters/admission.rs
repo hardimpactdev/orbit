@@ -967,7 +967,7 @@ async fn make_switchable(s: &TestState, node: &str) {
 
     make_strict(s, node).await;
     fake::make_switchable(s, node).await;
-    let back = orbit_hub_core::firewall::snapshot::switch::start(s, node, Access::Legacy).await;
+    let back = orbit_hub_core::firewall::fake::switch(s, node, Access::Legacy).await;
     let back = back.unwrap().expect("it was strict").id;
     let done = crate::api::tests::finished(s, &back.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
@@ -1025,7 +1025,7 @@ async fn a_private_route_moves_only_where_its_router_gets_in(app: Application) {
 
     admit(&s, rule).await;
     use orbit_proto::firewall::exposure::Access;
-    let back = orbit_hub_core::firewall::snapshot::switch::start(&s, "destination", Access::Legacy);
+    let back = orbit_hub_core::firewall::fake::switch(&s, "destination", Access::Legacy);
     let back = back.await.unwrap().unwrap().id;
     crate::api::tests::finished(&s, &back.to_string()).await;
     let op = transfer().await;
@@ -1120,8 +1120,7 @@ async fn a_member_switches_while_the_candidate_prepares(
             let former = (!direct).then_some("router");
             assert_eq!(cluster.active_router(), former);
             admit(&s, rule).await;
-            let back =
-                orbit_hub_core::firewall::snapshot::switch::start(&s, "existing", Access::Legacy);
+            let back = orbit_hub_core::firewall::fake::switch(&s, "existing", Access::Legacy);
             let back = back.await.unwrap().unwrap().id;
             crate::api::tests::finished(&s, &back.to_string()).await;
             continue;
@@ -1436,8 +1435,7 @@ async fn the_proxies_of_a_router_wait_for_a_switch(app: Application, change: Pro
         assert_eq!(proxies(), before);
         assert_eq!(selected().await, served);
         if !reverts {
-            let back =
-                orbit_hub_core::firewall::snapshot::switch::start(&s, member, Access::Legacy);
+            let back = orbit_hub_core::firewall::fake::switch(&s, member, Access::Legacy);
             let back = back.await.unwrap().unwrap().id;
             crate::api::tests::finished(&s, &back.to_string()).await;
         }

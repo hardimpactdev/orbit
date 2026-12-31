@@ -460,6 +460,7 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "test_bus.rs",
         "conn_relay/bus.rs",
         "conn_relay/bus_tests.rs",
+        "executor/hub_switch/bus_tests.rs",
         "macos/bus_tests.rs",
     ];
     let own = own.map(|name| src.join(name));

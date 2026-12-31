@@ -57,6 +57,7 @@ pub mod thread_tabs;
 mod timeline;
 mod turn_window;
 pub mod visits;
+mod window_groups;
 
 pub use conn_contract::{
     AnnotationCapture, AnnotationRecord, AnnotationRecordSource, AnnotationStatus,
@@ -174,3 +175,7 @@ pub use crate::timeline::{
     subagent_detail, subagent_detail_markdown, subagent_settled, subagent_status_visual,
 };
 pub use crate::turn_window::{Earlier, Seek, TURN_PAGE, TurnWindow};
+pub use crate::window_groups::{
+    ClosedPanel, GroupWindowBounds, GroupWindowMode, MacSeed, PanelRefused, PublicTabId,
+    WindowGroup, WindowGroupId, WindowGroups, WindowPanel, WindowPanelId,
+};

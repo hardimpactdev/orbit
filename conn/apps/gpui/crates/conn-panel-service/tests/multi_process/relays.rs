@@ -1063,6 +1063,197 @@ pub(super) fn event_streams_survive_a_killed_shell_and_recover_on_attach() {
     shutdown(next);
 }
 
+/// The two events a new stream starts with: whether the owner is connected, and the Orbit status.
+fn starts_with(session: &SessionSnapshot) -> (bool, String) {
+    let mut events = Events::open(session);
+    let mut next = |name: &str| {
+        let (told, data) = events.next(Duration::from_secs(5)).expect("initial");
+        assert_eq!(told, name, "in this order");
+        data
+    };
+    let connected = next("connection")["connected"].as_bool().expect("bool");
+    let status = next("orbit.tasks.status")["status"].clone();
+    (connected, status.as_str().expect("status").to_owned())
+}
+
+/// The follower connects after the session was made, loses the Hub and finds it again. A page
+/// that reloads, or opens its stream again, starts with the status of that moment.
+pub(super) fn a_new_event_stream_starts_with_what_was_pushed_before_it() {
+    const PAGE: &str = "https://mission-control.test";
+    let dir = scratch();
+    let mut made = bridged("u1");
+    made.is_remote = true;
+    made.mounted_origin = Some(PAGE.into());
+    made.orbit_tasks_status = OrbitTasksStatus::Connecting;
+    let mut client = connect(&options(dir.path()));
+    let session = create(&mut client, made.clone());
+    let mut open = Events::open(&session);
+    for name in ["connection", "orbit.tasks.status"] {
+        let (told, _) = open.next(Duration::from_secs(5)).expect("initial");
+        assert_eq!(told, name, "in this order");
+    }
+    assert_eq!(
+        starts_with(&session),
+        (false, "connecting".to_owned()),
+        "as made"
+    );
+
+    let told = |status: &str| SseEvent {
+        name: SseEventName::OrbitTasksStatus,
+        data: json!({ "status": status }),
+    };
+    for status in ["live", "polling", "live"] {
+        client
+            .send(&ShellToService::PushSseEvent {
+                session_id: session.session_id,
+                event: told(status),
+            })
+            .expect("push");
+        // The page that was there hears it once; whoever comes after it starts with it.
+        assert_eq!(
+            open.next(Duration::from_secs(5)),
+            Some(("orbit.tasks.status".to_owned(), json!({ "status": status }))),
+            "the open stream"
+        );
+        assert_eq!(
+            starts_with(&session),
+            (false, status.to_owned()),
+            "a new stream"
+        );
+    }
+
+    // A broadcast is no different, and what is no status is not taken for one.
+    for (event, wanted) in [(told("polling"), "polling"), (told("offline"), "polling")] {
+        let data = event.data.clone();
+        client
+            .send(&ShellToService::BroadcastSseEvent {
+                upstream_key: "u1".into(),
+                event,
+            })
+            .expect("broadcast");
+        let (_, told) = open.next(Duration::from_secs(5)).expect("told");
+        assert_eq!(told, data, "the open stream");
+        assert_eq!(starts_with(&session).1, wanted, "a new stream");
+    }
+
+    // The configuration still decides when it changes, and a shell that takes the session over
+    // as it is finds the status that was pushed last.
+    let mut now = made;
+    now.upstream_connected = true;
+    now.orbit_tasks_status = OrbitTasksStatus::Live;
+    update(&mut client, session.session_id, now.clone());
+    assert_eq!(
+        starts_with(&session),
+        (true, "live".to_owned()),
+        "configured"
+    );
+    client
+        .send(&ShellToService::PushSseEvent {
+            session_id: session.session_id,
+            event: told("polling"),
+        })
+        .expect("push");
+    let mut next = connect(&options(dir.path()));
+    let taken = attach_with(&mut next, session.session_id, None);
+    assert_eq!(
+        taken.config.orbit_tasks_status,
+        OrbitTasksStatus::Polling,
+        "taken over"
+    );
+    assert_eq!(
+        starts_with(&session),
+        (true, "polling".to_owned()),
+        "taken over"
+    );
+
+    // The status is only for the page: another origin, another token and a page whose switch was
+    // taken get none of it.
+    let events = |headers: &str| {
+        let (status, body) =
+            request(session.port, "GET", "/conn/events", headers, &[]).expect("an answer");
+        (status, String::from_utf8_lossy(&body).contains("polling"))
+    };
+    let bearer = auth(&session);
+    for origin in ["https://evil.test", "http://127.0.0.1:9", "null"] {
+        let headers = format!("{bearer}Origin: {origin}\r\n");
+        assert_eq!(events(&headers), (403, false), "{origin}");
+    }
+    let forged = format!(
+        "Authorization: Bearer {}\r\nOrigin: {PAGE}\r\n",
+        "0".repeat(64)
+    );
+    assert_eq!(events(&forged), (401, false), "another token");
+    now.capabilities.api_send = false;
+    update(&mut next, session.session_id, now);
+    next.send(&ShellToService::PushSseEvent {
+        session_id: session.session_id,
+        event: told("live"),
+    })
+    .expect("push");
+    let own = format!("{bearer}Origin: {PAGE}\r\n");
+    assert_eq!(events(&own), (403, false), "revoked");
+    drop(client);
+    shutdown(next);
+}
+
+/// The network goes away under a kept connection, and the Hub with it. Once they are back the
+/// page's next read is answered: same service, same session, same token.
+pub(super) fn a_hub_read_answers_again_after_an_outage_on_the_same_bridge() {
+    /// Serves one connection: answers `answers` requests on it, then stays silent until it closes.
+    fn serve(listener: &TcpListener, answers: usize) {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut chunk = [0u8; 4096];
+        for _ in 0..answers {
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            stream.write_all(answer).expect("answer");
+        }
+        while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
+    }
+
+    let dir = scratch();
+    let mut client = connect(&options(dir.path()));
+    let session = create(&mut client, bridged("u1"));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let read = || {
+        let mut body = send_body(&format!("http://{address}/api/v1/nodes"));
+        body["timeoutMs"] = json!(1000);
+        let (status, answer) = call(&session, "POST", "/api/send", &body);
+        assert_eq!(status, 200, "the bridge itself answers");
+        answer
+    };
+
+    // The first connection is kept, and dead by the second read.
+    let server = std::thread::spawn(move || {
+        serve(&listener, 1);
+        listener
+    });
+    assert_eq!(read()["body"], "ok", "before the outage");
+    assert_eq!(
+        read()["error"],
+        "The request timed out.",
+        "a dead connection"
+    );
+    // Nobody is there at all.
+    drop(server.join().expect("the silent server"));
+    assert!(read()["error"].is_string(), "the Hub is away");
+    // It is back at its address.
+    let listener = TcpListener::bind(address).expect("bind again");
+    let server = std::thread::spawn(move || serve(&listener, 1));
+    let answer = read();
+    assert_eq!(answer["error"], Value::Null, "answered again");
+    assert_eq!(answer["body"], "ok", "answered again");
+    shutdown(client);
+    server.join().expect("the server");
+}
+
 pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
     let dir = scratch();
     let mut options = options(dir.path());

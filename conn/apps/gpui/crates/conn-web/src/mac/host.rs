@@ -432,6 +432,30 @@ pub(crate) fn pump() {
     }
 }
 
+wrap_task! {
+    struct SleepTask {
+        duration: Duration,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            std::thread::sleep(self.duration);
+        }
+    }
+}
+
+/// Keeps one of Chromium's file threads busy for `duration`. CEF posts such work as
+/// shutdown-blocking, so a [`shutdown_pumped`] right after waits for it. `false` when Chromium
+/// does not run.
+pub(crate) fn hold_shutdown(duration: Duration) -> bool {
+    INITIALIZED.load(Ordering::Acquire)
+        && !SHUT_DOWN.load(Ordering::Acquire)
+        && post_task(
+            ThreadId::FILE_USER_BLOCKING,
+            Some(&mut SleepTask::new(duration)),
+        ) != 0
+}
+
 /// Shuts down CEF started with [`start_pumped`]; every view must be closed and pumped out
 /// first. Then releases the browser profile, also when the start failed after taking it, so the
 /// caller may hand the profile on as soon as this returns. Idempotent.
@@ -686,6 +710,14 @@ pub extern "C" fn conn_cef_run_message_loop() {
 /// turns off the back/forward cache: each history step must commit a new document, so the host's
 /// document identity, its per-document secrets and its script bindings never come back with a
 /// restored one.
+///
+/// The host also turns off Chromium's teardown watchdog (`chrome/browser/shutdown_watchdog_mac.cc`),
+/// which calls `_exit(RESULT_CODE_HUNG)`, status 2, when `cef::shutdown()` is not done 10 seconds
+/// after it began. On a busy machine a healthy teardown takes longer, and the exit would cut the
+/// profile's last writes short. `test-type` is the one switch that turns it off. Without a value
+/// its other effects in the pinned Chromium concern extensions, web-app shortcuts, infobars and
+/// Finder, none of which the host has; check them again (`switches::kTestType`) when the pin
+/// moves. The host bounds a hung teardown itself (`conn_cef_host::chromium::TEARDOWN_LIMIT`).
 fn browser_switches(command_line: &mut CommandLine, host: bool) {
     for switch in [
         "use-mock-keychain",
@@ -697,6 +729,7 @@ fn browser_switches(command_line: &mut CommandLine, host: bool) {
     }
     if host {
         command_line.append_switch(Some(&CefString::from("disable-back-forward-cache")));
+        command_line.append_switch(Some(&CefString::from("test-type")));
     }
 }
 

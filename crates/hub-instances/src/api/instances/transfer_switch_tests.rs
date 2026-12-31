@@ -26,7 +26,7 @@ async fn with_database(s: &TestState) {
     enrolled(s, "data").await;
     make_switchable(s, "data").await;
     // It says itself which access it has.
-    let back = snapshot::switch::start(s, "data", Access::Legacy).await;
+    let back = fake::switch(s, "data", Access::Legacy).await;
     let back = back.unwrap().expect("it was strict").id;
     let done = crate::api::tests::finished(s, &back.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
@@ -409,9 +409,8 @@ async fn a_switch_during_the_wake_waits_for_a_resumed_transfer(app: Application)
     agent.wait_for_held_receipt().await;
     deny_on(&s, "data", "5432", "10.44.0.22").await;
     let (before, asking) = (hub.locks.strict_switches(), hub.clone());
-    let switch = laravel::task::spawn(async move {
-        snapshot::switch::start(&asking, "data", Access::Strict).await
-    });
+    let switch =
+        laravel::task::spawn(async move { fake::switch(&asking, "data", Access::Strict).await });
     while hub.locks.strict_switches() == before {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
@@ -520,6 +519,16 @@ fn cutovers(agent: &Agent) -> Vec<Value> {
     sent(agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER)
 }
 
+/// The order that had the worker go on. Only the end of its former grants, which a node that can be strict keeps, came after it.
+fn restored(agent: &Agent) -> Value {
+    let mut orders = cutovers(agent);
+    assert_eq!(orders.pop().unwrap()["phase"], "settle_grants");
+    orders.retain(|order| order["phase"] != "settle_grants");
+    let restored = orders.pop().unwrap();
+    assert_eq!(restored["phase"], "restore_quiesced");
+    restored
+}
+
 /// The retained worker of a split Instance is about to get strict access. Its timers and queues go on until that is over. An operator
 /// denies the destination its service, so nothing stops at all, and without that the transfer goes through.
 #[laravel::test(app = split_transfer_app)]
@@ -567,7 +576,7 @@ async fn a_split_transfer_waits_for_the_switch_of_its_worker(app: Application) {
             assert_eq!(sent(&agent, node, kind), Vec::<Value>::new(), "{kind}");
         }
         if !comes_to_nothing {
-            let back = snapshot::switch::start(&s, "w1", Access::Legacy).await;
+            let back = fake::switch(&s, "w1", Access::Legacy).await;
             let back = back.unwrap().expect("it was strict").id;
             finished(&s, &back.to_string()).await;
         }
@@ -592,8 +601,7 @@ async fn the_switch_of_a_worker_waits_for_the_transfer_that_quiesced_it(app: App
     let done = moved.await.unwrap();
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
-    let restored = cutovers(&agent).last().unwrap()["phase"].clone();
-    assert_eq!(restored, "restore_quiesced");
+    restored(&agent);
     assert!(last(&agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER) < switched(&agent));
 }
 
@@ -614,9 +622,10 @@ async fn the_switch_of_a_worker_waits_for_the_rollback_that_restores_it(app: App
     s.bus.release_held();
     let done = ended(&s, &op).await;
     assert_eq!(done.error_code.as_deref(), Some("deployment.not_ready"));
-    let restored = cutovers(&agent).last().unwrap().clone();
-    assert_eq!(restored["phase"], "restore_quiesced");
-    assert_eq!(restored["exposed_services"], json!([worker_ssr(SRC_LAN)]));
+    assert_eq!(
+        restored(&agent)["exposed_services"],
+        json!([worker_ssr(SRC_LAN)])
+    );
     assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
     assert!(last(&agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER) < switched(&agent));
 }

@@ -9,7 +9,8 @@
 //!   shown stays `held` under its store key, so a save that flushes after a switch still lands
 //!   where it was read. A session never re-keys a held project id under another environment:
 //!   the shell must open a new session (a new bearer) for that, so a late save of the old page
-//!   cannot reach the new environment's bucket.
+//!   cannot reach the new environment's bucket. A panel of General names General
+//!   (`ApiProjectScope::general`): one bucket per Mac, under a scope value no project id has.
 //! - **Blocking.** Every store operation (read, write, legacy migration) takes a cross-process
 //!   file lock. Each store has one worker task that runs its operations in order, each on the
 //!   blocking pool, so a lock held by another process stalls only that store's requests: never
@@ -56,7 +57,7 @@ pub fn store_path(config: &SessionConfig) -> Option<PathBuf> {
     })
 }
 
-/// The projects a session has been shown.
+/// The projects a session has been shown, or General.
 #[derive(Debug, Default)]
 pub(crate) struct Scope {
     pub(crate) current: Option<String>,
@@ -163,7 +164,7 @@ impl Access {
 }
 
 fn project_scope(scope: &RequestsScopeConfig) -> Option<ApiProjectScope> {
-    ApiProjectScope::new(&scope.environment, &scope.project, scope.primary)
+    ApiProjectScope::from_parts(&scope.environment, &scope.project, scope.primary)
 }
 
 type Job = Box<dyn FnOnce() + Send>;

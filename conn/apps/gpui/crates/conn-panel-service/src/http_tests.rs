@@ -763,6 +763,112 @@ async fn saved_requests_reach_the_held_project_only() {
     );
 }
 
+/// The scope the shell names for a panel of General (`requests_scope_config` in the browser
+/// panel's `web_panel.rs`).
+fn general_scope() -> conn_panel_service_proto::RequestsScopeConfig {
+    conn_panel_service_proto::RequestsScopeConfig {
+        environment: String::new(),
+        project: conn_api_client::store::GENERAL_REQUESTS_SCOPE.into(),
+        primary: false,
+    }
+}
+
+#[tokio::test]
+async fn general_requests_scope_round_trips_through_the_session() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut general = store_config(dir.path());
+    general.requests_scope = Some(general_scope());
+    let first = start(&general, HttpLimits::default()).await;
+    let second = start(&general, HttpLimits::default()).await;
+    // Both pages read General before either saved.
+    let mut scopes = Vec::new();
+    for server in [&first, &second] {
+        let (status, _, body) = send(server.port(), &get("/api/requests", &bearer(server))).await;
+        assert_eq!(status, 200, "{body}");
+        let read = json_of(&body);
+        assert!(read["project"].is_null(), "nothing saved yet: {read}");
+        scopes.push(read["scope"].as_str().expect("a named scope").to_owned());
+    }
+    for ((server, scope), id) in [&first, &second].into_iter().zip(&scopes).zip(["a", "b"]) {
+        let save = serde_json::json!({
+            "scope": scope,
+            "base": null,
+            "project": {
+                "requests": [{"id": id, "method": "GET", "url": format!("http://{id}.test"),
+                              "headers": [], "body": ""}],
+                "selectedId": id,
+            },
+        })
+        .to_string();
+        let (status, _, body) = send(
+            server.port(),
+            &post("/api/requests", &bearer(server), &save),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let ids = |body: &str| {
+        let mut ids: Vec<String> = json_of(body)["project"]["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|request| request["id"].as_str().map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids
+    };
+    for server in [&first, &second] {
+        let (_, _, body) = send(server.port(), &get("/api/requests", &bearer(server))).await;
+        assert_eq!(ids(&body), ["a", "b"], "both saves are kept");
+    }
+
+    // A project that is called what General's scope or key is called has another bucket.
+    let general_key = conn_api_client::store::ApiProjectScope::general()
+        .key()
+        .to_owned();
+    for name in ["general", " general", &general_key] {
+        let mut project = store_config(dir.path());
+        project.requests_scope = Some(conn_panel_service_proto::RequestsScopeConfig {
+            environment: "env-a".into(),
+            project: name.into(),
+            primary: true,
+        });
+        let server = start(&project, HttpLimits::default()).await;
+        let (_, _, body) = send(server.port(), &get("/api/requests", &bearer(&server))).await;
+        let read = json_of(&body);
+        assert!(read["project"].is_null(), "{name:?}: {read}");
+        assert_ne!(read["scope"], scopes[0].as_str(), "{name:?}");
+    }
+    let (_, _, body) = send(first.port(), &get("/api/requests", &bearer(&first))).await;
+    assert_eq!(ids(&body), ["a", "b"], "and takes none of General's");
+
+    // No project and an empty one name no scope, and General is not reachable from there.
+    for scope in [
+        None,
+        Some(conn_panel_service_proto::RequestsScopeConfig {
+            environment: "env-a".into(),
+            project: String::new(),
+            primary: true,
+        }),
+    ] {
+        let mut none = store_config(dir.path());
+        none.requests_scope = scope;
+        let server = start(&none, HttpLimits::default()).await;
+        let (_, _, body) = send(server.port(), &get("/api/requests", &bearer(&server))).await;
+        assert_eq!(
+            json_of(&body),
+            serde_json::json!({"scope": null, "project": null})
+        );
+        let save = serde_json::json!({"scope": scopes[0], "project": {"requests": []}}).to_string();
+        let (status, ..) = send(
+            server.port(),
+            &post("/api/requests", &bearer(&server), &save),
+        )
+        .await;
+        assert_eq!(status, 409, "not this session's scope");
+    }
+}
+
 /// Reads `n` complete SSE events (skipping keepalives) from a stream.
 async fn read_events(stream: &mut TcpStream, n: usize) -> Vec<(String, serde_json::Value)> {
     let mut buf = Vec::new();
@@ -864,6 +970,49 @@ async fn event_streams_start_with_a_snapshot_and_end_when_revoked() {
         403,
         "admission re-checked"
     );
+}
+
+/// Only the two events that tell the session's state change what the next stream starts with.
+#[test]
+fn a_pushed_event_records_only_the_state_it_tells() {
+    use crate::sse::record;
+    use conn_panel_service_proto::{OrbitTasksStatus, SseEvent, SseEventName};
+    let mut now = config(None);
+    now.orbit_tasks_status = OrbitTasksStatus::Connecting;
+    let event = |name, data| SseEvent { name, data };
+    let status = |status: &str| {
+        let data = serde_json::json!({ "status": status });
+        event(SseEventName::OrbitTasksStatus, data)
+    };
+    for (told, wanted) in [
+        ("live", OrbitTasksStatus::Live),
+        ("polling", OrbitTasksStatus::Polling),
+        ("connecting", OrbitTasksStatus::Connecting),
+    ] {
+        assert!(record(&status(told), &mut now), "{told} is new");
+        assert_eq!(now.orbit_tasks_status, wanted, "{told}");
+        assert!(!record(&status(told), &mut now), "{told} is known");
+    }
+    let connected = crate::sse::connection_event(true);
+    assert!(record(&connected, &mut now), "connected is new");
+    assert!(now.upstream_connected, "connected");
+
+    let before = now.clone();
+    for other in [
+        status("offline"),
+        event(SseEventName::OrbitTasksStatus, serde_json::Value::Null),
+        event(
+            SseEventName::Connection,
+            serde_json::json!({ "status": "live" }),
+        ),
+        event(
+            SseEventName::OrchestrationShell,
+            serde_json::json!({ "status": "live", "connected": false }),
+        ),
+    ] {
+        assert!(!record(&other, &mut now), "{other:?}");
+    }
+    assert_eq!(now, before, "nothing else is state");
 }
 
 #[tokio::test]

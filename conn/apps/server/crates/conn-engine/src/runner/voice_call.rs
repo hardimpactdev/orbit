@@ -24,6 +24,10 @@
 //! it reads the thread. Text waits no longer than the provider says
 //! ([`CallTail::Overdue`]), a call no longer than [`TAIL_WAIT`].
 //!
+//! A run ends for everyone before the effect that started it has settled, and a rollback or a
+//! close of the session may still be under way on a thread that shows no work. A call waits for
+//! those too ([`Admission::EffectSettles`]): only work that goes on refuses it as busy.
+//!
 //! A spoken request can make the provider start a turn. It gets an ordinary run
 //! ([`Inner::request_voice_turn`]), which starts at once, during the call too, and takes the turn that
 //! already works. It outlives the hang-up. Until it shows, a queued message cannot be sent
@@ -52,7 +56,8 @@ use crate::store::{Draft, Instance, StoreResult, Tx};
 /// provider's own limits are not wider.
 const RECENT_MESSAGES: usize = 128;
 const RECENT_BYTES: usize = 128 * 1024;
-/// How long a new call waits for the last words of the one before.
+/// How long a new call waits for the last words of the one before, and for the thread's session
+/// effects to settle.
 const TAIL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A client's request for a call.
@@ -224,8 +229,18 @@ struct CallContext {
     history: Vec<CallMessage>,
 }
 
-/// `None` while the thread settles after its last call.
-type Admission = Result<Option<CallContext>, VoiceCallRefusal>;
+/// What the store says to a call that it does not refuse.
+enum Admission {
+    /// The thread is the call's now.
+    Taken(Box<CallContext>),
+    /// The thread settles after its last call.
+    CallSettles,
+    /// No work goes on, but an effect on the thread's session has yet to settle
+    /// ([`Tx::session_effect_pending`]).
+    EffectSettles,
+    /// The owner gave up while the call waited for the store. It takes nothing.
+    GivenUp,
+}
 
 /// What a call left to come: the session it comes from, and when it is all there.
 struct Rest {
@@ -333,7 +348,12 @@ fn without_credentials(redactor: &mut EventRedactor, text: String) -> String {
 }
 
 /// Decides on a call and takes the thread for it. Runs under the store lock.
-fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admission, String> {
+fn admit(
+    tx: &Tx<'_>,
+    calls: &VoiceCalls,
+    owner: u64,
+    tid: &str,
+) -> Result<Result<Admission, VoiceCallRefusal>, String> {
     use VoiceCallRefusal::{Busy, ThreadNotFound, Unsupported};
     let Some(thread) = tx
         .thread(tid)?
@@ -353,14 +373,16 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
         return Ok(Err(Unsupported("Codex is turned off for this project.")));
     }
     if calls.settles(tid) {
-        return Ok(Ok(None));
+        return Ok(Ok(Admission::CallSettles));
     }
     if calls.holds(tid)
         || crate::commands::active_run(tx, tid)?.is_some()
         || crate::commands::voice_turn_waits(tx, tid)?
-        || tx.session_effect_pending(tid)?
     {
         return Ok(Err(Busy));
+    }
+    if tx.session_effect_pending(tid)? {
+        return Ok(Ok(Admission::EffectSettles));
     }
     let active = match thread["activeProviderThreadId"].as_str() {
         Some(id) => tx.entity(tid, "providerThreads", id)?,
@@ -391,14 +413,14 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
     })??;
     let history = recent_messages(tx, tid)?;
     calls.hold(tid, owner);
-    Ok(Ok(Some(CallContext {
+    Ok(Ok(Admission::Taken(Box::new(CallContext {
         history,
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
         provider_thread,
         directory,
         instance,
-    })))
+    }))))
 }
 
 /// Whether the owner stopped the call or left.
@@ -560,6 +582,11 @@ impl Inner {
         }
         let deadline = tokio::time::Instant::now() + TAIL_WAIT;
         let context = loop {
+            let mut effect = std::pin::pin!(self.effect_settled.notified());
+            let mut shutdown = std::pin::pin!(self.shutdown_wake.notified());
+            // Listen before the store is read, so what comes right after the read is not missed.
+            effect.as_mut().enable();
+            shutdown.as_mut().enable();
             tokio::select! {
                 biased;
                 () = gives_up(stopped.clone(), events) => return Ok(CallEnd::Stopped),
@@ -568,7 +595,12 @@ impl Inner {
                 }
             }
             let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
+            let (stop, owner_events) = (stopped.clone(), events.clone());
             let admitting = self.db(move |store| {
+                // Holding the thread even for a moment would refuse the next call as busy.
+                if given_up(&stop, &owner_events) {
+                    return Ok(Ok(Admission::GivenUp));
+                }
                 let tx = store.tx()?;
                 let admitted = admit(&tx, &calls, owner, &tid);
                 tx.rollback();
@@ -579,16 +611,30 @@ impl Inner {
                 biased;
                 () = gives_up(stopped.clone(), events) => {
                     drop(offer);
-                    // The store may take the thread for the call all the same.
-                    if matches!(admitting.await, Ok(Ok(Some(_)))) {
+                    // The store may have taken the thread for the call just before.
+                    if matches!(admitting.await, Ok(Ok(Admission::Taken(_)))) {
                         self.release_voice_call(thread_id, true).await;
                     }
                     return Ok(CallEnd::Stopped);
                 }
                 admitted = &mut admitting => admitted,
             };
-            if let Some(context) = admitted.unwrap_or(Err(VoiceCallRefusal::Failed))? {
-                break context;
+            match admitted.unwrap_or(Err(VoiceCallRefusal::Failed))? {
+                Admission::Taken(context) => break *context,
+                Admission::CallSettles => {}
+                Admission::GivenUp => return Ok(CallEnd::Stopped),
+                // A shutdown leaves a start that it cut off unsettled for the next process.
+                Admission::EffectSettles if self.shutting_down() => {
+                    return Err(VoiceCallRefusal::Failed);
+                }
+                Admission::EffectSettles => tokio::select! {
+                    biased;
+                    () = gives_up(stopped.clone(), events) => return Ok(CallEnd::Stopped),
+                    () = shutdown => return Err(VoiceCallRefusal::Failed),
+                    settled = tokio::time::timeout_at(deadline, effect) => {
+                        settled.map_err(|_| VoiceCallRefusal::TimedOut)?;
+                    }
+                },
             }
         };
         let end = self

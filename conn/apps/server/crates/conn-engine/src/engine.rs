@@ -392,7 +392,7 @@ pub(crate) struct Inner {
     pub(crate) idle_session: IdleTimeout,
     /// Raised when outbox rows may be claimable (`outbox.rs`); the effect worker waits on it.
     pub(crate) effects_wake: Arc<tokio::sync::Notify>,
-    /// Notified after each effect's row settles ([`Inner::schedules_disabled`]).
+    /// Notified after each effect that ran, once its row settled ([`Inner::schedules_disabled`]).
     pub(crate) effect_settled: tokio::sync::Notify,
     /// The effect worker started ([`Inner::ensure_effect_worker`]).
     pub(crate) effect_worker: std::sync::atomic::AtomicBool,
@@ -511,27 +511,33 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
-        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
-        // copy cancels everything.
-        store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
-        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
-            (
-                store.unfinished_runs()?,
-                store.unsettled_rollbacks()?,
-                store.threads_with_live_native_subagents()?,
-                store.threads_with_background_rosters()?,
-            )
-        } else {
-            Default::default()
-        };
         let scratch = config
             .scratch
             .clone()
             .unwrap_or_else(|| home.join("scratch"));
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
+        // Upstream's `reconcileAfterProcessLoss`: what the previous process left unsettled is
+        // cancelled when it was process-bound and runs again when it is replay-safe. An inert
+        // copy cancels everything. Keeping it in the startup transaction makes outbox
+        // cancellation atomic with steer recovery and run recovery.
+        let pending_steers = if config.recover_runs {
+            crate::restart::pending_watch_steers(tx.sql())?
+        } else {
+            vec![]
+        };
+        tx.reconcile_after_process_loss(config.recover_runs)?;
+        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
+            (
+                tx.unfinished_runs()?,
+                tx.unsettled_rollbacks()?,
+                tx.threads_with_live_native_subagents()?,
+                tx.threads_with_background_rosters()?,
+            )
+        } else {
+            Default::default()
+        };
         for (link, folder) in &config.linked_roots {
             crate::projects::move_project(&mut tx, link, folder)?;
         }
@@ -583,11 +589,22 @@ impl SqliteEngine {
         // replayed effect runs, so a replayed capture cannot start one. A buffered provider
         // notification is cancelled instead: its output went with the old process.
         let mut held = std::collections::HashSet::new();
-        for (thread_id, _) in &unfinished {
+        for thread_id in unfinished
+            .iter()
+            .map(|(id, _)| id)
+            .chain(pending_steers.iter().map(|steer| &steer.thread_id))
+        {
             if held.insert(thread_id.as_str()) {
                 commands::cancel_buffered_notifications(&mut tx, thread_id)?;
-                commands::hold_queue(&mut tx, thread_id)?;
+                crate::pull_requests::reconcile_wakes(&mut tx, thread_id, None)?;
             }
+        }
+        effects.extend(crate::restart::recover_watch_steers(
+            &mut tx,
+            &pending_steers,
+        )?);
+        for thread_id in held {
+            commands::hold_queue(&mut tx, thread_id)?;
         }
         // The background tasks on a roster ended with the process: every roster is cleared,
         // and the agent hears which tasks the stopped process left unfinished.

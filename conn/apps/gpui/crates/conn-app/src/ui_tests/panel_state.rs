@@ -621,7 +621,7 @@ fn a_linked_threads_sql_never_uses_this_macs_env(cx: &mut TestAppContext) {
             .expect("database panel mounted by agent query")
     });
     assert!(
-        !cx.update(|cx| database.read(cx).offers_env_connection_for_test()),
+        !cx.update(|cx| database.read(cx).offers_env_connection_for_test(cx)),
         "no connection from this Mac's .env"
     );
     assert!(!response.ok);
@@ -631,7 +631,7 @@ fn a_linked_threads_sql_never_uses_this_macs_env(cx: &mut TestAppContext) {
         Some(crate::panels::NO_LINKED_CONNECTION)
     );
     assert_eq!(
-        cx.update(|cx| database.read(cx).sql_for_test()),
+        cx.update(|cx| database.read(cx).sql_for_test(cx)),
         None,
         "no connection is chosen"
     );
