@@ -1062,6 +1062,28 @@ pub trait Engine: Send + Sync {
         )))
     }
 
+    /// Waits while the wake of `completion` still has an unsettled steer outbox row, then returns
+    /// its current settle target. Returns `Ok(None)` if the completion is over or the engine is
+    /// shutting down.
+    fn await_orbit_settle_target(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<OrbitSettleTarget>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
+    /// The run the wake of `completion` first started or steered into, before any rebind.
+    fn orbit_wake_origin_run(
+        &self,
+        _completion: &OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
     /// Settles the thread of a finished task chain, unless it may not settle by itself any more:
     /// the completion then ends without a settle. An error leaves the completion waiting, as when
     /// a run after `latest_run_id` started.

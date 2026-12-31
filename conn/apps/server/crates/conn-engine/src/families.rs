@@ -1089,7 +1089,7 @@ fn wake(
     let mut mode = json!({"type": "queue_after_active"});
     if busy
         && let Some(run) = active_run(tx, thread_id)?
-        && commands::can_steer_delegated_wake(tx, thread_id, &run)?
+        && commands::can_steer_active_wake(tx, thread_id, &run)?
     {
         mode = json!({"type": "steer_active", "targetRunId":run["id"]});
     }

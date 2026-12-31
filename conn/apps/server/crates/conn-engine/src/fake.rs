@@ -132,8 +132,13 @@ pub struct FakeProvider {
     /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
     /// as Antigravity does when agy refuses a steer it already took.
     declines_steers_late: Arc<AtomicBool>,
+    /// `steer_turn` emits `steer.updated(pending)` and returns `Ok` without reading or ending
+    /// the turn, so the steer remains unread when the turn completes.
+    leaves_steers_unread: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
+    /// Completes a `hang-complete` turn on demand.
+    pub finish_turn: Arc<tokio::sync::Notify>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
     background_wait: bool,
     /// Whether background tasks end with the provider process (`OpenedSession::background_tasks_end_with_process`).
@@ -251,7 +256,9 @@ impl FakeProvider {
             control_delay: std::time::Duration::ZERO,
             steering: Arc::new(AtomicBool::new(true)),
             declines_steers_late: Arc::new(AtomicBool::new(false)),
+            leaves_steers_unread: Arc::new(AtomicBool::new(false)),
             steer_calls: Arc::new(AtomicUsize::new(0)),
+            finish_turn: Arc::default(),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
             close_gate: None,
@@ -422,15 +429,27 @@ impl FakeProvider {
         self
     }
 
+    /// Sessions report `activeSteeringInterruptsTools: false`, as Antigravity, Claude and Codex
+    /// do, so automated wakes can steer into a running turn.
+    pub fn with_non_interrupting_steering(mut self) -> Self {
+        self.capabilities["turns"]["activeSteeringInterruptsTools"] = json!(false);
+        self
+    }
+
     pub fn without_steering(self) -> Self {
         self.steering.store(false, Ordering::SeqCst);
         self
     }
 
     /// Sessions take every steer, then decline it with `steer.declined`.
-    #[cfg(test)]
-    pub(crate) fn declining_steers_late(self) -> Self {
+    pub fn declining_steers_late(self) -> Self {
         self.declines_steers_late.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// Sessions accept every steer (`Ok`) while leaving it `pending` (unread).
+    pub fn leaving_steers_unread(self) -> Self {
+        self.leaves_steers_unread.store(true, Ordering::SeqCst);
         self
     }
 
@@ -509,8 +528,10 @@ struct FakeSession {
     /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
     /// as Antigravity does when agy refuses a steer it already took.
     declines_steers_late: Arc<AtomicBool>,
+    leaves_steers_unread: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
+    finish_turn: Arc<tokio::sync::Notify>,
     background: Arc<AtomicBool>,
     background_wait: bool,
     /// The background roster of the `background-task` script: task id and whether it is
@@ -655,6 +676,11 @@ impl Provider for FakeProvider {
             if let Some(native) = self.capabilities["turns"].get("supportsNativeResume") {
                 capabilities["turns"]["supportsNativeResume"] = native.clone();
             }
+            if let Some(interrupts) =
+                self.capabilities["turns"].get("activeSteeringInterruptsTools")
+            {
+                capabilities["turns"]["activeSteeringInterruptsTools"] = interrupts.clone();
+            }
             if !self.steering.load(Ordering::SeqCst) {
                 capabilities["turns"]["supportsActiveSteering"] = json!(false);
             }
@@ -708,7 +734,9 @@ impl Provider for FakeProvider {
                     turn: Arc::new(Mutex::new(None)),
                     steering: self.steering.clone(),
                     declines_steers_late: self.declines_steers_late.clone(),
+                    leaves_steers_unread: self.leaves_steers_unread.clone(),
                     steer_calls: self.steer_calls.clone(),
+                    finish_turn: self.finish_turn.clone(),
                     background: Arc::new(AtomicBool::new(false)),
                     background_wait: self.background_wait,
                     roster: Arc::default(),
@@ -1348,7 +1376,7 @@ impl Session for FakeSession {
                     started.push(provider_turn(&turn,"completed"));
                     started.push(terminal(&turn,TurnStatus::Completed,None));
                 }
-                "hang" | "stuck" | "hook-hang" => {}
+                "hang" | "hang-complete" | "stuck" | "hook-hang" => {}
                 // `silent`: the turn completes without saying anything.
                 "silent" => {
                     started.push(provider_turn(&turn, "completed"));
@@ -1719,6 +1747,15 @@ impl Session for FakeSession {
                     answer.push(terminal(&turn, TurnStatus::Completed, None));
                 }
             }
+            let finish = (text == "hang-complete").then(|| {
+                (
+                    self.finish_turn.clone(),
+                    vec![
+                        provider_turn(&turn, "completed"),
+                        terminal(&turn, TurnStatus::Completed, None),
+                    ],
+                )
+            });
             *crate::lock(&self.turn) = Some(turn);
             if text.starts_with("latestart") {
                 emit(&tx, started).await;
@@ -1726,6 +1763,10 @@ impl Session for FakeSession {
                 let gate = self.answer_gate.clone().filter(|_| !held.is_empty());
                 tokio::spawn(async move {
                     emit(&tx, started).await;
+                    if let Some((notify, done)) = finish {
+                        notify.notified().await;
+                        emit(&tx, done).await;
+                    }
                     if let Some(gate) = gate {
                         // A closed semaphore also lets the answer go.
                         drop(gate.acquire().await);
@@ -1751,8 +1792,23 @@ impl Session for FakeSession {
             let held = crate::lock(&self.steer_receipt).take();
             #[cfg(test)]
             if let Some((entered, release)) = held {
+                if self.leaves_steers_unread.load(Ordering::SeqCst) {
+                    let pending = crate::lock(&self.turn).as_ref().map(|turn| {
+                        event(json!({"type": "steer.updated", "threadId": turn.thread_id,
+                            "runId": turn.run_id, "messageId": input.message.message_id,
+                            "status": "pending"}))
+                    });
+                    if let Some(pending) = pending {
+                        emit(&self.events(), vec![pending]).await;
+                    }
+                }
                 let _ = entered.send(());
                 let _ = release.await;
+                if !self.steering.load(Ordering::SeqCst) {
+                    return Err(ProviderError::Unsupported {
+                        operation: "steer_turn",
+                    });
+                }
                 return Ok(());
             }
             if !self.steering.load(Ordering::SeqCst) {
@@ -1776,6 +1832,8 @@ impl Session for FakeSession {
                         "threadId": turn.thread_id, "runId": turn.run_id,
                         "messageId": input.message.message_id}));
                     vec![steer("pending"), declined]
+                } else if self.leaves_steers_unread.load(Ordering::SeqCst) {
+                    vec![steer("pending")]
                 } else {
                     let mut events = vec![steer("pending"), steer("completed")];
                     events.extend(assistant(

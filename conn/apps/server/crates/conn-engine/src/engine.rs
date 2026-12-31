@@ -3391,6 +3391,57 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn orbit_wake_origin_run(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.orbit_wake_origin_run(&completion))
+                .await
+        })
+    }
+
+    fn await_orbit_settle_target(
+        &self,
+        completion: &crate::OrbitCompletion,
+    ) -> BoxFuture<'_, Result<Option<crate::OrbitSettleTarget>, String>> {
+        let completion = completion.clone();
+        Box::pin(async move {
+            loop {
+                let mut settled = std::pin::pin!(self.inner.effect_settled.notified());
+                let mut shutdown = std::pin::pin!(self.inner.shutdown_wake.notified());
+                // Listen before reading, so a settlement or shutdown right after is not missed.
+                settled.as_mut().enable();
+                shutdown.as_mut().enable();
+                if self
+                    .inner
+                    .engine_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(None);
+                }
+                let check = completion.clone();
+                let (target, steer_pending) = self
+                    .inner
+                    .read(move |store| store.orbit_settle_state(&check))
+                    .await?;
+                if !steer_pending {
+                    return Ok(target);
+                }
+                tokio::select! {
+                    () = settled => {}
+                    () = shutdown => return Ok(None),
+                }
+            }
+        })
+    }
+
     fn settle_orbit_completion(
         &self,
         completion: &crate::OrbitCompletion,

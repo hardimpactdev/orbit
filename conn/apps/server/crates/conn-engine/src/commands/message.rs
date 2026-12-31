@@ -85,6 +85,7 @@ fn delivery(
     tx: &Tx<'_>,
     c: &mut MessageDispatch,
     goal: Option<&GoalCommand>,
+    orbit_wake: bool,
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
     // The provider runs it already: it starts at once, or as soon as the run before it ended.
@@ -130,6 +131,14 @@ fn delivery(
             source["kind"] == "monitor" && source.get("pullRequest").is_some_and(|pr| !pr.is_null())
         });
     if goal_pr_watch_notice && active_goal(&active)? && turn_running(&active)? {
+        return Ok((Delivery::Steer(active), None));
+    }
+    // Deliver Orbit task wakes into a running turn when the live session can accept a steer
+    // without restarting, interrupting a tool, or crossing a provider switch.
+    if orbit_wake
+        && c.fresh_context != Some(true)
+        && super::can_steer_active_wake(tx, &c.thread_id, &active)?
+    {
         return Ok((Delivery::Steer(active), None));
     }
     let steer_target = match c.dispatch_mode.kind.as_str() {
@@ -422,6 +431,18 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     {
         return Err(CommandError::ThreadArchived(refusal));
     }
+    // A steer fallback cannot create a second live or completed follow-up for the same
+    // `(source run, message)` pair (e.g. if `end_run` and a late steer decline race). A
+    // cancelled follow-up stays out of the way so a re-promoted steer can still fall back.
+    if let Some(source) = c.steer_follow_up_of_run_id.as_deref()
+        && tx.entities(&c.thread_id, "runs")?.iter().any(|run| {
+            run["status"] != "cancelled"
+                && run["steerFollowUpOfRunId"].as_str() == Some(source)
+                && run["userMessageId"].as_str() == Some(c.message_id.as_str())
+        })
+    {
+        return Ok(vec![]);
+    }
     let fresh = c.fresh_context == Some(true);
     if fresh {
         fresh_context_allowed(tx, &c, &thread)?;
@@ -519,10 +540,10 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
     } else {
-        delivery(tx, &mut c, goal.as_ref())?
+        delivery(tx, &mut c, goal.as_ref(), orbit_wake.is_some())?
     };
     if let Delivery::Steer(target) = delivery {
-        return steer_into(tx, &c, &target);
+        return steer_into(tx, &c, &target, orbit_wake.as_deref());
     }
     let delivery = match delivery {
         Delivery::Start if worktree_missing => Delivery::Queue { first: false },
@@ -815,6 +836,8 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     tx.append(draft("run.created", run))?;
     if let Some(event_key) = &orbit_wake {
         crate::orbit_tasks::bind_wake(tx.sql(), &c.thread_id, event_key, &c.command_id, &run_id)?;
+    } else {
+        crate::orbit_tasks::rebind_wake_run(tx.sql(), &c.thread_id, &c.message_id, &run_id)?;
     }
     tx.append(draft(
         "node.updated",
@@ -1121,7 +1144,12 @@ fn fresh_context_allowed(
 }
 
 /// Writes the message into the running turn (`dispatchSteerIntoRun`): no new run.
-pub(super) fn steer_into(tx: &mut Tx<'_>, c: &MessageDispatch, target: &Value) -> Outcome {
+pub(super) fn steer_into(
+    tx: &mut Tx<'_>,
+    c: &MessageDispatch,
+    target: &Value,
+    orbit_wake: Option<&str>,
+) -> Outcome {
     let run_id = target["id"].as_str().unwrap_or_default().to_owned();
     let root = target["rootNodeId"].as_str().unwrap_or_default().to_owned();
     let now = tx.now().to_owned();
@@ -1164,6 +1192,11 @@ pub(super) fn steer_into(tx: &mut Tx<'_>, c: &MessageDispatch, target: &Value) -
             &now,
         ),
     ))?;
+    if let Some(event_key) = orbit_wake {
+        crate::orbit_tasks::bind_wake(tx.sql(), &c.thread_id, event_key, &c.command_id, &run_id)?;
+    } else {
+        crate::orbit_tasks::rebind_wake_run(tx.sql(), &c.thread_id, &c.message_id, &run_id)?;
+    }
     Ok(vec![Effect::Steer {
         thread_id: c.thread_id.clone(),
         run_id,

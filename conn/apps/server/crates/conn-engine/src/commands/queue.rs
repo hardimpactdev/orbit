@@ -582,7 +582,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         fresh_context: None,
         idle_compaction: None,
     };
-    let mut effects = steer_into(tx, &dispatch, &target)?;
+    let mut effects = steer_into(tx, &dispatch, &target, None)?;
     // The item records that it came from the queue.
     let item_id = format!("turn-item:{}", dispatch.message_id);
     if let Some(mut item) = tx.entity(&c.thread_id, "turnItems", &item_id)? {

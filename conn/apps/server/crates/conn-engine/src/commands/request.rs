@@ -199,9 +199,9 @@ fn async_reply(
     Ok(replies.join("\n\n"))
 }
 
-/// A child completion may join a running turn only while it can do so without
-/// restarting, interrupting a tool, or attaching to a different attempt.
-pub(crate) fn can_steer_delegated_wake(
+/// A delegated completion or Orbit task wake may join a running turn only while it can do so
+/// without restarting, interrupting a tool, or attaching to a different attempt.
+pub(crate) fn can_steer_active_wake(
     tx: &Tx<'_>,
     thread_id: &str,
     run: &Value,
