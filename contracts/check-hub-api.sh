@@ -67,19 +67,16 @@
 # rust-toolchain.toml for the Hub, contracts/, conn/ and conn/apps/server/'s (1.99.1) for the
 # exporter and Conn. Every build is --locked against the crate's Cargo.lock.
 #
-# Cargo: with CI=true (hosted CI) plain `cargo`, jobs left to cargo. Otherwise (Beast, Shark)
-# dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_HUB_API_CARGO=<command>
-# overrides either.
+# Hosted CI uses plain cargo. Locally dev/cargo.sh manages build slots and CARGO_BUILD_JOBS.
+# CHECK_HUB_API_CARGO=<command> overrides either.
 #
-# Steps 3 and 4 build in four separate target folders and read only the checkout and step 1's files, so
-# they run as lanes, always one at a time, so one check never takes every build slot of a shared host. Each
+# Steps 3 and 4 run as lanes, one at a time, so a check takes only one build slot on a shared host. Each
 # lane's output is printed whole, and any lane that fails fails the script after all have ended.
 set -euo pipefail
 # shellcheck source=contracts/check-hub-lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/check-hub-lib.sh"
-target="${CONN_HUB_API_TARGET:-$repo/target/conn-hub-api}"
-conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
-contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
+conn_target="${CONN_ROOT_TARGET:-}"
+contracts_target="${CONTRACTS_TARGET:-}"
 
 keep_routes=
 while [ $# -gt 0 ]; do
@@ -91,31 +88,36 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
-trap 'stop_lane; [ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
-
-gen() { # gen <crate dir> <target> [generator args...]
-  local dir=$1 tgt=$2
-  shift 2
-  CARGO_TARGET_DIR="$tgt" run_in "$dir" run --locked -q "${jobs[@]}" --features gen -- "$@"
+# Report the previous stage at each boundary, including an early exit. Lanes time themselves.
+stage=
+next_stage() {
+  if [ -n "$stage" ]; then
+    echo "   ($stage: $((SECONDS - started))s)"
+  fi
+  stage=${1:-}
+  started=$SECONDS
 }
 
-toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
-say "cargo: ${cargo_cmd[*]} ${jobs[*]:-}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
+work=$(mktemp -d "${TMPDIR:-/tmp}/check-hub-api.XXXXXX")
+trap 'stop_lane; next_stage; [ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
+toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
+say "cargo: ${cargo_cmd[*]}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
+
+next_stage exporter
 say "0. export docs/openapi.json from the Rust definitions (offline, before the Hub builds)"
 # The exporter's crates are fetched first, explicitly, and every exporter run is offline. With
 # CARGO_NET_OFFLINE=true already set, nothing is fetched and the locked crates must be there.
 if [ "${CARGO_NET_OFFLINE:-}" != "true" ]; then
-  run_in "$repo/contracts" fetch --locked >"$work/fetch.log" 2>&1 ||
+  run_in "$repo/contracts" "$contracts_target" fetch --locked >"$work/fetch.log" 2>&1 ||
     { cat "$work/fetch.log"; fail "fetching the contracts workspace's locked crates failed"; }
 fi
 # export_doc <base> <exporter args...>: the checkout's exporter on <base> and the checkout's fixtures.
 export_doc() {
   local base=$1
   shift
-  CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" \
-    run --locked -q "${jobs[@]}" -p orbit-hub-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
+  CARGO_NET_OFFLINE=true run_in "$repo/contracts" "$contracts_target" \
+    run --locked -q -p orbit-hub-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
 }
 # scrub <in> <out> [names...]: <in> with every derived operation (it carries x-orbit-http-only) and
 # the named component schemas (all of them when none are named) replaced by a placeholder. Keys
@@ -176,6 +178,7 @@ export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log
 echo "   derived: $(grep -c x-orbit-http-only "$fresh") operations, schemas ${derived_schemas[*]}"
 echo "   two runs from the source base (derived slots scrubbed), same bytes, equal to docs/openapi.json: $(sha "$fresh")"
 
+next_stage "Hub test build/run"
 say "1. export the served OpenAPI document from the candidate Hub"
 served="$work/served-openapi.json"
 orbit_tests=(
@@ -201,7 +204,7 @@ orbit_tests=(
 # The same build exports the real router's catalogue (every registered route, extensions and test
 # probes included) for the join below.
 routes="$work/routes.json"
-ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" test --locked "${jobs[@]}" \
+ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" "" test --locked \
   -p orbit-hub --bins -- --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 ||
   { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
 [ -s "$served" ] || fail "the export test wrote no document"
@@ -216,6 +219,7 @@ print("   catalogue: %d registered routes" % len(doc["routes"]))
 EOF2
 [ -z "$keep_routes" ] || cp "$routes" "$keep_routes"
 
+next_stage "compare bytes and digests"
 say "2. compare bytes and digests"
 cmp "$served" "$fresh" || fail "the Hub does not serve the exporter's output"
 cmp "$served" "$repo/docs/openapi.json"
@@ -228,6 +232,7 @@ for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")"; do
     fail "the served document, its X-Orbit-OpenAPI-SHA256 header, the export and docs/openapi.json differ"
 done
 
+next_stage inventory
 say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
 # Every documented operation is registered and every registered one is documented or marked, with
 # its access, audit and idempotency; every Hub call in Conn's sources is a documented operation
@@ -237,6 +242,7 @@ python3 -I "$repo/contracts/hub_inventory.py" check --catalogue "$routes" --requ
   >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Hub inventory does not join"; }
 sed 's/^/   /' "$work/inventory.log"
 
+next_stage fixtures
 say "3. Orbit answers the shared fixtures"
 expect_ran "$work/orbit.log" "${orbit_tests[@]:1}"
 # operation-show-node-action.json holds real stored shapes, not placeholders: a teardown whose
@@ -264,7 +270,7 @@ core_tests=(
 )
 lane_hub_core() {
   say "3. hub-core: replay answers and Operation records"
-  run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
+  run_in "$repo" "" test --locked -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
     >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
   expect_ran "$work/core.log" "${core_tests[@]##*::}"
 }
@@ -280,7 +286,7 @@ operations_tests=(
 )
 lane_shared_operations() {
   say "3. orbit-hub-shared-operations reads the fixtures"
-  CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
+  CARGO_NET_OFFLINE=true run_in "$repo/contracts" "$contracts_target" test --locked \
     -p orbit-hub-shared-operations --test session_contract --test write_extension_contract -- --exact \
     "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
     { cat "$work/operations.log"; fail "orbit-hub-shared-operations' fixture tests failed"; }
@@ -290,9 +296,9 @@ lane_shared_operations() {
 # 4. Conn decodes them: generated types from the served copy, and the hand-written clients.
 lane_conn_hub_api() {
   say "4. conn-hub-api: generated types from the served copy"
-  gen "$crate" "$target" --check --document "$served"
+  gen --check --document "$served"
   echo "   conn-hub-api src/ is generated from the served document"
-  crate_tests "$crate" "$target" >"$work/hub-api.log" 2>&1 ||
+  run_in "$crate" "$target" test --locked >"$work/hub-api.log" 2>&1 ||
     { cat "$work/hub-api.log"; fail "conn-hub-api's tests failed"; }
   expect_ran "$work/hub-api.log" \
     every_release_2214_operation_is_generated_or_unsupported \
@@ -370,7 +376,7 @@ conn_orbit_tests=(
 )
 lane_conn_orbit() {
   say "4. conn-orbit: the hand-written clients"
-  CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -p conn-orbit --lib -- \
+  run_in "$repo/conn" "$conn_target" test --locked -p conn-orbit --lib -- \
     --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||
     { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
   expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
@@ -392,6 +398,7 @@ lane_ios_mock() {
   echo "   ok  $ios_name"
 }
 
+next_stage
 run_lanes "$work" lane_hub_core lane_shared_operations lane_conn_hub_api lane_conn_orbit lane_ios_mock
 
 say "Hub API contract checks passed"

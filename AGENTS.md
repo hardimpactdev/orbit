@@ -35,7 +35,6 @@ The code still carries older names for the same things. Do not add new uses: CI'
 - The flow chart is the operation's contract: steps, refusals and error codes. When behavior changes, correct the chart first, then the code. [docs/design/architecture-charter.md](docs/design/architecture-charter.md) holds the invariants every change keeps.
 - Fix the cause in the component that owns it. Add no fallback, compatibility path or legacy branch.
 - Rust tests prove what an operation decides: validation, access, state, retries and refusals. The live proofs in `proofs/` ([proofs/README.md](proofs/README.md)) prove what it does to a real machine. Update both with the operation, and never weaken or delete a proof to get a change through.
-- Before committing, run `./monorepo/task-check.sh`. It checks the branch's commits and every uncommitted change, runs `contracts/check-hub-api.sh` itself when a Hub API file changed, edits no tracked file and runs heavy checks one at a time. Commit once it passes.
 - Callers use the HTTP API or MCP. There is no CLI.
 - Cover a behavior change with one focused regression test. A test that needs a real daemon or wall-clock time is opt-in (`ORBIT_TEST_*` or `#[ignore]`).
 - On Linux use `CARGO_INCREMENTAL=0 dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.

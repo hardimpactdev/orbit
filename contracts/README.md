@@ -107,9 +107,10 @@ To change one of these operations:
    the consumers with `dev/regenerate-hub-api-pins.sh` (see
    [Hub API pins](../AGENTS.md#hub-api-pins)): it regenerates `conn-hub-api`'s
    `src/` and the TypeScript export, and changes nothing when no operation they use changed.
-3. Run `monorepo/task-check.sh` before committing. It runs `contracts/check-hub-api.sh`: the
-   export check, the Hub and both clients. In hosted CI, `contracts/hub-openapi/check-shape.sh`
-   (step 5g) proves that a deliberate wire change reaches exactly its slots in the document.
+
+At handoff, Orbit checks the export, the Hub and both clients with `contracts/check-hub-api.sh`.
+In hosted CI, `contracts/hub-openapi/check-shape.sh` (step 5g) proves that a deliberate wire
+change reaches exactly its slots in the document.
 
 Never edit those slots by hand in `docs/openapi.json`. `--check` lists every differing JSON pointer.
 
@@ -154,14 +155,14 @@ field it relies on was removed.
 
 ## `check-hub-api.sh`
 
-`monorepo/task-check.sh` runs it, before a commit and as a task check, when `docs/openapi.json`, a
+`monorepo/task-check.sh` selects this check at handoff when `docs/openapi.json`, a
 definition in `hub-shared-operations` or `hub-operations`, the exporter, a fixture here, the Hub
 inventory, `conn-hub-api` or a Conn client that decodes these routes changed. Run it directly to
 repeat it alone. It only reads the checkout, so uncommitted changes are safe: what it writes is in a
 temp folder or an ignored target folder. Nothing is fetched from a Hub.
 
 ```sh
-contracts/check-hub-api.sh                 # Beast/Shark: dev/cargo.sh -j2
+contracts/check-hub-api.sh                 # dev/cargo.sh uses the host's build slots and job budget
 # hosted CI: plain cargo, then negative proofs 5j-5o on the catalogue step 1 exported
 CI=true contracts/check-hub-api.sh --keep-routes "$RUNNER_TEMP/routes.json"
 CI=true contracts/check-hub-negative.sh --routes "$RUNNER_TEMP/routes.json"
@@ -174,6 +175,12 @@ The Hub uses Orbit's toolchain. The exporter (`contracts/`), `conn-orbit` and
 `conn-hub-api` use 1.99.1. Every build is `--locked`. With `CI=true` the script calls `cargo`
 directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo from downloading.
 `CHECK_HUB_API_CARGO` overrides the cargo command.
+
+Regeneration and verification run the same generator from `conn/apps/server/crates/conn-hub-api/`.
+Positive checks reuse each workspace's native `target/` there, in `conn/` for `conn-orbit`,
+in `contracts/` for the exporter and shared fixtures, and at the repository root for the Hub.
+An existing `CARGO_TARGET_DIR` applies unless the workspace has an explicit override
+(`CONN_HUB_API_TARGET`, `CONN_ROOT_TARGET` or `CONTRACTS_TARGET`). Negative proofs build separately.
 
 0. Fetches the contracts workspace's locked crates, then runs the exporter offline before
    anything builds the Hub. With `CARGO_NET_OFFLINE=true` it fetches nothing, and the crates
@@ -359,8 +366,8 @@ Wire contracts that more than one project in this monorepo builds against. Each 
 ```sh
 cd contracts
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -j2 -- -D warnings
-cargo test --locked -j2
+../dev/cargo.sh clippy --locked --all-targets -- -D warnings
+../dev/cargo.sh test --locked
 cd ..
 python3 -m unittest contracts/test_check_boundaries.py
 python3 contracts/check_boundaries.py   # --offline once the dependencies are fetched
