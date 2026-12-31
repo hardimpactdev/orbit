@@ -598,7 +598,9 @@ mod tests {
             selected_project_id: Some("proj-7".to_owned()),
             sidebar_open: Some(false),
             right_panel_open: true,
-            right_panel_tab: Some(RightPanelTab::PullRequests),
+            right_panel_tab: Some(RightPanelTab::Addon(
+                conn_state::MISSION_CONTROL_ADDON_ID.to_owned(),
+            )),
             right_panel_file: None,
             window: Some(SavedWindowBounds {
                 mode: SavedWindowMode::Fullscreen,

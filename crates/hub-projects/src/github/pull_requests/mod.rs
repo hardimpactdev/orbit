@@ -87,13 +87,6 @@ async fn read_token(
             },
             Err(err) => return Err(map_token_error(err)),
         };
-        tracing::warn!(
-            owner = %repository.owner,
-            repo = %repository.name,
-            refused = ?permission,
-            next = ?narrower,
-            "GitHub refused a pull request read grant; the App's installation may lack a permission"
-        );
         permission = narrower;
     }
 }

@@ -307,6 +307,33 @@ impl PanelSessions {
         Self::with(cx, |hub| hub.ledger.sessions.get(owner).copied())
     }
 
+    /// Records whether the page of `session_id` holds typed text, for the Conn that takes it over.
+    pub(crate) fn note_typed(session_id: BridgeSessionId, typed: bool, cx: &mut App) {
+        Self::with(cx, |hub| {
+            let changed = if typed {
+                hub.ledger.typed.insert(session_id)
+            } else {
+                hub.ledger.typed.remove(&session_id)
+            };
+            if changed {
+                hub.save_ledger();
+            }
+        });
+    }
+
+    /// Whether text was typed into the page of `session_id`, by this Conn or an earlier one.
+    pub(crate) fn typed(session_id: BridgeSessionId, cx: &mut App) -> bool {
+        Self::with(cx, |hub| hub.ledger.typed.contains(&session_id))
+    }
+
+    /// Whether the page recorded for `owner` holds typed text, taken over yet or not.
+    pub fn holds_text(owner: &str, cx: &mut App) -> bool {
+        Self::with(cx, |hub| {
+            let session = hub.ledger.sessions.get(owner);
+            session.is_some_and(|session| hub.ledger.typed.contains(session))
+        })
+    }
+
     /// Sends `command` on `connection` when it is still the live connection; drops it otherwise
     /// (a session's commands mean nothing to another connection's service).
     pub fn send_on(connection: Option<ConnectionId>, command: ShellToService, cx: &mut App) {
@@ -601,7 +628,7 @@ impl PanelSessions {
             hub.hosts.remove(&session_id);
             let before = hub.ledger.sessions.len();
             hub.ledger.sessions.retain(|_, id| *id != session_id);
-            if hub.ledger.sessions.len() != before {
+            if hub.ledger.typed.remove(&session_id) || hub.ledger.sessions.len() != before {
                 hub.save_ledger();
             }
         });
@@ -609,7 +636,8 @@ impl PanelSessions {
 
     fn forget_owner(owner: &str, cx: &mut App) {
         Self::with(cx, |hub| {
-            if hub.ledger.sessions.remove(owner).is_some() {
+            if let Some(session) = hub.ledger.sessions.remove(owner) {
+                hub.ledger.typed.remove(&session);
                 hub.save_ledger();
             }
             hub.unclaimed.remove(owner);
@@ -625,7 +653,11 @@ impl PanelSessions {
         }
         if self.ledger.service != current || current.is_none() {
             self.ledger.sessions.clear();
+            self.ledger.typed.clear();
             self.unclaimed.clear();
+        } else if let Some(path) = &self.ledger_path {
+            // The Conn before this one had the service until now, and wrote what was typed last.
+            self.ledger.typed = SessionLedger::load(path).typed;
         }
         self.ledger.service = current;
         self.save_ledger();

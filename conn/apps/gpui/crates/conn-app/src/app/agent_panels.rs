@@ -675,46 +675,23 @@ impl ConnMacApp {
         window: &mut gpui_kit::Window,
         cx: &mut Context<'_, Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
-        let id = crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons);
-        let moves = id == crate::panels::addons::PULL_REQUEST_ADDON_ID;
-        let args = moves.then(|| tool_args.clone());
-        let call = self.run_addon_tool(owner, addon_id, tool_name, tool_args, window, cx)?;
-        let Some(args) = args else {
-            return Ok(call);
-        };
-        // Where the Pull requests page went is known once the call succeeded.
-        let (owner, tool) = (owner.clone(), tool_name.to_owned());
-        let profile = self.tab_sync.profile;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        cx.spawn(async move |this, cx| {
-            let outcome = call
-                .await
-                .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
-            if let Ok(answer) = &outcome
-                && let Some(shown) = pull_request_shown_by(&tool, &args, answer)
-            {
-                let _ = this.update(cx, |app, cx| {
-                    // Another profile's page went there, if it was bound meanwhile.
-                    if app.tab_sync.profile == profile {
-                        app.note_pull_request(&owner, shown, cx);
-                    }
-                });
-            }
-            let _ = tx.send(outcome);
-        })
-        .detach();
-        Ok(rx)
-    }
-
-    fn run_addon_tool(
-        &mut self,
-        owner: &PanelOwner,
-        addon_id: &str,
-        tool_name: &str,
-        tool_args: serde_json::Value,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        use crate::panels::pull_request_open::PullRequestCall;
+        // The one route to a pull request, which also checks what the page then shows.
+        if crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons)
+            == crate::panels::addons::MISSION_CONTROL_ADDON_ID
+            && let Some(call) = PullRequestCall::of_agent(tool_name, &tool_args)
+        {
+            let call = call.map_err(|failure| failure.to_string())?;
+            let opened = self.open_pull_request(Some(owner.clone()), call, window, cx);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            cx.spawn(async move |_, _| {
+                if let Ok(outcome) = opened.await {
+                    let _ = tx.send(outcome.map_err(|failure| failure.to_string()));
+                }
+            })
+            .detach();
+            return Ok(rx);
+        }
         let target = self.owner_panel_target(owner, addon_id)?;
         let tab =
             self.validate_addon_for_tool(owner, addon_id, tool_name, target.has_project, cx)?;
@@ -734,29 +711,9 @@ impl ConnMacApp {
                 }
             }
         }
-        let mut pr_in_flight: Option<tokio::sync::watch::Receiver<bool>> = None;
-        let mut pr_prerequisite: Option<(&'static str, serde_json::Value)> = None;
         if shown {
-            let display_tab = if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                let active_is_inbox =
-                    self.right_panel_surface().kind() == conn_state::RightPanelTab::PullRequests;
-                let (tab, in_flight, prereq) = self.right_panel.update(cx, |panel, _| {
-                    panel.plan_pr_agent_tool(tool_name, active_is_inbox)
-                });
-                pr_in_flight = in_flight;
-                pr_prerequisite = prereq;
-                tab
-            } else {
-                tab.clone()
-            };
-            self.select_right_panel_tab(display_tab, cx);
+            self.select_right_panel_tab(tab.clone(), cx);
         }
-        let is_pr_transition_tool = shown
-            && canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
-            && matches!(
-                tool_name,
-                "open_inbox" | "open_detail" | "open_pull_request" | "switch_tab"
-            );
         self.right_panel.update(cx, |panel, cx| {
             let host = panel.ensure_owner_web_panel(owner, &tab, target.context, window, cx)?;
             host.update(cx, |host, cx| host.make_page_for_agent(cx));
@@ -779,129 +736,9 @@ impl ConnMacApp {
             } else {
                 ToolCallContextScope::Bound
             };
-            if pr_in_flight.is_some() || pr_prerequisite.is_some() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let transition_done_tx = if is_pr_transition_tool || pr_prerequisite.is_some() {
-                    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-                    panel.track_pr_transition(done_rx);
-                    Some(done_tx)
-                } else {
-                    None
-                };
-                let follow_host = host.downgrade();
-                let follow_tool = tool_name.to_owned();
-                let owner_for_revert = owner.clone();
-                let initial_prereq = if pr_in_flight.is_none() {
-                    pr_prerequisite.take().map(|(prereq_tool, prereq_args)| {
-                        let prereq_rx = host.update(cx, |host, cx| {
-                            host.invoke_tool_with(
-                                prereq_tool,
-                                prereq_args,
-                                TOOL_CALL_TIMEOUT,
-                                scope,
-                                cx,
-                            )
-                        });
-                        (prereq_tool, prereq_rx)
-                    })
-                } else {
-                    None
-                };
-                cx.spawn(async move |panel_weak, cx| {
-                    if let Some(mut wait_rx) = pr_in_flight {
-                        let _ = wait_rx.wait_for(|done| *done).await;
-                    }
-                    let prereq_outcome = if let Some((prereq_tool, prereq_rx)) = initial_prereq {
-                        let expected_mode = if prereq_tool == "open_inbox" {
-                            crate::panels::PrAddonMode::Inbox
-                        } else {
-                            crate::panels::PrAddonMode::Detail
-                        };
-                        let outcome = prereq_rx.await.unwrap_or_else(|_| {
-                            Err("Prerequisite PR transition cancelled.".into())
-                        });
-                        if outcome.is_err() {
-                            let _ = panel_weak.update(cx, |panel, _| {
-                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
-                            });
-                        }
-                        outcome
-                    } else if let Some((prereq_tool, prereq_args)) = pr_prerequisite {
-                        let expected_mode = if prereq_tool == "open_inbox" {
-                            crate::panels::PrAddonMode::Inbox
-                        } else {
-                            crate::panels::PrAddonMode::Detail
-                        };
-                        let prereq_rx = follow_host.update(cx, |host, cx| {
-                            host.invoke_tool_with(
-                                prereq_tool,
-                                prereq_args,
-                                TOOL_CALL_TIMEOUT,
-                                scope,
-                                cx,
-                            )
-                        });
-                        let outcome = match prereq_rx {
-                            Ok(rx) => rx.await.unwrap_or_else(|_| {
-                                Err("Prerequisite PR transition cancelled.".into())
-                            }),
-                            Err(_) => Err("Panel host closed.".into()),
-                        };
-                        if outcome.is_err() {
-                            let _ = panel_weak.update(cx, |panel, _| {
-                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
-                            });
-                        }
-                        outcome
-                    } else {
-                        Ok(serde_json::Value::Null)
-                    };
-                    let final_outcome = match prereq_outcome {
-                        Ok(_) => {
-                            let next_rx = follow_host.update(cx, |host, cx| {
-                                host.invoke_tool_with(
-                                    &follow_tool,
-                                    tool_args,
-                                    TOOL_CALL_TIMEOUT,
-                                    scope,
-                                    cx,
-                                )
-                            });
-                            match next_rx {
-                                Ok(rx) => rx
-                                    .await
-                                    .unwrap_or_else(|_| Err("Panel tool call cancelled.".into())),
-                                Err(_) => Err("Panel host closed.".into()),
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Some(done_tx) = transition_done_tx {
-                        let _ = done_tx.send(true);
-                    }
-                    let _ = tx.send(final_outcome);
-                })
-                .detach();
-                return Ok(rx);
-            }
-            let call_rx = host.update(cx, |host, cx| {
+            Ok(host.update(cx, |host, cx| {
                 host.invoke_tool_with(tool_name, tool_args, TOOL_CALL_TIMEOUT, scope, cx)
-            });
-            if is_pr_transition_tool {
-                let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-                panel.track_pr_transition(done_rx);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                cx.spawn(async move |_, _| {
-                    let outcome = call_rx
-                        .await
-                        .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
-                    let _ = done_tx.send(true);
-                    let _ = tx.send(outcome);
-                })
-                .detach();
-                return Ok(rx);
-            }
-            Ok(call_rx)
+            }))
         })
     }
 
@@ -1326,28 +1163,9 @@ impl ConnMacApp {
     }
 }
 
-/// Where agent tool `tool` took the Pull requests page: a pull request, or `Some(None)` for its
-/// inbox. `None` when it went nowhere, or `answer` does not say where. The page names the pull
-/// request it shows; one from before it did leaves the arguments to tell.
-fn pull_request_shown_by(
-    tool: &str,
-    args: &serde_json::Value,
-    answer: &serde_json::Value,
-) -> Option<Option<conn_state::thread_tabs::Destination>> {
-    use crate::panels::pull_request_of;
-    match tool {
-        "open_inbox" => Some(None),
-        "open_pull_request" => pull_request_of(answer)
-            .or_else(|| pull_request_of(args))
-            .map(Some),
-        "open_detail" | "switch_tab" => pull_request_of(answer).map(Some),
-        _ => None,
-    }
-}
-
 pub(super) struct OwnerPanelTarget {
     pub(super) context: crate::panels::web_panel::WebPanelContext,
-    has_project: bool,
+    pub(super) has_project: bool,
 }
 
 #[cfg(feature = "panel-mcp")]

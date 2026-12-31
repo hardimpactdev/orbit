@@ -136,10 +136,11 @@ pub async fn required_check(
     let runs = match check_runs_inner(api, &token, repository, sha, check_name).await {
         Ok(runs) => runs,
         Err(CheckRunsFailure::RateLimited) => return Err(GitHubError::Unavailable),
-        Err(CheckRunsFailure::Other(error)) => {
+        Err(CheckRunsFailure::Unauthorized) => {
             cache.forget(repository);
-            return Err(error);
+            return Err(GitHubError::Unavailable);
         }
+        Err(CheckRunsFailure::Other(error)) => return Err(error),
     };
     Ok(RequiredCheck {
         name: check_name.to_owned(),
@@ -150,6 +151,7 @@ pub async fn required_check(
 }
 
 enum CheckRunsFailure {
+    Unauthorized,
     RateLimited,
     Other(GitHubError),
 }
@@ -163,12 +165,17 @@ pub async fn check_runs(
     sha: &str,
     check_name: &str,
 ) -> Result<Vec<CheckRun>> {
-    check_runs_inner(api, token, repository, sha, check_name)
-        .await
-        .map_err(|failure| match failure {
-            CheckRunsFailure::RateLimited => GitHubError::Unavailable,
-            CheckRunsFailure::Other(err) => err,
-        })
+    match check_runs_inner(api, token, repository, sha, check_name).await {
+        Ok(runs) => Ok(runs),
+        Err(CheckRunsFailure::RateLimited) => Err(GitHubError::Unavailable),
+        Err(CheckRunsFailure::Unauthorized) => {
+            if let Ok(cache) = super::read_cache::resolve().await {
+                cache.forget(repository);
+            }
+            Err(GitHubError::Unavailable)
+        }
+        Err(CheckRunsFailure::Other(err)) => Err(err),
+    }
 }
 
 async fn check_runs_inner(
@@ -194,6 +201,12 @@ async fn check_runs_inner(
             orbit_github_api::ApiError::RateLimited(_) => CheckRunsFailure::RateLimited,
             _ => CheckRunsFailure::Other(GitHubError::Unavailable),
         })?;
+        if response.rate_limit().is_some() {
+            return Err(CheckRunsFailure::RateLimited);
+        }
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(CheckRunsFailure::Unauthorized);
+        }
         let data = ok_json(&response).map_err(CheckRunsFailure::Other)?;
         let rows = data["check_runs"]
             .as_array()

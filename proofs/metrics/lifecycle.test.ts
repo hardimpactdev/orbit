@@ -225,6 +225,8 @@ test(
         const used = seen.machines.find((one: any) => one.name === node);
         expect(used.observed_at).not.toBeNull();
         for (const { current } of [used.cpu, used.memory]) expect([current.values.length, current.values[0]]).toEqual([24, null]);
+        // The Project got nothing done yet. That is no Project in the list, and no part of it that could not be read.
+        expect(seen.projects).toEqual({ found: [], more: false, reasons: [] });
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
         // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
         const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);

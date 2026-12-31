@@ -147,9 +147,18 @@ impl Credentials {
         Ok(Self::new(app.identity.app_id, app.private_key.into_inner()))
     }
 
-    /// A fresh App JWT, valid for nine minutes and backdated one for clock skew.
-    pub fn jwt(&self) -> Result<String> {
-        app_jwt(self.app_id, &self.private_key, Utc::now().timestamp())
+    /// A fresh App JWT, valid for nine minutes and backdated one for clock skew, explicitly bound
+    /// to this App's quota scope in the shared [`orbit_github_api::GitHubApi`] ledger.
+    pub async fn jwt(&self) -> Result<String> {
+        self.jwt_at(Utc::now().timestamp()).await
+    }
+
+    async fn jwt_at(&self, now: i64) -> Result<String> {
+        let jwt = app_jwt(self.app_id, &self.private_key, now)?;
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .bind_token_app(&jwt, self.app_id);
+        Ok(jwt)
     }
 }
 
@@ -683,7 +692,7 @@ fn app_events(data: &Value) -> Result<Option<Vec<String>>> {
 
 /// Reads the App signed for by `credentials` using GitHub's `GET /app`.
 pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<AppIdentity> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let response = send(request(client::reqwest::Method::GET, api, "/app").token(&jwt)).await?;
     let data = ok_json(&response)?;
     let identity = identity(&data)?;
@@ -699,7 +708,7 @@ pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<AppIde
 /// Every installation of the App (`GET /app/installations`), up to [`PAGES`] pages. A row of another App, a repeated
 /// installation or a malformed row fails the whole read, so a partial list is never stored.
 pub async fn installations(api: &str, credentials: &Credentials) -> Result<Vec<Installation>> {
-    let jwt = credentials.jwt()?;
+    let jwt = credentials.jwt().await?;
     let mut rows_seen = std::collections::HashSet::new();
     let mut installations = Vec::new();
     for page in 1..=PAGES {

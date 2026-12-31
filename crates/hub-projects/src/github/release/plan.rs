@@ -20,8 +20,8 @@ use tokio::time::Instant;
 
 use super::super::checks::{CHECK_APP, check_runs, valid_sha};
 use super::super::repository::{CANDIDATES, Commit};
-use super::super::{PAGE_SIZE, ok_json, request, send};
-use super::{BRANCH, GitHubError, LINUX_CHECK, Result, Settings, Source};
+use super::super::{PAGE_SIZE, ok_json, request};
+use super::{BRANCH, GitHubError, LINUX_CHECK, Result, Settings, Source, send_cached};
 
 /// The annotation's title in `.github/workflows/ci.yml`.
 const TITLE: &str = "Linux release plan";
@@ -312,7 +312,8 @@ impl Source<'_> {
             return Ok(Lookup::Missing);
         };
         let path = format!("{}/check-runs/{id}/annotations", repository.path());
-        let reply = send(
+        let reply = send_cached(
+            repository,
             request(Method::GET, self.api, &path)
                 .token(&self.token)
                 .query([("per_page", PAGE_SIZE)]),

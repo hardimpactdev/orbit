@@ -73,6 +73,8 @@ const choice = (key: string, label: string, options: readonly string[], fallback
 const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
+/** What the windows stand on, on the bare desktop: something to see through the glass, or a plain colour. */
+const desktopChoice = choice("desktop", "Desktop", ["picture", "plain"]);
 /** The value of a choice. An old link may have one that is no longer there. */
 function useChoice({ section, key, label, options, fallback }: LabChoice, visible = true) {
   const value = useLabChoice(section, key, label, options, fallback, visible);
@@ -375,7 +377,7 @@ function PanelGroupWindow({
   function press(event: PointerEvent) {
     if (event.button) return;
     const target = event.target as HTMLElement;
-    // The window is held by its bar beside what stands in it, and without a bar by the panel's top edge.
+    // The window is held by its shell beside what stands in the bar, and without a bar by the top edge.
     const holds =
       target.matches(".group-window > .panel, .group-edge") ||
       (target.closest(".group-window > .panel > header") && !target.closest("button, [role=tab], [popover]"));
@@ -580,6 +582,7 @@ export function PanelGroupLab() {
   };
   const all = usePanelGroups(value, (next) => show(PARAM, next, next.includes("mission-control")));
   const [first] = all.groups;
+  const desktop = useChoice(desktopChoice);
   return (
     <div
       className="lab-shell group-lab"
@@ -587,7 +590,7 @@ export function PanelGroupLab() {
       style={Object.fromEntries(Object.entries(theme.colors).map(([key, color]) => ["--native-" + key, color])) as CSSProperties}
     >
       <PanelGroupScenes value={value} onShow={show} />
-      <div className="lab-stage group-display">
+      <div className="lab-stage group-display" data-desktop={desktop}>
         {!first && (
           <p>
             {value

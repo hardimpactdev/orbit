@@ -1,5 +1,5 @@
 /* Mission Control's pull request page. A port of the shipped panel's stylesheet
-   (`apps/gpui/panels/pull-request/src/index.css`, Detail and below) on the lab's tokens. The panel's
+   (the retired `apps/gpui/panels/pull-request/src/index.css`, Detail and below) on the lab's tokens. The panel's
    narrow layout is a media query there; here it follows the page's own width (`mc-page`). */
 .mc-pr-scroll {
   height: 100%;

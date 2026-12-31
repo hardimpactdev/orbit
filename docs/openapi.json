@@ -10970,7 +10970,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
+        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, the Projects behind finished tasks and deploys, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
         "parameters": [
           {
             "name": "period",
@@ -11000,6 +11000,721 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/InsightsDashboard"
+                    }
+                  }
+                },
+                "examples": {
+                  "granted": {
+                    "summary": "A day for a caller with a grant to one node, with three of its series",
+                    "value": {
+                      "data": {
+                        "period": "24h",
+                        "scope": "granted",
+                        "start": "2026-12-29T11:00:00Z",
+                        "end": "2026-12-30T10:42:05Z",
+                        "step_seconds": 3600,
+                        "buckets": 24,
+                        "last_partial": true,
+                        "previous": {
+                          "start": "2026-12-28T11:00:00Z",
+                          "end": "2026-12-29T10:42:05Z"
+                        },
+                        "sources": {
+                          "metrics": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:41:48Z"
+                          },
+                          "visitors": {
+                            "status": "partial",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "failed_deploys": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "failed_operations": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "cancelled_tasks": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          },
+                          "ai_limits": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          },
+                          "restarts": {
+                            "status": "available",
+                            "reason": null,
+                            "observed_at": "2026-12-30T10:42:05Z"
+                          },
+                          "blockers": {
+                            "status": "unavailable",
+                            "reason": "fleet_access_required",
+                            "observed_at": null
+                          }
+                        },
+                        "series": [
+                          {
+                            "metric": "delivered_merges",
+                            "group": "matched",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                2.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 2.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 1.0,
+                              "ratio": 1.0
+                            }
+                          },
+                          {
+                            "metric": "merge_to_production_seconds",
+                            "group": "p50",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                null,
+                                null,
+                                null,
+                                null,
+                                450.0,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null
+                              ],
+                              "value": 450.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 3,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                },
+                                {
+                                  "first": 5,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                }
+                              ]
+                            },
+                            "previous": {
+                              "values": [
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                240.0,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null
+                              ],
+                              "value": 240.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": [
+                                {
+                                  "first": 0,
+                                  "last": 6,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                },
+                                {
+                                  "first": 8,
+                                  "last": 23,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "no_events"
+                                  ]
+                                }
+                              ]
+                            },
+                            "change": {
+                              "difference": 210.0,
+                              "ratio": 0.875
+                            }
+                          },
+                          {
+                            "metric": "operations",
+                            "group": "failed",
+                            "estimated": true,
+                            "current": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.02,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.98,
+                                0.0
+                              ],
+                              "value": 3.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "previous": {
+                              "values": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "value": 1.0,
+                              "coverage": "complete",
+                              "reasons": [],
+                              "incomplete": []
+                            },
+                            "change": {
+                              "difference": 2.0,
+                              "ratio": 2.0
+                            }
+                          }
+                        ],
+                        "models": null,
+                        "projects": {
+                          "found": [
+                            {
+                              "ref": {
+                                "type": "project",
+                                "id": 7
+                              },
+                              "name": "Shop",
+                              "completed_tasks": {
+                                "current": {
+                                  "value": 6.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 4.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": 0.5
+                                }
+                              },
+                              "succeeded_deploys": {
+                                "current": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": null
+                                }
+                              }
+                            },
+                            {
+                              "ref": {
+                                "type": "project",
+                                "id": 12
+                              },
+                              "name": "Newsletter",
+                              "completed_tasks": {
+                                "current": {
+                                  "value": 1.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "succeeded_deploys": {
+                                "current": {
+                                  "value": 0.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "absent"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "reasons": []
+                        },
+                        "machines": [
+                          {
+                            "ref": {
+                              "type": "node",
+                              "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                            },
+                            "name": "app-1",
+                            "path": "/api/v1/nodes/app-1",
+                            "observed_at": "2026-12-30T10:41:48Z",
+                            "cpu": {
+                              "metric": "cpu",
+                              "group": "busy",
+                              "estimated": true,
+                              "current": {
+                                "values": [
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  null,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18,
+                                  0.18
+                                ],
+                                "value": 0.18,
+                                "coverage": "incomplete",
+                                "reasons": [
+                                  "missed_scrapes"
+                                ],
+                                "incomplete": [
+                                  {
+                                    "first": 5,
+                                    "last": 5,
+                                    "coverage": "gap",
+                                    "reasons": [
+                                      "missed_scrapes"
+                                    ]
+                                  }
+                                ]
+                              },
+                              "previous": {
+                                "values": [
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12,
+                                  0.12
+                                ],
+                                "value": 0.12,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "change": {
+                                "difference": 0.06,
+                                "ratio": 0.5
+                              }
+                            },
+                            "memory": {
+                              "metric": "memory",
+                              "group": "used",
+                              "estimated": true,
+                              "current": {
+                                "values": [
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5,
+                                  0.5
+                                ],
+                                "value": 0.5,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "previous": {
+                                "values": [
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4,
+                                  0.4
+                                ],
+                                "value": 0.4,
+                                "coverage": "complete",
+                                "reasons": [],
+                                "incomplete": []
+                              },
+                              "change": {
+                                "difference": 0.1,
+                                "ratio": 0.25
+                              }
+                            }
+                          }
+                        ],
+                        "sites": {
+                          "found": [
+                            {
+                              "ref": {
+                                "type": "instance",
+                                "id": 42
+                              },
+                              "name": "shop.example",
+                              "path": "/api/v1/instances/42/analytics/stats",
+                              "estimated": false,
+                              "current": {
+                                "values": [
+                                  1,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  1,
+                                  2,
+                                  1
+                                ],
+                                "values_reason": null,
+                                "value": 2,
+                                "value_reason": null
+                              },
+                              "previous": {
+                                "values": null,
+                                "values_reason": "timed_out",
+                                "value": 1,
+                                "value_reason": null
+                              }
+                            }
+                          ],
+                          "more": false
+                        },
+                        "omitted": [
+                          "multi_node_operations",
+                          "operation_seconds",
+                          "tokens"
+                        ],
+                        "items": {
+                          "failed_deploys": {
+                            "found": [],
+                            "more": false,
+                            "path": "/api/v1/deployments?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+                          },
+                          "failed_operations": {
+                            "found": [
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "2b7c9a04-5d1e-4c86-8f3a-91e0d4b6a752"
+                                },
+                                "name": "process.start",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "process.start_failed",
+                                "at": "2026-12-30T09:41:02.500Z",
+                                "path": null
+                              },
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
+                                },
+                                "name": "tool.update",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "tool.update_failed",
+                                "at": "2026-12-30T09:12:44.018Z",
+                                "path": null
+                              },
+                              {
+                                "ref": {
+                                  "type": "operation",
+                                  "id": "c40e8d17-7a2b-4f59-b6c1-3e85f0a9d264"
+                                },
+                                "name": "tool.update",
+                                "place": "app-1",
+                                "status": "failed",
+                                "code": "tool.update_failed",
+                                "at": "2026-12-29T14:20:11.204Z",
+                                "path": null
+                              }
+                            ],
+                            "more": false,
+                            "path": "/api/v1/operations?status=failed&finished_from=2026-12-29T11:00:00Z&finished_before=2026-12-30T10:42:05Z"
+                          },
+                          "cancelled_tasks": null
+                        },
+                        "now": {
+                          "ai_limits": null,
+                          "restarts": [
+                            {
+                              "ref": {
+                                "type": "node",
+                                "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                              },
+                              "name": "app-1",
+                              "path": "/api/v1/nodes/app-1",
+                              "required": true,
+                              "observed_at": "2026-12-30T10:41:50Z",
+                              "online": true
+                            }
+                          ],
+                          "blockers": null,
+                          "disks": [
+                            {
+                              "ref": {
+                                "type": "node",
+                                "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"
+                              },
+                              "name": "app-1",
+                              "fullest": {
+                                "mountpoint": "/",
+                                "size_bytes": 107374182400.0,
+                                "available_bytes": 32212254720.0,
+                                "used": 0.7,
+                                "forecast": {
+                                  "type": "full",
+                                  "at": "2027-02-11T04:00:00Z"
+                                }
+                              },
+                              "reasons": []
+                            }
+                          ]
+                        }
+                      }
                     }
                   }
                 }
@@ -23655,7 +24370,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance has no container yet (`instance.lifecycle_conflict`).",
+            "description": "A macOS VM cannot serve container logs (`instance.logs_unsupported`) or the Linux Instance has no container yet (`instance.lifecycle_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -29016,7 +29731,7 @@
         },
         "responses": {
           "200": {
-            "description": "The updated task with its current brief version.",
+            "description": "The updated task with its current brief version. A `blocked_by` edit in `todo` returns the recomputed `start_waiting` and any remaining blocker IDs.",
             "content": {
               "application/json": {
                 "schema": {
@@ -43138,7 +43853,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
+            "description": "Why an automatic wake waits for Linux slots, its pinned Mac or its owner. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "status": {
             "type": "string",
@@ -44799,22 +45514,24 @@
           "message",
           "since"
         ],
-        "description": "A requested wake of a sleeping Linux task Instance that waits for its node's `task_slots`. The Hub tries it again, without a timer, whenever task capacity changes, a Linux task node comes online or converges, or the Hub starts. Wakes on one node go in request order, and before any `todo` start: while the node can hold the wake at all, it takes no new task copy. A wake on an offline node, or one that needs more than the node's whole `task_slots`, keeps waiting without holding the node back for others.",
+        "description": "An automatic wake waiting for Linux task slots, a slot on its original Mac or its owner to release another task. Only a Linux capacity wait reserves a node, and only when it is online and can fit the wake. Wakes on that node run in request order before new starts.",
         "properties": {
           "code": {
             "type": "string",
             "enum": [
-              "instance.task_capacity_reached"
+              "instance.task_capacity_reached",
+              "instance.vm_limit_reached",
+              "tasks.owner_busy"
             ]
           },
           "message": {
             "type": "string",
-            "description": "The node, its task slots and what the wake waits for."
+            "description": "The capacity constraint or the task that holds the owner's slot."
           },
           "since": {
             "type": "string",
             "format": "date-time",
-            "description": "When the wake was first refused its slots. Later refusals keep it."
+            "description": "When this wake first began waiting. Later refusals keep it."
           }
         }
       },
@@ -48353,7 +49070,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
+            "description": "Why an automatic wake waits for Linux slots, its pinned Mac or its owner. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "start_requested_at": {
             "type": [
@@ -49575,6 +50292,22 @@
             ],
             "properties": {
               "type": {
+                "const": "project"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
                 "const": "task"
               },
               "id": {
@@ -50296,6 +51029,62 @@
           }
         }
       },
+      "InsightsCompared": {
+        "type": "object",
+        "description": "What was counted in both windows.",
+        "additionalProperties": false,
+        "required": [
+          "current",
+          "previous",
+          "change"
+        ],
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsProject": {
+        "type": "object",
+        "description": "What got done in one Project.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "completed_tasks",
+          "succeeded_deploys"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name of the Project now."
+          },
+          "completed_tasks": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `task_results` in the group `completed`."
+          },
+          "succeeded_deploys": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `production_deploys` in the group `succeeded`."
+          }
+        }
+      },
       "InsightsDashboard": {
         "type": "object",
         "description": "The Dashboard in one read.",
@@ -50312,6 +51101,7 @@
           "sources",
           "series",
           "models",
+          "projects",
           "machines",
           "sites",
           "omitted",
@@ -50497,6 +51287,37 @@
                 "type": "null"
               }
             ]
+          },
+          "projects": {
+            "type": "object",
+            "description": "The Projects that the caller reaches in which a task was completed or a production deploy succeeded, in either window. A deleted Project is not here. The numbers are estimates and need not add up to those of `series`.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most completed tasks and succeeded deploys together in the current window first.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsProject"
+                },
+                "maxItems": 20
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether the caller reaches more such Projects."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the tasks, the deploys or both could not be read by Project. Empty when they were, also when there are none.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
           },
           "machines": {
             "type": "array",

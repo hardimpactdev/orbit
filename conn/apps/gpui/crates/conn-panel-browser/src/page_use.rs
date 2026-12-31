@@ -40,6 +40,11 @@ impl PageUse {
         self.touch()
     }
 
+    /// The page is one an earlier Conn left, which saw text typed into it.
+    pub(crate) fn typed_before(&mut self) {
+        self.typed = true;
+    }
+
     /// The page shows the address another Mac moved the tab to.
     pub(crate) fn follow(&mut self) {
         self.used = false;

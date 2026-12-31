@@ -38,8 +38,8 @@ use zeroize::Zeroizing;
 
 use super::super::checks::{RequiredCheckState, check_runs, valid_sha};
 use super::super::repository::{CANDIDATES, Commit};
-use super::super::{GitHubError, PAGE_SIZE, PAGES, Result, ok_json, request, send};
-use super::{BRANCH, Settings, token};
+use super::super::{GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request};
+use super::{BRANCH, Permission, Settings, evict_if_rejected, send_cached, token};
 
 /// Canonical workflow path permitted to produce automated Apple signing inputs.
 pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
@@ -979,8 +979,8 @@ impl Settings {
             }
         }
         let contents_checks_token =
-            Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
-        let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
+            Zeroizing::new(token(self, api, Permission::ReleaseRead).await?);
+        let actions_token = Zeroizing::new(token(self, api, Permission::Actions).await?);
         let source = SigningSource {
             settings: self,
             api,
@@ -1092,14 +1092,14 @@ impl Settings {
         }
 
         let actions_token =
-            Zeroizing::new(token(self, api, &["actions"]).await.map_err(|err| {
+            Zeroizing::new(token(self, api, Permission::Actions).await.map_err(|err| {
                 ArtifactDownloadError::Unavailable(format!(
                     "mint actions:read token for artifact download: {err}"
                 ))
             })?);
         download_artifact_zip_with_token(
             api,
-            &self.repository.path(),
+            &self.repository,
             actions_token.as_str(),
             candidate,
             contract.max_outer_zip_bytes,
@@ -1438,7 +1438,8 @@ impl SigningSource<'_> {
 
     async fn commits_page(&self, start: &str) -> Result<Vec<Commit>> {
         let path = format!("{}/commits", self.settings.repository.path());
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(self.contents_checks_token)
                 .query([("sha", start)])
@@ -1454,7 +1455,8 @@ impl SigningSource<'_> {
             self.settings.repository.path(),
             self.workflow_file
         );
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(self.actions_token)
                 .query([("event", "push"), ("branch", self.branch)])
@@ -1475,7 +1477,8 @@ impl SigningSource<'_> {
             self.settings.repository.path(),
             self.workflow_file
         );
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(self.actions_token)
                 .query([
@@ -1505,9 +1508,12 @@ impl SigningSource<'_> {
             self.settings.repository.path(),
             listed.id
         );
-        let run_reply = send(request(Method::GET, self.api, &run_path).token(self.actions_token))
-            .await
-            .map_err(AuthoritativeAttemptError::Transport)?;
+        let run_reply = send_cached(
+            &self.settings.repository,
+            request(Method::GET, self.api, &run_path).token(self.actions_token),
+        )
+        .await
+        .map_err(AuthoritativeAttemptError::Transport)?;
         let current: WorkflowRun = serde_json::from_value(
             ok_json(&run_reply).map_err(AuthoritativeAttemptError::Transport)?,
         )
@@ -1555,10 +1561,12 @@ impl SigningSource<'_> {
             current.id,
             current.run_attempt
         );
-        let attempt_reply =
-            send(request(Method::GET, self.api, &attempt_path).token(self.actions_token))
-                .await
-                .map_err(AuthoritativeAttemptError::Transport)?;
+        let attempt_reply = send_cached(
+            &self.settings.repository,
+            request(Method::GET, self.api, &attempt_path).token(self.actions_token),
+        )
+        .await
+        .map_err(AuthoritativeAttemptError::Transport)?;
         let attempt: WorkflowRun = serde_json::from_value(
             ok_json(&attempt_reply).map_err(AuthoritativeAttemptError::Transport)?,
         )
@@ -1614,7 +1622,8 @@ impl SigningSource<'_> {
         let mut all = Vec::new();
         let mut total = None;
         for page in 1..=PAGES {
-            let reply = send(
+            let reply = send_cached(
+                &self.settings.repository,
                 request(Method::GET, self.api, &path)
                     .token(self.actions_token)
                     .query([("per_page", PAGE_SIZE), ("page", page)]),
@@ -1652,7 +1661,8 @@ impl SigningSource<'_> {
         let mut all = Vec::new();
         let mut total = None;
         for page in 1..=PAGES {
-            let reply = send(
+            let reply = send_cached(
+                &self.settings.repository,
                 request(Method::GET, self.api, &path)
                     .token(self.actions_token)
                     .query([("per_page", PAGE_SIZE), ("page", page)]),
@@ -2458,7 +2468,7 @@ fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool 
 
 async fn download_artifact_zip_with_token(
     api: &str,
-    repo_path: &str,
+    repository: &Repository,
     actions_token: &str,
     candidate: &VerifiedCiSigningInput,
     max_outer_zip_bytes: u64,
@@ -2474,7 +2484,7 @@ async fn download_artifact_zip_with_token(
     let url = format!(
         "{}{}/actions/artifacts/{}/zip",
         api.trim_end_matches('/'),
-        repo_path,
+        repository.path(),
         candidate.artifact_id
     );
     let max_bytes = candidate.artifact_size_bytes.min(max_outer_zip_bytes);
@@ -2493,6 +2503,7 @@ async fn download_artifact_zip_with_token(
         .map_err(|_| {
             ArtifactDownloadError::Unavailable("request GitHub artifact download".into())
         })?;
+    evict_if_rejected(repository, initial.status(), initial.rate_limit().is_some()).await;
 
     let download = follow_artifact_redirect(&client, initial).await?;
     let declared_len = match &download {
@@ -3569,21 +3580,13 @@ mod tests {
         // Verify exact narrowly scoped read-only tokens requested on `orbit` only.
         {
             let scopes = requested_scopes.lock().unwrap();
-            assert_eq!(scopes.len(), 4);
+            assert_eq!(scopes.len(), 2);
             assert_eq!(
                 scopes[0],
                 json!({"repositories": ["orbit"], "permissions": {"contents": "read", "checks": "read"}})
             );
             assert_eq!(
                 scopes[1],
-                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
-            );
-            assert_eq!(
-                scopes[2],
-                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
-            );
-            assert_eq!(
-                scopes[3],
                 json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
             );
         }
