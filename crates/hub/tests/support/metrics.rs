@@ -834,10 +834,13 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         [
             action::ROUTE_CADDY_CONVERGE,
             action::PROCESS_DESTROY,
-            action::PROCESS_DESTROY
+            action::PROCESS_DESTROY,
+            rpc::kind::METRICS_TASK_FACTS
         ]
     );
     assert_eq!(runs[3].params["sites"], json!([]));
+    // Last, the node deletes its copy of the task facts. One that does not answer that keeps nobody from leaving.
+    assert_eq!(runs[6].params, json!("forget"));
     app.get(DISCOVERY)
         .with_ip(NODE_IP)
         .await

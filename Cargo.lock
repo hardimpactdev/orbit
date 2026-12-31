@@ -3886,6 +3886,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "laravel-rust-core",
+ "orbit-agent",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",

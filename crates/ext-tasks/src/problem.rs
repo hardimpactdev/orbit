@@ -5,7 +5,7 @@
 //! gave up on the pull request ([`settle`]) and the merge queue's last refusal. It only reads: no retry, admission or
 //! parking depends on it. The texts are fixed per reason and never hold a stored message, check name, path or code.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use orbit_extension::HostResult;
 use orbit_proto::instance_check::Commit;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// How long a merge refusal stands, with nothing else changing on the task, before the task is stuck.
-pub(crate) const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
+pub(crate) use orbit_proto::task_insights::STALE_REFUSAL;
 
 /// What is wrong with a task and since when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

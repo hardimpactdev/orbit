@@ -1,4 +1,4 @@
-//! The core `nodes`, `projects`, `instances`, `instance_vm_templates`, `extension_switches` and pull request columns the
+//! The core `nodes`, `counter_epoch`, `projects`, `instances`, `instance_vm_templates`, `extension_switches` and pull request columns the
 //! extension reads, and the AI Router's guard marker, for the crate's own tests. The Hub's baseline creates the real
 //! tables.
 
@@ -6,6 +6,12 @@ use laravel::db::Transaction;
 
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in orbit_extension::testing::NODES {
+        tx.query(statement).statement().await?;
+    }
+    for statement in [
+        "CREATE TABLE counter_epoch (id INTEGER PRIMARY KEY, epoch TEXT NOT NULL)",
+        "INSERT INTO counter_epoch (id, epoch) VALUES (1, '000000000000000000000000000000e1')",
+    ] {
         tx.query(statement).statement().await?;
     }
     tx.query("CREATE TABLE extension_switches (slug TEXT PRIMARY KEY, enabled_at TEXT NOT NULL)")

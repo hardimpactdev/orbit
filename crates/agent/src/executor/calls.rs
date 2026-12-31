@@ -113,6 +113,20 @@ impl Handler for Calls {
         Ok(orbit_agent::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
     }
 
+    fn metrics_task_facts(
+        &self,
+        call: orbit_proto::task_insights::FactsCall,
+    ) -> Result<orbit_proto::task_insights::Cursor, String> {
+        self.0.task_insights.sync(call)
+    }
+
+    fn metrics_task_report(
+        &self,
+        query: orbit_proto::task_insights::Query,
+    ) -> Result<orbit_proto::task_insights::Reply, String> {
+        self.0.task_insights.answer(&query)
+    }
+
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
         self.1.outcome(&self.2, id)
     }

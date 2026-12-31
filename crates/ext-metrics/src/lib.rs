@@ -11,13 +11,16 @@ mod store;
 mod task_insights;
 mod workload;
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use futures::future::BoxFuture;
-use laravel::{container::Inject, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{
     Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
-    Refusal, Registry,
+    Refusal, Registry, task_insights::MetricsNode,
 };
 
 const SLUG: &str = "metrics";
@@ -47,6 +50,10 @@ impl Extension for Metrics {
 
     fn description(&self) -> &'static str {
         "Metrics manages Prometheus, Grafana, and exporter discovery."
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn MetricsNode>(Arc::new(dashboard::Placement));
     }
 
     fn routes(&self, route: &mut Api<'_>) {

@@ -369,7 +369,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 7] = [
+        static WORK: [ScheduledWork; 8] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -408,6 +408,11 @@ impl Extension for Tasks {
             ScheduledWork {
                 period: std::time::Duration::from_mins(1),
                 tick: || Box::pin(minute_tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: maintenance::facts::PERIOD,
+                tick: || Box::pin(maintenance::facts::tick()),
                 while_disabled: false,
             },
         ];

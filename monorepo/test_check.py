@@ -2562,8 +2562,8 @@ esac
                 packages = original["orbit_packages"]
                 self.assertIn("orbit-hub", packages)
                 if direct == ["orbit-agent"]:
-                    # The proof in orbit-ext-metrics runs the agent's queries, so its tests depend on the agent.
-                    self.assertEqual(packages, ["orbit-agent", "orbit-ext-metrics", "orbit-hub"])
+                    # orbit-ext-metrics and orbit-ext-tasks test what the agent makes of theirs, so their tests depend on it.
+                    self.assertEqual(packages, ["orbit-agent", "orbit-ext-metrics", "orbit-ext-tasks", "orbit-hub"])
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_clippy_packages"], direct)
                 orbit_local = [s for s in steps if s.group == "orbit" and not s.deferred and not s.needs]

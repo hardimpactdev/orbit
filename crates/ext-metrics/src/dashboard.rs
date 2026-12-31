@@ -4,13 +4,15 @@
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
 
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use orbit_extension::{
-    Caller, Host, HostResult, Refusal,
+    Caller, Host, HostResult, NodeFacts, Refusal,
     dashboard::{Period, Query, Reply, Scope},
+    task_insights::MetricsNode,
 };
 use serde::Deserialize;
 
-use crate::store;
+use crate::{SLUG, store};
 
 /// A question as it arrives, before anything of it is known to be right.
 #[derive(Debug, Clone, Deserialize)]
@@ -51,19 +53,7 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
             "Access to this Project or node is required.",
         )
     })?;
-    let placement = store::stack(&host.database()?).await?.ok_or_else(|| {
-        Refusal::conflict("metrics.assignment_missing", "Deploy Metrics to use it.")
-    })?;
-    // The name leads to the node only while it is the one that was chosen.
-    let node = host.node(&placement.node).await?.filter(|node| {
-        node.id == placement.node_id && node.platform == "linux" && node.serves_routes
-    });
-    let node = node.ok_or_else(|| {
-        Refusal::conflict(
-            "metrics.node_unavailable",
-            "The node that Metrics was deployed on is gone or has no active Caddy role.",
-        )
-    })?;
+    let node = placed(host).await??;
     let query = Query {
         scope,
         epoch: access.epoch,
@@ -72,4 +62,38 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
         period,
     };
     host.metrics_dashboard(&node.id, &query).await
+}
+
+/// The node that Metrics runs on, or why there is none now: `metrics.assignment_missing` or `metrics.node_unavailable`.
+async fn placed(host: &dyn Host) -> HostResult<Result<NodeFacts, Refusal>> {
+    let Some(placement) = store::stack(&host.database()?).await? else {
+        return Ok(Err(Refusal::conflict(
+            "metrics.assignment_missing",
+            "Deploy Metrics to use it.",
+        )));
+    };
+    // The name leads to the node only while it is the one that was chosen.
+    let node = host.node(&placement.node).await?.filter(|node| {
+        node.id == placement.node_id && node.platform == "linux" && node.serves_routes
+    });
+    Ok(node.ok_or_else(|| {
+        Refusal::conflict(
+            "metrics.node_unavailable",
+            "The node that Metrics was deployed on is gone or has no active Caddy role.",
+        )
+    }))
+}
+
+/// Tells Tasks which node computes its report.
+pub(super) struct Placement;
+
+impl MetricsNode for Placement {
+    fn find<'a>(&'a self, host: &'a dyn Host) -> BoxFuture<'a, HostResult<Option<String>>> {
+        Box::pin(async move {
+            if !host.extension_enabled(SLUG).await? {
+                return Ok(None);
+            }
+            Ok(placed(host).await?.ok().map(|node| node.id))
+        })
+    }
 }

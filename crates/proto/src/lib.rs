@@ -75,6 +75,7 @@ pub mod seal;
 pub mod server_binary;
 pub mod state;
 pub mod storage;
+pub mod task_insights;
 pub mod tool_pins;
 pub mod version;
 pub mod vm_link;
