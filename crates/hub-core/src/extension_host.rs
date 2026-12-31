@@ -574,6 +574,12 @@ pub trait Resources: Send + Sync + 'static {
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
@@ -1506,6 +1512,14 @@ impl<S: Resources> Host for HubHost<S> {
         process: DockerProcess,
     ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         self.resources.process_reconcile_docker(id, process)
+    }
+
+    fn process_reconcile_starts<'a>(
+        &'a self,
+        id: i64,
+        process: &'a DockerProcess,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        self.resources.process_reconcile_starts(id, process)
     }
 
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {

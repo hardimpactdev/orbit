@@ -261,6 +261,11 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                         "old": st.worker_old,
                         "artifact": st.worker_live.as_ref().map(|c| format!("sha256:{}", &c[..12])),
                         "exposed_services": exposed,
+                        "old_exposed_services": st
+                            .worker_old
+                            .as_ref()
+                            .and_then(|sha| st.worker_exposed_by_commit.get(sha).cloned())
+                            .unwrap_or_else(|| json!([])),
                     }))
                 } else {
                     if st.config.lost_settlements == 0 && st.config.failed_readbacks > 0 {
@@ -843,7 +848,12 @@ async fn split_rollback_transfers_zero_volumes_and_reuses_old_worker_service_por
     assert_eq!(op["status"], "succeeded", "{op}");
 
     let runs = agent.runs();
-    let rb_runs = &runs[runs_before..];
+    let (read, rb_runs) = runs[runs_before..].split_first().unwrap();
+    assert_eq!(
+        (&*read.node, &*read.kind),
+        ("worker", action::INSTANCE_RELEASE_READ),
+        "which ports the web node is about to dial"
+    );
     let seq: Vec<(&str, &str)> = rb_runs
         .iter()
         .map(|r| (r.node.as_str(), r.kind.as_str()))
@@ -2116,4 +2126,167 @@ async fn a_deploy_settles_only_the_side_that_it_rebound(app: Application) {
     assert_eq!(release(&s, id, Some(COMMIT_3)).await["status"], "succeeded");
     assert_eq!(listening.known().await, known(both, "", ""));
     assert_eq!(db::held_paths::list().await.unwrap(), []);
+}
+
+/// Both nodes of the split Instance can be switched to strict access.
+async fn switchable_split(s: &orbit_hub_core::testing::TestState) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let agent = s.bus.agent().unwrap();
+    for (node, last) in [("web", 12), ("worker", 10)] {
+        let address = format!("10.44.0.{last}");
+        db::access::set_address(node, Some(&address)).await.unwrap();
+        db::set_nats_key(node, &format!("synthetic-{node}"))
+            .await
+            .unwrap();
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::make_switchable(s, node).await;
+    }
+    refresh(s).await;
+}
+
+/// What the two nodes were told, without what only reads and what is about their firewall.
+fn changes(agent: &Agent) -> Vec<Run> {
+    let runs = agent.runs().into_iter();
+    let changes = runs.filter(|run| {
+        !run.kind.starts_with("firewall.") && run.kind != action::INSTANCE_RELEASE_READ
+    });
+    changes.collect()
+}
+
+fn switched_at(agent: &Agent) -> usize {
+    let runs = agent.runs();
+    let switch = runs
+        .iter()
+        .rposition(|run| run.params["switch"].is_string());
+    switch.expect("a switch")
+}
+
+async fn back_to_legacy(s: &orbit_hub_core::testing::TestState, node: &str) {
+    use orbit_proto::firewall::exposure::Access;
+
+    let back = orbit_hub_core::firewall::snapshot::switch::start(s, node, Access::Legacy).await;
+    let back = back.unwrap().expect("it was strict").id;
+    let done = finished(s, &back.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// `node` of a split Instance that attaches nothing is about to get strict access when a release starts, which leads the other one to a
+/// port of `denied` there. Neither node changes anything before the switch is over, and the live worker goes on. An operator's deny for
+/// `source` refuses the release then, also when the switch comes to nothing. Without one it goes through. `commit` is none for a rollback.
+async fn a_release_waits_for_the_switch_of(
+    app: Application,
+    node: &str,
+    (denied, source): (&str, Ipv4Addr),
+    commit: Option<&'static str>,
+) {
+    use crate::api::instances::strict_path_tests::deny_on;
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_hub_core::firewall::{paths, snapshot};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    setup_split_nodes(&agent).await;
+    let id = setup_split_instance().await;
+    add_split_processes(id).await;
+    for commit in [COMMIT_1, COMMIT_2] {
+        let done = release(&s, id, Some(commit)).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    switchable_split(&s).await;
+    let rule = deny_on(&s, node, denied, &source.to_string()).await;
+    for (denies, reverts) in [(true, true), (true, false), (false, false)] {
+        if !denies {
+            db::firewall::delete(rule).await.unwrap();
+            snapshot::deliver(&s, node).await.unwrap();
+        }
+        agent.firewall(node, |f| {
+            f.reverts = reverts.then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let before = changes(&agent).len();
+        let switch = queue_strict(&s, node).await;
+        let hub = s.clone();
+        let released = laravel::task::spawn(async move { release(&hub, id, commit).await });
+        until_waiting(1).await;
+        assert_eq!(changes(&agent).len(), before, "nothing before the switch");
+        let ended = switch.ends(&s).await.status;
+        assert_eq!(ended == db::Status::Failed, reverts);
+        let done = released.await.unwrap();
+        if denies {
+            assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+            assert_eq!(changes(&agent).len(), before, "the live worker goes on");
+            let kept = idb::get(id).await.unwrap().unwrap();
+            assert_eq!(kept.release_live.as_deref(), Some(COMMIT_2));
+        } else {
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert!(changes(&agent).len() > before);
+        }
+        let planned = pdb::list_processes(&pdb::Owner::Instance(id), None, 100).await;
+        assert!(planned.unwrap().iter().all(|p| p.status == "active"));
+        if !reverts && denies {
+            back_to_legacy(&s, node).await;
+        }
+    }
+}
+
+const SERVICE_PORTS: (&str, Ipv4Addr) = ("20000:27999", WEB_LAN);
+
+#[laravel::test(app = split_app)]
+async fn a_split_release_waits_for_the_switch_of_its_own_worker(app: Application) {
+    a_release_waits_for_the_switch_of(app, "worker", SERVICE_PORTS, Some(COMMIT_3)).await;
+}
+
+#[laravel::test(app = split_app)]
+async fn a_split_rollback_waits_for_the_switch_of_its_own_worker(app: Application) {
+    a_release_waits_for_the_switch_of(app, "worker", SERVICE_PORTS, None).await;
+}
+
+/// The worker pushes the built workspace to the web node.
+#[laravel::test(app = split_app)]
+async fn a_split_release_waits_for_the_switch_of_its_web_node(app: Application) {
+    let push = ("8444", WORKER_LAN);
+    a_release_waits_for_the_switch_of(app, "web", push, Some(COMMIT_3)).await;
+}
+
+/// A split release is under way when somebody asks for strict access to its own worker. The switch waits for the last order that depends on
+/// the way of the web node there.
+#[laravel::test(app = split_app)]
+async fn the_switch_of_a_worker_waits_for_a_split_release_under_way(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    setup_split_nodes(&agent).await;
+    let id = setup_split_instance().await;
+    add_split_processes(id).await;
+    let done = release(&s, id, Some(COMMIT_1)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    switchable_split(&s).await;
+    keeps_grants(&s, "worker");
+    agent.hold_kind(action::INSTANCE_SPLIT_WORKER_PREPARE);
+    let hub = s.clone();
+    let released = laravel::task::spawn(async move { release(&hub, id, Some(COMMIT_2)).await });
+    agent.wait_for_held_receipt().await;
+    // Its report says what the test node can do about its firewall.
+    orbit_hub_core::firewall::fake::announce_access(&s, "worker");
+    let switch = ask_for_strict(&s, "worker").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    s.bus.release_held();
+    let done = released.await.unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let runs = agent.runs();
+    let last = runs.iter().rposition(|run| {
+        [
+            action::INSTANCE_SPLIT_WEB_DEPLOY,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        ]
+        .contains(&run.kind.as_str())
+    });
+    assert!(last.unwrap() < switched_at(&agent), "{runs:?}");
 }

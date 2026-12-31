@@ -1331,3 +1331,179 @@ async fn a_recovery_is_judged_by_a_switch_that_was_reverted_before_the_hub_start
 ) {
     a_recovery_outlives_a_reverted_switch(app, Reverted::Before, false).await;
 }
+
+/// A change that gives a node a new proxy to a member.
+#[derive(Clone, Copy, PartialEq)]
+enum Proxied {
+    /// Another member becomes the Router of the Cluster, which one of its own serves by now.
+    AnotherRouter,
+    /// A Cluster that serves its names directly gets one.
+    FirstRouter,
+    /// The member joins the Router.
+    JoiningMember,
+}
+
+/// Nobody but the Cluster's Router proxies to the members, and only for their own private sites. The member that it is about to dial is
+/// about to get strict access: no proxy is there before that is over, or after its operator's deny, and what served goes on. Then it
+/// comes. The switch comes to nothing first, and the deny counts as well.
+async fn the_proxies_of_a_router_wait_for_a_switch(app: Application, change: Proxied) {
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_proto::{action, firewall::exposure::Access};
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    let (router, member, domain, from) = match change {
+        Proxied::JoiningMember => ("router", "joining", "joining.orbit", LAN),
+        _ => ("joining", "existing", "existing.prod", "192.168.6.12"),
+    };
+    if change == Proxied::JoiningMember {
+        live_cluster(&s).await;
+        private_route(&s, member, domain).await;
+    } else {
+        two_owner_cluster(&s).await;
+    }
+    if change == Proxied::FirstRouter {
+        without_tld().await;
+        let op = mode_set(&s, json!({"mode": "direct"})).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    make_switchable(&s, member).await;
+    let agent = s.bus.agent().unwrap();
+    let proxies = || {
+        let sent = configurations(&agent.runs(), router).into_iter();
+        let proxies = sent.filter(|(_, config)| config["proxies"].to_string().contains(domain));
+        proxies.count()
+    };
+    let request = || {
+        let hub = s.clone();
+        laravel::task::spawn(async move {
+            let set = "/api/v1/clusters/1/router/joining";
+            match change {
+                Proxied::AnotherRouter => {
+                    router_operation(&hub, Method::PUT, set, None, "cluster.router_set").await
+                }
+                Proxied::FirstRouter => {
+                    mode_set(&hub, json!({"mode": "router", "router": "joining"})).await
+                }
+                Proxied::JoiningMember => {
+                    let kind = "cluster.node_add";
+                    router_operation(&hub, Method::PUT, JOINING_MEMBER, None, kind).await
+                }
+            }
+        })
+    };
+    let selected = async || {
+        let cluster = clusters::get(1).await.unwrap().unwrap();
+        (
+            cluster.active_router().map(str::to_owned),
+            cluster.nodes.contains(&member.to_owned()),
+        )
+    };
+    let served = selected().await;
+    let rule = deny_on(&s, member, from).await;
+    for (denies, reverts) in [(true, true), (true, false), (false, false)] {
+        if !denies {
+            admit(&s, rule).await;
+        }
+        agent.firewall(member, |f| {
+            f.reverts = reverts.then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let before = proxies();
+        // A candidate can be prepared by the time that somebody asks for the switch.
+        let prepares = change != Proxied::JoiningMember;
+        let (switch, changed) = if prepares {
+            agent.hold_kind(action::CLUSTER_ROUTER_PREPARE);
+            let changed = request();
+            agent.wait_for_held_receipt().await;
+            let switch = queue_strict(&s, member).await;
+            agent.hold(false);
+            s.bus.release_held();
+            (switch, changed)
+        } else {
+            (queue_strict(&s, member).await, request())
+        };
+        until_waiting(1).await;
+        assert_eq!(proxies(), before, "no proxy before the switch is over");
+        let done = switch.ends(&s).await.status;
+        assert_eq!(done == db::Status::Failed, reverts);
+        let op = changed.await.unwrap();
+        if !denies {
+            assert_eq!(op["status"], "succeeded", "{op}");
+            assert!(proxies() > before);
+            continue;
+        }
+        assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+        assert_eq!(proxies(), before);
+        assert_eq!(selected().await, served);
+        if !reverts {
+            let back =
+                orbit_hub_core::firewall::snapshot::switch::start(&s, member, Access::Legacy);
+            let back = back.await.unwrap().unwrap().id;
+            crate::api::tests::finished(&s, &back.to_string()).await;
+        }
+    }
+}
+
+#[laravel::test(app = router_agent)]
+async fn another_router_gets_its_proxies_after_the_switch_of_a_member(app: Application) {
+    the_proxies_of_a_router_wait_for_a_switch(app, Proxied::AnotherRouter).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn the_first_router_gets_its_proxies_after_the_switch_of_a_member(app: Application) {
+    the_proxies_of_a_router_wait_for_a_switch(app, Proxied::FirstRouter).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_router_gets_the_proxy_to_a_joining_member_after_its_switch(app: Application) {
+    the_proxies_of_a_router_wait_for_a_switch(app, Proxied::JoiningMember).await;
+}
+
+/// `node` gets another LAN address, or loses its own, and the Router dials a member at another address then. That member is about to get
+/// strict access. The Router keeps the proxy that it has until that is over, and its probe says then that the member does not let it in: it
+/// keeps the proxy after that, too. The same request again changes it.
+async fn a_lan_change_waits_for_the_switch_of_a_member(
+    app: Application,
+    node: &'static str,
+    lan: Option<&'static str>,
+    upstream: &'static str,
+) {
+    use orbit_hub_core::firewall::fake::queue_strict;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    make_switchable(&s, "existing").await;
+    let refused = app.resolve::<RefusedUpstream>().await;
+    let agent = s.bus.agent().unwrap();
+    let sent = || configurations(&agent.runs(), "router").len();
+    let before = sent();
+    let switch = queue_strict(&s, "existing").await;
+    let hub = s.clone();
+    let patched =
+        laravel::task::spawn(async move { patch_node(&hub, node, json!({"lan_ip": lan})).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(sent(), before, "it waits for the switch");
+    assert!(!patched.is_finished());
+    refused.set(upstream);
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let (status, reply) = patched.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(reply["error"]["code"], "cluster.member_refresh_failed");
+    assert_eq!(sent(), before, "the Router keeps the proxy that it has");
+
+    let (status, reply) = patch_node(&s, node, json!({"lan_ip": lan})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let config = last_config(&s, "router");
+    assert_eq!(super::upstream(&config, "existing.prod"), upstream);
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_router_without_its_lan_address_waits_for_the_switch_of_a_member(app: Application) {
+    a_lan_change_waits_for_the_switch_of_a_member(app, "router", None, "10.44.0.11:443").await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_member_without_its_lan_address_waits_for_its_own_switch(app: Application) {
+    a_lan_change_waits_for_the_switch_of_a_member(app, "existing", None, "10.44.0.11:443").await;
+}

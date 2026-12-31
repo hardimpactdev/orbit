@@ -660,7 +660,8 @@ async fn create_phases(
                 access: &attachments.order["access"],
                 owners: attachments.nodes.clone(),
             };
-            let _admission = open_paths(state, &[side]).await?;
+            // It publishes the ports of the Instance's Conn Server on its own node, too.
+            let _admission = open_paths(state, &[side], &[&i.node]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -1238,7 +1239,8 @@ pub(crate) struct Side<'a> {
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
 /// refusal sends none. The paths stay open until it ends, and no node on the way gets strict access while the caller keeps the answer: until
 /// the order that gives the access to the containers is answered. One that goes on after a Hub restart had them open before it sent
-/// anything: an order that may run already asks nobody again, unless a switch to strict access came since.
+/// anything: an order that may run already asks nobody again, unless a switch to strict access came since. `nodes` are those where the
+/// order makes a way in itself, which no switch comes to in between either.
 ///
 /// # Errors
 ///
@@ -1246,13 +1248,17 @@ pub(crate) struct Side<'a> {
 pub(crate) async fn open_paths(
     state: &AppState,
     sides: &[Side<'_>],
+    nodes: &[&str],
 ) -> Result<Option<paths::Admission>, JobError> {
     let reaches = |access: &Value| {
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
     if !sides.iter().any(|side| reaches(side.access)) {
-        return Ok(None);
+        return match nodes {
+            [] => Ok(None),
+            _ => paths::admit_again(state, nodes).await.map(Some),
+        };
     }
     let mut opened = Vec::new();
     for side in sides {
@@ -1264,7 +1270,7 @@ pub(crate) async fn open_paths(
             known: side.owners.iter().cloned().chain(listener).collect(),
         });
     }
-    let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened);
+    let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened, nodes);
     Ok(Some(Box::pin(admission).await?))
 }
 
@@ -1489,7 +1495,7 @@ async fn deploy_default(
                 access: &access,
                 owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
             };
-            let _admission = open_paths(state, &[side]).await?;
+            let _admission = open_paths(state, &[side], &[]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {

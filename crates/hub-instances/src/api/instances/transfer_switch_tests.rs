@@ -515,3 +515,212 @@ async fn an_unrelated_route_is_published_after_the_switch_that_a_transfer_holds_
 ) {
     an_unrelated_route_comes_after_the_switch(app, true).await;
 }
+
+fn cutovers(agent: &Agent) -> Vec<Value> {
+    sent(agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER)
+}
+
+/// The retained worker of a split Instance is about to get strict access. Its timers and queues go on until that is over. An operator
+/// denies the destination its service, so nothing stops at all, and without that the transfer goes through.
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_transfer_waits_for_the_switch_of_its_worker(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    switchable(&s, &[("p1", 21), ("p2", 22), ("w1", 23)]).await;
+    let rule = deny_on(&s, "w1", "20002", &DEST_LAN.to_string()).await;
+    let changes = || {
+        let runs = agent.runs().into_iter();
+        let changes = runs.filter(|run| {
+            !run.kind.starts_with("firewall.") && run.kind != action::INSTANCE_RELEASE_READ
+        });
+        changes.count()
+    };
+    for (denies, comes_to_nothing) in [(true, true), (true, false), (false, false)] {
+        if !denies {
+            db::firewall::delete(rule).await.unwrap();
+            snapshot::deliver(&s, "w1").await.unwrap();
+        }
+        agent.firewall("w1", |f| {
+            f.reverts = comes_to_nothing.then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let before = changes();
+        let switch = queue_strict(&s, "w1").await;
+        let moved = transfer_to(&s, id, "p2");
+        until_waiting(1).await;
+        assert_eq!(changes(), before, "{:?}", agent.runs());
+        switch.ends(&s).await;
+        let done = moved.await.unwrap();
+        if !denies {
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert!(!cutovers(&agent).is_empty());
+            continue;
+        }
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(cutovers(&agent), Vec::<Value>::new());
+        assert_eq!(route_node(id).await, "p1");
+        for (node, kind) in [
+            ("p1", action::INSTANCE_TRANSFER_EXPORT),
+            ("p2", action::INCUS_PEER_TRUST_ENSURE),
+            ("p2", action::INSTANCE_TRANSFER_IMPORT),
+        ] {
+            assert_eq!(sent(&agent, node, kind), Vec::<Value>::new(), "{kind}");
+        }
+        if !comes_to_nothing {
+            let back = snapshot::switch::start(&s, "w1", Access::Legacy).await;
+            let back = back.unwrap().expect("it was strict").id;
+            finished(&s, &back.to_string()).await;
+        }
+    }
+}
+
+/// Somebody asks for strict access to the retained worker while that is quiesced. The switch comes after the order that has its work go on.
+#[laravel::test(app = split_transfer_app)]
+async fn the_switch_of_a_worker_waits_for_the_transfer_that_quiesced_it(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    switchable(&s, &[("p1", 21), ("p2", 22), ("w1", 23)]).await;
+    agent.hold_kind(action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    let moved = transfer_to(&s, id, "p2");
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&s, "w1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    s.bus.release_held();
+    let done = moved.await.unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let restored = cutovers(&agent).last().unwrap()["phase"].clone();
+    assert_eq!(restored, "restore_quiesced");
+    assert!(last(&agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER) < switched(&agent));
+}
+
+/// The same for a transfer that fails: the worker has its work back, for the source, before the switch.
+#[laravel::test(app = split_transfer_app)]
+async fn the_switch_of_a_worker_waits_for_the_rollback_that_restores_it(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    switchable(&s, &[("p1", 21), ("p2", 22), ("w1", 23)]).await;
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    let op = split_transfer(&s, id, "fail-import-behind-a-switch").await;
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&s, "w1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    s.bus.release_held();
+    let done = ended(&s, &op).await;
+    assert_eq!(done.error_code.as_deref(), Some("deployment.not_ready"));
+    let restored = cutovers(&agent).last().unwrap().clone();
+    assert_eq!(restored["phase"], "restore_quiesced");
+    assert_eq!(restored["exposed_services"], json!([worker_ssr(SRC_LAN)]));
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    assert!(last(&agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER) < switched(&agent));
+}
+
+/// Starts the transfer `name` of split Instance `id` from `p1` to `p2`.
+async fn split_transfer(s: &TestState, id: i64, name: &str) -> db::Operation {
+    use crate::operations::transfer::{Plan, Production, TRANSFER, transfer};
+
+    let plan = Plan {
+        instance_id: id,
+        source: "p1".into(),
+        destination: "p2".into(),
+        transfer: name.into(),
+        container: "instance-1-111111111111".into(),
+        address: "10.253.0.9".into(),
+        conn_from: None,
+        conn_to: None,
+        production: Some(Production {
+            commit: LIVE.into(),
+            artifact: artifact(),
+            worker_node: Some("w1".into()),
+        }),
+    };
+    let op = operations::record("p1", TRANSFER, plan.input());
+    let op = op.await.unwrap();
+    operations::run(s, op.clone(), move |st| transfer(st, plan));
+    op
+}
+
+async fn ended(s: &TestState, op: &db::Operation) -> db::Operation {
+    let wait = std::time::Duration::from_secs(10);
+    let done = operations::wait_settled(s, op.id, wait).await;
+    done.expect("it waits for no switch")
+}
+
+/// The retained worker refuses the first order that has its work go on, and somebody asked for strict access to the destination during the
+/// import. The transfer tries again at once: its worker does not stay stopped for a switch.
+#[laravel::test(app = split_transfer_app)]
+async fn a_refused_restore_of_the_worker_is_tried_again_before_the_switch(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    switchable(&s, &[("p1", 21), ("p2", 22)]).await;
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    let op = split_transfer(&s, id, "fail-restore-behind-a-switch").await;
+    agent.wait_for_held_receipt().await;
+    let switch = queue_strict(&s, "p2").await;
+    agent.hold(false);
+    s.bus.release_held();
+    let done = ended(&s, &op).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    let restores = cutovers(&agent).into_iter();
+    let restores = restores.filter(|p| p["phase"] == "restore_quiesced");
+    assert_eq!(restores.count(), 2);
+    let published = sent(&agent, "p2", action::ROUTE_CADDY_CONVERGE);
+    assert_eq!(published.len(), 1, "that is done already");
+    assert!(!switch.began());
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+}
+
+/// A development Instance moves with its Conn Server, whose ports the destination publishes last. The switch of the destination that
+/// somebody asked for during the import comes after that.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_switch_waits_until_the_conn_server_is_published(app: Application) {
+    use crate::operations::transfer::{Plan, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    with_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    enrolled(&s, "b").await;
+    agent.keep_firewall("b", fake::Node::default());
+    make_switchable(&s, "b").await;
+    let (now, ports) = (Utc::now(), (3800, 3999));
+    let held = db::conn::reserve(1, "a", "10.44.0.21", ports, now).await;
+    held.unwrap().unwrap();
+    assert!(db::conn::hold_port(1, "b", 3802, now).await.unwrap());
+    let plan = Plan {
+        instance_id: 1,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: "with-conn".into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: Some(3800),
+        conn_to: Some(3802),
+        production: None,
+    };
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    agent.hold_kind(action::INSTANCE_TRANSFER_PUBLISH_CONN);
+    let op = operations::record("a", TRANSFER, plan.input());
+    let op = op.await.unwrap();
+    operations::run(&s, op.clone(), move |st| transfer(st, plan));
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&s, "b").await;
+    for (node, receipt) in agent.drain_pending() {
+        assert!(s.bus.deliver_receipt(&node, receipt));
+    }
+    agent.wait_for_held_receipt().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!switch.began(), "the proxy is not written yet");
+    agent.hold(false);
+    s.bus.release_held();
+    let done = ended(&s, &op).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    assert!(last(&agent, "b", action::INSTANCE_TRANSFER_PUBLISH_CONN) < switched(&agent));
+}

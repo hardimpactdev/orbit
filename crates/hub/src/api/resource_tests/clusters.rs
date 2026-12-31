@@ -5140,7 +5140,7 @@ async fn lan_dns_override_gone_pending_dns_cutover_does_not_block_next_change(ap
     db::sql(
         r#"INSERT INTO cluster_router_lan_changes
         (cluster_id, node, obsolete, published_lan, dns_published, created_at)
-        VALUES (1, (SELECT id FROM nodes WHERE name = 'router'), '["192.168.5.10"]', '192.168.5.10', 0, CURRENT_TIMESTAMP)"#,
+        VALUES (1, (SELECT id FROM nodes WHERE name = 'router'), '["192.168.5.10"]', '192.168.5.10', 0, '2026-12-20T00:00:00Z')"#,
     )
     .unwrap()
     .statement()

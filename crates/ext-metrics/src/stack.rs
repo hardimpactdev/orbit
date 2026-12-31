@@ -130,8 +130,10 @@ pub(super) async fn enable(
 /// Gives the Prometheus on record the scrape rule of this release. It checks the configuration before its container is replaced, and
 /// the one from before stays when that or the replacement fails. A stopped one gets it too and stays stopped: somebody can start it
 /// again at any time. After this, no Prometheus is left that would take in what is inside the Instances.
+///
+/// One that starts with it reads every exporter at once, so those let it in first, and their nodes keep their access until it runs.
 pub(super) async fn converge_prometheus(host: &dyn Host, db: &Connection) -> HostResult<()> {
-    // `metrics.enable` and any number of exporters can want it at once. Nobody who holds it waits for another Metrics lock.
+    // `metrics.enable` and any number of exporters can want it at once. Whoever holds it waits for [`exporters::publishing`] alone.
     let _lock = host.lock(SLUG, "prometheus").await?;
     let Some(placement) = store::stack(db).await? else {
         return Ok(());
@@ -155,9 +157,17 @@ pub(super) async fn converge_prometheus(host: &dyn Host, db: &Connection) -> Hos
         )
     })?;
     let desired = Workload::Prometheus.spec(&placement, hub, host.name_prefix());
+    let opened = if host.process_reconcile_starts(process.id, &desired).await? {
+        // An exporter that gets on record meanwhile finds this Prometheus and lets it in itself.
+        let _publishing = exporters::publishing(host).await?;
+        Some(exporters::open_to_scraper(host, db, &placement.node).await?)
+    } else {
+        None
+    };
     if let Some(operation) = host.process_reconcile_docker(process.id, desired).await? {
         settled(host, operation).await?;
     }
+    drop(opened);
     Ok(())
 }
 

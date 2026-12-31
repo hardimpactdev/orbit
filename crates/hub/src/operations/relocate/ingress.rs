@@ -48,6 +48,19 @@ impl Playbook for Ingress {
         })
     }
 
+    /// `role.add` already makes the target a way in, and it stays one through the switch of the visitors. That order brings its firewall,
+    /// so what it lets through is checked after it ([`Self::transfer`]).
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(async move {
+            let routes = moving(m, &m.from).await?;
+            let turn = paths::before_moving_routes(&m.state, &m.from, &m.to, &routes);
+            Ok(Some(turn.await?))
+        })
+    }
+
     /// `role.add` brings the target its firewall as an ingress node. A strict target that refuses it opens no web port.
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {

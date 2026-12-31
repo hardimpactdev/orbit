@@ -116,6 +116,15 @@ impl Playbook for Nats {
         Box::pin(admit(a))
     }
 
+    /// The broker stands still on the destination until the source is fenced, long after its install: the fleet, the store and the fence
+    /// all count on the same two nodes.
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(open(m))
+    }
+
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(install(m))
     }
@@ -265,6 +274,11 @@ where
     Ok(out)
 }
 
+async fn open(m: &Movement) -> Result<Option<paths::Admission>, JobError> {
+    m.open_role(&[paths::handoff(&m.from, &m.to, HANDOFF_PORT)])
+        .await
+}
+
 async fn install(m: &Movement) -> JobResult {
     once(INSTALLED, async {
         let node = db::get_node(&m.to)
@@ -313,10 +327,6 @@ async fn transfer(m: &Movement) -> JobResult {
         .url
         .clone()
         .ok_or("the relocation names no broker URL")?;
-    let admission = match load_step(SOURCE_STAGED).await? {
-        None => Some(paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?),
-        Some(_) => None,
-    };
     let deadline = deadline().await?;
     let stage = |side| BrokerHandoffStage {
         operation_id: m.id,
@@ -354,7 +364,6 @@ async fn transfer(m: &Movement) -> JobResult {
         .as_str()
         .ok_or("invalid recorded source stage")?
         .to_owned();
-    drop(admission);
     once(DESTINATION_STAGED, async {
         let stage = stage(BrokerHandoffSide::Destination {
             source: plan.listen(),
@@ -459,6 +468,13 @@ async fn retire(m: &Movement) -> JobResult {
     let restarted = m.state.broker.owner() == bdb::BrokerOwner::External
         && m.state.broker.hub_url() == settings.hub_url();
     if !restarted {
+        // The relocation that this one continues gave its ways back when it failed. The broker serves until the fence.
+        if load_step(super::CONTINUED).await?.is_some()
+            && load_step(FENCED).await?.is_none()
+            && let Some(admission) = open(m).await?
+        {
+            admission.lasts().await?;
+        }
         // This Hub still dials the old broker, which is not fenced yet (or a fence it refused).
         once(FENCED, fence(m)).await?;
         once(ACCEPTED, async {

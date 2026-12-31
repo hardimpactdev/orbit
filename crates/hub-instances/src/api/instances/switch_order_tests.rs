@@ -272,3 +272,29 @@ async fn a_release_waits_on_after_a_hub_restart(app: Application) {
     assert_eq!(access().await, Access::Strict);
     assert_eq!(positions(&s, action::INSTANCE_SPLIT_WEB_DEPLOY).len(), 1);
 }
+
+/// A development Instance attaches nothing. Its create publishes the ports of its Conn Server on the node, so it waits for the switch of
+/// that node all the same.
+#[laravel::test(app = app)]
+async fn a_create_waits_for_the_switch_of_its_own_node(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    takes_instances(&s, "data").await;
+    let created = || positions(&s, action::INSTANCE_CREATE).len();
+    let hub = s.clone();
+    let switch = queue_strict(&s, "data").await;
+    let create = laravel::task::spawn(async move {
+        let body = json!({"project": "blog", "node": "data", "name": "default"});
+        operate(&hub, "/api/v1/instances", body).await
+    });
+    until_waiting(1).await;
+    assert_eq!(created(), 0, "{:?}", runs(&s));
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    // This test's node answers no container, so the create fails there.
+    create.await.unwrap();
+    assert_eq!(created(), 1);
+    let switched = runs(&s)
+        .iter()
+        .rposition(|run| run.params["switch"].is_string());
+    assert!(switched < positions(&s, action::INSTANCE_CREATE).first().copied());
+}

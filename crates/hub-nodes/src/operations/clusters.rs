@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_proto::{
     action,
     cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy},
@@ -265,6 +265,8 @@ impl Plan {
             retiring_router: old.map(str::to_owned),
             ..self.cluster.clone()
         };
+        // The rule of the holder's LAN lets the Router in.
+        let _admission = paths::admit_again(state, &[holder]).await?;
         vpn::admit_cluster_routers(state, holder, planned)
             .await
             .map(|_| ())
@@ -1239,8 +1241,8 @@ pub async fn applied_upstream(id: i64, member: &str) -> Result<Option<String>, J
 ///
 /// When the member's upstream is its WireGuard address (a Route owner without a LAN address), the VPN hub must first
 /// accept the peer at that address ([`vpn::accept_peers`]): the Router reaches the member through it. Unless the
-/// caller already probed the new upstream before saving it (`pre_probed`), the Router then probes the member's sites
-/// there over TLS, before anything about the member changes in its configuration. Only a passed probe lets the
+/// caller already probed the new upstream before saving it (`pre_probed`, after `asked`) and the member's access did not switch
+/// since, the Router then probes the member's sites there over TLS, before anything about the member changes in its configuration. Only a passed probe lets the
 /// Router take the new upstream. The refresh records it as applied before dropping obsolete sources.
 /// The other members' sites keep their upstreams throughout.
 ///
@@ -1252,7 +1254,7 @@ pub async fn refresh_member(
     state: &AppState,
     id: i64,
     member: &str,
-    pre_probed: Option<usize>,
+    (pre_probed, asked): (Option<usize>, DateTime<Utc>),
 ) -> JobResult {
     cancel::settling(async {
         let mut plan = Plan::load_live(id).await?;
@@ -1273,6 +1275,9 @@ pub async fn refresh_member(
             ));
         }
         let router = plan.node(&router_name)?.clone();
+        // The probe comes after a switch of the member to strict access, or the switch after the new proxy.
+        let admission = paths::admit_since(state, &[member], asked).await?;
+        let pre_probed = pre_probed.filter(|_| !admission.waited());
         let reaches_wireguard = plan.node(member)?.lan_ip.is_none() || router.lan_ip.is_none();
         let hub = if plan.routes_on(member) && reaches_wireguard {
             vpn::accept_peers(state).await?
@@ -1294,6 +1299,7 @@ pub async fn refresh_member(
         plan.applied.remove(member);
         let (staged, _) = plan.router_config(&router)?;
         send_config(state, id, &router_name, Some(staged)).await?;
+        drop(admission);
         let applied = plan
             .routes_on(member)
             .then(|| plan.upstream(&router, member))
@@ -1351,13 +1357,22 @@ pub async fn refresh_router_lan(state: &AppState, id: i64, router_name: &str) ->
             ));
         }
         let router = plan.node(router_name)?;
+        let owners = owners_but(&plan, &[router_name]);
+        let admission = paths::admit_since(state, &owners, pending.recorded_at).await?;
         filters(state, &plan, &[router_name], Term::Transition, |owner| {
             plan.member_sources(owner, router)
         })
         .await?;
         let (config, probes) = plan.router_config(router)?;
+        if admission.waited() {
+            // An owner has another table since the change was asked for. The Router keeps what works until it gets in there.
+            for owner in &owners {
+                probe_router(state, router_name, &plan.upstream_probes(router, owner)?).await?;
+            }
+        }
         send_config(state, id, router_name, Some(config)).await?;
         probe_router(state, router_name, &probes).await?;
+        drop(admission);
         filters(state, &plan, &[router_name], Term::Final, |owner| {
             plan.admitted(owner, [router])
         })

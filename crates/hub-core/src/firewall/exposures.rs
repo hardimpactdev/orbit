@@ -1053,6 +1053,23 @@ impl Records {
         self.member_dial(cluster, router, member)
     }
 
+    /// Where the Cluster configuration that the records give `router` has it dial the members with private sites, one way for each. Nobody
+    /// has a Route for these proxies: the configuration alone brings them.
+    pub(super) fn member_dials(&self, router: &str) -> Vec<Dial> {
+        let mut clusters = self.fleet.clusters.iter();
+        let Some(cluster) = clusters.find(|c| c.active_router() == Some(router)) else {
+            return Vec::new();
+        };
+        let served = self.private_routes().filter(|route| {
+            route.active && route.node != router && cluster.nodes.contains(&route.node)
+        });
+        let members: BTreeSet<&str> = served.map(|route| route.node.as_str()).collect();
+        let dials = members.into_iter();
+        dials
+            .filter_map(|member| self.member_dial(cluster, router, member))
+            .collect()
+    }
+
     /// Takes the records as they are once `node` holds the Cluster configuration that they give, and no other.
     pub(super) fn with_current_config(mut self, node: &str) -> Self {
         self.former_config.remove(node);

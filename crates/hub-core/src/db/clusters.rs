@@ -769,6 +769,7 @@ pub struct RouterLanChange {
     pub node: String,
     /// The Router's earlier LAN addresses that Route owners keep admitting until the change ends.
     pub obsolete: Vec<String>,
+    pub recorded_at: DateTime<Utc>,
 }
 
 fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
@@ -776,12 +777,13 @@ fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
         cluster_id: r.try_get(0)?,
         node: r.try_get(1)?,
         obsolete: json(r, 2)?,
+        recorded_at: super::time(r, 3)?,
     })
 }
 
 /// The Cluster's unfinished Router LAN change.
 pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete, created_at FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -791,7 +793,7 @@ pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
 
 /// The unfinished Router LAN change of the Router `node`.
 pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete, created_at FROM cluster_router_lan_changes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .select_one()
         .await?
@@ -801,7 +803,7 @@ pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>>
 
 /// Every unfinished Router LAN change, for recovery after a Hub restart.
 pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
-    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes ORDER BY cluster_id")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete, created_at FROM cluster_router_lan_changes ORDER BY cluster_id")?
         .select()
         .await?
         .iter()

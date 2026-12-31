@@ -359,8 +359,13 @@ pub async fn deploy(
         ));
     }
     let routes = release_routes(i).await?;
+    // The web side dials the services of its worker as it does an attachment, so both nodes are part of it before one of them stops.
+    let split = match i.worker_node.as_deref() {
+        Some(worker) => Some(SplitWays::of_deploy(state, i, p, worker).await?),
+        None => None,
+    };
     // A deploy step, such as a migration, and the new release's first request use what the Instance attaches.
-    let (given, admission) = Given::open(state, i).await?;
+    let (given, admission) = Given::open(state, i, split.as_ref()).await?;
     // One admission for the whole release: it quiesces a worker, or prepares a release, and then none of its orders waits for a switch.
     let job = deploy_given(state, i, p, &commit, routes, given, started);
     paths::during(state, admission, Box::pin(job)).await
@@ -999,27 +1004,9 @@ async fn release_split(
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
     let built_plan: Result<_, JobError> = async {
         let spec = split_release_spec(i, p).await?;
-        let prev_exposed = if i.release_live.is_some() {
-            split_services::read_worker_exposed_services(
-                state,
-                i.id,
-                worker_node,
-                Some("worker-read"),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        let slot = split_services::next_slot(i.id, &prev_exposed);
-        let exposed_services = split_services::plan_exposed_services(
-            i.id,
-            &state.name_prefix,
-            &prepared.records,
-            &i.environment,
-            peers.worker_peer_v4,
-            Some(peers.web_peer_v4),
-            slot,
-        );
+        // The answer is the one that the ways were opened by ([`SplitWays`]).
+        let live = live_services(state, i, worker_node).await?;
+        let exposed_services = planned_services(state, i, &prepared.records, &peers, &live);
         let web_env = split_services::web_environment(
             &i.environment,
             i.id,
@@ -1323,8 +1310,12 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         )
     })?;
     let routes = release_routes(&i).await?;
+    let split = match i.worker_node.as_deref() {
+        Some(worker) => Some(SplitWays::of_rollback(state, &i, worker).await?),
+        None => None,
+    };
     // The retained release comes back with the access of today.
-    let (given, admission) = Given::open(state, &i).await?;
+    let (given, admission) = Given::open(state, &i, split.as_ref()).await?;
     let job = roll_back_given(state, &i, &p, &old, routes, given, started);
     paths::during(state, admission, Box::pin(job)).await
 }
@@ -1611,6 +1602,77 @@ struct ReleaseFinish<'a> {
     given: Given,
 }
 
+/// What the two nodes of a split Instance are about to reach of each other by a release. It is read before the first order that changes
+/// something, as the release will have it.
+struct SplitWays {
+    worker: String,
+    peers: SplitPeers,
+    services: Vec<ExposedService>,
+    pushes: bool,
+}
+
+impl SplitWays {
+    async fn of_deploy(
+        state: &AppState,
+        i: &Instance,
+        p: &Project,
+        worker: &str,
+    ) -> Result<Self, JobError> {
+        let peers = split_services::resolve_split_peers(&i.node, worker).await?;
+        let live = live_services(state, i, worker).await?;
+        let processes = jobs::expected_instance_processes(&target(i, p)).await?;
+        Ok(Self {
+            services: planned_services(state, i, &processes, &peers, &live),
+            worker: worker.to_owned(),
+            peers,
+            pushes: true,
+        })
+    }
+
+    async fn of_rollback(state: &AppState, i: &Instance, worker: &str) -> Result<Self, JobError> {
+        let peers = split_services::resolve_split_peers(&i.node, worker).await?;
+        let step = Some("worker-rollback-read");
+        let services = split_services::read_worker_services(state, i.id, worker, step).await?;
+        Ok(Self {
+            worker: worker.to_owned(),
+            peers,
+            services: services.old,
+            pushes: false,
+        })
+    }
+}
+
+/// What the live release of `worker` exposes, read once for each release of the Instance.
+async fn live_services(
+    state: &AppState,
+    i: &Instance,
+    worker: &str,
+) -> Result<Vec<ExposedService>, JobError> {
+    if i.release_live.is_none() {
+        return Ok(Vec::new());
+    }
+    split_services::read_worker_exposed_services(state, i.id, worker, Some("worker-read")).await
+}
+
+/// What the next release of the worker exposes with `processes`, beside the `live` one.
+fn planned_services(
+    state: &AppState,
+    i: &Instance,
+    processes: &[crate::db::processes::Process],
+    peers: &SplitPeers,
+    live: &[ExposedService],
+) -> Vec<ExposedService> {
+    split_services::plan_exposed_services(
+        i.id,
+        &state.name_prefix,
+        processes,
+        &i.environment,
+        peers.worker_peer_v4,
+        Some(peers.web_peer_v4),
+        split_services::next_slot(i.id, live),
+    )
+}
+
 /// The access a release gives to its new containers.
 struct Given {
     web: Value,
@@ -1619,35 +1681,69 @@ struct Given {
 }
 
 impl Given {
-    /// The access of each side from what the Instance attaches now, with the way to all of it open. This comes before the
+    /// The access of each side from what the Instance attaches now, with the way to all of it open, and with what the two nodes of a
+    /// `split` one reach of each other. This comes before the
     /// first order of the release to either node: while one of the nodes on the way is about to get strict access, the release waits
     /// here, with everything still at work. The caller keeps the admission until both nodes have their part.
     async fn open(
         state: &AppState,
         i: &Instance,
+        split: Option<&SplitWays>,
     ) -> Result<(Self, Option<paths::Admission>), JobError> {
         let access = async |node: &str| {
             super::attach::current_access_for_node(i, node, &state.domain_suffix)
                 .await
                 .map_err(db_err)
         };
-        let given = Self {
+        let mut given = Self {
             web: access(&i.node).await?,
             worker: match i.worker_node.as_deref() {
                 Some(node) => Some(access(node).await?),
                 None => None,
             },
         };
+        let ways = split.map(|split| split_services::PeerWays {
+            web_node: &i.node,
+            worker_node: &split.worker,
+            peers: &split.peers,
+            services: &split.services,
+            pushes: split.pushes,
+        });
+        if let Some(split) = split {
+            given.web = split_services::merge_web_access(
+                given.web,
+                i.id,
+                &state.domain_suffix,
+                split.peers.worker_peer_v4,
+                &split.services,
+            );
+        }
+        let push = ways.and_then(|ways| ways.to_web());
+        let pushed = json!({"endpoints": push.iter().map(|to| {
+            json!({"address": to.address, "port": to.port})
+        }).collect::<Vec<_>>()});
         let mut sides = Vec::new();
-        for (_, node, access) in given.sides(i) {
+        for (side, node, access) in given.sides(i) {
             let owners = super::attach::endpoint_nodes(i, node).await;
+            let mut owners = owners.map_err(db_err)?;
+            if side == wdb::Side::Web {
+                owners.extend(ways.iter().flat_map(|ways| ways.to_worker()));
+            }
             sides.push(ops::Side {
                 node,
                 access,
-                owners: owners.map_err(db_err)?,
+                owners,
             });
         }
-        let admission = open_paths(state, &sides).await?;
+        if let (Some(push), Some(ways)) = (push, ways) {
+            sides.push(ops::Side {
+                node: ways.worker_node,
+                access: &pushed,
+                owners: vec![push],
+            });
+        }
+        let worker: Vec<&str> = ways.iter().map(|ways| ways.worker_node).collect();
+        let admission = open_paths(state, &sides, &worker).await?;
         Ok((given, admission))
     }
 

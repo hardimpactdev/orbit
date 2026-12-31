@@ -741,143 +741,172 @@ pub struct InstancePlan {
 /// its unit. Every other change waits for the action's result ([`apply_instance_plan`],
 /// [`abandon_instance_plan`]).
 pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<InstancePlan, JobError> {
-    let owner = Owner::Instance(target.instance_id);
+    let planned = planned(target).await?;
+    crate::db::transaction(async |_| record_plan(target, planned).await)
+        .await
+        .map_err(db_err)?
+}
+
+/// The Processes that [`plan_instance_processes`] would answer now, for whoever has to know what a release brings before anything of it is
+/// on record. The id of one that is not on record yet stands for nothing.
+pub async fn expected_instance_processes(
+    target: &InstanceTarget,
+) -> Result<Vec<Process>, JobError> {
+    let planned = planned(target).await?;
+    let mut expected = None;
+    let undone = crate::db::transaction(async |_| {
+        expected = Some(record_plan(target, planned).await?);
+        Err::<(), _>(laravel::Error::msg("expected Processes are never kept"))
+    })
+    .await;
+    match (expected, undone) {
+        (Some(plan), _) => Ok(plan?.records),
+        (None, Err(error)) => Err(db_err(error).into()),
+        (None, Ok(())) => Err("the expected Processes were not read".into()),
+    }
+}
+
+async fn planned(target: &InstanceTarget) -> Result<Vec<Planned>, JobError> {
     let definitions =
         db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
             .await
             .map_err(db_err)?;
-    let planned = plan(&definitions, target.role, &target.application)?;
-    crate::db::transaction(async |_| {
-        let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
-        let stopped_at_source = match target.clone_source {
-            Some(source) => {
-                pdb::list_processes(&Owner::Instance(source), None, usize::MAX >> 1).await?
-            }
-            None => Vec::new(),
-        };
-        let desired_for = |project_process_id: &str| {
-            let stopped = stopped_at_source.iter().any(|p| {
-                p.project_copy
-                    && p.project_process_id.as_deref() == Some(project_process_id)
-                    && p.desired_state == STOPPED
-            });
-            if stopped { STOPPED } else { RUNNING }
-        };
-        // Check own-Process name collisions before inserting anything so planning is all-or-nothing.
-        for item in &planned {
-            if existing
-                .iter()
-                .any(|p| !p.project_copy && p.name == item.name)
+    plan(&definitions, target.role, &target.application)
+}
+
+/// [`plan_instance_processes`] in the caller's transaction.
+async fn record_plan(
+    target: &InstanceTarget,
+    planned: Vec<Planned>,
+) -> crate::db::Result<Result<InstancePlan, JobError>> {
+    let owner = Owner::Instance(target.instance_id);
+    let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
+    let stopped_at_source = match target.clone_source {
+        Some(source) => {
+            pdb::list_processes(&Owner::Instance(source), None, usize::MAX >> 1).await?
+        }
+        None => Vec::new(),
+    };
+    let desired_for = |project_process_id: &str| {
+        let stopped = stopped_at_source.iter().any(|p| {
+            p.project_copy
+                && p.project_process_id.as_deref() == Some(project_process_id)
+                && p.desired_state == STOPPED
+        });
+        if stopped { STOPPED } else { RUNNING }
+    };
+    // Check own-Process name collisions before inserting anything so planning is all-or-nothing.
+    for item in &planned {
+        if existing
+            .iter()
+            .any(|p| !p.project_copy && p.name == item.name)
+        {
+            return Ok(Err(JobError::coded(
+                "process.name_taken",
+                format_args!("the Instance already has a Process named {}", item.name),
+            )));
+        }
+    }
+    // Check dev-server port 5173 conflicts against the Instance's own Processes before
+    // inserting any creating rows so planning stays all-or-nothing.
+    if let Some(preset_item) = planned
+        .iter()
+        .find(|item| presets::preset_of(&item.spec).is_some())
+    {
+        for own in existing.iter().filter(|p| !p.project_copy) {
+            if presets::preset_of(&own.spec).is_some()
+                || presets::uses_container_port(&own.spec, presets::CONTAINER_PORT)
             {
                 return Ok(Err(JobError::coded(
-                    "process.name_taken",
-                    format_args!("the Instance already has a Process named {}", item.name),
+                    "process.container_port_conflict",
+                    format_args!(
+                        "Process {} conflicts with dev-server preset {} on port {}",
+                        own.name,
+                        preset_item.name,
+                        presets::CONTAINER_PORT
+                    ),
                 )));
             }
         }
-        // Check dev-server port 5173 conflicts against the Instance's own Processes before
-        // inserting any creating rows so planning stays all-or-nothing.
-        if let Some(preset_item) = planned
-            .iter()
-            .find(|item| presets::preset_of(&item.spec).is_some())
-        {
-            for own in existing.iter().filter(|p| !p.project_copy) {
-                if presets::preset_of(&own.spec).is_some()
-                    || presets::uses_container_port(&own.spec, presets::CONTAINER_PORT)
-                {
-                    return Ok(Err(JobError::coded(
-                        "process.container_port_conflict",
-                        format_args!(
-                            "Process {} conflicts with dev-server preset {} on port {}",
-                            own.name,
-                            preset_item.name,
-                            presets::CONTAINER_PORT
-                        ),
-                    )));
-                }
-            }
-        }
-        let mut claimed = std::collections::BTreeSet::new();
-        // Pass 1: match by `project_process_id` first (Orbit's `source_definition_id`).
-        let mut matched: Vec<Option<Process>> = Vec::with_capacity(planned.len());
-        for item in &planned {
-            let by_id = existing.iter().find(|p| {
-                !claimed.contains(&p.id)
-                    && p.project_process_id.as_deref() == Some(item.project_process_id.as_str())
-            });
-            if let Some(p) = by_id {
-                claimed.insert(p.id);
-                let desired_state = if target.for_create {
-                    desired_for(&item.project_process_id).into()
-                } else {
-                    p.desired_state.clone()
-                };
-                matched.push(Some(Process {
-                    name: item.name.clone(),
-                    spec: item.spec.clone(),
-                    desired_state,
-                    ..p.clone()
-                }));
+    }
+    let mut claimed = std::collections::BTreeSet::new();
+    // Pass 1: match by `project_process_id` first (Orbit's `source_definition_id`).
+    let mut matched: Vec<Option<Process>> = Vec::with_capacity(planned.len());
+    for item in &planned {
+        let by_id = existing.iter().find(|p| {
+            !claimed.contains(&p.id)
+                && p.project_process_id.as_deref() == Some(item.project_process_id.as_str())
+        });
+        if let Some(p) = by_id {
+            claimed.insert(p.id);
+            let desired_state = if target.for_create {
+                desired_for(&item.project_process_id).into()
             } else {
-                matched.push(None);
-            }
+                p.desired_state.clone()
+            };
+            matched.push(Some(Process {
+                name: item.name.clone(),
+                spec: item.spec.clone(),
+                desired_state,
+                ..p.clone()
+            }));
+        } else {
+            matched.push(None);
         }
-        // Pass 2: for unmatched planned definitions, take over an unclaimed retired project copy of
-        // the same name, or reserve a fresh `creating` row.
-        let now = Utc::now();
-        let mut records = Vec::with_capacity(planned.len());
-        for (item, slot) in planned.into_iter().zip(matched) {
-            let p = match slot {
-                Some(p) => p,
-                None => {
-                    let retired = existing.iter().find(|p| {
-                        !claimed.contains(&p.id) && p.project_copy && p.name == item.name
-                    });
-                    let desired = desired_for(&item.project_process_id);
-                    if let Some(p) = retired {
-                        claimed.insert(p.id);
-                        Process {
+    }
+    // Pass 2: for unmatched planned definitions, take over an unclaimed retired project copy of
+    // the same name, or reserve a fresh `creating` row.
+    let now = Utc::now();
+    let mut records = Vec::with_capacity(planned.len());
+    for (item, slot) in planned.into_iter().zip(matched) {
+        let p = match slot {
+            Some(p) => p,
+            None => {
+                let retired = existing
+                    .iter()
+                    .find(|p| !claimed.contains(&p.id) && p.project_copy && p.name == item.name);
+                let desired = desired_for(&item.project_process_id);
+                if let Some(p) = retired {
+                    claimed.insert(p.id);
+                    Process {
+                        project_process_id: Some(item.project_process_id),
+                        name: item.name,
+                        spec: item.spec,
+                        desired_state: desired.into(),
+                        ..p.clone()
+                    }
+                } else {
+                    pdb::insert_process(
+                        &NewProcess {
+                            node: target.node.clone(),
+                            instance_id: Some(target.instance_id),
                             project_process_id: Some(item.project_process_id),
                             name: item.name,
+                            runtime: "systemd".into(),
                             spec: item.spec,
                             desired_state: desired.into(),
-                            ..p.clone()
-                        }
-                    } else {
-                        pdb::insert_process(
-                            &NewProcess {
-                                node: target.node.clone(),
-                                instance_id: Some(target.instance_id),
-                                project_process_id: Some(item.project_process_id),
-                                name: item.name,
-                                runtime: "systemd".into(),
-                                spec: item.spec,
-                                desired_state: desired.into(),
-                            },
-                            now,
-                        )
-                        .await?
-                    }
+                        },
+                        now,
+                    )
+                    .await?
                 }
-            };
+            }
+        };
+        records.push(p);
+    }
+    // Pass 3: unclaimed retired project copies go; Instance's own Processes stay.
+    let mut removing = Vec::new();
+    for p in existing {
+        if claimed.contains(&p.id) {
+            continue;
+        }
+        if p.project_copy {
+            removing.push(p);
+        } else {
             records.push(p);
         }
-        // Pass 3: unclaimed retired project copies go; Instance's own Processes stay.
-        let mut removing = Vec::new();
-        for p in existing {
-            if claimed.contains(&p.id) {
-                continue;
-            }
-            if p.project_copy {
-                removing.push(p);
-            } else {
-                records.push(p);
-            }
-        }
-        Ok(Ok(InstancePlan { records, removing }))
-    })
-    .await
-    .map_err(db_err)?
+    }
+    Ok(Ok(InstancePlan { records, removing }))
 }
 
 /// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state.

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures::future::BoxFuture;
+use orbit_hub_core::firewall::paths;
 use orbit_hub_core::{bus_link, bus_role};
 use orbit_proto::{ActionResult, BUS_ROLE, action, server_binary::Server};
 use serde_json::{Map, Value, json};
@@ -78,6 +79,13 @@ impl Playbook for Bus {
 
     fn admit<'a>(&'a self, a: Admission<'a>) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
         Box::pin(admit(a))
+    }
+
+    fn open<'a>(
+        &'a self,
+        m: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
+        Box::pin(m.open_role(&[]))
     }
 
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {

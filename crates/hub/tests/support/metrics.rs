@@ -5587,3 +5587,130 @@ async fn a_switch_waits_until_an_exporter_started(app: Application) {
     ];
     assert_eq!(names.collect::<Vec<_>>(), both);
 }
+
+/// A node with Instances that enrolls beside `EXPORTER`.
+const SECOND: &str = "second";
+const SECOND_EXPORTERS: &str = "/api/v1/metrics/exporters/second";
+
+/// What has the Hub give Prometheus the configuration of this release.
+#[derive(Clone, Copy)]
+enum Upgraded {
+    ByEnable,
+    /// The setup of an exporter on another node, whose cAdvisor needs it.
+    ByExporter,
+}
+
+/// A Prometheus of an earlier release scrapes `EXPORTER`, which is about to get strict access. With `failed` its last update failed, and
+/// the next one makes its container again. It is neither replaced nor made before the switch is over, nor when an operator denies it the
+/// exporter then. Without that it is, and a switch that somebody asks for meanwhile waits until it runs.
+async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgraded, failed: bool) {
+    use orbit_hub_core::firewall::fake::{ask_for_strict, queue_strict, until_waiting};
+    use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    seed_node(&app, SECOND, Ipv4Addr::new(10, 44, 0, 12)).await;
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let outdated = async || {
+        db::processes::set_spec(prometheus.id, &earlier_prometheus(&prometheus), Utc::now())
+            .await
+            .unwrap();
+        let status = if failed { "failed" } else { "active" };
+        let runs = "UPDATE processes SET desired_state = 'running', runtime_status = 'running', status = ?2 WHERE id = ?1";
+        let query = db::sql(runs).unwrap().bind(prometheus.id).bind(status);
+        query.statement().await.unwrap();
+        refresh(&state).await;
+    };
+    let ask = async || match by {
+        Upgraded::ByEnable => (enable_again(&app).await, "metrics.enable"),
+        Upgraded::ByExporter => {
+            let put = app.request(Method::PUT, SECOND_EXPORTERS);
+            let put = put.json(json!({"mode": "docker"})).await;
+            (accepted(&put), "metrics.exporter_enable")
+        }
+    };
+    let started = || {
+        [action::PROCESS_UPDATE, action::PROCESS_CREATE]
+            .map(|kind| process_orders(agent, kind, PROMETHEUS).len())
+    };
+    let once = |before: [usize; 2]| match failed {
+        true => [before[0], before[1] + 1],
+        false => [before[0] + 1, before[1]],
+    };
+    let back = async || {
+        let back = snapshot::switch::start(&state, EXPORTER, Access::Legacy).await;
+        let back = back.unwrap().expect("it was strict");
+        let wait = Duration::from_secs(5);
+        let done = orbit_hub_core::operations::wait_settled(&state, back.id, wait).await;
+        assert_eq!(done.unwrap().status, db::Status::Succeeded);
+    };
+
+    outdated().await;
+    let rule = deny_scraper("19100").await;
+    refresh(&state).await;
+    for denies in [true, false] {
+        if !denies {
+            back().await;
+            db::firewall::delete(rule).await.unwrap();
+            snapshot::deliver(&state, EXPORTER).await.unwrap();
+        }
+        let before = started();
+        let switch = queue_strict(&state, EXPORTER).await;
+        let (asked, kind) = ask().await;
+        until_waiting(1).await;
+        assert_eq!(started(), before, "nothing before the switch is over");
+        assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+        if denies {
+            let status = outcome(&app, &asked, kind).await;
+            assert_eq!(status, OperationStatus::Failed);
+            let id = asked["id"].as_str().unwrap().parse().unwrap();
+            let operation = db::get_operation(id).await.unwrap().unwrap();
+            assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+            assert_eq!(started(), before);
+        } else {
+            settled(&app, &asked, kind).await;
+            assert_eq!(started(), once(before));
+        }
+    }
+
+    // The other way round.
+    back().await;
+    outdated().await;
+    let before = started();
+    agent.hold_kind(match failed {
+        true => action::PROCESS_CREATE,
+        false => action::PROCESS_UPDATE,
+    });
+    let (asked, kind) = ask().await;
+    agent.wait_for_held_receipt().await;
+    assert_eq!(started(), once(before));
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "it has yet to start");
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &asked, kind).await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+}
+
+#[laravel::test(app = working_node)]
+async fn an_older_prometheus_is_replaced_after_the_switch_of_an_exporter(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByEnable, false).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn a_failed_prometheus_is_made_again_after_the_switch_of_an_exporter(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByEnable, true).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn an_exporter_replaces_an_older_prometheus_after_the_switch_of_another(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByExporter, false).await;
+}
+
+#[laravel::test(app = working_node)]
+async fn an_exporter_makes_a_failed_prometheus_again_after_the_switch_of_another(app: Application) {
+    an_upgrade_of_prometheus_waits_for_a_switch(app, Upgraded::ByExporter, true).await;
+}
