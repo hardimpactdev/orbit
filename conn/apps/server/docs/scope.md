@@ -42,8 +42,8 @@ server never holds provider account tokens. See [Provider CLIs](https://github.c
 
 ## Voice calls
 
-Live voice calls on Codex threads are built and tested but off in production until ORB-1004:
-[voice-calls.md](voice-calls.md) is their contract.
+The server serves live voice calls on idle Codex threads: [voice-calls.md](voice-calls.md) is
+their contract. It serves no other provider's.
 
 ## Not served, by decision
 

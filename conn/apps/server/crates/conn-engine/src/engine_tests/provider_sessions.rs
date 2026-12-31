@@ -1022,6 +1022,7 @@ async fn delayed_claude_command_rule_leaves_other_providers_alone() {
 mod realtime_owner_lifetime {
     use super::*;
     use crate::{StartVoiceCall, VoiceCallEvent, VoiceCallRefusal};
+    use conn_provider::ProviderEvent;
     use conn_provider::realtime::{CallEnd, Sdp};
 
     type Call = Subscription<VoiceCallEvent, VoiceCallRefusal>;
@@ -1077,6 +1078,14 @@ mod realtime_owner_lifetime {
 
     /// A Codex thread `t1` whose first turn ended, on a clock the test moves.
     async fn codex(db: &TempDb) -> (SqliteEngine, Arc<FakeProvider>, Arc<crate::ManualClock>) {
+        codex_in(db, ROOT, false).await
+    }
+
+    async fn codex_in(
+        db: &TempDb,
+        root: &str,
+        checkpoints: bool,
+    ) -> (SqliteEngine, Arc<FakeProvider>, Arc<crate::ManualClock>) {
         let clock = Arc::new(crate::ManualClock::at(1_800_000_000_000));
         let codex = Arc::new(
             FakeProvider::new("codex")
@@ -1086,14 +1095,16 @@ mod realtime_owner_lifetime {
         let mut config = EngineConfig::new(db.path());
         config.projects = vec![ProjectConfig {
             title: "Project".into(),
-            workspace_root: ROOT.into(),
+            workspace_root: root.into(),
         }];
+        config.checkpoints = checkpoints;
         config.clock = clock.clone();
         config.providers = vec![Arc::new(FakeProvider::new("claudeAgent")), codex.clone()];
         config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
         let engine = SqliteEngine::open(config).unwrap();
         let mut created = create("t1", "create");
         created["modelSelection"] = json!({"instanceId": "codex", "model": "m"});
+        created["projectId"] = json!(SqliteEngine::project_id_for(root));
         dispatch(&engine, created).await;
         dispatch(&engine, message("t1", "first", "hello")).await;
         run_to_end(&engine, "t1", "run:t1:1").await;
@@ -1635,5 +1646,470 @@ mod realtime_owner_lifetime {
         assert_eq!(dismissed["runs"].as_array().unwrap().len(), 2);
         engine.stop_voice_call(1, "t1", "d").unwrap();
         assert_eq!(ended(&mut next).await, CallEnd::Stopped);
+    }
+
+    /// What someone says in the call, as the provider's session reports it.
+    fn said_aloud(id: &str, role: &str, text: &str) -> ProviderEvent {
+        let (user, at) = (role == "user", "2027-01-15T08:00:00.000Z");
+        let kind = if user {
+            "user_message"
+        } else {
+            "assistant_message"
+        };
+        let author = if user { "user" } else { "agent" };
+        let mut item = json!({
+            "id": format!("turn-item:speech:{id}"), "threadId": "t1", "runId": null,
+            "nodeId": null, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "completed",
+            "title": null, "startedAt": at, "completedAt": at, "updatedAt": at, "type": kind,
+            "messageId": format!("message:speech:{id}"), "text": text, "attachments": [],
+            "createdBy": author, "creationSource": "provider",
+        });
+        if user {
+            item["inputIntent"] = json!("turn_start");
+        } else {
+            item["streaming"] = json!(false);
+        }
+        from_json(json!({"type": "speech", "turnItem": item, "message": {
+            "id": format!("message:speech:{id}"), "threadId": "t1", "runId": null, "nodeId": null,
+            "role": role, "text": text, "attachments": [], "streaming": false,
+            "createdAt": at, "updatedAt": at, "createdBy": author, "creationSource": "provider",
+        }}))
+        .unwrap()
+    }
+
+    /// The provider started `turn` on its own for what was said.
+    fn started_itself(turn: &str) -> ProviderEvent {
+        from_json(json!({"type": "continuation.requested", "threadId": "t1",
+            "providerThreadId": "provider-thread:codex:t1", "detail": null, "voiceTurn": turn}))
+        .unwrap()
+    }
+
+    async fn hang_up(engine: &SqliteEngine, held: &mut Call) {
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(held).await, CallEnd::Stopped);
+    }
+
+    /// Waits until run `n` (from 0) shows `status`, and its provider turn with `running`.
+    async fn shows(engine: &SqliteEngine, n: usize, status: &str) -> Value {
+        for _ in 0..500 {
+            let view = projection(engine, "t1").await;
+            let turns = view["providerTurns"].as_array().unwrap();
+            let run = &view["runs"][n];
+            if run["status"] == status
+                && (status != "running" || turns.iter().any(|t| t["nodeId"] == run["rootNodeId"]))
+            {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "run {n} never shows {status}: {}",
+            projection(engine, "t1").await["runs"]
+        );
+    }
+
+    fn texts(view: &Value) -> Vec<String> {
+        let rows = view["visibleTurnItems"].as_array().unwrap();
+        rows.iter()
+            .map(|row| {
+                let item = &row["item"];
+                let text = item["text"].as_str().or(item["summary"].as_str());
+                text.or(item["toolName"].as_str()).unwrap_or("-").to_owned()
+            })
+            .collect()
+    }
+
+    /// A spoken request runs while the call goes on: one run for the turn that works already, however
+    /// often it is reported, with no prompt. What was said stands once. It outlives the hang-up,
+    /// then what queued behind the call runs, then typed text.
+    #[tokio::test]
+    async fn realtime_handoff_once_runs_beside_the_call() {
+        let db = TempDb::new("voice-handoff");
+        let (engine, codex, _) = codex(&db).await;
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        let (prompts, resumes) = (
+            crate::lock(&codex.prompts).len(),
+            crate::lock(&codex.resumes).len(),
+        );
+        // Another model for the next text must not load the thread again under the turn.
+        dispatch(
+            &engine,
+            json!({"type": "thread.metadata.update", "commandId": "model", "threadId": "t1",
+                "modelSelection": {"instanceId": "codex", "model": "other"}}),
+        )
+        .await;
+        let mut wake = message("t1", "wake", "from an agent");
+        wake["createdBy"] = json!("agent");
+        wake["creationSource"] = json!("mcp");
+        dispatch(&engine, wake).await;
+        codex
+            .speak([
+                said_aloud("s1", "user", "Show the project."),
+                started_itself("hang-1"),
+                said_aloud("s1", "user", "Show the project."),
+                started_itself("hang-1"),
+                said_aloud("s2", "assistant", "On it."),
+            ])
+            .await;
+        let during = shows(&engine, 2, "running").await;
+        assert_eq!(during["runs"][1]["status"], "queued", "the agent waits");
+        assert_eq!(during["runs"].as_array().unwrap().len(), 3);
+        in_call(&engine, message("t1", "during", "during")).await;
+        let mut second = call(&engine, 2, "d", "t1", "two");
+        assert_eq!(heard(&mut second).await, Err(VoiceCallRefusal::Busy));
+
+        hang_up(&engine, &mut held).await;
+        let after = projection(&engine, "t1").await;
+        assert_eq!(after["runs"][2]["status"], "running", "it goes on");
+        assert_eq!(after["runs"][1]["status"], "queued");
+        let mut early = call(&engine, 2, "d", "t1", "two");
+        assert_eq!(heard(&mut early).await, Err(VoiceCallRefusal::Busy));
+
+        codex.finish_background.notify_one();
+        let done = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(done["runs"][2]["status"], "completed");
+        assert_eq!(done["runs"][1]["status"], "completed");
+        assert_eq!(said(&codex, "take hang-1"), 1);
+        assert_eq!(said(&codex, "start run:t1:3"), 0, "no turn was started");
+        assert_eq!(said(&codex, "refuse hang-1"), 0);
+        assert_eq!(
+            crate::lock(&codex.prompts).len(),
+            prompts + 1,
+            "the agent's"
+        );
+        let resumed = crate::lock(&codex.resumes).len();
+        assert!(resumed <= resumes + 1, "only the agent's text loads it");
+        dispatch(&engine, message("t1", "typed", "typed")).await;
+        let last = run_to_end(&engine, "t1", "run:t1:4").await;
+        assert_eq!(last["runs"][3]["status"], "completed");
+        let shown = texts(&last);
+        for once in [
+            "Show the project.",
+            "On it.",
+            "Spoken request",
+            "orbit.project-show",
+            "It is synthetic.",
+            "typed",
+        ] {
+            let times = shown.iter().filter(|text| *text == once).count();
+            assert_eq!(times, 1, "{once} in {shown:?}");
+        }
+        let at = |text: &str| shown.iter().position(|shown| shown == text).unwrap();
+        assert!(at("Show the project.") < at("Spoken request"));
+        assert!(at("Spoken request") < at("It is synthetic."));
+        // The next call knows the answer and what was said, and no notice.
+        let inner = engine.inner();
+        let seeds = inner
+            .db(|store| {
+                let tx = store.tx()?;
+                let seeds = crate::runner::voice_call::recent_messages(&tx, "t1");
+                tx.rollback();
+                seeds
+            })
+            .await
+            .unwrap();
+        let seeds: Vec<_> = seeds.into_iter().map(|seed| seed.text).collect();
+        assert!(seeds.contains(&"It is synthetic.".to_owned()));
+        assert!(!seeds.contains(&"Spoken request".to_owned()));
+    }
+
+    /// Two messages that Stop held, `run:t1:3` (A) and `run:t1:4` (B), and a call.
+    async fn two_held(engine: &SqliteEngine) -> Call {
+        dispatch(engine, message("t1", "hang", "hang")).await;
+        for text in ["A", "B"] {
+            let later = json!({"type": "queue_after_active"});
+            dispatch(engine, message_with("t1", text, text, later, None)).await;
+        }
+        dispatch(
+            engine,
+            json!({"type": "thread.stop", "commandId": "stop", "threadId": "t1"}),
+        )
+        .await;
+        run_to_end(engine, "t1", "run:t1:2").await;
+        for _ in 0..500 {
+            let mut held = call(engine, 1, "c", "t1", "one");
+            match heard(&mut held).await {
+                Ok(VoiceCallEvent::Answer(_)) => return held,
+                Err(VoiceCallRefusal::Busy) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("no answer: {other:?}"),
+            }
+        }
+        panic!("the thread stays busy")
+    }
+
+    fn send_now(command: &str, run: u32) -> Value {
+        json!({"type": "queued-run.start", "commandId": command, "threadId": "t1",
+            "runId": format!("run:t1:{run}")})
+    }
+
+    fn queue_of(view: &Value) -> Vec<Value> {
+        let run = |n: usize| {
+            let run = &view["runs"][n];
+            json!([run["status"], run["queueHeld"]])
+        };
+        let position = |n: usize| view["runs"][n]["queuePosition"].as_u64();
+        assert!(position(2) < position(3), "A stays before B");
+        vec![run(2), run(3)]
+    }
+
+    /// After the hang-up an accepted voice turn still waits for its start. A held message sent now
+    /// is refused as busy, with every hold as it was and no receipt. The same command sends that very
+    /// message next once the turn is through.
+    #[tokio::test]
+    async fn realtime_handoff_once_keeps_the_selected_message_next() {
+        let db = TempDb::new("voice-handoff-queue");
+        let (engine, codex, _) = codex(&db).await;
+        let mut held = two_held(&engine).await;
+        let before = queue_of(&projection(&engine, "t1").await);
+        assert_eq!(before[0][1], json!(true));
+        assert_eq!(before[1][1], json!(true));
+        let (entered, starting) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *crate::lock(&codex.start_turn_gate) = Some((entered, gate));
+        codex.speak([started_itself("hang-1")]).await;
+        timeout(Duration::from_secs(5), starting)
+            .await
+            .expect("the run takes the turn during the call")
+            .unwrap();
+        hang_up(&engine, &mut held).await;
+
+        let resume = json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"});
+        for (command, id) in [(send_now("b", 4), "b"), (resume, "resume")] {
+            in_call(&engine, command).await;
+            assert!(!engine.has_receipt(id).await.unwrap(), "{id}");
+            assert_eq!(queue_of(&projection(&engine, "t1").await), before, "{id}");
+        }
+        let prompts = crate::lock(&codex.prompts).len();
+
+        release.send(()).unwrap();
+        shows(&engine, 4, "running").await;
+        codex.finish_background.notify_one();
+        let done = run_to_end(&engine, "t1", "run:t1:5").await;
+        assert_eq!(done["runs"][4]["status"], "completed");
+        assert_eq!(queue_of(&done), before, "the queue waits for its person");
+        assert_eq!(crate::lock(&codex.prompts).len(), prompts);
+
+        dispatch(&engine, send_now("b", 4)).await;
+        run_to_end(&engine, "t1", "run:t1:4").await;
+        assert_eq!(crate::lock(&codex.prompts)[prompts], "B");
+    }
+
+    /// The next voice turn waits behind the one before: it is asked for with that turn's end, and
+    /// goes before every queued message. It is not to be cancelled, held or overtaken there.
+    #[tokio::test]
+    async fn realtime_handoff_once_puts_the_next_request_first() {
+        let db = TempDb::new("voice-handoff-next");
+        let (engine, codex, _) = codex(&db).await;
+        let mut held = two_held(&engine).await;
+        let before = queue_of(&projection(&engine, "t1").await);
+        codex.speak([started_itself("hang-1")]).await;
+        shows(&engine, 4, "running").await;
+        codex
+            .speak([started_itself("v2"), started_itself("v3")])
+            .await;
+        shows(&engine, 6, "queued").await;
+        hang_up(&engine, &mut held).await;
+        in_call(&engine, send_now("b", 4)).await;
+        for command in [
+            json!({"type": "queued-run.cancel", "commandId": "cancel", "threadId": "t1", "runId": "run:t1:6"}),
+            json!({"type": "run.interrupt", "commandId": "drop", "threadId": "t1", "runId": "run:t1:6"}),
+        ] {
+            assert!(engine.dispatch(from_json(command).unwrap()).await.is_err());
+        }
+        codex.finish_background.notify_one();
+        let done = run_to_end(&engine, "t1", "run:t1:7").await;
+        for run in [4, 5, 6] {
+            assert_eq!(done["runs"][run]["status"], "completed", "{run}");
+        }
+        let takes: Vec<_> = crate::lock(&codex.calls)
+            .iter()
+            .filter(|call| call.starts_with("take"))
+            .cloned()
+            .collect();
+        assert_eq!(takes, ["take hang-1", "take v2", "take v3"]);
+        assert_eq!(queue_of(&done), before);
+    }
+
+    /// A turn that is gone, was stopped before its run took it, or has no thread to run on, ends
+    /// there. The provider is told to stop it, no text is sent in its place, and the thread goes on.
+    #[tokio::test]
+    async fn realtime_handoff_once_leaves_no_stuck_run() {
+        let db = TempDb::new("voice-handoff-stuck");
+        let (engine, codex, _) = codex(&db).await;
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        let prompts = crate::lock(&codex.prompts).len();
+        codex.speak([started_itself("gone-1")]).await;
+        let failed = shows(&engine, 1, "failed").await;
+        let shown = failed["visibleTurnItems"].to_string();
+        assert!(shown.contains("Codex no longer runs the spoken request."));
+        assert_eq!(said(&codex, "refuse gone-1"), 1);
+
+        let (entered, starting) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *crate::lock(&codex.start_turn_gate) = Some((entered, gate));
+        codex.speak([started_itself("gone-2")]).await;
+        timeout(Duration::from_secs(5), starting)
+            .await
+            .unwrap()
+            .unwrap();
+        dispatch(
+            &engine,
+            json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1", "runId": "run:t1:3"}),
+        )
+        .await;
+        until("the provider hears of the Stop", || {
+            said(&codex, "refuse gone-2") > 0
+        })
+        .await;
+        release.send(()).unwrap();
+        shows(&engine, 2, "interrupted").await;
+
+        assert_eq!(crate::lock(&codex.prompts).len(), prompts);
+        hang_up(&engine, &mut held).await;
+
+        // A settled thread runs what a person says, as it runs what they type.
+        dispatch(
+            &engine,
+            json!({"type": "thread.settle", "commandId": "settle", "threadId": "t1"}),
+        )
+        .await;
+        let mut again = settled_call(&engine).await;
+        codex.speak([started_itself("v3")]).await;
+        shows(&engine, 3, "completed").await;
+        assert_eq!(crate::lock(&codex.prompts).len(), prompts);
+        engine.stop_voice_call(2, "t1", "c").unwrap();
+        assert_eq!(ended(&mut again).await, CallEnd::Stopped);
+        dispatch(&engine, message("t1", "typed", "typed")).await;
+        let last = run_to_end(&engine, "t1", "run:t1:5").await;
+        assert_eq!(last["runs"][4]["status"], "completed");
+    }
+
+    /// On a settled thread the end of a run closes the session. A request that Codex took meanwhile
+    /// works in that very session, so the close waits for it: past the hang-up, and also while the
+    /// first run still waits for a busy checkout.
+    #[tokio::test]
+    async fn realtime_handoff_once_keeps_the_session_for_the_next_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for busy in [false, true] {
+            let db = TempDb::new("voice-handoff-settled");
+            let repo = super::super::checkpoint_tests::Repo::new("voice-handoff-settled");
+            let (engine, codex, _) = codex_in(&db, &repo.root(), busy).await;
+            let settle =
+                |id: &str| json!({"type": "thread.settle", "commandId": id, "threadId": "t1"});
+            dispatch(&engine, settle("settle")).await;
+            let mut held = settled_call(&engine).await;
+            let (opened, closed) = (codex.sessions.load(SeqCst), codex.closed.load(SeqCst));
+            codex.speak([started_itself("hang-1")]).await;
+            shows(&engine, 1, "running").await;
+            let locks = engine.inner().checkpoints.clone();
+            let lease = if let Some(locks) = &locks {
+                let lease = locks.workspace(&repo.root()).await;
+                codex.finish_background.notify_one();
+                shows(&engine, 1, "waiting").await;
+                Some(lease)
+            } else {
+                None
+            };
+            codex.speak([started_itself("hang-2")]).await;
+            shows(&engine, 2, "queued").await;
+            engine.stop_voice_call(2, "t1", "c").unwrap();
+            assert_eq!(ended(&mut held).await, CallEnd::Stopped);
+
+            match lease {
+                Some(lease) => drop(lease),
+                None => codex.finish_background.notify_one(),
+            }
+            let view = shows(&engine, 2, "running").await;
+            assert_eq!(view["runs"][1]["status"], "completed", "{busy}");
+            assert_eq!(codex.closed.load(SeqCst), closed, "{busy}");
+            codex.finish_background.notify_one();
+            shows(&engine, 2, "completed").await;
+            assert_eq!(said(&codex, "take hang-1"), 1);
+            assert_eq!(said(&codex, "take hang-2"), 1);
+            assert_eq!(codex.sessions.load(SeqCst), opened, "one session");
+            until("the session closes after the last one", || {
+                codex.closed.load(SeqCst) == closed + 1
+            })
+            .await;
+        }
+    }
+
+    /// The provider starts spoken requests with the mode that the call began with, so the mode stays
+    /// as it is until the call ends.
+    #[tokio::test]
+    async fn realtime_handoff_once_keeps_the_mode_of_the_call() {
+        let db = TempDb::new("voice-handoff-mode");
+        let (engine, _codex, _) = codex(&db).await;
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        let before = projection(&engine, "t1").await["thread"].clone();
+        let runtime = json!({"type": "thread.runtime-mode.set", "commandId": "mode",
+            "threadId": "t1", "runtimeMode": "approval-required"});
+        let plan = json!({"type": "thread.interaction-mode.set", "commandId": "plan",
+            "threadId": "t1", "interactionMode": "plan"});
+        in_call(&engine, runtime.clone()).await;
+        in_call(&engine, plan.clone()).await;
+        assert_eq!(projection(&engine, "t1").await["thread"], before);
+        hang_up(&engine, &mut held).await;
+        dispatch(&engine, runtime).await;
+        dispatch(&engine, plan).await;
+        let after = projection(&engine, "t1").await["thread"].clone();
+        assert_eq!(after["runtimeMode"], "approval-required");
+        assert_eq!(after["interactionMode"], "plan");
+    }
+
+    /// The engine queued a run for a voice turn that then became a text's. That run is taken back
+    /// before anything starts it: nothing fails, shows or holds the queue. Another turn's run stays.
+    #[tokio::test]
+    async fn realtime_handoff_once_takes_back_a_run_whose_turn_is_a_texts() {
+        let db = TempDb::new("voice-handoff-taken");
+        let (engine, codex, _) = codex(&db).await;
+        dispatch(&engine, message("t1", "text", "hang")).await;
+        shows(&engine, 1, "running").await;
+        let later = json!({"type": "queue_after_active"});
+        dispatch(&engine, message_with("t1", "next", "next", later, None)).await;
+        let taken = |turn: &str| -> ProviderEvent {
+            from_json(json!({"type": "voice_turn.taken", "threadId": "t1", "voiceTurn": turn}))
+                .unwrap()
+        };
+        codex
+            .speak([started_itself("v1"), started_itself("v2"), taken("v1")])
+            .await;
+        let view = shows(&engine, 3, "cancelled").await;
+        assert_eq!(view["runs"][4]["status"], "queued");
+        dispatch(
+            &engine,
+            json!({"type": "run.interrupt", "commandId": "end", "threadId": "t1", "runId": "run:t1:2"}),
+        )
+        .await;
+        let done = run_to_end(&engine, "t1", "run:t1:3").await;
+        assert_eq!(done["runs"][2]["status"], "completed", "the queue goes on");
+        assert_eq!(done["runs"][4]["status"], "completed");
+        assert_eq!(said(&codex, "take v1"), 0);
+        assert_eq!(said(&codex, "take v2"), 1);
+        let notices = texts(&done);
+        let notices = notices.iter().filter(|text| *text == "Spoken request");
+        assert_eq!(notices.count(), 1, "only the one that ran");
+        let items = done["turnItems"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["type"] != "error"));
+    }
+
+    /// A call loads its thread for what Codex may start on it.
+    #[tokio::test]
+    async fn realtime_handoff_once_loads_the_thread_for_the_call() {
+        let db = TempDb::new("voice-handoff-load");
+        let (engine, codex, clock) = codex(&db).await;
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 0);
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        assert_eq!(said(&codex, "load native-1 for a call"), 1);
+        hang_up(&engine, &mut held).await;
     }
 }

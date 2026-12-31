@@ -20,7 +20,7 @@ use laravel::{
 };
 use orbit_extension::{
     Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
-    Refusal, Registry,
+    Refusal, Registry, insights::MetricsSource, task_insights::MetricsNode,
 };
 
 const SLUG: &str = "metrics";
@@ -50,6 +50,11 @@ impl Extension for Metrics {
 
     fn description(&self) -> &'static str {
         "Metrics manages Prometheus, Grafana, and exporter discovery."
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn MetricsNode>(Arc::new(dashboard::Placement));
+        services.instance_as::<dyn MetricsSource>(Arc::new(dashboard::Source));
     }
 
     fn routes(&self, route: &mut Api<'_>) {
@@ -114,12 +119,6 @@ impl Extension for Metrics {
 
     fn private_route_authorization(&self, label: &str) -> Option<&'static str> {
         (label == SLUG).then_some(AUTHORIZE_PATH)
-    }
-
-    fn services(&self, services: &mut Registrar) {
-        services.instance_as::<dyn orbit_extension::insights::MetricsSource>(Arc::new(
-            dashboard::Source,
-        ));
     }
 
     fn migrations(&self) -> Migrations {

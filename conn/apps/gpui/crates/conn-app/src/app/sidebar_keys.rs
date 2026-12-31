@@ -648,11 +648,13 @@ impl ConnMacApp {
         self.sidebar_search_input.read(cx).value().to_string()
     }
 
-    /// The threads the search lists, in the order the arrow keys walk them: pinned, active,
-    /// every settled one, then those listed for their messages (`threadSearchResults`).
+    /// The threads the search lists, in the order the arrow keys walk them: pinned, those that own
+    /// Orbit tasks, active, every settled one, then those listed for their messages
+    /// (`threadSearchResults`).
     fn sidebar_search_results(&self, query: &str) -> Vec<String> {
         let SidebarLists {
             pinned,
+            tasks,
             active,
             settled,
             messages,
@@ -667,6 +669,7 @@ impl ConnMacApp {
         );
         pinned
             .iter()
+            .chain(&tasks)
             .chain(&active)
             .chain(&settled)
             .chain(&messages)
@@ -1088,7 +1091,12 @@ impl ConnMacApp {
             .pending_drop
             .as_ref()
             .map(|p| (&p.drop, &p.thread));
-        let SidebarLists { pinned, active, .. } = sidebar_lists(
+        let SidebarLists {
+            pinned,
+            tasks,
+            active,
+            ..
+        } = sidebar_lists(
             &self.shell,
             &self.orbit.workspaces,
             self.active_workspace.as_deref(),
@@ -1105,6 +1113,7 @@ impl ConnMacApp {
         let mut order = Vec::new();
         for id in pinned
             .into_iter()
+            .chain(tasks)
             .chain(active)
             .map(|t| t.id.as_str())
             .chain(shelf.iter().map(String::as_str))

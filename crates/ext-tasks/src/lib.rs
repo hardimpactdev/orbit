@@ -59,6 +59,16 @@ mod correction_approval_migration;
 mod counts;
 mod dashboard;
 mod defects;
+mod deliveries;
+/// The migration that creates the outbox, for the test of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_31_950000_create_task_deliveries.rs"]
+mod deliveries_migration;
 mod dependencies;
 mod evidence;
 mod failover;
@@ -297,6 +307,13 @@ impl Extension for Tasks {
         })
     }
 
+    fn conn_servers_returned<'a>(
+        &'a self,
+        environments: &'a [String],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(deliveries::returned(environments))
+    }
+
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
             let reconciled = reconcile_tasks().await;
@@ -353,7 +370,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 7] = [
+        static WORK: [ScheduledWork; 8] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -391,7 +408,12 @@ impl Extension for Tasks {
             },
             ScheduledWork {
                 period: std::time::Duration::from_mins(1),
-                tick: || Box::pin(park::idle_gates()),
+                tick: || Box::pin(minute_tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: maintenance::facts::PERIOD,
+                tick: || Box::pin(maintenance::facts::tick()),
                 while_disabled: false,
             },
         ];
@@ -504,6 +526,7 @@ impl Extension for Tasks {
         services.instance(lifecycle::Starts::default());
         services.instance(wake::WakeState::default());
         services.instance(park::ParkState::default());
+        services.instance(deliveries::Dispatcher::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
             groups::Groups,
         ));
@@ -640,6 +663,25 @@ impl Extension for Tasks {
             Ok(())
         })
     }
+}
+
+/// What the scheduler looks at every minute: gates that waited long enough to park, long agent turns, and events for an
+/// owner thread that may be sent again. A failure of one holds up no other.
+async fn minute_tick() -> HostResult<()> {
+    let now = Utc::now();
+    let parked = park::idle_gates().await;
+    let told = deliveries::long_turns(now, deliveries::LONG_TURN).await;
+    let sent = deliveries::retry_due(now).await;
+    for error in [&told, &sent]
+        .into_iter()
+        .filter_map(|done| done.as_ref().err())
+    {
+        tracing::warn!(
+            code = error.code,
+            "Could not look at the owners' task events"
+        );
+    }
+    parked.and(told).and(sent)
 }
 
 /// Recovers what a Hub restart, or a switch that was off, held up in the task workflow.

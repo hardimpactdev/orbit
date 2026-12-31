@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::store::{Draft, StoreResult, Tx};
 
 use super::preparation::{WORKSPACE_PREPARATION_INPUT, preparation_item_id};
-use super::queue::release_held;
+use super::queue::{is_voice_request, release_held, voice_turn};
 use super::run::{failed_worktree_setup, latest_executed_run, worktree_setup_pending};
 use super::stop::{interrupt_request, stop_run};
 use super::{
@@ -62,6 +62,16 @@ pub(super) struct MessageDispatch {
     pub(super) target_capabilities: Option<Value>,
 }
 
+impl MessageDispatch {
+    /// [`is_voice_request`], for a message that is not stored yet.
+    fn is_voice_request(&self) -> bool {
+        is_voice_request(&json!({
+            "id": self.message_id, "createdBy": self.created_by,
+            "creationSource": self.creation_source,
+        }))
+    }
+}
+
 /// How a message reaches the thread, after the busy-thread rules.
 enum Delivery {
     Start,
@@ -77,6 +87,13 @@ fn delivery(
     goal: Option<&GoalCommand>,
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
+    // The provider runs it already: it starts at once, or as soon as the run before it ended.
+    if c.is_voice_request() {
+        return Ok(match active {
+            Some(_) => (Delivery::Queue { first: true }, None),
+            None => (Delivery::Start, None),
+        });
+    }
     let Some(active) = active else {
         if tx.voice_call_withholds(&c.thread_id) {
             let first = c.steer_follow_up_of_run_id.is_some();
@@ -333,7 +350,12 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread = live_thread(tx, command["threadId"].as_str().unwrap_or_default())?;
     // Only a person's message starts work in a settled thread, and it stays settled. Checked
     // in the write that admits the message, so a settle after the caller read the thread counts.
-    if crate::is_settled(&thread) && is_non_human(&command) {
+    // What a person said in a call is theirs too.
+    let spoken = is_voice_request(&json!({
+        "id": command["messageId"], "createdBy": command["createdBy"],
+        "creationSource": command["creationSource"],
+    }));
+    if crate::is_settled(&thread) && is_non_human(&command) && !spoken {
         if let Some(refusal) = crate::send_refusal(&thread) {
             return Err(CommandError::ThreadArchived(refusal));
         }
@@ -472,10 +494,12 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     }
     // After a failed or stopped worktree setup, work waits for a worktree rather than start
     // in the project checkout (`worktreeMissingRun`).
-    let worktree_missing = matches!(
-        c.dispatch_mode.kind.as_str(),
-        "queue_after_active" | "start_immediately"
-    ) && active_run(tx, &c.thread_id)?.is_none()
+    let worktree_missing = !spoken
+        && matches!(
+            c.dispatch_mode.kind.as_str(),
+            "queue_after_active" | "start_immediately"
+        )
+        && active_run(tx, &c.thread_id)?.is_none()
         && is_null(&thread, "worktreePath")
         && latest_executed_run(tx, &c.thread_id)?.is_some_and(|run| failed_worktree_setup(&run));
     let instance = normalize_model_selection(
@@ -540,7 +564,8 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let cid = Some(c.command_id.as_str());
     // A run on another instance than the conversation's carries its history there. A queued
     // run decides when it starts (`start_next_queued`).
-    let from = if fresh || queued {
+    // A voice turn runs where it started, and takes no text.
+    let from = if fresh || queued || spoken {
         None
     } else {
         crate::provider_handoff::conversation_instance(tx, &thread, c.notification.is_some())?
@@ -598,20 +623,24 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .node(Some(&root))
             .command(cid)
     };
-    let merge_back = crate::merge_back::consume(
-        tx,
-        &crate::merge_back::RunPlace {
-            thread_id: &c.thread_id,
-            run_id: &run_id,
-            root_node_id: &root,
-            ordinal,
-            provider_thread_id: &provider_thread_id,
-            model_selection: &model,
-            queued,
-            fresh,
-            now: &now,
-        },
-    )?;
+    let merge_back = if spoken {
+        None
+    } else {
+        crate::merge_back::consume(
+            tx,
+            &crate::merge_back::RunPlace {
+                thread_id: &c.thread_id,
+                run_id: &run_id,
+                root_node_id: &root,
+                ordinal,
+                provider_thread_id: &provider_thread_id,
+                model_selection: &model,
+                queued,
+                fresh,
+                now: &now,
+            },
+        )?
+    };
 
     let queue_position = match delivery {
         Delivery::Queue { first: true } => {
@@ -628,6 +657,15 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
                     } else {
                         break;
                     }
+                }
+                count
+            } else if spoken {
+                let mut count = 0;
+                for run in &existing {
+                    if voice_turn(tx, &c.thread_id, run)?.is_none() {
+                        break;
+                    }
+                    count += 1;
                 }
                 count
             } else {
@@ -676,6 +714,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         || hold_follow_up
         || (queued
             && !wake_skips_hold
+            && !spoken
             // Without the call it would have started past the held ones.
             && !tx.voice_call_withholds(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?

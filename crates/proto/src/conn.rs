@@ -675,6 +675,126 @@ pub struct HistoryChildrenPage {
     pub has_more: bool,
 }
 
+/// The task checkout of a macOS VM as its Conn Server sees it: `/etc/synthetic.conf` maps `/srv` there. In a Linux
+/// container it is [`crate::INSTANCE_WORKSPACE`].
+pub const MAC_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace";
+
+/// The project id of the task checkout at `workspace`, the path Conn Server sees: Conn Server's own id for a
+/// project root (`conn-engine` `project_id`, FNV-1a 64 of the root). It is the id the retired `project add` gave
+/// the checkout's row, so an Instance that still has that row keeps its threads under it, and an Instance without
+/// one names the same id on every launch, as a retried launch must.
+#[must_use]
+pub fn workspace_project_id(workspace: &str) -> String {
+    let hash = workspace
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("project:{hash:016x}")
+}
+
+/// One event of a task for the thread that owns it: the body of Conn Server's `POST /api/orbit/tasks/deliver`
+/// (`conn/apps/server/docs/orbit-sidecar.md`). A retry sends the same body again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDelivery {
+    pub environment_id: String,
+    pub thread_id: String,
+    /// Names the event. Conn Server wakes a thread once per key, so no two events share one.
+    pub event_key: String,
+    /// The Hub's rising outbox number, from 1.
+    pub sequence: u64,
+    pub event_kind: TaskEventKind,
+    /// Whether the event wakes the thread.
+    pub wake: bool,
+    pub task: DeliveredTask,
+}
+
+/// What a [`TaskDelivery`] tells. `merged` and `cancelled` are a task's last event for its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskEventKind {
+    StateChanged,
+    OwnerUnbound,
+    InstanceReady,
+    ImplementFinished,
+    ReviewFinished,
+    PostPublishAttention,
+    TurnStalled,
+    PrPublished,
+    StartFailed,
+    CheckFailed,
+    PublishFailed,
+    Merged,
+    Cancelled,
+}
+
+impl TaskEventKind {
+    /// The wire word, as serde writes it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StateChanged => "state_changed",
+            Self::OwnerUnbound => "owner_unbound",
+            Self::InstanceReady => "instance_ready",
+            Self::ImplementFinished => "implement_finished",
+            Self::ReviewFinished => "review_finished",
+            Self::PostPublishAttention => "post_publish_attention",
+            Self::TurnStalled => "turn_stalled",
+            Self::PrPublished => "pr_published",
+            Self::StartFailed => "start_failed",
+            Self::CheckFailed => "check_failed",
+            Self::PublishFailed => "publish_failed",
+            Self::Merged => "merged",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Whether the owner has something to do or to report. The other events only keep Conn's copy of the task current.
+    #[must_use]
+    pub fn wakes(self) -> bool {
+        !matches!(self, Self::StateChanged | Self::OwnerUnbound)
+    }
+}
+
+/// The task of a [`TaskDelivery`] as it stood at the event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredTask {
+    /// The Hub's record ID. Only this field holds it: text for the thread names the task by `task_key`.
+    pub task_id: i64,
+    pub task_key: String,
+    pub project_slug: String,
+    pub title: String,
+    pub mode: String,
+    pub status: String,
+    pub stage: String,
+    pub gate: Option<String>,
+    /// From 1, among the owner's tasks that wait for its task slot.
+    pub queue_position: Option<u32>,
+    pub chain_index: Option<u32>,
+    pub chain_total: Option<u32>,
+    pub chain_complete: bool,
+    pub needs_attention: bool,
+    pub attention_reason: Option<String>,
+    pub task_instance_environment_id: Option<String>,
+    pub task_instance_project_id: Option<String>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub pull_request: Option<DeliveredPullRequest>,
+    pub next_task_key: Option<String>,
+    pub summary: Option<String>,
+    /// RFC 3339 in UTC with nine fraction digits.
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub head: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +888,60 @@ mod tests {
         let wire = serde_json::json!({"type": "current", "run_id": "r1", "standing": "running",
             "requests": [{"request_id": "q1", "kind": "approval", "run_id": null}]});
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+    }
+
+    /// The ids `conn-engine` `project_id` gives these roots, the ids `project add` gave their rows.
+    #[test]
+    fn the_workspace_project_id_is_conn_servers_id_for_the_root() {
+        assert_eq!(
+            workspace_project_id(crate::INSTANCE_WORKSPACE),
+            "project:697001a97dde0d09"
+        );
+        assert_eq!(
+            workspace_project_id(MAC_WORKSPACE_ROOT),
+            "project:50f7c518676ca542"
+        );
+    }
+
+    /// The request in `conn/apps/server/docs/orbit-sidecar.md`, with an event kind the Hub sends.
+    #[test]
+    fn a_task_delivery_is_the_body_conn_server_documents() {
+        let wire = serde_json::json!({
+            "environmentId": "env-1", "threadId": "t1", "eventKey": "gate:9", "sequence": 812,
+            "eventKind": "review_finished", "wake": true,
+            "task": {"taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+                "mode": "manual", "status": "reviewing", "stage": "reviewing", "gate": "review_finished",
+                "queuePosition": null, "chainIndex": 1, "chainTotal": 2, "chainComplete": false,
+                "needsAttention": false, "attentionReason": null, "taskInstanceEnvironmentId": "env-2",
+                "taskInstanceProjectId": "project:697001a97dde0d09", "branch": "menu", "commit": "abc123",
+                "pullRequest": {"number": 7, "url": "https://github.com/acme/app/pull/7", "head": "abc123"},
+                "nextTaskKey": "ACME-4", "summary": "The review approved the change.",
+                "updatedAt": "2026-01-01T00:00:00Z"}
+        });
+        let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+    }
+
+    #[test]
+    fn only_state_and_owner_events_are_silent_and_every_kind_has_its_wire_word() {
+        use TaskEventKind as Kind;
+        for (kind, wakes) in [
+            (Kind::StateChanged, false),
+            (Kind::OwnerUnbound, false),
+            (Kind::InstanceReady, true),
+            (Kind::ImplementFinished, true),
+            (Kind::ReviewFinished, true),
+            (Kind::PostPublishAttention, true),
+            (Kind::TurnStalled, true),
+            (Kind::PrPublished, true),
+            (Kind::StartFailed, true),
+            (Kind::CheckFailed, true),
+            (Kind::PublishFailed, true),
+            (Kind::Merged, true),
+            (Kind::Cancelled, true),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+            assert_eq!(kind.wakes(), wakes, "{kind:?}");
+        }
     }
 }

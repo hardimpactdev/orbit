@@ -573,6 +573,39 @@ impl Call for AnnotationDeliver {
     type Reply = AnnotationDeliverReply;
 }
 
+/// One task event for the Conn Server its owner thread is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDeliver {
+    /// The Instance whose Conn Server serves the environment. None for the node's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub event: crate::conn::TaskDelivery,
+}
+
+/// What became of a [`TaskDeliver`]. The message is the Agent's own text, never the Conn Server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskDeliverReply {
+    /// Conn Server took the event. `posted`: it woke the thread now. `synced` false: a newer event superseded it.
+    Delivered { posted: bool, synced: bool },
+    /// The same event fails again however often it is sent.
+    Permanent { code: String, message: String },
+    /// Conn Server could not be reached or failed: send the same event again.
+    Retryable { code: String, message: String },
+}
+
+impl Call for TaskDeliver {
+    const KIND: &'static str = kind::TASK_DELIVER;
+    type Reply = TaskDeliverReply;
+}
+
+/// [`TaskDeliverReply::Permanent`], as the Hub itself answers: it knows no Conn environment of the owner's.
+pub const ENVIRONMENT_MISSING: &str = "conn.environment_missing";
+/// [`TaskDeliverReply::Permanent`]: the owner thread is missing or deleted.
+pub const THREAD_MISSING: &str = "conn.thread_missing";
+/// [`TaskDeliverReply::Permanent`]: the owner thread is archived and takes no wake.
+pub const THREAD_ARCHIVED: &str = "conn.thread_archived";
+
 /// Positive acknowledgement before a review prompt crosses the Agent boundary.
 #[derive(Serialize, Deserialize)]
 pub struct TaskReviewReady {}
@@ -866,6 +899,19 @@ impl Call for crate::dashboard::Query {
     type Reply = crate::dashboard::Reply;
 }
 
+/// Changes the copy of the task facts on the node that runs Metrics, or asks how far it has come. A page that the node has is
+/// taken again without effect.
+impl Call for crate::task_insights::FactsCall {
+    const KIND: &'static str = kind::METRICS_TASK_FACTS;
+    type Reply = crate::task_insights::Cursor;
+}
+
+/// Computes the Tasks report from that copy. It changes nothing.
+impl Call for crate::task_insights::Query {
+    const KIND: &'static str = kind::METRICS_TASK_REPORT;
+    type Reply = crate::task_insights::Reply;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -873,6 +919,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 pub mod kind {
     pub const MODEL_CATALOG_DELIVER: &str = "model_catalog.deliver";
     pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
+    pub const TASK_DELIVER: &str = "task.deliver";
     pub const TASK_REVIEW_READY: &str = "task.review.ready";
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
@@ -883,6 +930,8 @@ pub mod kind {
     pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
+    pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
+    pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
@@ -899,6 +948,7 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         MODEL_CATALOG_DELIVER,
         ANNOTATION_DELIVER,
+        TASK_DELIVER,
         TASK_REVIEW_READY,
         TASK_TURN,
         TASK_METRICS,
@@ -909,6 +959,8 @@ pub mod kind {
         DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
         METRICS_DASHBOARD,
+        METRICS_TASK_FACTS,
+        METRICS_TASK_REPORT,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
@@ -939,6 +991,13 @@ pub trait Handler: Send + Sync + 'static {
         _: AnnotationDeliver,
     ) -> impl Future<Output = Result<AnnotationDeliverReply, String>> + Send {
         std::future::ready(Err("rpc.unsupported: no annotation.deliver handler".into()))
+    }
+
+    fn task_deliver(
+        &self,
+        _: TaskDeliver,
+    ) -> impl Future<Output = Result<TaskDeliverReply, String>> + Send {
+        std::future::ready(Err("rpc.unsupported: no task.deliver handler".into()))
     }
 
     fn task_turn(&self, _: TaskTurn) -> impl Future<Output = Result<TaskTurnReply, String>> + Send {
@@ -999,6 +1058,20 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::dashboard::Query,
     ) -> impl Future<Output = Result<crate::dashboard::Reply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no metrics.dashboard handler".into()))
+    }
+
+    fn metrics_task_facts(
+        &self,
+        _: crate::task_insights::FactsCall,
+    ) -> Result<crate::task_insights::Cursor, String> {
+        Err("rpc.unknown: no metrics.task_facts handler".into())
+    }
+
+    fn metrics_task_report(
+        &self,
+        _: crate::task_insights::Query,
+    ) -> Result<crate::task_insights::Reply, String> {
+        Err("rpc.unknown: no metrics.task_report handler".into())
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -1172,6 +1245,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             let call = decode!(AnnotationDeliver);
             encode(&Answer::from(handler.annotation_deliver(call).await))
         }
+        kind::TASK_DELIVER => {
+            let call = decode!(TaskDeliver);
+            encode(&Answer::from(handler.task_deliver(call).await))
+        }
         kind::TASK_REVIEW_READY => encode(&Answer::Ok(true)),
         kind::TASK_TURN => {
             let call = decode!(TaskTurn);
@@ -1201,6 +1278,8 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
             let call = decode!(crate::dashboard::Query);
             encode(&Answer::from(handler.metrics_dashboard(call).await))
         }
+        kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
+        kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
 
         OrderOutcome::KIND => {
             let call = decode!(OrderOutcome);

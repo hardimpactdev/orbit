@@ -90,6 +90,9 @@ words!(pub AttentionReason {
     UnsavedWork = "unsaved_work",
     BlockerEnded = "blocker_ended",
     MergeRefused = "merge_refused",
+    OwnerThreadMissing = "owner_thread_missing",
+    OwnerThreadArchived = "owner_thread_archived",
+    OwnerEnvironmentMissing = "owner_environment_missing",
     Unknown = "unknown",
 });
 
@@ -172,8 +175,26 @@ pub enum AttentionReason {
     /// GitHub permanently refused to merge or enqueue the pull request (such as a missing GitHub App permission or
     /// repository rule violation).
     MergeRefused,
+    /// The Conn thread that owns the task no longer exists, so nobody hears of its events. Another owner ends it.
+    OwnerThreadMissing,
+    /// The Conn thread that owns the task is archived and takes no wake. Its next wake or another owner ends it.
+    OwnerThreadArchived,
+    /// The Hub knows no Conn environment of the owner's any more, as its Instance or node was removed. Another owner ends
+    /// it, or the environment once it is back.
+    OwnerEnvironmentMissing,
     /// A stored reason this version does not know. Never set, only read.
     Unknown,
+}
+
+impl AttentionReason {
+    /// Whether the flag only says that the task's owner cannot be told of its events (`crate::deliveries`). No step of the
+    /// workflow waits for that, so it holds up no turn, check, retry, publication or merge.
+    pub(crate) const fn owner_unreachable(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerThreadMissing | Self::OwnerThreadArchived | Self::OwnerEnvironmentMissing
+        )
+    }
 }
 
 /// Why Orbit gave up on a task's pull request without an attention flag (`crate::problem`).

@@ -263,7 +263,9 @@ mod voice {
     use super::*;
 
     /// A Conn Server's voice call signaling: one call per thread, owned by its connection. `t-ro`
-    /// refuses a session's scope, and `t-drop` loses the connection once the call is answered.
+    /// refuses a session's scope, and `t-drop` loses the connection once the call is answered. In
+    /// `t-asks` a spoken request has its run, whose turn waits for its start past the hang-up until
+    /// `ran`: a message is refused as busy till then. Its thread stream shows the run's answer.
     #[derive(Default)]
     pub(super) struct VoiceServer {
         /// Thread to its owner: the connection, the call id, and the request to end.
@@ -277,6 +279,10 @@ mod voice {
         pub(super) open: tokio::sync::Notify,
         /// Upgrades held so far.
         pub(super) held: std::sync::atomic::AtomicUsize,
+        /// The spoken request of `t-asks` is through.
+        pub(super) ran: std::sync::atomic::AtomicBool,
+        /// Every dispatched command.
+        pub(super) commands: std::sync::Mutex<Vec<Value>>,
     }
 
     impl VoiceServer {
@@ -326,6 +332,38 @@ mod voice {
                 }))
             };
             let done = || RpcExit::success(b"null".to_vec());
+            if req.tag == "orchestration.dispatchCommand" {
+                let mut commands = self.commands.lock().expect("commands");
+                commands.push(payload.clone());
+                let ran = self.ran.load(std::sync::atomic::Ordering::SeqCst);
+                let answer = if ran {
+                    RpcExit::success(br#"{"sequence":7}"#.to_vec())
+                } else {
+                    fail(json!({
+                        "_tag": "OrchestrationV2DispatchCommandError", "message": "busy",
+                        "cause": {"_tag": "OrchestrationThreadInVoiceCallError",
+                            "threadId": payload["threadId"], "retryable": true},
+                    }))
+                };
+                return (vec![exit(&req.id, answer)], false);
+            }
+            if req.tag == "orchestration.subscribeThread" {
+                let answer = LiveFrame::Replace {
+                    thread_id: "t-asks".to_owned(),
+                    item_id: "answer".to_owned(),
+                    run_id: Some("voice-run".to_owned()),
+                    kind: TurnItemKind::AssistantMessage,
+                    ordinal: Some(1),
+                    epoch: 1,
+                    text: "It is p.".to_owned(),
+                    item_shell_json: None,
+                };
+                let live = ServerFrame::Live {
+                    request_id: req.id,
+                    frame: answer,
+                };
+                return (vec![live], false);
+            }
             if !req.tag.ends_with("VoiceCall") {
                 return (vec![exit(&req.id, RpcExit::success(b"{}".to_vec()))], false);
             }
@@ -724,5 +762,70 @@ async fn voice_owner_round_trip_sends_nothing_from_a_pending_upgrade() {
             }
         }
     }
+    conn.close();
+}
+
+/// A spoken request gets a run on the server's side alone. The client sees that run's answer on the
+/// connection of its call and sends nothing for it. A message is refused as busy, also after the
+/// hang-up, and is not sent again by itself. Sent once more after the run, it goes through.
+#[tokio::test]
+async fn realtime_handoff_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use conn_contract::OrchestrationVoiceCallEvent as Event;
+    use voice::{VoiceServer, serve_voice, voice_client};
+
+    let voice = std::sync::Arc::new(VoiceServer::default());
+    let url = serve_voice(Some(voice.clone())).await;
+    let (conn, mut events) = voice_client(&url).await;
+    let mut call = conn.start_voice_call("t-asks", "v=0\r\n".to_owned());
+    let answer = call.next().await;
+    assert!(matches!(answer, Some(Ok(Event::Answer(_)))), "{answer:?}");
+
+    conn.subscribe_thread("t-asks");
+    let shown = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ClientEvent::Thread {
+                item: OrchestrationV2ThreadStreamItem::LivePreview(preview),
+                ..
+            }) = events.recv().await
+            {
+                return preview;
+            }
+        }
+    })
+    .await
+    .expect("the run shows during the call");
+    assert_eq!(shown.run_id.as_deref(), Some("voice-run"));
+    assert_eq!(shown.text.as_deref(), Some("It is p."));
+
+    let send =
+        json!({"type": "queued-run.start", "commandId": "b", "threadId": "t-asks", "runId": "B"});
+    let dispatch = async || {
+        conn.call_json("orchestration.dispatchCommand", send.clone())
+            .await
+    };
+    let busy = |refused: Result<Value, conn_client::ClientError>| {
+        let Err(conn_client::ClientError::Rpc(cause)) = refused else {
+            panic!("busy, got {refused:?}")
+        };
+        let cause = &cause.get(0).expect("a cause")["error"]["cause"];
+        assert_eq!(cause["_tag"], "OrchestrationThreadInVoiceCallError");
+        assert_eq!(cause["retryable"], true);
+    };
+    busy(dispatch().await);
+    call.stop().await.expect("the owner hangs up");
+    let end = call.next().await;
+    assert!(matches!(end, Some(Ok(Event::Ended(_)))), "{end:?}");
+    busy(dispatch().await);
+    assert_eq!(voice.commands.lock().expect("commands").len(), 2);
+
+    voice.ran.store(true, SeqCst);
+    let sent = dispatch().await.expect("the message goes through");
+    assert_eq!(sent["sequence"], 7);
+    let commands = voice.commands.lock().expect("commands").clone();
+    assert_eq!(commands, vec![send.clone(); 3], "only what the person sent");
+    assert_eq!(voice.starts().len(), 1);
+    assert_eq!(voice.stops(), 1);
     conn.close();
 }

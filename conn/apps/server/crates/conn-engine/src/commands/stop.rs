@@ -81,7 +81,10 @@ pub(super) fn run_interrupt(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: RunInterrupt = decode(command)?;
     live_thread(tx, &c.thread_id)?;
     let run = tx.entity(&c.thread_id, "runs", &c.run_id)?;
-    if run.as_ref().is_some_and(|run| run["status"] == "queued") {
+    if let Some(run) = run.as_ref().filter(|run| run["status"] == "queued") {
+        if super::queue::voice_turn(tx, &c.thread_id, run)?.is_some() {
+            return reject("This spoken request is already running. Stop it once it shows.");
+        }
         finish_run(tx, &c.thread_id, &c.run_id, "cancelled", None)?;
         return Ok(vec![]);
     }

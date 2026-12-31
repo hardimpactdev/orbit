@@ -1365,7 +1365,7 @@ pub(super) async fn flag_merge_refused(
     refusal: &Refusal,
 ) -> HostResult<()> {
     let existing = crate::tasks::find(task).await?;
-    if let Some(attention) = existing.attention.as_ref() {
+    if let Some(attention) = existing.hold() {
         if attention.reason != crate::model::AttentionReason::MergeRefused {
             return Ok(());
         }

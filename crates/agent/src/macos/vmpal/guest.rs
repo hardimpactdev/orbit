@@ -73,7 +73,7 @@ pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
 /// The task checkout as Conn Server sees it. macOS keeps `/` read-only, so `/etc/synthetic.conf` maps `/srv` to
 /// `Users/Shared/srv`, and Conn Server resolves a folder to that real path. The Conn relay launches task threads on
 /// this folder (`existing_folder`, no project row); [`GUEST_WORKSPACE`] is the path the guest's commands use.
-pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace";
+pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = orbit_proto::conn::MAC_WORKSPACE_ROOT;
 /// The guest account's LaunchAgent that runs Conn Server.
 pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "dev.hardimpact.conn.server";
 

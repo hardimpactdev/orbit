@@ -491,6 +491,79 @@ async fn holds_and_judgment_calls_are_never_retried(_app: Application) {
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
 
+/// The flags that only say that the task's owner cannot be told of its events.
+const OWNER_UNREACHABLE: [AttentionReason; 3] = [
+    AttentionReason::OwnerThreadMissing,
+    AttentionReason::OwnerThreadArchived,
+    AttentionReason::OwnerEnvironmentMissing,
+];
+
+async fn owner_unreachable(task: i64, reason: AttentionReason) {
+    tasks_store::flag(task, reason, Some("nobody hears"), Utc::now())
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_that_cannot_be_told_holds_up_no_check_or_dispatch_retry(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        let mut workflow = queue(&group, Role::Implementer, None, "Fix it.")
+            .await
+            .unwrap();
+        workflow.step = Step::Checking {
+            handoff: 1,
+            commit: commit(HEAD),
+            operation: None,
+            corrected: false,
+        };
+        workflow.feedback_base = Some(commit(BASE));
+        workflow.feedback_source = Some("correction:1".into());
+        store::save(group.id, &workflow).await.unwrap();
+        retries::record(group.id, RetryKind::CheckStart, "x", None)
+            .await
+            .unwrap();
+        owner_unreachable(group.id, reason).await;
+        retries::tick_at(&host, later()).await.unwrap();
+        assert_eq!(fake.check_operations().len(), n + 1, "{reason}");
+        assert_eq!(rows(group.id).await, 0, "{reason}");
+    }
+
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        let workflow = queue(&group, Role::Implementer, None, "Fix it.")
+            .await
+            .unwrap();
+        store::save(group.id, &workflow).await.unwrap();
+        retries::record(group.id, RetryKind::TurnDispatch, "x", None)
+            .await
+            .unwrap();
+        owner_unreachable(group.id, reason).await;
+        retries::tick_at(&host, later()).await.unwrap();
+        assert_eq!(prompts(&fake).len(), n + 1, "{reason}");
+        assert_eq!(rows(group.id).await, 0, "{reason}");
+    }
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_that_cannot_be_told_holds_up_no_retry_of_a_failed_turn(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start_claimed(&host, task).await.unwrap();
+    let mut now = Utc::now();
+    for (n, reason) in OWNER_UNREACHABLE.into_iter().enumerate() {
+        assert!(!run_fails(&fake, task, TurnFailureReason::ServerError, now).await);
+        owner_unreachable(task, reason).await;
+        let (_, run, due) = streak(task).await.unwrap();
+        assert!(run.is_some());
+        retries::tick_at(&host, due).await.unwrap();
+        assert_eq!(prompts(&fake).len(), n + 2, "{reason}");
+        now = due + TimeDelta::minutes(2);
+    }
+}
+
 #[laravel::test(app = app)]
 async fn a_busy_task_keeps_its_row_for_the_next_tick(_app: Application) {
     let group = task_with_instance().await;

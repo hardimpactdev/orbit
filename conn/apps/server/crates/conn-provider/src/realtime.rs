@@ -68,6 +68,24 @@ impl std::fmt::Debug for CallMessage {
     }
 }
 
+/// Starts the id of the message whose run takes a voice turn.
+const TURN_MESSAGE: &str = "message:voice-turn:";
+
+/// The id of the message whose run takes `native_turn`, a turn the provider started on its own for
+/// something said in a call ([`crate::ContinuationRequest::voice_turn`]). One turn has one id, so
+/// a repeated request makes no second run.
+pub fn turn_message_id(native_turn: &str) -> String {
+    format!("{TURN_MESSAGE}{native_turn}")
+}
+
+/// The native turn a message made by [`turn_message_id`] stands for. Such a message is the
+/// provider's own: check [`crate::TurnMessage::voice_turn`]'s other half before trusting an id.
+pub fn message_turn(message_id: &str) -> Option<&str> {
+    message_id
+        .strip_prefix(TURN_MESSAGE)
+        .filter(|turn| !turn.is_empty())
+}
+
 /// [`crate::Session::start_call`]'s input.
 #[derive(Clone, Debug)]
 pub struct StartCallInput {

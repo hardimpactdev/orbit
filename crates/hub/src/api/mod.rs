@@ -582,4 +582,6 @@ mod origin_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod metrics_node_tests;
+#[cfg(test)]
 mod resource_tests;

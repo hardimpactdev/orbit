@@ -48,6 +48,13 @@ impl Handler for Calls {
         self.3.annotation_deliver(call, self.host_prompt()).await
     }
 
+    async fn task_deliver(
+        &self,
+        call: orbit_proto::rpc::TaskDeliver,
+    ) -> Result<orbit_proto::rpc::TaskDeliverReply, String> {
+        Ok(self.3.task_deliver(call, self.host_prompt()).await)
+    }
+
     async fn model_catalog_deliver(
         &self,
         call: orbit_proto::rpc::ModelCatalogDeliver,
@@ -104,6 +111,20 @@ impl Handler for Calls {
         let port = orbit_proto::metrics::PROMETHEUS_PORT;
         let url = format!("http://127.0.0.1:{port}");
         Ok(orbit_agent::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
+    }
+
+    fn metrics_task_facts(
+        &self,
+        call: orbit_proto::task_insights::FactsCall,
+    ) -> Result<orbit_proto::task_insights::Cursor, String> {
+        self.0.task_insights.sync(call)
+    }
+
+    fn metrics_task_report(
+        &self,
+        query: orbit_proto::task_insights::Query,
+    ) -> Result<orbit_proto::task_insights::Reply, String> {
+        self.0.task_insights.answer(&query)
     }
 
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {

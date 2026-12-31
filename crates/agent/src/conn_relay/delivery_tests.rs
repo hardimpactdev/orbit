@@ -485,3 +485,168 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
         .unwrap_err();
     assert_eq!(error.code(), MESSAGE_UNAVAILABLE);
 }
+
+fn task_event() -> orbit_proto::rpc::TaskDeliver {
+    let event = json!({
+        "environmentId": "env-1", "threadId": "t1", "eventKey": "task:41:seq:9:review_finished", "sequence": 9,
+        "eventKind": "review_finished", "wake": true,
+        "task": {"taskId": 41, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+            "mode": "manual", "status": "reviewing", "stage": "reviewing", "gate": "review_finished",
+            "queuePosition": null, "chainIndex": null, "chainTotal": null, "chainComplete": false,
+            "needsAttention": false, "attentionReason": null, "taskInstanceEnvironmentId": null,
+            "taskInstanceProjectId": null, "branch": null, "commit": null, "pullRequest": null,
+            "nextTaskKey": null, "summary": "ACME-3 was reviewed.", "updatedAt": "2026-01-01T00:00:00.000000001Z"}
+    });
+    orbit_proto::rpc::TaskDeliver {
+        instance_id: Some(7),
+        event: serde_json::from_value(event).unwrap(),
+    }
+}
+
+/// A Conn Server that answers each task event with `status` and `body`, and how many it got.
+async fn task_server(status: StatusCode, body: String) -> ConnServer {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let respond = move |headers: HeaderMap, Json(request): Json<Value>| async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
+        assert_eq!(
+            request,
+            serde_json::to_value(task_event().event).unwrap(),
+            "the event goes out as it is"
+        );
+        (status, [("content-type", "application/json")], body)
+    };
+    let router = Router::new()
+        .route(
+            "/.well-known/conn/environment",
+            get(|| async { Json(json!({"environmentId":"env-1"})) }),
+        )
+        .route("/api/orbit/tasks/deliver", post(respond));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    ConnServer { origin, posts }
+}
+
+#[tokio::test]
+async fn task_deliver_tells_a_refusal_for_good_from_one_to_try_again() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    for (status, body, expected) in [
+        (
+            200,
+            r#"{"posted":true,"synced":true}"#,
+            "delivered true true",
+        ),
+        (
+            200,
+            r#"{"posted":false,"synced":false}"#,
+            "delivered false false",
+        ),
+        (200, r#"{"posted":true}"#, "retryable conn.unavailable"),
+        (
+            400,
+            r#"{"reason":"invalid_event"}"#,
+            "permanent conn.invalid_event",
+        ),
+        (422, "missing field `task`", "permanent conn.invalid_event"),
+        (
+            404,
+            r#"{"reason":"thread_not_found"}"#,
+            "permanent conn.thread_missing",
+        ),
+        // A Conn Server without the route.
+        (
+            404,
+            r#"{"error":"not found"}"#,
+            "retryable conn.unavailable",
+        ),
+        (
+            409,
+            r#"{"reason":"thread_archived"}"#,
+            "permanent conn.thread_archived",
+        ),
+        (
+            409,
+            r#"{"reason":"environment_mismatch"}"#,
+            "permanent conn.environment_mismatch",
+        ),
+        (
+            401,
+            r#"{"reason":"unauthorized"}"#,
+            "retryable conn.unavailable",
+        ),
+        (
+            500,
+            r#"{"reason":"task_delivery_failed"}"#,
+            "retryable conn.unavailable",
+        ),
+        (502, "fake-prompt-secret", "retryable conn.unavailable"),
+    ] {
+        let server = task_server(StatusCode::from_u16(status).unwrap(), body.into()).await;
+        let posts = server.posts.clone();
+        let relay = Relay::new(server, "/srv/workspace").unwrap();
+        let reply = relay.task_deliver(task_event(), no_host).await;
+        assert!(!format!("{reply:?}").contains(TOKEN));
+        let told = match reply {
+            Reply::Delivered { posted, synced } => format!("delivered {posted} {synced}"),
+            Reply::Permanent { code, .. } => format!("permanent {code}"),
+            Reply::Retryable { code, .. } => format!("retryable {code}"),
+        };
+        assert_eq!(told, expected, "{status} {body}");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn task_deliver_reaches_the_nodes_own_conn_server_and_no_other_environment() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    let ok = || task_server(StatusCode::OK, r#"{"posted":true,"synced":true}"#.into());
+    let host = ok().await;
+    let mut call = task_event();
+    call.instance_id = None;
+    let reply = relay
+        .task_deliver(call, move |environment| {
+            assert_eq!(environment, "env-1");
+            host.prompt()
+        })
+        .await;
+    let delivered = Reply::Delivered {
+        posted: true,
+        synced: true,
+    };
+    assert_eq!(reply, delivered);
+
+    let server = ok().await;
+    let posts = server.posts.clone();
+    let mut call = task_event();
+    call.event.environment_id = "env-2".into();
+    let relay = Relay::new(server, "/srv/workspace").unwrap();
+    let reply = relay.task_deliver(call, no_host).await;
+    assert!(
+        matches!(&reply, Reply::Permanent { code, .. } if code == "conn.environment_mismatch"),
+        "{reply:?}"
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_deliver_to_an_asleep_or_silent_instance_can_be_sent_again() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    for instance in [7, 8] {
+        let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+        let mut call = task_event();
+        call.instance_id = Some(instance);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            relay.task_deliver(call, no_host),
+        )
+        .await
+        .expect("reply within Hub's deadline");
+        assert!(
+            matches!(&reply, Reply::Retryable { code, .. } if code == "conn.unavailable"),
+            "{reply:?}"
+        );
+    }
+}

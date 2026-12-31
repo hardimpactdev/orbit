@@ -3999,6 +3999,7 @@ impl<E: Env> Mapper<E> {
                 detail: self.wakes.detail.clone(),
                 notification: wakes::notification(&reports),
                 delivery: None,
+                voice_turn: None,
             },
         )));
     }

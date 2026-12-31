@@ -4,6 +4,7 @@ use orbit_hub_test_support::github::{TEST_KEY, store_app_with_secret};
 use sha2::Sha256;
 
 use super::*;
+use crate::api::metrics_node_tests::{self, MetricsNode};
 
 pub(super) const SECRET: &str = "whsec-factory-0123456789abcdef";
 const REPO: &str = "Acme/Probe-Project";
@@ -106,6 +107,7 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
         let project = create_project(&s).await;
         record_serving().await;
         enable_tasks(&s).await;
+        let _metrics = MetricsNode::start(&app, &s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -124,13 +126,13 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
             deliver(&s, "pull_request", &event, false).await.0,
             StatusCode::UNAUTHORIZED
         );
-        let (_, before) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (_, before) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(before["data"]["projects"], json!([]));
         assert_eq!(before["data"]["current"]["merged"], 0);
 
         accepted(&s, "pull_request", &event, "ignored").await;
         accepted(&s, "pull_request", &event, "ignored").await;
-        let (status, after) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (status, after) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(status, StatusCode::OK, "{after}");
         // The merged task is still open, so it counts at its merge.
         assert_eq!(after["data"]["current"]["merged"], 1);
@@ -1305,7 +1307,7 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
         );
         // One schedule for the pull request reconciliation, observation, maintenance and idle gates alike.
         let tasks = crate::extensions::registry().find("tasks").unwrap();
-        assert_eq!(tasks.scheduled_work().len(), 7);
+        assert_eq!(tasks.scheduled_work().len(), 8);
         task_reactions_run_once(&app, &s, &github, task).await;
         // The Project admits no pull request to the merge queue.
         assert_eq!(

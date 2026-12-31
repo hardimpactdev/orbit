@@ -204,6 +204,12 @@ impl Tx<'_> {
         self.voice_calls.holds(thread_id)
     }
 
+    /// Whether the provider may still start a turn for the thread's voice call: it runs, or is not
+    /// closed yet, however long that takes.
+    pub(crate) fn voice_call_may_start_turns(&self, thread_id: &str) -> bool {
+        self.voice_calls.may_start_turns(thread_id)
+    }
+
     /// Whether no turn starts on the thread yet: it is in a voice call, or the provider still
     /// completes what was said in one.
     pub(crate) fn voice_call_withholds(&self, thread_id: &str) -> bool {

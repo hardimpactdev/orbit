@@ -1059,6 +1059,13 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Sends one task event to the Conn Server that serves its environment, on a node or in a running Instance. Never
+    /// starts an Instance. A node that is unknown, offline or too old answers
+    /// [`orbit_proto::rpc::TaskDeliverReply::Retryable`].
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>>;
     /// Runs a candidate check on the node owning an active restricted Instance. With `order_operation`, the order is the
     /// first `instance.check` that Operation sent, so a node still running it, or that already ran it, answers it from its
     /// journal instead of checking twice; without it, the current Operation's next order.
@@ -1308,6 +1315,20 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::dashboard::Query,
     ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
+    /// Changes the copy of the task facts on the node with the identity `node_id`, or asks how far it is. Refuses with
+    /// [`crate::task_insights::Unavailable::Node`] when the node does not take it.
+    fn metrics_task_facts<'a>(
+        &'a self,
+        node_id: &'a str,
+        call: &'a crate::task_insights::FactsCall,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Cursor>>;
+    /// Asks that node for the Tasks report, which it computes from its copy. It changes nothing there. Refuses as
+    /// [`Self::metrics_task_facts`] does.
+    fn metrics_task_report<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::task_insights::Query,
+    ) -> BoxFuture<'a, HostResult<crate::task_insights::Reply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.

@@ -275,15 +275,17 @@ async fn parkable(host: &dyn Host, task: i64, cause: Cause) -> HostResult<Option
     if row.parent_id.is_some() || row.ended_at.is_some() || row.merged_at.is_some() {
         return Ok(None);
     }
+    // Nobody comes to a gate whose owner cannot be reached, so it does not wait out its idle time.
+    let unattended = row.owner_unreachable();
     let reason = match cause {
-        Cause::Asked => ParkReason::Asked,
-        Cause::Waiting => ParkReason::Idle(Utc::now()),
+        Cause::Waiting if !unattended => ParkReason::Idle(Utc::now()),
+        Cause::Asked | Cause::Waiting => ParkReason::Asked,
     };
     let waiting = if row.mode.is_manual() && workflow::gate::parks(host, task, reason).await? {
         true
     } else if only_waiting(&row)? {
         workflow::waits_on_pull_request(task).await?
-    } else if let Some(attention) = &row.attention {
+    } else if let Some(attention) = row.hold() {
         tasks::status_of(&row)?.active()
             && workflow::parkable_attention(host, task, attention.reason).await?
     } else {
@@ -318,10 +320,10 @@ async fn parkable(host: &dyn Host, task: i64, cause: Cause) -> HostResult<Option
     Ok(ready.then_some(instance))
 }
 
-/// Whether `task` is a top-level task that waits for review and is not flagged.
+/// Whether `task` is a top-level task that waits for review and is not flagged, except about its owner.
 fn only_waiting(task: &Row) -> HostResult<bool> {
     Ok(task.parent_id.is_none()
         && task.ended_at.is_none()
-        && task.attention.is_none()
+        && task.hold().is_none()
         && tasks::status_of(task)? == TaskStatus::WaitingForReview)
 }

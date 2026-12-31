@@ -6,8 +6,9 @@
 //! - Inset panel card:
 //!   - A bar without a line (`chrome::bar_row`) that stays while the list scrolls under it: the
 //!     `"Search"` field, and a group with Filter and New thread.
-//!   - Pinned and active thread groups with one level of working or waiting agents. Marks stand
-//!     under the search's icon, titles under its text, pins under New thread.
+//!   - Pinned and active thread groups with one level of working or waiting agents, and between
+//!     them, under a `Tasks` heading, the threads that own Orbit tasks. Marks stand under the
+//!     search's icon, titles under its text, pins under New thread.
 //!   - `Settled` collapsible section pushed to the bottom (`mt-auto`) with `36px` slim rows; a
 //!     collapsed shelf still shows the open settled thread (`routeThreadOnly`).
 //! - Right-click on any row opens the Thread Actions menu (`thread_menu.rs`); double-click
@@ -23,9 +24,9 @@ use conn_state::sidebar_drag::{
 };
 use conn_state::thread_search::find_search_token_ranges;
 use conn_state::{
-    LayoutState, MoreState, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput, ShelfView, ShellState,
-    ThreadSelection, ThreadShell, TreeRow, jump_hint_label, jump_hint_number, more_label,
-    search_highlight_index, shelf_view, sort_active, sort_pinned,
+    LayoutState, MoreState, OrbitTaskPill, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput,
+    ShelfView, ShellState, ThreadSelection, ThreadShell, TreeRow, has_orbit_tasks, jump_hint_label,
+    jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active, sort_pinned,
 };
 use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::Focusable as _;
@@ -103,6 +104,8 @@ const BADGE_RADIUS_PX: f32 = 6.5;
 /// The side of a status badge's glyph.
 const BADGE_GLYPH_PX: f32 = 10.0;
 const BADGE_CORNER_INSET_PX: f32 = 1.0;
+/// The most of a row its Orbit task pill takes; a longer label is cut so the title stays readable.
+const TASK_PILL_MAX_SHARE: f32 = 0.5;
 /// From an agent's mark to its title.
 const AGENT_MARK_GAP_PX: f32 = 8.0;
 /// `text-sm` (`14px` / `20px`) for thread row titles.
@@ -154,8 +157,11 @@ pub(crate) struct DragMarks<'a> {
     pub(crate) from: Section,
     pub(crate) target: Option<Section>,
     pub(crate) pinned: &'a [String],
+    pub(crate) tasks: &'a [String],
     pub(crate) active: &'a [String],
     pub(crate) settled: &'a [String],
+    /// The held thread owns Orbit tasks: out of Pinned and Settled it lands in Tasks, not Active.
+    pub(crate) owns_tasks: bool,
 }
 
 /// The rows a sweep covers, and what they will get (`SidebarActionSweep`).
@@ -488,26 +494,31 @@ pub(crate) fn render_thread_sidebar(
         };
         (
             threads(drag.pinned),
+            threads(drag.tasks),
             threads(drag.active),
             threads(drag.settled),
         )
     });
     let SidebarLists {
         pinned,
+        tasks,
         active,
         settled: settled_threads,
         messages,
         ..
     } = lists;
-    let (pinned, active) = match &held_lists {
-        Some((held_pinned, held_active, _)) => (held_pinned.clone(), held_active.clone()),
-        None => (pinned, active),
+    let (pinned, tasks, active) = match &held_lists {
+        Some((held_pinned, held_tasks, held_active, _)) => {
+            (held_pinned.clone(), held_tasks.clone(), held_active.clone())
+        }
+        None => (pinned, tasks, active),
     };
     // Search lists its results flat, in one list the arrow keys walk (`SidebarSearchResultRow`);
     // the highlighted one is what `Enter` opens.
     let result_ids: Vec<String> = if has_query {
         pinned
             .iter()
+            .chain(&tasks)
             .chain(&active)
             .chain(&settled_threads)
             .chain(&messages)
@@ -520,7 +531,7 @@ pub(crate) fn render_thread_sidebar(
         .and_then(|at| result_ids.get(at).map(String::as_str));
 
     let mut thread_rows: Vec<gpui_kit::AnyElement> =
-        Vec::with_capacity(pinned.len() + active.len() + drafts.rows.len() + 2);
+        Vec::with_capacity(pinned.len() + tasks.len() + active.len() + drafts.rows.len() + 4);
     // The row of `thread`, whatever list it is in.
     let scale_factor = window.scale_factor();
     let row_of = row_builder(|thread: &ThreadShell, row_key: usize, focus: RowFocus| {
@@ -607,6 +618,7 @@ pub(crate) fn render_thread_sidebar(
         let message_ids: HashSet<&str> = messages.iter().map(|t| t.id.as_str()).collect();
         for (idx, thread) in pinned
             .iter()
+            .chain(&tasks)
             .chain(&active)
             .chain(&settled_threads)
             .chain(&messages)
@@ -643,12 +655,16 @@ pub(crate) fn render_thread_sidebar(
         }
     } else {
         thread_rows.extend(render_draft_rows(&drafts.rows, tree, tokens, cx));
-        if !drafts.rows.is_empty() && !(pinned.is_empty() && active.is_empty()) {
+        if !drafts.rows.is_empty() && !(pinned.is_empty() && tasks.is_empty() && active.is_empty())
+        {
             thread_rows.push(render_group_line("drafts-divider", tokens));
         }
         let dragging = marks.drag.as_ref();
         let held_from = dragging.map(|drag| drag.from);
         let target = dragging.and_then(|drag| drag.target);
+        // To a drag, Tasks and Active are one section: which of the two a thread is listed in is
+        // Orbit's to say. The held thread's own one is the target.
+        let held_in_tasks = dragging.is_some_and(|drag| drag.owns_tasks);
         // `SidebarDragBoundary`: while a row is held, a label opens above each section.
         if dragging.is_some() {
             thread_rows.push(render_drag_boundary(
@@ -663,21 +679,39 @@ pub(crate) fn render_thread_sidebar(
             let card = render_thread_card(&row, cx);
             thread_rows.push(thread_group(thread, card, tree, cx).into_any_element());
         }
-        if dragging.is_some() {
-            thread_rows.push(render_drag_boundary(
-                "Active",
-                target == Some(Section::Active),
-                tokens,
-            ));
-            if sidebar_drag::placeholder_hint(Section::Active, held_from, active.len(), target) {
-                thread_rows.push(render_section_placeholder(
-                    "Active",
-                    target == Some(Section::Active),
-                    tokens,
-                ));
+        if held_in_tasks || (dragging.is_some() && !tasks.is_empty()) {
+            let lands_here = held_in_tasks && target == Some(Section::Active);
+            thread_rows.push(render_drag_boundary("Tasks", lands_here, tokens));
+            if held_in_tasks
+                && sidebar_drag::placeholder_hint(Section::Active, held_from, tasks.len(), target)
+            {
+                thread_rows.push(render_section_placeholder("Tasks", lands_here, tokens));
             }
-        } else if !pinned.is_empty() && !active.is_empty() {
-            thread_rows.push(render_group_line("pinned-divider", tokens));
+        } else if !tasks.is_empty() {
+            thread_rows.push(render_tasks_heading(tree.tasks_heading(), tokens));
+        }
+        for (idx, thread) in tasks.iter().enumerate() {
+            let focus = tree.row(TreeRow::leaf(thread.id.clone()), cx);
+            let row = row_of(thread, 50_000 + idx, focus);
+            let card = render_thread_card(&row, cx);
+            thread_rows.push(thread_group(thread, card, tree, cx).into_any_element());
+        }
+        if dragging.is_some() {
+            let lands_here = !held_in_tasks && target == Some(Section::Active);
+            if !held_in_tasks || !active.is_empty() {
+                thread_rows.push(render_drag_boundary("Active", lands_here, tokens));
+            }
+            if !held_in_tasks
+                && sidebar_drag::placeholder_hint(Section::Active, held_from, active.len(), target)
+            {
+                thread_rows.push(render_section_placeholder("Active", lands_here, tokens));
+            }
+        } else if !active.is_empty() {
+            if !tasks.is_empty() {
+                thread_rows.push(render_group_line("tasks-divider", tokens));
+            } else if !pinned.is_empty() {
+                thread_rows.push(render_group_line("pinned-divider", tokens));
+            }
         }
         for (idx, thread) in active.iter().enumerate() {
             let focus = tree.row(TreeRow::leaf(thread.id.clone()), cx);
@@ -693,7 +727,7 @@ pub(crate) fn render_thread_sidebar(
     let settled_count = shelf.count;
     let shelf_rows: Vec<String> = match &held_lists {
         // The held row sits in the shelf while it would settle there (`projected`).
-        Some((_, _, held_settled)) => held_settled.iter().map(|t| t.id.clone()).collect(),
+        Some((_, _, _, held_settled)) => held_settled.iter().map(|t| t.id.clone()).collect(),
         None => shelf.rows.clone(),
     };
 
@@ -1404,9 +1438,91 @@ fn render_group_line(id: &'static str, tokens: &Tokens) -> gpui_kit::AnyElement 
         .into_any_element()
 }
 
+/// The heading of the threads that own Orbit tasks: a quiet label with the groups' line after it.
+/// It has the height of [`render_drag_boundary`], which takes its place while a row is held.
+fn render_tasks_heading(
+    bounds: &std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    tokens: &Tokens,
+) -> gpui_kit::AnyElement {
+    div()
+        .relative()
+        .child(measure(bounds))
+        .id("sidebar-tasks-heading")
+        .test_support()
+        .a11y_group("sidebar.tasks", "Tasks")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(conn_state::sidebar_drag::BOUNDARY_LABEL_HEIGHT_PX))
+        .px(px(ROW_PAD_PX))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(META_FONT_SIZE_PX))
+                .line_height(px(META_LINE_HEIGHT_PX))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(hsla(tokens.sidebar_muted_foreground))
+                .child("Tasks"),
+        )
+        .child(div().h(px(1.0)).flex_1().bg(chrome::bar_line(tokens)))
+        .into_any_element()
+}
+
+/// The pill on the row of a thread that owns Orbit tasks: what the primary one is doing, in the
+/// warning colour while any of them waits on the user.
+fn render_orbit_task_pill(row: &RowCtx<'_>, pill: OrbitTaskPill) -> gpui_kit::AnyElement {
+    let tokens = row.tokens;
+    let (text, fill) = if pill.attention {
+        (
+            hsla(tokens.warning_foreground),
+            hsla_alpha(tokens.warning, 0.14),
+        )
+    } else {
+        (
+            hsla(tokens.sidebar_muted_foreground),
+            hsla_alpha(tokens.foreground, 0.07),
+        )
+    };
+    let ax_label = if pill.attention {
+        format!("Orbit task needs you: {}", pill.label)
+    } else {
+        format!("Orbit task: {}", pill.label)
+    };
+    div()
+        .id(("thread-orbit-task", row.row_key))
+        .test_support()
+        .a11y_group(
+            SharedString::from(format!("sidebar.thread.{}.orbit-task", row.thread.id)),
+            ax_label,
+        )
+        .flex_none()
+        .max_w(gpui_kit::relative(TASK_PILL_MAX_SHARE))
+        .h(px(18.0))
+        .px(px(6.0))
+        .rounded(px(9.0))
+        .bg(fill)
+        .text_size(px(10.0))
+        .line_height(px(18.0))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(text)
+        .truncate()
+        .child(pill.label)
+        .into_any_element()
+}
+
 /// Records where a row is painted, for a menu opened below it and for scrolling it into view.
 fn measure_row(focus: &RowFocus) -> gpui_kit::AnyElement {
-    let bounds = std::rc::Rc::clone(&focus.bounds);
+    measure(&focus.bounds)
+}
+
+/// Fills its element and records where that is painted.
+fn measure(
+    bounds: &std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+) -> gpui_kit::AnyElement {
+    let bounds = std::rc::Rc::clone(bounds);
     canvas(
         move |painted, _, _| bounds.set(Some(painted)),
         |_, _, _, _| {},
@@ -2576,6 +2692,10 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
             .children(row.unsent_draft.then(|| render_unsent_indicator(row))),
     };
     let controls: Vec<_> = [discard, settle, pin].into_iter().flatten().collect();
+    // The rename field needs the room.
+    let task_pill = OrbitTaskPill::for_thread(thread)
+        .filter(|_| !row.is_renaming)
+        .map(|pill| render_orbit_task_pill(row, pill));
 
     let body = body.ml(px(ROW_MARK_GAP_PX - ROW_END_GAP_PX));
     #[cfg(test)]
@@ -2608,6 +2728,7 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .cursor_pointer()
         .child(mark)
         .child(body)
+        .children(task_pill)
         .children((!controls.is_empty()).then(|| row_end_controls(controls)))
         .children(badge);
 
@@ -3130,8 +3251,8 @@ pub(crate) fn older_project_scope(
     Some(keys)
 }
 
-/// Active thread ids in sidebar order: pinned (`pinOrderKey`) first, then active
-/// (`activeOrderKey`).
+/// Active thread ids in sidebar order: pinned (`pinOrderKey`) first, then those that own Orbit
+/// tasks, then the other active ones (both `activeOrderKey`).
 #[must_use]
 pub(crate) fn ordered_active_thread_ids(shell: &ShellState) -> Vec<String> {
     let (mut pinned, mut active): (Vec<&ThreadShell>, Vec<&ThreadShell>) = shell
@@ -3139,11 +3260,21 @@ pub(crate) fn ordered_active_thread_ids(shell: &ShellState) -> Vec<String> {
         .partition(|t| t.pinned_at.as_ref().is_some_and(Option::is_some));
     sort_pinned(&mut pinned);
     sort_active(&mut active);
+    let (tasks, active) = split_tasks(active);
     pinned
         .into_iter()
+        .chain(tasks)
         .chain(active)
         .map(|t| t.id.clone())
         .collect()
+}
+
+/// Splits unpinned active threads into those that own Orbit tasks and the rest, each in the order
+/// it had.
+fn split_tasks(active: Vec<&ThreadShell>) -> (Vec<&ThreadShell>, Vec<&ThreadShell>) {
+    active
+        .into_iter()
+        .partition(|thread| has_orbit_tasks(thread))
 }
 
 /// Current Unix time in seconds.
@@ -3250,6 +3381,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// The threads the sidebar lists for `query`, each group in display order.
 pub(crate) struct SidebarLists<'a> {
     pub(crate) pinned: Vec<&'a ThreadShell>,
+    /// The threads that own an Orbit task and are neither pinned nor settled.
+    pub(crate) tasks: Vec<&'a ThreadShell>,
     pub(crate) active: Vec<&'a ThreadShell>,
     /// Every settled thread the client holds, whether the shelf lists it or not, newest settle
     /// first.
@@ -3263,8 +3396,9 @@ pub(crate) struct SidebarLists<'a> {
 /// A drop the server has not caught up with, and the thread as the drop leaves it.
 pub(crate) type PendingDropRef<'a> = Option<(&'a OptimisticDrop, &'a ThreadShell)>;
 
-/// The pinned, active and settled threads of the open scope that match `query` (every thread
-/// for an empty one), with a drop in flight held where it landed (`partitionSidebarThreads`).
+/// The pinned, task-owning, active and settled threads of the open scope that match `query` (every
+/// thread for an empty one), with a drop in flight held where it landed
+/// (`partitionSidebarThreads`).
 /// One place decides it, for the list, the search results and traversal.
 #[must_use]
 pub(crate) fn sidebar_lists<'a>(
@@ -3370,8 +3504,10 @@ pub(crate) fn sidebar_lists<'a>(
             .filter_map(|id| candidates.get(id.as_str()).copied())
             .collect()
     };
+    let (tasks, active) = split_tasks(active);
     SidebarLists {
         pinned,
+        tasks,
         active,
         settled,
         listed_settled,
@@ -3577,6 +3713,70 @@ mod tests {
             shell.find_thread("archived-thread").is_some(),
             "the shell still holds it, so a link to it opens"
         );
+    }
+
+    /// The demo shell with an Orbit task on each of its first three active threads, the first of
+    /// them pinned and the second settled, and the ids of the three.
+    fn shell_with_task_owners() -> (ShellState, [String; 3]) {
+        let mut shell = crate::fixture::demo_shell_state();
+        let ids: Vec<String> = shell
+            .top_level_active_threads()
+            .map(|t| t.id.clone())
+            .collect();
+        assert!(
+            ids.len() > 3,
+            "the demo shell also has a thread with no task"
+        );
+        let owners = [ids[0].clone(), ids[1].clone(), ids[2].clone()];
+        for thread in &mut shell.threads {
+            if owners.contains(&thread.id) {
+                thread.orbit_tasks = Some(vec![crate::fixture::orbit_task("implementing")]);
+            }
+            if thread.id == owners[0] {
+                thread.pinned_at = Some(Some("2026-11-22T12:00:00.000Z".to_owned()));
+            }
+            if thread.id == owners[1] {
+                sidebar_drag::apply_drop(
+                    thread,
+                    Section::Settled,
+                    "2026-11-22T12:00:00.000Z",
+                    None,
+                );
+            }
+        }
+        (shell, owners)
+    }
+
+    #[test]
+    fn a_thread_with_an_orbit_task_is_settled_then_pinned_then_in_tasks() {
+        let (shell, [pinned, settled, owner]) = shell_with_task_owners();
+        let lists = sidebar_lists(&shell, &[], None, "", &[], None);
+        let ids = |threads: &[&ThreadShell]| -> Vec<String> {
+            threads.iter().map(|t| t.id.clone()).collect()
+        };
+        assert_eq!(ids(&lists.pinned), [pinned.as_str()]);
+        assert_eq!(ids(&lists.tasks), [owner.as_str()]);
+        assert!(lists.settled.iter().any(|t| t.id == settled));
+        assert!(!lists.active.is_empty());
+        assert!(
+            !lists.active.iter().any(|t| has_orbit_tasks(t)),
+            "no task owner stays among the active threads"
+        );
+
+        let order = ordered_active_thread_ids(&shell);
+        assert_eq!(order[..2], [pinned, owner]);
+        assert_eq!(order[2..], ids(&lists.active));
+    }
+
+    #[test]
+    fn no_thread_is_in_tasks_without_an_orbit_task() {
+        let mut shell = crate::fixture::demo_shell_state();
+        for thread in &mut shell.threads {
+            thread.orbit_tasks = Some(Vec::new());
+        }
+        let lists = sidebar_lists(&shell, &[], None, "", &[], None);
+        assert!(lists.tasks.is_empty());
+        assert!(!lists.active.is_empty());
     }
 
     #[test]

@@ -360,6 +360,81 @@ pub(super) fn view(
     })))
 }
 
+/// A gate as the task's owner is told it.
+#[derive(Debug, Clone)]
+pub(crate) struct Paused {
+    pub kind: GateKind,
+    pub since: DateTime<Utc>,
+    pub check_passed: Option<bool>,
+    pub approved: Option<bool>,
+}
+
+/// An agent turn that Conn accepted and whose run goes on. One that ended and waits for its thread to settle is no such turn.
+#[derive(Debug, Clone)]
+pub(crate) struct RunningTurn {
+    pub run_id: String,
+    pub role: Role,
+    pub accepted_at: DateTime<Utc>,
+}
+
+/// Where the workflow of a task stands, for its owner.
+#[derive(Debug, Default)]
+pub(crate) struct Standing {
+    pub gate: Option<Paused>,
+    /// The commit in check, in review, approved or decided on.
+    pub commit: Option<Commit>,
+    pub turn: Option<RunningTurn>,
+}
+
+/// Reads where `task` stands. A task without a readable workflow stands nowhere.
+pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
+    let Some((_, workflow)) = store::workflows(&[task]).await?.pop() else {
+        return Ok(Standing::default());
+    };
+    let held = match &workflow.step {
+        Step::Agent(active) => active.candidate.as_ref(),
+        Step::Checking { commit, .. } | Step::Approved(commit) => Some(commit),
+        Step::InteractiveIdle { candidate, .. } => candidate.as_ref().map(|c| &c.commit),
+    };
+    let turn = match &workflow.step {
+        Step::Agent(ActiveAgent {
+            candidate,
+            turn:
+                Turn::Accepted {
+                    run_id,
+                    terminal: false,
+                    ended: false,
+                    accepted_at: Some(accepted_at),
+                    ..
+                },
+            ..
+        }) => Some(RunningTurn {
+            run_id: run_id.clone(),
+            role: if candidate.is_some() {
+                Role::Reviewer
+            } else {
+                Role::Implementer
+            },
+            accepted_at: *accepted_at,
+        }),
+        _ => None,
+    };
+    let gate = workflow.gate.as_deref();
+    Ok(Standing {
+        commit: gate
+            .and_then(|gate| gate.candidate.as_ref())
+            .or(held)
+            .cloned(),
+        gate: gate.map(|gate| Paused {
+            kind: gate.kind,
+            since: gate.since,
+            check_passed: gate.check.as_ref().map(CheckOutcome::passed),
+            approved: gate.review.as_ref().map(|review| review.approved),
+        }),
+        turn,
+    })
+}
+
 /// The prompt of the turn the gate holds, for an authorized read of the task.
 pub(crate) async fn held_prompt(task: i64) -> HostResult<Option<String>> {
     Ok(store::workflow(task)
@@ -437,7 +512,7 @@ pub(crate) async fn parks(host: &dyn Host, task: i64, reason: ParkReason) -> Hos
         // A check that waits to start is about to run, unless it stopped for a person.
         Step::Checking {
             operation: None, ..
-        } => tasks::find(task).await?.attention.is_some(),
+        } => tasks::find(task).await?.hold().is_some(),
         Step::Checking { operation, .. } => !running(*operation).await?,
         Step::Approved(commit) => publish::already_published(task, commit).await?,
         Step::InteractiveIdle { .. } => true,
@@ -480,6 +555,18 @@ pub(crate) async fn touch(task: i64) -> HostResult<()> {
     .await
 }
 
+/// [`touch`] at the end of a wake, which also tells the task's owner that the task instance is ready to look at.
+pub(crate) async fn woken(task: i64) -> HostResult<()> {
+    Box::pin(tasks::transaction(async {
+        touch(task).await?;
+        if paused(task).await? {
+            crate::deliveries::woken(task).await?;
+        }
+        Ok(())
+    }))
+    .await
+}
+
 /// Wakes the task instance for a gate the published pull request opened, once. Called with the task lock.
 pub(super) async fn wake(host: &dyn Host, task: i64, gate: &Gate) -> HostResult<()> {
     if gate.wake && wake::ready(host, task).await? {
@@ -488,7 +575,8 @@ pub(super) async fn wake(host: &dyn Host, task: i64, gate: &Gate) -> HostResult<
     Ok(())
 }
 
-/// After a publication: feedback that arrived while its round ran opens the next gate.
+/// After a publication: feedback that arrived while its round ran opens the next gate, which the task's owner is told with
+/// it. A task instance that is awake already gives no later occasion.
 pub(crate) async fn next_feedback(task: i64) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let Some(mut workflow) = store::workflow(task).await? else {
@@ -499,6 +587,7 @@ pub(crate) async fn next_feedback(task: i64) -> HostResult<()> {
     {
         Box::pin(super::queue_fixup(&group, base, pending, &mut workflow)).await?;
         store::save(task, &workflow).await?;
+        changed(task).await?;
     }
     Ok(())
 }

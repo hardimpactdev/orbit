@@ -161,11 +161,12 @@ pub use crate::theme::{
 };
 pub use crate::types::{
     FfiApprovalDecision, FfiAttachment, FfiConnectionStatus, FfiCredential, FfiError,
-    FfiItemStatus, FfiOrbitErrorReason, FfiProject, FfiSavedSession, FfiSecretRequestStatus,
-    FfiSendMode, FfiShellSnapshot, FfiThreadActivity, FfiThreadAppend, FfiThreadSnapshot,
-    FfiThreadSummary, FfiTimelineEntry, FfiTurnAgent, FfiTurnAgents, FfiTurnCheckpointFile,
-    FfiTurnItemStatus, FfiUserInputAnswer, FfiUserInputAnswerValue, FfiUserInputOption,
-    FfiUserInputQuestion, FfiUserInputSubmission, FfiWorkGroupTiming,
+    FfiItemStatus, FfiOrbitErrorReason, FfiOrbitTaskPill, FfiProject, FfiSavedSession,
+    FfiSecretRequestStatus, FfiSendMode, FfiShellSnapshot, FfiThreadActivity, FfiThreadAppend,
+    FfiThreadOrbitTask, FfiThreadSnapshot, FfiThreadSummary, FfiTimelineEntry, FfiTurnAgent,
+    FfiTurnAgents, FfiTurnCheckpointFile, FfiTurnItemStatus, FfiUserInputAnswer,
+    FfiUserInputAnswerValue, FfiUserInputOption, FfiUserInputQuestion, FfiUserInputSubmission,
+    FfiWorkGroupTiming,
 };
 
 const _: () = {
@@ -184,6 +185,8 @@ const _: () = {
     assert_send_sync::<FfiThreadActivity>();
     assert_send_sync::<FfiProject>();
     assert_send_sync::<FfiThreadSummary>();
+    assert_send_sync::<FfiThreadOrbitTask>();
+    assert_send_sync::<FfiOrbitTaskPill>();
     assert_send_sync::<FfiShellSnapshot>();
     assert_send_sync::<FfiItemStatus>();
     assert_send_sync::<FfiTurnItemStatus>();
