@@ -200,7 +200,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | Instances | visitors, production deployments | the same in production, in development CPU and memory |
 | Operations | operations, with the failed ones | – |
 | AI router | tokens, the week ahead | the same of its models and accounts |
-| Processes | – | CPU, memory |
+| Processes | restarts, busiest process, most memory | CPU, memory |
 | Routes | requests, failed answers | – |
 | Firewall | blocked attempts, rules not in place | – |
 

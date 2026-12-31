@@ -74,6 +74,9 @@ export const ownerNode = ({ type, id }: Owner) => nodeById(type === "node" ? id 
 export const ownerProject = ({ type, id }: Owner) => (type === "node" ? undefined : instanceById(id)!.projectId);
 
 export const NODE_NAMES = NODES.map((node) => node.name);
+/** The nodes that these records are on, in the order of their numbers. */
+export const namesOf = (rows: readonly { readonly owner: Owner }[]) =>
+  [...new Set(rows.map(({ owner }) => ownerNode(owner).name))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
 export const PROJECT_NAMES = PROJECTS.map((project) => project.slug).sort();
 
 /** The records of each node, in the fleet's order. */

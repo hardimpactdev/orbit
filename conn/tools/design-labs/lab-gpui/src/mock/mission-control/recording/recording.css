@@ -367,9 +367,10 @@ button.mcx-recording-entry {
 .mcx-recording-entry:is(:hover, :focus-visible, [data-pointed]) .mcx-recording-name {
   color: var(--ink);
 }
-/* It gives way before the name does. */
+/* It gives way before the name does: so much sooner that not even a part of a pixel is left for the name, which would
+   cost it its last letters. */
 .mcx-recording-note {
-  flex: 0 100 auto;
+  flex: 0 10000 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -610,7 +611,7 @@ button.mcx-recording-entry {
   .mcx-recording-track {
     --what: 176px;
   }
-  .mcx-recording-track:not(.mcx-recording-ahead, [data-track="vulnerabilities"], [data-track="updates"]) .mcx-recording-note {
+  .mcx-recording:not([data-long]) .mcx-recording-track:not([data-track="vulnerabilities"], [data-track="updates"]) .mcx-recording-note {
     display: none;
   }
 }
@@ -658,7 +659,8 @@ button.mcx-recording-entry {
   }
 }
 @container mc-page (max-width: 479.98px) {
-  .mcx .mcx-recording-note {
+  /* But for what a name belongs to: two of the same name would look like one. */
+  .mcx :is(.mcx-recording:not([data-long]), .mcx-recording-ahead) .mcx-recording-note {
     display: none;
   }
   .mcx-recording-value {

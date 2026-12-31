@@ -612,6 +612,8 @@ The rows of the pages that are not approved yet:
 | Failed answers by domain | Prometheus: Caddy's `caddy_http_request_duration_seconds_count` with a `code` from 500, by `host`. Known today. A request that never reached Caddy is in neither |
 | How long a certificate lasts | the Hub knows the end of each machine's own certificate, which private domains hang on, but no route's answer has it. A public domain's is not known: Caddy keeps it and has no figure for it |
 | Blocked attempts by machine and port | not over time. A machine's own table counts the packets of each rule since it was last loaded, and only `firewall-audit` reads that; what no rule names is refused without being counted. It needs a counter there, and the agent to write it for the node exporter, as it does for `orbit_site_*` |
+| Restarts, and those after a crash | not kept. The Hub has the last `runtime_status` a machine reported of each process, and its own `process.restart` and `instance.deploy` operations, so planned restarts can be counted. A crash that systemd or Docker repaired by itself is seen by nobody: the agent would have to report `NRestarts` and a container's start time |
+| CPU and memory of a process | Prometheus: cAdvisor, of Docker processes only. What runs under systemd inside an instance is not measured by itself anywhere ([the page then](http://127.0.0.1:5800/?panel=mission-control&view=processes&state.mission-control.eachInstance=not%20measured)) |
 | Rules not in place | the Hub's own `drift` of each rule, with when that was last read. How many there were earlier is not kept |
 
 Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, the last table on the 31st.

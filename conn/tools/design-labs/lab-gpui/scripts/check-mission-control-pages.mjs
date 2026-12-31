@@ -273,6 +273,7 @@ const OPENS = {
   "ai-router": { rows: ["tokens"], search: "codex", state: "ready", least: 5 },
   routes: { own: ["requests", "failures"], search: "harbor", state: "ready" },
   firewall: { own: ["blocked", "rules"], search: "node-3", state: "ready" },
+  processes: { own: ["restarts", "cpu", "memory"], search: "horizon", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -411,10 +412,29 @@ const own = async (OPENS) => {
           const off = listed.filter((state) => /^(failed|drift|missing)$/.test(state)).length;
           if (off !== number) fail("agree", `${number} rules not in place, but the list has ${off}`, where);
         }
+        if (track.dataset.track === "restarts") {
+          const listed = all(".mcx-table tbody tr").filter((line) => /failed|wanted running/i.test(text(line))).length;
+          const down = parseInt(text(track.querySelector(".mcx-recording-words"))) || 0;
+          if (down !== listed) fail("agree", `${down} are down, but the list has ${listed}`, where);
+        }
         // Whatever is named leads to its own page
         for (const entry of entries) if (!entry.matches("a, button") && !/others|not measured/.test(text(entry))) fail("own rows", `"${text(entry)}" leads nowhere`, `${where}, ${label}`);
       }
     }
+  }
+  // A process says of itself what the list's rows say of it.
+  const rows = async (address) => {
+    await go(`panel=mission-control&view=processes${address}&state.mission-control.dashboardPeriod=7d`);
+    for (let i = 0; i < 100 && !all(".mcx-recording-chart").length; i++) await settle();
+    await settle();
+    return Object.fromEntries(all('.mcx-recording-track[data-form="lines"]').map((track) => [track.dataset.track, [track.querySelector("strong"), track.querySelector(".mcx-recording-words")].map(text)]));
+  };
+  const list = await rows("");
+  for (const id of ["cpu", "memory"]) {
+    const [, item] = /item=([^&]+)/.exec(document.querySelector(`.mc-page [data-track="${id}"] a.mcx-recording-what`).href);
+    const page = await rows(`&item=${item}&section=overview`);
+    if (page[id][0] !== list[id][0] || !list[id][1].toLowerCase().endsWith(page[id][1].toLowerCase())) fail("agree", `${id}: the list says ${list[id].join(", ")}, ${item} ${page[id].join(", ")}`);
+    await rows("");
   }
   return problems;
 };

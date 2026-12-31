@@ -1,15 +1,16 @@
 // The rows of what runs on a machine: how much of its processor and memory an instance or a process took.
 import type { InstanceRecord } from "../instances/fixture";
 import { NODE_RECORDS } from "../nodes/fixture";
-import { awayReason, PROCESSES, type Process } from "../processes/fixture";
-import { INSTANCES } from "../shared";
+import { awayReason, PROCESSES, STOPPED, type Process } from "../processes/fixture";
+import { ownerNode } from "../processes/workload";
 import { hash, HOURS, startOf, spanOf } from "./clock";
 import { highest, hourOfDay, measuring, wave, type History, type Hourly } from "./history";
 import { hourlyOf, processesOf, sizeOf, type Used } from "./node";
 import { NOW } from "./outlook";
 import { partsOf, type Taker } from "./parts";
+import { runningFor } from "./restarts";
 import type { Track } from "./tracks";
-import { percent, start, when } from "./words";
+import { bytes, percent, start, when } from "./words";
 
 /** The hour of a period in which it stood highest. */
 function peakOf({ period, hours }: History, hourly: Hourly) {
@@ -64,31 +65,36 @@ export function tracksOfInstance(history: History, { id, nodeId }: InstanceRecor
   return rows.flatMap((row) => row ?? []);
 }
 
-/** What a process took, hour by hour, up to what its page says now. One that stopped has none since. */
-function hourlyOfProcess(process: Process, key: Used): Hourly {
-  const seed = [...process.id].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 9973, 7);
+/** What a process took, hour by hour, up to what its page says now. One that stopped has none since, and none is known
+ *  while its machine was not measured. */
+function hourlyOfProcess(history: History, process: Process, key: Used): Hourly | undefined {
+  const node = history.machines.find(({ id }) => id === ownerNode(process.owner).id);
   const now = process[key];
-  const like = PROCESSES.find((other) => other.name === process.name && other[key]);
-  const usual = now ?? like?.[key] ?? 0;
-  /** What stopped or fell asleep did so some hours ago. */
-  const from = now === undefined ? 3 + Math.round(hash(seed, 4) * 26) : 0;
+  const usual = now ?? PROCESSES.find((other) => other.name === process.name && other[key])?.[key];
+  if (!node || !usual) return undefined;
+  const seed = [...process.id].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 9973, 7);
+  const from = now === undefined ? (STOPPED[process.id] ?? 3 + Math.round(hash(seed, 4) * 26)) : 0;
+  /** Horizon keeps more and more until it is started again. */
+  const kept = (back: number) => (process.name === "horizon" ? 0.72 + 0.5 * (1 - Math.exp(-runningFor(process, back) / 34)) : 1);
   const rhythm = (back: number) =>
-    key === "cpu" ? (0.45 + 0.8 * wave(hourOfDay(back), 14)) * (0.7 + 0.6 * hash(seed, back)) : 0.86 + 0.16 * hash(seed, Math.floor(back / 9)) + 0.06 * hash(seed, back);
-  return (back) => (back < from || back >= HOURS ? undefined : Math.min(key === "cpu" ? 0.97 : Infinity, (usual * rhythm(back)) / (now === undefined ? 1 : rhythm(0))));
+    key === "cpu" ? (0.45 + 0.8 * wave(hourOfDay(back), 14)) * (0.7 + 0.6 * hash(seed, back)) : (0.93 + 0.07 * hash(seed, Math.floor(back / 9)) + 0.03 * hash(seed, back)) * kept(back);
+  return (back) => (back < from || back >= HOURS || node.hourly[key](back) === undefined ? undefined : Math.min(key === "cpu" ? 0.97 : Infinity, (usual * rhythm(back)) / (now === undefined ? 1 : rhythm(0))));
 }
-const mib = (bytes: number) => (bytes < 1024 ** 3 ? `${Math.round(bytes / 1024 ** 2)} MiB` : `${(bytes / 1024 ** 3).toFixed(1)} GiB`);
+/** The same for the period, and the hour in which it took most. */
+export function loadOf(history: History, process: Process, key: Used) {
+  const hourly = hourlyOfProcess(history, process, key);
+  return hourly && { whole: measuring(history.period, history.hours)(process.id, hourly, highest), peak: peakOf(history, hourly), hourly };
+}
 
 /** Of a process: its share of one core, and its memory. There is nothing inside it to name. */
 export function tracksOfProcess(history: History, process: Process): readonly Track[] {
-  const node = process.owner.type === "node" ? process.owner.id : INSTANCES.find(({ id }) => id === process.owner.id)?.nodeId;
-  if (!history.machines.some(({ id }) => id === node)) return [];
-  if (!PROCESSES.some((other) => other.name === process.name && other.cpu)) return [];
-  return (["cpu", "memory"] as const).map((key): Track => {
-    const hourly = hourlyOfProcess(process, key);
-    const whole = measuring(history.period, history.hours)(process.id, hourly, highest);
-    const say = (value: number | undefined) => (value === undefined ? "–" : key === "cpu" ? percent(value) : mib(value));
+  return (["cpu", "memory"] as const).flatMap((key): Track[] => {
+    const load = loadOf(history, process, key);
+    if (!load) return [];
+    const { whole, hourly } = load;
+    const say = (value: number | undefined) => (value === undefined ? "–" : key === "cpu" ? percent(value) : bytes(value));
     const label = key === "cpu" ? "CPU" : "Memory";
-    return {
+    return [{
       id: key,
       label,
       page: "Processes",
@@ -102,6 +108,6 @@ export function tracksOfProcess(history: History, process: Process): readonly Tr
       marked: true,
       peak: say,
       summary: `${label} of ${process.name}: at most ${say(whole.total)}${awayReason(process) ? `. ${awayReason(process)}` : ""}.`,
-    };
+    }];
   });
 }
