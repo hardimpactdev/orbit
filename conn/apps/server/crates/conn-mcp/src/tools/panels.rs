@@ -497,44 +497,66 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         target: None,
         focus_window: false,
     };
-    let open = async {
-        if panel_filter.is_some() {
-            return Ok(None);
+    let catalog = async {
+        broker
+            .show(request, ADDON_LIST_TOOLS_TIMEOUT)
+            .await
+            .map_err(|e| e.message)
+            .and_then(|shown| addon_catalog(shown, panel_filter.as_deref()))
+    };
+    if panel_filter.is_some() {
+        return catalog.await.map_err(ToolError::Message);
+    }
+    let list = group_request(caller, AgentPanelKind::Addon, false);
+    let (catalog, open) = tokio::join!(catalog, broker.open_panels(list, ADDON_LIST_TOOLS_TIMEOUT));
+    // Each is answered without the other. The call fails when neither is there.
+    let mut result = match (catalog, &open) {
+        (Ok(catalog), _) => catalog,
+        (Err(reason), Ok(open)) if !open.macs.is_empty() => {
+            json!({"panels": [], "panelsError": reason})
         }
-        let list = group_request(caller, AgentPanelKind::Addon, false);
-        match broker.open_panels(list, ADDON_LIST_TOOLS_TIMEOUT).await {
-            Ok(open) => Ok(Some(open_json(open))),
-            // Only older desktops are connected: the answer stays the add-ons alone.
-            Err(e) if e.reason == "no_desktop" => Ok(None),
-            Err(e) => Err(e),
+        (Err(mut reason), open) => {
+            match open {
+                Ok(open) => {
+                    for silent in &open.unanswered {
+                        reason.push_str(&format!(" {}: {}", silent.mac, silent.reason));
+                    }
+                }
+                Err(e) if e.reason == "no_desktop" => {}
+                Err(e) => reason.push_str(&format!(" {}", e.message)),
+            }
+            return Err(ToolError::Message(reason));
         }
     };
-    let (shown, open) = tokio::try_join!(broker.show(request, ADDON_LIST_TOOLS_TIMEOUT), open)
-        .map_err(|e| ToolError::Message(e.message))?;
-    let raw = shown.addon_result.ok_or_else(|| {
-        ToolError::Message(
-            "The Conn desktop answered panel_list_tools without a catalog. It may run an older Conn."
-                .into(),
-        )
-    })?;
+    match open {
+        Ok(open) => result["open"] = open_json(open),
+        // Only older desktops are connected: the answer stays the add-ons alone.
+        Err(e) if e.reason == "no_desktop" => {}
+        Err(e) => result["openError"] = json!(e.message),
+    }
+    Ok(result)
+}
+
+/// The add-ons in a desktop's answer to `list_tools`, or only the one `filter` names. An add-on
+/// whose id reads as an open panel's cannot be called, so it is named in `conflicts` instead.
+fn addon_catalog(
+    shown: conn_contract::AgentPanelResponse,
+    filter: Option<&str>,
+) -> Result<Value, String> {
+    const INVALID: &str = "The Conn desktop returned an invalid panel_list_tools catalog.";
+    let raw = shown.addon_result.ok_or(
+        "The Conn desktop answered panel_list_tools without a catalog. It may run an older Conn.",
+    )?;
     let version = raw.get("panelsVersion").and_then(Value::as_i64);
     let mut panels = match raw {
         Value::Array(items) => items,
-        Value::Object(mut obj) => obj
-            .remove("panels")
-            .and_then(|v| v.as_array().cloned())
-            .ok_or_else(|| {
-                ToolError::Message(
-                    "The Conn desktop returned an invalid panel_list_tools catalog.".into(),
-                )
-            })?,
-        _ => {
-            return Err(ToolError::Message(
-                "The Conn desktop returned an invalid panel_list_tools catalog.".into(),
-            ));
-        }
+        Value::Object(mut obj) => match obj.remove("panels") {
+            Some(Value::Array(items)) => items,
+            _ => return Err(INVALID.into()),
+        },
+        _ => return Err(INVALID.into()),
     };
-    if let Some(filter) = panel_filter.as_deref() {
+    if let Some(filter) = filter {
         let resolved = if filter == "api"
             && !panels
                 .iter()
@@ -546,13 +568,24 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         };
         panels.retain(|entry| entry.get("id").and_then(Value::as_str) == Some(resolved));
     }
+    let (conflicts, panels): (Vec<_>, Vec<_>) = panels.into_iter().partition(|entry| {
+        let id = entry.get("id").and_then(Value::as_str);
+        id.is_some_and(|id| PanelIdKind::of(id).is_some())
+    });
     let mut result = json!({
         "panels": panels,
         "panelsVersion": version,
         "shownOn": shown.device_name.unwrap_or_else(|| "Conn desktop".into()),
     });
-    if let Some(open) = open {
-        result["open"] = open;
+    if !conflicts.is_empty() {
+        let conflicts = conflicts.iter().map(|entry| {
+            json!({
+                "id": entry["id"],
+                "name": entry.get("name").unwrap_or(&entry["id"]),
+                "reason": "Ids that start with tab-, group- or panel- are kept for open panels, so agents cannot use this add-on. Rename its id.",
+            })
+        });
+        result["conflicts"] = conflicts.collect();
     }
     Ok(result)
 }

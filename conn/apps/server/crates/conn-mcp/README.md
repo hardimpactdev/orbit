@@ -446,10 +446,13 @@ the call.
 A window of its own holds a group of panels, which belongs to no thread. The desktop makes one id for
 each of the calling thread's tabs (`tab-…`), each group (`group-…`) and each panel in one
 (`panel-…`), unique across Macs. `panel_list_tools` lists them in `open`. It waits for every Mac, but
-at most 2 seconds after the first answer, and names in `unanswered` the ones that are missing.
+at most 2 seconds after the first answer, and names in `unanswered` the ones that are missing. The
+add-on catalog keeps its own 15 seconds. When one of the two fails, the other is answered with
+`panelsError` or `openError`, and the call fails only when both do.
 `panel_open` with `panelId`, `panel_list_tools`, `panel_call_tool` and `panel_close` take the ids. The
 server knows them by those prefixes, so any other `panelId` is an add-on's and goes to every
-desktop as before. A request with an id also goes to every Mac, but only the one that has it acts, and
+desktop as before. An installed add-on with such an id is left out of `panels` and named in
+`conflicts`. A request with an id also goes to every Mac, but only the one that has it acts, and
 its answer or refusal is the result. `panel_open` with `window: "new"` goes to exactly one Mac, by its
 name in `mac` when several are connected. All of this reaches only desktops whose subscription
 says `hostsPanelGroups`: an older one would open a tab in the thread. `url` with `window` needs

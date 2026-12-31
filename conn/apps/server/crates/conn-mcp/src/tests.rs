@@ -4773,6 +4773,180 @@ async fn panel_tools_address_tabs_and_window_panels_by_one_id() {
     f.service.config.engine.shutdown().await;
 }
 
+/// The add-on catalog and the list of what is open fail apart: each is answered without the
+/// other, and only a call that has neither fails.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn panel_list_tools_answers_the_catalog_and_the_open_panels_without_each_other() {
+    let f = fixture("panel-list-halves");
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let thread = launch_as_swamp(&mut swamp, "Halves", "hang", "full-access", "default").await;
+    let broker = f.panels.as_ref().unwrap();
+    let mut agent = Client::open(&f.service, agent_of(&f, &thread)).await;
+    let mut mac = broker.subscribe_mac(1, "studio");
+    let addon = json!({"id":"orbit","name":"Mission Control","needsProject":false,"tools":[]});
+    let catalog = json!({"ok":true,"deviceName":"studio","addonResult":{"panels":[addon]}});
+    let tab = json!({"id":"tab-1","kind":"files","title":"Files","active":true});
+    let listed = json!({"ok":true,"groupAnswer":{"kind":"listed","tabs":[tab],"groups":[]}});
+    let busy = json!({"ok":false,"error":"Conn is starting."});
+    let open = json!({
+        "tabs":[{"id":"tab-1","mac":"studio","kind":"files","title":"Files","active":true}],
+        "groups":[],
+        "unanswered":[],
+    });
+    let reply = |frame: &conn_contract::source::PanelRequestFrame, mut answer: Value| {
+        answer["requestId"] = json!(frame.request_id);
+        broker.respond_from(1, from_json(answer).unwrap());
+    };
+
+    // The list is there at once and the catalog after 5 s: both are answered.
+    let started = tokio::time::Instant::now();
+    let (both, ()) = tokio::join!(agent.ok("panel_list_tools", json!({})), async {
+        let asked = mac.recv().await.unwrap();
+        reply(&mac.recv().await.unwrap(), listed.clone());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        reply(&asked, catalog.clone());
+    });
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_eq!(
+        both,
+        json!({"panels":[addon],"panelsVersion":null,"shownOn":"studio","open":open})
+    );
+
+    // The catalog never comes, or is refused: what is open is answered, with the reason.
+    let started = tokio::time::Instant::now();
+    let (late, ()) = tokio::join!(agent.ok("panel_list_tools", json!({})), async {
+        mac.recv().await.unwrap();
+        reply(&mac.recv().await.unwrap(), listed.clone());
+    });
+    assert!(
+        started.elapsed() >= Duration::from_secs(15),
+        "its full time"
+    );
+    assert_eq!(
+        late,
+        json!({"panels":[],"panelsError":"No Conn desktop showed the addon panel within 15 s.","open":open})
+    );
+    let (refused, ()) = tokio::join!(agent.ok("panel_list_tools", json!({})), async {
+        reply(&mac.recv().await.unwrap(), busy.clone());
+        reply(&mac.recv().await.unwrap(), listed.clone());
+    });
+    assert_eq!(
+        refused,
+        json!({"panels":[],"panelsError":"Conn is starting.","open":open})
+    );
+
+    // No Mac lists what is open: the catalog is answered, and the Mac named.
+    let (closed, ()) = tokio::join!(agent.ok("panel_list_tools", json!({})), async {
+        reply(&mac.recv().await.unwrap(), catalog.clone());
+        reply(&mac.recv().await.unwrap(), busy.clone());
+    });
+    assert_eq!(closed["panels"], json!([addon]));
+    assert_eq!(
+        closed["open"],
+        json!({"tabs":[],"groups":[],"unanswered":[{"mac":"studio","reason":"Conn is starting."}]})
+    );
+
+    // Neither works, so the call fails with both reasons.
+    let (neither, ()) = tokio::join!(
+        plain_failure(&mut agent, "panel_list_tools", json!({})),
+        async {
+            reply(
+                &mac.recv().await.unwrap(),
+                json!({"ok":false,"error":"No add-ons."}),
+            );
+            reply(&mac.recv().await.unwrap(), busy.clone());
+        }
+    );
+    assert!(
+        neither.contains("No add-ons.") && neither.contains("studio: Conn is starting."),
+        "{neither}"
+    );
+
+    // The list cannot even be asked for: an older desktop still answers the catalog.
+    let mut older = broker.subscribe().unwrap();
+    for _ in 0..16 {
+        let request = json!({"requestId":"r","threadId":thread,"panel":"mcp","focusWindow":false});
+        let _ = crate::PanelsPort::show(broker, from_json(request).unwrap(), Duration::ZERO).await;
+        older.recv().await.unwrap();
+    }
+    let (unasked, _) = tokio::join!(
+        agent.ok("panel_list_tools", json!({})),
+        answer_panel(broker, 0, &mut older, catalog.clone())
+    );
+    assert_eq!(
+        unasked,
+        json!({"panels":[addon],"panelsVersion":null,"shownOn":"studio","openError":"Conn could not receive the panel request."})
+    );
+    f.service.config.engine.shutdown().await;
+}
+
+/// An add-on whose id reads as an open panel's cannot be called, so it is not offered. An
+/// ordinary one beside it, and the ids of what is open, work as ever.
+#[tokio::test(flavor = "current_thread")]
+async fn panel_list_tools_names_add_ons_with_reserved_ids_apart() {
+    let f = fixture("panel-reserved-ids");
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let thread = launch_as_swamp(&mut swamp, "Reserved", "hang", "full-access", "default").await;
+    let broker = f.panels.as_ref().unwrap();
+    let mut agent = Client::open(&f.service, agent_of(&f, &thread)).await;
+    let mut older = broker.subscribe().unwrap();
+    let addon =
+        |id: &str| json!({"id":id,"name":format!("The {id}"),"needsProject":false,"tools":[]});
+    let ids = ["tab-bar", "my-panel-1", "group-chat", "panel-123", "panels"];
+    let catalog = json!({"ok":true,"deviceName":"old","addonResult":{"panels":ids.map(addon)}});
+    let (listed, _) = tokio::join!(
+        agent.ok("panel_list_tools", json!({})),
+        answer_panel(broker, 0, &mut older, catalog.clone())
+    );
+    assert_eq!(
+        listed["panels"],
+        json!([addon("my-panel-1"), addon("panels")])
+    );
+    let conflicts = listed["conflicts"].as_array().unwrap();
+    let named: Vec<_> = conflicts
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap(), c["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("tab-bar", "The tab-bar"),
+            ("group-chat", "The group-chat"),
+            ("panel-123", "The panel-123"),
+        ]
+    );
+    for conflict in conflicts {
+        let reason = conflict["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("tab-, group- or panel-") && reason.contains("Rename"),
+            "{reason}"
+        );
+    }
+
+    // The ordinary one still goes to the desktop as an add-on.
+    let (called, sent) = tokio::join!(
+        agent.ok(
+            "panel_call_tool",
+            json!({"panelId":"my-panel-1","tool":"go"})
+        ),
+        answer_panel(
+            broker,
+            0,
+            &mut older,
+            json!({"ok":true,"addonResult":"done"})
+        )
+    );
+    assert_eq!(sent["addonId"], "my-panel-1");
+    assert_eq!(called["result"], "done");
+    let (one, _) = tokio::join!(
+        agent.ok("panel_list_tools", json!({"panelId":"panels"})),
+        answer_panel(broker, 0, &mut older, catalog)
+    );
+    assert_eq!(one["panels"], json!([addon("panels")]));
+    assert!(one.get("conflicts").is_none());
+    f.service.config.engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn two_macs_with_the_same_thread_tab_run_a_call_once() {
     let f = fixture("panel-two-macs");

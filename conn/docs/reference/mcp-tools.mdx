@@ -49,6 +49,8 @@ Tools come from five hand-owned JSONL catalogs inside `apps/server/crates/conn-m
 - **`groups`:** the windows with panels of their own, each with `id`, `mac`, `display` and `panels`. A group belongs to no thread: every thread may see, use and close it.
 - **`unanswered`:** the Macs that are missing from the list, each with a `reason`. The list waits for every Mac, but at most 2 seconds after the first one answers.
 
+The add-ons in `panels` and what is in `open` are read apart. When one of them fails, the other is still answered, and `panelsError` or `openError` says why. The call fails when both do.
+
 An `id` names one tab, panel or group on one Mac. Take it from `open`, and do not build one.
 
 | Call | Does |
@@ -60,7 +62,7 @@ An `id` names one tab, panel or group on one Mac. Take it from `open`, and do no
 | `panel_close(panelId)` | Closes that tab or panel. Closing the last panel of a group closes its window. |
 | `panel_close(groupId)` | Closes the window with all its panels. |
 
-`diff`, `files` and `terminal` belong to a thread and cannot be in a window. The `preview_*` tools and `database_query` work on the thread's own tabs only, and `panel_set_route` takes add-on ids only. Ids that start with `tab-`, `group-` or `panel-` are never an add-on's. Without a Conn for Mac that supports this, `open` is left out and the other calls say that it must be opened or updated.
+`diff`, `files` and `terminal` belong to a thread and cannot be in a window. The `preview_*` tools and `database_query` work on the thread's own tabs only, and `panel_set_route` takes add-on ids only. Ids that start with `tab-`, `group-` or `panel-` are never an add-on's: an installed add-on with such an id is not in `panels` but in `conflicts`, until its id is renamed. Without a Conn for Mac that supports this, `open` is left out and the other calls say that it must be opened or updated.
 
 ## Adding a new `/mcp` tool
 

@@ -175,8 +175,15 @@ impl FakePanelsPort {
         };
         let mut waiting = Vec::new();
         for (connection, name, tx) in chosen {
-            tx.try_send(frame.clone()).unwrap();
-            waiting.push((connection, name));
+            if tx.try_send(frame.clone()).is_ok() {
+                waiting.push((connection, name));
+            }
+        }
+        if waiting.is_empty() {
+            return Err(PanelPortError {
+                reason: "rejected",
+                message: "Conn could not receive the panel request.".into(),
+            });
         }
         let (tx, rx) = mpsc::channel(16);
         state.asked.insert(id, (waiting, tx));
