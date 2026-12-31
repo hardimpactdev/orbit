@@ -13,9 +13,16 @@ use futures::channel::oneshot;
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use serde_json::{Value, json};
 
-use super::{kitchen_sink_shell, linked_environments::pull_request_addon, mount_app, render_twice};
+use super::{
+    kitchen_sink_shell, linked_environments::mission_control_addon, mount_app, render_twice,
+};
 use crate::app::ConnMacApp;
 use crate::panels::{PullRequestCodeRefusal, RightPanel};
+
+/// The tab pull requests open in.
+fn mission_control() -> RightPanelTab {
+    RightPanelTab::Addon(conn_state::MISSION_CONTROL_ADDON_ID.to_owned())
+}
 
 type Reply = Result<ReviewDiffFileContentsResult, PullRequestDiffError>;
 
@@ -72,7 +79,7 @@ struct Fixture {
     _pr_dir: tempfile::TempDir,
 }
 
-/// The kitchen-sink app on `thread-selected`, its Pull requests panel registered, and its
+/// The kitchen-sink app on `thread-selected`, its Mission Control panel registered, and its
 /// panels reading pull request contents from a [`FakeConnServer`].
 fn fixture(cx: &mut TestAppContext) -> Fixture {
     fixture_with_shell(cx, kitchen_sink_shell())
@@ -85,7 +92,7 @@ fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) ->
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(shell, cx);
-            app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
+            app.set_panel_addons_for_test(vec![mission_control_addon(pr_dir.path())], cx);
             app.learn_primary_environment_for_test("nick", cx);
             app.select_thread("thread-selected", cx);
         });
@@ -210,17 +217,110 @@ fn back(cx: &mut TestAppContext, f: &Fixture) {
     cx.run_until_parked();
 }
 
+/// Shows Mission Control's page, as the user who opens code from it does.
+fn show_mission_control(cx: &mut TestAppContext, f: &Fixture) {
+    cx.update(|cx| {
+        f.app.update(cx, |app, cx| {
+            app.select_right_panel_tab(mission_control(), cx)
+        });
+    });
+    render_twice(cx, f.window);
+}
+
+fn mission_control_page(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+) -> Option<Entity<crate::panels::web_panel::WebPanelHost>> {
+    cx.read(|cx| {
+        let panel = f.panel.read(cx);
+        panel.addon_host_for_test(conn_state::MISSION_CONTROL_ADDON_ID)
+    })
+}
+
+/// How often Mission Control's page was asked for a pull request.
+fn asked(cx: &mut TestAppContext, f: &Fixture) -> usize {
+    render_twice(cx, f.window);
+    cx.executor()
+        .advance_clock(crate::panels::web_panel::PAGE_LOAD_WAIT_TIMEOUT);
+    cx.run_until_parked();
+    mission_control_page(cx, f).map_or(0, |page| {
+        cx.read(|cx| page.read(cx).invoked_tools_for_test().len())
+    })
+}
+
+/// The open tabs, the shown one, and where Back goes: what a refused request leaves alone.
+fn state(cx: &mut TestAppContext, f: &Fixture) -> impl PartialEq + std::fmt::Debug + use<> {
+    cx.read(|cx| {
+        let panel = f.panel.read(cx);
+        (
+            f.app.read(cx).right_panel_tabs().clone(),
+            panel.tab(),
+            panel.pull_request_code_return_for_test().cloned(),
+        )
+    })
+}
+
+/// Back returns to the pull request the code came from. Mission Control's page that still shows it
+/// is only shown again. One that went elsewhere, or was closed, is asked for exactly it, never for
+/// the overview.
+#[gpui_kit::test]
+fn open_pull_request_code_back_returns_to_the_same_pull_request(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    show_mission_control(cx, &f);
+    let page = mission_control_page(cx, &f).expect("mounted");
+    let goes = |cx: &mut TestAppContext, route: &str| {
+        let address = cx.read(|cx| page.read(cx).resting_url());
+        let address = format!("{address}#/pull-requests/conn/{route}");
+        cx.update(|cx| page.update(cx, |page, cx| page.address_changed_for_test(&address, cx)));
+    };
+    goes(cx, "715");
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), mission_control());
+    assert_eq!(asked(cx, &f), 0, "it is there still");
+
+    // An agent took the page to another pull request meanwhile.
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    goes(cx, "9");
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), mission_control());
+    assert_eq!(asked(cx, &f), 1);
+    let tools = cx.read(|cx| page.read(cx).invoked_tools_for_test().to_vec());
+    assert_eq!(tools, ["orbit_inspect"]);
+
+    // Its tab was closed meanwhile.
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    let surface = conn_state::PanelSurface::Kind(mission_control());
+    cx.update(|cx| {
+        f.app
+            .update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
+    });
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), mission_control());
+    assert_eq!(asked(cx, &f), 1, "a new page, asked once");
+    let new = mission_control_page(cx, &f).expect("mounted");
+    assert_ne!(new.entity_id(), page.entity_id());
+
+    // With another thread on screen, Back changes nothing there.
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    cx.update(|cx| {
+        f.app
+            .update(cx, |app, cx| app.select_thread("thread-failed", cx));
+    });
+    render_twice(cx, f.window);
+    let before = state(cx, &f);
+    back(cx, &f);
+    assert_eq!(state(cx, &f), before);
+}
+
 #[gpui_kit::test]
 fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     cx: &mut TestAppContext,
 ) {
     let f = fixture(cx);
-    // The caller is the Pull requests tab, which has not mounted its page yet.
-    cx.update(|cx| {
-        f.panel.update(cx, |panel, cx| {
-            panel.set_tab(RightPanelTab::PullRequests, cx)
-        });
-    });
+    // The caller is Mission Control's page.
+    show_mission_control(cx, &f);
     assert!(cx.read(|cx| !f.panel.read(cx).diff_mounted_for_test()));
 
     dispatch(cx, &f, &decode(body(&f.environment)));
@@ -265,14 +365,11 @@ fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     dispatch(cx, &f, &decode(body(&f.environment)));
     assert_eq!(tab(cx, &f), RightPanelTab::Diff);
     back(cx, &f);
-    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
-    assert_eq!(
-        cx.read(|cx| f.panel.read(cx).pending_pr_command_args_for_test()),
-        None
-    );
+    assert_eq!(tab(cx, &f), mission_control());
+    assert_eq!(asked(cx, &f), 0, "the page was not asked for anything");
     // Back with nothing open does nothing.
     back(cx, &f);
-    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+    assert_eq!(tab(cx, &f), mission_control());
 }
 
 #[gpui_kit::test]
@@ -293,7 +390,7 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
             panel.set_context(None, None, None, None, cx);
             panel.set_environment("nick".to_owned(), cx);
             panel.set_pull_request_loader_for_test(Some(conn_server.loader()));
-            panel.set_tab(RightPanelTab::PullRequests, cx);
+            panel.set_tab(mission_control(), cx);
         });
     });
     let environment = owner.as_ref().map_or("nick", |o| o.environment.as_str());
@@ -320,16 +417,16 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
     });
 }
 
-/// The Pull requests page reads `environmentId` from its context to build `openPullRequestCode`,
+/// Mission Control's page reads `environmentId` from its context to build `openPullRequestCode`,
 /// so the context names exactly the environment the host accepts, and a request built from it
 /// opens while another environment is still refused.
 #[gpui_kit::test]
 fn open_pull_request_code_accepts_the_environment_the_page_context_names(cx: &mut TestAppContext) {
     let f = fixture(cx);
-    // The app shows the tab, which mounts the Pull requests page.
+    // The app shows the tab, which mounts Mission Control's page.
     cx.update(|cx| {
         f.app.update(cx, |app, cx| {
-            app.select_right_panel_tab(RightPanelTab::PullRequests, cx)
+            app.select_right_panel_tab(mission_control(), cx)
         });
     });
     render_twice(cx, f.window);
@@ -337,9 +434,9 @@ fn open_pull_request_code_accepts_the_environment_the_page_context_names(cx: &mu
         .read(|cx| {
             f.panel
                 .read(cx)
-                .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+                .addon_host_for_test(conn_state::MISSION_CONTROL_ADDON_ID)
         })
-        .expect("the Pull requests page is mounted");
+        .expect("the page is mounted");
     let context = cx.read(|cx| host.read(cx).context_for_test().clone());
     let environment = context
         .environment_id
@@ -363,11 +460,11 @@ fn open_pull_request_code_accepts_the_environment_the_page_context_names(cx: &mu
 fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestAppContext) {
     let f = fixture(cx);
     cx.update(|cx| {
-        f.panel.update(cx, |panel, cx| {
-            panel.set_tab(RightPanelTab::PullRequests, cx)
-        });
+        f.panel
+            .update(cx, |panel, cx| panel.set_tab(mission_control(), cx));
     });
     let action = decode(body(&f.environment));
+    let before = state(cx, &f);
 
     // The bridge refuses an abbreviated or partial pair before the host sees it.
     let capabilities = ["api.send".to_owned()].into_iter().collect();
@@ -412,12 +509,9 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
         Err(PullRequestCodeRefusal::NotConnected)
     );
     assert_eq!(f.conn_server.count(), 0, "nothing refused was read");
-    assert_eq!(
-        tab(cx, &f),
-        RightPanelTab::PullRequests,
-        "the caller stays on screen"
-    );
+    assert_eq!(tab(cx, &f), mission_control(), "the caller stays on screen");
     assert_eq!(shown_pull_request(cx, &f), None);
+    assert_eq!(state(cx, &f), before, "nothing refused changed anything");
     cx.update(|cx| {
         f.panel.update(cx, |panel, _| {
             panel.set_pull_request_loader_for_test(Some(f.conn_server.loader()))
@@ -454,7 +548,7 @@ fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestA
             .pull_request_code_return_for_test()
             .cloned()
     });
-    assert_eq!(saved.map(|s| s.tab), Some(RightPanelTab::PullRequests));
+    assert_eq!(saved.map(|s| s.tab), Some(mission_control()));
 
     // Conn Server says the pull request moved past the bound pair: an error, never another revision.
     cx.update(|cx| {
@@ -762,7 +856,7 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
                     &threads,
                 ))),
             );
-            panel.set_tab(RightPanelTab::PullRequests, cx);
+            panel.set_tab(mission_control(), cx);
         });
     });
     dispatch(cx, &f, &decode(body(&f.environment)));
@@ -811,7 +905,7 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
     render_twice(cx, f.window);
 
     back(cx, &f);
-    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+    assert_eq!(tab(cx, &f), mission_control());
     cx.read(|cx| {
         let diff = diff.read(cx);
         assert!(diff.pull_request_source().is_none());
@@ -863,9 +957,8 @@ fn verified_definitions(
 /// A PHP pull request file whose added line 2 starts with `User`.
 fn open_php_file(cx: &mut TestAppContext, f: &Fixture) {
     cx.update(|cx| {
-        f.panel.update(cx, |panel, cx| {
-            panel.set_tab(RightPanelTab::PullRequests, cx)
-        });
+        f.panel
+            .update(cx, |panel, cx| panel.set_tab(mission_control(), cx));
     });
     let mut raw = body(&f.environment);
     raw["file"] = json!({
@@ -946,8 +1039,8 @@ fn open_pull_request_code_cmd_click_opens_the_definition_in_files_and_back_retur
     // Nothing was provisioned to get there.
     assert!(crate::panels::external_opens::take().is_empty());
 
-    // The pull request file and its Back stay: Diff shows it again, and Back returns to the
-    // Pull requests panel.
+    // The pull request file and its Back stay: Diff shows it again, and Back returns to
+    // Mission Control.
     cx.update(|cx| {
         f.app.update(cx, |app, cx| {
             app.select_right_panel_tab(RightPanelTab::Diff, cx);
@@ -960,7 +1053,7 @@ fn open_pull_request_code_cmd_click_opens_the_definition_in_files_and_back_retur
         Some(("nckrtl/conn".to_owned(), 715))
     );
     back(cx, &f);
-    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+    assert_eq!(tab(cx, &f), mission_control());
 }
 
 #[gpui_kit::test]
@@ -1186,7 +1279,7 @@ fn review_fixture(cx: &mut TestAppContext) -> ReviewFixture {
             );
             panel
                 .set_pull_request_review_for_test(RightPanel::hub_reviews_over_for_test(transport));
-            panel.set_tab(RightPanelTab::PullRequests, cx);
+            panel.set_tab(mission_control(), cx);
         });
     });
     dispatch(cx, &f, &decode(body(&f.environment)));
@@ -1544,7 +1637,7 @@ fn pull_request_code_review_keeps_replies_resolution_and_back_working(cx: &mut T
     // A pending draft survives Back and shows again when the pull request reopens.
     let kept = r.draft(cx, "Survives Back");
     back(cx, &r.f);
-    assert_eq!(tab(cx, &r.f), RightPanelTab::PullRequests);
+    assert_eq!(tab(cx, &r.f), mission_control());
     cx.read(|cx| assert!(r.diff.read(cx).pull_request_source().is_none()));
     dispatch(cx, &r.f, &decode(body(&r.f.environment)));
     let index = r.f.conn_server.count() - 1;

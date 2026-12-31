@@ -6,10 +6,102 @@
 
 pub use conn_hub_api::contract::thread_tabs::*;
 
+use crate::layout::{MISSION_CONTROL_ADDON_ID, RETIRED_PULL_REQUEST_ADDON_ID};
+
 /// An id no other tab on any device has.
 #[must_use]
 pub fn random_tab_id() -> TabId {
     TabId::from_random(uuid::Uuid::new_v4().as_u128())
+}
+
+/// Reads the tabs of the retired Pull requests surface as Mission Control's tab, which shows pull
+/// requests now. Older saved files and older apps still have them; nothing here writes them again.
+///
+/// - All of them join one Mission Control tab, in the first one's place. Other tabs stay.
+/// - It points where the selected one of them did, else where Mission Control already did, else at
+///   the saved pull request. A saved inbox named no pull request, so it points nowhere.
+/// - The retired tabs count as closed, so a merge brings none of them back.
+///
+/// Answers the ids of the tabs that joined and the id of the one that stands for them. Reading twice
+/// changes nothing more.
+pub fn translate_retired_tabs(thread: &mut ThreadTabs) -> Option<(Vec<TabId>, TabId)> {
+    let retired = |tab: &Tab| match &tab.kind {
+        TabKind::PullRequests => true,
+        TabKind::Addon(id) => id == RETIRED_PULL_REQUEST_ADDON_ID,
+        _ => false,
+    };
+    let kind = TabKind::Addon(MISSION_CONTROL_ADDON_ID.to_owned());
+    let first = thread.tabs.iter().position(retired)?;
+    let own = thread.tabs.iter().position(|tab| tab.kind == kind);
+    let place = own.map_or(first, |own| own.min(first));
+    let selected = thread.selected.take();
+    let (joined, mut tabs): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut thread.tabs)
+        .into_iter()
+        .partition(|tab| tab.kind == kind || retired(tab));
+
+    let points = |tab: &Tab| match &tab.destination {
+        Some(Destination::PullRequest {
+            host,
+            repository,
+            number,
+        }) => mission_control_pull_request(host.as_str(), repository.as_str(), number.get()),
+        other => other.clone(),
+    };
+    let was_selected = |tab: &&Tab| selected.as_ref() == Some(&tab.id);
+    let own = joined.iter().find(|tab| tab.kind == kind);
+    let destination = joined
+        .iter()
+        .find(was_selected)
+        .and_then(points)
+        .or_else(|| own.and_then(points))
+        .or_else(|| joined.iter().find_map(points));
+    let id = own
+        .map(|tab| tab.id.clone())
+        .or_else(|| TabId::new(&kind.name()))
+        .unwrap_or_else(random_tab_id);
+    let gone: Vec<TabId> = joined
+        .iter()
+        .filter(|tab| retired(tab))
+        .map(|tab| tab.id.clone())
+        .collect();
+    let ids = joined.iter().map(|tab| tab.id.clone()).collect();
+
+    thread.selected = if joined.iter().any(|tab| was_selected(&tab)) {
+        Some(id.clone())
+    } else {
+        selected
+    };
+    tabs.insert(
+        place,
+        Tab {
+            id: id.clone(),
+            kind: kind.clone(),
+            title: own.and_then(|tab| tab.title.clone()),
+            destination,
+        },
+    );
+    thread.tabs = tabs;
+    thread
+        .closed
+        .retain(|closed| *closed != id && !gone.contains(closed));
+    thread.closed.splice(0..0, gone.iter().cloned());
+    thread.closed.truncate(MAX_CLOSED);
+    Some((ids, id))
+}
+
+/// Mission Control's route to one pull request, which it resolves with or without a local project.
+/// `None` for a repository that is not `<owner>/<name>`, which the route cannot name.
+#[must_use]
+pub fn mission_control_pull_request(
+    host: &str,
+    repository: &str,
+    number: u64,
+) -> Option<Destination> {
+    let (owner, name) = repository.split_once('/')?;
+    if name.contains('/') {
+        return None;
+    }
+    Destination::route(&format!("/#/pull-requests/{host}/{owner}/{name}/{number}"))
 }
 
 /// Merges `local` with `remote`, both changed from `base`, the last state this device shared.

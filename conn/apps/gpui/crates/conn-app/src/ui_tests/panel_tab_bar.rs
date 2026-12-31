@@ -14,10 +14,9 @@ use super::{mount_two_thread_app, panel_request, press, render_frames};
 use crate::app::ConnMacApp;
 use crate::panels::header::{surface_ax_slug, surface_label};
 
-const TABS: [RightPanelTab; 7] = [
+const TABS: [RightPanelTab; 6] = [
     RightPanelTab::Files,
     RightPanelTab::Diff,
-    RightPanelTab::PullRequests,
     RightPanelTab::Database,
     RightPanelTab::Device,
     RightPanelTab::Browser,

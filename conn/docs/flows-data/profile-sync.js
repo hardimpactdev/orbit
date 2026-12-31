@@ -52,6 +52,7 @@
       "    %%> Shared thread tabs on another Mac:",
       "    %%> - Every thread's tabs change in the background: no thread is activated, the shown panel is not opened and the keyboard stays where it is",
       "    %%> - A terminal is only joined, never started; a page with typed text stays open here, unshared, when its tab closed elsewhere",
+      "    %%> - A Pull requests tab an older app shared is read as the thread's one Mission Control tab, on that pull request; reading writes nothing, and the next change to that thread closes the retired tab for every app",
       "    %%> - A page that only followed shares nothing until someone uses it here, so redirects and late callbacks do not travel back",
       "  else Stale version (concurrent edit from another device)",
       "    Orbit--xClientA: 409 conn.settings_version_conflict<br/>ProfileError::VersionConflict",

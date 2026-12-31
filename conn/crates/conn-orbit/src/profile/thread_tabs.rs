@@ -15,12 +15,17 @@
 //! changed longest ago. An evicted thread is not closed anywhere: each device keeps its tabs and
 //! what it last shared, and shares the thread again only after another change to it. A thread too
 //! large to share is held back the same way, without holding up the others.
+//!
+//! Tabs of a retired surface are translated when they are read
+//! ([`conn_state::translate_retired_tabs`]), from the profile and from this device's own state
+//! ([`ThreadTabsSync::translate_retired_tabs`]). A thread is written translated only once
+//! something else in it changed.
 
 use std::collections::BTreeSet;
 
 use conn_state::thread_tabs::{
     EnvironmentId, MAX_CLOSED, SCHEMA, SECTION, TabId, ThreadId, ThreadTabs, ThreadTabsSection,
-    merge_thread_tabs, random_tab_id,
+    merge_thread_tabs, random_tab_id, translate_retired_tabs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -82,10 +87,13 @@ fn find<'a>(threads: &'a [ThreadTabs], key: Key<'_>) -> Option<&'a ThreadTabs> {
 }
 
 impl ThreadTabsSync {
-    /// The tab that shows in a thread on the user's devices, as last shared.
-    #[must_use]
-    pub fn selected(&self, environment: &str, thread: &str) -> Option<&TabId> {
-        self.shared(environment, thread)?.selected.as_ref()
+    /// Reads the tabs of retired surfaces that an older app saved here as [`Self::merge`] reads
+    /// the profile's, so one tab is the same tab on both sides of the next merge.
+    pub fn translate_retired_tabs(&mut self) {
+        let sent = self.sent.iter_mut().flat_map(|push| &mut push.threads);
+        for thread in self.shared.iter_mut().chain(&mut self.withheld).chain(sent) {
+            translate_retired_tabs(thread);
+        }
     }
 
     /// A thread's tabs as last shared; `None` when the profile never said anything of them. Known to
@@ -165,7 +173,10 @@ impl ThreadTabsSync {
         local: &[ThreadTabs],
         settings: &OrbitProfileSettings,
     ) -> ProfileResult<ThreadTabsMerge> {
-        let remote = read_section(settings)?;
+        let mut remote = read_section(settings)?;
+        for thread in &mut remote {
+            translate_retired_tabs(thread);
+        }
         // Once the section changed, a push is in it or never will be: its version is taken.
         let version = section_version(settings, SECTION);
         let waiting = self.sent.iter().filter(|push| push.version >= version);
@@ -884,6 +895,78 @@ mod tests {
         }
     }
 
+    /// An older app keeps writing its Pull requests tab. This one reads it as Mission Control's, with
+    /// nothing to push for that alone, also from its own state of before the upgrade. A change to that
+    /// thread closes the retired tab for every app; no other thread is rewritten.
+    #[tokio::test]
+    async fn legacy_pr_tab_restore_from_the_profile() {
+        let wire = wire();
+        let pulls = || Tab {
+            id: TabId::new("pull-requests").expect("an id"),
+            kind: TabKind::PullRequests,
+            title: None,
+            destination: Destination::pull_request("github.com", "acme/app", 7),
+        };
+        let mut older = Vec::new();
+        for id in ["t1", "t2"] {
+            let mut thread = thread(id, &["a"]);
+            thread.tabs.push(pulls());
+            thread.selected = Some(pulls().id);
+            older.push(thread);
+        }
+        let mut nick = Mac::new(&wire, older).await;
+        nick.push().await.expect("an older app shares");
+        let there = Destination::route("/#/pull-requests/github.com/acme/app/7");
+
+        // One Mac joins, and one restarts into this version with what the older one saved.
+        let mut upgraded = Mac::new(&wire, nick.local.clone()).await;
+        upgraded.sync = nick.sync.clone();
+        upgraded.sync.translate_retired_tabs();
+        for thread in &mut upgraded.local {
+            translate_retired_tabs(thread);
+            thread.closed.clear();
+        }
+        let joined = Mac::new(&wire, Vec::new()).await;
+        for mut mac in [joined, upgraded] {
+            for _ in 0..2 {
+                assert!(!mac.pull().await, "reading alone writes nothing");
+                for id in ["t1", "t2"] {
+                    assert_eq!(mac.ids(id), ["a", "addon:orbit"]);
+                    let thread = mac.thread(id);
+                    assert_eq!(thread.tabs[1].destination, there);
+                    assert_eq!(thread.selected, TabId::new("addon:orbit"));
+                }
+            }
+        }
+        assert_eq!(patches(&wire), 1);
+
+        let mut studio = Mac::new(&wire, Vec::new()).await;
+        studio.pull().await;
+        studio.rename("t1", "a", "Changed here");
+        studio.push().await.expect("shares");
+        let stored = |thread: usize| {
+            let section = wire.0.lock().expect("hub").section.clone().expect("stored");
+            let thread = section["threads"][thread].clone();
+            serde_json::from_value::<ThreadTabs>(thread).expect("a thread")
+        };
+        assert!(stored(0).closed.contains(&pulls().id));
+        assert_eq!(stored(1).tabs[1], pulls(), "nothing changed in it");
+
+        // The older app, which merges what is stored as it is, takes the close.
+        let theirs = nick.thread("t1").clone();
+        let theirs = merge_thread_tabs(Some(&theirs), &theirs, Some(&stored(0)));
+        let ids: Vec<_> = theirs.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, ["a", "addon:orbit"]);
+
+        // Closing the tab here brings nothing back.
+        studio.close("t1", "addon:orbit");
+        studio.push().await.expect("shares");
+        for _ in 0..2 {
+            assert!(!studio.pull().await);
+            assert_eq!(studio.ids("t1"), ["a"]);
+        }
+    }
+
     #[tokio::test]
     async fn a_section_this_build_cannot_read_is_left_alone() {
         let wire = wire();
@@ -927,9 +1010,11 @@ mod tests {
         let merge = sync.merge(&[], &settings).expect("the section");
         assert!(!merge.needs_push());
 
+        // As the wire has them: reading translates the kind only older apps still share.
+        let shared = read_section(&settings).expect("the section");
         let mut empty = settings;
         empty.document.remove(SECTION);
-        let merge = sync.merge(&merge.threads, &empty).expect("a first join");
+        let merge = sync.merge(&shared, &empty).expect("a first join");
         let section = merge.section(&empty).expect("valid").expect("changes");
         let sent = &case["request"]["sections"][SECTION]["value"];
         assert_eq!(&Value::Object(section), sent);

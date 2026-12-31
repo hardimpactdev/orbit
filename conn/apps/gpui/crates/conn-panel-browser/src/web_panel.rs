@@ -45,7 +45,7 @@ pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
-const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Maximum time `panel_list_tools(panelId)` waits for an unmounted WebMCP panel to boot and
 /// register its live tools.
@@ -1039,6 +1039,14 @@ fn build_tool_call_js(
     ))
 }
 
+/// Whether `error`, a failed tool call's, says that Conn gave up waiting: for the page to load, or
+/// for the tool.
+#[must_use]
+pub fn is_call_timeout(error: &str) -> bool {
+    (error.starts_with("Tool call '") && error.contains("' timed out after "))
+        || error.starts_with("Web panel did not finish loading within ")
+}
+
 /// Extracts a return value or error message from a CDP `Runtime.evaluate` reply payload.
 fn parse_cdp_eval_reply(reply: &Value) -> Result<Value, String> {
     if let Some(details) = reply.get("exceptionDetails") {
@@ -1213,6 +1221,52 @@ pub enum WebPanelEvent {
     },
     /// A bridged web panel dispatched a validated host shell intent (`POST /conn/host-action`).
     HostAction(super::web_host_bridge::HostPanelAction),
+    /// A bridged web panel asked for a pull request, and hears from `answer` whether it opened.
+    OpenPullRequest {
+        host: String,
+        repository: String,
+        number: i64,
+        answer: HostActionAnswer,
+    },
+}
+
+/// Why a host action did not do what it was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostActionFailure {
+    /// The request itself was at fault, not what it reached.
+    pub invalid: bool,
+    pub message: String,
+}
+
+/// Where the outcome of a host action goes: to the page that asked. The first one counts. A page
+/// whose action is dropped unanswered hears that nothing took it.
+#[derive(Clone)]
+pub struct HostActionAnswer(
+    std::rc::Rc<std::cell::RefCell<Option<oneshot::Sender<Result<(), HostActionFailure>>>>>,
+);
+
+impl HostActionAnswer {
+    /// An answer and where it arrives.
+    #[must_use]
+    pub fn channel() -> (Self, oneshot::Receiver<Result<(), HostActionFailure>>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self(std::rc::Rc::new(std::cell::RefCell::new(Some(tx)))),
+            rx,
+        )
+    }
+
+    pub fn send(&self, outcome: Result<(), HostActionFailure>) {
+        if let Some(tx) = self.0.borrow_mut().take() {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+impl fmt::Debug for HostActionAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostActionAnswer").finish_non_exhaustive()
+    }
 }
 
 struct PendingToolCall {
@@ -1345,7 +1399,6 @@ pub struct WebPanelHost {
     address: Option<String>,
     /// Whether the address is one the user or an agent chose here ([`Self::own_route`]).
     page_use: PageUse,
-    inputs: u64,
     /// The route another Mac moved this tab to, until there is a page to show it.
     route: Option<String>,
     /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
@@ -1658,7 +1711,6 @@ impl WebPanelHost {
             target_url: plan.target_url,
             address: None,
             page_use: PageUse::default(),
-            inputs: 0,
             route: None,
             preview_title,
             preview_handles: Vec::new(),
@@ -1803,7 +1855,6 @@ impl WebPanelHost {
     fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
         match event {
             SurfaceEvent::UserInput { typed } => {
-                self.inputs += 1;
                 let first = if *typed {
                     self.page_use.type_text()
                 } else {
@@ -2171,6 +2222,8 @@ impl WebPanelHost {
         );
         self.page_loaded = true;
         self.load_failure = None;
+        // The document outlived the Conn that saw its keys, so text may wait in it.
+        self.page_use.took_over();
         let url = self.target_url.clone();
         // The live address, a same-document route (`#/tasks`) included: the page was not
         // loaded again, so the configured URL is only a fallback.
@@ -2547,21 +2600,58 @@ impl WebPanelHost {
                     );
                     return;
                 };
-                let outcome =
-                    match super::web_host_bridge::validate_host_action(&capabilities, &action) {
-                        Ok(()) => {
-                            cx.emit(WebPanelEvent::HostAction(action));
-                            ForwardOutcome::Ok {
+                let checked = super::web_host_bridge::validate_host_action(&capabilities, &action);
+                if checked.is_ok()
+                    && let super::web_host_bridge::HostPanelAction::OpenPullRequest {
+                        host,
+                        repository,
+                        number,
+                        ..
+                    } = action
+                {
+                    let (answer, outcome) = HostActionAnswer::channel();
+                    cx.emit(WebPanelEvent::OpenPullRequest {
+                        host,
+                        repository,
+                        number,
+                        answer,
+                    });
+                    let transport = Arc::downgrade(&transport);
+                    cx.spawn(async move |_, _| {
+                        let outcome = match outcome.await {
+                            Ok(Ok(())) => ForwardOutcome::Ok {
                                 result: Value::Null,
+                            },
+                            Ok(Err(HostActionFailure {
+                                invalid: true,
+                                message,
+                            })) => ForwardOutcome::BadRequest { message },
+                            Ok(Err(HostActionFailure { message, .. })) => {
+                                ForwardOutcome::UpstreamConnectionError { error: message }
                             }
+                            Err(_) => ForwardOutcome::HostActionClosed,
+                        };
+                        if let Some(transport) = transport.upgrade() {
+                            reply(outcome, &transport);
                         }
-                        Err((403, message)) => ForwardOutcome::Forbidden {
-                            message: message.to_owned(),
-                        },
-                        Err((_, message)) => ForwardOutcome::BadRequest {
-                            message: message.to_owned(),
-                        },
-                    };
+                    })
+                    .detach();
+                    return;
+                }
+                let outcome = match checked {
+                    Ok(()) => {
+                        cx.emit(WebPanelEvent::HostAction(action));
+                        ForwardOutcome::Ok {
+                            result: Value::Null,
+                        }
+                    }
+                    Err((403, message)) => ForwardOutcome::Forbidden {
+                        message: message.to_owned(),
+                    },
+                    Err((_, message)) => ForwardOutcome::BadRequest {
+                        message: message.to_owned(),
+                    },
+                };
                 reply(outcome, &transport);
             }
             ForwardKind::Rpc { method, payload } => {
@@ -3066,17 +3156,10 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
-    /// Whether there is a document here, or one that an earlier Conn left may still come.
+    /// Whether a page that an earlier Conn left may still come: what was typed in it is not known.
     #[must_use]
-    pub fn may_have_document(&self) -> bool {
-        self.page_loaded || self.session_opening || self.recovered.is_some()
-    }
-
-    /// How often the user pressed a key or button in the page. An answer of the page is out of date
-    /// once this changed.
-    #[must_use]
-    pub fn inputs(&self) -> u64 {
-        self.inputs
+    pub fn may_recover_page(&self) -> bool {
+        self.session_opening || self.recovered.is_some()
     }
 
     /// The address the page is at or loads next.
@@ -3704,7 +3787,7 @@ impl WebPanelHost {
             let _ = this.update(cx, |host, cx| {
                 if let Some(pos) = host.pending_tool_calls.iter().position(|c| c.id == id) {
                     let pending = host.pending_tool_calls.remove(pos);
-                    let message = host.surface.read(cx).unavailable_reason().map_or_else(
+                    let message = host.page_unavailable_reason(cx).map_or_else(
                         || {
                             format!(
                                 "Web panel did not finish loading within {}s.",
@@ -3809,8 +3892,8 @@ impl WebPanelHost {
         if ready.is_empty() {
             return;
         }
-        // Drain cold-queued tool calls strictly in FIFO order so prerequisite state transitions
-        // (such as `open_inbox` before `get_pr_state`) complete before subsequent calls dispatch.
+        // Drain cold-queued tool calls strictly in FIFO order, so what one of them changes in the
+        // page is there before the next one runs.
         conn_ui::RT.spawn(async move {
             for (cdp, call) in ready {
                 let eval_rx = evaluate_tool_call_on_cdp(

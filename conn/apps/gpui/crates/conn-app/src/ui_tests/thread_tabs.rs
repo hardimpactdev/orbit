@@ -79,9 +79,11 @@ impl Hub {
         });
         let radar = locked(&self.radar).get(&id).cloned();
         let mut items = radar.unwrap_or_else(|| vec![default]);
-        let pulls = crate::panels::addons::PULL_REQUEST_ADDON_ID;
-        let pulls = crate::panels::addons::hosted_panel_row_for_test(pulls);
-        items.push(pulls);
+        items.push(json!({
+            "id": conn_state::MISSION_CONTROL_ADDON_ID, "driver": "orbit",
+            "name": "Mission Control", "url": "https://mission-control.test/app/",
+            "capabilities": ["api.send"], "webmcp": true,
+        }));
         let mut settings = json!({
             "workspaces": [],
             "panels": {"schema": 2, "items": items},
@@ -451,9 +453,11 @@ fn thread_tabs_round_trip_configured_menu(cx: &mut TestAppContext) {
             lines: Some(lines),
         };
         app.show_source_location(&location, cx);
-        let link = "https://github.com/acme/app/pull/7".to_owned();
-        app.open_pull_request_detail(None, "acme/app".to_owned(), 7, link, cx);
+        let tab = RightPanelTab::Addon(conn_state::MISSION_CONTROL_ADDON_ID.to_owned());
+        app.select_right_panel_tab(tab, cx);
     });
+    let mission_control = pages::mission_control(cx, &nick, &owner);
+    pages::goes(cx, &mission_control, "/#/pull-requests/app/7");
     agent_opens(cx, &nick, twin, "https://docs.test/guide");
     let request = json!({
         "requestId": "agent-diff", "threadId": THREAD, "panel": "diff", "focusWindow": false,
@@ -476,7 +480,7 @@ fn thread_tabs_round_trip_configured_menu(cx: &mut TestAppContext) {
         "files",
         "addon:radar",
         "file",
-        "pull-requests",
+        "addon:orbit",
         "browser",
         "diff",
     ];
@@ -495,7 +499,7 @@ fn thread_tabs_round_trip_configured_menu(cx: &mut TestAppContext) {
             None,
             Destination::route("/runs?view=failed"),
             Destination::file("src/main.rs", Some(42)),
-            Destination::pull_request("github.com", "acme/app", 7),
+            Destination::route("/#/pull-requests/app/7"),
             url("https://docs.test/guide"),
             None,
         ]
