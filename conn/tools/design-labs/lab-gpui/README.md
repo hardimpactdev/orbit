@@ -16,9 +16,9 @@ These designs are approved for the Mac app:
 
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
-- **Mission Control:** its [navigation](#navigation), the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects) and [Instances](#instances), each with the pages of what is in it.
+- **Mission Control:** its [navigation](#navigation), the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity), each with the pages of what is in it.
 
-Still being designed, so not to be built from the lab yet: Mission Control's other pages (Routes, Firewall, Runners, Processes, Schedules, Databases, Operations, Activity, AI router), Tasks and Pull requests.
+Still being designed, so not to be built from the lab yet: Mission Control's other pages (Routes, Firewall, Runners, Processes, Schedules, Databases, Operations, AI router), Tasks and Pull requests.
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
@@ -537,7 +537,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 ## The approved pages of Mission Control
 
-The [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects) and [Instances](#instances), each with the pages of what is in it. The sidebar and the breadcrumbs around them are under [Navigation](#navigation), bars, buttons and fields under [Parts](#parts). Everything shown is invented. How a page is made in the lab, and which file has which data, is in [its guide](src/mock/mission-control/README.md).
+The [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects), [Instances](#instances) and [Activity](#activity), each with the pages of what is in it. The sidebar and the breadcrumbs around them are under [Navigation](#navigation), bars, buttons and fields under [Parts](#parts). Everything shown is invented. How a page is made in the lab, and which file has which data, is in [its guide](src/mock/mission-control/README.md).
 
 They were made for a panel that fills the window; every width below is the page's, without the sidebar (209px with its line).
 
@@ -553,8 +553,8 @@ They were made for a panel that fills the window; every width below is the page'
 **The page of one thing** has one order everywhere: breadcrumb (37px, stays); title (18/24 medium, 16px under it) with its actions; 8px under it one line of facts (14/20, muted, a `·` between two), only what one needs at first sight, which the properties do not say again; notices in the same type; tabs (stay under the breadcrumb); then in the first tab the rows about this thing, a group "Properties", and the rest. All words start 12px from the page's edge. A page without tabs has the same order.
 
 - **Groups:** no container and no ground of their own; from edge to edge, 12px apart, each under a 28px title (13/20 semibold, its count 12px muted), what is in it 4px under that. From 720px two stand side by side with a 1px line between them; a table with many columns has both sides.
-- **Tables** have one style and touch both sides of the page or of their column, all on the page's own ground: headings 29px, 11px medium in capitals with 0.08em spacing, muted with 10% of the text colour, with a 1px `--list-line` line under them and none over them; rows 29px with their line, 13/20, the same line between them and none under the last; a row with a second line 46px. Letters stand in the middle: 9px over a capital and 9px under the baseline, for which there is a pixel more under the words than their line box has. **Right under a bar** the headings are 28px, so that they start as far under the search as the first words of a row of the recording under its line, 13px. **Values** have the text's colour, states such as "Active" and meters in good shape too; muted are only headings, a dash for nothing, a row's second line, counts, and the name before a meter. On a list's page the first words stand 16px from the edge, under the search's drawn icon, on an item's page 12px, under its title; the headings stick under the bar. A heading sorts, a second click turns the order.
-- **A column that does not fit** is left out, and what matters of it stands in a second line (12/16, muted) under all columns; the row is then 46px.
+- **Tables** have one style and touch both sides of the page or of their column, all on the page's own ground: headings 29px, 11px medium in capitals with 0.08em spacing, muted with 10% of the text colour, with a 1px `--list-line` line under them and none over them; rows 31px with their line, 13/20, the same line between them and none under the last. **Headings and rows have the same space,** 9px over their words and 9px under them. In a row a line of text, 20px high, starts 5px under the top and ends 5px over the line, so every baseline is 19px under the top, that of the 12px figures beside a meter and of 12px code too. An icon, a meter, a switch and a 24px button have their middle on that of the line, 15px under the top, and make no row higher. The last row has a pixel of room in place of its line. What stands in place of rows ("No activity matches.") is as high as one. **Right under a bar** the headings are 28px, so that they start as far under the search as the first words of a row of the recording under its line, 13px. **Values** have the text's colour, states such as "Active" and meters in good shape too; muted are only headings, a dash for nothing, a row's second line, counts, and the name before a meter. On a list's page the first words stand 16px from the edge, under the search's drawn icon, on an item's page 12px, under its title; the headings stick under the bar. A heading sorts, a second click turns the order.
+- **A column that does not fit** is left out, and what matters of it stands in a second line (12/16, muted) under all columns. The row is then 48px with its line: 5px, 20px for the first line, 16px for the second, 6px. The other cells stand beside the first line. A row that has nothing to say there stays at 31px.
 - **Colour:** a normal state is words in the text's colour, muted in a line of facts. Amber differs or needs a look, blue with its turning icon is being worked on, red is broken or needs a person; always with an icon or words.
 
 #### Rows of the recording
@@ -570,11 +570,11 @@ One recording of the fleet for all these pages. A row is the same wherever it st
 | Height | 93px, on the Dashboard 88px where there are three names, 113px for visitors. On a list 10% of the window's height, from 93 to 144px, never what the list leaves over; on the Dashboard the rows share a high window's room |
 
 - **Period:** Last 24 hours (24 columns of an hour), 7 days (56 of three hours), 30 days (30 days). One choice for all pages, kept from one to the next. The column that still runs is at 55%.
-- **Forms:** *columns* for what happened, a 1.5px step with a soft fill (30 to 12%), 2px apart, at most 24px wide, 24px free over the highest for its figure. A *level*, steps without a gap, for how many there are; its scale goes to 6 at least on a thing's page. *Lines* of 1.5px for how full a machine is, on a full scale from 0 to 100%. A line and a level break where nothing was measured.
+- **Forms:** *columns* for what happened, a 1.5px step with a soft fill (30 to 12%), 2px apart, at most 24px wide, 24px free over the highest for its figure. A *level*, steps without a gap, for how many there are; its scale goes to 6 at least on a thing's page. *Lines* of 1.5px for how full a machine is, on a full scale from 0 to 100%. A line and a level break where nothing was measured. A *range* for how long something takes: a column from what is usual, a bright step, up to what the slowest 5% take, on a scale where every tenfold is as long.
 - **Colours of a chart:** the muted text colour. Red is the part that failed or needs a person, at the foot. The machines that lead a row have one of two hues, the same in every row: violet `#9585dc` / `#6f5fcb` and teal `#2ea39a` / `#008f84` (dark / light). From seven machines the others stand back at 50%. One line alone has no hue.
 - **A moment:** pointing at a chart draws one line through all rows, its name over the axis ("Sat 26 Dec, 09:00–12:00"), and every number and name becomes that moment's. Leaving gives the period back. A finger leaves the moment to be read.
 - **A name** that is pointed at draws its part in every row that has it, and the rest stands back at 35%. A machine's line can be pointed at too, within 10px.
-- **Rows and list** point at each other: a name or a line marks its lines in the table with the hover fill, a line of the table its names and its part of the charts. A name, a line and a row's number lead to the thing itself. Nothing leads to the page one is on.
+- **Rows and list** point at each other: a name or a line marks its lines in the table with the hover fill, a line of the table its names and its part of the charts. A name, a line and a row's number lead to the thing itself. Nothing leads to the page one is on. On [Activity](#activity), whose names are no things, they narrow the list instead.
 - **On the page of one thing** the names are what its number is made of, and come to it: what ran on a machine at its highest hour, what a deployment waited for. They mark their line in the page's own table.
 
 | Keyboard | |
@@ -603,6 +603,12 @@ The lab invents these. Build the row with what there is, and leave out what is n
 | Vulnerabilities | advisories of a project's locked packages, as they are now, and whether a machine's kernel has a security update. Not known are those of a machine's other packages, how many there were at an earlier moment, and what is accepted, exposed or being fixed |
 | Updates | known are what maintenance changed on a machine (its 100 newest receipts), the version a tool could have, and whether a machine waits for a restart. Not known are since when something is behind, and how many were at an earlier moment |
 | Tokens of each model over time | tokens are known by hour and by day for all models together |
+| Activity: how many commands, by command and by caller | not counted. The Hub has only the records: `activity-list` gives 200 at most at a time, narrowed by `command`, `caller_node`, `status` and `since`, so counting them means reading all. Cheap would be a counter that the Hub raises when it writes a record, by command, caller and result (`orbit_hub_commands_total`), which Prometheus reads as it reads the task figures: some hundred series, no query. Successful reads are recorded once a minute at most and left out of the list, so a counter should leave them out too, or count them apart; the row says that they are not in it |
+| Activity: failed ones, and as what | the same counter, with the error's code where there is one. The codes are a fixed set of the Hub's own, but by command, caller and code there can be many: count the code without the caller. Who gave a failed one is then known by command, not by code |
+| Activity: what stands out | nothing the Hub works out. The page compares the counters of the period with those of the one before. Since when something fails is the first hour in which its counter rose; who gives it comes from the newest records |
+| Activity: how long, usually and at the slowest 5% | each record has its `duration_ms`. Over time it needs a histogram of it by command, whose steps have to reach from a millisecond to a minute, each about three times the last: ten series for each command. By caller it is not worth its price: show the slowest commands there |
+| Activity: how long a job took | not here. A command that starts a job is answered at once, and in its record succeeds whatever becomes of the job. What the Hub notes when a deployment ends (`instance.deploy`, with the whole length and no caller) is not a command: the page leaves it out, it is in Operations |
+| Activity: narrowing the list | `activity-list` can do command, caller, status and since. It lacks an end for a moment (`until`), the error's code, the shortest duration with the slowest first, "no caller", and how many there are |
 
 The rows of the pages that are not approved yet:
 
@@ -620,15 +626,9 @@ The rows of the pages that are not approved yet:
 | Slow queries | not measured. PostgreSQL has them with `pg_stat_statements`, MySQL in its status counters and slow log. As figures by database, never the queries: those can hold what people wrote |
 | Size of a database | not kept. It can be asked for at the same time as the connections |
 | Last backup | not known. Orbit backs up only the Hub's own database. A backup of a project is a Schedule whose command means nothing to Orbit: it would have to be told which databases a Schedule copies, and then has its last run |
-| Activity: how many commands, by command and by caller | not counted. The Hub has only the records: `activity-list` gives 200 at most at a time, narrowed by `command`, `caller_node`, `status` and `since`, so counting them means reading all. Cheap would be a counter that the Hub raises when it writes a record, by command, caller and result (`orbit_hub_commands_total`), which Prometheus reads as it reads the task figures: some hundred series, no query. Successful reads are recorded once a minute at most and left out of the list, so a counter should leave them out too, or count them apart; the row says that they are not in it |
-| Activity: failed ones, and as what | the same counter, with the error's code where there is one. The codes are a fixed set of the Hub's own, but by command, caller and code there can be many: count the code without the caller. Who gave a failed one is then known by command, not by code |
-| Activity: what stands out | nothing the Hub works out. The page compares the counters of the period with those of the one before. Since when something fails is the first hour in which its counter rose; who gives it comes from the newest records |
-| Activity: how long, usually and at the slowest 5% | each record has its `duration_ms`. Over time it needs a histogram of it by command, whose steps have to reach from a millisecond to a minute, each about three times the last: ten series for each command. By caller it is not worth its price: show the slowest commands there |
-| Activity: how long a job took | not here. A command that starts a job is answered at once, and in its record succeeds whatever becomes of the job. What the Hub notes when a deployment ends (`instance.deploy`, with the whole length and no caller) is not a command: the page leaves it out, it is in Operations |
-| Activity: narrowing the list | `activity-list` can do command, caller, status and since. It lacks an end for a moment (`until`), the error's code, the shortest duration with the slowest first, "no caller", and how many there are |
 | Rules not in place | the Hub's own `drift` of each rule, with when that was last read. How many there were earlier is not kept |
 
-Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, the last table on the 31st.
+Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, Activity and the last table on the 31st.
 
 ### Dashboard
 
@@ -756,7 +756,7 @@ An instance [in production](http://127.0.0.1:5800/?panel=mission-control&view=in
 - **Facts:** status, Awake or Asleep, the domain, which opens it, with its copy button.
 - **Actions:** the period, on Overview only; "⋯" with Deploy, Profile, Sleep or Wake, and Enable or, red, Disable analytics.
 - **Overview, in production:** Visitors by page, Production deployments by what they waited for. **In development:** CPU and Memory as a share of its machine, the same as on the machine's page, by its processes and "Its other programs"; they mark their line in Processes.
-- **Then** Properties beside Top pages, which follow the page's period; Deployments, seven rows high with a fade where there are more; the operation that runs or ran last; Processes; Schedules; Queue and its Jobs; the application log. What an instance does not have has no card.
+- **Then** Properties beside Top pages, which follow the page's period; Deployments, seven rows high (246px with the headings; where they have a second line five, 269px) with a 24px fade where there are more; the operation that runs or ran last; Processes; Schedules; Queue and its Jobs; the application log. What an instance does not have has no card.
 - **[A deployment](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-production&section=deployment&sub=4131)** has its state under the title, Properties, and its log, which a phase narrows.
 - **Dependencies** are the project's, for this instance's checkout.
 
@@ -767,6 +767,52 @@ An instance [in production](http://127.0.0.1:5800/?panel=mission-control&view=in
 | Its log | `state.mission-control.instanceLog`: `empty`, `not read`, `revoked` |
 | An action that does not start | `state.mission-control.instanceAction=fail` |
 | Profile | `state.mission-control.instanceProfile`: `ok`, `request fails`, `not profiled`, `loading` |
+
+### Activity
+
+[The page](http://127.0.0.1:5800/?panel=mission-control&view=activity) lists every command that someone or something gave Orbit. The long jobs that Orbit carries out are in Operations; a command that started one leads there. It opens with what stands out, then Failed, Commands and Duration. They are counted from the records of the list, so a number over it is as many lines in it.
+
+- **Page bar:** "By command" and "By caller" as a switch, a line, the period. The switch changes the names of all three rows. What has no caller is "Orbit itself".
+- **What stands out,** 36px with its line, 13/20 muted: a red or amber icon, then one or two sentences that begin with an underlined name: "instance:wake fails since today 12:00 with host_unavailable, given by node-1." Below 980px each has a line of its own, 56px in all; below 560px there is only the first, on two lines. Its place is the same while it loads and [with nothing to tell](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.dashboardState=all%20clear). It compares the period with the one before, in this order:
+
+| It says | when |
+| --- | --- |
+| fails since, red; failed often, amber | a command failed with the same error at least 8 times, and 3 times as often as before. It is red and comes first if the last time was within 2 hours. "Given by" is there if 9 of 10 have one caller |
+| usually takes, was | half of a command's calls take twice as long as before, and over 100ms, with 20 calls in both periods |
+| The slowest 5% take over, was | of all commands: twice as long as before, and over a second |
+| gives so many times as many commands | a caller gave at least 100, and twice as many as before |
+
+| Row | Number, and beside it | Words under it | Chart | Names |
+| --- | --- | --- | --- | --- |
+| Failed | how many; change, red from a quarter more | the share of all, and before | columns, red. The scale goes at least to a tenth of the busiest column of Commands | the command, its error as the note, how often. By caller: "mostly instance:wake" |
+| Commands | how many; change, never coloured | "Reads are not counted" | columns | the most used, with their change from 10% on |
+| Duration | what half of them take at most; "usually" | "Slowest 5% over 263ms", amber where that has doubled | range, with lines at 10ms and 1s | the slowest: "usually 120ms", and what their slowest 5% take |
+
+- **A press narrows the list:** a name to its command, caller or error; the number of Failed to all that failed; the number of Duration to the slowest 5%, the slowest first; a moment to its hours; what stands out to the records behind it. A second press gives all back. What is chosen stays marked in the rows. A chosen moment stays with the names that were behind it, and holds when a name is pressed too. A name's tooltip says how many there were before.
+- **List bar:** search (what the list and a record say); Status, Command, Caller and Target; Error, Duration and Time only while a press has set them; "46 of 4,852", which gives all back; Refresh. While something is chosen the unused filters are their icons. Below 900px all are, and a line of 28px under the bar says "46 of 4,852: Failed · instance:wake · …" with "Show all".
+
+| Column | From | Content |
+| --- | --- | --- |
+| Time | 620px | "39s ago", "Today 09:14", "Sat 10:02"; the newest first |
+| Command | | shares the rest |
+| Status | | Succeeded; Running blue; Failed red |
+| Caller | 620px | "Orbit" where there is none |
+| Target | 620px | the node, or a dash |
+| Duration | 620px | at the right; a dash while it runs |
+| Error / Job | 760px | shares the rest: the error's code, or "Operation 8844", which opens it |
+
+The other columns are as wide as their words. What is left out stands in the second line: when, the error, "node-1 → node-2", how long. 50 records load at a time, the next near the end. Time and Duration sort all of them, the others what is loaded.
+
+- **The end of the list,** muted: how many are shown, "End of the last 7 days." and what the page is of. "Load older activity" goes on into what was before the period.
+- **New records** come in at the top. Who has scrolled down keeps their place, and a button in the middle under the headings says "3 new".
+
+[One record](http://127.0.0.1:5800/?panel=mission-control&view=activity&item=48222) has the command with its copy button as the title, its state under it, and what went wrong as a notice; then Properties beside Stored properties, the names and values that were kept with it, in 12px JetBrains Mono, each with a copy button while it is pointed at. It has no rows and no tabs.
+
+| State | |
+| --- | --- |
+| What stands out | [much](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=many%20errors), [nothing](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.dashboardState=all%20clear), [nothing to compare with](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.dashboardState=new) |
+| List | [loading](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=error), [none](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=empty), [not refreshed](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=refresh%20failed), [older ones failed](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=older%20failed), [new ones come in](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.activityState=arriving) |
+| Rows | [loading](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.dashboardState=loading), [one failed](http://127.0.0.1:5800/?panel=mission-control&view=activity&state.mission-control.dashboardState=one%20part%20failed) |
 
 ## Mission Control pages
 
@@ -980,7 +1026,7 @@ A job that GitHub never ended stays `in_progress` in the answer for weeks. Leave
 
 `npm run check:mission-control` proves this section and the [parts](#parts) it is built from. It builds the lab and serves that build, so nothing reloads under it, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
 
-The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: one order on every page of one thing, one style for every table, rows with the Dashboard's numbers, no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property. From 360 to 2100px one row height in every list, no number cut in the names of a row, and rows that stand where they stood while they loaded.
+The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: one order on every page of one thing, one style for every table, rows with the Dashboard's numbers, no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property. In every table the headings are 28 or 29px high, the words of every row have their baseline 19px under its top, and what stands beside them its middle at 15px. From 360 to 2100px every row of a list is 31px high, or 48px with a second line, no number cut in the names of a row, and rows that stand where they stood while they loaded.
 
 ## Live GPUI states
 

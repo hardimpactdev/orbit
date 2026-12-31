@@ -16,11 +16,15 @@
 .mcx-instances-scroll {
   --more: 0px;
   /* The headings and seven rows. */
-  max-height: 279px;
+  max-height: calc(var(--mcx-head) + 7 * var(--mcx-row));
   overflow: hidden auto;
   scrollbar-width: none;
   scroll-padding-block: var(--mcx-head) 24px;
   mask-image: linear-gradient(to bottom, #000 calc(100% - var(--more)), transparent);
+}
+/* As much of rows with a second line is five of them. */
+.mcx-instances-scroll:has(.mcx-row-detail) {
+  max-height: calc(var(--mcx-head) + 5 * (var(--mcx-row) + 17px));
 }
 .mcx-instances-scroll[data-more] {
   --more: 24px;

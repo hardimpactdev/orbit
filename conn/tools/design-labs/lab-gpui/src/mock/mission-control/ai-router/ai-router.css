@@ -27,7 +27,9 @@
 }
 .mcx-ai-router-switch {
   display: inline-flex;
-  vertical-align: middle;
+  align-items: center;
+  height: 20px;
+  vertical-align: top;
 }
 .mcx .mcx-ai-router-foot {
   margin: 0;

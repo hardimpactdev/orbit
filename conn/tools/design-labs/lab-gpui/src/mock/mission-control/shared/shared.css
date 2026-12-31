@@ -2,10 +2,11 @@
    stand `--control-inset` from the page's edges, and words start 12px from them. */
 .mcx {
   --mcx-text: calc(12px - var(--control-inset));
-  /* A table's space over and under its words, and with it the height of a row, its headings' too, line included: 29px,
-     an input's and one more under the words, so that letters stand in the middle. */
+  /* A table's space over and under its words, the same in its headings and its rows, and with it their heights, line
+     included: 29px around the headings' 11px words, 31px around a row's 13px. */
   --mcx-space: 9px;
   --mcx-head: calc(2 * var(--mcx-space) + 11px);
+  --mcx-row: calc(2 * var(--mcx-space) + 13px);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -117,8 +118,8 @@
   white-space: nowrap;
 }
 /* On a page its words start under the drawn icon of the search over them, and end as far from the other side. A row is
-   as high as `--mcx-space` gives over and under its words, from capital top to baseline: a 20px line of them stands
-   5px into its own box at both ends. */
+   as high as `--mcx-space` gives over and under its words: a 20px line of them stands 4px into that space at both
+   ends. */
 .mcx-table {
   --mcx-edge: calc(var(--control-inset) + var(--field-pad) + 2px);
   font-size: 13px;
@@ -133,14 +134,14 @@
 }
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table td:has(> .mcx-row-detail) {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+  padding-block: calc(var(--mcx-space) - 4px) calc(var(--mcx-space) - 3px);
 }
 /* That line runs on under all of the columns, whose own words stand beside the first line. */
 .mcx .mcx-table[data-across] {
   container-type: inline-size;
 }
 .mcx .mcx-table[data-across] tr:has(.mcx-row-detail) > td {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+  padding-block: calc(var(--mcx-space) - 4px) calc(var(--mcx-space) - 3px);
   vertical-align: top;
 }
 .mcx .mcx-table[data-across] td:has(> .mcx-row-detail) {
@@ -152,11 +153,9 @@
   /* It makes no column wider. */
   margin-inline-end: -100cqw;
 }
-.mcx .mcx-table[data-across] tr:has(.mcx-row-detail) .mcx-meter {
-  line-height: 20px;
-}
+/* What stands in place of rows is as high as one. */
 .mcx .mcx-table > .mcx-nothing {
-  padding-block: calc(var(--mcx-space) - 5px);
+  padding-block: calc(var(--mcx-space) - 4px) calc(var(--mcx-space) - 3px);
 }
 /* A page's own table starts at the bar's line, so that its headings are as far under it as over their own,
    and they stay there while the rows scroll. What stands before the table keeps its space under the bar. `.mcx-list` is
@@ -223,8 +222,24 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
+/* Without a pixel of its own under the words, they stand at a whole one: 5px from the row's top, as over a second line. */
 .mcx .mcx-table td {
-  height: var(--mcx-head);
+  height: var(--mcx-row);
+  padding-bottom: 0;
+}
+/* A meter's smaller words stand on the line of the others. */
+.mcx .mcx-table td .mcx-meter {
+  line-height: 20px;
+  vertical-align: top;
+}
+/* A button is higher than its line, and moves no words. */
+.mcx .mcx-table td :is(.lab-inline-button, .mc-property-link) {
+  margin-block: -2px;
+  vertical-align: top;
+}
+/* The last row has room in place of its line, so that its words stand as high as the others'. */
+.mcx .mcx-table :where(tbody tr:last-child) td {
+  padding-bottom: 1px;
 }
 /* Right under a bar the headings start as far under the search as the words of a row of the recording under its line. */
 .mcx .mcx-body > .mcx-table th,

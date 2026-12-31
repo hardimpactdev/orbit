@@ -166,8 +166,39 @@ const look = () => {
     const head = cell.tagName === "TH";
     if (style.fontSize !== (head ? "11px" : "13px") && !cell.dataset.mono) fail("table", `${head ? "a heading" : "a cell"} of ${style.fontSize}`, cell.closest("table"));
     if (head && style.textTransform !== "uppercase") fail("table", "a heading not in capitals", cell.closest("table"));
-    // An input's 28px and one more, or without it right under a bar; a row with a second line is higher.
-    if (box.height < 27.5 || (head && box.height > 29.5)) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
+    // 9px over and under the words: 29px for headings, or 28px right under a bar, and 31px for a row, or more with a second line.
+    if (head ? box.height < 27.5 || box.height > 29.5 : box.height < 30.9) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
+  }
+
+  // The words of every row stand in its middle, on one line, whatever stands beside them: 19px under the row's top.
+  for (const cell of root.querySelectorAll(".mcx-table tbody td")) {
+    if (!visible(cell)) continue;
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    let words = walker.nextNode();
+    while (words && (!words.data.trim() || !visible(words.parentElement) || words.parentElement.closest(".mcx-sr"))) words = walker.nextNode();
+    if (!words) continue;
+    const [line, foot] = [document.createElement("span"), document.createElement("i")];
+    foot.style.cssText = "display: inline-block; width: 0; height: 0";
+    words.replaceWith(line);
+    line.append(words, foot);
+    const at = foot.getBoundingClientRect().bottom - cell.getBoundingClientRect().top;
+    line.replaceWith(words);
+    if (Math.abs(at - 19) > 0.3) fail("table", `"${words.data.trim().slice(0, 24)}" stands ${at.toFixed(1)}px under its row's top, not 19`, cell.closest("table"));
+  }
+  // What stands beside them has its middle on theirs, 15px under the row's top.
+  for (const part of root.querySelectorAll(".mcx-table tbody td :is(.icon, .state-icon, .lab-inline-button, .mcx-switch, .mcx-meter > i)")) {
+    if (!visible(part) || part.closest(".mcx-row-detail")) continue;
+    const [box, cell] = [part.getBoundingClientRect(), part.closest("td")];
+    const at = box.top + box.height / 2 - cell.getBoundingClientRect().top;
+    if (Math.abs(at - 15) > 0.6) fail("table", `the middle of ${part.className} is ${at.toFixed(1)}px under its row's top, not 15`, cell.closest("table"));
+  }
+  // Deployments and jobs end with a whole row: the seventh, or the fifth of those with a second line.
+  for (const list of root.querySelectorAll(".mcx-instances-scroll")) {
+    const rows = [...list.querySelectorAll("tbody tr")];
+    const end = list.getBoundingClientRect().bottom;
+    const whole = rows.filter((row) => row.getBoundingClientRect().bottom < end + 0.5).length;
+    const want = Math.min(list.querySelector(".mcx-row-detail") ? 5 : 7, rows.length);
+    if (visible(list) && whole !== want) fail("table", `${whole} of ${rows.length} rows are in view, not ${want}`, list);
   }
 
   // What says a state, and with which colour.
@@ -800,7 +831,7 @@ const WIDTHS = [2100, 1700, 1500, 1300, 1180, 1100, 1000, 900, 800, 700, 560, 44
 /** Every page whose list is a table. */
 const LISTS = "nodes routes firewall projects instances processes schedules databases operations activity ai-router".split(" ");
 
-/** Runs in the page. All rows of a list are as high: 29px, or 46px with a second line, which then has words. */
+/** Runs in the page. All rows of a list are as high: 31px, or 48px with a second line, which then has words. */
 const heights = async (view) => {
   const problems = [];
   await go(`panel=mission-control&view=${view}`);
@@ -812,7 +843,7 @@ const heights = async (view) => {
     const line = row.querySelector(".mcx-row-detail");
     const height = row.getBoundingClientRect().height;
     // The last one has no line under it, which shows where its words make it higher
-    const want = !line ? 29 : at === rows.length - 1 ? 45 : 46;
+    const want = !line ? 31 : at === rows.length - 1 ? 47 : 48;
     if (line && !line.textContent.trim()) problems.push({ rule: "row height", what: "room for a second line that has no words", where: view });
     else if (Math.abs(height - want) > 0.1) problems.push({ rule: "row height", what: `a row ${height}px high, not ${want}`, where: `${view}: ${row.textContent.slice(0, 40)}` });
   }

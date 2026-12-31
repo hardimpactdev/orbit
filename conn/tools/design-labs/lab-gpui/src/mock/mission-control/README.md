@@ -77,7 +77,8 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
 `selected` marks a row, `align: "end"` is for figures. Every table has one style and touches both sides of its page or column: a row has
-9px (`--mcx-space`) over and under its letters, 29px in all, and small headings in capitals with a line under them, on the page's ground. Values have the text's colour. On a page its words start under the
+9px (`--mcx-space`) over and under its words, 31px in all (`--mcx-row`), and small headings in capitals with the same space, 29px (`--mcx-head`), and a line under them, on the page's ground.
+What is some rows high is counted in these two. What stands in a cell leaves the words on their line: a control higher than its 20px takes the rest as a negative margin. Values have the text's colour. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
 A list is one table: what its lines have in common, a node or a day, is a column and not a group. When something happened
 is `<Moment>` (`processes/workload.tsx`): "12m ago" within the hour, then "Today 09:14", "Yesterday 20:32", "Sat 10:02",
@@ -298,7 +299,7 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Tables:** rows 29px, from edge to edge of the page or column, with a 1px line under the
+- **Tables:** headings 29px, rows 31px, or 48px with a second line, from edge to edge of the page or column, with a 1px line under the
   headings and between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
 - **Groups:** no container: the page's ground, a title, 12px between them, and a 1px line between two columns.

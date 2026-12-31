@@ -126,6 +126,7 @@
 }
 .mcx-nodes-actions {
   display: inline-flex;
+  vertical-align: top;
 }
 .mcx-table [data-differs] {
   color: var(--state-warning);
