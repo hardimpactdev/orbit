@@ -1219,6 +1219,91 @@ mod tests {
         assert_eq!(usable(&state).await, None);
     }
 
+    /// The UDP socket `port`, once the bus that stopped there let go of it. None: another test was faster, so it is taken too.
+    async fn take(port: u16) -> Option<tokio::net::UdpSocket> {
+        let freed = async {
+            loop {
+                match tokio::net::UdpSocket::bind(("127.0.0.1", port)).await {
+                    Ok(socket) => return socket,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), freed)
+            .await
+            .ok()
+    }
+
+    /// The bus of the tests counts on no port that is free for another test meanwhile. What its clients dial stays bound while it
+    /// is down, and it starts while somebody has the port where it listened before.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_live_bus_starts_while_its_former_port_is_taken(app: Application) {
+        use std::sync::atomic::Ordering;
+
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        let key = NodeKey::generate().unwrap();
+        node("a", "10.44.0.21").await;
+        node("b", "10.44.0.22").await;
+        node("c", "10.44.0.23").await;
+        db::set_nats_key("c", &key.public()).await.unwrap();
+        let bound = |bus: &LiveBus, address: &str| {
+            assert_eq!(bus.port.load(Ordering::SeqCst), 0, "it is down");
+            let hub = state.bus_link.dialed(bus_at(address)).port;
+            for port in [hub, bus.direct.port()] {
+                let taken = std::net::UdpSocket::bind(("127.0.0.1", port));
+                let taken = taken.expect_err("another test can take the port");
+                assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+            }
+        };
+
+        let mut first = LiveBus::down(&state, "10.44.0.21").await;
+        let mut late = LiveBus::down(&state, "10.44.0.22").await;
+        bound(&first, "10.44.0.21");
+        hold("a").await;
+        laravel::task::spawn(follow(state.clone()));
+        first.start().await;
+        until(&state, Some("10.44.0.21")).await;
+        let client = agent(&first, &state, "c", &key).await;
+        on(&client).await;
+
+        let former = first.port.load(Ordering::SeqCst);
+        first.stop().await;
+        until(&state, None).await;
+        off(&client).await;
+        bound(&first, "10.44.0.21");
+        let squatter = take(former).await;
+        first.start().await;
+        until(&state, Some("10.44.0.21")).await;
+        on(&client).await;
+
+        bound(&late, "10.44.0.22");
+        late.start().await;
+        db::delete_role("a", BUS_ROLE).await.unwrap();
+        hold("b").await;
+        until(&state, Some("10.44.0.22")).await;
+        on(&agent(&late, &state, "c", &key).await).await;
+        if let Some(squatter) = squatter {
+            for bus in [&first, &late] {
+                assert_ne!(bus.port.load(Ordering::SeqCst), former);
+            }
+            let strayed = squatter.try_recv_from(&mut [0; 2048]);
+            let strayed = strayed.expect_err("it got what was for the bus");
+            assert_eq!(strayed.kind(), std::io::ErrorKind::WouldBlock);
+        }
+
+        // Each task that carries to a bus has its port, and the sockets are theirs.
+        let left = [&first, &late].map(|bus| std::sync::Arc::downgrade(&bus.port));
+        assert!(left.iter().all(|port| port.strong_count() > 3));
+        drop((first, late));
+        let ended = async {
+            while left.iter().any(|port| port.strong_count() > 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = tokio::time::timeout(LIMIT, ended).await;
+        ended.expect("a dropped bus leaves tasks and sockets");
+    }
+
     /// Whoever is on the bus is online and answered there, from the start and after the Hub lost the bus in any way. No
     /// connection adds a second service, and each request is answered once. NATS has its nodes all along.
     #[laravel::test(app = crate::testing::testing)]
