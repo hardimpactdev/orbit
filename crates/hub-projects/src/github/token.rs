@@ -264,6 +264,14 @@ pub(super) async fn installation(
     if response.status() == 404 {
         return Err(GitHubError::NotInstalled);
     }
+    if !response.successful() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            owner = %repository.owner,
+            repo = %repository.name,
+            "GitHub installation lookup returned a non-success status"
+        );
+    }
     let installation = ok_json(&response)?;
     let id = installation["id"]
         .as_i64()
@@ -292,6 +300,15 @@ pub(super) async fn mint(
     // The installation covers only some repositories, and not this one.
     if response.status() == 422 {
         return Err(GitHubError::NotInstalled.into());
+    }
+    if !response.successful() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            installation = id,
+            owner = %repository.owner,
+            repo = %repository.name,
+            "GitHub installation token mint returned a non-success status"
+        );
     }
     let (token, expires_at) =
         checked(&super::token_json(&response)?, &wanted, Utc::now()).ok_or(TokenError::Refused)?;
