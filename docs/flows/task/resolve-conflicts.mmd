@@ -171,6 +171,7 @@ sequenceDiagram
       else published
         G->>I: Fresh review with pinned commits · see task/publish-and-merge
         G->>D: Keep conflict pins through repairs · require approval and green CI on the same head
+        %%> - Red CI on the approved resolution keeps the pins for its repair. A rerun that turns the same commit green before a repair is under way completes the round as this join does (see `task/publish-and-merge`). Green CI on the pinned head never does.
         %%> - Only this join completes the active feedback source and records the repaired commit for a correction. Start the oldest waiting request once before Ready. Unknown mergeability delays Ready alone.
       end
     end

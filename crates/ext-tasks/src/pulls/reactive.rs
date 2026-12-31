@@ -714,6 +714,56 @@ async fn record_named(
     }
 }
 
+/// Records what a live read of `head`'s own checks shows: its first failure, or that a recorded one recovered. Checks
+/// that still run decide nothing.
+async fn record_ci(project: i64, number: u64, head: &Commit, ci: &Ci) -> HostResult<()> {
+    if let Some(failed) = ci.failure() {
+        state::record_failure(project, number, head, &failed).await
+    } else if ci.green {
+        state::record_recovery(project, number, head).await
+    } else {
+        Ok(())
+    }
+}
+
+/// Brings the failure recorded on `head`, if any, up to date with a live read of its checks: green recovers it and red
+/// ends that recovery. A read that decides something else never records a first failure here.
+async fn settle_recorded(project: i64, number: u64, head: &Commit, ci: &Ci) -> HostResult<()> {
+    if ci.failure().is_some() {
+        state::end_recovery(project, number, head).await
+    } else if ci.green {
+        state::record_recovery(project, number, head).await
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads the checks of a head that no decision of this pass waits for, such as a draft under repair, while a failure is
+/// recorded on it: a rerun can recover it, and another can fail again. A failed read changes nothing, and the next pass
+/// reads them again.
+async fn undecided_ci(
+    repository: &Repository,
+    number: u64,
+    base: &str,
+    head: &Commit,
+) -> HostResult<()> {
+    let project = repository.project;
+    if !state::failure_recorded(project, number, head).await? {
+        return Ok(());
+    }
+    match Ci::read(repository, base, head.clone()).await {
+        Ok(ci) => settle_recorded(project, number, head, &ci).await,
+        Err(error) => {
+            tracing::warn!(
+                number,
+                code = error.code,
+                "Could not read the checks of a head with a recorded failure"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Whether a reviewed draft becomes Ready without CI, with `auto_merge` on or off: its head never gets a check
 /// ([`Ci::no_checks`]), so no delivery would ever end the wait. The task's `objectives` say whether it needs hosted CI,
 /// which `needs_evidence` no longer tells once it was spent.
@@ -865,6 +915,7 @@ async fn candidate(
             if let Some(hold) = hold {
                 problem::settle(task, hold.decision(), Some(hold)).await?;
             }
+            undecided_ci(repository, pull.number, &pull.base.name, head).await?;
             return Ok(None);
         }
     }
@@ -890,8 +941,9 @@ async fn candidate(
         number: pull.number,
     };
     let live_ci = Ci::read(repository, &pull.base.name, head.clone()).await;
-    if live_ci.is_ok() {
+    if let Ok(ci) = &live_ci {
         orbit::policy_read(reviews, repository, task).await?;
+        settle_recorded(project, pull.number, head, ci).await?;
     }
     let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
     // Whether GitHub's own checks are green on a rejected head. The findings go back whatever this says.
@@ -1271,6 +1323,7 @@ async fn reconcile_task(
 
     let mut pull = pull;
     let mut red_ci_recovery = crate::workflow::red_ci_recovery(task).await?;
+    let mut ci_read = false;
     if let Some(recovery) = red_ci_recovery.as_ref().filter(|r| {
         r.head == head
             && r.recoverable
@@ -1287,6 +1340,8 @@ async fn reconcile_task(
             }
             ci => ci?,
         };
+        settle_recorded(project, number, &head, &ci).await?;
+        ci_read = true;
         // No reviewer saw the results of a head that needs hosted CI, so its rerun must be verified first.
         let hosted = super::needs_hosted_ci(task).await?;
         let verified = ci.settled()
@@ -1379,10 +1434,16 @@ async fn reconcile_task(
             .is_some_and(|r| r.head == head && r.allows_draft);
     let redrafted = managed.is_none() && pull.draft && !red_ci_draft;
     let mergeable = pull.mergeable.filter(|_| !redrafted);
-    match reviews
+    let conflict = reviews
         .conflict_event(Arc::clone(host), task, number, mergeable)
-        .await?
+        .await;
+    // Neither a draft nor a head in a conflict round gets as far as the CI read below, whether or not it conflicts again.
+    // A managed draft either had its checks read as a candidate or hands its confirmed conflict off without CI.
+    if !ci_read && managed.is_none() && (pull.draft || !matches!(conflict, Ok(ConflictCheck::None)))
     {
+        undecided_ci(repository, number, &pull.base.name, &head).await?;
+    }
+    match conflict? {
         ConflictCheck::Started => {
             refuse(&**reviews, task, conflicted(number).code).await?;
             return Ok(true);
@@ -1420,8 +1481,8 @@ async fn reconcile_task(
             ci => ci?,
         };
         orbit::policy_read(&**reviews, repository, task).await?;
+        record_ci(project, number, &head, &ci).await?;
         if let Some(failed) = ci.failure() {
-            state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
         } else if ci.green {
             state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
@@ -1905,9 +1966,7 @@ async fn reconcile_standalone(
         Err(refusal) => return standalone_refused(repository, number, refusal),
         Ok(ci) => ci,
     };
-    if let Some(failed) = ci.failure() {
-        state::record_failure(project, number, &head, &failed).await?;
-    }
+    record_ci(project, number, &head, &ci).await?;
     if let Err(refusal) = standalone_admissible(&**host, repository, &pull, author, &ci).await {
         return standalone_refused(repository, number, refusal);
     }

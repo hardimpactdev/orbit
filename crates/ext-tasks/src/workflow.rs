@@ -2350,17 +2350,25 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(());
     };
-    let Some(round) = workflow.merge_round.take() else {
-        return Ok(());
-    };
-    if !matches!(&workflow.step, Step::Approved(commit) if commit == published) {
+    if workflow.merge_round.is_none()
+        || !matches!(&workflow.step, Step::Approved(commit) if commit == published)
+    {
         return Ok(());
     }
-    crate::conflict::complete(task, &round, published).await?;
-    workflow.conflict_prior_approved = false;
-    workflow.conflict_merged = false;
-    workflow.conflict_implementer = None;
+    complete_merge_round(task, &mut workflow, published).await?;
     store::save(task, &workflow).await
+}
+
+/// Completes the conflict round `workflow` carries, if any, with its approved commit `head` and drops everything that
+/// belonged to it. The caller saves the workflow in the same transaction.
+async fn complete_merge_round(task: i64, workflow: &mut Workflow, head: &Commit) -> HostResult<()> {
+    if let Some(round) = workflow.merge_round.take() {
+        crate::conflict::complete(task, &round, head).await?;
+        workflow.conflict_prior_approved = false;
+        workflow.conflict_merged = false;
+        workflow.conflict_implementer = None;
+    }
+    Ok(())
 }
 
 /// What a conflict round reads of the task's workflow.
@@ -4679,12 +4687,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         if matches!(workflow.step, Step::Approved(_)) {
             return Ok(false);
         }
-        if let Some(round) = workflow.merge_round.take() {
-            crate::conflict::complete(task, &round, head).await?;
-            workflow.conflict_prior_approved = false;
-            workflow.conflict_merged = false;
-            workflow.conflict_implementer = None;
-        }
+        complete_merge_round(task, &mut workflow, head).await?;
         workflow.review.draft = Some(draft);
         apply_review(task, &mut workflow, verdict, None).await?;
     } else {
@@ -4778,18 +4781,27 @@ pub(crate) struct RedCiRecovery {
 
 fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
     // An open review loop is not only about CI: a green rerun of an earlier approval decides none of its findings.
-    if workflow.merge_round.is_some()
-        || !workflow.review.history.is_empty()
+    if !workflow.review.history.is_empty()
         || workflow.publish_operation.is_some()
         || workflow.review.draft.is_some()
         || workflow.review.delivery.is_some()
     {
         return None;
     }
-    if let Some(head) = &workflow.review.red_ci_approved {
-        return Some(head.clone());
-    }
-    workflow.red_ci_base().cloned()
+    // A conflict round keeps its pins while red CI on its approved resolution is repaired. Only that approval recovers it:
+    // the pinned head it started from is still in conflict, whatever its CI shows.
+    workflow
+        .review
+        .red_ci_approved
+        .as_ref()
+        .filter(|head| {
+            workflow
+                .merge_round
+                .as_ref()
+                .is_none_or(|round| round.head != **head)
+        })
+        .or_else(|| workflow.red_ci_base())
+        .cloned()
 }
 
 /// The approved head the candidate repairs after red hosted CI, read from the saved round and verdicts so a review
@@ -4910,6 +4922,7 @@ pub(crate) async fn recover_green_rerun(
     workflow.last_failed_check_commit = None;
     workflow.same_failed_commit_streak = 0;
     workflow.setup_recoveries = None;
+    complete_merge_round(task, &mut workflow, head).await?;
     workflow.review.restore = None;
     workflow.review.draft = Some(Draft {
         head: head.clone(),
