@@ -1040,6 +1040,7 @@ mod tests {
             protocol: protocol.into(),
             port: port.into(),
             status: "active".into(),
+            waiting: false,
             error_code: None,
             drift: drift::UNVERIFIABLE.into(),
             drift_at: None,

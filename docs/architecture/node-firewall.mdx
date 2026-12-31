@@ -108,6 +108,8 @@ The check proves that the node reaches the Hub, not that each of its services ca
 
 The agent can make Orbit's own table decide on a shared host in place of an active `ufw`. A Linux agent announces `firewall.ufw_retire` and does this for the order `firewall.ufw.retire`. The Hub doesn't send that order yet, and no node retires `ufw` by itself.
 
+The Hub [keeps the allows](/api/firewall-rule/create#keep-an-allow-for-a-shared-host) that somebody enters for such a node before that. They stay out of its snapshots and open nothing while `ufw` decides.
+
 `ufw` or the enforced table protects the node at every step. `ufw` is switched off only after the Hub confirmed the enforced table beside it, and the Hub then has to confirm the node once more.
 
 - **Somebody accepts what is lost.** `firewall.ufw.preflight` returns every rule in `ufw` that isn't Orbit's, with a digest. The order carries the accepted digest, and the agent compares it before it changes anything and again right before it switches `ufw` off. A comment counts as Orbit's own only when it matches this installation exactly, so `orbit-proxy` or a rule of another installation on the same host stays in the list. A list that isn't printed whole is an error, never a shorter list.

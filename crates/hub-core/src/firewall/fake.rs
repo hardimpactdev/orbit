@@ -8,7 +8,7 @@ use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
 use orbit_proto::firewall::{
     Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
-    Snapshot, Unconfirmed,
+    Snapshot, Unconfirmed, Verdict,
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
@@ -32,6 +32,8 @@ pub struct Node {
     pub before: Vec<FirewallRule>,
     /// The code with which it refuses an added rule.
     pub refuses: Option<&'static str>,
+    /// An active `ufw` decides on it: it says so, and refuses every added allow.
+    pub coexists: bool,
     /// Its own policy already opens what an added rule asks for.
     pub protects: bool,
     /// It fails every snapshot with this code.
@@ -173,7 +175,11 @@ impl Node {
                 return refuse("firewall.revision_stale");
             }
         }
-        if adds.is_some() {
+        if let Some(id) = adds {
+            let added = snapshot.rules.iter().find(|rule| rule.id == id);
+            if self.coexists && added.is_some_and(|rule| rule.action == Verdict::Allow) {
+                return refuse("firewall.allow_unavailable");
+            }
             if let Some(code) = self.refuses {
                 return refuse(code);
             }
@@ -282,6 +288,10 @@ pub fn announce_access(state: &AppState, node: &str) {
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
     let unconfirmed = agent.firewall(node, |firewall| firewall.unconfirmed);
+    let mode = agent.firewall(node, |firewall| match firewall.coexists {
+        true => PolicyMode::Coexist,
+        false => PolicyMode::Enforce,
+    });
     let (applied, ssh_ports, access, switch) = agent.firewall(node, |firewall| {
         let applied = firewall.applied().filter(|_| !firewall.earlier);
         let access = firewall.tells_access.then(|| firewall.access());
@@ -292,15 +302,16 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
     }))
     .expect("a node state reads");
     report.firewall = Some(FirewallState {
-        mode: PolicyMode::Enforce,
-        detected_mode: Some(PolicyMode::Enforce),
+        mode,
+        detected_mode: Some(mode),
         transport_ports: Some(state.firewall_ports.transport()),
         in_sync: Some(true),
         unconfirmed,
         emergency_open: None,
         unsettled: Default::default(),
         revoking: false,
-        boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+        boot: (mode == PolicyMode::Enforce)
+            .then(|| orbit_proto::firewall::BootUnitState::Enabled.into()),
         access,
         switch,
         retirement: None,
