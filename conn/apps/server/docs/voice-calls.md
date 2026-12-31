@@ -42,6 +42,40 @@ reason. A call that is stopped while it starts ends without an answer.
 
 After `ended` the thread is free: a new call or message works at once.
 
+## Context
+
+The call knows what the thread's conversation said before it. Conn sends the newest visible messages
+as the call's `initialItems`, oldest first, as `{role, text}` only:
+
+- What the person wrote and what Codex answered in this thread since its last fresh start, with
+  what was said in earlier calls. The rest stays out: tools, reasoning, attachments and their
+  context, instructions that agents or the server sent, and other threads.
+- At most 128 items and 8,192 estimated tokens in total (Codex counts four bytes a token, rounded
+  up for each item). The last message of each side is always there, cut if it must be.
+- Secrets that Conn recognizes are replaced first, by the rules for provider failures
+  (`conn_provider_support::redact`) and by the session's own credentials (`EventRedactor`).
+
+These items are part of the start only. Conn stores none of them again, so a second try adds nothing
+to the thread.
+
+## What is said
+
+Each finished segment of speech becomes an ordinary user or assistant message of the thread, with its
+turn item and without a run (`runId: null`). Secrets are replaced as above. It arrives on the thread's
+usual subscription, and is stored under the thread, the realtime session and the item, so a repeat
+changes nothing while the same words said twice stay twice.
+
+Codex completes the last segments only after the stop. They are stored before the call's stream
+reports `ended`, before the next turn starts, and before the server stops. When Codex takes longer
+than five seconds to close a call, `ended` comes first and the last segments follow once Codex sends
+them.
+
+Codex keeps the same words in its own conversation (`sessionInputSaved`, reason `sessionEnd`), so the
+next text turn knows them. Conn sends nothing for that, the hang-up starts no turn, and Codex's
+wrapped copy is not shown or stored. A switch to another provider hands the messages over with the run they followed.
+
+Only direct speech is covered. A spoken request that starts a turn is ORB-1004.
+
 ## Stop
 
 `orchestration.stopVoiceCall` `{"callId", "threadId"}`, on the connection that started the call.

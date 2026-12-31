@@ -39,6 +39,35 @@ impl std::fmt::Debug for Sdp {
     }
 }
 
+/// A visible message of the thread, for the call to know what was said before it. `Debug` never
+/// shows the text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallMessage {
+    pub role: CallRole,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallRole {
+    User,
+    Assistant,
+}
+
+impl CallRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+impl std::fmt::Debug for CallMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CallMessage({}, <hidden>)", self.role.as_str())
+    }
+}
+
 /// [`crate::Session::start_call`]'s input.
 #[derive(Clone, Debug)]
 pub struct StartCallInput {
@@ -48,13 +77,17 @@ pub struct StartCallInput {
     pub model_selection: ModelSelection,
     pub runtime_policy: RuntimePolicy,
     pub offer: Sdp,
+    /// The thread's recent visible messages, oldest first. The provider takes the newest that
+    /// fit its limits, and adds none of them to the thread.
+    pub history: Vec<CallMessage>,
 }
 
 /// A call the provider answered.
 #[derive(Debug)]
 pub struct StartedCall {
     pub answer: Sdp,
-    /// Resolves once, when the provider holds the call no longer. A dropped sender means
+    /// Resolves once, when the provider holds the call no longer and the session has sent every
+    /// [`crate::ProviderEvent::Speech`] it got before that. A dropped sender means
     /// [`CallEnd::Lost`].
     pub ended: oneshot::Receiver<CallEnd>,
 }

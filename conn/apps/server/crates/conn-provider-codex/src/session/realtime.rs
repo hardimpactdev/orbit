@@ -16,17 +16,23 @@
 //! running, so it is tried again until it holds. [`Lines`] is part of the router's
 //! state ([`AppServer::update_realtime`]) and reads frames in the order they arrive. Offers and
 //! stops are bound to the process that has the thread loaded.
+//!
+//! What was said is the exception ([`is_speech`]). Codex completes the last segments of a call
+//! after its stop and before the `closed`, so they are read whenever they come, by the thread's
+//! session. Codex itself keeps the same words for the next turn (`sessionInputSaved`), without a
+//! turn or a model call. `flushTranscriptTailOnSessionEnd` stays off, as it may start one.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use conn_provider::realtime::{
-    CallEnd, CallFailure, MAX_SDP_BYTES, Sdp, StartCallInput, StartedCall,
+    CallEnd, CallFailure, CallMessage, CallRole, MAX_SDP_BYTES, Sdp, StartCallInput, StartedCall,
 };
+use conn_provider_support::redact::redact;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{Inner, State, native_thread_id};
-use crate::client::{AppServer, CallError};
+use crate::client::{AppServer, CallError, SessionMsg};
 use crate::launch;
 
 const START: &str = "thread/realtime/start";
@@ -34,6 +40,99 @@ const STOP: &str = "thread/realtime/stop";
 const SDP: &str = "thread/realtime/sdp";
 const ERROR: &str = "thread/realtime/error";
 const CLOSED: &str = "thread/realtime/closed";
+const ITEM_COMPLETED: &str = "thread/realtime/item/completed";
+
+/// Codex's limits on `initialItems`: how many, and their estimated tokens in total. It refuses
+/// a start over either.
+const MAX_INITIAL_ITEMS: usize = 128;
+const MAX_INITIAL_TOKENS: usize = 8_192;
+/// An older message is not cut to fewer tokens than this.
+const MIN_CUT_TOKENS: usize = 16;
+
+/// Whether a notification is a finished segment of what was said.
+pub(crate) fn is_speech(method: &str, params: &Value) -> bool {
+    method == ITEM_COMPLETED && params["item"]["type"] == "transcriptSegment"
+}
+
+/// Codex's estimate: four bytes a token, rounded up for each item.
+fn tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+/// `text` in at most `max` tokens, with `…` where it is cut.
+fn cut(text: String, max: usize) -> String {
+    const MARK: char = '…';
+    if tokens(&text) <= max {
+        return text;
+    }
+    let room = (max * 4).saturating_sub(MARK.len_utf8());
+    let mut kept = 0;
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            kept += c.len_utf8();
+            kept <= room
+        })
+        .collect();
+    out.push(MARK);
+    out
+}
+
+/// The call's `initialItems`: the newest messages that fit Codex's limits, oldest first, without
+/// their secrets. The last message of each side is always there, cut if it must be. The first
+/// older one that does not fit is cut, and nothing before it goes along.
+fn initial_items(history: &[CallMessage]) -> Vec<Value> {
+    struct Item {
+        role: CallRole,
+        text: String,
+        kept: bool,
+    }
+    impl Item {
+        /// Keeps the item in at most `max` tokens and returns what it takes.
+        fn keep(&mut self, max: usize) -> usize {
+            self.text = cut(std::mem::take(&mut self.text), max);
+            self.kept = true;
+            tokens(&self.text)
+        }
+    }
+    let mut items: Vec<Item> = history
+        .iter()
+        .map(|message| Item {
+            role: message.role,
+            text: redact(&message.text),
+            kept: false,
+        })
+        .filter(|item| !item.text.is_empty())
+        .collect();
+    let mut last: Vec<usize> = [CallRole::User, CallRole::Assistant]
+        .into_iter()
+        .filter_map(|role| items.iter().rposition(|item| item.role == role))
+        .collect();
+    // The shorter first: the longer gets all it leaves, and each at least half.
+    last.sort_by_key(|at| items.get(*at).map(|item| tokens(&item.text)));
+    let mut left = MAX_INITIAL_TOKENS;
+    for (taken, at) in last.iter().enumerate() {
+        if let Some(item) = items.get_mut(*at) {
+            left -= item.keep(left / (last.len() - taken));
+        }
+    }
+    let room = MAX_INITIAL_ITEMS - last.len();
+    let older = items.iter_mut().rev().filter(|item| !item.kept);
+    for item in older.take(room) {
+        let fits = tokens(&item.text) <= left;
+        if fits || left >= MIN_CUT_TOKENS {
+            left -= item.keep(left);
+        }
+        if !fits {
+            break;
+        }
+    }
+    items
+        .into_iter()
+        .filter(|item| item.kept)
+        .map(|item| json!({"role": item.role.as_str(), "text": item.text}))
+        .collect()
+}
 
 /// The calls on one app-server, by native thread. A thread with no call that owes nothing has
 /// no entry.
@@ -210,7 +309,7 @@ impl Lines {
     }
 
     /// Reads one realtime notification. Returns the running call that an error broke: only a
-    /// stop ends it. Transcripts, audio and items are not read, kept or logged.
+    /// stop ends it. Nothing of what the others carry is read, kept or logged.
     fn on_notification(&mut self, method: &str, params: &Value) -> Option<u64> {
         let native = params["threadId"].as_str()?;
         let line = self.0.get_mut(native)?;
@@ -324,6 +423,11 @@ pub(super) async fn start(
                     .map(str::to_owned);
             }
         }
+        // What is said names only the native thread.
+        if state.mapper.root_thread(&native).is_none() {
+            let row = conn_contract::to_json(&input.provider_thread);
+            state.mapper.remember_root_thread(&native, row, false);
+        }
     }
     let (answer_tx, mut answer) = oneshot::channel();
     let (ended_tx, ended) = oneshot::channel();
@@ -359,7 +463,19 @@ pub(super) async fn start(
         Err(failure) => Err(failure),
     };
     match negotiated {
-        Ok(answer) => Ok(StartedCall { answer, ended }),
+        Ok(answer) => {
+            let (told, heard) = oneshot::channel();
+            let (server, inbox) = (Arc::clone(&inner.server), inner.inbox.clone());
+            tokio::spawn(async move {
+                let end = ended.await.unwrap_or(CallEnd::Lost);
+                drained(&server, &inbox).await;
+                let _ = told.send(end);
+            });
+            Ok(StartedCall {
+                answer,
+                ended: heard,
+            })
+        }
         Err(failure) => {
             // Codex may hold the call all the same, after an error or without an answer.
             stop(&inner.server, input.call, CallEnd::Failed).await;
@@ -436,12 +552,16 @@ async fn negotiate(
     if !server.update_realtime(|lines| lines.offer(input.call, generation)) {
         return heard(answer.await);
     }
-    let params = json!({
+    let mut params = json!({
         "threadId": native,
         "version": "v3",
         "outputModality": "audio",
         "transport": {"type": "webrtc", "sdp": input.offer.expose()},
     });
+    let items = initial_items(&input.history);
+    if !items.is_empty() {
+        params["initialItems"] = json!(items);
+    }
     let reply = {
         let mut writing = Writing {
             server,
@@ -573,11 +693,27 @@ pub(crate) fn on_notification(server: &Arc<AppServer>, method: &str, params: &Va
     }
 }
 
-/// The session closes: its call ends before the thread is let go.
-pub(super) async fn close(server: &Arc<AppServer>, session: &str) {
-    if let Some(id) = server.read_realtime(|lines| lines.of_session(session)) {
+/// Waits until the session has sent every event for the frames that came so far.
+async fn drained(server: &Arc<AppServer>, inbox: &mpsc::Sender<SessionMsg>) {
+    let (done, drained) = oneshot::channel();
+    server.deliver(inbox, SessionMsg::Drained(done));
+    // Dropped unanswered when the session is gone or could not keep up.
+    let _ = drained.await;
+}
+
+/// The session closes: its call ends before the thread is let go, and what was said in it, or in
+/// one that Codex is still slow to close, is sent.
+pub(super) async fn close(inner: &Arc<Inner>, native: Option<&str>) {
+    let server = &inner.server;
+    if let Some(id) = server.read_realtime(|lines| lines.of_session(&inner.id)) {
         stop(server, id, CallEnd::Lost).await;
+    } else if let Some(native) = native.filter(|n| server.read_realtime(|lines| lines.owes(n))) {
+        let settled = until(server, |lines| !lines.owes(native));
+        let _ = tokio::time::timeout(inner.call_stop_timeout, settled).await;
+    } else {
+        return;
     }
+    drained(server, &inner.inbox).await;
 }
 
 /// [`close`] without waiting for it.

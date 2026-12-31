@@ -13,10 +13,18 @@
 //! still opening or loading finishes on its own ([`Inner::load_for_call`]), and the next turn
 //! or call waits for it. Only the owner's own task holds the offer, and it drops it as it gives
 //! up; a call that gives up while it waits for another's load leaves nothing behind.
+//!
+//! A call starts from the thread's recent visible text ([`recent_messages`]), which is sent and not
+//! stored again. What is said in it becomes messages without a run
+//! ([`Inner::store_speech`]). They are stored before the thread is free, so the next turn
+//! comes after them. The provider's own conversation holds the same words by then.
 
 use std::collections::HashMap;
 
-use conn_provider::realtime::{CallEnd, CallFailure, Sdp, StartCallInput};
+use conn_contract::{ConversationMessage, TurnItem, to_json};
+use conn_provider::realtime::{CallEnd, CallFailure, CallMessage, CallRole, Sdp, StartCallInput};
+use conn_provider::{EventRedactor, ProviderEvent};
+use rusqlite::params;
 use tokio::sync::watch;
 
 use super::{
@@ -25,7 +33,12 @@ use super::{
     start_next_queued, thread_load_key,
 };
 use crate::directory::ThreadDirectory;
-use crate::store::Tx;
+use crate::store::{Draft, Instance, StoreResult, Tx};
+
+/// How many of the newest messages a call may start from, and about how many bytes of text. The
+/// provider's own limits are not wider.
+const RECENT_MESSAGES: usize = 128;
+const RECENT_BYTES: usize = 128 * 1024;
 
 /// A client's request for a call.
 #[derive(Clone, Debug)]
@@ -139,6 +152,7 @@ struct CallContext {
     instance: String,
     /// The live session holds a scheduled run's side conversation, not the thread's own.
     leaves_side_conversation: bool,
+    history: Vec<CallMessage>,
 }
 
 type Admission = Result<CallContext, VoiceCallRefusal>;
@@ -149,6 +163,97 @@ struct Loaded {
     provider_thread: ProviderThread,
     model_selection: conn_contract::ModelSelection,
     runtime_policy: RuntimePolicy,
+}
+
+/// The visible text of a turn item that a person or the provider wrote in this thread. What
+/// agents, other threads and the server send as a user message is an instruction, not something
+/// the person said.
+fn call_message(item: &Value) -> Option<CallMessage> {
+    let role = match item["type"].as_str()? {
+        "user_message" => {
+            let sent = ["senderThreadId", "linkedSender", "idleCompaction"];
+            if item["createdBy"] != "user" || sent.iter().any(|key| !item[*key].is_null()) {
+                return None;
+            }
+            CallRole::User
+        }
+        "assistant_message" => CallRole::Assistant,
+        _ => return None,
+    };
+    let text = item["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())?;
+    Some(CallMessage {
+        role,
+        text: text.to_owned(),
+    })
+}
+
+/// The newest visible messages of the thread's current conversation, oldest first: what it shows
+/// since its last fresh start, without what a fork inherited. The last message of each side is
+/// always among them.
+fn recent_messages(tx: &Tx<'_>, tid: &str) -> StoreResult<Vec<CallMessage>> {
+    let runs = tx.entities(tid, "runs")?;
+    let mut from = i64::MIN;
+    if runs.iter().any(|run| run["freshContext"] == true) {
+        let sent = tx.entities_where(tid, "turnItems", "type", "user_message")?;
+        let boundary = crate::fresh::boundary(&runs, &sent);
+        let first = runs.iter().find(|run| run["ordinal"] == boundary);
+        from = first
+            .and_then(|run| sent.iter().find(|item| item["runId"] == run["id"]))
+            .and_then(|item| item["ordinal"].as_i64())
+            .unwrap_or(from);
+    }
+    let visible = crate::visibility::Visibility::new(&runs, &tx.entities(tid, "attempts")?);
+    let mut newest_first = tx
+        .sql()
+        .prepare_cached(
+            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems' AND ordinal >= ?2
+             AND json_extract(body, '$.type') IN ('user_message', 'assistant_message')
+             ORDER BY ordinal DESC, id DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = newest_first
+        .query_map(params![tid, from], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let (mut found, mut bytes) = (Vec::new(), 0);
+    let (mut user, mut assistant) = (false, false);
+    for row in rows {
+        let full = found.len() >= RECENT_MESSAGES || bytes >= RECENT_BYTES;
+        if full && user && assistant {
+            break;
+        }
+        let item: Value =
+            serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let Some(message) = call_message(&item).filter(|_| visible.shows(&item)) else {
+            continue;
+        };
+        let seen = match message.role {
+            CallRole::User => &mut user,
+            CallRole::Assistant => &mut assistant,
+        };
+        if !full || !*seen {
+            bytes += message.text.len();
+            found.push(message);
+        }
+        *seen = true;
+    }
+    found.reverse();
+    Ok(found)
+}
+
+/// `text` without the session's own credentials.
+fn without_credentials(redactor: &mut EventRedactor, text: String) -> String {
+    let event = redactor.event(ProviderEvent::CommandOutputDelta {
+        thread_id: "".into(),
+        item_id: "".into(),
+        chunk: text,
+    });
+    let ProviderEvent::CommandOutputDelta { mut chunk, .. } = event else {
+        return String::new();
+    };
+    chunk.push_str(&redactor.finish("", "").unwrap_or_default());
+    chunk
 }
 
 /// Decides on a call and takes the thread for it. Runs under the store lock.
@@ -204,8 +309,10 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
                 .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
         )
     })??;
+    let history = recent_messages(tx, tid)?;
     calls.hold(tid, owner);
     Ok(Ok(CallContext {
+        history,
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
         provider_thread,
@@ -326,7 +433,7 @@ impl Inner {
         self: &Arc<Self>,
         thread_id: &str,
         offer: Sdp,
-        context: CallContext,
+        mut context: CallContext,
         stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) -> Result<CallEnd, VoiceCallRefusal> {
@@ -337,6 +444,7 @@ impl Inner {
         }
         let leaves = gives_up(stopped.clone(), events);
         tokio::pin!(leaves);
+        let mut history = std::mem::take(&mut context.history);
         let (done, loaded) = oneshot::channel();
         tokio::spawn(Arc::clone(self).load_for_call(thread_id.to_owned(), context, call, done));
         let loaded = tokio::select! {
@@ -350,6 +458,12 @@ impl Inner {
             model_selection,
             runtime_policy,
         } = loaded.ok().flatten().ok_or(VoiceCallRefusal::Failed)?;
+        let servers = live.tools.as_ref().map_or(&[][..], |tools| &tools.servers);
+        let mut redactor = EventRedactor::new(servers, &self.inherited_credentials);
+        for message in &mut history {
+            let text = std::mem::take(&mut message.text);
+            message.text = without_credentials(&mut redactor, text);
+        }
         // Nothing waits between this and the first poll of the start.
         if given_up(stopped, events) {
             return Ok(CallEnd::Stopped);
@@ -361,6 +475,7 @@ impl Inner {
                 model_selection,
                 runtime_policy,
                 offer,
+                history,
             });
             tokio::select! {
                 biased;
@@ -373,13 +488,47 @@ impl Inner {
                 }
             }
         };
-        let _ = events.try_send(Ok(VoiceCallEvent::Answer(started.answer)));
-        tokio::select! {
-            end = started.ended => Ok(end.unwrap_or(CallEnd::Lost)),
+        let conn_provider::realtime::StartedCall { answer, mut ended } = started;
+        let _ = events.try_send(Ok(VoiceCallEvent::Answer(answer)));
+        let end = tokio::select! {
+            end = &mut ended => end.unwrap_or(CallEnd::Lost),
             () = &mut leaves => {
                 live.session.stop_call(call).await;
-                Ok(CallEnd::Stopped)
+                // The last words come with the end.
+                let _ = ended.await;
+                CallEnd::Stopped
             }
+        };
+        self.stored(&live).await;
+        Ok(end)
+    }
+
+    /// Stores something said in a call, once: a repeat of what the thread has changes nothing.
+    pub(super) async fn store_speech(
+        &self,
+        thread_id: &str,
+        instance: &str,
+        message: &ConversationMessage,
+        turn_item: &TurnItem,
+    ) {
+        let (tid, instance) = (thread_id.to_owned(), instance.to_owned());
+        let (message, item) = (to_json(message), to_json(turn_item));
+        let written = self
+            .write(move |tx| {
+                let id = item["id"].as_str().unwrap_or_default();
+                if tx.entity(&tid, "turnItems", id)?.is_some() {
+                    return Ok(());
+                }
+                for (event, row) in [("message.updated", message), ("turn-item.updated", item)] {
+                    let mut draft = Draft::new(&tid, event, row);
+                    draft.provider_instance = Instance::Given(instance.clone());
+                    tx.append(draft)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = written {
+            eprintln!("conn-engine: could not store what was said in a voice call: {error}");
         }
     }
 
@@ -439,6 +588,7 @@ impl Inner {
             directory,
             instance,
             leaves_side_conversation,
+            history: _,
         } = context;
         let model_selection: conn_contract::ModelSelection =
             from_json(thread["modelSelection"].clone()).map_err(|e| e.to_string())?;
@@ -541,7 +691,11 @@ impl Inner {
     fn hold_live_for_call(&self, thread_id: &str) -> Option<Arc<LiveThread>> {
         let sessions = lock(&self.live);
         let live = sessions.get(thread_id)?;
-        lock(&live.state).voice_call = true;
+        {
+            let mut state = lock(&live.state);
+            state.voice_call = true;
+            state.had_voice_call = true;
+        }
         Some(Arc::clone(live))
     }
 

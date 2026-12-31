@@ -2565,3 +2565,99 @@ fn a_running_turn_shows_what_it_used_so_far() {
         expected("complete", [130, 100, 35, 6])
     );
 }
+
+/// A call without a turn, as Codex 0.180.0 reports it, then the thread's next text turn. Each
+/// segment of the canonical timeline is one message and one turn item, whatever repeats it.
+#[test]
+fn realtime_direct_tail_once() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let thread = json!({"id": "provider-thread:th", "appThreadId": "t1"});
+    mapper.remember_root_thread("th", thread, false);
+    let notify = |method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("th");
+        json!({"method": format!("thread/realtime/{method}"), "params": params})
+    };
+    let segment = |session: &str, id: &str, role: &str, text: &str| {
+        notify(
+            "item/completed",
+            json!({"item": {"id": id, "realtimeSessionId": session, "observedAtMs": 1_000,
+                "type": "transcriptSegment", "role": role, "text": text}}),
+        )
+    };
+    let bearer = "Use Bearer synthetic-bearer and sk-synthetic0123456789";
+    let outs = feed(
+        &mut mapper,
+        &[
+            segment("rt1", "i1", "user", bearer),
+            segment("rt1", "i2", "assistant", "Yes. "),
+            segment("rt1", "i2", "assistant", "Yes. "),
+            segment("rt1", "i3", "assistant", "Yes. "),
+            segment("rt2", "i3", "assistant", "Yes. "),
+            segment("rt2", "i4", "assistant", " "),
+            segment("rt2", "i5", "narrator", "HIDDEN"),
+            notify(
+                "item/completed",
+                json!({"item": {"id": "i6", "realtimeSessionId": "rt2",
+                    "type": "sessionInputSaved", "reason": "sessionEnd", "sourceEventIds": ["e"],
+                    "inputItemId": "n1", "input": "<realtime_delegation>HIDDEN"}}),
+            ),
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "saved",
+                "item": {"type": "userMessage", "id": "n1", "content": [
+                    {"type": "text", "text": "<realtime_delegation>HIDDEN"}]}}}),
+        ],
+    );
+    let events = json_events(&outs);
+    assert!(
+        events.iter().all(|event| event["type"] == "speech"),
+        "{events:?}"
+    );
+    assert!(!json!(events).to_string().contains("HIDDEN"));
+    assert!(!json!(events).to_string().contains("synthetic"));
+
+    // Stored by id, as the engine does.
+    let mut stored = std::collections::BTreeMap::new();
+    for event in &events {
+        let item = &event["turnItem"];
+        assert_eq!(event["message"]["id"], item["messageId"]);
+        assert_eq!(event["message"]["text"], item["text"]);
+        assert_eq!(event["message"]["threadId"], "t1");
+        assert_eq!(item["providerThreadId"], "provider-thread:th");
+        assert_eq!(item["completedAt"], "1970-01-01T00:00:01.000Z");
+        let row = (
+            item["type"].clone(),
+            item["text"].clone(),
+            item["runId"].clone(),
+        );
+        stored.insert(item["id"].as_str().unwrap().to_owned(), row);
+    }
+    let rows: Vec<_> = stored.into_values().collect();
+    let yes = (json!("assistant_message"), json!("Yes."), Value::Null);
+    let asked = json!("Use Bearer [REDACTED] and [REDACTED]");
+    assert_eq!(
+        rows,
+        [
+            (json!("user_message"), asked, Value::Null),
+            yes.clone(),
+            yes.clone(),
+            yes
+        ]
+    );
+
+    // The thread's next turn is an ordinary one.
+    let ts: Value = turn_fixture("simple");
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/started", "params": {"threadId": "th", "turn": {"id": "tu"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "th",
+                "turn": {"id": "tu", "status": "completed"}}}),
+        ],
+    );
+    assert!(
+        event_types(&outs)
+            .iter()
+            .any(|kind| kind == "turn.terminal")
+    );
+}

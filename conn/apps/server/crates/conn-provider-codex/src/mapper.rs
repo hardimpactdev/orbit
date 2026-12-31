@@ -36,6 +36,7 @@ use crate::status::AccountLimit;
 
 mod background;
 mod goals;
+mod speech;
 mod subagents;
 
 mod rate_limits;
@@ -441,6 +442,12 @@ fn push_event(out: &mut Vec<Out>, mut value: Value) {
         }
         "turn_item.updated" => take(&mut value, "turnItem")
             .map(|turn_item| ProviderEvent::TurnItemUpdated { turn_item }),
+        "speech" => take(&mut value, "message").and_then(|message| {
+            Ok(ProviderEvent::Speech {
+                message,
+                turn_item: take(&mut value, "turnItem")?,
+            })
+        }),
         "plan.updated" => take(&mut value, "plan").map(|plan| ProviderEvent::PlanUpdated { plan }),
         "runtime_request.updated" => take(&mut value, "threadId").and_then(|thread_id| {
             Ok(ProviderEvent::RuntimeRequestUpdated {
@@ -1245,6 +1252,7 @@ impl<E: Env> Mapper<E> {
                 self.goal_notification(method, p, out);
             }
             "thread/closed" => self.thread_closed(p, out),
+            "thread/realtime/item/completed" => self.speech(p, out),
             "thread/started"
             | "thread/status/changed"
             | "account/updated"

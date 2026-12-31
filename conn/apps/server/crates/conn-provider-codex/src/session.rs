@@ -2170,6 +2170,10 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     state.mapper.publish_background(&mut out);
                     out
                 }
+                SessionMsg::Drained(drained) => {
+                    let _ = drained.send(());
+                    vec![]
+                }
                 SessionMsg::AccountChanged => {
                     state.mapper.forget_account();
                     vec![]
@@ -3633,7 +3637,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
-            realtime::close(&inner.server, &inner.id).await;
+            realtime::close(inner, thread.as_ref().map(|(native, _)| native.as_str())).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

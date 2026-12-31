@@ -898,7 +898,9 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
 /// `thread/realtime/*` as Codex 0.180.0 answers it: the offer's `s=` line picks what happens.
 /// Every stop gets one `closed`. For `s=late` and `s=deaf` Codex falls behind: the frames of
 /// the whole call, or those after its answer, come once `<script>.go` exists or the thread
-/// gets another start, in order. For `s=stubborn` Codex is behind as well and refuses the first
+/// gets another start, in order. For `s=speaks` and `s=speaks slowly` people talk: a stop
+/// completes the last segments and saves them for the next turn before the `closed`, for the
+/// second only once `<script>.go` exists. For `s=stubborn` Codex is behind as well and refuses the first
 /// stop, so the call goes on. For `s=unload` it ends the call by unloading the thread. `s=doomed` refuses it and exits. `<script>.hold` keeps a
 /// `thread/resume` waiting, and all input behind it.
 const REALTIME: &str = r#"    *'"method":"thread/start"'*)
@@ -911,6 +913,16 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       started() { say started ',"realtimeSessionId":"rt","version":"v3"'; }
       answer() { say sdp ",\"sdp\":\"v=0\\r\\ns=answer-$1\\r\\na=ice-pwd:synthetic-pwd\\r\\n\""; }
       closed() { say closed ',"reason":"requested"'; }
+      item() { say "item/$1" ",\"item\":{\"id\":\"$2\",\"realtimeSessionId\":\"rt-$th-$spoken\",$3}"; }
+      segment() { item completed "$1" "\"type\":\"transcriptSegment\",\"role\":\"$2\",\"text\":\"$3\""; }
+      last_words() {
+        segment i3 assistant 'Yes. '
+        segment i3 assistant 'Yes. '
+        segment i4 assistant 'Yes. '
+        item completed i5 '"type":"sessionInputSaved","reason":"sessionEnd","sourceEventIds":["e1"],"inputItemId":"n1","input":"<realtime_delegation>WRAPPER</realtime_delegation>"'
+        item completed i6 '"type":"realtimeSessionClosed","outcome":"ended"'
+        closed
+      }
       case "$line" in
         *'"method":"thread/realtime/stop"'*)
           if [ "${refuse:-0}" != 0 ]; then
@@ -920,6 +932,12 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
             continue
           fi
           ok
+          if [ "${speaks:-}" = "$th" ]; then speaks=; last_words; continue; fi
+          if [ "${speaks:-}" = "$th slowly" ]; then
+            speaks=
+            ( while [ ! -e "$0.go" ]; do sleep 0.02; done; last_words ) &
+            continue
+          fi
           tail=1
           if [ "${behind:-}" = "$th" ]; then
             (
@@ -944,6 +962,17 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
           fi
           case "$line" in
             *'s=before'*) started; answer before; ok ;;
+            *'s=speaks'*)
+              spoken=$((${spoken:-0} + 1))
+              speaks=$th
+              case "$line" in *'s=speaks slowly'*) speaks="$th slowly" ;; esac
+              ok; started; answer speaks
+              item started i1 '"type":"transcriptSegment","role":"user","text":""'
+              say item/transcript/delta ',"itemId":"i1","delta":"DELTA"'
+              say transcript/done ',"role":"user","text":"DONE"'
+              segment i1 user 'Deploy with api_key=synthetic-key-123 '
+              segment i1 user 'Deploy with api_key=synthetic-key-123 '
+              segment i2 user 'Yes. ' ;;
             *'s=silent'*) ok ;;
             *'s=mute'*) ;;
             *'s=late'*) behind=$th; missed=all; ok ;;
@@ -977,6 +1006,7 @@ fn call(f: &Fixture, id: u64, kind: &str) -> conn_provider::realtime::StartCallI
         model_selection: selection(),
         runtime_policy: policy(),
         offer: offer(kind),
+        history: vec![],
     }
 }
 
@@ -1388,4 +1418,456 @@ async fn realtime_owner_lifetime_withdraws_an_offer_that_waits_for_room() {
     })
     .await
     .expect("no call or stop hangs");
+}
+
+fn said(
+    role: conn_provider::realtime::CallRole,
+    text: &str,
+) -> conn_provider::realtime::CallMessage {
+    conn_provider::realtime::CallMessage {
+        role,
+        text: text.to_owned(),
+    }
+}
+
+/// The `initialItems` of every start Codex got, as `(role, text)`.
+fn seeds(dir: &Path) -> Vec<Vec<(String, String)>> {
+    let log = std::fs::read_to_string(dir.join("codex.stdin")).unwrap();
+    let frames = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    frames
+        .filter(|frame| frame["method"] == "thread/realtime/start")
+        .map(|frame| {
+            let items = frame["params"]["initialItems"].as_array().cloned();
+            let items = items.unwrap_or_default();
+            items
+                .iter()
+                .map(|item| {
+                    assert_eq!(item.as_object().unwrap().len(), 2, "only role and text");
+                    let text = |key: &str| item[key].as_str().unwrap().to_owned();
+                    (text("role"), text("text"))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A call starts from the thread's stored messages, and from no more than Codex takes.
+#[tokio::test]
+async fn realtime_initial_items() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(
+            Box::pin(initial_items_fit_the_ceilings()),
+            Box::pin(initial_items_come_from_the_visible_conversation()),
+        );
+    })
+    .await
+    .expect("no call hangs");
+}
+
+async fn initial_items_fit_the_ceilings() {
+    use conn_provider::realtime::{
+        CallMessage,
+        CallRole::{Assistant, User},
+    };
+    let f = Fixture::open(
+        "realtime-seeds",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    let mut id = 0;
+    let mut start = async |history: Vec<CallMessage>| {
+        id += 1;
+        let mut input = call(&f, id, "after");
+        assert!(!format!("{:?}", said(User, "synthetic-words")).contains("synthetic"));
+        input.history = history;
+        let started = f.session.start_call(input).await.unwrap();
+        f.session.stop_call(id).await;
+        assert_eq!(
+            end(started).await,
+            conn_provider::realtime::CallEnd::Stopped
+        );
+        let items = seeds(&f.dir).pop().unwrap();
+        // As Codex counts them, which refuses a start over either limit.
+        let tokens: usize = items.iter().map(|(_, text)| text.len().div_ceil(4)).sum();
+        assert!(items.len() <= 128, "{} items", items.len());
+        assert!(tokens <= 8_192, "{tokens} tokens");
+        (items, tokens)
+    };
+    let item = |role: &str, text: &str| (role.to_owned(), text.to_owned());
+
+    // Nothing said, or nothing but blanks: the field is left out.
+    assert_eq!(start(vec![]).await.0, []);
+    assert_eq!(start(vec![said(User, " \n")]).await.0, []);
+    let frames = all_frames(&f);
+    let mut starts = frames
+        .iter()
+        .filter(|frame| frame["method"] == "thread/realtime/start");
+    assert!(starts.all(|frame| frame["params"].get("initialItems").is_none()));
+
+    // The newest 128, oldest first.
+    let many: Vec<_> = (0..300)
+        .map(|n| said(if n % 2 == 0 { User } else { Assistant }, &format!("m{n}")))
+        .collect();
+    let (items, _) = start(many).await;
+    let texts: Vec<_> = items.iter().map(|(_, text)| text.clone()).collect();
+    let newest: Vec<_> = (172..300).map(|n| format!("m{n}")).collect();
+    assert_eq!(texts, newest);
+    assert_eq!(items[0].0, "user");
+    assert_eq!(items[127].0, "assistant");
+
+    // The question stays, however many answers follow it.
+    let mut answers = vec![said(User, "older"), said(User, "question")];
+    answers.extend((0..200).map(|n| said(Assistant, &format!("a{n}"))));
+    let (items, _) = start(answers).await;
+    assert_eq!(items.len(), 128);
+    assert_eq!(items[0], item("user", "question"));
+    assert_eq!(items[127], item("assistant", "a199"));
+
+    // Exactly at the token limit nothing is cut: 128 items round up to 64 tokens each.
+    let even: Vec<_> = (0..128)
+        .map(|n| said(if n % 2 == 0 { User } else { Assistant }, &"x".repeat(253)))
+        .collect();
+    let (items, tokens) = start(even).await;
+    assert_eq!((items.len(), tokens), (128, 8_192));
+    assert!(items.iter().all(|(_, text)| text.len() == 253));
+
+    // Long text of more than one byte a character is cut between characters, and what does
+    // not fit is the oldest.
+    let (items, tokens) = start(vec![
+        said(User, "gone"),
+        said(Assistant, &"漢".repeat(20_000)),
+        said(User, "short question"),
+        said(Assistant, "short answer 😀"),
+    ])
+    .await;
+    assert_eq!(items.len(), 3);
+    assert!(items[0].1.starts_with("漢漢") && items[0].1.ends_with("漢…"));
+    assert_eq!(items[1], item("user", "short question"));
+    assert_eq!(items[2], item("assistant", "short answer 😀"));
+    assert!(tokens > 8_180, "{tokens} tokens use the room there is");
+
+    // The last exchange alone is over the limit: a short side stays whole, two long ones share.
+    let (items, _) = start(vec![
+        said(User, "gone"),
+        said(User, "why?"),
+        said(Assistant, &"😀".repeat(30_000)),
+    ])
+    .await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], item("user", "why?"));
+    assert!(items[1].1.ends_with("😀…"));
+    let (items, _) = start(vec![
+        said(User, &"é".repeat(30_000)),
+        said(Assistant, &"b".repeat(60_000)),
+    ])
+    .await;
+    let sizes: Vec<_> = items
+        .iter()
+        .map(|(_, text)| text.len().div_ceil(4))
+        .collect();
+    assert_eq!(sizes, [4_096, 4_096]);
+
+    // Secrets go before the text is measured or cut.
+    let secret = format!("sk-{}", "s".repeat(40_000));
+    let (items, _) = start(vec![
+        said(User, "api_key=synthetic-key Bearer synthetic-bearer"),
+        said(
+            Assistant,
+            &format!("https://user:synthetic-pass@example.invalid/a?b=synthetic {secret}"),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        items,
+        [
+            item("user", "api_key=[REDACTED] Bearer [REDACTED]"),
+            item("assistant", "https://example.invalid/a [REDACTED]"),
+        ]
+    );
+    f.finish().await;
+}
+
+/// Answers each turn with reasoning, a command and a message, all numbered.
+const TALKS: &str = r#"    *'"method":"turn/start"'*)
+      th=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      k=$((${k:-0} + 1))
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$k\",\"startedAt\":null}}}"
+      done_item() { emit "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"$th\",\"turnId\":\"tu$k\",\"item\":{\"id\":\"$1$k\",$2}}}"; }
+      done_item r '"type":"reasoning","summary":["HIDDEN reasoning"],"content":[]'
+      done_item c '"type":"commandExecution","command":"HIDDEN command","cwd":"/tmp","status":"completed","commandActions":[],"aggregatedOutput":"HIDDEN output","exitCode":0'
+      done_item a "\"type\":\"agentMessage\",\"text\":\"answer $k on $th, token=synthetic-token\""
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$th\",\"turn\":{\"id\":\"tu$k\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+"#;
+
+async fn initial_items_come_from_the_visible_conversation() {
+    use conn_engine::{Engine, EngineConfig, ProjectConfig, SqliteEngine};
+    use conn_engine::{StartVoiceCall, VoiceCallEvent, VoiceCallRefusal};
+    let dir = std::env::temp_dir().join(format!("conn-codex-seeds-{}", conn_support::uuid_v4()));
+    let root = dir.join("project").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(dir.join("shot.png"), [1, 2, 3]).unwrap();
+    let binary = dir.join("codex");
+    let script = script_with("null", &[], &format!("{TALKS}{REALTIME}"));
+    conn_support::test_util::executable(&binary, &script).unwrap();
+    let mut config = EngineConfig::new(dir.join("engine.sqlite"));
+    config.projects = vec![ProjectConfig {
+        title: "P".into(),
+        workspace_root: root.clone(),
+    }];
+    config.providers = vec![Arc::new(CodexProvider::new(
+        "codex".into(),
+        CodexConfig {
+            binary,
+            home_path: Some(dir.clone()),
+            attachments_dir: Some(dir.clone()),
+            status_probe: false,
+            model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
+            ..CodexConfig::default()
+        },
+    ))];
+    config.inherited_credentials = vec!["instance.synthetic-inherited".into()];
+    let engine = SqliteEngine::open(config).unwrap();
+    let send = async |command: Value| {
+        let accepted = engine.dispatch(from_json(command).unwrap()).await;
+        accepted.expect("accepted");
+    };
+    let view = async |thread: &str| {
+        let view = engine.get_thread_projection(thread.into()).await.unwrap();
+        to_json(&view)
+    };
+    let runs = std::cell::Cell::new(0);
+    let message = async |thread: &str, text: &str, extra: Value| {
+        runs.set(runs.get() + 1);
+        let id = format!("m{}", runs.get());
+        let mut command = json!({
+            "type": "message.dispatch", "commandId": format!("send-{id}"), "threadId": thread,
+            "messageId": id, "text": text, "attachments": [],
+            "dispatchMode": {"type": "start_immediately"},
+            "createdBy": "user", "creationSource": "web",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            command[key] = value.clone();
+        }
+        send(command).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = view(thread).await;
+                let run = view["runs"].as_array().unwrap().last().cloned().unwrap();
+                if run["status"] == "completed" && run["userMessageId"] == id.as_str() {
+                    return;
+                }
+                assert_ne!(run["status"], "failed", "{}", view["turnItems"]);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn completes");
+    };
+    for thread in ["t1", "t2"] {
+        send(json!({
+            "type": "thread.create", "commandId": format!("create-{thread}"), "threadId": thread,
+            "projectId": SqliteEngine::project_id_for(&root), "title": "T",
+            "modelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
+        }))
+        .await;
+    }
+    message("t1", "first question", json!({})).await;
+    message("t2", "HIDDEN other thread", json!({})).await;
+    message(
+        "t1",
+        "look, Bearer synthetic-bearer and instance.synthetic-inherited",
+        json!({
+            "attachments": [{"type": "image", "id": "shot", "name": "HIDDEN.png",
+                "mimeType": "image/png", "sizeBytes": 3}],
+            "context": {"version": 1, "records": [{"version": 1, "contextId": "ctx_t",
+                "kind": "terminal", "label": "HIDDEN label", "terminalId": "term-1",
+                "terminalLabel": "Terminal 1", "lineStart": 1, "lineEnd": 1,
+                "text": "HIDDEN context"}]},
+        }),
+    )
+    .await;
+    message(
+        "t1",
+        "HIDDEN instruction",
+        json!({"createdBy": "agent", "creationSource": "server"}),
+    )
+    .await;
+
+    let before = view("t1").await;
+    let started = async |id: &str, kind: &str| {
+        let mut events = engine.start_voice_call(StartVoiceCall {
+            owner: 1,
+            call_id: id.into(),
+            thread_id: "t1".into(),
+            offer: offer(kind),
+        });
+        let first = events.recv().await.unwrap();
+        if matches!(first, Ok(VoiceCallEvent::Answer(_))) {
+            engine.stop_voice_call(1, "t1", id).unwrap();
+            while events.recv().await.is_some() {}
+        }
+        first
+    };
+    // Codex fails the first try. The next one starts from the same messages.
+    let failed = started("c1", "broken").await;
+    assert_eq!(failed.unwrap_err(), VoiceCallRefusal::Failed);
+    started("c2", "after").await.expect("an answer");
+    let seeds = seeds(&dir);
+    let item = |role: &str, text: &str| (role.to_owned(), text.to_owned());
+    let visible = vec![
+        item("user", "first question"),
+        item("assistant", "answer 1 on th1, token=[REDACTED]"),
+        item("user", "look, Bearer [REDACTED] and [REDACTED]"),
+        item("assistant", "answer 3 on th1, token=[REDACTED]"),
+        item("assistant", "answer 4 on th1, token=[REDACTED]"),
+    ];
+    assert_eq!(seeds, [visible.clone(), visible]);
+    let after = view("t1").await;
+    for rows in ["messages", "turnItems", "runs"] {
+        assert_eq!(before[rows], after[rows], "a call adds no {rows}");
+    }
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The speech events until `ended`, as `(turn item id, type, text)`.
+fn speech(f: &mut Fixture) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    while let Ok(event) = f.events.try_recv() {
+        let ProviderEvent::Speech { message, turn_item } = event else {
+            continue;
+        };
+        let (message, item) = (to_json(&message), to_json(&turn_item));
+        assert_eq!(message["text"], item["text"]);
+        assert_eq!(message["id"], item["messageId"]);
+        assert_eq!(item["threadId"], "t1");
+        assert!(item["runId"].is_null() && message["runId"].is_null());
+        let text = |key: &str| item[key].as_str().unwrap().to_owned();
+        found.push((text("id"), text("type"), text("text")));
+    }
+    found
+}
+
+/// What the scripted `speaks` call number `n` says, with its repeats.
+fn spoken(n: usize) -> Vec<(String, String, String)> {
+    let segment = |id: &str, kind: &str, text: &str| {
+        let session = format!("rt-th1-{n}");
+        let id = ids::speech("turn-item", DRIVER, "th1", &session, id);
+        (id, kind.to_owned(), text.to_owned())
+    };
+    let asked = segment("i1", "user_message", "Deploy with api_key=[REDACTED]");
+    let last = segment("i3", "assistant_message", "Yes.");
+    vec![
+        asked.clone(),
+        asked,
+        segment("i2", "user_message", "Yes."),
+        last.clone(),
+        last,
+        segment("i4", "assistant_message", "Yes."),
+    ]
+}
+
+/// Everything said in a call is sent by the time the call has ended, also what Codex completes
+/// only after the stop, or long after it. Nothing else of the call is, and the hang-up starts no
+/// turn.
+#[tokio::test]
+async fn realtime_direct_tail_once() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(
+            Box::pin(sends_the_tail_before_the_end()),
+            Box::pin(sends_a_slow_tail(false)),
+            Box::pin(sends_a_slow_tail(true)),
+        );
+    })
+    .await
+    .expect("no call or stop hangs");
+}
+
+async fn sends_the_tail_before_the_end() {
+    use conn_provider::realtime::CallEnd;
+    let mut f = Fixture::open(
+        "realtime-tail",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    let first = f.session.start_call(call(&f, 1, "speaks")).await.unwrap();
+    f.session.stop_call(1).await;
+    assert_eq!(end(first).await, CallEnd::Stopped);
+    assert_eq!(speech(&mut f), spoken(1));
+    assert_eq!(count(&f, "turn/start"), 0, "a hang-up asks no model");
+    assert_eq!(count(&f, "thread/inject_items"), 0, "Codex has it already");
+
+    // The same item ids in the next call are other words.
+    let second = f.session.start_call(call(&f, 2, "speaks")).await.unwrap();
+    f.session.stop_call(2).await;
+    assert_eq!(end(second).await, CallEnd::Stopped);
+    assert_eq!(speech(&mut f), spoken(2));
+
+    // The next text goes to the same native thread, which was not loaded again.
+    f.session
+        .start_turn(turn(&f.thread, 1, "go on"))
+        .await
+        .unwrap();
+    f.until_terminal().await;
+    let frames = all_frames(&f);
+    let turns: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["params"]["threadId"], "th1");
+    assert!(
+        !turns[0].to_string().contains("Deploy"),
+        "nothing is replayed"
+    );
+    assert_eq!(count(&f, "thread/resume"), 0);
+
+    // A close during a call sends the call's last words too.
+    let third = f.session.start_call(call(&f, 3, "speaks")).await.unwrap();
+    f.session.close().await;
+    assert_eq!(speech(&mut f), spoken(3));
+    assert_eq!(end(third).await, CallEnd::Lost);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// Codex completes the last words only after the stop gave up on it, and the session goes on
+/// (or closes) meanwhile.
+async fn sends_a_slow_tail(close: bool) {
+    use conn_provider::realtime::CallEnd;
+    let mut f = Fixture::open(
+        "realtime-slow-tail",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    let slow = f
+        .session
+        .start_call(call(&f, 1, "speaks slowly"))
+        .await
+        .unwrap();
+    f.session.stop_call(1).await;
+    assert_eq!(end(slow).await, CallEnd::Stopped);
+    assert_eq!(speech(&mut f), spoken(1)[..3]);
+    let go = f.dir.join("codex.go");
+    if close {
+        tokio::join!(f.session.close(), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::write(&go, "").unwrap();
+        });
+    } else {
+        std::fs::write(&go, "").unwrap();
+        // The next call waits for the end of this one.
+        let next = f.session.start_call(call(&f, 2, "after")).await.unwrap();
+        f.session.stop_call(2).await;
+        assert_eq!(end(next).await, CallEnd::Stopped);
+        f.session.close().await;
+    }
+    assert_eq!(speech(&mut f), spoken(1)[3..]);
+    let _ = std::fs::remove_dir_all(&f.dir);
 }

@@ -54,8 +54,9 @@ pub(crate) struct LiveThread {
     /// Ends the event pump. The pump holds this thread, whose session may hold the event
     /// sender, so a closed channel alone would never end it.
     closed: tokio::sync::Notify,
-    /// Waiters for the pump to store the events already sent ([`Inner::events_stored`]).
-    stored_waiters: Mutex<Vec<oneshot::Sender<()>>>,
+    /// Waiters for the pump to store the events already sent ([`Inner::events_stored`]); `None`
+    /// once the pump ended.
+    stored_waiters: Mutex<Option<Vec<oneshot::Sender<()>>>>,
     stored_wanted: tokio::sync::Notify,
     /// How the session's close ended, set before [`Self::closed`] is notified
     /// ([`Inner::close_session`]).
@@ -113,6 +114,8 @@ struct LiveState {
     mcp_sign_ins: std::collections::HashMap<String, (Arc<()>, u64)>,
     /// A voice call runs on the session, or is about to ([`voice_call`]).
     voice_call: bool,
+    /// A voice call was on the session, so what was said may still come.
+    had_voice_call: bool,
     /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
@@ -601,9 +604,12 @@ impl Inner {
     /// Waits until `live`'s pump stored the events already sent.
     async fn stored(&self, live: &LiveThread) {
         let (done, stored) = oneshot::channel();
-        lock(&live.stored_waiters).push(done);
+        // A pump that ended stores nothing more, and one that ends drops the sender.
+        match &mut *lock(&live.stored_waiters) {
+            Some(waiters) => waiters.push(done),
+            None => return,
+        }
         live.stored_wanted.notify_one();
-        // A pump that ended drops the sender.
         let _ = stored.await;
     }
 
@@ -1141,7 +1147,7 @@ impl Inner {
                 state: Mutex::new(LiveState::default()),
                 last_used: Mutex::new(self.clock.now_millis()),
                 closed: tokio::sync::Notify::new(),
-                stored_waiters: Mutex::new(Vec::new()),
+                stored_waiters: Mutex::new(Some(Vec::new())),
                 stored_wanted: tokio::sync::Notify::new(),
                 release: Mutex::new(None),
                 held_since: Mutex::new(None),
@@ -2873,7 +2879,8 @@ impl Inner {
                     continue;
                 }
                 Next::Stored(waiting) => {
-                    let new = std::mem::take(&mut *lock(&live.stored_waiters));
+                    let new = lock(&live.stored_waiters).as_mut().map(std::mem::take);
+                    let new = new.unwrap_or_default();
                     marks.extend(new.into_iter().map(|w| (taken + waiting, w)));
                     continue;
                 }
@@ -2929,12 +2936,25 @@ impl Inner {
                 }
                 ahead = kept;
             }
-            // Once shutdown began, nothing a closing session reports is stored: upstream writes
-            // nothing after its runtime is interrupted, and the next start recovers the live
-            // run (`restart.rs`). Stored, the close's turn end would end the run here.
-            if self.shutting_down() {
-                if !pending_drafts.is_empty() {
+            // Belongs to no run, so it is stored during a shutdown too: the next start could not
+            // recover it.
+            let event = match event {
+                ProviderEvent::Speech { message, turn_item } => {
                     self.commit(std::mem::take(&mut pending_drafts)).await;
+                    live.touch(self.clock.now_millis());
+                    self.store_speech(&thread_id, &live.instance, &message, &turn_item)
+                        .await;
+                    continue;
+                }
+                event => event,
+            };
+            // Once shutdown began, nothing else a closing session reports is stored: upstream
+            // writes nothing after its runtime is interrupted, and the next start recovers the
+            // live run (`restart.rs`). Stored, the close's turn end would end the run here.
+            if self.shutting_down() {
+                self.commit(std::mem::take(&mut pending_drafts)).await;
+                if lock(&live.state).had_voice_call {
+                    continue;
                 }
                 break;
             }
@@ -3340,6 +3360,8 @@ impl Inner {
                 }
             }
         }
+        drop(marks);
+        lock(&live.stored_waiters).take();
         // A session that ended on its own (its process exited), still the thread's current
         // one or one a fresh run moved aside: its native subagents died with it. A closed or
         // replaced session is handled by `release`, which knows whether the process ended.
@@ -4640,7 +4662,7 @@ impl Inner {
 
     /// Closes every provider session, side by side, ending its process and what the process
     /// started. The server calls this before it exits. No session opens after it began.
-    pub(crate) async fn close_all_sessions(&self) {
+    pub(crate) async fn close_all_sessions(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut closing: Vec<(String, Arc<LiveThread>)> = lock(&self.live).drain().collect();
         closing.append(&mut lock(&self.detached));
@@ -4650,9 +4672,15 @@ impl Inner {
             self.command_output.finish_thread(&thread_id);
             self.live_preview.retire_thread(&thread_id);
             self.revoke_tools(live.tools.as_ref().map(|t| t.key.as_str()));
+            let inner = Arc::clone(self);
             closes.push(tokio::spawn(async move {
                 live.session.close().await;
                 live.closed.notify_one();
+                // What was said in a call is stored before the store closes.
+                if lock(&live.state).had_voice_call {
+                    let stored = inner.stored(&live);
+                    let _ = tokio::time::timeout(inner.launch_grace, stored).await;
+                }
             }));
         }
         for close in closes {
@@ -5240,10 +5268,10 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
         ProviderEvent::PlanUpdated { plan } => {
             Translated::Event(scoped("plan.updated", to_json(&plan)))
         }
-        // The pump sends live command output to the hub before it translates.
-        ProviderEvent::CommandOutputDelta { .. } | ProviderEvent::BackgroundTaskProgress => {
-            Translated::Ignore
-        }
+        // The pump sends live command output to the hub, and stores speech, before it translates.
+        ProviderEvent::CommandOutputDelta { .. }
+        | ProviderEvent::BackgroundTaskProgress
+        | ProviderEvent::Speech { .. } => Translated::Ignore,
         // An earlier run's terminal that comes late (an abandoned start's) ends that turn only:
         // Upstream routes a terminal to the run whose turn it ends, never to the next one.
         ProviderEvent::TurnTerminal(terminal)
