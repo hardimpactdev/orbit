@@ -221,8 +221,13 @@ pub(super) async fn flagged(task: i64) -> Option<(String, String)> {
 
 /// The implementer delivers `commit` in run `run`.
 pub(super) async fn deliver(task: i64, run: &str, commit: &Commit) {
+    deliver_receipt(task, run, &delivery_of(commit)).await;
+}
+
+/// The implementer hands in `receipt` in run `run`.
+pub(super) async fn deliver_receipt(task: i64, run: &str, receipt: &Value) {
     let turn = accept(task, run, Role::Implementer, "").await;
-    observe_receipt(task, &turn, run, &delivery_of(commit)).await;
+    observe_receipt(task, &turn, run, receipt).await;
 }
 
 /// The check Operation as `check::start` runs it, minus the node: a refused delivery fails with the refusal, any

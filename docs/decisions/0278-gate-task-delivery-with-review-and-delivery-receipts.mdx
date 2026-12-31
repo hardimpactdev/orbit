@@ -60,6 +60,7 @@ A repository needs no knowledge of Orbit's task flow:
   - The implementer's check results and verification summary.
   - Nonblank evidence for every objective ID, each exactly once.
   - Optional `assumptions`: the minor reversible choices the implementer made where the brief left them open. Only the reviewer's prompt and the pull request text show them.
+  - Optional `attachments`: the path, size and digest of each log and screenshot the helper stored under `.git/orbit/evidence/<handoff-id>/`. Only the review of that exact delivery reads them, as untrusted claims.
 - **What the Gateway does on it:**
   1. Validates the JSON payload against the delivery receipt schema and records it in `task_handoffs`.
   2. Starts the Gateway-internal `tasks.check` Operation on the candidate commit. Orbit never trusts an implementer's self-reported check alone; `tasks.check` is the single local gate before review.

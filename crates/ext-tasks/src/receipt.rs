@@ -7,6 +7,7 @@ use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Delivery {
@@ -29,6 +30,65 @@ pub(crate) struct Delivery {
         skip_serializing_if = "Vec::is_empty"
     )]
     assumptions: Vec<String>,
+    /// The logs and screenshots the helper stored beside the receipt. Only a reviewer reads them, and only as claims.
+    #[serde(
+        default,
+        deserialize_with = "attachments",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    attachments: Vec<Attachment>,
+}
+
+/// One file under `<git-common-dir>/orbit/evidence/<handoff>/`, as the helper stored it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attachment {
+    path: String,
+    bytes: u64,
+    sha256: String,
+}
+
+const MAX_ATTACHMENTS: usize = 64;
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+const MAX_SCREENSHOT_BYTES: u64 = 3 * 1024 * 1024;
+const MAX_ATTACHED_BYTES: u64 = 32 * 1024 * 1024;
+
+impl Attachment {
+    /// Whether it is a `logs/<name>` or `screenshots/<name>` file within its size, as the helper writes it.
+    fn valid(&self) -> bool {
+        let (name, longest) = match self.path.split_once('/') {
+            Some(("logs", name)) => (name, MAX_LOG_BYTES),
+            Some(("screenshots", name)) => (name, MAX_SCREENSHOT_BYTES),
+            _ => return false,
+        };
+        name.len() <= 128
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && (1..=longest).contains(&self.bytes)
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+fn attachments<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Attachment>, D::Error> {
+    let files = Vec::<Attachment>::deserialize(deserializer)?;
+    let mut paths = BTreeSet::new();
+    if files.len() > MAX_ATTACHMENTS
+        || !files
+            .iter()
+            .all(|file| file.valid() && paths.insert(file.path.to_ascii_lowercase()))
+        || files.iter().map(|file| file.bytes).sum::<u64>() > MAX_ATTACHED_BYTES
+    {
+        return Err(de::Error::custom(
+            "attachments must be the files orbit-receipt stored",
+        ));
+    }
+    Ok(files)
 }
 
 fn assumptions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -209,6 +269,30 @@ impl Delivery {
             lines.push(format!("{omitted} more not shown"));
         }
         lines
+    }
+
+    /// The attached files as data for a reviewer's prompt, one line each. A path passes the redaction every shown text does.
+    pub(crate) fn attachment_lines(&self) -> Vec<String> {
+        self.attachments
+            .iter()
+            .map(|file| {
+                let path = orbit_redact::redact_credentials(&file.path);
+                format!("{path} ({} bytes)", file.bytes)
+            })
+            .collect()
+    }
+
+    /// The digest of the attached files that a review binds, or `None` without any. Conn Server computes the same one from
+    /// the receipt on disk (`conn-mcp` `tools/review/evidence.rs`), so files changed after Orbit accepted them are refused.
+    pub(crate) fn attachments_digest(&self) -> Option<String> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for file in &self.attachments {
+            hash.update(format!("{} {} {}\n", file.sha256, file.bytes, file.path));
+        }
+        Some(format!("{:x}", hash.finalize()))
     }
 
     /// What the implementer claims for the objectives `items`, as data for a reviewer: one redacted, bounded line each.
@@ -938,7 +1022,7 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 pub(crate) fn handoff(id: uuid::Uuid) -> String {
     // A here-document, so no receipt file is left in the checkout for the check to refuse.
     format!(
-        "Receipt handoff ID: {id}\nWrite the receipt by running this command from the task checkout, with the receipt's JSON object in place of the middle line:\n~/.orbit/orbit-receipt {id} <<'EOF'\n{{ receipt JSON }}\nEOF\nDo not write the receipt to a file in the checkout. Follow ~/.orbit/receipt/SKILL.md, and use this handoff ID even if you write the receipt in a later run of this thread."
+        "Receipt handoff ID: {id}\nWrite the receipt by running this command from the task checkout, with the receipt's JSON object in place of the middle line:\n~/.orbit/orbit-receipt {id} <<'EOF'\n{{ receipt JSON }}\nEOF\nDo not write the receipt to a file in the checkout. Follow ~/.orbit/receipt/SKILL.md, and use this handoff ID even if you write the receipt in a later run of this thread. It also says how to attach logs and screenshots for the reviewer. Never commit them."
     )
 }
 
@@ -1759,6 +1843,236 @@ mod tests {
                 read::<Delivery>(&file).unwrap_err()
             );
         }
+    }
+
+    /// Conn Server's `the_digest_is_the_one_orbit_binds` pins the same digest.
+    #[test]
+    fn delivery_attachments_are_the_stored_files_and_have_one_digest() {
+        let file = |path: &str, bytes: u64, digit: &str| json!({"path": path, "bytes": bytes, "sha256": digit.repeat(64)});
+        let read = |attachments: Value| {
+            let mut receipt = deliveries().remove(0).1;
+            receipt["candidate_commit"] = json!(SHA);
+            receipt["attachments"] = attachments;
+            Delivery::read(&ReceiptFile::Present(receipt.to_string()), &items(&["api"]))
+        };
+        let log = file("logs/test.log", 12, "a");
+        let delivery = read(json!([log, file("screenshots/home.png", 34, "b")])).unwrap();
+        assert_eq!(
+            delivery.attachments_digest().unwrap(),
+            "2c9346195f37d9c66c31ac08f39f2260579299319e8c28003caf8e402f565018"
+        );
+        assert_eq!(
+            delivery.attachment_lines(),
+            [
+                "logs/test.log (12 bytes)",
+                "screenshots/home.png (34 bytes)"
+            ]
+        );
+        // What Orbit stores reads back the same, and a receipt without files stays as it was.
+        let stored: Delivery = serde_json::from_value(json!(delivery)).unwrap();
+        assert_eq!(stored.attachments_digest(), delivery.attachments_digest());
+        let none = read(json!([])).unwrap();
+        assert!(none.attachments_digest().is_none() && json!(none).get("attachments").is_none());
+
+        let mut described = log.clone();
+        described["verified"] = json!(true);
+        let mut unsummed = log.clone();
+        unsummed["sha256"] = json!("a");
+        let many: Vec<_> = (0..65)
+            .map(|n| file(&format!("logs/{n}"), 1, "a"))
+            .collect();
+        let heavy: Vec<_> = (0..11)
+            .map(|n| file(&format!("screenshots/{n}.png"), MAX_SCREENSHOT_BYTES, "a"))
+            .collect();
+        for refused in [
+            Value::Null,
+            json!([described]),
+            json!([unsummed]),
+            json!([log, file("logs/TEST.log", 1, "b")]),
+            json!([file("logs/../../config", 1, "a")]),
+            json!([file("/etc/hostname", 1, "a")]),
+            json!([file("logs/.hidden", 1, "a")]),
+            json!([file("logs/a\nb", 1, "a")]),
+            json!([file("other/a.log", 1, "a")]),
+            json!([file("logs/empty.log", 0, "a")]),
+            json!([file("logs/long.log", MAX_LOG_BYTES + 1, "a")]),
+            json!(many),
+            json!(heavy),
+        ] {
+            assert!(read(refused.clone()).is_err(), "{refused}");
+        }
+    }
+
+    /// Runs the installed helper in `checkout` and answers its output, or its errors.
+    fn helper(checkout: &Path, id: &str, receipt: &Value) -> Result<String, String> {
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/receipt/orbit-receipt");
+        let mut child = Command::new("python3")
+            .arg(helper)
+            .arg(id)
+            .current_dir(checkout)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(receipt.to_string().as_bytes()).unwrap();
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            Ok(String::from_utf8(out.stdout).unwrap())
+        } else {
+            Err(String::from_utf8(out.stderr).unwrap())
+        }
+    }
+
+    /// The helper stores a delivery's files in the shared Git directory, outside every work tree, and only small facts
+    /// about them in the receipt. A file it cannot take changes nothing.
+    #[test]
+    fn task_objective_orbit_receipt_stores_evidence_outside_the_work_tree() {
+        let root = std::env::temp_dir().join(format!("orbit-evidence-{}", uuid::Uuid::new_v4()));
+        let (checkout, sources) = (root.join("checkout"), root.join("sources"));
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir(&sources).unwrap();
+        let git = |folder: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(folder)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&checkout, &["init", "-q"]);
+        git(&checkout, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = git(&checkout, &["rev-parse", "HEAD"]);
+        let log = "3 passed\n".repeat(20_000);
+        let png = b"\x89PNG\r\n\x1a\nsynthetic image".as_slice();
+        std::fs::write(sources.join("run.log"), &log).unwrap();
+        std::fs::write(sources.join("home.png"), png).unwrap();
+        let attach =
+            |path: &str, source: &str| json!({"path": path, "source": sources.join(source)});
+        let plain = deliveries().remove(0).1;
+        let delivery = |files: Value| with(plain.clone(), "attachments", files);
+        let both = delivery(json!([
+            attach("logs/run.log", "run.log"),
+            attach("screenshots/home.png", "home.png"),
+        ]));
+        let shared = checkout.join(".git/orbit");
+        let stored = |id: &str| -> Delivery {
+            let text = std::fs::read_to_string(shared.join(format!("receipts/{id}.json"))).unwrap();
+            assert!(text.len() < 1024, "the receipt stays small: {}", text.len());
+            Delivery::read(&ReceiptFile::Present(text), &items(&["api"])).unwrap()
+        };
+        let evidence =
+            |id: &str, path: &str| std::fs::read(shared.join("evidence").join(id).join(path));
+
+        // A delivery without files leaves no evidence folder at all.
+        helper(&checkout, "plain", &plain).unwrap();
+        assert!(!shared.join("evidence").exists());
+        assert!(stored("plain").attachments_digest().is_none());
+
+        helper(&checkout, "first", &both).unwrap();
+        assert_eq!(evidence("first", "logs/run.log").unwrap(), log.as_bytes());
+        assert_eq!(evidence("first", "screenshots/home.png").unwrap(), png);
+        let first = stored("first");
+        assert_eq!(first.candidate_commit.as_str(), head);
+        for (file, data) in first.attachments.iter().zip([log.as_bytes(), png]) {
+            assert_eq!(usize::try_from(file.bytes), Ok(data.len()));
+            assert_eq!(file.sha256, format!("{:x}", Sha256::digest(data)));
+        }
+        assert_eq!(git(&checkout, &["status", "--porcelain", "--ignored"]), "");
+
+        // A linked worktree stores them in the same place, under its own HEAD.
+        let linked = root.join("linked");
+        git(
+            &checkout,
+            &["worktree", "add", "-q", linked.to_str().unwrap()],
+        );
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "linked"]);
+        helper(&linked, "second", &both).unwrap();
+        assert_eq!(evidence("second", "screenshots/home.png").unwrap(), png);
+        assert_ne!(stored("second").candidate_commit.as_str(), head);
+        assert_eq!(git(&linked, &["status", "--porcelain", "--ignored"]), "");
+
+        // Writing a handoff again replaces its files and no other delivery's.
+        helper(
+            &checkout,
+            "first",
+            &delivery(json!([attach("logs/again.log", "run.log")])),
+        )
+        .unwrap();
+        assert!(
+            evidence("first", "logs/run.log").is_err()
+                && evidence("first", "logs/again.log").is_ok()
+        );
+        assert_ne!(
+            stored("first").attachments_digest(),
+            first.attachments_digest()
+        );
+        assert!(evidence("second", "logs/run.log").is_ok());
+        helper(&checkout, "first", &plain).unwrap();
+        assert!(!shared.join("evidence/first").exists());
+
+        // Nothing is written for a file that is missing, a link, no text, no image, too large or badly named.
+        std::os::unix::fs::symlink(sources.join("run.log"), sources.join("link.log")).unwrap();
+        std::fs::write(sources.join("binary.log"), b"synthetic-secret\0").unwrap();
+        std::fs::write(sources.join("large.log"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        std::fs::write(sources.join("empty.log"), "").unwrap();
+        let pipe = Command::new("mkfifo")
+            .arg(sources.join("pipe.log"))
+            .status();
+        assert!(pipe.unwrap().success());
+        for (path, source, expected) in [
+            ("logs/a.log", "gone.log", "cannot be read as a regular file"),
+            ("logs/a.log", "link.log", "symbolic links are not followed"),
+            ("logs/a.log", "", "cannot be read as a regular file"),
+            ("logs/a.log", "pipe.log", "is not a regular file"),
+            ("logs/a.log", "binary.log", "is not UTF-8 text"),
+            ("logs/a.log", "large.log", "is larger than 1 MiB"),
+            ("logs/a.log", "empty.log", "is empty"),
+            ("screenshots/a.png", "run.log", "is not the image"),
+            ("screenshots/a.svg", "home.png", ".png, .jpg or .jpeg"),
+            ("logs/../../config", "run.log", "path: must be logs/<name>"),
+            ("run.log", "run.log", "path: must be logs/<name>"),
+        ] {
+            let error = helper(
+                &checkout,
+                "refused",
+                &delivery(json!([attach(path, source)])),
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert!(
+                error.contains("nothing was written") && !error.contains("synthetic"),
+                "{error}"
+            );
+        }
+        let twice = json!([
+            attach("logs/a.log", "run.log"),
+            attach("logs/A.log", "run.log")
+        ]);
+        assert!(
+            helper(&checkout, "refused", &delivery(twice))
+                .unwrap_err()
+                .contains("repeats")
+        );
+        let review = with(
+            approved(),
+            "attachments",
+            json!([attach("logs/a.log", "run.log")]),
+        );
+        assert!(
+            helper(&checkout, "refused", &review)
+                .unwrap_err()
+                .contains("unknown field")
+        );
+        assert!(
+            !shared.join("receipts/refused.json").exists()
+                && !shared.join("evidence/refused").exists()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

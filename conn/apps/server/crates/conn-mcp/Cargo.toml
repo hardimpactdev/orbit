@@ -36,6 +36,8 @@ url.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 # Already in the binary (conn-support, conn-files), no new features: reviewers match tracked paths.
 regex-automata.workspace = true
+# Already in the binary (conn-server), no new features: evidence files open without following a link.
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 conn-support = { workspace = true, features = ["test-util"] }

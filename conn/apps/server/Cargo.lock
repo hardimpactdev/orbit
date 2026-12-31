@@ -764,6 +764,7 @@ dependencies = [
  "http",
  "regex-automata",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2",
  "thiserror",
