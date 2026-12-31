@@ -737,6 +737,87 @@ async fn task_refusal_unmarked_unknown_and_malformed_refusals_take_the_generic_f
     }
 }
 
+/// An unmarked refusal as the Conn Server serializes it, with a synthetic secret in its message.
+fn unmarked(code: Value) -> Reply {
+    let failure = json!({
+        "_tag": "OrchestratorMcpFailure",
+        "code": code,
+        "message": format!("The folder is taken. TOKEN={PRIVATE}"),
+    });
+    Reply::Result(
+        json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true}),
+    )
+}
+
+/// An unmarked refusal names its tool and its machine code, and never its message.
+#[tokio::test]
+async fn refusal_code_of_an_unmarked_refusal_is_named_without_its_message() {
+    let longest = "x".repeat(64);
+    for code in [
+        "folder_owned_by_other_project",
+        "orchestration_error",
+        &longest,
+    ] {
+        for sse in [false, true] {
+            // `turns` checks that no error holds PRIVATE.
+            let (error, calls) = first_turn(sse, unmarked(json!(code)), launched()).await;
+            assert_eq!(error, format!("{GENERIC_LAUNCH} ({code})"));
+            assert_eq!(calls, LAUNCHED);
+            let (error, calls) = first_turn(sse, launched(), unmarked(json!(code))).await;
+            assert_eq!(error, format!("{GENERIC_SEND} ({code})"));
+            assert_eq!(calls, SENT);
+        }
+    }
+}
+
+/// A code that is not one short plain ASCII word is dropped whole: never cut, trimmed or escaped.
+/// So is the catch-all `invalid_request`, and the code of a failure whose `task_refusal` is bad.
+#[tokio::test]
+async fn refusal_code_that_is_unsafe_or_generic_stays_on_the_tool_only_refusal() {
+    for code in [
+        json!("x".repeat(65)),
+        // Reads as a hexadecimal credential.
+        json!("a".repeat(64)),
+        json!(""),
+        json!(" folder_owned"),
+        json!("folder_owned\n"),
+        json!("folder\nowned"),
+        json!("folder\u{0}owned"),
+        json!("folder\u{1b}[31m"),
+        json!("folder\u{2028}owned"),
+        json!("földer_owned"),
+        json!("folder owned by another project"),
+        json!("folder_owned) (more"),
+        json!(format!("TOKEN={PRIVATE}")),
+        json!("ghp_synthetic_test_value"),
+        json!("invalid_request"),
+        json!(7),
+        json!(["folder_owned"]),
+        Value::Null,
+    ] {
+        let (error, _) = first_turn(false, unmarked(code.clone()), launched()).await;
+        assert_eq!(error, GENERIC_LAUNCH, "{code}");
+        let (error, _) = first_turn(true, launched(), unmarked(code.clone())).await;
+        assert_eq!(error, GENERIC_SEND, "{code}");
+    }
+    for marker in [
+        json!({"code": "provider_refused", "message": MODEL_TEXT}),
+        json!({"code": "model_refused", "message": "two\nlines"}),
+        json!({"code": "model_refused"}),
+    ] {
+        let failure = json!({
+            "_tag": "OrchestratorMcpFailure",
+            "code": "folder_owned_by_other_project",
+            "message": PRIVATE,
+            "task_refusal": marker,
+        });
+        let reply =
+            json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true});
+        let (error, _) = first_turn(false, Reply::Result(reply), launched()).await;
+        assert_eq!(error, GENERIC_LAUNCH, "{marker}");
+    }
+}
+
 #[tokio::test]
 async fn task_refusal_transport_and_protocol_failures_keep_their_codes() {
     let marker = json!({"code": "model_refused", "message": MODEL_TEXT});

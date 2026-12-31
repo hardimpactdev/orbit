@@ -133,6 +133,8 @@ The Conn Server's MCP error keeps its `code` and `message` for every client, and
 
 A refusal is never shortened to fit, never recognized from its English wording, and never replaced by the original error. Attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic.
 
+The Hub's log helps with triage. Its `Could not start task agent turn` warning names the Conn tool that was refused in `refusal`, with the Conn Server's error code when that code is one plain word and says more than `invalid_request`.
+
 | Conn Server | `orbit-agent` | Hub | Attention message |
 | --- | --- | --- | --- |
 | sets `task_refusal` | relays it | maps it | Short code and refusal text |
