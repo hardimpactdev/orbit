@@ -697,7 +697,8 @@ impl Away {
             cx.executor().advance_clock(Duration::from_secs(15));
             self.settle(cx);
         }
-        assert_eq!(self.hub.asked(), before, "the Hub was asked again");
+        let asked = self.hub.asked.lock().unwrap();
+        assert_eq!(asked[before..], [""; 0], "the Hub was asked again");
     }
 
     fn says(&self, cx: &TestAppContext) -> crate::orbit_sync::OrbitSyncStatus {
@@ -1087,7 +1088,8 @@ fn a_refresh_leaves_the_refusal_until_the_hub_decides(cx: &mut TestAppContext) {
     cx.update(|cx| {
         away.app.update(cx, |app, cx| {
             let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
-            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            // The Hub's decision is held for longer than the follower waits for one on a busy computer.
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following_patiently(tasks);
             app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
         })
     });

@@ -266,6 +266,22 @@ pub fn follow_orbit_tasks_with_refusal(
     follow(runtime, client, Box::new(on_refused), Timing::default())
 }
 
+/// [`follow_orbit_tasks_with_refusal`] that waits for each answer of the Hub, however long it takes. The
+/// follower's limit counts real time, so a test that holds an answer back would otherwise see the Hub asked
+/// again once the computer is busy enough.
+#[cfg(any(test, feature = "testkit"))]
+pub fn follow_orbit_tasks_patiently(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    on_refused: impl Fn(TasksErrorReason) + Send + Sync + 'static,
+) -> TasksFollower {
+    let timing = Timing {
+        handshake: Duration::from_secs(60 * 60),
+        ..Timing::default()
+    };
+    follow(runtime, client, Box::new(on_refused), timing)
+}
+
 type OnRefused = Box<dyn Fn(TasksErrorReason) + Send + Sync>;
 
 fn follow(
@@ -1167,6 +1183,36 @@ mod tests {
 
     use super::*;
     use crate::hub::{BoxFuture, HubError, HubMethod, HubResponse};
+
+    /// A Hub that never answers, and counts how often it was asked.
+    #[derive(Default)]
+    struct Silent(std::sync::atomic::AtomicUsize);
+
+    impl HubTransport for Silent {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Without an answer the follower asks again after its limit and a pause. The patient one keeps to its
+    /// one question.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_patient_follower_keeps_to_one_unanswered_question() {
+        let runtime = tokio::runtime::Handle::current();
+        for (patient, asked) in [(false, 2), (true, 1)] {
+            let hub = Arc::new(Silent::default());
+            let client = OrbitTasksClient::new(hub.clone());
+            let _follower = if patient {
+                follow_orbit_tasks_patiently(&runtime, client, |_| {})
+            } else {
+                follow_orbit_tasks_with_refusal(&runtime, client, |_| {})
+            };
+            tokio::time::sleep(HANDSHAKE + RETRY + Duration::from_secs(5)).await;
+            let count = hub.0.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(count, asked, "patient: {patient}");
+        }
+    }
 
     struct Hub(Mutex<Vec<HubRequest>>);
 
