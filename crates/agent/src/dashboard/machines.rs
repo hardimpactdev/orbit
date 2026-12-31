@@ -16,6 +16,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{future::try_join_all, join, try_join};
+use orbit_incus::STORAGE_POOLS;
 use orbit_proto::{
     dashboard::{
         Change, Count, Disk, Forecast, Machine, MachineUse, Metric, NoForecast, Query, Reason,
@@ -33,6 +34,9 @@ pub(super) const MAX_VOLUMES: usize = 1000;
 /// The file systems on a disk of the machine, which keep their data over a restart. The others are in memory, on the network, over
 /// other ones, or can never be written.
 const PERSISTENT: &str = "ext[234]|xfs|btrfs|zfs|f2fs|bcachefs|jfs|nilfs2|reiserfs|vfat|msdos|exfat|ntfs3?|fuseblk|apfs|hfs(?:plus)?|ufs";
+/// What Incus mounts under a storage pool, each with its snapshots. It is on the pool's space and comes and goes with the Instances, so
+/// it is no disk of the machine. The pool itself is one where it is mounted.
+const IN_POOL: &str = "(?:containers|virtual-machines|custom)(?:-snapshots)?";
 /// The labels that lead to a machine.
 const MACHINE: [&str; 2] = ["node", "instance"];
 /// How much of a volume's past a forecast takes.
@@ -572,10 +576,9 @@ struct Volumes {
 }
 
 async fn volumes(prometheus: &Prometheus<'_>, query: &Query) -> Result<Volumes, Reason> {
-    let of = |what: &str| {
-        let name = format!("node_filesystem_{what}");
-        selector(&name, query, &format!(",fstype=~\"{PERSISTENT}\""))
-    };
+    let disks =
+        format!(",fstype=~\"{PERSISTENT}\",mountpoint!~\"{STORAGE_POOLS}/[^/]+/{IN_POOL}/.+\"");
+    let of = |what: &str| selector(&format!("node_filesystem_{what}"), query, &disks);
     let (size, available) = (of("size_bytes"), of("avail_bytes"));
     let end = query.current().end;
     // The first of the week's hours that are looked at begins up to an hour before the week.
