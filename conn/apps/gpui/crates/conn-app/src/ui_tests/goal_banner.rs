@@ -99,6 +99,17 @@ impl Mounted {
         settle_timeline(cx, self.window);
     }
 
+    /// The open thread's timeline says a run works on it, or that none does.
+    fn set_working(&self, cx: &mut TestAppContext, thread_id: &str, working: bool) {
+        self.app.update(cx, |app, cx| {
+            let mut thread = conn_state::ThreadState::new(thread_id);
+            thread.synchronized = true;
+            thread.working = working;
+            app.set_thread_for_test(thread_id.to_owned(), thread, cx);
+        });
+        settle_timeline(cx, self.window);
+    }
+
     fn banner(&self, cx: &mut TestAppContext) -> Option<crate::chat::GoalBanner> {
         self.app.read_with(cx, |app, cx| {
             app.chat_for_test().read(cx).goal_banner_for_test()
@@ -345,14 +356,27 @@ fn click_and_dispatch(
     }
 }
 
+/// `command` is the tray's `text` for `thread`, on the wire as the engine takes a goal command
+/// that may stop the goal's run (`conn-engine`'s `a_goal_clear_stops_the_running_goal_turn`):
+/// without the intent it would only queue behind that run.
+#[track_caller]
+fn assert_goal_command(command: &Value, thread: &str, text: &str) {
+    assert_eq!(command["threadId"], thread);
+    assert_eq!(command["text"], text);
+    assert_eq!(
+        (&command["dispatchMode"], &command["deliveryIntent"]),
+        (&json!({"type": "start_immediately"}), &json!("auto")),
+        "{text}: the engine decides whether it stops the goal's run"
+    );
+}
+
 #[gpui_kit::test]
 async fn the_bin_sends_goal_clear_to_the_goals_thread(cx: &mut TestAppContext) {
     let (mounted, dispatched) =
         mount_with_server(cx, "claudeAgent", claude_goal(1, Some("Tests fail")));
     assert!(!mounted.shows(cx, "Pause goal"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal clear");
+    assert_goal_command(&command, THREAD, "/goal clear");
     assert_eq!(command["attachments"], json!([]));
     let draft = mounted.app.read_with(cx, |app, cx| {
         app.chat_for_test()
@@ -368,16 +392,15 @@ async fn the_bin_sends_goal_clear_to_the_goals_thread(cx: &mut TestAppContext) {
 async fn pause_and_resume_send_their_goal_commands_on_codex(cx: &mut TestAppContext) {
     let (mut mounted, dispatched) = mount_with_server(cx, "codex", codex_goal("active"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-pause");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal pause");
+    assert_goal_command(&command, THREAD, "/goal pause");
 
     mounted.push(cx, "codex", codex_goal("paused"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-resume");
-    assert_eq!(command["text"], "/goal resume");
+    assert_goal_command(&command, THREAD, "/goal resume");
 
     mounted.push(cx, "codex", codex_goal("active"));
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
-    assert_eq!(command["text"], "/goal clear");
+    assert_goal_command(&command, THREAD, "/goal clear");
 }
 
 /// [`shell_update`] with the thread's shell status set to `thread_status`.
@@ -585,8 +608,7 @@ async fn edit_then_enter_sends_the_new_goal_to_its_thread(cx: &mut TestAppContex
 
     type_and_press(cx, &mounted, "Ship the goal tray", "enter");
     let command = next_dispatch(cx, &dispatched);
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal Ship the goal tray");
+    assert_goal_command(&command, THREAD, "/goal Ship the goal tray");
     assert!(!mounted.shows(cx, "Save goal"), "saving closes the field");
     assert!(mounted.shows(cx, "Edit goal"));
     let draft = mounted.app.read_with(cx, |app, cx| {
@@ -609,8 +631,7 @@ async fn the_save_button_sends_the_new_goal(cx: &mut TestAppContext) {
     })
     .expect("mounted window");
     let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-save");
-    assert_eq!(command["threadId"], THREAD);
-    assert_eq!(command["text"], "/goal Port search");
+    assert_goal_command(&command, THREAD, "/goal Port search");
 }
 
 /// Esc, or ×, leaves the edit and sends nothing; the objective stays as it was.
@@ -714,7 +735,7 @@ async fn enter_in_the_goal_field_saves_the_goal_and_never_sends_the_composer(
     click(cx, &mounted, "chat-goal-banner-edit");
     type_and_press(cx, &mounted, "Ship the tray", "enter");
     let command = next_dispatch(cx, &dispatched);
-    assert_eq!(command["text"], "/goal Ship the tray");
+    assert_goal_command(&command, THREAD, "/goal Ship the tray");
     assert_no_dispatch(cx, &dispatched);
     assert_eq!(draft(cx, &mounted), "a draft that stays");
 
@@ -1053,6 +1074,7 @@ fn the_tray_shows_whole_under_the_composer_idle_and_running(cx: &mut TestAppCont
 async fn an_antigravity_goal_edits_and_clears_idle_and_running(cx: &mut TestAppContext) {
     let (mut mounted, dispatched) = mount_with_server(cx, "antigravity", antigravity_goal());
     for (thread_status, chip) in [("completed", "Active"), ("running", "Checking")] {
+        mounted.set_working(cx, THREAD, thread_status == "running");
         mounted.push_on(cx, "antigravity", antigravity_goal(), thread_status);
         assert_tray_under_the_card(cx, &mounted, chip, &["Edit goal", "Clear goal"]);
 
@@ -1063,17 +1085,37 @@ async fn an_antigravity_goal_edits_and_clears_idle_and_running(cx: &mut TestAppC
         })
         .expect("mounted window");
         let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-save");
-        assert_eq!(command["threadId"], THREAD);
-        assert_eq!(command["text"], "/goal Ship the goal tray", "{chip}");
+        assert_goal_command(&command, THREAD, "/goal Ship the goal tray");
 
         let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
-        assert_eq!(command["threadId"], THREAD);
-        assert_eq!(command["text"], "/goal clear", "{chip}");
+        assert_goal_command(&command, THREAD, "/goal clear");
 
         mounted.push_on(cx, "antigravity", Value::Null, thread_status);
         assert_tray_under_the_card(cx, &mounted, "Cleared", &["Dismiss goal"]);
         assert!(!mounted.shows(cx, "Clear goal") && !mounted.shows(cx, "Edit goal"));
     }
+}
+
+/// Claude and Codex, while a run works toward the goal: every action reaches the engine as a goal
+/// command that may stop that run.
+#[gpui_kit::test]
+async fn a_running_goals_actions_can_stop_its_run(cx: &mut TestAppContext) {
+    let (mut mounted, dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    mounted.set_working(cx, THREAD, true);
+    for (provider, goal) in [
+        ("claudeAgent", claude_goal(1, None)),
+        ("codex", codex_goal("active")),
+    ] {
+        mounted.push_on(cx, provider, goal, "running");
+        click(cx, &mounted, "chat-goal-banner-edit");
+        type_and_press(cx, &mounted, "Ship it", "enter");
+        let command = next_dispatch(cx, &dispatched);
+        assert_goal_command(&command, THREAD, "/goal Ship it");
+        let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-clear");
+        assert_goal_command(&command, THREAD, "/goal clear");
+    }
+    let command = click_and_dispatch(cx, &mounted, &dispatched, "chat-goal-banner-pause");
+    assert_goal_command(&command, THREAD, "/goal pause");
 }
 
 /// A custom instance's goal shows once this server's catalog names its driver, also when the
@@ -1112,6 +1154,7 @@ async fn a_linked_threads_goal_shows_and_sends_to_its_own_server(cx: &mut TestAp
     settle_timeline(cx, mounted.window);
 
     for (thread_status, chip) in [("running", "Checking"), ("completed", "Active")] {
+        mounted.set_working(cx, LINKED_THREAD, thread_status == "running");
         mounted.push_linked(cx, CUSTOM_INSTANCE, &goal, thread_status);
         assert_tray_under_the_card(cx, &mounted, chip, &["Edit goal", "Clear goal"]);
         assert!(!mounted.shows(cx, "Pause goal") && !mounted.shows(cx, "Resume goal"));
@@ -1119,12 +1162,10 @@ async fn a_linked_threads_goal_shows_and_sends_to_its_own_server(cx: &mut TestAp
         click(cx, &mounted, "chat-goal-banner-edit");
         type_and_press(cx, &mounted, "Ship it on studio", "enter");
         let command = next_dispatch(cx, &linked);
-        assert_eq!(command["threadId"], LINKED_THREAD);
-        assert_eq!(command["text"], "/goal Ship it on studio", "{chip}");
+        assert_goal_command(&command, LINKED_THREAD, "/goal Ship it on studio");
 
         let command = click_and_dispatch(cx, &mounted, &linked, "chat-goal-banner-clear");
-        assert_eq!(command["threadId"], LINKED_THREAD);
-        assert_eq!(command["text"], "/goal clear", "{chip}");
+        assert_goal_command(&command, LINKED_THREAD, "/goal clear");
     }
     mounted.push_linked(cx, CUSTOM_INSTANCE, &Value::Null, "completed");
     assert_tray_under_the_card(cx, &mounted, "Cleared", &["Dismiss goal"]);
@@ -1139,6 +1180,5 @@ async fn a_linked_threads_goal_shows_before_its_catalog_arrives(cx: &mut TestApp
         mount_linked(cx, "antigravity", &antigravity_goal(), "running");
     assert_tray_under_the_card(cx, &mounted, "Checking", &["Edit goal", "Clear goal"]);
     let command = click_and_dispatch(cx, &mounted, &linked, "chat-goal-banner-clear");
-    assert_eq!(command["threadId"], LINKED_THREAD);
-    assert_eq!(command["text"], "/goal clear");
+    assert_goal_command(&command, LINKED_THREAD, "/goal clear");
 }
