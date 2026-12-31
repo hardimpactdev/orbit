@@ -79,6 +79,9 @@ its name in the bar from 720px; one with filters but no search can put it there 
 `selected` marks a row, `align: "end"` is for figures. Every table has one style and touches both sides of its page or column: a row has
 9px (`--mcx-space`) over and under its letters, 29px in all, and small headings in capitals with a line under them, on the page's ground. Values have the text's colour. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
+A list is one table: what its lines have in common, a node or a day, is a column and not a group. When something happened
+is `<Moment>` (`processes/workload.tsx`): "12m ago" within the hour, then "Today 09:14", "Yesterday 20:32", "Sat 10:02",
+"15 Dec 04:00", with the second in its tooltip; what comes next is `coming` in `recording/words.ts`.
 In a group under a list's bar they start on the same line, on an item's page on that of the title and the
 tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
@@ -190,7 +193,9 @@ safe, never what there is: do not add a list or a bare count to it. In the lab:
 ## Rows on a resource's page
 
 A page of a resource opens with those of the Dashboard's rows that are about it, one to three, and its list stands under
-them. A page for which nothing is measured has none. How they look and work is
+them. A page for which nothing is measured has none, and
+neither has Activity: what ran and failed is Operations' row already, a request that was refused is nothing to put right,
+and one opens the page to look something up. How they look and work is
 [specified](../../../README.md#what-they-share); this is how to make them.
 
 | | the list opens with | a thing's own page opens with |

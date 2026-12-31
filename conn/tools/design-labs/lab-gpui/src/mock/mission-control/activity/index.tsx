@@ -19,7 +19,8 @@ import {
   type PageProps,
 } from "../shared";
 import { ActivityDetail } from "./ActivityDetail";
-import { clock, duration, utc } from "../processes/workload";
+import { duration, Moment, useNow } from "../processes/workload";
+import { moment } from "../recording/words";
 import { ACTIVITIES, arriving, COMMANDS, NONE, type Activity, type ActivityStatus } from "./fixture";
 import "./activity.css";
 
@@ -29,8 +30,8 @@ export const ActivityState = ({ status }: { status: ActivityStatus }) => (
   <Status {...(status !== "succeeded" && { state: status })}>{words(status)}</Status>
 );
 
-const columns: readonly Column<Activity>[] = [
-  { key: "time", label: "Time", from: 620, sort: (row) => row.at, cell: (row) => <span className="mcx-activity-figures">{utc(row.at)}</span> },
+const columnsAt = (now: number): readonly Column<Activity>[] => [
+  { key: "time", label: "Time", width: "152px", from: 620, sort: (row) => row.at, cell: (row) => <Moment time={row.at} now={now} /> },
   { key: "command", label: "Command", flex: true, sort: (row) => row.command, cell: (row) => row.command },
   { key: "status", label: "Status", sort: (row) => row.status, cell: (row) => <ActivityState status={row.status} /> },
   { key: "caller", label: "Caller", from: 620, sort: (row) => row.caller ?? "", cell: (row) => row.caller ?? NONE },
@@ -38,17 +39,18 @@ const columns: readonly Column<Activity>[] = [
   { key: "duration", label: "Duration", from: 620, align: "end", sort: (row) => row.duration ?? -1, cell: (row) => duration(row.duration) },
   { key: "error", label: "Error", from: 760, flex: true, sort: (row) => row.error ?? "", cell: (row) => row.error },
 ];
-/** A narrow row's second line. What went wrong comes before what can be left out. */
-const detail = (row: Activity) =>
+/** Who asked, and where it took effect. */
+const between = ({ caller, target }: Activity) => (target ? [caller, "→", target].filter(Boolean).join(" ") : caller);
+/** A narrow row's second line: when it was, then what went wrong before what can be left out. */
+const detail = (row: Activity, out: readonly string[], now: number) =>
   [
-    isToday(row.at) ? clock(row.at) : `${new Date(row.at).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}, ${clock(row.at)}`,
-    row.error,
-    `${row.caller ?? NONE} → ${row.target ?? NONE}`,
-    row.duration !== undefined && duration(row.duration),
+    out.includes("time") && moment(row.at, now),
+    out.includes("error") && row.error,
+    out.includes("caller") && between(row),
+    out.includes("duration") && row.duration !== undefined && duration(row.duration),
   ]
     .filter(Boolean)
-    .join(" · ");
-const isToday = (time: number) => utc(time).slice(0, 10) === utc(ACTIVITIES[0]!.at).slice(0, 10);
+    .join(" · ") || null;
 
 const matches = (row: Activity, search: string) =>
   [row.id, row.command, row.status, row.request, row.address, row.error, row.message, row.operation, row.caller, row.target, row.properties.method, row.properties.path]
@@ -154,6 +156,7 @@ function Log({ rows, fresh, search, state, open }: { rows: readonly Activity[]; 
   const more = loaded.length < rows.length;
   const shown = search ? loaded.filter((row) => matches(row, search)) : loaded;
   const newest = shown[0]?.id;
+  const now = useNow(true);
   const waiting = seen === undefined ? 0 : shown.filter((row) => row.id > seen).length;
 
   useEffect(() => {
@@ -198,11 +201,11 @@ function Log({ rows, fresh, search, state, open }: { rows: readonly Activity[]; 
       <div ref={box} className="mcx-list">
         <Table
           label="Activity"
-          columns={columns}
+          columns={columnsAt(now)}
           rows={shown}
           rowId={(row) => String(row.id)}
           onOpen={(row) => open({ item: String(row.id) })}
-          detail={detail}
+          detail={(row, out) => detail(row, out, now)}
           empty="No activity matches."
         />
       </div>

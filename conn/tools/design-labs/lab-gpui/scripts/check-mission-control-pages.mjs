@@ -490,6 +490,56 @@ const processes = async () => {
 };
 
 /**
+ * Runs in the page. What was groups is one table: per node with a column that says and sorts it, in time with a day in
+ * every row that is older than an hour. Narrow, both are in the row's second line.
+ */
+const lists = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const show = async (view, state = "ready") => {
+    await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}`);
+    for (let i = 0; i < 100 && !all(".mcx-table tbody tr").length; i++) await settle();
+    await settle();
+    if (all(".mcx-table").length !== 1 || all(".mcx-group").length) fail("one table", `${all(".mcx-table").length} tables in ${all(".mcx-group").length} groups`, view);
+  };
+  const heads = () => all(".mcx-table th").map((head) => head.textContent.trim());
+  const column = (name) => all(`.mcx-table tbody td:nth-child(${heads().indexOf(name) + 1})`).map((cell) => cell.textContent.trim());
+  const narrow = innerWidth < 600;
+  for (const view of ["processes", "schedules", "databases"])
+    for (const state of ["ready", "real amounts"]) {
+      await show(view, state);
+      if (narrow) {
+        if (heads().includes("Node")) fail("one table", "a Node column in a narrow page", view);
+        const without = all(".mcx-table tbody tr").filter((line) => !/node-\d+/.test(line.querySelector(".mcx-row-detail")?.textContent ?? ""));
+        if (without.length) fail("one table", `${without.length} lines do not say their node`, view);
+        continue;
+      }
+      if (!heads().includes("Node")) {
+        fail("one table", "no Node column", view);
+        continue;
+      }
+      if (state === "real amounts" && column("Node").length < 50) fail("one table", `only ${column("Node").length} lines in a large fleet`, view);
+      for (const turn of [1, -1]) {
+        all(".mcx-table th button").find((button) => button.textContent.trim() === "Node").click();
+        await settle();
+        const numbers = column("Node").map((name) => Number(name.slice(5)));
+        if (numbers.some((number, at) => at && (number - numbers[at - 1]) * turn < 0)) fail("one table", `sorted by node: ${numbers.join(" ")}`, view);
+      }
+    }
+  const MOMENT = /(?:^|· )?(Just now|\d+[sm] ago|(?:Today|Yesterday|Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2} [A-Z][a-z]{2}) \d{2}:\d{2})/;
+  for (const [view, head] of [["operations", "Started"], ["activity", "Time"]]) {
+    await show(view);
+    const said = narrow ? all(".mcx-table tbody .mcx-row-detail").map((line) => line.textContent.trim()) : column(head);
+    const lost = said.filter((words) => !MOMENT.test(words));
+    if (!said.length || lost.length) fail("when", `"${lost[0]}" does not say when`, view);
+    if (view === "operations" && !said.some((words) => /^(Yesterday|Sun) /.test(words))) fail("when", "the days before today are not named", view);
+  }
+  return problems;
+};
+
+/**
  * One job for each page. `look` is the main script's own way to add a view to its results, `crashes` what the
  * browser threw or logged.
  */
@@ -525,14 +575,18 @@ export function pageJobs({ results, crashes }) {
   };
 
   /** What only some pages promise: see `dashboard` and `opened` above. */
-  const promised = async (page, name, promise, given = "") => {
-    await page.size(1500);
+  const promised = async (page, name, promise, given = "", width = 1500) => {
+    await page.size(width);
     const problems = JSON.parse(await page.evaluate(`(${promise})(${given}).then(JSON.stringify)`));
-    results.push({ kind: "page", name, width: 1500, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
+    results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
   return {
     "page rows": (page) => promised(page, "rows, list and thing", opened, JSON.stringify(OPENS)),
+    "page one table": async (page) => {
+      await promised(page, "one table", lists);
+      await promised(page, "one table, narrow", lists, "", 400);
+    },
     "page own rows": (page) => promised(page, "rows of one page", own, JSON.stringify(OPENS)),
     ...Object.fromEntries(
       PAGES.map(([view, state, more, states = LIST_STATES]) => [

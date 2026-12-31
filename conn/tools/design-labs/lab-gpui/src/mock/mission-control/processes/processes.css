@@ -1,25 +1,4 @@
-/* What Operations, Processes and Schedules share (`workload.tsx`). The columns of a page's cards stand under each
-   other, so every table takes the widths its columns name, not those of what is in it. */
-.mcx .mcx-processes-list .mcx-table table {
-  table-layout: fixed;
-}
-/* Below the width at which the other columns go (`from`), the first one has all the room for its second line. */
-@container mc-page (max-width: 619px) {
-  .mcx-processes-list .mcx-table th:first-child {
-    width: auto !important;
-  }
-}
-.mcx-processes-list {
-  display: contents;
-}
-/* The first card's headings name the columns of all of them, and sort all of them. */
-.mcx-processes-list .mcx-group + .mcx-group thead {
-  visibility: collapse;
-}
-.mcx .mcx-processes-list .mcx-group + .mcx-group tbody tr:first-child td {
-  border-top: 1px solid var(--row-line);
-}
-.mcx-processes-list td[data-align="end"],
+/* What Operations, Processes and Schedules share (`workload.tsx`). */
 .mcx-processes-figure {
   font-variant-numeric: tabular-nums;
 }

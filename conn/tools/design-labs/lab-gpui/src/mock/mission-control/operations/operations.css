@@ -1,10 +1,4 @@
 /* The Operations page: what its shared parts and `../processes/processes.css` do not have. */
-/* This list has more columns than the others, so they go sooner. */
-@container mc-page (max-width: 799px) {
-  .mcx-operations-list .mcx-table th:first-child {
-    width: auto !important;
-  }
-}
 .mcx-operations-number {
   color: var(--muted);
   font-variant-numeric: tabular-nums;

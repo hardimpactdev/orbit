@@ -35,6 +35,8 @@ const COLUMNS: readonly Column<DatabaseRow>[] = [
 ];
 /** A narrow row's second line. */
 const detail = (row: DatabaseRow, out: readonly string[]) =>
+  // Its size alone is not worth a line
+  out.includes("server") &&
   [out.includes("server") && (row.server ?? engine(row)), out.includes("node") && nodeName(row.nodeId), out.includes("size") && bytes(row.size), out.includes("backup") && row.production && !row.backup && <Status key="backup" state="attention">No backup</Status>].filter(Boolean).flatMap((part, index) => (index ? [" · ", part] : [part]));
 
 export default function DatabasesPage({ item, section, open }: PageProps) {
@@ -113,13 +115,14 @@ export default function DatabasesPage({ item, section, open }: PageProps) {
     <Page
       label="Databases"
       period={<PeriodFilter />}
+      // Without a server there is nothing to measure
       rows={
-        <Recording
+        !bare && <Recording
           history={fleet.history}
           tracks={tracks}
           open={open}
           waiting={loading}
-          notes={{ ...opening.notes, ...(bare && { connections: "There is no database server.", slow: "Only a server says which queries were slow." }) }}
+          notes={opening.notes}
           {...links.rows}
           lineTo={(key) => ({ view: "databases", item: key.slice("server:".length), section: "server" })}
           things="the servers"
@@ -149,7 +152,7 @@ export default function DatabasesPage({ item, section, open }: PageProps) {
           onOpen={(row) => open({ item: row.slug })}
           columns={COLUMNS}
           sortedBy={{ key: "name" }}
-          detail={detail}
+          detail={(row, out) => detail(row, out) || null}
           empty={server && !databases.some((row) => row.server === server) ? `Nothing is on ${server} yet.` : "No database matches."}
         />
       )}

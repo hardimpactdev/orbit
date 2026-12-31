@@ -1,10 +1,12 @@
 // The Operations page: every order Hub gave a node, newest first, and one with its steps, output and result.
 import { useEffect, useRef, useState } from "react";
+import { shortName } from "../../generatedName";
 import { More } from "../../MissionControlProperties";
-import { ago, Copied, duration, matches, now, orderBy, RecordLog, Unread, useNow, useOutcome, utc } from "../processes/workload";
+import { ago, Copied, duration, matches, Moment, now, orderBy, RecordLog, Unread, useNow, useOutcome, utc } from "../processes/workload";
 import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
 import { operationRow } from "../recording/operations";
 import { Recording } from "../recording/Recording";
+import { moment } from "../recording/words";
 import {
   Card,
   Cards,
@@ -89,15 +91,9 @@ const STATES: Readonly<Record<string, (operation: Operation) => boolean>> = {
 };
 const stateNamed = (section: string) => Object.keys(STATES).find((name) => name.toLowerCase() === section) ?? "";
 
+/** A target with the middle of a generated name left out. */
+const targetShort = (target: Operation["target"]) => targetName(target).split("/").map(shortName).join("/");
 const NEWEST: Order = { key: "started", descending: true };
-/** Today, Yesterday, December 27. */
-function dayOf({ created }: Operation, at: number) {
-  const day = (time: number) => Math.floor(time / 86_400_000);
-  const back = day(at) - day(created);
-  if (back < 2) return back ? "Yesterday" : "Today";
-  return new Date(created).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
-}
-
 function OperationList({
   operations,
   open,
@@ -109,7 +105,7 @@ function OperationList({
   const columns: readonly Column<Operation>[] = [
     { key: "id", label: "Operation", width: "112px", cell: ({ id }) => id, sort: ({ id }) => id },
     { key: "kind", label: "Kind", width: "160px", from: 780, cell: ({ kind }) => kind, sort: ({ kind }) => kind },
-    { key: "target", label: "Target", width: "19%", from: 780, cell: ({ target }) => targetName(target), sort: ({ target }) => targetName(target) },
+    { key: "target", label: "Target", flex: true, from: 780, cell: ({ target }) => <span data-tip={targetShort(target) === targetName(target) ? undefined : targetName(target)}>{targetShort(target)}</span>, sort: ({ target }) => targetName(target) },
     {
       key: "status",
       label: "Status",
@@ -124,7 +120,7 @@ function OperationList({
         </span>
       ),
     },
-    { key: "step", label: "Step / Error", from: 780, cell: (operation) => stepOf(operation) || "—" },
+    { key: "step", label: "Step / Error", flex: true, from: 780, cell: (operation) => stepOf(operation) || "—" },
     {
       key: "duration",
       label: "Duration",
@@ -137,47 +133,31 @@ function OperationList({
     {
       key: "started",
       label: "Started",
-      width: "104px",
+      width: "144px",
       from: 780,
       align: "end",
-      
-      cell: ({ started, created }) => ago(started ?? created, at),
+      cell: ({ started, created }) => <Moment time={started ?? created} now={at} />,
       sort: ({ started, created }) => started ?? created,
     },
   ];
-  // In the order of time the days are cards of their own; in any other order all days are one list
-  const inTime = order.key === "started" || order.key === "id";
-  const groups = new Map<string, Operation[]>();
-  for (const operation of operations) {
-    const name = inTime ? dayOf(operation, at) : "All days";
-    groups.set(name, [...(groups.get(name) ?? []), operation]);
-  }
-  const days = [...groups];
-  if (inTime && !order.descending) days.reverse();
   return (
-    <div className="mcx-processes-list mcx-operations-list">
-      <Cards>
-        {days.map(([name, rows]) => (
-          <Card key={name} title={name} count={rows.length}>
-            <Table
-              label={`Operations, ${name}`}
-              {...links}
-              rows={rows}
-              rowId={({ id }) => String(id)}
-              onOpen={({ id }) => open({ item: String(id) })}
-              columns={columns}
-              order={order}
-              onOrder={(next) => setOrder(orderBy(next, order, ["id", "duration", "started"]))}
-              detail={(operation) =>
-                [operation.kind, targetName(operation.target), stepOf(operation), duration(tookOf(operation, at)), ago(operation.started ?? operation.created, at)]
-                  .filter(Boolean)
-                  .join(" · ")
-              }
-            />
-          </Card>
-        ))}
-      </Cards>
-    </div>
+    <Table
+      label="Operations"
+      {...links}
+      rows={operations}
+      rowId={({ id }) => String(id)}
+      onOpen={({ id }) => open({ item: String(id) })}
+      columns={columns}
+      order={order}
+      onOrder={(next) => setOrder(orderBy(next, order, ["id", "duration", "started"]))}
+      detail={(operation) =>
+        // When it was comes first: a long line is cut at its end
+        [moment(operation.started ?? operation.created, at), operation.kind, targetShort(operation.target), stepOf(operation), duration(tookOf(operation, at))]
+          .filter(Boolean)
+          .join(" · ")
+      }
+      empty="No operation matches."
+    />
   );
 }
 
@@ -560,8 +540,6 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
         <Loading label="Loading operations…" />
       ) : state === "error" && failed ? (
         <Failed title="Operations not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
-      ) : shown.length === 0 ? (
-        <Nothing>No operation matches.</Nothing>
       ) : (
         <OperationList operations={shown} open={open} cancel={cancel} links={links.list} />
       )}

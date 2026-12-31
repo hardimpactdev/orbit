@@ -10,7 +10,6 @@ import {
   instanceName,
   Loading,
   LogPane,
-  NODES,
   nodeById,
   PanelBarButton,
   PROJECTS,
@@ -20,6 +19,7 @@ import {
   type Order,
   type Place,
 } from "../shared";
+import { moment } from "../recording/words";
 import "./processes.css";
 
 const LOADED = Date.parse("2026-12-29T14:32:00Z");
@@ -43,6 +43,12 @@ export function useNow(active: boolean) {
 export const utc = (time?: number) =>
   time === undefined ? "—" : `${new Date(time).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 export const clock = (time: number) => new Date(time).toISOString().slice(11, 19);
+/** When something happened, as a list of all days says it. Its tooltip has the second. */
+export const Moment = ({ time, now }: { time: number; now: number }) => (
+  <time dateTime={new Date(time).toISOString()} data-tip={utc(time)}>
+    {moment(time, now)}
+  </time>
+);
 
 export function ago(time: number, at: number) {
   const seconds = Math.max(0, Math.round((at - time) / 1000));
@@ -73,17 +79,10 @@ export const ownerName = ({ type, id }: Owner) => (type === "node" ? nodeById(id
 export const ownerNode = ({ type, id }: Owner) => nodeById(type === "node" ? id : instanceById(id)!.nodeId)!;
 export const ownerProject = ({ type, id }: Owner) => (type === "node" ? undefined : instanceById(id)!.projectId);
 
-export const NODE_NAMES = NODES.map((node) => node.name);
 /** The nodes that these records are on, in the order of their numbers. */
 export const namesOf = (rows: readonly { readonly owner: Owner }[]) =>
   [...new Set(rows.map(({ owner }) => ownerNode(owner).name))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
 export const PROJECT_NAMES = PROJECTS.map((project) => project.slug).sort();
-
-/** The records of each node, in the fleet's order. */
-export const perNode = <Row extends { readonly owner: Owner }>(rows: readonly Row[]) =>
-  NODES.map((node) => ({ node, rows: rows.filter((row) => ownerNode(row.owner).id === node.id) })).filter(
-    (group) => group.rows.length > 0,
-  );
 
 /** The next order after a click on a heading: figures and times start with the largest, words with A. */
 export const orderBy = (next: Order, last: Order | undefined, figures: readonly string[]): Order =>

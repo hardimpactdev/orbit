@@ -232,6 +232,7 @@
 }
 .mcx .mcx-table [data-align="end"] {
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .mcx-table td[data-mono] {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
