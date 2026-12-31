@@ -186,7 +186,8 @@ async fn merged(
             } else {
                 MergedHead::Unknown
             },
-        );
+        )
+        .await;
     }
     if let (Some(commit), Some(at)) = (&merge_commit, merged_at) {
         recorded.time |= time_ended(project, number, commit, at).await?;
@@ -449,7 +450,9 @@ pub(crate) async fn closed_unmerged(project: i64, number: u64) -> HostResult<usi
     .await?;
     for &task in &open {
         let host = Arc::clone(&host);
+        let pending = crate::park::pending_follow_up().await;
         laravel::task::spawn(async move {
+            let _pending = pending;
             if let Err(error) = after_close(host, task).await {
                 tracing::warn!(
                     task,
@@ -499,7 +502,7 @@ pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()
         PullRequestState::Merged(merged) => {
             if record_live(&host, row.project_id, task, &merged).await? {
                 drop(lock);
-                schedule(task);
+                schedule(task).await;
             }
             Ok(())
         }
@@ -538,7 +541,7 @@ pub(crate) async fn reconcile() -> HostResult<()> {
     )?)
     .await?;
     for task in open {
-        schedule(task);
+        schedule(task).await;
     }
     Ok(())
 }
@@ -549,7 +552,7 @@ pub(crate) async fn after_hold(task: i64) -> HostResult<()> {
         .await?
         .is_some_and(|row| row.ended_at.is_none() && row.merged_at.is_some())
     {
-        spawn(task, MergedHead::Hold);
+        spawn(task, MergedHead::Hold).await;
     }
     Ok(())
 }
@@ -568,27 +571,31 @@ enum MergedHead {
 }
 
 /// Looks at ending merged task `task` in the background, once the task lock is free.
-pub(crate) fn schedule(task: i64) {
-    spawn(task, MergedHead::Unknown);
+pub(crate) async fn schedule(task: i64) {
+    spawn(task, MergedHead::Unknown).await;
 }
 
 /// The automatic retry of a merged task's failed cleanup (`crate::retries`): its end was authorized, so it runs again
 /// while the task is still flagged `cleanup_failed`, even for a task still at work.
-pub(crate) fn retry_cleanup(task: i64) {
-    spawn(task, MergedHead::Cleanup);
+pub(crate) async fn retry_cleanup(task: i64) {
+    spawn(task, MergedHead::Cleanup).await;
 }
 
 /// [`schedule`], ending a task still at work too when its recorded publication merged into the default branch.
-fn spawn(task: i64, merged: MergedHead) {
-    laravel::task::spawn(async move {
-        if let Err(error) = run(task, merged).await {
-            tracing::warn!(
-                task,
-                code = error.code,
-                "Could not end the task whose pull request merged"
-            );
-        }
-    });
+fn spawn(task: i64, merged: MergedHead) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let pending = crate::park::pending_follow_up().await;
+        laravel::task::spawn(async move {
+            let _pending = pending;
+            if let Err(error) = run(task, merged).await {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not end the task whose pull request merged"
+                );
+            }
+        });
+    })
 }
 
 /// Wait for a merge notification's admission decision without racing its background job.

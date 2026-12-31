@@ -3063,7 +3063,7 @@ async fn settle_pull_request(
     if let PullRequestState::Merged(merged) = live
         && crate::merged::record_live(worker, task.project_id, task.id, &merged).await?
     {
-        crate::merged::schedule(task.id);
+        crate::merged::schedule(task.id).await;
         return Err(Refusal::conflict(
             "tasks.not_cancellable",
             "The task's pull request merged while it was being cancelled. The merge is the task's result; it ends with task:complete.",
