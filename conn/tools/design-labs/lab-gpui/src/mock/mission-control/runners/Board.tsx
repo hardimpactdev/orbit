@@ -251,6 +251,16 @@ export function Board({ known: all, period, lit, onPoint, open, quiet }: { known
       ...folded(`${system}, old`, old, old.length ? `Not seen for ${about(known - Math.max(...old.map((runner) => goneSince(runner, known)!)))} or more` : ""),
     ];
   };
+  /** All of a moment, for who hears it. */
+  const tell = (at: number) => {
+    const own = jobs.filter((job) => job.runner !== undefined && isRunning(job, at));
+    const waiting = jobs.filter((job) => job.asks !== "github" && isWaiting(job, at));
+    return [
+      waiting.length ? `Waiting: ${waiting.map(({ workflow }) => workflow.name).join(", ")}.` : "Nothing waits.",
+      own.length ? `Running: ${own.map(({ runner, workflow, run }) => `${workflow.name} ${refOf(run)} on ${runner}`).join(", ")}.` : "All runners are idle.",
+      `At GitHub: ${plural(hosted.filter((job) => isRunning(job, at)).length, "job")}.`,
+    ].join(" ");
+  };
   const most = Math.max(0, ...hosted.filter((job) => job.ended! > from && job.started! <= known).map((job) => rows.get(job)! + 1));
   const lines: readonly Line[] = [
     ...SYSTEMS.flatMap(linesOf),
@@ -290,6 +300,7 @@ export function Board({ known: all, period, lit, onPoint, open, quiet }: { known
       which={known < now - MINUTE ? `At ${clock(known)}` : "Now"}
       lit={lit}
       onPoint={onPoint}
+      tell={tell}
       say={(job) => sayOf(job, known)}
       leads={(job) => placeOf(job.run, job.workflow.id)}
       open={open}

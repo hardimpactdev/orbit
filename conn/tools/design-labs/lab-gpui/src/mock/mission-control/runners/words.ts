@@ -33,8 +33,9 @@ export const refOf = ({ event, pullRequest }: Run) => (pullRequest !== undefined
 export const changeOf = ({ event, pullRequest, commit }: Run) => (pullRequest !== undefined ? `#${pullRequest}` : event === "Schedule" ? "—" : commit);
 /** A job in a sentence, for who hears it. */
 export function sayOf({ workflow, run, runner, created, started = Infinity, ended = Infinity, result }: Job, at: number) {
+  const waited = started <= at && started - created > MINUTE ? `waited ${about(started - created)}, ` : "";
   const did = started > at ? `waits for ${about(at - created)}` : ended > at ? `runs for ${about(at - started)}` : `${result === "failure" ? "failed after" : "took"} ${about(ended - started)}`;
-  return `${workflow.project} ${workflow.name}, ${refOf(run)}${runner && started <= at ? `, on ${runner}` : ""}, ${did}`;
+  return `${workflow.project} ${workflow.name}, ${refOf(run)}${runner && started <= at ? `, on ${runner}` : ""}, ${waited}${did}`;
 }
 export function titleOf(run: Run) {
   const known = pullRequestOf(run);

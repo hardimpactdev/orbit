@@ -1,7 +1,7 @@
 // Time as lines of bars: a line for each runner, a bar for each job, and now at the right edge. Pointing at a moment
 // draws one line through all of them, and what stands at their ends becomes that moment's. Pointing at a job lights up
 // all that was started with it, on whatever machine.
-import { memo, useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useRef, useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useSize } from "../recording/Chart";
 import { linkTo } from "../recording/Recording";
 import type { PageProps, Place } from "../shared";
@@ -132,6 +132,8 @@ function Track({ line, span, known, width, lit }: { line: Line; span: number; kn
   );
 }
 
+/** A place between the left edge, 0, and the right one, 1. */
+const within = (at: number) => Math.max(0, Math.min(1, at));
 interface Pointed {
   /** From 0, the left edge, to 1. */
   readonly at: number;
@@ -154,6 +156,7 @@ export function Timetable({
   lit,
   onPoint,
   say,
+  tell,
   leads,
   open,
   quiet,
@@ -180,6 +183,8 @@ export function Timetable({
   onPoint?: (job: Job | undefined) => void;
   /** A job in a sentence, and where it leads. */
   say: (job: Job) => string;
+  /** All of a moment in a sentence. */
+  tell?: (at: number) => string;
   leads: (job: Job) => Place;
   open: PageProps["open"];
   /** Nothing is loaded yet: only the places. */
@@ -194,6 +199,9 @@ export function Timetable({
   const own = job && ((other: Job) => other.run === job.run);
   const left = pointed ? (width * (time! - from)) / span : 0;
 
+  /** Whether a finger is on the job that it pointed at before: the first touch shows, the second one opens. */
+  const again = useRef(false);
+
   function point(next: Pointed | undefined) {
     setPointed(next);
     if (next?.job !== job) onPoint?.(next?.job);
@@ -204,7 +212,7 @@ export function Timetable({
     if (!track || quiet) return point(undefined);
     const box = axis.current!.getBoundingClientRect();
     const x = event.clientX - box.left;
-    const at = Math.max(0, Math.min(1, x / width));
+    const at = within(x / width);
     const line = lines.find(({ id }) => id === row?.dataset.line);
     if (!line) return point({ at });
     const y = event.clientY - track.getBoundingClientRect().top;
@@ -212,11 +220,12 @@ export function Timetable({
       .map((item) => ({ item, away: Math.hypot(Math.max(0, item.x - x, x - item.x - item.width), line.form === "line" ? 0 : Math.max(0, item.y - y, y - item.y - item.height)) }))
       .filter(({ away }) => away <= NEAR)
       .sort((a, b) => a.away - b.away)[0]?.item;
+    if (event.type === "pointerdown") again.current = !!near && near.bar.job === job;
     point({ at, line: line.id, job: near?.bar.job });
   }
   /** Left and right go through time, or from job to job on the line that up and down have chosen. */
   function step(event: KeyboardEvent) {
-    const reach = ({ start, job: next }: { start: number; job: Job }, id: string) => point({ at: Math.max(0, Math.min(1, (Math.max(start, lines.find((line) => line.id === id)!.from + 1) - lines.find((line) => line.id === id)!.from) / span)), line: id, job: next });
+    const reach = (line: Line, next: { start: number; job: Job }) => point({ at: within((next.start - line.from) / span), line: line.id, job: next.job });
     const jobsOf = (line: Line) => line.bars.filter((bar) => bar.from < Math.min(known, line.from + span) && (bar.to ?? Infinity) > line.from).map((bar) => ({ start: bar.from, job: bar.job })).sort((a, b) => a.start - b.start);
     const at = pointed?.at ?? 1;
     if (event.key === "Escape") return point(undefined);
@@ -227,7 +236,7 @@ export function Timetable({
       const index = lines.findIndex(({ id }) => id === pointed?.line);
       const next = lines[index < 0 ? (down > 0 ? 0 : lines.length - 1) : (index + down + lines.length) % lines.length]!;
       const last = jobsOf(next).findLast(({ start }) => start <= next.from + at * span);
-      return last ? reach(last, next.id) : point({ at, line: next.id });
+      return last ? reach(next, last) : point({ at, line: next.id });
     }
     const through = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
     if (through && one) {
@@ -235,14 +244,14 @@ export function Timetable({
       const jobs = jobsOf(one);
       const index = jobs.findIndex((entry) => entry.job === job);
       const next = index < 0 ? (through < 0 ? jobs.at(-1) : undefined) : jobs[index + through];
-      return next && reach(next, one.id);
+      return next && reach(one, next);
     }
     const next = { ArrowLeft: at - 1 / 72, ArrowRight: at + 1 / 72, PageUp: at - 1 / 6, PageDown: at + 1 / 6, Home: 0, End: 1 }[event.key];
     if (next === undefined) return;
     event.preventDefault();
-    point({ at: Math.max(0, Math.min(1, next)) });
+    point({ at: within(next) });
   }
-  const spoken = () => `${nameOf(time!)}. ${job ? `${say(job)}.` : (one?.summary ?? "")}`;
+  const spoken = () => `${nameOf(time!)}. ${job ? `${say(job)}.` : (one?.summary ?? tell?.(time!) ?? "")}`;
   const gaps = lines[0] && [
     ...(since !== undefined && since > lines[0].from ? [{ key: "before", left: 0, right: (since - lines[0].from) / span, words: "Not known" }] : []),
     ...(known < now ? [{ key: "after", left: (known - lines[0].from) / span, right: 1, words: "Not read" }] : []),
@@ -256,7 +265,10 @@ export function Timetable({
       onPointerDown={follow}
       // A finger that is lifted leaves its moment to be read
       onPointerLeave={(event) => event.pointerType !== "touch" && point(undefined)}
-      onClick={(event) => job && (event.target as Element).closest("[data-time]") && open(leads(job))}
+      onClick={(event) => {
+        const shows = (event.nativeEvent as globalThis.PointerEvent).pointerType === "touch" && !again.current;
+        if (job && !shows && (event.target as Element).closest("[data-time]")) open(leads(job));
+      }}
       data-job={!!job || undefined}
     >
       <div className="mcx-runners-head" data-moment={!!pointed || undefined}>

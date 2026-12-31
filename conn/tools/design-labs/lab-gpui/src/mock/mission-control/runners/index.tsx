@@ -55,7 +55,7 @@ export default function RunnersPage({ item, section, open }: PageProps) {
       rows={
         <>
           <Verdict known={known} records={records} refused={state === "GitHub refused"} waiting={waiting} onPoint={(has) => setListed(has && { has })} open={open} />
-          <Board known={known} period={period} lit={listed?.has ?? has} onPoint={setPointed} open={open} quiet={waiting} />
+          <Board key={state} known={known} period={period} lit={listed?.has ?? has} onPoint={setPointed} open={open} quiet={waiting} />
         </>
       }
       line={false}
