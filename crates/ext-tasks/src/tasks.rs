@@ -28,7 +28,7 @@ use crate::owner::Owner;
 use crate::problem;
 use crate::runner::{self, Runner};
 use crate::store::{
-    self, Filter, New, Row,
+    self, DONE_TIME, Filter, New, Row,
     summary::{self, Depth, ProjectInfo, Summary},
 };
 use crate::trim_text;
@@ -577,7 +577,7 @@ pub(crate) struct ListArgs {
     pub filter: Filter,
     pub limit: usize,
     pub before: Option<i64>,
-    /// The end and the ID of the last task shown, when [`Filter::ended`] orders them.
+    /// The end key and ID of the last task shown in Done or a finished span.
     pub after: Option<(String, i64)>,
 }
 
@@ -655,6 +655,10 @@ impl ListArgs {
         if let Some(cursor) = args.get("cursor") {
             let cursor = cursor.as_str().and_then(cursor_text);
             let known = match &parsed.filter.ended {
+                None if parsed.filter.lane.as_deref() == Some("done") => {
+                    parsed.after = cursor.as_deref().and_then(done_position);
+                    parsed.after.is_some()
+                }
                 None => {
                     parsed.before = cursor.and_then(|text| task_position(&text));
                     parsed.before.is_some()
@@ -682,7 +686,18 @@ pub(crate) fn whole(value: &Value) -> Option<i64> {
     }
 }
 
-/// Cursors are opaque to callers; inside they are the hex of the last id shown.
+fn done_position(text: &str) -> Option<(String, i64)> {
+    let (at, id) = text.strip_prefix("done|")?.split_once('|')?;
+    if !at.is_empty() {
+        let instant = chrono::NaiveDateTime::parse_from_str(at, DONE_TIME).ok()?;
+        if instant.format(DONE_TIME).to_string() != at {
+            return None;
+        }
+    }
+    Some((at.to_owned(), task_position(id)?))
+}
+
+/// The opaque cursor for lists ordered by ID alone.
 pub(crate) fn encode_cursor(id: i64) -> String {
     encode_text(&id.to_string())
 }
@@ -714,32 +729,39 @@ fn cursor_text(cursor: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Top-level tasks with the cursor: the newest first with the board's totals, or those that ended in a span by their end.
+/// Top-level tasks with a cursor in the same order as the SQL page.
 pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
     let (filter, limit) = (&args.filter, args.limit + 1);
-    // The rows, and the cursor of each: its ID, or its end and its ID.
-    let (mut rows, mut places) = match &filter.ended {
+    let (mut rows, next) = match &filter.ended {
+        None if filter.lane.as_deref() == Some("done") => {
+            let found = store::list_done(filter, args.after.as_ref(), limit).await?;
+            let next = (found.len() > args.limit).then(|| {
+                let (key, row) = &found[args.limit - 1];
+                encode_text(&format!("done|{key}|{}", row.id))
+            });
+            (found.into_iter().map(|(_, row)| row).collect(), next)
+        }
         None => {
             let rows = store::list(filter, args.before, limit).await?;
-            let places = rows.iter().map(|row| encode_cursor(row.id)).collect();
-            (rows, places)
+            let next = (rows.len() > args.limit).then(|| encode_cursor(rows[args.limit - 1].id));
+            (rows, next)
         }
         Some(ended) => {
             let found = store::list_ended(filter, ended, args.after.as_ref(), limit).await?;
-            let place = |(at, row): (String, Row)| {
-                let id = row.id.to_string();
-                (row, encode_text(&FinishedPlace { at, id }.position()))
-            };
-            found.into_iter().map(place).unzip::<_, _, _, Vec<_>>()
+            let next = (found.len() > args.limit).then(|| {
+                let (at, row) = &found[args.limit - 1];
+                encode_text(
+                    &FinishedPlace {
+                        at: at.clone(),
+                        id: row.id.to_string(),
+                    }
+                    .position(),
+                )
+            });
+            (found.into_iter().map(|(_, row)| row).collect(), next)
         }
     };
-    let next = if rows.len() > args.limit {
-        rows.truncate(args.limit);
-        places.truncate(args.limit);
-        places.pop()
-    } else {
-        None
-    };
+    rows.truncate(args.limit);
     let depth = if args.filter.summary {
         Depth::Summary
     } else {
