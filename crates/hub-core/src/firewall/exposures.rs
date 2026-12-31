@@ -1443,23 +1443,6 @@ impl Records {
         Ok(everyone.filter_map(there).collect())
     }
 
-    /// Every address that a connection from the node `name` can come from, as far as the records tell.
-    pub(super) fn addresses_of(&self, name: &str) -> Vec<IpAddr> {
-        let Some(node) = self.node(name) else {
-            return Vec::new();
-        };
-        let zones = [Zone::Wireguard, Zone::ClusterLan].map(|zone| address(node, zone));
-        let all = zones.into_iter().chain([literal(&node.host)]);
-        all.flatten().collect()
-    }
-
-    /// The paths that `operation` holds open, without those of what it left unfinished.
-    pub(super) fn held_by(&self, operation: Uuid) -> Vec<Opening> {
-        let own = self.held.iter();
-        let own = own.filter(|held| held.operation == operation && held.unfinished.is_none());
-        own.map(|held| held.opening.clone()).collect()
-    }
-
     /// The address of the node of `opening` in its zone.
     pub(super) fn own_address(&self, opening: &Opening) -> Option<IpAddr> {
         address(self.node(&opening.node)?, opening.zone)

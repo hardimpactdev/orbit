@@ -578,7 +578,6 @@ async fn give_rule(
         (None, None)
     };
     let sent = send_config(state, id, node, config).await?;
-    // The rest waits for the Route sends of other nodes, which nobody does who holds up a switch.
     drop(admission);
     if routed {
         forget_retained(state, id, node).await?;
@@ -1516,7 +1515,7 @@ async fn stage(
         open_members(state, plan, &excluded, &[router], true).await?;
     }
     // [`admit_cutover`] checked what this changes for the sites the candidate serves.
-    let admission = Box::pin(paths::before_use(state)).await?;
+    let admission = open_cutover(state, plan, router, &router.name).await?;
     send_config(state, plan.cluster.id, &router.name, Some(config)).await?;
     drop(admission);
     plan.admit_routers(state, &router.name, old.map(|old| old.name.as_str()))
@@ -1630,14 +1629,14 @@ async fn grace() {
     tokio::time::sleep(Duration::ZERO).await;
 }
 
-/// Before `router` takes the Cluster over from `old`: checks that the sites both serve already work by the configurations they get
-/// with that. An `old` one that is away has no working sites to keep, and must not wedge the change.
-async fn admit_cutover(
+/// Opens and checks every dial of the sites that `node` serves, as it is once `router` has the Cluster. It reads the records again each
+/// time, so nothing is left out before the cutover and right before the configuration that brings those dials.
+async fn open_cutover(
     state: &AppState,
     plan: &Plan,
     router: &Node,
-    old: Option<&Node>,
-) -> Result<(), JobError> {
+    node: &str,
+) -> Result<paths::Admission, JobError> {
     let id = plan.cluster.id;
     let answer = plan.uses_dns().then(|| plan.dns(router)).transpose()?;
     let after = async || {
@@ -1650,10 +1649,22 @@ async fn admit_cutover(
             None => Ok(()),
         }
     };
-    // The candidate's order asks again ([`stage`]).
-    drop(Box::pin(paths::open_planned_routes(state, &router.name, None, after)).await?);
+    Box::pin(paths::open_planned_routes(state, node, None, after)).await
+}
+
+/// Before `router` takes the Cluster over from `old`: checks that the sites both serve already work by the configurations they get
+/// with that. An `old` one that is away has no working sites to keep, and must not wedge the change. The orders that change them ask
+/// again: a firewall can have changed by then.
+async fn admit_cutover(
+    state: &AppState,
+    plan: &Plan,
+    router: &Node,
+    old: Option<&Node>,
+) -> Result<(), JobError> {
+    let id = plan.cluster.id;
+    drop(open_cutover(state, plan, router, &router.name).await?);
     if let Some(old) = old.filter(|old| state.presence.is_online(&old.name)) {
-        drop(Box::pin(paths::open_planned_routes(state, &old.name, None, after)).await?);
+        drop(open_cutover(state, plan, router, &old.name).await?);
     }
     // The candidate can be a former Router that clients still reach by an earlier answer.
     if is_pending(id, &router.name).await? {
@@ -2371,13 +2382,11 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
     };
     // The Router's sites get their new dials with its configuration, before the member is one. A Router that missed an
     // earlier change, such as this member's own detachment, goes over to this configuration in one step.
-    let planned = Box::pin(paths::open_planned_routes(
-        &state,
-        &router,
-        None,
-        async || joined.write().await,
-    ));
-    drop(planned.await?);
+    let open_joined = async || {
+        let change = async || joined.write().await;
+        Box::pin(paths::open_planned_routes(&state, &router, None, change)).await
+    };
+    drop(open_joined().await?);
     let outdated = is_pending(id, &router).await?;
     if outdated {
         let current = Plan::load_live(id).await?;
@@ -2409,10 +2418,11 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
         if holds_mailpit {
             candidate.admit_routers(&state, &router, None).await?;
         }
+        // The sites take their new dials with this. A firewall can have changed since the first check.
+        let admission = open_joined().await?;
         clusters::router_pending(id, &router, Utc::now())
             .await
             .map_err(db_error)?;
-        let admission = Box::pin(paths::before_use(&state)).await?;
         send_config(&state, id, &router, Some(config)).await?;
         drop(admission);
         if has_routes {
@@ -2774,6 +2784,11 @@ async fn configure_owners(
     }
     if let Some(router) = router {
         let config = member_config(plan, &router.name, Some(router), direct)?;
+        // A firewall can have changed since the check before the staging.
+        let _admission = match term {
+            Term::Transition => Some(open_cutover(state, plan, router, &router.name).await?),
+            _ => None,
+        };
         let given = send_config(state, id, &router.name, config).await;
         result = result.and(given.map(|_| ()));
     }
@@ -2825,7 +2840,8 @@ async fn to_direct(state: &AppState, plan: &Plan) -> JobResult {
         record_routing(c, Mode::Direct, None, None, None).await?;
         return Ok(json!({"mode": "direct", "dns": null, "withdrawn": null}));
     };
-    open_direct(state, plan, router, &answer).await?;
+    // The Router's order asks again ([`stage_direct`]).
+    drop(open_direct(state, plan, router, &answer).await?);
     record_routing(c, Mode::Router, Some(&router.name), Some("staging"), None).await?;
     let clients = [WireGuardNetwork::configured().cidr()];
     let staged = async {
@@ -2877,9 +2893,8 @@ async fn open_direct(
     plan: &Plan,
     router: &Node,
     answer: &DirectAnswer,
-) -> Result<(), JobError> {
+) -> Result<paths::Admission, JobError> {
     let id = plan.cluster.id;
-    // The Router's order asks again ([`stage_direct`]).
     let planned = Box::pin(paths::open_planned_routes(
         state,
         &router.name,
@@ -2891,7 +2906,7 @@ async fn open_direct(
             db::vpn::set_direct_answer(answer, now).await
         },
     ));
-    planned.await.map(drop)
+    planned.await
 }
 
 /// Stages direct access in proved steps while `router` (when there is one) keeps serving. With `prove_deny`, first
@@ -2934,7 +2949,8 @@ async fn stage_direct(
     }
     if let Some(router) = router {
         let config = member_config(plan, &router.name, Some(router), Some(clients))?;
-        let _admission = Box::pin(paths::before_use(state)).await?;
+        let answer = plan.direct_answer()?;
+        let _admission = open_direct(state, plan, router, &answer).await?;
         if router_required || plan.routes_on(&router.name) {
             send_config(state, plan.cluster.id, &router.name, config).await?;
         } else if let Err(error) = send_config(state, plan.cluster.id, &router.name, config).await {
@@ -3048,7 +3064,8 @@ async fn finish_direct(
     let withdrawn = match router {
         // The former Router serves its own names directly: that must apply.
         Some(router) if plan.routes_on(&router.name) => {
-            open_direct(state, plan, router, &plan.direct_answer()?).await?;
+            let answer = plan.direct_answer()?;
+            let _admission = open_direct(state, plan, router, &answer).await?;
             let config = member_config(plan, &router.name, None, Some(&clients))?;
             send_config(state, c.id, &router.name, config).await?;
             settled(c.id, &router.name).await?;

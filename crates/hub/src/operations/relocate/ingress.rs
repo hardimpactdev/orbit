@@ -61,8 +61,7 @@ impl Playbook for Ingress {
     fn transfer<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
             let routes = moving(m, &m.from).await?;
-            // A previously computed full projection must reach Caddy before we stage new sites. Whoever holds this can wait for a
-            // switch to strict access, so it comes before the paths.
+            // A previously computed full projection must reach Caddy before we stage new sites.
             let _send = route_api::claim_send(&m.state, &m.to).await?;
             // The target is about to be the way in, also when its first Route comes later.
             let _admission = paths::open_moving_routes(&m.state, &m.from, &m.to, &routes).await?;

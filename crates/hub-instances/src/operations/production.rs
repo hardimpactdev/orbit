@@ -363,7 +363,7 @@ pub async fn deploy(
     let (given, admission) = Given::open(state, i).await?;
     // One admission for the whole release: it quiesces a worker, or prepares a release, and then none of its orders waits for a switch.
     let job = deploy_given(state, i, p, &commit, routes, given, started);
-    paths::during(admission, Box::pin(job)).await
+    paths::during(state, admission, Box::pin(job)).await
 }
 
 /// The rest of [`deploy`], with the ways to everything that is `given` open.
@@ -1326,7 +1326,7 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     // The retained release comes back with the access of today.
     let (given, admission) = Given::open(state, &i).await?;
     let job = roll_back_given(state, &i, &p, &old, routes, given, started);
-    paths::during(admission, Box::pin(job)).await
+    paths::during(state, admission, Box::pin(job)).await
 }
 
 /// The rest of [`roll_back`], with the ways to everything that is `given` open.

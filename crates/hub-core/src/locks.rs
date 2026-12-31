@@ -131,8 +131,17 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Holder {
-    Claim { id: u64, operation: Option<Uuid> },
-    Operation { id: Uuid, kind: String },
+    Claim {
+        id: u64,
+        /// The Operation that keeps it until it ends.
+        operation: Option<Uuid>,
+        /// Whoever took it.
+        by: Option<paths::Party>,
+    },
+    Operation {
+        id: Uuid,
+        kind: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +288,7 @@ impl Locks {
         let mut keys: Vec<Key> = keys.into_iter().collect();
         keys.sort();
         keys.dedup();
+        let by = paths::Party::current();
         let mut state = self.0.state.lock().expect("locks");
         if let Some(busy) = keys.iter().find(|k| {
             state.held.get(*k).is_some_and(|h| !h.is_empty())
@@ -295,6 +305,7 @@ impl Locks {
                 .push(Holder::Claim {
                     id,
                     operation: None,
+                    by,
                 });
         }
         Ok(Claim {
@@ -318,6 +329,15 @@ impl Locks {
         wait: Option<Duration>,
     ) -> Result<Claim, Key> {
         let keys: Vec<Key> = keys.into_iter().collect();
+        assert!(
+            !in_transaction(),
+            "a lock wait inside a database transaction would hold the only connection"
+        );
+        if let Ok(claim) = self.try_claim(keys.iter().cloned()) {
+            return Ok(claim);
+        }
+        // Whoever holds one of them, and waits for a switch behind this one, goes on ([`paths`]).
+        let _waiting = self.waiting(paths::Party::current(), paths::On::Keys(keys.clone()));
         self.wait_until(wait, || self.try_claim(keys.iter().cloned()))
             .await
     }
@@ -419,7 +439,7 @@ impl Locks {
             for key in &claim.keys {
                 if let Some(holders) = state.held.get_mut(key) {
                     for holder in holders.iter_mut() {
-                        if let Holder::Claim { id, operation } = holder
+                        if let Holder::Claim { id, operation, .. } = holder
                             && *id == claim.id
                         {
                             *operation = Some(op_id);

@@ -910,13 +910,8 @@ async fn web_project(s: &TestState) {
     assert_eq!(status, StatusCode::CREATED, "{reply}");
 }
 
-#[laravel::test(app = router_agent)]
-async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecycle(
-    app: Application,
-) {
-    use orbit_proto::{action, cluster::Configure};
-
-    let s = state(&app).await;
+/// The Cluster `Lab` with the active Router `router` and the development members `source` and `destination`, all on WireGuard.
+async fn routed_dev_nodes(s: &TestState) {
     let agent = s.bus.agent().unwrap();
     let now = Utc::now();
     for (name, wg, role) in [
@@ -958,7 +953,7 @@ async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecyc
     .await
     .unwrap();
     let hub = router_operation(
-        &s,
+        s,
         Method::POST,
         "/api/v1/vpn/converge",
         None,
@@ -967,7 +962,7 @@ async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecyc
     .await;
     assert_eq!(hub["status"], "succeeded", "{hub}");
 
-    let id = create(&s, json!({"name": "Lab"})).await["id"]
+    let id = create(s, json!({"name": "Lab"})).await["id"]
         .as_i64()
         .unwrap();
     for member in ["router", "source", "destination"] {
@@ -983,6 +978,17 @@ async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecyc
     )
     .await
     .unwrap();
+}
+
+#[laravel::test(app = router_agent)]
+async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecycle(
+    app: Application,
+) {
+    use orbit_proto::{action, cluster::Configure};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_dev_nodes(&s).await;
     web_project(&s).await;
 
     let read_config = |node: &str| {

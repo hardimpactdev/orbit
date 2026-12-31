@@ -7,8 +7,9 @@
 //!    everyone when the source serves a public Route of the Instance itself ([`open_paths`]). A node with strict access that
 //!    does not confirm it fails the transfer as `firewall.path_not_open`. The source keeps its own ways until the transfer
 //!    ends. While one of those nodes, or the destination, is about to get strict access, the transfer waits for the end of that
-//!    here, where nothing stopped yet. From here until the destination has its environment and access none of them gets it, so no
-//!    firewall refuses what the import already made there.
+//!    here, where nothing stopped yet. The same goes for the Router that has to reach the destination for a private Route, and for its
+//!    Cluster. From here until the destination and that Router serve the Routes, also over a Hub restart, none of them gets strict
+//!    access: no firewall separates the move of a Route from its publication, or refuses what the import already made there.
 //! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
 //!    destination reads it from the source with the Hub's ticket ([`crate::bulk::deliver`]) and the source drops its
 //!    copy, so the bytes never pass through the Hub. Over NATS the export goes into the source's out-bucket instead: the
@@ -21,8 +22,7 @@
 //! 4. `instance.wake` on the destination: waits until the Instance serves.
 //! 5. Cutover: the records move (Instance, stored `.env`, the Conn record onto the port admission held on the
 //!    destination) in one transaction that records `forward.cutover`.
-//! 6. After cutover: `route.caddy_converge` on the destination, which first waits for a switch of it to strict access and checks a
-//!    public Route's web ports again ([`crate::api::routes::converge_moved`]), then on the source, the cluster routing, the Conn
+//! 6. After cutover: `route.caddy_converge` on the destination, then on the source, the cluster routing, the Conn
 //!    revocations and publication on the destination, then `instance.destroy` on the source.
 //!
 //! A failure before cutover moves nothing: the Hub deletes the destination's container when the import made one and
@@ -361,6 +361,8 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
 }
 
 async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> JobResult {
+    // Nothing uses the destination's paths any more.
+    paths::end_lasting(state).await;
     let Rollback {
         error,
         imported,
@@ -446,13 +448,17 @@ async fn before_cutover<'a>(
         let to = plan.destination.as_str();
         Box::pin(attach::take_along(state, &i, to, &dest_env, dest_access)).await?
     };
+    if load_step(STEP_IMPORT_STARTED).await?.is_none() {
+        // What an earlier change of the Cluster owes comes before anything stops, not in the middle of the move.
+        drop(plan.lock_routes(state).await?);
+    }
     let admission = open_paths(state, plan, &i, &dest_env, &own_access, &leftovers);
-    let admission = Box::pin(admission).await?;
-    let given = (&dest_env, &dest_access, &leftovers);
-    // Until the last order that uses the paths before the cutover: nothing that stopped for the move, or was made for it, waits for a
+    // It lasts until the destination serves the Routes ([`finish_move`]): nothing that stopped for the move, or was made for it, waits for a
     // switch to strict access or falls to one.
+    Box::pin(admission).await?.lasts().await?;
+    let given = (&dest_env, &dest_access, &leftovers);
     let moved = move_container(state, plan, (&i, &p), given, (receipt, asked));
-    let (container, address) = paths::during(admission, Box::pin(moved)).await?;
+    let (container, address) = Box::pin(moved).await?;
     if plan.production.is_some() {
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
@@ -700,9 +706,14 @@ async fn open_paths(
     let listener = attach::listener_node(&there.node, access);
     known.extend(listener.await.map_err(db_err)?);
     let routes = db::routes::for_instance(i.id).await.map_err(db_err)?;
-    let is_public = routes.iter().any(|route| {
-        route.publication == "public" && route.status == "active" && route.node == plan.source
-    });
+    let serves = |publication: &str| {
+        let mut routes = routes.iter();
+        routes.any(|route| {
+            route.publication == publication
+                && route.status == "active"
+                && route.node == plan.source
+        })
+    };
     let moving = paths::Moving {
         instance: i.id,
         from: &plan.source,
@@ -715,9 +726,12 @@ async fn open_paths(
             known,
         },
         leftovers: &leftovers.openings,
-        is_public,
+        is_public: serves("public"),
+        is_private: serves("private"),
     };
-    paths::open_moving_instance(state, STEP_PATHS_OPEN, &moving).await
+    // From the import on the destination has something that a refusal would have to delete.
+    let began = load_step(STEP_IMPORT_STARTED).await?.is_some();
+    paths::open_moving_instance(state, STEP_PATHS_OPEN, &moving, began).await
 }
 
 /// What a split transfer's destination web release reaches on the retained worker.
@@ -1000,9 +1014,11 @@ async fn finish_move(
         Some(held) => held,
         None => plan.lock_routes(state).await?,
     };
+    // The admission of the whole move lasts until here. Only a transfer that an earlier release began has to ask for it now.
+    let admission = paths::admit_again(state, &[&plan.destination]).await?;
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         let step = attempt_step("forward-dest", attempt);
-        crate::api::routes::converge_moved(state, &plan.destination, plan.instance_id, &step)
+        crate::api::routes::converge_step(state, &plan.destination, &step)
             .await
             .map_err(|e| format!("route on {}: {e}", plan.destination))?;
         record_step(STEP_CONVERGE_DEST, &json!({})).await?;
@@ -1016,6 +1032,9 @@ async fn finish_move(
     }
     cluster.refresh().await?;
     drop(cluster);
+    // The destination serves the Routes, and the Router brings it their visitors.
+    drop(admission);
+    paths::end_lasting(state).await;
     if let (Some(worker), Some(release)) = (plan.worker_node(), &plan.production)
         && load_step(STEP_WORKER_RESTORE).await?.is_none()
     {

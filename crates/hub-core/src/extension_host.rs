@@ -1556,10 +1556,10 @@ impl<S: Resources> Host for HubHost<S> {
     ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             outside_transaction()?;
-            // The order that uses them asks again ([`Self::metrics_exporter_converge`]).
+            // The extension uses them until its Operation ends.
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
-                .map(drop)
+                .map(crate::firewall::paths::Admission::until_end)
                 .map_err(path_refusal)
         })
     }
@@ -1582,9 +1582,6 @@ impl<S: Resources> Host for HubHost<S> {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
         Box::pin(async move {
-            let _admission = crate::firewall::paths::before_use(&self.state)
-                .await
-                .map_err(path_refusal)?;
             let result = self
                 .metrics_order(
                     node,

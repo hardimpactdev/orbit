@@ -131,7 +131,7 @@ async fn a_switch_waits_for_the_environment_of_a_transfer_under_way(app: Applica
 }
 
 /// The destination itself gets strict access while the first public Route moves there. A switch that is there first holds back the whole
-/// transfer. One that comes during the import begins once that is answered, and the Route is published after it, with the web ports open.
+/// transfer. One that comes during the import waits until the Route is published, and then opens the web ports for it.
 #[laravel::test(app = production_transfer_app)]
 async fn a_public_route_moves_to_its_node_before_or_after_the_switch(app: Application) {
     let s = state(&app).await;
@@ -174,7 +174,7 @@ async fn a_public_route_moves_to_its_node_before_or_after_the_switch(app: Applic
     refresh(&s).await;
     assert!(is_open("p2"));
 
-    // During the import: the Route waits for the switch, after the cutover.
+    // During the import: the switch waits for the Route.
     agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
     let moved = transfer("p1");
     agent.wait_for_held_receipt().await;
@@ -189,54 +189,243 @@ async fn a_public_route_moves_to_its_node_before_or_after_the_switch(app: Applic
     let ran = agent.runs();
     let at = switched(&agent);
     assert_eq!(ran[at].node, "p1");
-    assert!(last(&agent, "p1", action::INSTANCE_TRANSFER_IMPORT) < at);
     assert!(
-        at < last(&agent, "p1", action::ROUTE_CADDY_CONVERGE),
+        last(&agent, "p1", action::ROUTE_CADDY_CONVERGE) < at,
         "{ran:?}"
     );
     refresh(&s).await;
     assert!(is_open("p1") && !is_open("p2"));
 }
 
-/// The Route's node is refused by an operator's deny after the cutover: the Instance stays where it is, and nothing is deleted there.
-#[laravel::test(app = production_transfer_app)]
-async fn a_refusal_after_the_cutover_deletes_nothing(app: Application) {
+/// Every node of `names` can be switched, at `10.44.0.<last>`.
+async fn switchable(s: &TestState, names: &[(&str, u8)]) {
+    let agent = s.bus.agent().unwrap();
+    for (node, last) in names {
+        let address = format!("10.44.0.{last}");
+        db::access::set_address(node, Some(&address)).await.unwrap();
+        enrolled(s, node).await;
+        agent.keep_firewall(node, fake::Node::default());
+        make_switchable(s, node).await;
+    }
+    refresh(s).await;
+}
+
+fn transfer_to(s: &TestState, id: i64, to: &'static str) -> tokio::task::JoinHandle<Value> {
+    let s = s.clone();
+    laravel::task::spawn(async move {
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, res) = post(&s, &uri, Some(json!({"node": to}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&s, res["data"]["id"].as_str().unwrap()).await
+    })
+}
+
+/// The orders of `kind` to `node`.
+fn sent(agent: &Agent, node: &str, kind: &str) -> Vec<Value> {
+    let runs = agent.runs().into_iter();
+    let sent = runs.filter(|run| run.node == node && run.kind == kind);
+    sent.map(|run| run.params).collect()
+}
+
+async fn route_node(id: i64) -> String {
+    let mut routes = db::routes::for_instance(id).await.unwrap();
+    routes.remove(0).node
+}
+
+/// The destination's first public Route. Somebody asks for the switch while the import runs, and another sender has its turn on the
+/// firewall. The operator denies the web ports there, which strict access would honor. The transfer was first: it keeps its admission
+/// through the move of the Route and its publication, so it ends as if nobody had asked, and the worker of a split one works again.
+async fn publishes_before_a_switch_during_its_import(app: Application, split: bool) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
-    for (node, host) in [("p1", "10.44.0.21"), ("p2", "10.44.0.22")] {
-        prod_node(node, host, true, &agent).await;
-        db::access::set_address(node, Some(host)).await.unwrap();
-        enrolled(&s, node).await;
-        agent.keep_firewall(node, fake::Node::default());
-        make_switchable(&s, node).await;
-    }
-    let id = production_on("p1", "shop").await;
-    refresh(&s).await;
+    let id = if split {
+        split_production(&agent).await.0
+    } else {
+        for (node, host) in [("p1", "10.44.0.21"), ("p2", "10.44.0.22")] {
+            prod_node(node, host, true, &agent).await;
+        }
+        production_on("p1", "shop").await
+    };
+    switchable(&s, &[("p1", 21), ("p2", 22)]).await;
     agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
-    let hub = s.clone();
-    let moved = laravel::task::spawn(async move {
-        let uri = format!("/api/v1/instances/{id}/transfer");
-        let (_, res) = post(&hub, &uri, Some(json!({"node": "p2"}))).await;
-        crate::api::tests::finished(&hub, res["data"]["id"].as_str().unwrap()).await
-    });
+    let moved = transfer_to(&s, id, "p2");
     agent.wait_for_held_receipt().await;
     deny_on(&s, "p2", "443", "any").await;
-    let switch = ask_for_strict(&s, "p2").await;
+    let switch = queue_strict(&s, "p2").await;
     agent.hold(false);
     s.bus.release_held();
+
+    let done = moved.await.unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(!switch.began(), "it waits for the publication");
+    assert_eq!(route_node(id).await, "p2");
+    let published = sent(&agent, "p2", action::ROUTE_CADDY_CONVERGE);
+    assert_eq!(published[0]["sites"].as_array().unwrap().len(), 1);
+    assert!(sent(&agent, "p2", action::INSTANCE_DESTROY).is_empty());
+    let worker = sent(&agent, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    let restored = worker.iter().filter(|p| p["phase"] == "restore_quiesced");
+    assert_eq!(restored.count(), usize::from(split));
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+}
+
+#[laravel::test(app = production_transfer_app)]
+async fn a_public_route_is_published_before_a_switch_during_its_import(app: Application) {
+    publishes_before_a_switch_during_its_import(app, false).await;
+}
+
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_transfer_publishes_before_a_switch_during_its_import(app: Application) {
+    publishes_before_a_switch_during_its_import(app, true).await;
+}
+
+/// The switch was first, and the operator denies the web ports. No Route moves, no worker stops, and a later converge of the
+/// destination has no site of the Instance.
+#[laravel::test(app = split_transfer_app)]
+async fn a_public_route_that_the_switch_refuses_moves_nowhere(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    switchable(&s, &[("p1", 21), ("p2", 22)]).await;
+    deny_on(&s, "p2", "443", "any").await;
+    let switch = queue_strict(&s, "p2").await;
+    let moved = transfer_to(&s, id, "p2");
+    until_waiting(1).await;
+    assert_eq!(route_node(id).await, "p1");
     assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
     let done = moved.await.unwrap();
-    assert_eq!(done["error_code"], "instance.transfer_incomplete", "{done}");
-    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "p2");
-    let runs = agent.runs();
-    let gone = [action::INSTANCE_DESTROY, action::INSTANCE_TRANSFER_RESTORE];
-    assert!(
-        !runs.iter().any(|run| gone.contains(&run.kind.as_str())),
-        "{runs:?}"
-    );
-    let served = |run: &crate::bus::fake::Run| run.kind == action::ROUTE_CADDY_CONVERGE;
-    assert!(
-        !runs.iter().any(served),
-        "the Route is on no other Caddy yet"
-    );
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(route_node(id).await, "p1");
+    let other = |kind: &str| {
+        let nodes = ["p1", "p2", "w1"].into_iter();
+        nodes
+            .map(|node| sent(&agent, node, kind).len())
+            .sum::<usize>()
+    };
+    for kind in [
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        action::INSTANCE_TRANSFER_EXPORT,
+        action::INSTANCE_TRANSFER_IMPORT,
+        action::INSTANCE_DESTROY,
+    ] {
+        assert_eq!(other(kind), 0, "{kind}");
+    }
+    let body = json!({"node": "p2"});
+    let (_, res) = post(&s, "/api/v1/routes/converge", Some(body)).await;
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert!(sites_sent(&agent, "p2").is_empty());
+}
+
+/// A development transfer of Instance 1 to `b` that a restarted Hub finds with its import and its environment done.
+async fn imported_transfer(name: &str, steps: &[(&str, Value)]) -> db::Operation {
+    use crate::operations::transfer::{Plan, TRANSFER};
+
+    let plan = Plan {
+        instance_id: 1,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: name.into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: None,
+        conn_to: None,
+        production: None,
+    };
+    let op = operations::record("a", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    let export = json!({"transfer": name, "sha256": "a".repeat(64), "bytes": 1024});
+    let import = json!({"container": "instance-1", "address": "10.253.1.20"});
+    let done = [
+        (
+            "forward.paths_open",
+            json!({"paths": [], "strict": [], "awaited": []}),
+        ),
+        ("forward.export", export),
+        ("forward.copy", json!({})),
+        ("forward.import_started", json!({})),
+        ("forward.import", import),
+        ("forward.environment", json!({})),
+    ];
+    for (step, row) in done.iter().chain(steps) {
+        db::put_operation_step(op.id, step, row, Utc::now())
+            .await
+            .unwrap();
+    }
+    op
+}
+
+/// The Hub that starts again: no lock, admission or job of the one before is left.
+fn started_again(s: &TestState) -> crate::AppState {
+    crate::AppState {
+        locks: Default::default(),
+        operation_runs: Default::default(),
+        ..crate::AppState::clone(s)
+    }
+}
+
+/// The database's node settled on strict access and denies the destination, after the import and the environment were done there and
+/// before the cutover. However that came to be, a transfer that goes on after a restart finishes: it deletes nothing and wakes no source.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_resumed_transfer_never_falls_to_a_later_table(app: Application) {
+    let s = state(&app).await;
+    with_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let node = db::get_node("data").await.unwrap().unwrap().id;
+    let steps = [
+        ("firewall.admitted", json!([node.to_string()])),
+        ("firewall.admitted.ended", Value::Null),
+    ];
+    deny_on(&s, "data", "5432", "10.44.0.22").await;
+    let switch = queue_strict(&s, "data").await;
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let op = imported_transfer("later-table", &steps).await;
+    let hub = started_again(&s);
+    orbit_hub_core::operations::resume(&hub, resumable)
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    let done = operations::wait_settled(&hub, op.id, wait).await.unwrap();
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    assert!(sent(&agent, "b", action::INSTANCE_DESTROY).is_empty());
+    assert!(sent(&agent, "a", action::INSTANCE_TRANSFER_RESTORE).is_empty());
+    assert_eq!(idb::get(1).await.unwrap().unwrap().node, "b");
+}
+
+/// Somebody asks for the switch of the database's node while the destination wakes, after a restart. The transfer has its admission
+/// back, so the switch waits until the Instance has moved.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_switch_during_the_wake_waits_for_a_resumed_transfer(app: Application) {
+    let s = state(&app).await;
+    with_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let node = db::get_node("data").await.unwrap().unwrap().id;
+    let steps = [("firewall.admitted", json!([node.to_string()]))];
+    let op = imported_transfer("during-wake", &steps).await;
+    agent.hold_kind(action::INSTANCE_WAKE);
+    let hub = started_again(&s);
+    orbit_hub_core::operations::resume(&hub, resumable)
+        .await
+        .unwrap();
+    agent.wait_for_held_receipt().await;
+    deny_on(&s, "data", "5432", "10.44.0.22").await;
+    let (before, asking) = (hub.locks.strict_switches(), hub.clone());
+    let switch = laravel::task::spawn(async move {
+        snapshot::switch::start(&asking, "data", Access::Strict).await
+    });
+    while hub.locks.strict_switches() == before {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!switch.is_finished(), "the transfer comes first");
+    agent.hold(false);
+    s.bus.release_held();
+    let wait = std::time::Duration::from_secs(20);
+    let done = operations::wait_settled(&hub, op.id, wait).await.unwrap();
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    let switched_by = switch.await.unwrap().unwrap().unwrap();
+    operations::wait_settled(&hub, switched_by.id, wait)
+        .await
+        .unwrap();
+    assert!(sent(&agent, "b", action::INSTANCE_DESTROY).is_empty());
+    assert!(last(&agent, "b", action::ROUTE_CADDY_CONVERGE) < switched(&agent));
 }

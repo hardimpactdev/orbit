@@ -305,7 +305,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let admission = paths::open_moving_server(state, STEP_PATHS_OPEN, plan.server_id, to);
     // The source stops for the export, so nothing waits for a switch to strict access from here until the destination has the server.
     let moved = move_server(state, plan, receipt, asked);
-    paths::during(Box::pin(admission).await?, Box::pin(moved)).await
+    let admission = Box::pin(admission).await?;
+    paths::during(state, Some(admission), Box::pin(moved)).await
 }
 
 /// The rest of [`before_switch`], once the destination admits everyone.

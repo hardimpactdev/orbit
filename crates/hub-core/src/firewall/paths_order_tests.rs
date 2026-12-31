@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::firewall::fake::{ask_for_strict, make_switchable, queue_strict, until_waiting};
+use crate::locks::{Key, ResourceKind};
 use crate::operations::kinds;
 
 /// [`fleet`], where `legacy` can be switched to strict access.
@@ -190,6 +191,59 @@ async fn an_operators_deny_counts_for_a_backend_known_by_its_host_alone(app: App
     failed(&published, NOT_OPEN, "in which zone");
 }
 
+/// Nobody knows from which address a proxy comes to a public one. After a failed switch a deny for some of the upstream's address family can
+/// be one for it. One for the other family is none, and the web ports of a public listener stay the operator's choice.
+#[laravel::test(app = app)]
+async fn an_operators_deny_for_some_counts_for_a_proxy_to_a_public_address(app: Application) {
+    let state = switchable(&app).await;
+    reverts(&state);
+    let publish = async |host: &'static str, upstream: &'static str| {
+        db::sql("UPDATE nodes SET host = ?1 WHERE name = 'legacy'")
+            .unwrap()
+            .bind(host)
+            .statement()
+            .await
+            .unwrap();
+        let switch = queue_strict(&state, "legacy").await;
+        let hub = AppState::clone(&state);
+        let published = laravel::task::spawn(async move { publishes(&hub, "dev", upstream).await });
+        until_waiting(1).await;
+        assert_eq!(switch.ends(&state).await.status, Status::Failed);
+        published.await.unwrap()
+    };
+    let v4 = ("203.0.113.9", "http://203.0.113.9:9000");
+    let v6 = ("2001:db8::9", "http://[2001:db8::9]:9000");
+    for (host, upstream) in [v4, v6] {
+        succeeded(&publish(host, upstream).await, "nobody denies it");
+    }
+    let deny = rule("legacy", "deny", "9000", "198.51.100.7").await;
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    failed(&publish(v4.0, v4.1).await, NOT_OPEN, "denies 9000/tcp");
+    succeeded(&publish(v6.0, v6.1).await, "a deny for IPv4 alone");
+    db::firewall::delete(deny).await.unwrap();
+    rule("legacy", "deny", "9000", "::/0").await;
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    failed(&publish(v6.0, v6.1).await, NOT_OPEN, "denies 9000/tcp");
+    succeeded(&publish(v4.0, v4.1).await, "a deny for IPv6 alone");
+
+    // A listener for everyone.
+    rule("legacy", "deny", "443", "198.51.100.7").await;
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    let switch = queue_strict(&state, "legacy").await;
+    let hub = AppState::clone(&state);
+    let served = laravel::task::spawn(async move {
+        run(&hub, |state| async move {
+            let route = draft("legacy", "public", "http://127.0.0.1:9000").await;
+            drop(open_route(&state, &route).await?);
+            Ok(json!({}))
+        })
+        .await
+    });
+    until_waiting(1).await;
+    switch.ends(&state).await;
+    succeeded(&served.await.unwrap(), "its own public Route");
+}
+
 /// An Operation was first and has yet to use its path. The switch comes after it, and its table has the path.
 #[laravel::test(app = app)]
 async fn a_switch_waits_for_the_order_that_uses_a_path(app: Application) {
@@ -207,9 +261,9 @@ async fn a_switch_waits_for_the_order_that_uses_a_path(app: Application) {
                 drop(open(&state, vec![way("legacy", "dev", 3001)]).await?);
                 Ok(())
             };
-            during(admission, used).await?;
+            during(&state, Some(admission), used).await?;
             // Its turn is over, and the switch comes first now.
-            drop(before_use(&state).await?);
+            drop(admit_again(&state, &["legacy"]).await?);
             Ok(json!({"admitted": admitted(&state, "legacy", DEV)}))
         })
         .await
@@ -233,6 +287,51 @@ async fn a_switch_waits_for_the_order_that_uses_a_path(app: Application) {
     succeeded(&second.ends().await, "after the switch");
 }
 
+/// One Operation has its turn before the switch and needs the Route sends of a node. Another one has those and waits for the switch, which
+/// waits for the first. So that one is before the switch too: nobody waits forever, and the first keeps its admission all the time.
+#[laravel::test(app = app)]
+async fn whoever_holds_up_an_admitted_operation_does_not_wait_for_its_switch(app: Application) {
+    static ASKED: Notify = Notify::const_new();
+    static NEEDS: Notify = Notify::const_new();
+    let state = switchable(&app).await;
+    let sends = || [Key::new(ResourceKind::RouteSend, "dev")];
+    let hub = AppState::clone(&state);
+    let (admitted_first, first_is) = tokio::sync::oneshot::channel();
+    let first = laravel::task::spawn(async move {
+        run(&hub, move |state| async move {
+            let admission = open(&state, vec![way("legacy", "dev", 3000)]).await?;
+            admitted_first.send(()).unwrap();
+            NEEDS.notified().await;
+            let _sends = state.locks.claim(sends(), None).await.unwrap();
+            let node = db::get_node("legacy").await.unwrap().unwrap();
+            assert_eq!(node.firewall.access, Access::Legacy);
+            assert_eq!(node.firewall.switch, None, "nothing came in between");
+            drop(admission);
+            Ok(json!({}))
+        })
+        .await
+    });
+    first_is.await.unwrap();
+    let hub = AppState::clone(&state);
+    let second = laravel::task::spawn(async move {
+        run(&hub, move |state| async move {
+            let _sends = state.locks.claim(sends(), None).await.unwrap();
+            ASKED.notified().await;
+            drop(open(&state, vec![way("legacy", "other", 3001)]).await?);
+            Ok(json!({}))
+        })
+        .await
+    });
+    let switch = ask_for_strict(&state, "legacy").await;
+    ASKED.notify_one();
+    until_waiting(1).await;
+    assert!(!second.is_finished(), "nobody waits for it yet");
+    NEEDS.notify_one();
+    succeeded(&second.await.unwrap(), "it holds what the first one needs");
+    succeeded(&first.await.unwrap(), "the first one");
+    assert_eq!(switch.ends(&state).await.status, Status::Succeeded);
+}
+
 /// The two jobs of the tests below, which a restart cuts off.
 fn goes_on(state: &AppState, op: &Operation) -> Option<Resumed> {
     if op.kind == kinds::firewall::ACCESS {
@@ -242,7 +341,7 @@ fn goes_on(state: &AppState, op: &Operation) -> Option<Resumed> {
     let state = state.clone();
     let job: operations::Job = Box::pin(async move {
         let admission = open(&state, vec![way("legacy", "dev", 4000)]).await?;
-        during(admission, async { Ok(json!({})) }).await
+        during(&state, Some(admission), async { Ok(json!({})) }).await
     });
     (op.kind == kind::NODE_CONVERGE).then(|| job.into())
 }
@@ -336,8 +435,8 @@ async fn a_restart_gives_a_job_its_admission_back(app: Application) {
         let job: operations::Job = Box::pin(async move {
             ON.notified().await;
             let admission = open(&state, vec![way("legacy", "dev", 3000)]).await?;
-            during(admission, async { Ok(json!({})) }).await?;
-            drop(before_use(&state).await?);
+            during(&state, Some(admission), async { Ok(json!({})) }).await?;
+            drop(admit_again(&state, &["legacy"]).await?);
             Ok(json!({"admitted": admitted(&state, "legacy", DEV)}))
         });
         (op.kind == kind::NODE_CONVERGE).then(|| job.into())

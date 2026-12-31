@@ -959,3 +959,194 @@ async fn the_fleet_mailpit_waits_until_its_member_admits_the_router(app: Applica
     let held = agent.firewall("mmember", |f| f.held.clone()).unwrap();
     assert!(held.exposures.iter().all(|e| e.zone != Zone::Wan));
 }
+
+/// `node`, with legacy access, can be switched.
+async fn make_switchable(s: &TestState, node: &str) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+    use orbit_proto::firewall::exposure::Access;
+
+    make_strict(s, node).await;
+    fake::make_switchable(s, node).await;
+    let back = orbit_hub_core::firewall::snapshot::switch::start(s, node, Access::Legacy).await;
+    let back = back.unwrap().expect("it was strict").id;
+    let done = crate::api::tests::finished(s, &back.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(s).await;
+}
+
+/// The one private Route of an Instance without attachments moves to a member behind the Router, while that member is about to get strict
+/// access. An operator denies the Router there: the source goes on serving and the destination gets no site. Without that it moves.
+#[laravel::test(app = router_agent)]
+async fn a_private_route_moves_only_where_its_router_gets_in(app: Application) {
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    routed_dev_nodes(&s).await;
+    web_project(&s).await;
+    let body =
+        json!({"project": "shop", "node": "source", "name": "default", "domain": "shop.orbit"});
+    let path = "/api/v1/instances";
+    let op = router_operation(&s, Method::POST, path, Some(body), "instance.create").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let id = op["input"]["instance_id"].as_i64().unwrap();
+    make_switchable(&s, "destination").await;
+    let agent = s.bus.agent().unwrap();
+    let sent = |node: &str, kind: &str| {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| run.node == node && run.kind == kind)
+            .count()
+    };
+    let transfer = async || {
+        let switch = queue_strict(&s, "destination").await;
+        let hub = s.clone();
+        let moved = laravel::task::spawn(async move {
+            let path = format!("/api/v1/instances/{id}/transfer");
+            let body = Some(json!({"node": "destination"}));
+            router_operation(&hub, Method::POST, &path, body, "instance.transfer").await
+        });
+        until_waiting(1).await;
+        let switched = switch.ends(&s).await;
+        assert_eq!(switched.status, db::Status::Succeeded, "{switched:?}");
+        moved.await.unwrap()
+    };
+    let owner = async || db::routes::for_instance(id).await.unwrap().remove(0).node;
+
+    let rule = deny_on(&s, "destination", WIREGUARD).await;
+    let op = transfer().await;
+    assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+    let error = op["error"].as_str().unwrap();
+    assert!(error.contains("denies 443/tcp to 10.44.0.10"), "{error}");
+    assert_eq!(owner().await, "source");
+    assert_eq!(sent("source", action::INSTANCE_TRANSFER_EXPORT), 0);
+    assert_eq!(sent("destination", action::INSTANCE_TRANSFER_IMPORT), 0);
+    assert_eq!(sent("destination", action::ROUTE_CADDY_CONVERGE), 0);
+
+    admit(&s, rule).await;
+    use orbit_proto::firewall::exposure::Access;
+    let back = orbit_hub_core::firewall::snapshot::switch::start(&s, "destination", Access::Legacy);
+    let back = back.await.unwrap().unwrap().id;
+    crate::api::tests::finished(&s, &back.to_string()).await;
+    let op = transfer().await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(owner().await, "destination");
+    assert!(sent("destination", action::ROUTE_CADDY_CONVERGE) > 0);
+}
+
+/// How the member's switch comes while the candidate prepares.
+#[derive(Clone, Copy, PartialEq)]
+enum Switched {
+    /// It waits for its turn until the candidate is prepared.
+    Queued,
+    /// It is over by then.
+    Settled,
+}
+
+/// The candidate's site takes its new dial with the Router configuration, and a role gives it that way already. The member gets strict
+/// access between the first check and that configuration, and may deny the candidate.
+///
+/// With `direct` the Cluster serves its names directly before, and goes over to Router mode.
+async fn a_member_switches_while_the_candidate_prepares(
+    app: Application,
+    switched: Switched,
+    direct: bool,
+) {
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_proto::{action, firewall::exposure::Access};
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    db::set_role("joining", "ingress", "active", Utc::now())
+        .await
+        .unwrap();
+    let id = front(&s, "joining", "live.example.test").await;
+    if direct {
+        without_tld().await;
+        let op = mode_set(&s, json!({"mode": "direct"})).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    assert_eq!(dialled(&caddies, "joining", id), BY_NAME);
+    make_switchable(&s, "existing").await;
+    let agent = s.bus.agent().unwrap();
+    let configured = || {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| run.node == "joining" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
+            .count()
+    };
+    for denies in [true, false] {
+        let before = configured();
+        let dials_before = caddies.dials("joining", id).len();
+        let rule = match denies {
+            true => Some(deny(&s, "192.168.6.12").await),
+            false => None,
+        };
+        agent.hold_kind(action::CLUSTER_ROUTER_PREPARE);
+        let hub = s.clone();
+        let set = laravel::task::spawn(async move {
+            if direct {
+                let body = json!({"mode": "router", "router": "joining"});
+                return mode_set(&hub, body).await;
+            }
+            let path = "/api/v1/clusters/1/router/joining";
+            router_operation(&hub, Method::PUT, path, None, "cluster.router_set").await
+        });
+        agent.wait_for_held_receipt().await;
+        let mut switch = Some(queue_strict(&s, "existing").await);
+        if switched == Switched::Settled {
+            let done = switch.take().unwrap().ends(&s).await;
+            assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        }
+        agent.hold(false);
+        s.bus.release_held();
+        if let Some(switch) = switch {
+            until_waiting(1).await;
+            assert_eq!(configured(), before, "the candidate waits for the switch");
+            let done = switch.ends(&s).await;
+            assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        }
+        let op = set.await.unwrap();
+        if let Some(rule) = rule {
+            assert_eq!(op["error_code"], "firewall.path_not_open", "{op}");
+            assert_eq!(dialled(&caddies, "joining", id), BY_NAME);
+            let dials = caddies.dials("joining", id).split_off(dials_before);
+            assert!(
+                !dials.iter().flatten().any(|dial| dial == OVER_LAN),
+                "{dials:?}"
+            );
+            let cluster = clusters::get(1).await.unwrap().unwrap();
+            let former = (!direct).then_some("router");
+            assert_eq!(cluster.active_router(), former);
+            admit(&s, rule).await;
+            let back =
+                orbit_hub_core::firewall::snapshot::switch::start(&s, "existing", Access::Legacy);
+            let back = back.await.unwrap().unwrap().id;
+            crate::api::tests::finished(&s, &back.to_string()).await;
+            continue;
+        }
+        assert_eq!(op["status"], "succeeded", "{op}");
+        assert_eq!(dialled(&caddies, "joining", id), OVER_LAN);
+    }
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_router_candidate_waits_for_a_switch_that_is_queued_while_it_prepares(app: Application) {
+    a_member_switches_while_the_candidate_prepares(app, Switched::Queued, false).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_router_candidate_is_judged_by_a_switch_that_ended_while_it_prepared(app: Application) {
+    a_member_switches_while_the_candidate_prepares(app, Switched::Settled, false).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_new_router_of_a_direct_cluster_waits_for_a_switch_while_it_prepares(app: Application) {
+    a_member_switches_while_the_candidate_prepares(app, Switched::Queued, true).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_new_router_of_a_direct_cluster_is_judged_by_a_switch_that_ended(app: Application) {
+    a_member_switches_while_the_candidate_prepares(app, Switched::Settled, true).await;
+}

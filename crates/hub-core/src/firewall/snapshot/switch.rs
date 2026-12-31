@@ -24,6 +24,7 @@ use orbit_proto::{ActionResult, FIREWALL_ACCESS_CAPABILITY};
 use super::*;
 use crate::db::Operation;
 use crate::db::firewall::{Given, Switch, Switched};
+use crate::locks::paths::{On, Party};
 use crate::node_id::NodeId;
 use crate::operations::{interrupt, kinds};
 
@@ -159,29 +160,27 @@ pub(in crate::firewall) fn is_open_to_strict(node: &db::Node) -> bool {
     open.is_some_and(|open| open.access == Access::Strict)
 }
 
-/// Waits until no switch to strict access of any of `nodes` is announced or open, however long a node is away. `operation`, which
-/// waits, holds up none of them meanwhile.
+/// Waits until no switch to strict access of any of `nodes` that comes before `party` is announced or open, however long a node is away.
 ///
 /// # Errors
 ///
 /// A cancel while it waits, or when the records do not read.
 pub(in crate::firewall) async fn resolved(
     state: &AppState,
-    operation: Option<Uuid>,
+    party: Option<Party>,
     nodes: &BTreeSet<NodeId>,
 ) -> Result<(), JobError> {
     let mut settled = state.firewall_attempts.settled.subscribe();
     cancel::wait(async {
         let mut releases = state.locks.releases(None);
-        if let Some(operation) = operation {
-            state.locks.yield_paths(operation);
-        }
+        let on = On::Switches(nodes.iter().copied().collect());
+        let _waiting = state.locks.waiting(party, on);
         loop {
             settled.borrow_and_update();
             // It is on record before it stops being announced, so in this order none is missed.
             let announced = nodes
                 .iter()
-                .any(|node| state.locks.is_behind_switch(operation, *node));
+                .any(|node| state.locks.is_behind_switch(party, *node));
             let is_open = |node: &db::Node| nodes.contains(&node.id) && is_open_to_strict(node);
             let known = db::list_nodes(None, usize::MAX >> 1).await;
             if !announced && !known.map_err(db_err)?.iter().any(is_open) {

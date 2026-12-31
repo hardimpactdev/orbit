@@ -98,8 +98,19 @@ fn ruled(rules: &[impl Filter], port: &str, protocol: &str, source: &str) -> Opt
     matching.next().map(Filter::allows)
 }
 
-/// Whether an operator's `rules` leave TCP or UDP `port` of a node with legacy access open to each of `sources`, or, with none, to
-/// everyone. Such a node lets everything through that no rule denies. The rules know no zone, so it does not matter which one that is.
+/// Where the connections through a path come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// Each of these addresses has to get in.
+    Known(Vec<IpAddr>),
+    /// Everyone may come, as to a public listener. A deny for some of them is the operator's choice.
+    Everyone,
+    /// One caller has to get in and nobody knows its address, only the one that it dials, if that.
+    Unknown(Option<IpAddr>),
+}
+
+/// Whether an operator's `rules` leave TCP or UDP `port` of a node with legacy access open to `origin`. Such a node lets everything
+/// through that no rule denies. The rules know no zone, so it does not matter which one that is.
 ///
 /// # Errors
 ///
@@ -107,22 +118,61 @@ fn ruled(rules: &[impl Filter], port: &str, protocol: &str, source: &str) -> Opt
 pub(super) fn denies_none(
     rules: Vec<Rule>,
     (port, protocol): (u16, Protocol),
-    sources: &[IpAddr],
+    origin: &Origin,
 ) -> Result<(), String> {
     let protocol = named(protocol);
     let number = port.to_string();
     let held = rules.into_iter().filter(|rule| rule.held == Some(true));
     let rules = ordered(held.collect());
     let denied = |source: &str| ruled(&rules, &number, protocol, source) == Some(false);
-    let who = match sources {
-        [] => denied(EVERYONE).then(|| "everyone".to_owned()),
-        some => some.iter().map(ToString::to_string).find(|ip| denied(ip)),
+    let who = match origin {
+        Origin::Everyone => denied(EVERYONE).then(|| "everyone".to_owned()),
+        Origin::Known(some) => some.iter().map(ToString::to_string).find(|ip| denied(ip)),
+        Origin::Unknown(at) => {
+            for family in families(*at) {
+                if let Some(rule) = first_for_some(&rules, &number, protocol, family)
+                    && !rule.allows()
+                {
+                    return Err(denied_to_some(&number, protocol, rule.source()));
+                }
+            }
+            None
+        }
     };
     who.map_or(Ok(()), |who| {
         Err(format!(
             "an operator rule denies {number}/{protocol} to {who}"
         ))
     })
+}
+
+/// Everyone of each address family that a caller who dials `at` can be of.
+fn families(at: Option<IpAddr>) -> &'static [&'static str] {
+    match at {
+        Some(IpAddr::V4(_)) => &[EVERYONE],
+        Some(IpAddr::V6(_)) => &[EVERYONE_IPV6],
+        None => &[EVERYONE, EVERYONE_IPV6],
+    }
+}
+
+/// The first of the `ordered` rules that denies `port` to some of `family`, or admits all of it. An allow for some leaves the others to
+/// the next one.
+fn first_for_some<'a, R: Filter>(
+    rules: &'a [R],
+    port: &str,
+    protocol: &str,
+    family: &str,
+) -> Option<&'a R> {
+    rules.iter().find(|rule| {
+        let covers = rule.source() == family || contains(rule.source(), family);
+        (covers || contains(family, rule.source()))
+            && overlap(rule.protocol(), rule.port(), protocol, port)
+            && (!rule.allows() || covers)
+    })
+}
+
+fn denied_to_some(port: &str, protocol: &str, source: &str) -> String {
+    format!("an operator rule denies {port}/{protocol} to {source}, which the proxy can come from")
 }
 
 /// Whether an exposure of `snapshot` lets a connection from `source`, or from everyone, through `opening` at the address `at`.
@@ -178,28 +228,10 @@ pub(super) fn admits_any_source(table: &Table, opening: &Opening) -> Result<(), 
         return Err(format!("only the admin set reaches SSH on {port}"));
     }
     let rules = ordered(table.snapshot.rules.clone());
-    let families: &[&str] = match opening.at {
-        Some(IpAddr::V4(_)) => &[EVERYONE],
-        Some(IpAddr::V6(_)) => &[EVERYONE_IPV6],
-        None => &[EVERYONE, EVERYONE_IPV6],
-    };
-    for family in families {
-        let covers = |rule: &FirewallRule| rule.source == *family || contains(&rule.source, family);
-        // The first rule that denies it to some, or admits all. An allow for some leaves the others to the next one.
-        let mut matching = rules.iter().filter(|rule| {
-            let concerns = covers(rule) || contains(family, &rule.source);
-            concerns
-                && overlap(rule.protocol(), rule.port(), protocol, &number)
-                && (!rule.allows() || covers(rule))
-        });
-        match matching.next() {
+    for family in families(opening.at) {
+        match first_for_some(&rules, &number, protocol, family) {
             Some(rule) if rule.allows() => {}
-            Some(rule) => {
-                let source = &rule.source;
-                return Err(format!(
-                    "an operator rule denies {port} to {source}, which the proxy can come from"
-                ));
-            }
+            Some(rule) => return Err(denied_to_some(&number, protocol, &rule.source)),
             None if exposed(&table.snapshot, opening, None, None) => {}
             None => {
                 let zone = opening.zone.as_str();

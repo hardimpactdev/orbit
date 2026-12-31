@@ -1264,12 +1264,14 @@ impl Change {
     /// Opens the way from the node of each of `orders` to every endpoint that this change writes or adds, or that is new to the
     /// Instance, also when another Instance has it on record. What the Instance had already is in use and needs nothing, so a
     /// change that only takes something out opens nothing. Answers the paths that it uses, and the admission to them, which its caller
-    /// keeps until the last order is answered.
+    /// keeps until the last order is answered. An Operation that did so as `step` before a Hub restart asks nobody again, unless a switch
+    /// to strict access came since.
     async fn open_paths(
         &self,
         state: &AppState,
         i: &Instance,
         orders: &[Order],
+        step: &str,
     ) -> Result<(Vec<Opening>, Option<Admission>), super::JobError> {
         if self.set.is_empty() && self.adds.is_empty() {
             return Ok((Vec::new(), None));
@@ -1282,7 +1284,12 @@ impl Change {
             *using.lock().expect("used paths") = paths::used(&records, &opened);
             Ok((records, Ways::opened(opened)))
         };
-        let admission = paths::open_by(state, plan).await?;
+        let what: Vec<_> = orders
+            .iter()
+            .map(|order| (&order.node, &order.access["endpoints"]))
+            .collect();
+        let step = format!("{step}-paths");
+        let admission = paths::open_once(state, &step, json!(what), plan).await?;
         Ok((used.into_inner().expect("used paths"), Some(admission)))
     }
 
@@ -1523,8 +1530,10 @@ pub async fn open_rebind(
         former.extend(ways.map_err(db_err)?);
     }
     paths::keep(state, former).await?;
-    // The rebind itself asks again: a move opens all of them before the first one.
-    change.open_paths(state, i, &orders).await.map(drop)
+    // The rebind itself opens them again: a move does so for all of them before the first one.
+    let step = format!("open-{}", i.id);
+    let opened = change.open_paths(state, i, &orders, &step).await;
+    opened.map(drop)
 }
 
 /// Has the record of what `change` adds wait for a switch of a node on the way to strict access, while nothing of the Instance runs: the
@@ -1591,7 +1600,7 @@ pub async fn rebind_websocket(
     require_online(state, &i.node).await?;
     let (change, mut orders) = rebind(state, i, listeners, step).await?;
     // [`open_rebind`] opened them. A switch to strict access can have come since.
-    let _admission = Box::pin(paths::before_use(state)).await?;
+    let (_, _admission) = Box::pin(change.open_paths(state, i, &orders, step)).await?;
     let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
     for order in &mut orders {
         let (access, nothing) = (order.access.take(), BTreeSet::new());
@@ -1768,10 +1777,8 @@ where
     // An Operation that goes on after a Hub restart had its paths open before it sent anything, and holds them.
     let began = format!("{step}-unfinished");
     let begun = super::load_step(&began).await?.and_then(|id| id.as_i64());
-    let (openings, _admission) = match begun {
-        Some(_) => (Vec::new(), Some(Box::pin(paths::before_use(&state)).await?)),
-        None => Box::pin(change.open_paths(&state, &current, &orders)).await?,
-    };
+    let (openings, _admission) =
+        Box::pin(change.open_paths(&state, &current, &orders, step)).await?;
     // What an unfinished change left has its paths open already, so it is none of those above.
     let settles = change.settles();
     for order in &mut orders {

@@ -1889,26 +1889,6 @@ pub async fn publish_step(
     send_sites(state, node, candidates, Some(step)).await
 }
 
-/// [`converge_step`] on the node that `instance` moved to with its Routes, which are on record there already. Its Caddy gets none of
-/// them while the node is about to get strict access, nor before everyone gets through to a public one.
-///
-/// # Errors
-///
-/// [`paths::NOT_OPEN`] when they do not. The node then serves what it did.
-pub async fn converge_moved(state: &AppState, node: &str, instance: i64, step: &str) -> JobResult {
-    let _send = claim_send(state, node).await?;
-    clear_departed(state, node).await?;
-    let routes = rdb::for_instance(instance).await.map_err(db_err)?;
-    let served = |route: &&Route| route.node == node && route.status == "active";
-    let served: Vec<&Route> = routes.iter().filter(served).collect();
-    let public = served.iter().any(|route| route.publication == "public");
-    let _admission = match served.is_empty() {
-        false => Some(Box::pin(paths::open_moved_routes(state, node, public)).await?),
-        true => None,
-    };
-    send_sites(state, node, &[], Some(step)).await
-}
-
 /// Makes sure that `node` can serve the `candidates`, a private one also through the Router of its Cluster. The caller holds the node's
 /// RouteSend claim until it sent them, so nothing changes in between where this Caddy dials, and the answer as long, so no node on the
 /// way gets strict access in between.
