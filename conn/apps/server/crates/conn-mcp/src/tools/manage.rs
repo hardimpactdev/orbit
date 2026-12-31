@@ -4,7 +4,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use conn_contract::from_json;
-use conn_engine::{OrbitCompletion, OrbitTaskSync};
+use conn_engine::{OrbitCompletion, OrbitSettleTarget, OrbitTaskSync};
 use serde_json::{Value, json};
 
 use super::{
@@ -308,25 +308,73 @@ async fn settle_when_run_ends(
         .subscribe_thread(input)
         .await
         .map_err(|e| format!("{e:?}"))?;
+    let origin_run_id = match completion {
+        Some(completion) => engine.orbit_wake_origin_run(completion).await?,
+        None => None,
+    };
+    let mut run_id = run_id.to_owned();
     let mut waiting_for_end = true;
     let mut sequence = 0;
     loop {
+        if let Some(completion) = completion {
+            match engine.orbit_settle_target(completion).await? {
+                Some(OrbitSettleTarget::AfterRun(target)) if target != run_id => {
+                    run_id = target;
+                    waiting_for_end = true;
+                }
+                Some(OrbitSettleTarget::AfterRun(_)) => {}
+                _ => return Ok(()),
+            }
+        }
         let projection = engine
             .get_thread_projection(thread_id.into())
             .await
             .map_err(|e| format!("{e:?}"))?;
-        let Some(run) = view::run_by_id(&projection, run_id) else {
+        let Some(run) = view::run_by_id(&projection, &run_id) else {
             return Ok(());
         };
         if waiting_for_end && is_terminal(run) {
+            if let Some(completion) = completion {
+                // A steered wake's outbox effect can still be in flight when its target run ends;
+                // wait for it so a declined steer's follow-up run is tracked before deciding.
+                match tokio::time::timeout_at(
+                    deadline,
+                    engine.await_orbit_settle_target(completion),
+                )
+                .await
+                {
+                    Ok(Ok(Some(OrbitSettleTarget::AfterRun(target)))) if target != run_id => {
+                        run_id = target;
+                        continue;
+                    }
+                    Ok(Ok(Some(OrbitSettleTarget::AfterRun(_)))) => {}
+                    Ok(Ok(_)) | Err(_) => return Ok(()),
+                    Ok(Err(error)) => return Err(error),
+                }
+                if run["status"] != "completed" {
+                    return Ok(());
+                }
+                waiting_for_end = false;
+                // Re-read after waiting on an in-flight steer so any run that arrived meanwhile
+                // is seen before `try_settle` decides.
+                continue;
+            }
             if run["status"] != "completed" {
                 return Ok(());
             }
             waiting_for_end = false;
         }
         if !waiting_for_end
-            && let Some(done) =
-                try_settle(service, thread_id, run, completion, &projection, sequence).await
+            && let Some(done) = try_settle(
+                service,
+                thread_id,
+                run,
+                completion,
+                origin_run_id.as_deref(),
+                &projection,
+                sequence,
+            )
+            .await
             && done
         {
             return Ok(());
@@ -355,15 +403,35 @@ async fn try_settle(
     thread_id: &str,
     run: &Value,
     completion: Option<&OrbitCompletion>,
+    origin_run_id: Option<&str>,
     projection: &Value,
     sequence: u64,
 ) -> Option<bool> {
-    let ordinal = run["ordinal"].as_u64().unwrap_or(0);
+    let target_ordinal = run["ordinal"].as_u64().unwrap_or(0);
+    // When a wake was rebound to a later follow-up or promoted run, runs queued after the
+    // wake's original run (e.g. a user follow-up between run 1 and an unread-steer run 3) still
+    // count as subsequent work and must prevent automatic settlement.
+    let since_ordinal = match origin_run_id {
+        Some(origin_id) => view::run_by_id(projection, origin_id)
+            .and_then(|r| r["ordinal"].as_u64())
+            .unwrap_or(0)
+            .min(target_ordinal),
+        None => target_ordinal,
+    };
+    let wake_id = completion.map(OrbitCompletion::wake_id);
+    let target_id = run["id"].as_str();
     let runs: Vec<&Value> = projection["runs"].as_array()?.iter().collect();
     let following: Vec<&Value> = runs
         .iter()
         .copied()
-        .filter(|r| r["ordinal"].as_u64().unwrap_or(0) > ordinal)
+        .filter(|r| {
+            r["ordinal"].as_u64().unwrap_or(0) > since_ordinal
+                && r["id"].as_str() != target_id
+                && !(r["status"] == "cancelled"
+                    && wake_id
+                        .as_deref()
+                        .is_some_and(|w| r["userMessageId"].as_str() == Some(w)))
+        })
         .collect();
     if !following.is_empty() {
         let following_ids: HashSet<&str> =

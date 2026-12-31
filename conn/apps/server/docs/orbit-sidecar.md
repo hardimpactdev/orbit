@@ -385,11 +385,13 @@ both again. Optional fields can be left out or null.
 - `orbitTasks` shows the 100 owned tasks that changed last. Every decision reads all the records.
 - The pull request is linked to the thread once. The engine records that per thread and pull request for as long as the
   thread exists, so a link the user removed stays removed. An unreadable URL is logged and ignored.
-- With `wake`, one user message waits behind the active turn. Its id is `orbit-task-wake:` and a SHA-256 of the thread,
-  task and `eventKey`. The write that admits it records the thread, `eventKey` and run for as long as the thread exists,
-  so an event posts once per thread, also after the command's receipt expired. Two events for one thread, also of
-  different tasks, therefore need different keys. The message leaves out `branch` and `taskId`: Orbit's
-  branch names hold the numeric task id.
+- With `wake`, one user message steers into a running turn when the live session supports non-interrupting active
+  steering without crossing a provider switch, stopping turn, or maintenance command; otherwise it starts a turn or
+  waits behind the active turn (and a declined steer falls back to the front of the queue). Its id is `orbit-task-wake:`
+  and a SHA-256 of the thread, task and `eventKey`. The write that admits it records the thread, `eventKey` and run for
+  as long as the thread exists, so an event posts once per thread, also after the command's receipt expired. Two events
+  for one thread, also of different tasks, therefore need different keys. The message leaves out `branch` and `taskId`:
+  Orbit's branch names hold the numeric task id.
 - `merged` with `chainComplete` settles a thread that owns no other task, once the turn of its wake completes. Without
   `wake` it waits for the last turn still open at the event, or settles an idle thread at once. The event's first
   delivery records that choice and its end, so a repeat never settles later work.
