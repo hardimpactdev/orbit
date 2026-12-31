@@ -1013,6 +1013,12 @@ pub trait Host: Transactions {
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
+    /// The successful deploys of the production Instances of Project `project` that the deployment history still has. A
+    /// default Instance is none, also when the Project has no production Instance, and neither is a rollback or a Hub release.
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<crate::ProductionReleases>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,
@@ -1550,6 +1556,17 @@ pub trait Host: Transactions {
         &self,
         project: i64,
         cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a merge of Project `project` that went live `delay` after it, in its first production release. Joins the
+    /// caller's transaction: call it last in the one that records the release of the merge, and once for each merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
     ) -> BoxFuture<'_, HostResult<()>>;
     /// Counts a review of a task of `project` that gave `verdict`. Joins the caller's transaction: call it in the one that
     /// records the review, which a repeated receipt cannot commit.

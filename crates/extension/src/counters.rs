@@ -1,5 +1,5 @@
-//! The Hub's durable event counters: what Tasks counts when a task merges, is reviewed or ends, and what Metrics reads to
-//! expose them.
+//! The Hub's durable event counters: what Tasks counts when a task merges, is reviewed, ends or goes live, and what Metrics
+//! reads to expose them.
 //!
 //! The Hub owns the counters, the caps on their labels and the epoch they belong to. It counts whether or not an
 //! extension is on; a switch only hides series.
@@ -208,6 +208,11 @@ pub const CYCLE_BOUNDS: [u32; BOUNDS] = [
     300, 900, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400, 172_800, 345_600, 604_800,
 ];
 
+/// The upper bounds of the buckets of [`EventCounters::deliveries`], in seconds: a minute to 30 days.
+pub const DELIVERY_BOUNDS: [u32; BOUNDS] = [
+    60, 180, 300, 600, 1200, 3600, 7200, 21_600, 86_400, 259_200, 604_800, 2_592_000,
+];
+
 /// One histogram of durations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -242,6 +247,9 @@ pub struct EventCounters {
     pub durations: Vec<Durations<1>>,
     /// Finished production deploys by Project ID and result.
     pub deploys: Vec<Series<2>>,
+    /// The time from a merge to the finish of the first production release that has it, by Project ID. Only a merge whose
+    /// first release is known counts, once.
+    pub deliveries: Vec<Durations<1>>,
     /// Ended top-level tasks by Project ID and result.
     pub tasks: Vec<Series<2>>,
     /// Merged top-level tasks by Project ID.

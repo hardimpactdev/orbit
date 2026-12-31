@@ -103,6 +103,12 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
             "result",
             &[("completed", others + 7.0), ("cancelled", others + 6.0)],
         )
+    } else if has("orbit_merge_to_production_seconds_bucket") {
+        let merges = [("60.0", 0.0), ("180.0", 4.0), ("+Inf", 4.0)];
+        of(
+            "le",
+            &merges.map(|(bound, count)| (bound, if count > 0.0 { others + count } else { 0.0 })),
+        )
     } else if has("orbit_operation_duration_seconds_bucket") {
         of("le", &[("5.0", 5.0), ("15.0", 10.0), ("+Inf", 10.0)])
     } else if has("by (provider, model)") {
@@ -354,6 +360,7 @@ pub(super) async fn assert_answers_the_dashboard() {
         (Metric::Operations, "cancelled", 1.0),
         (Metric::ProductionDeploys, "succeeded", 5.0),
         (Metric::ProductionDeploys, "failed", 4.0),
+        (Metric::DeliveredMerges, "matched", 4.0),
         (Metric::TaskResults, "completed", 7.0),
         (Metric::TaskResults, "cancelled", 6.0),
     ] {
@@ -381,6 +388,10 @@ pub(super) async fn assert_answers_the_dashboard() {
         Some(total(&fleet, Metric::OperationSeconds, "p95")),
         14.0
     ));
+    for reply in [&fleet, &own] {
+        let median = total(reply, Metric::MergeToProductionSeconds, "p50");
+        assert!(near(Some(median), 120.0));
+    }
     assert!(near(Some(total(&fleet, Metric::Tokens, "input")), 60.0));
     let models = fleet.models.as_ref().unwrap();
     assert_eq!(models.reasons, BTreeSet::new());
@@ -400,7 +411,7 @@ pub(super) async fn assert_answers_the_dashboard() {
             Omission::Tokens
         ]
     );
-    assert_eq!((own.series.len(), &own.models), (7, &None));
+    assert_eq!((own.series.len(), &own.models), (10, &None));
     let fleet_only = |asked: &String| asked.contains("_tokens_") || asked.contains("_duration_");
     assert!(all.iter().any(fleet_only) && !some.iter().any(fleet_only));
     for query in &some {

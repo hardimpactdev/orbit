@@ -3,9 +3,10 @@
 //! Each event is counted once, as the last writes of the transaction that ends it first: a finished Operation
 //! ([`super::finish_operation_in_tx`]), a production deploy ([`super::deployments::finish`]) and a top-level task with its
 //! final tokens (`Host::count_ended_task`). The merge of a task (`Host::count_task_merge`) and each review
-//! (`Host::count_task_review`) are events of their own, which can be days before the end. A rollback takes the count with it,
-//! and a repeated end finds the event ended. Counting needs no switch, no network and no history: it reads the event's own
-//! record and never the node it names.
+//! (`Host::count_task_review`) are events of their own, which can be days before the end. So is what production makes of a
+//! merge (`Host::count_delivered_merge`), once its first production release is known: a deploy and the merges it brought count
+//! apart. A rollback takes the count with it, and a repeated end finds the event ended. Counting needs no switch, no network
+//! and no history: it reads the event's own record and never the node it names.
 //!
 //! [`ATTENTION`] is counted by a trigger of the Tasks extension, beside the ones that make its attention events: no Rust code
 //! sees one of those happen.
@@ -19,8 +20,8 @@
 use chrono::Utc;
 use laravel::db::Row;
 use orbit_extension::counters::{
-    BOUNDS, Baseline, CYCLE_BOUNDS, CycleEnd, Durations, EndedTask, EventCounters, ModelLabel,
-    OPERATION_BOUNDS, ReviewVerdict, Series, TaskResult, TokenCounts,
+    BOUNDS, Baseline, CYCLE_BOUNDS, CycleEnd, DELIVERY_BOUNDS, Durations, EndedTask, EventCounters,
+    ModelLabel, OPERATION_BOUNDS, ReviewVerdict, Series, TaskResult, TokenCounts,
 };
 
 use super::{Operation, Result, Status, json_list, sql, time, ts};
@@ -45,6 +46,8 @@ const MAX: u64 = (1 << 53) - 1;
 const OPERATIONS: &str = "operations";
 const OPERATION_MS: &str = "operation_ms";
 const DEPLOYS: &str = "deploys";
+/// By Project and part, as in [`OPERATION_MS`].
+const DELIVERY_MS: &str = "delivery_ms";
 const TASKS: &str = "tasks";
 const MERGES: &str = "merges";
 const REVIEWS: &str = "reviews";
@@ -222,7 +225,16 @@ pub(super) async fn newest_project() -> Result<i64> {
 /// Records the series of a new Project.
 pub(super) async fn expect_project(project: i64) -> Result<()> {
     let project = project.to_string();
-    expect(&[&task_cells(&project)[..], &deploy_cells(&project)].concat()).await
+    let deliveries = [(DELIVERY_MS, project.as_str(), SUM, "", 0)];
+    expect(
+        &[
+            &task_cells(&project)[..],
+            &deploy_cells(&project),
+            &deliveries,
+        ]
+        .concat(),
+    )
+    .await
 }
 
 /// Counts a deploy of a production Instance of `project`, which this transaction ended.
@@ -230,6 +242,18 @@ pub(super) async fn count_deploy(project: i64, succeeded: bool) -> Result<()> {
     let project = project.to_string();
     add(&[(DEPLOYS, &project, deploy_result(succeeded), "", 1)]).await?;
     expect(&deploy_cells(&project)).await
+}
+
+/// Counts a merge of `project` that went live after `delay`. It leaves the count of deploys alone.
+pub async fn count_delivery(project: i64, delay: std::time::Duration) -> Result<()> {
+    let project = project.to_string();
+    let elapsed = u64::try_from(delay.as_millis()).unwrap_or(MAX).min(MAX);
+    let bucket = bucket(&DELIVERY_BOUNDS, elapsed);
+    add(&[
+        (DELIVERY_MS, &project, &bucket, "", 1),
+        (DELIVERY_MS, &project, SUM, "", elapsed),
+    ])
+    .await
 }
 
 /// Records the token series of `models` at zero.
@@ -319,6 +343,7 @@ pub async fn read() -> Result<EventCounters> {
         operations: Vec::new(),
         durations: Vec::new(),
         deploys: Vec::new(),
+        deliveries: Vec::new(),
         tasks: Vec::new(),
         merges: Vec::new(),
         reviews: Vec::new(),
@@ -348,6 +373,10 @@ pub async fn read() -> Result<EventCounters> {
             OPERATION_MS => {
                 let own = histogram(&mut all.durations, [one], baseline);
                 observe(own, &OPERATION_BOUNDS, &two, value, baseline);
+            }
+            DELIVERY_MS => {
+                let own = histogram(&mut all.deliveries, [one], baseline);
+                observe(own, &DELIVERY_BOUNDS, &two, value, baseline);
             }
             CYCLE_MS => {
                 let own = histogram(&mut all.cycles, [one, two], baseline);

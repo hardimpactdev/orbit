@@ -518,7 +518,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
                     base.clone(),
                     Some(head.clone()),
                     merge_commit_sha.clone(),
-                    merged_at.unwrap_or_else(Utc::now),
+                    *merged_at,
                 )
                 .await
             {

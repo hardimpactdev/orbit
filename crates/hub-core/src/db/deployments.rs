@@ -2,9 +2,13 @@
 //! its Operation starts and filled in when it ends. Each Instance keeps its 50 newest finished rows and every running
 //! one. Rows hold no command output and no secret.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
-use orbit_extension::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
+use orbit_extension::{
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, ProductionRelease, ProductionReleases,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -364,6 +368,38 @@ pub async fn finished_production(
     .collect()
 }
 
+/// The successful deploys of the production Instances of `project` that the history still has, the first one that finished
+/// first. An Instance that has [`KEEP`] finished rows can have lost earlier ones.
+pub async fn production_releases(project: i64) -> Result<ProductionReleases> {
+    let rows = sql(
+        "SELECT d.id, d.instance_id, d.kind, d.status, d.target_commit, d.finished_at
+         FROM instances i JOIN deployments d ON d.instance_id = i.id
+         WHERE i.project_id = ?1 AND i.kind = 'production' AND d.finished_at IS NOT NULL
+         ORDER BY d.finished_at, d.id",
+    )?
+    .bind(project)
+    .select()
+    .await?;
+    let mut releases = ProductionReleases::default();
+    // Of each Instance: when the oldest run it keeps finished, and how many it keeps.
+    let mut kept: HashMap<i64, (DateTime<Utc>, i64)> = HashMap::new();
+    for r in &rows {
+        let finished_at = time(r, 5)?;
+        kept.entry(r.try_get(1)?).or_insert((finished_at, 0)).1 += 1;
+        let of: (String, String) = (r.try_get(2)?, r.try_get(3)?);
+        if (of.0.as_str(), of.1.as_str()) == (kind::DEPLOY, status::SUCCEEDED) {
+            releases.found.push(ProductionRelease {
+                release_id: release_id(r.try_get(0)?),
+                commit: r.try_get(4)?,
+                finished_at,
+            });
+        }
+    }
+    let full = kept.into_values().filter(|(_, count)| *count >= KEEP);
+    releases.complete_since = full.map(|(oldest, _)| oldest).max();
+    Ok(releases)
+}
+
 /// The Instance that deployment `id` is of.
 pub async fn instance_of(id: i64) -> Result<Option<i64>> {
     sql("SELECT instance_id FROM deployments WHERE id = ?1")?
@@ -481,6 +517,11 @@ pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
     Ok(out)
 }
 
+/// What a [`DeploymentSettled`] calls deployment `id`.
+fn release_id(id: i64) -> String {
+    format!("deployment:{id}")
+}
+
 fn instance_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     let id: i64 = r.try_get(0)?;
     let target: Option<String> = r.try_get(4)?;
@@ -497,7 +538,7 @@ fn instance_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
     Ok(Some(DeploymentSettled {
         source: DeploymentSource::InstanceDeploy,
         project_id: Some(r.try_get(1)?),
-        release_id: format!("deployment:{id}"),
+        release_id: release_id(id),
         outcome,
         displaced_commit: (outcome != DeploymentOutcome::Verified)
             .then_some(from)
@@ -630,6 +671,43 @@ mod tests {
         let default = sibling(i, "default").await;
         run(default, "development", kind::DEPLOY, true, &commit, None).await;
         assert_eq!(counted(&project).await, [1, 2]);
+
+        // None of these runs says that a merge went live. One that does counts apart from the deploys, with its transaction.
+        assert_eq!(delivered(&project).await, (0, 0));
+        let minutes = |minutes: u64| std::time::Duration::from_secs(minutes * 60);
+        let id = project.parse().unwrap();
+        let rolled_back = crate::db::transaction(async |_| {
+            crate::db::counters::count_delivery(id, minutes(4)).await?;
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(delivered(&project).await, (0, 0));
+        for delay in [minutes(4), minutes(60 * 24 * 40)] {
+            crate::db::counters::count_delivery(id, delay)
+                .await
+                .unwrap();
+        }
+        assert_eq!(delivered(&project).await, (1, 2));
+        assert_eq!(counted(&project).await, [1, 2]);
+
+        // Only the succeeded deploy of the production Instance is a production release, at the time it finished.
+        let releases = production_releases(id).await.unwrap();
+        let [release] = &*releases.found else {
+            panic!("{releases:?}")
+        };
+        let run = for_instance(i).await.unwrap();
+        let run = run.iter().find(|run| run.operation == "op-2").unwrap();
+        assert_eq!(release.release_id, format!("deployment:{}", run.id));
+        assert_eq!(Some(release.finished_at), run.finished_at);
+        assert_eq!(releases.complete_since, None);
+    }
+
+    /// The counted merges of a Project: those that took five minutes at most, and all.
+    async fn delivered(project: &str) -> (u64, u64) {
+        let all = crate::db::counters::read().await.unwrap();
+        let own = all.deliveries.iter().find(|one| one.labels[0] == project);
+        own.map_or((0, 0), |own| (own.cumulative[2], own.cumulative[12]))
     }
 
     /// The counted production deploys of a Project: succeeded and failed.
@@ -655,6 +733,11 @@ mod tests {
         assert_eq!(rows.len() as i64, KEEP + 1);
         assert!(rows.iter().any(|d| d.operation == "running"));
         assert!(!rows.iter().any(|d| d.operation == "op-0"));
+        // What the history dropped, it cannot tell of.
+        let project = super::super::instances::get(i).await.unwrap().unwrap();
+        let releases = production_releases(project.project_id).await.unwrap();
+        let oldest = rows.iter().filter_map(|run| run.finished_at).min();
+        assert_eq!((releases.found, releases.complete_since), (vec![], oldest));
         // The counter keeps what the history dropped.
         let all = crate::db::counters::read().await.unwrap();
         let failed: Vec<_> = all.deploys.iter().filter(|one| one.value > 0).collect();

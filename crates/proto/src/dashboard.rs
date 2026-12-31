@@ -71,6 +71,11 @@ pub struct Access {
 pub enum Metric {
     /// Finished production deploys, by result.
     ProductionDeploys,
+    /// Merges whose first production release is known, when that was found out. One deploy can bring several or none, so this
+    /// is no count of deploys.
+    DeliveredMerges,
+    /// How long those merges took to the finish of that release, in seconds: estimated quantiles.
+    MergeToProductionSeconds,
     /// Ended top-level tasks, by result.
     TaskResults,
     /// Finished Operations, by status. Those on several nodes are only in the whole fleet's.
@@ -93,9 +98,10 @@ impl Metric {
     pub const fn groups(self) -> &'static [&'static str] {
         match self {
             Self::ProductionDeploys => &["succeeded", "failed"],
+            Self::DeliveredMerges => &["matched"],
             Self::TaskResults => &["completed", "cancelled"],
             Self::Operations => &["succeeded", "failed", "cancelled"],
-            Self::OperationSeconds => &["p50", "p95"],
+            Self::OperationSeconds | Self::MergeToProductionSeconds => &["p50", "p95"],
             Self::Tokens | Self::UnattributedTokens => {
                 &["input", "output", "other_input", "other_output"]
             }
@@ -224,7 +230,12 @@ impl Query {
         } = &self.reach;
         let mut metrics = Vec::new();
         if *fleet || !projects.is_empty() {
-            metrics.extend([Metric::ProductionDeploys, Metric::TaskResults]);
+            metrics.extend([
+                Metric::ProductionDeploys,
+                Metric::DeliveredMerges,
+                Metric::MergeToProductionSeconds,
+                Metric::TaskResults,
+            ]);
         }
         if *fleet || !machines.is_empty() {
             metrics.push(Metric::Operations);
@@ -815,6 +826,8 @@ mod tests {
             limited.metrics(),
             [
                 Metric::ProductionDeploys,
+                Metric::DeliveredMerges,
+                Metric::MergeToProductionSeconds,
                 Metric::TaskResults,
                 Metric::Operations
             ]

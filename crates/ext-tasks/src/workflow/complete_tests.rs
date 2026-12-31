@@ -203,7 +203,7 @@ async fn task_complete_confirms_a_missed_merge_live_and_records_it_before_the_te
             Some("main".into()),
             Some(commit(HEAD)),
             Some(MERGE_COMMIT.into()),
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -336,7 +336,7 @@ async fn a_merge_recorded_during_a_cancel_ends_the_task_completed(_app: Applicat
                         Some("main".into()),
                         Some(commit(HEAD)),
                         Some(MERGE_COMMIT.into()),
-                        Utc::now(),
+                        Some(Utc::now()),
                     )
                     .await
                     .unwrap();

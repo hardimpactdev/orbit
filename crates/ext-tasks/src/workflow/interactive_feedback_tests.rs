@@ -763,7 +763,7 @@ async fn interactive_linux_merge_removes_the_copy_releases_the_annotator_and_end
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();

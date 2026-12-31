@@ -91,6 +91,15 @@ mod feedback_ci_charge_migration;
 )]
 #[path = "../database/migrations/2026_12_20_995000_nullable_task_feedback_fixup_subtask.rs"]
 mod feedback_fixup_migration;
+/// The migration that records the first production release of each merge, for the test that it gives no merge a time.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_31_960000_create_task_first_releases.rs"]
+mod first_releases_migration;
 mod groups;
 mod interventions;
 mod lifecycle;

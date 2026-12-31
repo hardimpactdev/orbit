@@ -32,9 +32,11 @@
 //! `external_touch` on the task instead ([`touched`]): the task was not touchless, but its commits are still Orbit's.
 //!
 //! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
-//! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
+//! delivery names a full one; [`deploy`] then follows that commit into the Project's live release, and
+//! [`production`] counts how long it took to the first production one.
 
 mod deploy;
+mod production;
 
 #[cfg(test)]
 pub(crate) use deploy::{after_merge, settled_paged};
@@ -75,7 +77,7 @@ impl TaskPullRequests for PullRequests {
         base: Option<String>,
         head: Option<Commit>,
         merge_commit_sha: Option<String>,
-        merged_at: DateTime<Utc>,
+        merged_at: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(merged(
             project,
@@ -115,14 +117,15 @@ async fn host() -> HostResult<Arc<dyn Host>> {
 /// on the default branch. A Project with no recorded default branch, or a delivery without its base, is not checked.
 /// A merge known to be into the default branch at a task's recorded publication `head` ends that task even while it is
 /// still at work, and records `merge_commit_sha` when it is a full commit. A delivery repeated with the commit after
-/// one without it fills it in on a task not yet ended.
+/// one without it fills it in on a task not yet ended. GitHub's time of the merge is filled in on an ended task too, by a
+/// delivery that names the merge commit it recorded, and changes nothing else on it.
 async fn merged(
     project: i64,
     number: u64,
     base: Option<String>,
     head: Option<Commit>,
     merge_commit_sha: Option<String>,
-    merged_at: DateTime<Utc>,
+    merged_at: Option<DateTime<Utc>>,
 ) -> HostResult<usize> {
     let host = host().await?;
     if !host.extension_enabled(SLUG).await? {
@@ -169,18 +172,13 @@ async fn merged(
         })
         .collect::<laravel::Result<Vec<_>>>()
         .map_err(crate::database_error)?;
-    let mut commit_recorded = false;
+    let mut recorded = Recorded::default();
     for &(task, published) in &open {
         let merge_commit = merge_commit.as_deref();
-        commit_recorded |= record(
-            &*host,
-            project,
-            task,
-            head.as_ref(),
-            merge_commit,
-            merged_at,
-        )
-        .await?;
+        let head = head.as_ref();
+        let one = record(&*host, project, task, head, merge_commit, merged_at).await?;
+        recorded.commit |= one.commit;
+        recorded.time |= one.time;
         spawn(
             task,
             if into_default && published {
@@ -190,17 +188,60 @@ async fn merged(
             },
         );
     }
-    if commit_recorded {
-        follow_deploy(&host, project);
+    if let (Some(commit), Some(at)) = (&merge_commit, merged_at) {
+        recorded.time |= time_ended(project, number, commit, at).await?;
     }
+    follow_deploy(&host, project, recorded);
     Ok(open.len())
 }
 
-/// A release that settled before the merge was recorded may already contain it.
-fn follow_deploy(host: &Arc<dyn Host>, project: i64) {
+/// Fills in `at`, GitHub's time of the merge `commit` of pull request `number`, on the ended tasks that merged with it and have
+/// none. Answers whether there was one.
+async fn time_ended(
+    project: i64,
+    number: i64,
+    commit: &str,
+    at: DateTime<Utc>,
+) -> HostResult<bool> {
+    let timed = store::sql(
+        "UPDATE tasks SET merge_time = ?4
+         WHERE project_id = ?1 AND parent_id IS NULL AND ended_at IS NOT NULL AND merged_at IS NOT NULL
+           AND merge_time IS NULL AND merge_commit_sha = ?3
+           AND id IN (SELECT task_id FROM task_publications WHERE json_extract(pull_request, '$.number') = ?2)",
+    )?
+    .bind(project)
+    .bind(number)
+    .bind(commit)
+    .bind(store::ts(at))
+    .update()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(timed > 0)
+}
+
+/// What a delivery added to the merges it is about.
+#[derive(Clone, Copy, Default)]
+struct Recorded {
+    /// A merge commit.
+    commit: bool,
+    /// GitHub's time of a merge.
+    time: bool,
+}
+
+/// A release that settled before the merge commit was recorded may already contain it. The time alone only measures what is
+/// known: it is no reason to compare a release again.
+fn follow_deploy(host: &Arc<dyn Host>, project: i64, recorded: Recorded) {
+    if !recorded.commit && !recorded.time {
+        return;
+    }
     let host = Arc::clone(host);
     laravel::task::spawn(async move {
-        if let Err(error) = deploy::after_merge(&*host, project).await {
+        let followed = if recorded.commit {
+            deploy::after_merge(&*host, project).await
+        } else {
+            deploy::after_time(&*host, project).await
+        };
+        if let Err(error) = followed {
             tracing::warn!(
                 project,
                 code = error.code,
@@ -213,16 +254,17 @@ fn follow_deploy(host: &Arc<dyn Host>, project: i64) {
 /// Records the merge evidence on open task `task`, in one transaction with the return of its Project reservation:
 /// `merged_at`, the `merge_commit_sha` of a merge known to be into the default branch, and `external_commit` when the
 /// merged `head` is no commit Orbit published, an agent delivered or a conflict round published. Evidence already
-/// recorded stays; a repeat only fills in a missing merge commit. The first record counts the merge in the event counters.
-/// Answers whether a merge commit was recorded now.
+/// recorded stays; a repeat only fills in a missing merge commit or time. The first record counts the merge in the event
+/// counters. Without GitHub's time the task merged now, and `merge_time`, which only ever holds GitHub's, stays empty:
+/// nothing is measured to production from it then. Answers what was recorded now of the merge commit and GitHub's time.
 async fn record(
     host: &dyn Host,
     project: i64,
     task: i64,
     head: Option<&Commit>,
     merge_commit: Option<&str>,
-    merged_at: DateTime<Utc>,
-) -> HostResult<bool> {
+    merged_at: Option<DateTime<Utc>>,
+) -> HostResult<Recorded> {
     tasks::transaction(async {
         let first = store::sql("SELECT merged_at IS NULL FROM tasks WHERE id = ?1")?
             .bind(task)
@@ -245,7 +287,7 @@ async fn record(
              WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
         )?
         .bind(task)
-        .bind(store::ts(merged_at))
+        .bind(store::ts(merged_at.unwrap_or_else(Utc::now)))
         .bind(store::ts(Utc::now()))
         .bind(merge_commit)
         .bind(head.map(Commit::as_str))
@@ -255,6 +297,16 @@ async fn record(
         if recorded > 0 {
             workflow::changed(task).await?;
         }
+        let timed = store::sql(
+            "UPDATE tasks SET merge_time = ?2 WHERE id = ?1 AND merge_time IS NULL AND ?2 IS NOT NULL
+               AND (?3 IS NULL OR merge_commit_sha = ?3)",
+        )?
+        .bind(task)
+        .bind(merged_at.map(store::ts))
+        .bind(merge_commit)
+        .update()
+        .await
+        .map_err(crate::database_error)?;
         // The merge is the task's durable end: its Project reservation goes with this record, before the end and
         // the removal of its Instance run, and only if this task owns it.
         crate::reservation::release(task).await?;
@@ -262,7 +314,10 @@ async fn record(
             let cycle = counts::cycle_ms(task, CycleEnd::Merge).await?;
             host.count_task_merge(project, cycle).await?;
         }
-        Ok(recorded > 0 && merge_commit.is_some())
+        Ok(Recorded {
+            commit: recorded > 0 && merge_commit.is_some(),
+            time: timed > 0,
+        })
     })
     .await
 }
@@ -328,18 +383,16 @@ pub(crate) async fn record_live(
         .as_deref()
         .and_then(full_commit)
         .filter(|_| default.is_some());
-    if record(
+    let recorded = record(
         &**host,
         project,
         task,
         merged.head.as_ref(),
         merge_commit.as_deref(),
-        merged.merged_at,
+        Some(merged.merged_at),
     )
-    .await?
-    {
-        follow_deploy(host, project);
-    }
+    .await?;
+    follow_deploy(host, project, recorded);
     Ok(true)
 }
 

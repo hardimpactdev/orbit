@@ -25,9 +25,10 @@ sequenceDiagram
     H->>A: metrics.dashboard with the resource, its reach, the epoch of the counters, the end and the period
     %%> The question changes nothing on the node. While no agent takes calls it is sent again
     par What the Hub counted, in whole hours
-      A->>P: Read deploys and task results by Project, and Operations by node
+      A->>P: Read deploys, delivered merges and task results by Project, and Operations by node
       %%> - every selector names what the question reaches before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
       %%> - succeeded, failed and cancelled are series of their own, and so are completed and cancelled tasks
+      %%> - the merges that reached production are one histogram of the time they took. Its last bucket is how many there are. That is no number of deploys
       %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
       opt The question reaches the whole fleet
         A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
@@ -51,7 +52,7 @@ sequenceDiagram
     %%> - the previous window is the current one a period earlier, so as much time has passed in both. It has the same buckets, each a period earlier
     %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
     %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
-    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation there is none
+    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation or a matched merge there is none, and never a time of zero
     %%> - CPU and memory of a window are the mean of its buckets, by their length
     alt Every scrape is there and has the counter
       Note over A: complete

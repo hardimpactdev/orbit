@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use orbit_extension::{
     Host, HostResult,
     counters::{
-        BOUNDS, Baseline, CYCLE_BOUNDS, Durations, EventCounters, OPERATION_BOUNDS, Series,
+        BOUNDS, Baseline, CYCLE_BOUNDS, DELIVERY_BOUNDS, Durations, EventCounters,
+        OPERATION_BOUNDS, Series,
     },
 };
 
@@ -61,6 +62,13 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
         &counters.deploys,
     );
     if tasks == Tasks::Shown {
+        text.durations(
+            "orbit_merge_to_production",
+            "Time from a merge to the finish of the first production release that has it.",
+            ["project_id"],
+            &DELIVERY_BOUNDS,
+            &counters.deliveries,
+        );
         text.counter(
             "orbit_task_results",
             "Top-level tasks by the result they first ended with.",
@@ -255,6 +263,12 @@ mod tests {
                 baseline: baseline(true),
             }],
             deploys: Vec::new(),
+            deliveries: vec![Durations {
+                labels: ["7".into()],
+                cumulative,
+                sum_ms: 90_000,
+                baseline: baseline(true),
+            }],
             tasks: vec![one(true)],
             merges: vec![Series {
                 labels: ["7".into()],
@@ -294,6 +308,12 @@ mod tests {
             r#"orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="+Inf"} 3"#,
             r#"orbit_operation_duration_seconds_sum{epoch="e1",kind="a\"b\\c"} 7.25"#,
             r#"orbit_operation_duration_seconds_count{epoch="e1",kind="a\"b\\c"} 3"#,
+            "# TYPE orbit_merge_to_production_seconds histogram",
+            r#"orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="60"} 1"#,
+            r#"orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="2592000"} 3"#,
+            r#"orbit_merge_to_production_seconds_sum{epoch="e1",project_id="7"} 90"#,
+            r#"orbit_merge_to_production_seconds_count{epoch="e1",project_id="7"} 3"#,
+            r#"orbit_merge_to_production_baseline_timestamp_seconds{epoch="e1",project_id="7",baseline="zero"} 1800000000.5"#,
             "# TYPE orbit_task_results_total counter",
             r#"orbit_task_results_total{epoch="e1",project_id="7",result="completed"} 2"#,
             r#"orbit_task_results_baseline_timestamp_seconds{epoch="e1",project_id="7",result="completed",baseline="zero"} 1800000000.5"#,
@@ -326,6 +346,7 @@ mod tests {
         }
         let hidden = exposition(&counters, Tasks::Hidden);
         assert!(!hidden.contains("orbit_task_"), "{hidden}");
+        assert!(!hidden.contains("orbit_merge_"), "{hidden}");
         assert!(shown.starts_with(&hidden));
     }
 }

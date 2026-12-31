@@ -18478,10 +18478,10 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, and final task tokens by provider, model and type. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, and final task tokens by provider, model and type. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
-            "description": "Prometheus text exposition. The task and token series are left out while Tasks is disabled.",
+            "description": "Prometheus text exposition. The task, token and merge series are left out while Tasks is disabled.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -49797,9 +49797,11 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `cpu` and `memory` are shares from 0 to 1.",
+            "description": "Tokens are counted when their task ends. `operation_seconds` is the time from an Operation's creation to its end. `delivered_merges` are the merges matched to their first production deploy, which are no number of deploys, and `merge_to_production_seconds` is the time from the merge to the finish of that deploy. `cpu` and `memory` are shares from 0 to 1.",
             "enum": [
               "production_deploys",
+              "delivered_merges",
+              "merge_to_production_seconds",
               "task_results",
               "operations",
               "operation_seconds",
@@ -49811,7 +49813,7 @@
           },
           "group": {
             "type": "string",
-            "description": "The result, status, quantile (`p50`, `p95`), token type, or `busy` and `used`."
+            "description": "The result, status, quantile (`p50`, `p95`), token type, or `matched`, `busy` and `used`."
           },
           "estimated": {
             "const": true

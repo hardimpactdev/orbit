@@ -764,6 +764,17 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn production_releases(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::ProductionReleases>> {
+        Box::pin(async move {
+            db::deployments::production_releases(project)
+                .await
+                .map_err(db_error)
+        })
+    }
+
     fn github_runner_registration<'a>(
         &'a self,
         repository: &'a str,
@@ -2168,6 +2179,18 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn count_delivered_merge(
+        &self,
+        project: i64,
+        delay: std::time::Duration,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_delivery(project, delay)
+                .await
+                .map_err(db_error)
+        })
     }
 
     fn count_task_merge(
