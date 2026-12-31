@@ -25833,7 +25833,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
+        "description": "Returns top-level tasks by descending ID. The done lane and finished spans show the latest end time first, with descending ID for ties. Tasks without an end time come last in the done lane. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
         "parameters": [
           {
             "name": "project_id",
