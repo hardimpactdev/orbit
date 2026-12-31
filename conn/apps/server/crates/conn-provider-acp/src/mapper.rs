@@ -518,8 +518,9 @@ impl<E: Env> Mapper<E> {
         input: &TurnInput,
         session_id: &str,
         generation: &str,
+        has_requests: bool,
     ) -> Option<Vec<Out>> {
-        self.owns_wake(generation, session_id)
+        self.owns_wake(generation, session_id, has_requests)
             .then(|| self.open_turn(input, session_id, &input.message.text, true))
     }
 
@@ -1600,7 +1601,7 @@ impl<E: Env> Mapper<E> {
                     }
                 }
             } else if kind == "usage_update" {
-                self.buffer_usage_after_wake(params);
+                self.buffer_usage_after_wake(params, &mut out);
             }
             self.apply_steer_boundary_on_update(kind, update, &mut out);
         }

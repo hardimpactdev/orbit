@@ -610,6 +610,10 @@ fn unaccepted(
     if commands::request_pending(tx, thread_id, run)? {
         return Ok(Unaccepted::Cancel);
     }
+    // A saved completion can be reviewed and released just like a queued prompt.
+    if message["providerContinuation"].is_object() && !stop_requested(tx, thread_id, run)? {
+        return Ok(Unaccepted::Hold);
+    }
     if message["createdBy"] == "user" && !scheduled && !delivered_elsewhere {
         return Ok(Unaccepted::Hold);
     }
@@ -660,12 +664,16 @@ fn resend_command(run_id: &str) -> String {
 
 /// Puts a run whose prompt never arrived at the head of the held queue, with the thread's
 /// queued runs behind it, all held; its prompt goes back to pending.
-fn hold(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
+pub(crate) fn hold(tx: &mut Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<()> {
+    reset_start(tx, thread_id, run)?;
     let run_id = run["id"].as_str().unwrap_or_default().to_owned();
     let queued = commands::queued_runs(tx, thread_id)?;
     let mut held = run.clone();
     held["status"] = json!("queued");
     held["queueHeld"] = json!(true);
+    if let Some(fields) = held.as_object_mut() {
+        fields.remove("replayOnly");
+    }
     held["queuePosition"] = json!(1);
     held["startedAt"] = Value::Null;
     tx.append(Draft::new(thread_id, "run.updated", held).run(Some(&run_id)))?;
@@ -757,7 +765,6 @@ pub(crate) fn recover(
     } else {
         match unaccepted(tx, thread_id, run, policy)? {
             Unaccepted::Hold => {
-                reset_start(tx, thread_id, run)?;
                 hold(tx, thread_id, run)?;
                 return Ok(vec![]);
             }

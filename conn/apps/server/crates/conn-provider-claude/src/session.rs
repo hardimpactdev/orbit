@@ -2518,6 +2518,7 @@ impl ClaudeSession {
         })
         .await
         .unwrap_or_default();
+        let uuid = SystemEnv.uuid();
         let early = {
             let mut state = self.inner.lock();
             if state.mapper.turn_active() {
@@ -2552,7 +2553,7 @@ impl ClaudeSession {
             state.mapper.auto_compact_window = compact_window;
             if state.live.is_none() && !state.closed {
                 let mode = plain_policy(&input.runtime_policy).permission_mode;
-                Some(state.mapper.begin_turn(&input, &mode))
+                Some(state.mapper.begin_prompt(&input, &mode, &uuid))
             } else {
                 None
             }
@@ -2618,7 +2619,7 @@ impl ClaudeSession {
         };
         self.inner.lock().turn_prompt_effort = effort.clone();
         let inner = &self.inner;
-        let (outs, fallback, query, uuid, content, offer) = {
+        let (outs, fallback, query, content, offer) = {
             let mut state = inner.lock();
             let Some(query) = state.live.as_ref().map(|l| l.query.clone()) else {
                 // The query ended before the prompt; a resume Claude Code reported gone is
@@ -2646,11 +2647,10 @@ impl ClaudeSession {
                 if let Some(live) = &state.live {
                     adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
                 }
-                state.mapper.begin_turn(&input, &mode)
+                state.mapper.begin_prompt(&input, &mode, &uuid)
             };
             // A reused query may have received init before the turn attached.
             let fallback = state.take_auto_fallback();
-            let uuid = SystemEnv.uuid();
             let native = state
                 .live
                 .as_ref()
@@ -2660,12 +2660,12 @@ impl ClaudeSession {
             let (content, offered) = with_app_context(content, &unseen);
             state.app_context.offered = None;
             let offer = offered.then(|| state.app_context.offer(native, &input.app_context, true));
-            (outs, fallback, query, uuid, content, offer)
+            (outs, fallback, query, content, offer)
         };
         inner.deliver_with_fallback(&query, outs, fallback).await;
         // Publishing the early turn can yield while the query exits. Keep the start
         // pending until we actually hand the prompt to the SDK host.
-        inner.lock().mapper.set_prompt_uuid(&uuid);
+        inner.lock().mapper.submitting_prompt();
         let offered = query
             .input(
                 user_message_value(content, &uuid, Delivery::Turn),

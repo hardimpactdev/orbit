@@ -57,7 +57,10 @@ pub(crate) fn release_unattended_holds(
 pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool> {
     let mut released = false;
     for mut run in queued_runs(tx, thread_id)? {
-        if run["queueHeld"] == true {
+        if run["queueHeld"] == true || run["replayOnly"] == true {
+            if let Some(fields) = run.as_object_mut() {
+                fields.remove("replayOnly");
+            }
             run["queueHeld"] = json!(false);
             let id = run["id"].as_str().unwrap_or_default().to_owned();
             tx.append(Draft::new(thread_id, "run.updated", run).run(Some(&id)))?;
@@ -65,6 +68,14 @@ pub(super) fn release_held(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<bool
         }
     }
     Ok(released)
+}
+
+/// A process may be replaced, but its output belongs to just one conversation.
+pub(super) fn stale_continuation(message: &Value, thread: &Value) -> bool {
+    let origin = &message["providerContinuation"];
+    origin.is_object()
+        && (origin["providerThreadId"] != thread["activeProviderThreadId"]
+            || origin["providerInstanceId"] != thread["providerInstanceId"])
 }
 
 /// Only discard buffer-only notifications. A saved completion survives process loss
@@ -176,7 +187,13 @@ pub(crate) fn hold_queued(tx: &mut Tx<'_>, thread_id: &str, held: Held) -> Store
                 Some(id) => tx.entity(thread_id, "messages", id)?,
                 None => None,
             };
-            if message.is_some_and(|m| is_buffered_provider_notification(&m)) {
+            if let Some(message) = message.filter(is_buffered_provider_notification) {
+                if message["providerContinuation"]["generation"].is_string() {
+                    // Only the adapter can prove that no prompt is needed.
+                    run["replayOnly"] = json!(true);
+                    let id = run["id"].as_str().unwrap_or_default().to_owned();
+                    tx.append(Draft::new(thread_id, "run.updated", run).run(Some(&id)))?;
+                }
                 continue;
             }
         }
@@ -491,6 +508,14 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
     let Some(message) = tx.entity(&c.thread_id, "messages", &message_id)? else {
         return reject(format!("Message {message_id} does not exist."));
     };
+    if stale_continuation(&message, &live_thread(tx, &c.thread_id)?)
+        || (message["providerContinuation"].is_object()
+            && target["freshContext"] == true
+            && target["providerThreadId"].is_null())
+    {
+        finish_run(tx, &c.thread_id, &c.queued_run_id, "cancelled", None)?;
+        return Ok(vec![]);
+    }
     let has_attachments = message["attachments"]
         .as_array()
         .is_some_and(|a| !a.is_empty());

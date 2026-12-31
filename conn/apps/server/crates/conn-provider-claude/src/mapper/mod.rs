@@ -131,7 +131,7 @@ pub struct Mapper<E: Env> {
     last_ctx: Option<ParentCtx>,
     /// Root frames that arrived with no turn running (a background subagent woke Claude).
     wake: VecDeque<Inbound>,
-    wake_generation: Option<String>,
+    wake_offer: Option<conn_provider::LiveWake>,
     /// The last todo list per kind of source, so a new list supersedes it.
     latest_todo: Option<Value>,
     task_list: Option<Vec<TaskEntry>>,
@@ -376,6 +376,7 @@ struct Turn {
     continuation: bool,
     /// The prompt written for this turn (`promptUuid`); none for a continuation.
     prompt_uuid: Option<String>,
+    publishing_prompt: bool,
     /// The CLI echoed the prompt: its frames are this turn's (`promptEcho: "confirmed"`).
     echo_confirmed: bool,
     gated_before_echo: u32,
@@ -469,7 +470,7 @@ impl<E: Env> Mapper<E> {
             process_generation: 0,
             last_ctx: None,
             wake: VecDeque::new(),
-            wake_generation: None,
+            wake_offer: None,
             latest_todo: None,
             task_list: None,
             context_windows: HashMap::new(),
@@ -519,7 +520,7 @@ impl<E: Env> Mapper<E> {
         generation: u64,
         initial_ledger: Option<ModelLedger>,
     ) {
-        self.wake_generation = None;
+        self.wake_offer = None;
         self.wake.clear();
         self.wakes.clear();
         self.process_generation = generation;
@@ -562,7 +563,7 @@ impl<E: Env> Mapper<E> {
     pub fn has_pending_background_work(&self) -> bool {
         // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
         self.subagents.any_running()
-            || self.wake_generation.is_some()
+            || self.wake_offer.is_some()
             || !self.roster.is_empty()
             || self.scheduled.due.is_some()
             || self.has_session_crons
@@ -662,7 +663,7 @@ impl<E: Env> Mapper<E> {
         self.has_session_crons = false;
         self.wakes.clear();
         self.wake.clear();
-        self.wake_generation = None;
+        self.wake_offer = None;
         if had {
             self.emit_roster(out);
         }
@@ -714,7 +715,7 @@ impl<E: Env> Mapper<E> {
         let now = self.env.now();
         // A user turn retires output held for a continuation that never started.
         self.wake.clear();
-        self.wake_generation = None;
+        self.wake_offer = None;
         self.subagents.prune_settled();
         self.roster.release_notifications();
         let selection = conn_contract::to_json(&input.model_selection);
@@ -778,6 +779,7 @@ impl<E: Env> Mapper<E> {
             had_subagents: false,
             continuation: false,
             prompt_uuid: None,
+            publishing_prompt: false,
             echo_confirmed: false,
             gated_before_echo: 0,
             held_root: Vec::new(),
@@ -807,13 +809,15 @@ impl<E: Env> Mapper<E> {
     }
 
     pub(crate) fn owns_wake(&self, generation: &str) -> bool {
-        self.wake_generation.as_deref() == Some(generation)
+        self.wake_offer
+            .as_ref()
+            .is_some_and(|w| w.generation == generation)
     }
 
     /// Opens a continuation turn and replays the output held for it.
     pub fn begin_continuation(&mut self, input: &TurnInput, permission_mode: &str) -> Vec<Out> {
         let held: Vec<Inbound> = self.wake.drain(..).collect();
-        self.wake_generation = None;
+        self.wake_offer = None;
         self.wakes.detail = None;
         // The continuation takes in the notifications it was asked for.
         self.roster.clear_tombstones();
@@ -836,7 +840,10 @@ impl<E: Env> Mapper<E> {
         // Before routing: an idle Monitor reports its task before its call replays.
         self.roster.track_monitor_calls(&message);
         // Before the prompt went out the start still owns the turn: it reports the failure.
-        if self.turn.as_ref().is_none_or(|t| t.prompt_uuid.is_none())
+        if self
+            .turn
+            .as_ref()
+            .is_none_or(|t| t.prompt_uuid.is_none() || t.publishing_prompt)
             && matches!(&message, Inbound::Result(r) if r.conversation_not_found())
         {
             // Claude Code's `--resume` failure: the query exits right after it, never a wake.
@@ -1350,7 +1357,13 @@ impl<E: Env> Mapper<E> {
                 }
                 self.on_task_notification(&msg, out);
                 self.apply_roster(&msg, out);
-                if wakes_root {
+                if let Some(offer) = &self.wake_offer {
+                    let updates = self.wakes.completions();
+                    if !updates.is_empty() {
+                        out.push(event(offer.update(updates)));
+                        self.wakes.take();
+                    }
+                } else if wakes_root {
                     self.request_continuation(out);
                 }
                 return;
@@ -1709,11 +1722,25 @@ impl<E: Env> Mapper<E> {
         out
     }
 
+    /// Register the echo gate before publishing a turn, including a cold start.
+    pub(super) fn begin_prompt(&mut self, input: &TurnInput, mode: &str, uuid: &str) -> Vec<Out> {
+        let out = self.begin_turn(input, mode);
+        self.set_prompt_uuid(uuid);
+        if let Some(turn) = &mut self.turn {
+            turn.publishing_prompt = true;
+        }
+        out
+    }
+
+    pub(super) fn submitting_prompt(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            turn.publishing_prompt = false;
+        }
+    }
+
     /// A turn is open whose prompt has not gone out: its start is still running.
     pub(super) fn start_pending(&self) -> bool {
-        self.turn
-            .as_ref()
-            .is_some_and(|t| !t.continuation && t.prompt_uuid.is_none())
+        self.turn.as_ref().is_some_and(|t| t.publishing_prompt)
     }
 
     /// The query ended before submission or could not resume. Drop the early turn
@@ -1917,7 +1944,7 @@ impl<E: Env> Mapper<E> {
             return out;
         }
         self.wake.clear();
-        self.wake_generation = None;
+        self.wake_offer = None;
         self.wakes.clear();
         // An exited process loses its wakeup.
         self.scheduled.clear();
@@ -3852,6 +3879,11 @@ impl<E: Env> Mapper<E> {
         if self.wake.len() >= WAKE_FRAME_CAP {
             self.wake.pop_front();
         }
+        if let Some(offer) = &mut self.wake_offer
+            && Self::record_visible(offer, &message)
+        {
+            out.push(event(offer.update(vec![])));
+        }
         self.wake.push_back(message);
         if starts_work || is_result {
             self.request_continuation(out);
@@ -3949,7 +3981,8 @@ impl<E: Env> Mapper<E> {
         }
         turn.gated_before_echo += 1;
         if let Inbound::Result(result) = &message
-            && result_for_other_turn(result, &prompt, &turn.pending_steers, self.echo_mode)
+            && (turn.publishing_prompt
+                || result_for_other_turn(result, &prompt, &turn.pending_steers, self.echo_mode))
         {
             let held = std::mem::take(&mut turn.held_root);
             turn.gated_before_echo = 0;
@@ -3994,17 +4027,51 @@ impl<E: Env> Mapper<E> {
         }
     }
 
+    fn record_visible(offer: &mut conn_provider::LiveWake, frame: &Inbound) -> bool {
+        match frame {
+            Inbound::StreamEvent(msg) => match &msg.event {
+                StreamEvent::ContentBlockDelta {
+                    delta: Delta::TextDelta { text },
+                    ..
+                } => offer.append(text),
+                _ => false,
+            },
+            Inbound::Assistant(msg) => {
+                let mut changed = false;
+                for block in &msg.message.content {
+                    if let Block::Text { text } = block
+                        && !offer.output.ends_with(text)
+                    {
+                        changed |= offer.append(text);
+                    }
+                }
+                changed
+            }
+            Inbound::Result(msg) => msg
+                .result
+                .as_deref()
+                .is_some_and(|text| !offer.output.ends_with(text) && offer.append(text)),
+            _ => false,
+        }
+    }
+
     /// `offerWakeContinuation`: asks the engine for a continuation turn, once per wake, with
     /// the wake's notice and the last notification's summary as its text.
     fn request_continuation(&mut self, out: &mut Vec<Out>) {
-        if self.wake_generation.is_some() {
+        if self.wake_offer.is_some() {
             return;
         }
         let Some(ctx) = &self.last_ctx else {
             return;
         };
         let generation = self.env.uuid();
-        self.wake_generation = Some(generation.clone());
+        let mut offer = conn_provider::LiveWake::new(generation.clone());
+        for frame in &self.wake {
+            Self::record_visible(&mut offer, frame);
+        }
+        let mut visible = (!offer.output.is_empty()).then(|| offer.output.clone());
+        let detail = self.wakes.detail.clone().or_else(|| visible.take());
+        self.wake_offer = Some(offer);
         let completions = self.wakes.completions();
         let mut reports = self.wakes.take();
         // A wake with no finished work while a Monitor runs is the Monitor's event.
@@ -4021,30 +4088,11 @@ impl<E: Env> Mapper<E> {
             ContinuationRequest {
                 thread_id: ctx.thread_id.as_str().into(),
                 provider_thread_id: ctx.provider_thread_id.as_str().into(),
-                detail: self.wakes.detail.clone().or_else(|| {
-                    self.wake.iter().find_map(|frame| {
-                        let text = match frame {
-                            Inbound::Assistant(msg) => {
-                                msg.message.content.iter().find_map(|block| match block {
-                                    Block::Text { text } => Some(text),
-                                    _ => None,
-                                })
-                            }
-                            Inbound::StreamEvent(msg) => match &msg.event {
-                                StreamEvent::ContentBlockDelta {
-                                    delta: Delta::TextDelta { text },
-                                    ..
-                                } => Some(text),
-                                _ => None,
-                            },
-                            _ => None,
-                        }?;
-                        Some(text.chars().take(8192).collect())
-                    })
-                }),
+                detail,
                 notification: wakes::notification(&reports),
                 delivery: Some(conn_provider::ContinuationDelivery::LiveReplay {
                     generation,
+                    output: visible,
                     completions,
                 }),
                 voice_turn: None,

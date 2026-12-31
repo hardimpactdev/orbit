@@ -290,6 +290,7 @@ mod tests {
                 notification: Some(json!({ "summary": [text], text: 1 })),
                 delivery: Some(crate::ContinuationDelivery::LiveReplay {
                     generation: "offer".into(),
+                    output: Some(text.into()),
                     completions: vec![crate::BackgroundCompletion {
                         task_id: "command".into(),
                         outcome: "completed".into(),

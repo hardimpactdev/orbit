@@ -236,7 +236,10 @@ fn normalize(events: &[Value]) -> Vec<Value> {
     }
     let mut out: Vec<Value> = Vec::new();
     for mut event in serde_json::from_str::<Vec<Value>>(&text).unwrap() {
-        if event["type"] == "continuation.requested" {
+        if matches!(
+            event["type"].as_str(),
+            Some("continuation.requested" | "continuation.updated")
+        ) {
             continue;
         }
         let obj = event.as_object_mut().unwrap();
@@ -2699,11 +2702,39 @@ fn task<'a>(roster: &'a Value, task_id: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn a_background_result_during_publication_cannot_settle_the_registered_prompt() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    m.begin_prompt(
+        &turn_input(1, &provider_thread("s"), "next", "full-access"),
+        "default",
+        "next-prompt",
+    );
+    assert!(m.start_pending());
+    let out = m.handle(Inbound::from_value(final_result(
+        "background command completed",
+    )));
+    assert!(m.turn_active());
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+    m.submitting_prompt();
+    assert!(!m.start_pending());
+    let out = m.handle(Inbound::from_value(final_result("real reply")));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+}
+
+#[test]
 fn a_command_wake_keeps_evidence_but_loses_replay_ownership_on_exit() {
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     let thread = provider_thread("s");
     mapper.begin_turn(&turn_input(1, &thread, "run", "full-access"), "default");
     launch(&mut mapper, "bg", Some("toolu-bg"), "Run tests");
+    launch(&mut mapper, "later", Some("toolu-later"), "Run more tests");
+    roster_now(&mut mapper, &thread, "later");
     roster_now(&mut mapper, &thread, "bg");
     mapper.handle(Inbound::from_value(final_result("waiting")));
     mapper.handle(Inbound::from_value(finished(
@@ -2716,10 +2747,25 @@ fn a_command_wake_keeps_evidence_but_loses_replay_ownership_on_exit() {
         .as_str()
         .unwrap();
     assert!(mapper.owns_wake(generation));
+    let more = mapper.handle(Inbound::from_value(reply_text("next", " More output.")));
+    assert!(more.iter().any(
+        |o| matches!(o, Out::Event(ProviderEvent::ContinuationUpdated {
+        generation: g, output, ..
+    }) if g == generation && output == "Back to it. More output.")
+    ));
+    let late = mapper.handle(Inbound::from_value(finished(
+        "later",
+        Some("toolu-later"),
+        "completed",
+    )));
+    assert!(late.iter().any(|o| matches!(o, Out::Event(ProviderEvent::ContinuationUpdated {
+        generation: g, completions, ..
+    }) if g == generation && completions.iter().any(|c| c.task_id == "later" && c.outcome == "completed"))));
     mapper.on_exit(false, "lost CLI");
     mapper.new_process(2);
     assert!(!mapper.owns_wake(generation));
     assert_eq!(wakes[0]["detail"], "bg failed");
+    assert_eq!(wakes[0]["delivery"]["live_replay"]["output"], "Back to it.");
     assert_eq!(
         wakes[0]["delivery"]["live_replay"]["completions"],
         json!([{"taskId":"bg","outcome":"failed","output":"bg failed"}])

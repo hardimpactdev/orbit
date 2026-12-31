@@ -620,7 +620,12 @@ fn scrub(value: &mut Value) {
 pub(crate) fn compare(ours: &[Value], theirs: &[Value]) -> Option<String> {
     let ours: Vec<Value> = ours
         .iter()
-        .filter(|e| e["type"] != "continuation.requested")
+        .filter(|e| {
+            !matches!(
+                e["type"].as_str(),
+                Some("continuation.requested" | "continuation.updated")
+            )
+        })
         .map(normalize)
         .collect();
     let theirs: Vec<Value> = theirs.iter().map(normalize).collect();
@@ -5815,6 +5820,47 @@ async fn antigravity_keeps_the_goal_agy_has_when_a_goal_turn_is_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn detached_permission_alone_owns_a_replay_and_gets_one_reply() {
+    let mut h = MockAgyHarness::open("1.6.4").await;
+    let prompt = h.prompt(1, "start").await;
+    h.reply(&prompt, "Waiting.", "end_turn").await;
+    h.emit(
+        json!({"jsonrpc":"2.0","id":"permission","method":"session/request_permission",
+        "params":{"sessionId":h.session_id,"toolCall":{"toolCallId":"read","kind":"read"},
+        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}),
+    )
+    .await;
+    h.drain().await;
+    let generation = crate::lock(&h.events)
+        .iter()
+        .find(|e| e["type"] == "continuation.requested")
+        .unwrap()["delivery"]["live_replay"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let intervening = h.prompt(2, "another turn").await;
+    h.reply(&intervening, "Done.", "end_turn").await;
+    let input = h.turn_input_with_ordinal(3, "wake", vec![]);
+    assert!(
+        !h.session
+            .replay_continuation(input.clone(), "stale".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        h.session
+            .replay_continuation(input, generation)
+            .await
+            .unwrap()
+    );
+    let reply = h.next_outbound().await;
+    assert_eq!(reply["id"], "permission");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow");
+    h.drain().await;
+    assert!(h.outbound.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_replacement_runtime_never_completes_an_empty_replay() {
     let mut original = MockAgyHarness::open("1.6.4").await;
     let prompt = original.prompt(1, "run the command").await;
@@ -5831,11 +5877,27 @@ async fn a_replacement_runtime_never_completes_an_empty_replay() {
         .unwrap()
         .clone();
     assert_eq!(wake["detail"], "command completed with output");
+    original
+        .update(agy_text("agent_message_chunk", " and a late line"))
+        .await;
+    let update = crate::lock(&original.events)
+        .iter()
+        .find(|e| e["type"] == "continuation.updated")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        update["output"],
+        "command completed with output and a late line"
+    );
+    assert_eq!(
+        update["generation"],
+        wake["delivery"]["live_replay"]["generation"]
+    );
     let generation = wake["delivery"]["live_replay"]["generation"]
         .as_str()
         .unwrap()
         .to_owned();
-    let mut input = original.turn_input_with_ordinal(2, wake["detail"].as_str().unwrap(), vec![]);
+    let mut input = original.turn_input_with_ordinal(2, update["output"].as_str().unwrap(), vec![]);
     input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
     input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
     let mut replacement = MockAgyHarness::open("1.6.4").await;
@@ -5866,7 +5928,7 @@ async fn a_replacement_runtime_never_completes_an_empty_replay() {
     assert!(
         sent["params"]["prompt"]
             .to_string()
-            .contains("command completed with output")
+            .contains("command completed with output and a late line")
     );
 }
 

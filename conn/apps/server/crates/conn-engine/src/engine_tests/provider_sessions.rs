@@ -1,5 +1,120 @@
 use super::*;
 
+async fn saved_wake(engine: &SqliteEngine, generation: &str) {
+    let mut wake = provider_wake("saved", "prior command output");
+    let p = projection(engine, "t1").await;
+    let thread = &p["providerThreads"][0];
+    wake["providerContinuation"] = json!({"generation":generation, "providerThreadId":thread["id"],
+        "providerSessionId":thread["providerSessionId"], "providerInstanceId":thread["providerInstanceId"],
+        "completions":[{"taskId":"build","outcome":"completed"}]});
+    assert!(engine.inner().dispatch_value(wake).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_fresh_context_cancels_the_previous_conversations_wake() {
+    let db = TempDb::new("fresh-stale-wake");
+    let (engine, fake) = open(&db);
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "start", "first")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let held = gate(&engine).await;
+    dispatch(&engine, fresh_message("t1", "clear", "fresh", json!({}))).await;
+    saved_wake(&engine, "held").await;
+    drop(held);
+    let p = run_to_end(&engine, "t1", "run:t1:3").await;
+    assert_eq!(run_for(&p, "saved")["status"], "cancelled");
+    assert_eq!(*crate::lock(&fake.prompts), ["first", "fresh"]);
+    assert!(
+        !crate::lock(&fake.calls)
+            .iter()
+            .any(|c| c.starts_with("replay "))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_provider_allows_replay_but_holds_a_lost_buffers_prompt() {
+    for (generation, late) in [("held", false), ("lost", false), ("lost", true)] {
+        let db = TempDb::new("failed-replay");
+        let (engine, fake) = open(&db);
+        dispatch(&engine, create("t1", "create")).await;
+        dispatch(&engine, message("t1", "start", "first")).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        let held = gate(&engine).await;
+        dispatch(&engine, message("t1", "fail", "fail")).await;
+        if !late {
+            saved_wake(&engine, generation).await;
+        }
+        drop(held);
+        run_to_end(&engine, "t1", "run:t1:2").await;
+        if late {
+            saved_wake(&engine, generation).await;
+        }
+        let p = if generation == "held" {
+            run_to_end(&engine, "t1", "run:t1:3").await
+        } else {
+            settled_statuses(&db, "provider-turn.start").await;
+            projection(&engine, "t1").await
+        };
+        let wake = run_for(&p, "saved");
+        assert_eq!(*crate::lock(&fake.prompts), ["first", "fail"]);
+        if generation == "held" {
+            assert_eq!(wake["status"], "completed");
+        } else {
+            assert_eq!(wake["status"], "queued");
+            assert_eq!(wake["queueHeld"], true);
+            assert_eq!(
+                outbox_statuses(&db, "provider-turn.start").last().unwrap(),
+                "cancelled"
+            );
+            dispatch(
+                &engine,
+                json!({"type":"queue.resume","commandId":"resume","threadId":"t1"}),
+            )
+            .await;
+            let resumed = run_to_end(&engine, "t1", "run:t1:3").await;
+            assert_eq!(run_for(&resumed, "saved")["status"], "completed");
+            assert!(crate::lock(&fake.prompts)[2].contains("prior command output"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_unsent_wake_resume_preserves_the_original_held_message() {
+    let db = TempDb::new("shutdown-unsent-wake");
+    {
+        let (engine, fake) = open(&db);
+        dispatch(&engine, create("t1", "create")).await;
+        dispatch(&engine, message("t1", "start", "first")).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        let (entered, loading) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *crate::lock(&fake.resume_gate) = Some((entered, held));
+        fake.stop_before_prompt
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        saved_wake(&engine, "lost").await;
+        timeout(STREAM_ITEM_LIMIT, loading).await.unwrap().unwrap();
+        engine.begin_shutdown();
+        drop(release);
+        engine.shutdown().await;
+        assert_eq!(*crate::lock(&fake.prompts), ["first"]);
+    }
+    let (engine, fake) = open(&db);
+    let p = projection(&engine, "t1").await;
+    let wake = run_for(&p, "saved");
+    assert_eq!(wake["status"], "queued");
+    assert_eq!(wake["queueHeld"], true);
+    assert_eq!(wake["id"], "run:t1:2");
+    dispatch(
+        &engine,
+        json!({"type":"queue.resume","commandId":"resume","threadId":"t1"}),
+    )
+    .await;
+    let done = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(run_for(&done, "saved")["status"], "completed");
+    assert_eq!(crate::lock(&fake.prompts).len(), 1);
+    assert!(crate::lock(&fake.prompts)[0].contains("prior command output"));
+}
+
 #[tokio::test]
 async fn queued_completion_only_replays_on_its_own_session_and_generation() {
     for (generation, evict, replayed) in [
@@ -30,7 +145,20 @@ async fn queued_completion_only_replays_on_its_own_session_and_generation() {
             "delivery":{"live_replay":{"generation":generation,"completions":[{"taskId":"build-1","outcome":"failed","exitCode":2,"output":"missing dependency"}]}}
         })).unwrap()).await.unwrap();
         engine.inner().events_stored("t1").await;
+        tx.send(from_json(json!({"type":"continuation.updated","generation":generation,
+            "output":"build failed during linking","completions":[{"taskId":"build-2","outcome":"failed","output":"link error"}]})).unwrap()).await.unwrap();
+        tx.send(
+            from_json(
+                json!({"type":"continuation.updated","generation":"obsolete",
+            "output":"foreign","completions":[]}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        engine.inner().events_stored("t1").await;
         let queued = projection(&engine, "t1").await;
+        assert_eq!(queued["runs"].as_array().unwrap().len(), 2);
         assert_eq!(queued["runs"][1]["status"], "queued");
         let msg = &queued["runs"][1]["userMessageId"];
         let origin = &queued["messages"]
@@ -39,6 +167,8 @@ async fn queued_completion_only_replays_on_its_own_session_and_generation() {
             .iter()
             .find(|m| &m["id"] == msg)
             .unwrap()["providerContinuation"];
+        assert_eq!(origin["output"], "build failed during linking");
+        assert_eq!(origin["completions"].as_array().unwrap().len(), 2);
         assert_eq!(origin["generation"], generation);
         assert_eq!(origin["providerThreadId"], thread);
         fake.finish_turn.notify_one();
@@ -63,7 +193,8 @@ async fn queued_completion_only_replays_on_its_own_session_and_generation() {
             for part in [
                 "build-1",
                 "missing dependency",
-                "build failed",
+                "build failed during linking",
+                "link error",
                 "\"exitCode\":2",
             ] {
                 assert!(prompts[1].contains(part), "{prompts:?}");

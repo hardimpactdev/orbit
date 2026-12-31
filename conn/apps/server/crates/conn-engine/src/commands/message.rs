@@ -434,6 +434,9 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
         }
     }
     let orbit_wake = crate::orbit_tasks::wake_event(&command)?;
+    if super::queue::stale_continuation(&command, &thread) {
+        return Ok(vec![]);
+    }
     let buffered = super::queue::is_buffered_provider_notification(&command);
     let mut c: MessageDispatch = decode(command)?;
     c.active_wake |= orbit_wake.is_some();
@@ -582,7 +585,7 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
                         && super::run::failed_run_holds_follow_up(
                             tx,
                             &c.thread_id,
-                            source,
+                            Some(source),
                             &instance,
                         )?)
             }
@@ -782,16 +785,14 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
             }
             None => false,
         };
-    let held = worktree_missing
-        || hold_follow_up
-        || (queued
-            && !wake_skips_hold
+    let queue_held = queued
             && !spoken
             // Without the call it would have started past the held ones.
             && !tx.voice_call_withholds(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?
                 .iter()
-                .any(|r| r["queueHeld"] == true));
+                .any(|r| r["queueHeld"] == true);
+    let held = worktree_missing || hold_follow_up || (queue_held && !wake_skips_hold);
     let mut run = json!({
         "id": run_id,
         "threadId": c.thread_id,
@@ -822,6 +823,12 @@ fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome 
     });
     if held {
         run["queueHeld"] = json!(true);
+    } else if buffered
+        && c.provider_continuation.is_some()
+        && (queue_held
+            || super::run::failed_run_holds_follow_up(tx, &c.thread_id, None, &instance)?)
+    {
+        run["replayOnly"] = json!(true);
     }
     if let Some(strategy) = &preparation {
         run["workspacePreparation"] = strategy.clone();

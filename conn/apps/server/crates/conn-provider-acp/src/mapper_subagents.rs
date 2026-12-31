@@ -1074,7 +1074,8 @@ impl<E: Env> Mapper<E> {
                 child_thread_id: Some(subagent.child_thread_id),
                 exit_code: None,
             },
-            None,
+            update.result.as_deref(),
+            &mut out,
         );
         let live = if carried {
             std::mem::replace(&mut self.turn, self.carryover.take().map(|owner| *owner))

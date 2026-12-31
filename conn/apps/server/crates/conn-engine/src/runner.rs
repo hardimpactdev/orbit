@@ -302,9 +302,14 @@ fn provider_text(message: &Value) -> (String, conn_provider::InjectedText) {
         {
             evidence.push_str(&format!("\n{}", origin["completions"]));
         }
-        if !origin["completions"]
-            .as_array()
-            .is_some_and(|reports| reports.iter().any(|r| r["output"] == text))
+        let output = origin["output"].as_str().unwrap_or_default();
+        if !output.is_empty() {
+            evidence.push_str(&format!("\n{output}"));
+        }
+        if !output.starts_with(text)
+            && !origin["completions"]
+                .as_array()
+                .is_some_and(|reports| reports.iter().any(|r| r["output"] == text))
         {
             evidence.push_str(&format!("\n{text}"));
         }
@@ -1454,6 +1459,19 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
+        let origin = &context.message["providerContinuation"];
+        if origin.is_object()
+            && (context.recover_history
+                || context.run["providerInstanceId"] != origin["providerInstanceId"]
+                || context
+                    .provider_thread
+                    .as_ref()
+                    .is_none_or(|pt| pt["id"] != origin["providerThreadId"]))
+        {
+            self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                .await;
+            return Err(StartError::Abandoned);
+        }
         let voice = crate::commands::is_voice_request(&context.message);
         if voice {
             // The turn works in the call's session already, on the native thread loaded there.
@@ -1766,6 +1784,7 @@ impl Inner {
                         Err(err)
                             if !context.recover_history
                                 && !self.shutting_down()
+                                && !context.message["providerContinuation"].is_object()
                                 && native_history::native_session_load_failed(&err) =>
                         {
                             let old_json = to_json(&stored);
@@ -2343,11 +2362,18 @@ impl Inner {
         } else {
             let mut input = input;
             let origin = &context.message["providerContinuation"];
+            if origin.is_object()
+                && (origin["providerInstanceId"] != live.instance
+                    || origin["providerThreadId"] != input.provider_thread.id.as_str())
+            {
+                live.take_active();
+                self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                    .await;
+                return Err(StartError::Abandoned);
+            }
             let replay = origin["generation"].as_str().filter(|_| {
                 input.message.is_provider_continuation()
-                    && origin["providerInstanceId"] == live.instance
                     && origin["providerSessionId"] == live.provider_session_id
-                    && origin["providerThreadId"] == input.provider_thread.id.as_str()
             });
             let replayed = match replay {
                 Some(generation) => {
@@ -2358,11 +2384,39 @@ impl Inner {
                 None => Ok(false),
             };
             let result = match replayed {
+                Ok(false) if context.run["replayOnly"] == true => {
+                    live.take_active();
+                    let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+                    self.write(move |tx| {
+                        if let Some(run) = tx.active_run(&tid)?.filter(|r| r["id"] == rid) {
+                            crate::commands::settle_provider_thread(
+                                tx,
+                                &tid,
+                                &run,
+                                "idle",
+                                crate::commands::IdleWrite::WhileActive,
+                            )?;
+                            crate::restart::hold(tx, &tid, &run)?;
+                            tx.cancel_replay_start(&rid)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    return Err(StartError::Abandoned);
+                }
                 Ok(false) => {
-                    if replay.is_some() {
-                        self.check_unsent_start(thread_id, run_id, None).await?;
-                    }
                     if origin["generation"].is_string() {
+                        // The process may have produced more output while this start waited.
+                        self.stored(&live).await;
+                        let tid = thread_id.to_owned();
+                        let mid = input.message.message_id.as_str().to_owned();
+                        let latest = self
+                            .db(move |store| store.tx()?.entity(&tid, "messages", &mid))
+                            .await?
+                            .ok_or(StartError::Abandoned)?;
+                        let (text, _) = provider_text(&latest);
+                        input.message.text = crate::handoff::with_inline_context(&intro, &text);
+                        self.check_unsent_start(thread_id, run_id, None).await?;
                         input.message.creation_source =
                             conn_contract::OrchestrationV2CreationSource::Server;
                     }
@@ -2383,6 +2437,7 @@ impl Inner {
                 Err(err)
                     if !context.recover_history
                         && !self.shutting_down()
+                        && !origin.is_object()
                         && native_history::native_session_load_failed(&err) =>
                 {
                     // Restore pending handoff markers for the lost native session before recovering.
@@ -3196,6 +3251,22 @@ impl Inner {
             {
                 ahead.push_back(Some(redactor.event(next)));
             }
+            if let ProviderEvent::ContinuationUpdated {
+                generation,
+                output,
+                completions,
+            } = event
+            {
+                // A burst of streamed text only needs its newest cumulative snapshot.
+                if !completions.is_empty()
+                    || !matches!(ahead.front(),
+                    Some(Some(ProviderEvent::ContinuationUpdated { generation: next, .. })) if next == &generation)
+                {
+                    self.refresh_continuation(&thread_id, &live, generation, output, completions)
+                        .await;
+                }
+                continue;
+            }
             if !self.shutting_down() {
                 let mut ends = matches!(event, ProviderEvent::TurnTerminal(_));
                 for at in 0..ahead.len() {
@@ -3919,6 +3990,57 @@ impl Inner {
         }
     }
 
+    /// Only the original session can update its offer. An edit detaches it.
+    async fn refresh_continuation(
+        &self,
+        thread_id: &str,
+        live: &LiveThread,
+        generation: String,
+        output: String,
+        completions: Vec<conn_provider::BackgroundCompletion>,
+    ) {
+        let tid = thread_id.to_owned();
+        let session = live.provider_session_id.clone();
+        let id = format!("message:provider-continuation:{generation}");
+        let result = self
+            .write(move |tx| {
+                let Some(mut message) = tx.entity(&tid, "messages", &id)? else {
+                    return Ok(());
+                };
+                let origin = &mut message["providerContinuation"];
+                if origin["generation"] != generation || origin["providerSessionId"] != session {
+                    return Ok(());
+                }
+                if !output.is_empty() {
+                    origin["output"] = json!(output);
+                }
+                if let Some(reports) = origin["completions"].as_array_mut() {
+                    for report in completions {
+                        reports.retain(|r| r["taskId"] != report.task_id);
+                        if reports.len() >= 256 {
+                            reports.remove(0);
+                        }
+                        reports.push(json!(report));
+                    }
+                }
+                let rid = message["runId"].as_str().unwrap_or_default().to_owned();
+                if tx.entity(&tid, "runs", &rid)?.is_some_and(|run| {
+                    matches!(
+                        run["status"].as_str(),
+                        Some("queued" | "starting" | "running")
+                    )
+                }) {
+                    message["updatedAt"] = json!(tx.now());
+                    tx.append(Draft::new(&tid, "message.updated", message).run(Some(&rid)))?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = result {
+            eprintln!("conn-engine: could not refresh a queued wake: {e}");
+        }
+    }
+
     /// `continuation.requested`: a queued agent message whose run starts the provider's
     /// continuation turn (`ProviderContinuationService`), so it runs after any active run.
     /// A settled thread takes none: the request is dropped, not kept for later.
@@ -3952,13 +4074,18 @@ impl Inner {
             "providerThreadId": provider_thread_id,
             "providerSessionId": live.provider_session_id,
         });
+        let has_delivery = delivery.is_some();
         let creation_source = match delivery {
             Some(conn_provider::ContinuationDelivery::MessageText) => "server",
             Some(conn_provider::ContinuationDelivery::LiveReplay {
                 generation,
+                output,
                 completions,
             }) => {
                 origin["generation"] = json!(generation);
+                if let Some(output) = output {
+                    origin["output"] = json!(output);
+                }
                 origin["completions"] = json!(completions);
                 if text.is_empty() {
                     text = notification
@@ -3971,17 +4098,18 @@ impl Inner {
             }
             None => "provider",
         };
-        let message_id = format!(
-            "message:provider-continuation:{}",
-            crate::time::unique_suffix()
-        );
+        let suffix = origin["generation"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(crate::time::unique_suffix);
+        let message_id = format!("message:provider-continuation:{suffix}");
         let command = json!({
             "type": "message.dispatch",
             "commandId": format!("provider-continuation:{message_id}"),
             "threadId": thread_id,
             "messageId": message_id,
             "text": if text.is_empty() { "Background task completed." } else { &text },
-            "providerContinuation": origin,
+            "providerContinuation": has_delivery.then_some(origin),
             // The provider's notice, else `ProviderContinuationService`'s default.
             "notification": notification.unwrap_or_else(|| json!({
                 "source": {"kind": "background_task"},
@@ -5833,7 +5961,9 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
         }
         ProviderEvent::VoiceTurnTaken { voice_turn, .. } => Translated::VoiceTurnTaken(voice_turn),
         // Handled before translation.
-        ProviderEvent::BackgroundWorkUpdated { .. } => Translated::Ignore,
+        ProviderEvent::BackgroundWorkUpdated { .. } | ProviderEvent::ContinuationUpdated { .. } => {
+            Translated::Ignore
+        }
     }
 }
 

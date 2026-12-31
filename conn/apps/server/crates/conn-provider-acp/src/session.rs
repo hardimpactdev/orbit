@@ -1979,6 +1979,7 @@ impl Inner {
             state.deliveries.clear();
             state.superseded_requests.clear();
             state.incomplete_turn_usage = false;
+            state.detached_requests.clear();
             state.mapper.reset_runtime();
             state.cleared_compaction_epoch = state.mapper.compaction_epoch();
             state.profile_mcp_log = profile_mcp_log.filter(|_| self.config.profile.is_some());
@@ -4605,7 +4606,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
         if !state.mapper.has_turn() && state.session_id.as_deref() == params["sessionId"].as_str() {
             let mut outs = Vec::new();
             state.mapper.offer_continuation(&mut outs);
-            if !outs.is_empty() || !state.detached_requests.is_empty() {
+            if state.mapper.wake_pending() {
                 if state.detached_requests.len() < 64 {
                     state.detached_requests.push((id, params.clone()));
                 } else {
@@ -5248,7 +5249,12 @@ impl Session for AcpSession {
             if state.mapper.has_turn() {
                 return Err(protocol_error("ACP provider turn is still active"));
             }
-            let Some(outs) = state.mapper.begin_replay(&input, &session_id, &generation) else {
+            let has_requests = !state.detached_requests.is_empty();
+            let Some(outs) =
+                state
+                    .mapper
+                    .begin_replay(&input, &session_id, &generation, has_requests)
+            else {
                 return Ok(false);
             };
             let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());

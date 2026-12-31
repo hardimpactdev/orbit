@@ -696,6 +696,9 @@ pub enum ContinuationDelivery {
     MessageText,
     LiveReplay {
         generation: String,
+        /// Visible output when the notification summary occupies the message text.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
         completions: Vec<BackgroundCompletion>,
     },
 }
@@ -709,6 +712,41 @@ pub struct BackgroundCompletion {
     pub exit_code: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+}
+
+/// One outstanding replay. Publish bounded, cumulative visible text so redaction
+/// sees credentials even when the provider splits them across chunks.
+#[derive(Debug)]
+pub struct LiveWake {
+    pub generation: String,
+    pub output: String,
+}
+
+impl LiveWake {
+    pub fn new(generation: String) -> Self {
+        Self {
+            generation,
+            output: String::new(),
+        }
+    }
+
+    pub fn append(&mut self, text: &str) -> bool {
+        let room = 8192usize.saturating_sub(self.output.len());
+        let end = text.floor_char_boundary(room.min(text.len()));
+        if end == 0 {
+            return false;
+        }
+        self.output.push_str(text.get(..end).unwrap_or_default());
+        true
+    }
+
+    pub fn update(&self, completions: Vec<BackgroundCompletion>) -> ProviderEvent {
+        ProviderEvent::ContinuationUpdated {
+            generation: self.generation.clone(),
+            output: self.output.clone(),
+            completions,
+        }
+    }
 }
 
 /// What [`ProviderEvent::ContinuationRequested`] carries (`ProviderContinuationRequest`).
@@ -1234,6 +1272,13 @@ pub enum ProviderEvent {
     /// shows the held output instead of sending a prompt.
     #[serde(rename = "continuation.requested")]
     ContinuationRequested(ContinuationRequest),
+    /// Refresh an existing offer. This never requests another run.
+    #[serde(rename = "continuation.updated")]
+    ContinuationUpdated {
+        generation: String,
+        output: String,
+        completions: Vec<BackgroundCompletion>,
+    },
     /// The voice turn of an earlier [`ContinuationRequest::voice_turn`] became the turn of a text's
     /// run: the provider put the text into it. The run queued for it has nothing to take, and is
     /// dropped before it starts.

@@ -117,11 +117,10 @@ pub(super) struct SessionBackground {
     unreported: HashSet<String>,
     /// `wakeBuffer`: whole `session/update` params.
     wake_buffer: VecDeque<Value>,
-    /// Reports keyed by native task id, in arrival order, and the keys offered to the next run.
+    /// Reports keyed by native task id, in arrival order, for the next run.
     reports: VecDeque<(String, Work, Option<String>)>,
-    offered_reports: HashSet<String>,
     /// `continuationRequested`.
-    wake_generation: Option<String>,
+    wake_offer: Option<conn_provider::LiveWake>,
     /// `lastTurnRoute`: (thread id, provider thread id).
     route: Option<(String, String)>,
     /// `suppressPostSettleMonitorPrompt`.
@@ -143,9 +142,8 @@ impl SessionBackground {
     /// Drop in-flight post-settle wake and background state when the agent process exits.
     pub(super) fn clear_exit_state(&mut self) {
         self.wake_buffer.clear();
-        self.wake_generation = None;
+        self.wake_offer = None;
         self.reports.clear();
-        self.offered_reports.clear();
         self.running.clear();
         self.unreported.clear();
     }
@@ -208,7 +206,7 @@ impl<E: Env> Mapper<E> {
             return false;
         }
         !self.bg.running.is_empty()
-            || self.bg.wake_generation.is_some()
+            || self.bg.wake_offer.is_some()
             || !self.bg.wake_buffer.is_empty()
             || self.has_deferred_work()
             || self.carryover.as_ref().is_some_and(|turn| {
@@ -770,14 +768,22 @@ impl<E: Env> Mapper<E> {
         false
     }
 
-    pub(super) fn owns_wake(&self, generation: &str, session: &str) -> bool {
-        self.bg.wake_generation.as_deref() == Some(generation)
+    pub(super) fn owns_wake(&self, generation: &str, session: &str, has_requests: bool) -> bool {
+        self.bg
+            .wake_offer
+            .as_ref()
+            .is_some_and(|w| w.generation == generation)
             && self.root_session.as_deref() == Some(session)
-            && self
-                .bg
-                .wake_buffer
-                .iter()
-                .any(|frame| frame["sessionId"] == session)
+            && (has_requests
+                || self
+                    .bg
+                    .wake_buffer
+                    .iter()
+                    .any(|frame| frame["sessionId"] == session))
+    }
+
+    pub(crate) fn wake_pending(&self) -> bool {
+        self.bg.wake_offer.is_some()
     }
 
     /// `startTurnUnlocked`'s wake buffer rules at a turn start.
@@ -794,15 +800,14 @@ impl<E: Env> Mapper<E> {
         if !app_owned {
             self.bg.unreported.clear();
         }
-        let was_requested = self.bg.wake_generation.is_some();
-        let preserve = !continuation && was_requested && !self.bg.wake_buffer.is_empty();
+        // An offer may own only a detached permission request, with no frames yet.
+        let preserve = !continuation && self.bg.wake_offer.is_some();
         if !continuation && !app_owned && !preserve {
             self.bg.reports.clear();
-            self.bg.offered_reports.clear();
             self.bg.wake_buffer.clear();
         }
         if !preserve {
-            self.bg.wake_generation = None;
+            self.bg.wake_offer = None;
         }
         self.bg.quarantined = false;
     }
@@ -810,11 +815,8 @@ impl<E: Env> Mapper<E> {
     /// The continuation branch of `startTurnUnlocked`: the buffered wake frames go through
     /// the normal update handler, the turn counts as settled, and it finalizes (or defers).
     pub(super) fn drain_continuation(&mut self, out: &mut Vec<Out>) {
-        self.bg.wake_generation = None;
-        self.bg
-            .reports
-            .retain(|(key, ..)| !self.bg.offered_reports.contains(key));
-        self.bg.offered_reports.clear();
+        self.bg.wake_offer = None;
+        self.bg.reports.clear();
         let root = self.root_session.clone().unwrap_or_default();
         let drained: Vec<Value> = self
             .bg
@@ -859,9 +861,8 @@ impl<E: Env> Mapper<E> {
     pub(super) fn quarantine(&mut self) {
         self.bg.quarantined = true;
         self.bg.reports.clear();
-        self.bg.offered_reports.clear();
         self.bg.wake_buffer.clear();
-        self.bg.wake_generation = None;
+        self.bg.wake_offer = None;
         self.bg.running.clear();
         self.bg.unreported.clear();
         self.bg.route = None;
@@ -876,9 +877,8 @@ impl<E: Env> Mapper<E> {
         let mut out = Vec::new();
         self.end_released_tools("failed", &mut out);
         self.bg.closed = true;
-        self.bg.wake_generation = None;
+        self.bg.wake_offer = None;
         self.bg.reports.clear();
-        self.bg.offered_reports.clear();
         self.bg.wake_buffer.clear();
         self.bg.detached.clear();
         self.bg.detached_unawaited.clear();
@@ -889,7 +889,13 @@ impl<E: Env> Mapper<E> {
     // ---- continuation ----------------------------------------------------------------------
 
     /// Grok only reports work that ended after the prompt settled.
-    pub(super) fn record_wake_report(&mut self, key: &str, report: Work, output: Option<&str>) {
+    pub(super) fn record_wake_report(
+        &mut self,
+        key: &str,
+        report: Work,
+        output: Option<&str>,
+        out: &mut Vec<Out>,
+    ) {
         if self
             .turn
             .as_ref()
@@ -905,30 +911,19 @@ impl<E: Env> Mapper<E> {
             if output.is_some() {
                 *saved = output;
             }
-            return;
+        } else {
+            if self.bg.reports.len() == TASK_IDS_KEPT {
+                self.bg.reports.pop_front();
+            }
+            self.bg.reports.push_back((key.to_owned(), report, output));
         }
-        if self.bg.reports.len() == TASK_IDS_KEPT {
-            self.bg.reports.pop_front();
+        if let Some(offer) = &self.bg.wake_offer {
+            out.push(Out::Event(offer.update(self.completions())));
         }
-        self.bg.reports.push_back((key.to_owned(), report, output));
     }
 
-    /// `offerContinuationRun`: asks the engine for one continuation turn.
-    pub(crate) fn offer_continuation(&mut self, out: &mut Vec<Out>) -> bool {
-        if self.hooks().is_none()
-            || self.bg.closed
-            || self.bg.quarantined
-            || self.bg.wake_generation.is_some()
-        {
-            return false;
-        }
-        let Some((thread_id, provider_thread_id)) = self.bg.route.clone() else {
-            return false;
-        };
-        let generation = self.env.uuid();
-        self.bg.wake_generation = Some(generation.clone());
-        let completions = self
-            .bg
+    fn completions(&self) -> Vec<conn_provider::BackgroundCompletion> {
+        self.bg
             .reports
             .iter()
             .map(|(id, work, output)| conn_provider::BackgroundCompletion {
@@ -937,33 +932,53 @@ impl<E: Env> Mapper<E> {
                 exit_code: work.exit_code,
                 output: output.clone(),
             })
-            .collect();
-        // Keep only visible text, never raw frames, hidden thoughts or tool inputs.
-        let detail = self.bg.wake_buffer.iter().find_map(|frame| {
-            let update = &frame["update"];
-            let text = match update["sessionUpdate"].as_str()? {
-                "agent_message_chunk" | "user_message_chunk" => {
-                    content_display_text(&update["content"])?
-                }
-                "agent_message" => update["content"]
+            .collect()
+    }
+
+    fn visible_output(&self, frame: &Value) -> Option<String> {
+        let update = &frame["update"];
+        match update["sessionUpdate"].as_str()? {
+            "agent_message_chunk" | "user_message_chunk" => {
+                content_display_text(&update["content"])
+            }
+            "agent_message" => Some(
+                update["content"]
                     .as_array()?
                     .iter()
-                    .find_map(content_display_text)?,
-                "tool_call" | "tool_call_update" => {
-                    tools::tool_output_text(&self.tool_states(update).into_iter().next()?)
-                }
-                _ => return None,
-            };
-            (!text.is_empty()).then(|| text.chars().take(8192).collect::<String>())
-        });
+                    .filter_map(content_display_text)
+                    .collect(),
+            ),
+            "tool_call" | "tool_call_update" => Some(tools::tool_output_text(
+                &self.tool_states(update).into_iter().next()?,
+            )),
+            _ => None,
+        }
+    }
+
+    /// `offerContinuationRun`: asks the engine for one continuation turn.
+    pub(crate) fn offer_continuation(&mut self, out: &mut Vec<Out>) -> bool {
+        if self.hooks().is_none()
+            || self.bg.closed
+            || self.bg.quarantined
+            || self.bg.wake_offer.is_some()
+        {
+            return false;
+        }
+        let Some((thread_id, provider_thread_id)) = self.bg.route.clone() else {
+            return false;
+        };
+        let generation = self.env.uuid();
+        let mut offer = conn_provider::LiveWake::new(generation.clone());
+        for frame in &self.bg.wake_buffer {
+            if let Some(text) = self.visible_output(frame) {
+                offer.append(&text);
+            }
+        }
+        let detail = (!offer.output.is_empty()).then(|| offer.output.clone());
+        self.bg.wake_offer = Some(offer);
+        let completions = self.completions();
         let mut event = json!({"type": "continuation.requested", "threadId": thread_id, "providerThreadId": provider_thread_id, "detail": detail,
-            "delivery": conn_provider::ContinuationDelivery::LiveReplay {generation, completions}});
-        self.bg.offered_reports = self
-            .bg
-            .reports
-            .iter()
-            .map(|(key, ..)| key.clone())
-            .collect();
+            "delivery": conn_provider::ContinuationDelivery::LiveReplay {generation, output: None, completions}});
         let reports: Vec<_> = self
             .bg
             .reports
@@ -977,18 +992,25 @@ impl<E: Env> Mapper<E> {
         true
     }
 
-    pub(super) fn buffer_usage_after_wake(&mut self, params: &Value) {
+    pub(super) fn buffer_usage_after_wake(&mut self, params: &Value, out: &mut Vec<Out>) {
         if self.is_root(params["sessionId"].as_str().unwrap_or(""))
             && !self.bg.wake_buffer.is_empty()
         {
-            self.buffer_wake(params);
+            self.buffer_wake(params, out);
         }
     }
 
-    fn buffer_wake(&mut self, params: &Value) {
+    fn buffer_wake(&mut self, params: &Value, out: &mut Vec<Out>) {
         if self.bg.wake_buffer.len() >= WAKE_FRAMES_KEPT {
             self.skip("a wake frame past the bound");
             return;
+        }
+        if self.bg.wake_offer.is_some()
+            && let Some(text) = self.visible_output(params)
+            && let Some(offer) = &mut self.bg.wake_offer
+            && offer.append(&text)
+        {
+            out.push(Out::Event(offer.update(vec![])));
         }
         self.bg.wake_buffer.push_back(params.clone());
     }
@@ -1112,7 +1134,7 @@ impl<E: Env> Mapper<E> {
             !running || (kind != "agent_message_chunk" && kind != "agent_thought_chunk");
         let mut buffered = false;
         if !handled_tool && !projected_detached_unawaited && !chatter && should_buffer {
-            self.buffer_wake(params);
+            self.buffer_wake(params, out);
             buffered = true;
         }
         let stop = WakeOutcome {
@@ -1124,7 +1146,7 @@ impl<E: Env> Mapper<E> {
             return stop;
         }
         if handled_tool {
-            if self.bg.wake_generation.is_none() {
+            if self.bg.wake_offer.is_none() {
                 self.bg.wake_buffer.clear();
             }
             return stop;
@@ -1157,7 +1179,7 @@ impl<E: Env> Mapper<E> {
             && self.is_root(params["sessionId"].as_str().unwrap_or(""))
             && (hooks.is_wake)(params)
         {
-            self.buffer_wake(params);
+            self.buffer_wake(params, out);
             self.offer_continuation(out);
             return;
         }
@@ -1200,7 +1222,7 @@ impl<E: Env> Mapper<E> {
             return false;
         }
         if self.has_deferred_work() {
-            self.buffer_wake(params);
+            self.buffer_wake(params, out);
             return true;
         }
         let status = turn
@@ -1341,7 +1363,7 @@ impl<E: Env> Mapper<E> {
             && let Some(mut report) = life.report.clone()
         {
             report.outcome = status.tool_status();
-            self.record_wake_report(&life.task_id, report, output.as_deref());
+            self.record_wake_report(&life.task_id, report, output.as_deref(), &mut out);
         }
         self.apply_late_background_mutation(&life.session_id, &life.task_id, status, &mut out);
         if status != TaskStatus::Running {
@@ -1460,7 +1482,7 @@ impl<E: Env> Mapper<E> {
 
     #[cfg(test)]
     pub(crate) fn background_state_empty(&self) -> bool {
-        self.bg.wake_buffer.is_empty() && self.bg.wake_generation.is_none()
+        self.bg.wake_buffer.is_empty() && self.bg.wake_offer.is_none()
     }
 }
 
