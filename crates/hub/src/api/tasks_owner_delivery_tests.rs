@@ -245,8 +245,9 @@ async fn an_environment_that_was_removed_fails_for_good_and_one_that_is_away_wai
         db::instances::delete(instance).await.unwrap();
         let (status, _) = update(&s, &task["id"], json!({"title": "Fix it"})).await;
         assert_eq!(status, StatusCode::OK);
-        // The two events and the flag's own: each fails once, and none holds up the next.
-        reaches(vec![("failed", Some("conn.environment_missing")); 3]).await;
+        // Updating the task coalesces the superseded pending `state_changed` row, leaving the
+        // latest state event and the attention flag's own: each fails permanently once.
+        reaches(vec![("failed", Some("conn.environment_missing")); 2]).await;
         assert_eq!(
             attention(&task).await.as_deref(),
             Some("owner_environment_missing")
