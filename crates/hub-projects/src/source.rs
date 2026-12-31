@@ -164,7 +164,7 @@ async fn get_query(
         .map_err(|e| format!("GitHub: {}", redact_api_error(&e)))?;
     let status = res.status().as_u16();
     if token.is_some()
-        && matches!(status, 401 | 403 | 404)
+        && matches!(status, 401 | 403)
         && res.rate_limit().is_none()
         && let Ok(cache) = crate::github::read_cache::resolve().await
     {
@@ -587,6 +587,58 @@ mod tests {
         // No App is stored: the Required check cannot be read.
         let err = checks(&app_state, &p, &sha(3), "ci").await.unwrap_err();
         assert_eq!(err, SourceError::GateUnreadable);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn only_auth_failures_evict_source_and_check_tokens() {
+        use crate::github::{checks::required_check, read_cache};
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+
+        store_app(TEST_KEY).await;
+        let state = app_state().await;
+        let repo = Repository::parse("a/shop").unwrap();
+        let cache = read_cache::resolve().await.unwrap();
+        for (permission, grant) in [
+            (Permission::Contents, "contents"),
+            (Permission::Checks, "checks"),
+        ] {
+            cache.clear();
+            let http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with("*/access_tokens", json!({
+                    "token": "ghs_read",
+                    "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                    "permissions": {(grant): "read"},
+                }))
+                .with("*/commits/*", client::sequence().push(404).push(500).push(401).push(403))
+                .prevent_stray_requests();
+            let read = || cache.token(&state.github_api, &repo, permission);
+            for (status, expected_mints) in [(404, 1), (500, 1), (401, 2), (403, 3)] {
+                if permission == Permission::Contents {
+                    let token = read().await.unwrap();
+                    assert_eq!(
+                        get(&state, &repo, Some(&token), "/repos/a/shop/commits/main")
+                            .await
+                            .unwrap()
+                            .0,
+                        status
+                    );
+                } else {
+                    assert!(required_check(&state, &repo, &sha(1), "CI").await.is_err());
+                }
+                read().await.unwrap();
+                for suffix in ["/installation", "/access_tokens"] {
+                    assert_eq!(
+                        http.sent()
+                            .iter()
+                            .filter(|r| r.url().ends_with(suffix))
+                            .count(),
+                        expected_mints,
+                        "{permission:?} {status} {suffix}"
+                    );
+                }
+            }
+        }
     }
 
     /// A compare GitHub answers `404` with the App's token cannot tell: never `Some(false)`, so a caller does not act

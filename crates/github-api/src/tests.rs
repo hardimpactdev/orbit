@@ -756,3 +756,65 @@ async fn an_error_page_over_the_body_limit_keeps_its_status() {
         ApiError::BodyTooLarge { limit: 512 }
     );
 }
+
+fn app_jwt(issuer: impl serde::Serialize, timestamp: i64) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims =
+        URL_SAFE_NO_PAD.encode(serde_json::json!({"iss": issuer, "iat": timestamp}).to_string());
+    format!("{header}.{claims}.c2ln")
+}
+
+#[tokio::test]
+async fn rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let first = app_jwt("42", now.timestamp());
+    let next = app_jwt(42, now.timestamp() + 1);
+    for (route, kind) in [
+        ("pulls", RateLimitKind::Primary),
+        ("secondary", RateLimitKind::Secondary),
+    ] {
+        let (base, server) = start_fake_github(0, now.timestamp() + 300).await;
+        let api = GitHubApi::standalone().with_clock(Arc::new(move || now));
+        let request = |path: &str| {
+            RequestSpec::path("github.token_mint", Method::GET, &base, path)
+                .priority(Priority::Critical)
+        };
+        api.send(request(&format!("/repos/acme/orbit/{route}")).bearer_token(&first))
+            .await
+            .unwrap();
+        let path = if kind == RateLimitKind::Secondary {
+            "/graphql"
+        } else {
+            "/repos/acme/orbit/pulls"
+        };
+        let blocked = api.send(request(path).bearer_token(&next)).await;
+        assert!(matches!(blocked, Err(ApiError::RateLimited(limit)) if limit.kind == kind));
+        let snapshot = api.snapshot();
+        assert_eq!(snapshot.quotas.len(), 1);
+        assert_eq!(snapshot.quotas[0].scope, "app:42");
+        assert_eq!(snapshot.callers[0].shed, 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert!(
+            api.send(request("/repos/acme/orbit/pulls").bearer_token(app_jwt(43, 1)))
+                .await
+                .unwrap()
+                .successful()
+        );
+    }
+}
+
+#[test]
+fn invalid_app_issuers_stay_token_scoped() {
+    let mut ledger = crate::ledger::Ledger::default();
+    for issuer in serde_json::json!([0, -1, 1.5, "0", "+42", " 42", "9223372036854775808", null])
+        .as_array()
+        .unwrap()
+    {
+        let jwt = app_jwt(issuer, 1);
+        assert!(matches!(
+            ledger.resolve_scope(None, Some(&jwt), "api.github.com"),
+            crate::Scope::Token(_)
+        ));
+    }
+}

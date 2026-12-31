@@ -123,6 +123,8 @@ impl Bucket {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Scope {
+    /// A GitHub App's own requests, shared across rotations of its JWT.
+    App(i64),
     /// A GitHub App installation ID (shared across all tokens minted for that installation).
     Installation(i64),
     /// Non-reversible 64-bit fingerprint of a bearer token whose installation ID was not bound.
@@ -134,6 +136,7 @@ pub enum Scope {
 impl Scope {
     pub(crate) fn label(&self) -> String {
         match self {
+            Self::App(id) => format!("app:{id}"),
             Self::Installation(id) => format!("installation:{id}"),
             Self::Token(hash) => format!("token:{hash:016x}"),
             Self::Unauthenticated(host) => format!("unauthenticated:{host}"),

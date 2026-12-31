@@ -10,8 +10,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
-use super::super::repository::{installation_with_slug, mint_read_token};
-use super::super::{Credentials, PAGE_SIZE, PAGES, TokenError, transient_error, transient_status};
+use super::super::read_cache::{self, Permission};
+use super::super::{PAGE_SIZE, PAGES, TokenError, transient_error, transient_status};
 use super::{BUILDS_TAG, GitHubError, Result, Settings, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
@@ -272,23 +272,15 @@ pub(super) fn lookup_error(error: GitHubError) -> GitHubError {
 
 /// A token that reads the release, telling a refusal from an outage.
 async fn download_token(settings: &Settings, api: &str) -> Result<String> {
-    let error = |error| match error {
-        TokenError::Refused => DOWNLOAD_REFUSED,
-        error => error.into(),
-    };
-    let credentials = Credentials::stored().await?;
-    let (installation, _) = installation_with_slug(api, &credentials, &settings.repository)
+    read_cache::resolve()
+        .await?
+        .token_with_installation(api, &settings.repository, Permission::Contents)
         .await
-        .map_err(error)?;
-    mint_read_token(
-        api,
-        &credentials,
-        installation,
-        &settings.repository,
-        &["contents"],
-    )
-    .await
-    .map_err(error)
+        .map(|(token, _)| token)
+        .map_err(|error| match error {
+            TokenError::Refused => DOWNLOAD_REFUSED,
+            error => error.into(),
+        })
 }
 
 fn json<T: serde::de::DeserializeOwned>(response: &orbit_github_api::Response) -> Result<T> {
@@ -776,8 +768,11 @@ mod tests {
             let _http = github(None);
             assert_eq!(download().await, Ok(Some(digest.clone())));
         }
+        // Each injected fault starts with a cold cache so it reaches the selected step.
+        let cache = read_cache::resolve().await.unwrap();
         for (step, (url, _)) in steps.iter().enumerate() {
             for (status, body) in [(401, "{}"), (403, "{}"), (404, "{}"), (200, "nonsense")] {
+                cache.clear();
                 let http = github(Some((step, status, body)));
                 // The whole download, which would retry an outage: a refusal is asked for only once.
                 let refused = settings
@@ -800,6 +795,7 @@ mod tests {
                 http.assert_sent_count(step + 1);
             }
             for status in [408, 500, 503] {
+                cache.clear();
                 let _http = github(Some((step, status, "")));
                 assert_eq!(
                     download().await,

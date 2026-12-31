@@ -11,6 +11,7 @@ default = ["laravel-client"]
 laravel-client = ["dep:laravel-rust"]
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 laravel-rust = { workspace = true, optional = true }

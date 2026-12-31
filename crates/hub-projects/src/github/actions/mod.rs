@@ -974,8 +974,10 @@ async fn repository_client(
         full_name: String,
     }
 
-    let jwt = Credentials::stored().await?.jwt()?;
-    let (installation_id, _) = super::token::installation(api, repository, &jwt).await?;
+    let installation_id = super::read_cache::resolve()
+        .await?
+        .installation_id(api, repository)
+        .await?;
     let client = ActionsClient::connect(
         api,
         Source {

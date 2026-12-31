@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 use super::super::checks::{RequiredCheckState, check_runs, valid_sha};
 use super::super::repository::{CANDIDATES, Commit};
 use super::super::{GitHubError, PAGE_SIZE, PAGES, Result, ok_json, request, send};
-use super::{BRANCH, Settings, token};
+use super::{BRANCH, Permission, Settings, token};
 
 /// Canonical workflow path permitted to produce automated Apple signing inputs.
 pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
@@ -979,8 +979,8 @@ impl Settings {
             }
         }
         let contents_checks_token =
-            Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
-        let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
+            Zeroizing::new(token(self, api, Permission::ReleaseRead).await?);
+        let actions_token = Zeroizing::new(token(self, api, Permission::Actions).await?);
         let source = SigningSource {
             settings: self,
             api,
@@ -1092,7 +1092,7 @@ impl Settings {
         }
 
         let actions_token =
-            Zeroizing::new(token(self, api, &["actions"]).await.map_err(|err| {
+            Zeroizing::new(token(self, api, Permission::Actions).await.map_err(|err| {
                 ArtifactDownloadError::Unavailable(format!(
                     "mint actions:read token for artifact download: {err}"
                 ))
@@ -3569,21 +3569,13 @@ mod tests {
         // Verify exact narrowly scoped read-only tokens requested on `orbit` only.
         {
             let scopes = requested_scopes.lock().unwrap();
-            assert_eq!(scopes.len(), 4);
+            assert_eq!(scopes.len(), 2);
             assert_eq!(
                 scopes[0],
                 json!({"repositories": ["orbit"], "permissions": {"contents": "read", "checks": "read"}})
             );
             assert_eq!(
                 scopes[1],
-                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
-            );
-            assert_eq!(
-                scopes[2],
-                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
-            );
-            assert_eq!(
-                scopes[3],
                 json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
             );
         }

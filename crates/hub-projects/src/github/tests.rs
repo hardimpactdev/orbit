@@ -278,3 +278,65 @@ fn shas_and_check_names_are_checked() {
     assert!(!checks::valid_check_name(""));
     assert!(!checks::valid_check_name(&"x".repeat(256)));
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_transient_mint_failure_keeps_other_grants_and_allows_retry() {
+    use laravel::http::client;
+    use orbit_hub_test_support::github::store_app;
+    use read_cache::{Permission, ReadCache};
+
+    store_app(TEST_KEY).await;
+    let cache = ReadCache::default();
+    let repo = Repository::parse("a/shop").unwrap();
+    let http = client::fake()
+        .with("*/installation", json!({"id": 5}))
+        .with(
+            "*/access_tokens",
+            client::sequence()
+                .push(mint(json!({"contents": "read"}), 3500))
+                .push(503)
+                .push(mint(json!({"checks": "read"}), 3500)),
+        )
+        .prevent_stray_requests();
+    let read = |permission| cache.token(DEFAULT_API, &repo, permission);
+    read(Permission::Contents).await.unwrap();
+    assert_eq!(
+        read(Permission::Checks).await.unwrap_err(),
+        GitHubError::Unavailable
+    );
+    read(Permission::Contents).await.unwrap();
+    read(Permission::Checks).await.unwrap();
+    http.assert_sent_count(4);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
+    use laravel::http::client;
+    let http = client::fake()
+        .with(
+            "*/access_tokens",
+            client::response().status(403).header("retry-after", "60"),
+        )
+        .prevent_stray_requests();
+    let now = Utc::now().timestamp();
+    for timestamp in [now, now + 1] {
+        let jwt = app_jwt(42, TEST_KEY, timestamp).unwrap();
+        let mint = request(
+            client::reqwest::Method::POST,
+            DEFAULT_API,
+            "/app/installations/5/access_tokens",
+        )
+        .token(jwt);
+        assert!(matches!(
+            send_for_token(mint).await,
+            Err(TokenError::RateLimited(_))
+        ));
+    }
+    http.assert_sent_count(1);
+    let snapshot = orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .snapshot();
+    assert_eq!(snapshot.quotas[0].scope, "app:42");
+    assert_eq!(snapshot.callers[0].caller, "github.token_mint");
+    assert_eq!(snapshot.callers[0].shed, 1);
+}

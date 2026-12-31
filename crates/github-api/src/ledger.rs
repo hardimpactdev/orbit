@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde::Serialize;
@@ -29,7 +30,7 @@ const MAX_BACKOFF_SECS: i64 = 24 * 60 * 60;
 /// Current rate-limit state observed from GitHub headers for one `(Scope, Bucket)`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct QuotaEntry {
-    /// Quota scope (installation ID, token fingerprint, or unauthenticated host).
+    /// Quota scope (App ID, installation ID, token fingerprint, or unauthenticated host).
     pub scope: String,
     /// GitHub rate-limit bucket (`core`, `graphql`, `search`, `other`).
     pub bucket: Bucket,
@@ -137,6 +138,37 @@ impl CallerWindow {
     }
 }
 
+/// The unverified issuer groups quota observations only. It never authenticates a request
+/// or lets two credentials share cached responses.
+fn app_id(token: &str) -> Option<i64> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        alg: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        iss: serde_json::Value,
+    }
+
+    if !crate::looks_like_jwt(Some(token)) {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let header: Header =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts.next()?).ok()?).ok()?;
+    if header.alg != "RS256" {
+        return None;
+    }
+    let claims: Claims =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts.next()?).ok()?).ok()?;
+    // The Hub signs a decimal string. GitHub App JWTs can also carry a JSON integer.
+    let id = match claims.iss {
+        serde_json::Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        value => value.as_i64()?,
+    };
+    (id > 0).then_some(id)
+}
+
 /// Non-reversible 64-bit token fingerprint so raw bearer tokens are never stored in the ledger.
 pub(crate) fn fingerprint(token: &str) -> u64 {
     let digest = Sha256::digest(token.as_bytes());
@@ -218,7 +250,7 @@ impl Ledger {
                 self.token_order.push_back(hash);
                 return Scope::Installation(id);
             }
-            return Scope::Token(hash);
+            return app_id(token).map_or(Scope::Token(hash), Scope::App);
         }
         Scope::Unauthenticated(host.to_ascii_lowercase())
     }

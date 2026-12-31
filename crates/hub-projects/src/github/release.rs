@@ -24,10 +24,10 @@ use std::time::Duration;
 use laravel::http::{StatusCode, client::reqwest::Method};
 
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
-use super::repository::{CANDIDATES, Commit, repository_installation, repository_read_token};
+use super::read_cache::{self, Permission};
+use super::repository::{CANDIDATES, Commit};
 use super::{
-    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request,
-    request_with_accept, send,
+    GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, request_with_accept, send,
 };
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
@@ -220,29 +220,19 @@ struct Source<'a> {
     token: String,
 }
 
-async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
-    let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, &settings.repository).await?;
-    repository_read_token(
-        api,
-        &credentials,
-        installation,
-        &settings.repository,
-        permissions,
-    )
-    .await
+async fn token(settings: &Settings, api: &str, permission: Permission) -> Result<String> {
+    read_cache::resolve()
+        .await?
+        .token(api, &settings.repository, permission)
+        .await
 }
 
 impl<'a> Source<'a> {
     async fn open(settings: &'a Settings, api: &'a str) -> Result<Self> {
-        Self::open_with(settings, api, &["contents", "checks"]).await
-    }
-
-    async fn open_with(settings: &'a Settings, api: &'a str, permissions: &[&str]) -> Result<Self> {
         Ok(Self {
             settings,
             api,
-            token: token(settings, api, permissions).await?,
+            token: token(settings, api, Permission::ReleaseRead).await?,
         })
     }
 
@@ -510,6 +500,44 @@ mod tests {
     const FAILED: &str = "3333333333333333333333333333333333333333";
     const GREEN: &str = "4444444444444444444444444444444444444444";
     const DEPLOYED: &str = "5555555555555555555555555555555555555555";
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn release_and_asset_reads_share_one_lookup_and_mint_once_per_grant() {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let api = "https://api.github.com";
+        let mint = |permissions| {
+            json!({
+                "token": "ghs_release",
+                "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+                "permissions": permissions,
+            })
+        };
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with(
+                "*/access_tokens",
+                client::sequence()
+                    .push(mint(json!({"contents": "read", "checks": "read"})))
+                    .push(mint(json!({"contents": "read"}))),
+            )
+            .with("*/releases/tags/builds-main", 404)
+            .prevent_stray_requests();
+        for _ in 0..2 {
+            Source::open(&settings, api).await.unwrap();
+            assert!(!settings.hub_published(api, HEAD).await.unwrap());
+            assert_eq!(
+                settings.checksum(api, Binary::Hub, HEAD).await.unwrap(),
+                None
+            );
+        }
+        // One installation, two mints, four live release reads.
+        http.assert_sent_count(7);
+    }
 
     fn commit(sha: &str, parents: &[&str]) -> Commit {
         Commit {

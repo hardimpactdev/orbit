@@ -294,7 +294,7 @@ pub(super) async fn mint(
         return Err(GitHubError::NotInstalled.into());
     }
     let (token, expires_at) =
-        checked(&ok_json(&response)?, &wanted, Utc::now()).ok_or(GitHubError::Unavailable)?;
+        checked(&super::token_json(&response)?, &wanted, Utc::now()).ok_or(TokenError::Refused)?;
     orbit_github_api::GitHubApi::resolve_current()
         .await
         .bind_token_installation(&token, id);
