@@ -330,6 +330,10 @@ pub enum MergeEvent {
     MergeGroup {
         /// The pull request identified in the merge queue ref.
         number: u64,
+        /// The synthetic merge group commit, when GitHub supplies it.
+        group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
     },
     /// GitHub took a pull request out of its merge queue.
     Dequeued {
@@ -346,6 +350,8 @@ pub enum MergeEvent {
         number: u64,
         /// The synthetic merge group commit.
         group: Option<Commit>,
+        /// GitHub's commit timestamp for the synthetic merge group, when supplied.
+        group_at: Option<DateTime<Utc>>,
         /// GitHub's reason, such as `merged`, `invalidated` or `dequeued`.
         reason: Option<String>,
     },

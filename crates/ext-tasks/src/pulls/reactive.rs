@@ -120,7 +120,10 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         observe_enqueued(&host, &reviews, project, &published, &standalone).await?;
         return Ok(0);
     }
-    record(&*host, &*reviews, project, &event, &published, &standalone).await?;
+    let recorded = record(&*host, &*reviews, project, &event, &published, &standalone).await?;
+    if recorded == RecordOutcome::GroupRejected {
+        return Ok(0);
+    }
     let named = match &event {
         MergeEvent::Checks {
             head,
@@ -129,7 +132,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         } => Some((head, failed)),
         _ => None,
     };
-    let veto = if matches!(event, MergeEvent::MergeGroupDestroyed { .. }) {
+    let veto = if recorded == RecordOutcome::GroupAccepted {
         Veto::Now
     } else {
         Veto::Later
@@ -380,7 +383,7 @@ async fn concerned(
         MergeEvent::PullRequest { number, .. }
         | MergeEvent::Enqueued { number }
         | MergeEvent::Merged { number, .. }
-        | MergeEvent::MergeGroup { number }
+        | MergeEvent::MergeGroup { number, .. }
         | MergeEvent::Dequeued { number, .. }
         | MergeEvent::MergeGroupDestroyed { number, .. } => {
             let published = reviews
@@ -543,8 +546,15 @@ async fn observe_enqueued(
     Ok(())
 }
 
-/// Records what the delivery itself says and GitHub shows nowhere else, before anything reads GitHub: a dequeue, a
-/// destroyed merge group, and a reopening, which ends a manual dequeue's hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordOutcome {
+    Continue,
+    GroupAccepted,
+    GroupRejected,
+}
+
+/// Records what the delivery itself says and GitHub shows nowhere else, before anything reads GitHub: an active merge
+/// group, a dequeue, a destroyed merge group, and a reopening, which ends a manual dequeue's hold.
 async fn record(
     host: &dyn Host,
     reviews: &dyn TaskReviews,
@@ -552,10 +562,11 @@ async fn record(
     event: &MergeEvent,
     published: &[(i64, u64)],
     standalone: &[u64],
-) -> HostResult<()> {
+) -> HostResult<RecordOutcome> {
     // Serialize state writes with the live membership read, never with slow CI or attribution.
     let lock = match event {
-        MergeEvent::Dequeued { number, .. }
+        MergeEvent::MergeGroup { number, .. }
+        | MergeEvent::Dequeued { number, .. }
         | MergeEvent::MergeGroupDestroyed { number, .. }
         | MergeEvent::PullRequest {
             number,
@@ -584,6 +595,13 @@ async fn record(
                 }
             }
         }
+        MergeEvent::MergeGroup {
+            number,
+            group: Some(group),
+            group_at,
+        } if numbers().next().is_some() => {
+            state::record_active_group(project, *number, group, *group_at).await?;
+        }
         MergeEvent::Dequeued {
             number,
             head,
@@ -597,6 +615,7 @@ async fn record(
         MergeEvent::MergeGroupDestroyed {
             number,
             group,
+            group_at,
             reason,
         } if numbers().next().is_some() && reason.as_deref() != Some("merged") => {
             if let Some(group) = group
@@ -606,22 +625,36 @@ async fn record(
             }
             // The group's head is synthetic: the pull request's own head is read live.
             let repository = match connected_repository(host, project).await {
-                Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
+                Err(refusal) if IDLE.contains(&refusal.code) => return Ok(RecordOutcome::Continue),
                 repository => repository?,
             };
             let pull = match repository.pull_any(*number).await {
-                Err(refusal) if refusal.code == outside_task().code => return Ok(()),
+                Err(refusal) if refusal.code == outside_task().code => {
+                    return Ok(RecordOutcome::Continue);
+                }
                 pull => pull?,
             };
             if pull.state == "open" && !pull.merged {
                 let head = commit(&pull.head.sha)?;
-                state::record_group(project, *number, &head, group.as_ref(), reason.as_deref())
-                    .await?;
+                let accepted = state::record_group(
+                    project,
+                    *number,
+                    &head,
+                    group.as_ref(),
+                    *group_at,
+                    reason.as_deref(),
+                )
+                .await?;
+                return Ok(if accepted {
+                    RecordOutcome::GroupAccepted
+                } else {
+                    RecordOutcome::GroupRejected
+                });
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(RecordOutcome::Continue)
 }
 
 pub(super) async fn task_published(task: i64) -> HostResult<()> {
@@ -1396,29 +1429,36 @@ async fn observe(
 }
 
 /// Revalidate after reading group checks, logs or attribution, under the task lock.
+/// Returns the held PR-state leaf lock when `eviction` is still active so the caller can complete
+/// its local state writes atomically against concurrent re-entry or dequeue events.
 /// Eviction handling never withdraws a queue entry, even if it appears just after this read.
-pub(super) async fn current_eviction(
+pub(super) async fn lock_current_eviction(
     host: &dyn Host,
     repository: &Repository,
     number: u64,
     head: &Commit,
     eviction: &EvictionCycle,
-) -> HostResult<bool> {
+) -> HostResult<Option<HostLock>> {
     let project = repository.project;
-    let _lock = host.lock(TASKS, &state_lock(project, number)).await?;
+    let lock = host.lock(TASKS, &state_lock(project, number)).await?;
     let recorded = state::read(project, number).await?;
     if recorded.queue_cycle != eviction.cycle
         || !recorded.evicted_for_ci(head)
         || recorded.evicted_group(head) != eviction.group.as_ref().map(Commit::as_str)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let pull = repository.pull(number).await?;
-    Ok(pull.state == "open"
+    if pull.state == "open"
         && !pull.merged
         && !pull.draft
         && pull.head.sha == head.as_str()
-        && !reentered(repository, &pull, head).await?)
+        && !reentered(repository, &pull, head).await?
+    {
+        Ok(Some(lock))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn reconcile_task(

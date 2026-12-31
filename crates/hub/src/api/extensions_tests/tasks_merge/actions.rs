@@ -199,13 +199,17 @@ pub(super) fn head_job(github: &GitHub, name: &str) -> Option<u64> {
 
 /// The job the fixture's merge-group run reports on [`GROUP`].
 pub(super) fn group_job(github: &GitHub, name: &str) -> Option<u64> {
+    group_job_for(github, GROUP, name)
+}
+
+pub(super) fn group_job_for(github: &GitHub, sha: &str, name: &str) -> Option<u64> {
     let attempt = u64::from(attempt(github) - 1) * PER_ATTEMPT;
     if let Some(job) = job_id(github, name) {
         return Some(job + attempt);
     }
     let index = github
         .commits
-        .get(GROUP)?
+        .get(sha)?
         .iter()
         .position(|(run, _, conclusion)| *run == name && *conclusion == Some("failure"))?;
     let own_app = github

@@ -1,7 +1,7 @@
 //! `task_pull_state`: what the merge queue remembers about one pull request between reads, always for one head. A
 //! new head clears what was recorded for an earlier one.
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use laravel::db::default_connection;
 use orbit_extension::{HostResult, Refusal, task_merge::FailedCheck};
 use orbit_proto::instance_check::Commit;
@@ -198,14 +198,39 @@ fn push_retired_group(retired: &mut Vec<String>, group: Option<&str>) {
     }
 }
 
-async fn read_group_tracking(
-    project: i64,
-    pull: u64,
-) -> HostResult<Option<(Option<String>, Option<String>, Vec<String>)>> {
+fn ts(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn parse_ts(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn max_ts(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[derive(Debug, Default)]
+struct GroupTracking {
+    dequeued_sha: Option<String>,
+    dequeued_group_sha: Option<String>,
+    dequeued_group_at: Option<DateTime<Utc>>,
+    active_group_sha: Option<String>,
+    active_group_at: Option<DateTime<Utc>>,
+    prior_group_at: Option<DateTime<Utc>>,
+    retired: Vec<String>,
+}
+
+async fn read_group_tracking(project: i64, pull: u64) -> HostResult<Option<GroupTracking>> {
     let row = default_connection()
         .map_err(database_error)?
         .query(
-            "SELECT dequeued_sha, dequeued_group_sha, retired_groups
+            "SELECT dequeued_sha, dequeued_group_sha, dequeued_group_at,
+                    active_group_sha, active_group_at, prior_group_at, retired_groups
              FROM task_pull_state WHERE project_id = ?1 AND pull_request = ?2",
         )
         .bind(project)
@@ -216,10 +241,22 @@ async fn read_group_tracking(
     let Some(row) = row else {
         return Ok(None);
     };
-    let sha: Option<String> = row.try_get(0).map_err(database_error)?;
-    let group: Option<String> = row.try_get(1).map_err(database_error)?;
-    let retired: Option<String> = row.try_get(2).map_err(database_error)?;
-    Ok(Some((sha, group, parse_retired_groups(retired.as_deref()))))
+    let dequeued_sha: Option<String> = row.try_get(0).map_err(database_error)?;
+    let dequeued_group_sha: Option<String> = row.try_get(1).map_err(database_error)?;
+    let dequeued_group_at: Option<String> = row.try_get(2).map_err(database_error)?;
+    let active_group_sha: Option<String> = row.try_get(3).map_err(database_error)?;
+    let active_group_at: Option<String> = row.try_get(4).map_err(database_error)?;
+    let prior_group_at: Option<String> = row.try_get(5).map_err(database_error)?;
+    let retired: Option<String> = row.try_get(6).map_err(database_error)?;
+    Ok(Some(GroupTracking {
+        dequeued_sha,
+        dequeued_group_sha,
+        dequeued_group_at: parse_ts(dequeued_group_at.as_deref()),
+        active_group_sha,
+        active_group_at: parse_ts(active_group_at.as_deref()),
+        prior_group_at: parse_ts(prior_group_at.as_deref()),
+        retired: parse_retired_groups(retired.as_deref()),
+    }))
 }
 
 /// The facts recorded for pull request `pull`, none when nothing was recorded.
@@ -295,22 +332,34 @@ pub(crate) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
         .bind(head.as_str()),
     )
     .await?;
-    if let Some((Some(existing_sha), existing_group, mut retired)) =
-        read_group_tracking(project, pull).await?
-        && existing_sha != head.as_str()
+    if let Some(mut tracking) = read_group_tracking(project, pull).await?
+        && tracking
+            .dequeued_sha
+            .as_deref()
+            .is_some_and(|existing_sha| existing_sha != head.as_str())
     {
-        push_retired_group(&mut retired, existing_group.as_deref());
-        let retired_json = serde_json::to_string(&retired)
+        push_retired_group(
+            &mut tracking.retired,
+            tracking.dequeued_group_sha.as_deref(),
+        );
+        push_retired_group(&mut tracking.retired, tracking.active_group_sha.as_deref());
+        let prior_group_at = max_ts(
+            tracking.prior_group_at,
+            max_ts(tracking.dequeued_group_at, tracking.active_group_at),
+        );
+        let retired_json = serde_json::to_string(&tracking.retired)
             .map_err(|_| database_error(laravel::Error::msg("serialize retired_groups")))?;
         execute(
             db.query(
                 "UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
-                    dequeued_at = NULL, retired_groups = ?4, queue_cycle = queue_cycle + 1
+                    dequeued_group_at = NULL, dequeued_at = NULL, active_group_sha = NULL, active_group_at = NULL,
+                    prior_group_at = ?4, retired_groups = ?5, queue_cycle = queue_cycle + 1
                  WHERE project_id = ?1 AND pull_request = ?2 AND dequeued_sha IS NOT NULL AND dequeued_sha != ?3",
             )
             .bind(project)
             .bind(number(pull)?)
             .bind(head.as_str())
+            .bind(prior_group_at.map(ts))
             .bind(retired_json),
         )
         .await?;
@@ -461,6 +510,72 @@ pub(super) async fn record_first_ci(
     .await
 }
 
+/// Records the live merge group commit observed via `merge_group.checks_requested` while the pull
+/// request is queued (unheld). Never creates or alters a dequeue hold, ignores retired or older
+/// merge groups, and retires any superseded active merge group so delayed destructions from earlier
+/// groups cannot poison a newer eviction cycle.
+pub(super) async fn record_active_group(
+    project: i64,
+    pull: u64,
+    group: &Commit,
+    group_at: Option<DateTime<Utc>>,
+) -> HostResult<()> {
+    let mut retired = Vec::new();
+    let mut prior_group_at = None;
+    let mut effective_group_at = group_at;
+    if let Some(tracking) = read_group_tracking(project, pull).await? {
+        if tracking.dequeued_sha.is_some() {
+            return Ok(());
+        }
+        if tracking.retired.iter().any(|seen| seen == group.as_str()) {
+            return Ok(());
+        }
+        if let (Some(at), Some(prior)) = (group_at, tracking.prior_group_at)
+            && at <= prior
+        {
+            return Ok(());
+        }
+        retired = tracking.retired;
+        prior_group_at = tracking.prior_group_at;
+        if let Some(existing_active) = tracking.active_group_sha.as_deref() {
+            if existing_active == group.as_str() {
+                effective_group_at = max_ts(group_at, tracking.active_group_at);
+            } else {
+                if let (Some(at), Some(existing_at)) = (group_at, tracking.active_group_at)
+                    && at <= existing_at
+                {
+                    return Ok(());
+                }
+                push_retired_group(&mut retired, Some(existing_active));
+                prior_group_at = max_ts(prior_group_at, tracking.active_group_at);
+            }
+        }
+    }
+    let retired_json = serde_json::to_string(&retired)
+        .map_err(|_| database_error(laravel::Error::msg("serialize retired_groups")))?;
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query(
+                "INSERT INTO task_pull_state
+                    (project_id, pull_request, active_group_sha, active_group_at, prior_group_at, retired_groups)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (project_id, pull_request) DO UPDATE SET
+                    active_group_sha = excluded.active_group_sha,
+                    active_group_at = excluded.active_group_at,
+                    prior_group_at = excluded.prior_group_at,
+                    retired_groups = excluded.retired_groups",
+            )
+            .bind(project)
+            .bind(number(pull)?)
+            .bind(group.as_str())
+            .bind(effective_group_at.map(ts))
+            .bind(prior_group_at.map(ts))
+            .bind(retired_json),
+    )
+    .await
+}
+
 /// Records GitHub's dequeue of `head` with its reason. An eviction for red CI also records the head's first failure,
 /// unless one is recorded already, so audits see the evicted head as red.
 pub(super) async fn record_dequeue(
@@ -470,16 +585,22 @@ pub(super) async fn record_dequeue(
     reason: Option<&str>,
 ) -> HostResult<()> {
     let mut retired = Vec::new();
+    let mut prior_group_at = None;
     let mut replacing_head = false;
-    if let Some((existing_sha, existing_group, existing_retired)) =
-        read_group_tracking(project, pull).await?
-    {
-        retired = existing_retired;
-        if existing_sha
+    if let Some(tracking) = read_group_tracking(project, pull).await? {
+        retired = tracking.retired;
+        prior_group_at = tracking.prior_group_at;
+        if tracking
+            .dequeued_sha
             .as_deref()
             .is_some_and(|sha| sha != head.as_str())
         {
-            push_retired_group(&mut retired, existing_group.as_deref());
+            push_retired_group(&mut retired, tracking.dequeued_group_sha.as_deref());
+            push_retired_group(&mut retired, tracking.active_group_sha.as_deref());
+            prior_group_at = max_ts(
+                prior_group_at,
+                max_ts(tracking.dequeued_group_at, tracking.active_group_at),
+            );
             replacing_head = true;
         }
     }
@@ -489,15 +610,20 @@ pub(super) async fn record_dequeue(
         default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_at, retired_groups)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_at, prior_group_at, retired_groups)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (project_id, pull_request) DO UPDATE SET
                     dequeued_sha = excluded.dequeued_sha, dequeued_reason = excluded.dequeued_reason,
                     dequeued_group_sha = CASE WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
                         THEN task_pull_state.dequeued_group_sha END,
+                    dequeued_group_at = CASE WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
+                        THEN task_pull_state.dequeued_group_at END,
+                    active_group_sha = CASE WHEN ?8 != 0 THEN NULL ELSE task_pull_state.active_group_sha END,
+                    active_group_at = CASE WHEN ?8 != 0 THEN NULL ELSE task_pull_state.active_group_at END,
                     dequeued_at = excluded.dequeued_at,
+                    prior_group_at = excluded.prior_group_at,
                     retired_groups = excluded.retired_groups,
-                    queue_cycle = CASE WHEN ?7 != 0
+                    queue_cycle = CASE WHEN ?8 != 0
                         THEN task_pull_state.queue_cycle + 1 ELSE task_pull_state.queue_cycle END",
             )
             .bind(project)
@@ -505,6 +631,7 @@ pub(super) async fn record_dequeue(
             .bind(head.as_str())
             .bind(reason)
             .bind(now())
+            .bind(prior_group_at.map(ts))
             .bind(retired_json)
             .bind(i64::from(replacing_head)),
     )
@@ -523,42 +650,95 @@ pub(super) async fn record_dequeue(
 /// Records the merge group GitHub destroyed with the pull request at `head` in it. Its reason is kept only when no
 /// dequeue of the same head named a more specific one; a group destroyed because it merged records nothing.
 ///
-/// Ignores groups already retired by an earlier queue cycle and never overwrites a merge group already recorded for
-/// the current cycle on the same head, so delayed destruction deliveries from an earlier queue cycle cannot replace
-/// the current eviction's group.
+/// Returns `Ok(true)` when the destruction was accepted for the current eviction cycle, or `Ok(false)` when ignored
+/// because the group merged, was already retired, predates the cycle's known merge group, or cannot supersede an
+/// already-recorded group. When an unseen older destruction arrived first and a newer timestamped or active-cycle
+/// destruction arrives next, the newer group cleanly supersedes and retires the stale one.
 pub(super) async fn record_group(
     project: i64,
     pull: u64,
     head: &Commit,
     group: Option<&Commit>,
+    group_at: Option<DateTime<Utc>>,
     reason: Option<&str>,
-) -> HostResult<()> {
+) -> HostResult<bool> {
     if reason == Some("merged") {
-        return Ok(());
+        return Ok(false);
     }
     let mut retired = Vec::new();
+    let mut prior_group_at = None;
+    let mut active_group_sha = None;
+    let mut active_group_at = None;
     let mut replacing_head = false;
-    if let Some((existing_sha, existing_group, existing_retired)) =
-        read_group_tracking(project, pull).await?
-    {
-        retired = existing_retired;
+    if let Some(tracking) = read_group_tracking(project, pull).await? {
+        retired = tracking.retired;
+        prior_group_at = tracking.prior_group_at;
+        active_group_sha = tracking.active_group_sha;
+        active_group_at = tracking.active_group_at;
+        let same_or_unheld = tracking
+            .dequeued_sha
+            .as_deref()
+            .is_none_or(|sha| sha == head.as_str());
         if let Some(group) = group {
             if retired.iter().any(|seen| seen == group.as_str()) {
-                return Ok(());
+                return Ok(false);
             }
-            if existing_sha.as_deref() == Some(head.as_str())
-                && existing_group
-                    .as_deref()
-                    .is_some_and(|current| current != group.as_str())
+            if let (Some(at), Some(prior)) = (group_at, prior_group_at)
+                && at <= prior
             {
-                return Ok(());
+                return Ok(false);
+            }
+            let matches_active = same_or_unheld
+                && active_group_sha
+                    .as_deref()
+                    .is_some_and(|active| active == group.as_str());
+            if same_or_unheld
+                && let Some(active) = active_group_sha.as_deref()
+                && active != group.as_str()
+            {
+                let newer_than_active = match (group_at, active_group_at) {
+                    (Some(at), Some(active_at)) => at > active_at,
+                    _ => false,
+                };
+                if newer_than_active {
+                    push_retired_group(&mut retired, Some(active));
+                    prior_group_at = max_ts(prior_group_at, active_group_at);
+                    active_group_sha = None;
+                    active_group_at = None;
+                } else {
+                    return Ok(false);
+                }
+            }
+            if tracking.dequeued_sha.as_deref() == Some(head.as_str())
+                && let Some(current) = tracking.dequeued_group_sha.as_deref()
+                && current != group.as_str()
+            {
+                let supersedes = matches_active
+                    || match (group_at, tracking.dequeued_group_at) {
+                        (Some(at), Some(current_at)) => at > current_at,
+                        _ => false,
+                    };
+                if supersedes {
+                    push_retired_group(&mut retired, Some(current));
+                    prior_group_at = max_ts(prior_group_at, tracking.dequeued_group_at);
+                } else {
+                    return Ok(false);
+                }
             }
         }
-        if existing_sha
+        if tracking
+            .dequeued_sha
             .as_deref()
             .is_some_and(|sha| sha != head.as_str())
         {
-            push_retired_group(&mut retired, existing_group.as_deref());
+            push_retired_group(&mut retired, tracking.dequeued_group_sha.as_deref());
+            push_retired_group(&mut retired, active_group_sha.as_deref());
+            prior_group_at = max_ts(
+                prior_group_at,
+                max_ts(tracking.dequeued_group_at, active_group_at),
+            );
+            active_group_sha = None;
+            active_group_at = None;
             replacing_head = true;
         }
     }
@@ -569,13 +749,21 @@ pub(super) async fn record_group(
             .map_err(database_error)?
             .query(
                 "INSERT INTO task_pull_state
-                    (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at, retired_groups)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_group_at,
+                     dequeued_at, active_group_sha, active_group_at, prior_group_at, retired_groups)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (project_id, pull_request) DO UPDATE SET
                     dequeued_group_sha = CASE
-                        WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
-                            AND task_pull_state.dequeued_group_sha IS NOT NULL
-                        THEN task_pull_state.dequeued_group_sha ELSE excluded.dequeued_group_sha END,
+                        WHEN excluded.dequeued_group_sha IS NOT NULL THEN excluded.dequeued_group_sha
+                        WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha THEN task_pull_state.dequeued_group_sha
+                        ELSE NULL END,
+                    dequeued_group_at = CASE
+                        WHEN excluded.dequeued_group_sha IS NOT NULL
+                            AND excluded.dequeued_group_sha IS NOT task_pull_state.dequeued_group_sha
+                        THEN excluded.dequeued_group_at
+                        WHEN excluded.dequeued_group_at IS NOT NULL THEN excluded.dequeued_group_at
+                        WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha THEN task_pull_state.dequeued_group_at
+                        ELSE NULL END,
                     dequeued_reason = CASE
                         WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
                             AND task_pull_state.dequeued_reason IS NOT NULL
@@ -585,8 +773,11 @@ pub(super) async fn record_group(
                             AND task_pull_state.dequeued_at IS NOT NULL
                         THEN task_pull_state.dequeued_at ELSE excluded.dequeued_at END,
                     dequeued_sha = excluded.dequeued_sha,
+                    active_group_sha = excluded.active_group_sha,
+                    active_group_at = excluded.active_group_at,
+                    prior_group_at = excluded.prior_group_at,
                     retired_groups = excluded.retired_groups,
-                    queue_cycle = CASE WHEN ?8 != 0
+                    queue_cycle = CASE WHEN ?12 != 0
                         THEN task_pull_state.queue_cycle + 1 ELSE task_pull_state.queue_cycle END",
             )
             .bind(project)
@@ -594,32 +785,47 @@ pub(super) async fn record_group(
             .bind(head.as_str())
             .bind(reason)
             .bind(group.map(Commit::as_str))
+            .bind(group_at.map(ts))
             .bind(now())
+            .bind(active_group_sha.as_deref())
+            .bind(active_group_at.map(ts))
+            .bind(prior_group_at.map(ts))
             .bind(retired_json)
             .bind(i64::from(replacing_head)),
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 /// Ends a dequeue's hold: the pull request was reopened, a fresh request to queue it, or Orbit queued it again, a new
 /// queue cycle whose own dequeue and destroyed group decide. The recorded failure stays.
 pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
-    let Some((_, existing_group, mut retired)) = read_group_tracking(project, pull).await? else {
+    let Some(mut tracking) = read_group_tracking(project, pull).await? else {
         return Ok(());
     };
-    push_retired_group(&mut retired, existing_group.as_deref());
-    let retired_json = serde_json::to_string(&retired)
+    push_retired_group(
+        &mut tracking.retired,
+        tracking.dequeued_group_sha.as_deref(),
+    );
+    push_retired_group(&mut tracking.retired, tracking.active_group_sha.as_deref());
+    let prior_group_at = max_ts(
+        tracking.prior_group_at,
+        max_ts(tracking.dequeued_group_at, tracking.active_group_at),
+    );
+    let retired_json = serde_json::to_string(&tracking.retired)
         .map_err(|_| database_error(laravel::Error::msg("serialize retired_groups")))?;
     execute(
         default_connection()
             .map_err(database_error)?
             .query(
                 "UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
-                    dequeued_at = NULL, retired_groups = ?3, queue_cycle = queue_cycle + 1
+                    dequeued_group_at = NULL, dequeued_at = NULL, active_group_sha = NULL, active_group_at = NULL,
+                    prior_group_at = ?3, retired_groups = ?4, queue_cycle = queue_cycle + 1
                  WHERE project_id = ?1 AND pull_request = ?2",
             )
             .bind(project)
             .bind(number(pull)?)
+            .bind(prior_group_at.map(ts))
             .bind(retired_json),
     )
     .await
@@ -823,9 +1029,11 @@ mod tests {
             .await
             .unwrap();
         // The group's own reason never replaces the pull request's more specific one for the same head.
-        record_group(project, 5, &x, Some(&group), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 5, &x, Some(&group), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         let state = read(project, 5).await.unwrap();
         assert_eq!(state.reason.as_deref(), Some("MANUAL"));
         assert_eq!(state.group_sha.as_deref(), Some(group.as_str()));
@@ -858,9 +1066,11 @@ mod tests {
             ("QUEUE_CLEARED", None),
         ] {
             remove(project, 5).await.unwrap();
-            record_group(project, 5, &y, Some(&group), Some("dequeued"))
-                .await
-                .unwrap();
+            assert!(
+                record_group(project, 5, &y, Some(&group), None, Some("dequeued"))
+                    .await
+                    .unwrap()
+            );
             let state = observe(project, 5, &y).await.unwrap();
             assert_eq!(
                 state.hold(&y).unwrap().code,
@@ -905,9 +1115,11 @@ mod tests {
 
         // A group that merged records nothing.
         remove(project, 5).await.unwrap();
-        record_group(project, 5, &y, Some(&group), Some("merged"))
-            .await
-            .unwrap();
+        assert!(
+            !record_group(project, 5, &y, Some(&group), None, Some("merged"))
+                .await
+                .unwrap()
+        );
         assert_eq!(read(project, 5).await.unwrap(), PullState::default());
     }
 
@@ -918,22 +1130,28 @@ mod tests {
         record_dequeue(project, 5, &head, Some("CI_FAILURE"))
             .await
             .unwrap();
-        record_group(project, 5, &head, Some(&group), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 5, &head, Some(&group), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         record_dequeue(project, 6, &head, Some("CI_TIMEOUT"))
             .await
             .unwrap();
-        record_group(project, 6, &head, Some(&group), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 6, &head, Some(&group), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         // A manual dequeue on the same merge group does not match.
         record_dequeue(project, 7, &head, Some("MANUAL"))
             .await
             .unwrap();
-        record_group(project, 7, &head, Some(&group), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 7, &head, Some(&group), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
 
         assert_eq!(
             pulls_for_evicted_group(project, &group).await.unwrap(),
@@ -974,9 +1192,11 @@ mod tests {
         record_dequeue(project, 5, &head, Some("CI_FAILURE"))
             .await
             .unwrap();
-        record_group(project, 5, &head, Some(&g1), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 5, &head, Some(&g1), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         let cycle0 = read(project, 5).await.unwrap();
         assert_eq!(cycle0.queue_cycle, 0);
         assert_eq!(cycle0.group_sha.as_deref(), Some(g1.as_str()));
@@ -992,9 +1212,11 @@ mod tests {
         assert_eq!(observed.queue_cycle, 1);
 
         // A replayed destruction for retired g1 is ignored completely.
-        record_group(project, 5, &head, Some(&g1), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            !record_group(project, 5, &head, Some(&g1), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         let after_replay = read(project, 5).await.unwrap();
         assert!(after_replay.hold(&head).is_none());
         assert_eq!(after_replay.group_sha, None);
@@ -1003,18 +1225,22 @@ mod tests {
         record_dequeue(project, 5, &head, Some("CI_FAILURE"))
             .await
             .unwrap();
-        record_group(project, 5, &head, Some(&g2), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            record_group(project, 5, &head, Some(&g2), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         let cycle1 = read(project, 5).await.unwrap();
         assert_eq!(cycle1.queue_cycle, 1);
         assert_eq!(cycle1.group_sha.as_deref(), Some(g2.as_str()));
 
         // Even an unseen delayed group g3 cannot overwrite g2 in the active cycle.
         let g3 = commit('e');
-        record_group(project, 5, &head, Some(&g3), Some("dequeued"))
-            .await
-            .unwrap();
+        assert!(
+            !record_group(project, 5, &head, Some(&g3), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
         assert_eq!(
             read(project, 5).await.unwrap().group_sha.as_deref(),
             Some(g2.as_str())
@@ -1024,9 +1250,112 @@ mod tests {
         let moved = observe(project, 5, &next).await.unwrap();
         assert_eq!(moved.queue_cycle, 2);
         assert!(moved.hold(&next).is_none());
-        record_group(project, 5, &next, Some(&g2), Some("dequeued"))
+        assert!(
+            !record_group(project, 5, &next, Some(&g2), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert!(read(project, 5).await.unwrap().hold(&next).is_none());
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn unseen_earlier_cycle_destruction_cannot_block_newer_cycle_group(_app: Application) {
+        let project = project().await;
+        let (head, g1, g2) = (commit('a'), commit('c'), commit('d'));
+        let t1 = DateTime::parse_from_rfc3339("2026-12-31T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-31T18:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Case 1: cycle 0 saw checks_requested(g1); release retires g1 even without destroyed(g1).
+        record_active_group(project, 5, &g1, Some(t1))
             .await
             .unwrap();
-        assert!(read(project, 5).await.unwrap().hold(&next).is_none());
+        record_dequeue(project, 5, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        release_dequeue(project, 5).await.unwrap();
+        record_dequeue(project, 5, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        assert!(
+            !record_group(project, 5, &head, Some(&g1), Some(t1), Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(project, 5).await.unwrap().group_sha, None);
+        assert!(
+            record_group(project, 5, &head, Some(&g2), Some(t2), Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(project, 5).await.unwrap().group_sha.as_deref(),
+            Some(g2.as_str())
+        );
+
+        // Case 2: cycle 0 missed checks_requested(g1), but cycle 1 saw checks_requested(g2) before eviction.
+        record_dequeue(project, 6, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        release_dequeue(project, 6).await.unwrap();
+        record_active_group(project, 6, &g2, None).await.unwrap();
+        record_dequeue(project, 6, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        assert!(
+            !record_group(project, 6, &head, Some(&g1), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(project, 6).await.unwrap().group_sha, None);
+        assert!(
+            record_group(project, 6, &head, Some(&g2), None, Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(project, 6).await.unwrap().group_sha.as_deref(),
+            Some(g2.as_str())
+        );
+
+        // Case 3: both checks_requested missed, delayed g1(t1) arrives before g2(t2).
+        // Newer g2(t2) cleanly supersedes and retires g1(t1), and a replay of g1(t1) is rejected.
+        record_dequeue(project, 7, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        release_dequeue(project, 7).await.unwrap();
+        record_dequeue(project, 7, &head, Some("CI_FAILURE"))
+            .await
+            .unwrap();
+        assert!(
+            record_group(project, 7, &head, Some(&g1), Some(t1), Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(project, 7).await.unwrap().group_sha.as_deref(),
+            Some(g1.as_str())
+        );
+        assert!(
+            record_group(project, 7, &head, Some(&g2), Some(t2), Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(project, 7).await.unwrap().group_sha.as_deref(),
+            Some(g2.as_str())
+        );
+        assert!(
+            !record_group(project, 7, &head, Some(&g1), Some(t1), Some("dequeued"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(project, 7).await.unwrap().group_sha.as_deref(),
+            Some(g2.as_str())
+        );
     }
 }

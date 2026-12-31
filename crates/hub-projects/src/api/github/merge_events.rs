@@ -197,12 +197,21 @@ struct Head {
 }
 
 #[derive(Deserialize)]
+struct MergeGroupCommit {
+    #[serde(default)]
+    timestamp: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
 struct MergeGroup {
     head_ref: String,
     base_ref: String,
     /// The synthetic merge group commit.
     #[serde(default)]
     head_sha: Option<Commit>,
+    /// Metadata of the synthetic merge group commit, carrying GitHub's creation timestamp.
+    #[serde(default)]
+    head_commit: Option<MergeGroupCommit>,
 }
 
 impl MergeGroup {
@@ -396,6 +405,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             Some(MergeEvent::MergeGroupDestroyed {
                 number: group.pull_number()?,
                 group: group.head_sha,
+                group_at: group.head_commit.and_then(|commit| commit.timestamp),
                 reason: delivery.reason,
             })
         }
@@ -408,9 +418,14 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 merge_commit_sha: pull.merge_commit_sha,
             })
         }
-        ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {
-            number: delivery.merge_group?.pull_number()?,
-        }),
+        ("merge_group", Some("checks_requested")) => {
+            let group = delivery.merge_group?;
+            Some(MergeEvent::MergeGroup {
+                number: group.pull_number()?,
+                group: group.head_sha,
+                group_at: group.head_commit.and_then(|commit| commit.timestamp),
+            })
+        }
         ("pull_request_review", Some("submitted")) => {
             let review = delivery.review?;
             let source = FeedbackSource::Review(review.id);
@@ -766,13 +781,25 @@ mod tests {
             "merge_group",
             json!({"action": "destroyed", "reason": "invalidated", "merge_group": {
                 "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0123", "base_ref": "refs/heads/main",
-                "head_sha": SHA
+                "head_sha": SHA, "head_commit": {"timestamp": "2026-12-31T18:00:00Z"}
             }}),
         );
         assert!(
-            matches!(&destroyed, Some(MergeEvent::MergeGroupDestroyed { number: 7, group: Some(group), reason: Some(reason) })
+            matches!(&destroyed, Some(MergeEvent::MergeGroupDestroyed { number: 7, group: Some(group), group_at: Some(_), reason: Some(reason) })
                 if group.as_str() == SHA && reason == "invalidated"),
             "{destroyed:?}"
+        );
+        let requested = parse(
+            "merge_group",
+            json!({"action": "checks_requested", "merge_group": {
+                "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0123", "base_ref": "refs/heads/main",
+                "head_sha": SHA, "head_commit": {"timestamp": "2026-12-31T18:01:00Z"}
+            }}),
+        );
+        assert!(
+            matches!(&requested, Some(MergeEvent::MergeGroup { number: 7, group: Some(group), group_at: Some(_) })
+                if group.as_str() == SHA),
+            "{requested:?}"
         );
 
         let reopened = parse(

@@ -1058,8 +1058,17 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
 
         // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
         // longer applies, so the head waits for this cycle's reason and is never queued in between.
-        github.lock().unwrap().queued.retain(|&pr| pr != 63);
-        deliver_signed(&s, "merge_group", &destroyed(63)).await;
+        let group2 = "9999999999999999999999999999999999999999";
+        {
+            let mut gh = github.lock().unwrap();
+            gh.queued.retain(|&pr| pr != 63);
+            gh.commits.insert(group2, vec![failure("lint")]);
+        }
+        let destroyed_cycle2 = json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
+            "head_ref": "refs/heads/gh-readonly-queue/main/pr-63-0123",
+            "base_ref": "refs/heads/main", "head_sha": group2
+        }});
+        deliver_signed(&s, "merge_group", &destroyed_cycle2).await;
         rounds_settled(&app, &[tasks[2]]).await;
         assert_eq!(enqueues(63), 1);
         assert_eq!(
@@ -1078,7 +1087,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
             work[0]["brief"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("CI failed on merge queue group {GROUP}")),
+                .contains(&format!("CI failed on merge queue group {group2}")),
             "{work:?}"
         );
     })
@@ -4799,15 +4808,19 @@ async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group
     let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
-        let _task = feedback_group(&s, &github).await[0].0;
-        // Cycle 0: evicted (dequeue arrived; GROUP destruction delayed).
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: checks_requested saw GROUP, then dequeue arrived while GROUP destruction was delayed.
+        let requested_g1 = json!({"action":"checks_requested", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &requested_g1).await;
         evict(&s, false).await;
-        // Manual re-entry clears cycle 0 and advances queue_cycle.
+        // Manual re-entry clears cycle 0, retires GROUP, and advances queue_cycle.
         github.lock().unwrap().queued.push(61);
         let enqueued =
             json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
         accepted(&s, "pull_request", &enqueued, "ignored").await;
-        // Cycle 1: evicted again with group2.
+        // Cycle 1: evicted again bare before group2's destruction arrives.
         github.lock().unwrap().queued.clear();
         evict(&s, false).await;
         {
@@ -4817,13 +4830,25 @@ async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group
                 .insert(group2, vec![("lint", "completed", Some("success"))]);
             gh.commits.insert(GROUP, vec![failure("lint")]);
         }
-        let destroyed_g2 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
-            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":group2}});
-        deliver_signed(&s, "merge_group", &destroyed_g2).await;
 
-        // Now delayed cycle-0 destruction for GROUP arrives: must NOT overwrite group2.
+        // Delayed cycle-0 destruction for retired GROUP arrives BEFORE group2:
+        // must be rejected without setting Veto::Now or triggering an immediate bare fix-up round.
         let destroyed_g1 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
-            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":GROUP}});
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "rejected retired group destruction must not trigger an immediate bare eviction round"
+        );
+
+        // Now cycle 1's real group2 destruction arrives and is recorded cleanly.
+        let destroyed_g2 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
+            "head_sha":group2,"head_commit":{"timestamp":"2026-12-31T18:05:00Z"}}});
+        deliver_signed(&s, "merge_group", &destroyed_g2).await;
+        // Another replay of GROUP after group2 still cannot overwrite group2.
         deliver_signed(&s, "merge_group", &destroyed_g1).await;
 
         let stored = db::sql(

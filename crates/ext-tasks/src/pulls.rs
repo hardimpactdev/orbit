@@ -1220,15 +1220,13 @@ async fn direct_merge(
         ));
     }
     auto_merge_enabled(host, repository.project).await?;
-    {
-        let _lock = host
-            .lock(
-                TASKS,
-                &reactive::state_lock(repository.project, pull.number),
-            )
-            .await?;
-        reactive::unheld(repository, pull.number, head).await?;
-    }
+    let _state_lock = host
+        .lock(
+            TASKS,
+            &reactive::state_lock(repository.project, pull.number),
+        )
+        .await?;
+    reactive::unheld(repository, pull.number, head).await?;
     match repository
         .github
         .squash_merge(pull.number, head.as_str())
@@ -1238,12 +1236,6 @@ async fn direct_merge(
         // A 409 means the expected head changed; 408 and 429 (including local rate-limit shedding)
         // are transient and should retry rather than permanently holding the head.
         Err(Error::Http(status)) if is_permanent_direct_merge_status(status) => {
-            let _lock = host
-                .lock(
-                    TASKS,
-                    &reactive::state_lock(repository.project, pull.number),
-                )
-                .await?;
             state::record_dequeue(
                 repository.project,
                 pull.number,
@@ -1426,23 +1418,28 @@ async fn enqueue(
     }
     auto_merge_enabled(host, repository.project).await?;
     let guarded = orbit::protects(host, repository).await?;
-    if guarded {
-        match orbit::confirm(host, repository, pull, &head, gate).await? {
+    let _state_lock = if guarded {
+        let (entry, state_lock) = orbit::confirm(host, repository, pull, &head, gate).await?;
+        match entry {
             eviction::Entry::Queued => return Ok(()),
             eviction::Entry::Open(ticket) => {
                 ticket.claim(repository.project, pull.number, &head).await?;
             }
         }
+        state_lock
     } else {
-        let _lock = host
+        let state_lock = host
             .lock(
                 TASKS,
                 &reactive::state_lock(repository.project, pull.number),
             )
             .await?;
         reactive::unheld(repository, pull.number, &head).await?;
-    }
+        state_lock
+    };
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
+    // `_state_lock` stays held across the mutation and post-mutation state update so a concurrent
+    // dequeue webhook cannot record a hold between the final check and `release_dequeue`.
     match repository
         .github
         .enqueue_detailed(&pull.node_id, head.as_str())
@@ -1450,12 +1447,6 @@ async fn enqueue(
     {
         // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
         Ok(_) => {
-            let _lock = host
-                .lock(
-                    TASKS,
-                    &reactive::state_lock(repository.project, pull.number),
-                )
-                .await?;
             if guarded {
                 eviction::entered(repository.project, pull.number, &head).await?;
             }
@@ -1490,12 +1481,6 @@ async fn enqueue(
                 return Err(merge_queue_unavailable());
             }
             if is_permanent_enqueue_refusal(&failure) {
-                let _lock = host
-                    .lock(
-                        TASKS,
-                        &reactive::state_lock(repository.project, pull.number),
-                    )
-                    .await?;
                 state::record_dequeue(
                     repository.project,
                     pull.number,
