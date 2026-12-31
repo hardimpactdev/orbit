@@ -15,7 +15,7 @@ use super::{Effect, active_run, is_live, is_null, queued_runs_in_delivery_order}
 /// Starts the next queued run when nothing is active (`startNextQueuedRun`). `only` picks one
 /// queued run, as `queued-run.start` does. Returns the effect that starts it.
 /// Whether the next queued run the queue would start runs on the failed run's provider.
-/// Stale pull request wakes at the head of the queue are dropped first, as upstream's
+/// Stale Orbit and pull request wakes at the head of the queue are dropped first, as upstream's
 /// `startNextQueuedRun` drops them before it compares providers.
 pub(crate) fn next_runs_on_failed_provider(
     tx: &mut Tx<'_>,
@@ -35,10 +35,8 @@ pub(crate) fn next_runs_on_failed_provider(
         else {
             return Ok(false);
         };
-        let message = match next["userMessageId"].as_str() {
-            Some(id) => tx.entity(thread_id, "messages", id)?,
-            None => None,
-        };
+        let message_id = next["userMessageId"].as_str().unwrap_or_default();
+        let message = tx.entity(thread_id, "messages", message_id)?;
         // Only a pull request wake needs the thread's history.
         let stale = match message.filter(crate::pull_requests::is_watch_wake) {
             Some(message) => crate::pull_requests::stale_wake(
@@ -48,7 +46,7 @@ pub(crate) fn next_runs_on_failed_provider(
             ),
             None => false,
         };
-        if !stale {
+        if !stale && !crate::orbit_tasks::stale_wake(tx, thread_id, message_id)? {
             break next;
         }
         let id = next["id"].as_str().unwrap_or_default().to_owned();
@@ -290,6 +288,7 @@ pub(super) fn start_next_queued_as(
         // and an annotation run queued before annotations became claims: its saved prompt may
         // name pins that are gone or claimed since.
         let stale = is_legacy_annotation_run(&run)
+            || crate::orbit_tasks::stale_wake(tx, thread_id, message_id)?
             || match &message {
                 Some(message) => crate::families::stale_question_wake(tx, thread_id, message)?,
                 None => false,

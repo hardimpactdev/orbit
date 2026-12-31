@@ -75,8 +75,8 @@ async fn on_thread(engine: &SqliteEngine, kind: &str, id: &str, extra: Value) {
 }
 
 /// The wake of event `key`, as the route sends it.
-fn wake(key: &str) -> conn_contract::Command {
-    let id = orbit_wake_id("t1", 1, key);
+fn wake(task_id: i64, key: &str) -> conn_contract::Command {
+    let id = orbit_wake_id("t1", task_id, key);
     from_json(json!({
         "type": "message.dispatch", "commandId": id, "threadId": "t1", "messageId": id,
         "text": "The chain merged.", "attachments": [], "createdBy": "user",
@@ -91,7 +91,9 @@ async fn post(
     sync: &OrbitTaskSync,
     key: &str,
 ) -> Result<OrbitWakeOutcome, EngineError<conn_contract::DispatchCommandError>> {
-    engine.post_orbit_wake(wake(key), sync, key).await
+    engine
+        .post_orbit_wake(wake(sync.task_id, key), sync, key)
+        .await
 }
 
 async fn target(engine: &SqliteEngine, id: i64, key: &str) -> Option<OrbitSettleTarget> {
@@ -606,6 +608,12 @@ async fn declined_steered_orbit_wake_rebinds_completion_and_blocks_premature_set
         .await
         .unwrap_err();
     assert!(err.contains("still in flight"), "{err}");
+    assert!(
+        !engine
+            .keep_orbit_completion(&done, "run:t1:1")
+            .await
+            .unwrap()
+    );
     assert!(!is_settled(&engine).await);
     assert_eq!(
         target(&engine, 1, "m").await,
@@ -628,6 +636,14 @@ async fn declined_steered_orbit_wake_rebinds_completion_and_blocks_premature_set
         rebound,
         Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
     );
+
+    assert!(
+        !engine
+            .keep_orbit_completion(&done, "run:t1:1")
+            .await
+            .unwrap()
+    );
+    assert_eq!(completion_outcome(&engine, "m").await, "pending");
 
     // 2. Late decline (`steer.declined`): completion rebinds to the queued follow-up run.
     let db = TempDb::new("orbit-steer-late-decline");
@@ -870,7 +886,15 @@ async fn unread_steer_racing_with_late_rejection_delivers_wake_once() {
                 .unwrap(),
             Some(OrbitSettleTarget::AfterRun(expected_follow_up.into()))
         );
-        if !cancel_follow_up {
+        if cancel_follow_up {
+            assert!(
+                engine
+                    .keep_orbit_completion(&completion(1, "m"), expected_follow_up)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(completion_outcome(&engine, "m").await, "kept");
+        } else {
             answer_gate.add_permits(1);
             run_to_end(&engine, "t1", expected_follow_up).await;
         }
@@ -881,5 +905,391 @@ async fn unread_steer_racing_with_late_rejection_delivers_wake_once() {
             expected_runs,
             "late steer rejection must not create a duplicate wake run: {proj}"
         );
+    }
+}
+
+async fn deliver(engine: &SqliteEngine, sync: &OrbitTaskSync, key: &str) {
+    assert!(!apply(engine, sync.clone()).await.superseded);
+    assert_eq!(
+        post(engine, sync, key).await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+}
+
+#[tokio::test]
+async fn queued_burst_keeps_only_the_merge_and_settles_after_it_runs_once() {
+    let db = TempDb::new("orbit-burst");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let stalled = change(1, 1, AT, upsert(1, "turn_stalled"));
+    let published = change(1, 2, AT, upsert(1, "pr_published"));
+    deliver(&engine, &stalled, "a").await;
+    deliver(&engine, &published, "b").await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_of(&p, "run:t1:2")["status"], "cancelled");
+    assert_eq!(run_of(&p, "run:t1:3")["status"], "queued");
+    // Delivery survives both cancellation and command receipt expiry.
+    engine
+        .inner()
+        .write(|tx| {
+            tx.sql()
+                .execute(
+                    "DELETE FROM receipts WHERE command_id = ?1",
+                    [orbit_wake_id("t1", 1, "a")],
+                )
+                .map_err(crate::store::err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        post(&engine, &stalled, "a").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    assert_eq!(
+        post(&engine, &stalled, "late").await.unwrap(),
+        OrbitWakeOutcome::Superseded
+    );
+    deliver(&engine, &change(1, 3, AT, upsert(1, "turn_stalled")), "c").await;
+    let end = merged(1, 4, "d", true);
+    assert!(apply(&engine, end.clone()).await.settles);
+    let p = projection(&engine, "t1").await;
+    for id in ["run:t1:2", "run:t1:3", "run:t1:4"] {
+        assert_eq!(run_of(&p, id)["status"], "cancelled");
+    }
+    deliver(&engine, &end, "d").await;
+    assert_eq!(
+        post(&engine, &end, "d").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    let last = "run:t1:5";
+    assert_eq!(
+        target(&engine, 1, "d").await,
+        Some(OrbitSettleTarget::AfterRun(last.into()))
+    );
+    assert_eq!(
+        run_of(&projection(&engine, "t1").await, last)["status"],
+        "queued"
+    );
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    let p = run_to_end(&engine, "t1", last).await;
+    assert_eq!(run_statuses(&p).len(), 5);
+    assert_eq!(run_of(&p, last)["status"], "completed");
+    engine
+        .settle_orbit_completion(&completion(1, "d"), Some(last))
+        .await
+        .unwrap();
+    assert!(is_settled(&engine).await);
+    assert_eq!(target(&engine, 1, "d").await, None);
+}
+
+#[tokio::test]
+async fn a_new_steer_cancels_the_old_follow_up_and_ended_cancels_its_replacement() {
+    let db = TempDb::new("orbit-declined-replaced");
+    let (engine, _) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .declining_steers_late(),
+    );
+    start_hanging_turn(&engine).await;
+    deliver(&engine, &change(1, 1, AT, upsert(1, "turn_stalled")), "a").await;
+    let p = until_projected(&engine, "t1", |p| p["runs"][1]["status"] == "queued").await;
+    assert_eq!(p["runs"][1]["steerFollowUpOfRunId"], "run:t1:1");
+
+    // Pause the second steer before the provider can decline it. Admission alone must
+    // retire the first follow-up, even though no replacement run exists yet.
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-turn.steer", paused_tx, release_rx));
+    deliver(&engine, &change(1, 2, AT, upsert(1, "pr_published")), "b").await;
+    paused_rx.await.unwrap();
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(p["runs"][0]["status"], "running");
+    assert_eq!(p["runs"][1]["status"], "cancelled");
+    release_tx.send(()).unwrap();
+    let p = until_projected(&engine, "t1", |p| p["runs"][2]["status"] == "queued").await;
+    assert_eq!(p["runs"][2]["steerFollowUpOfRunId"], "run:t1:1");
+    apply(&engine, change(1, 3, AT, OrbitTaskChange::Ended)).await;
+    assert_eq!(
+        projection(&engine, "t1").await["runs"][2]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn a_decline_after_a_newer_steer_never_creates_the_old_follow_up() {
+    let db = TempDb::new("orbit-decline-after-replacement");
+    let (engine, _) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .declining_steers_late(),
+    );
+    start_hanging_turn(&engine).await;
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).run_pause =
+        Some(("provider-turn.steer", paused_tx, release_rx));
+    deliver(&engine, &change(1, 1, AT, upsert(1, "turn_stalled")), "a").await;
+    paused_rx.await.unwrap();
+    deliver(&engine, &change(1, 2, AT, upsert(1, "pr_published")), "b").await;
+    release_tx.send(()).unwrap();
+    let latest = orbit_wake_id("t1", 1, "b");
+    let p = until_projected(&engine, "t1", |p| {
+        p["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["userMessageId"] == latest)
+    })
+    .await;
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(p["runs"][1]["steerFollowUpOfRunId"], "run:t1:1");
+}
+
+#[tokio::test]
+async fn unread_steers_recover_only_the_latest_wake_of_a_still_owned_task() {
+    let db = TempDb::new("orbit-unread-replaced");
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    start_hanging_turn(&engine).await;
+    for (task, sequence, key) in [(1, 1, "a"), (2, 1, "b"), (3, 1, "c"), (1, 2, "d")] {
+        deliver(
+            &engine,
+            &change(task, sequence, AT, upsert(task, "review")),
+            key,
+        )
+        .await;
+        unread_steer(&engine, &provider, &orbit_wake_id("t1", task, key), false).await;
+    }
+    apply(&engine, change(2, 2, AT, OrbitTaskChange::Ended)).await;
+    apply(&engine, change(3, 2, AT, OrbitTaskChange::Unbound)).await;
+    // A new ownership cannot revive the unread steer from the old one.
+    apply(&engine, change(3, 3, AT, upsert(3, "review"))).await;
+    let p = fail_first_provider_turn(&engine, &provider, "provider_error").await;
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(p["runs"][1]["userMessageId"], orbit_wake_id("t1", 1, "d"));
+    assert_eq!(p["runs"][1]["queueHeld"], true);
+    apply(&engine, change(1, 3, AT, OrbitTaskChange::Unbound)).await;
+    assert_eq!(
+        projection(&engine, "t1").await["runs"][1]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn unbinding_one_task_preserves_other_tasks_and_user_messages() {
+    let db = TempDb::new("orbit-unbind-queue");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    for task in [1, 2] {
+        deliver(
+            &engine,
+            &change(task, 2, AT, upsert(task, "review")),
+            &format!("event-{task}"),
+        )
+        .await;
+    }
+    let mut user = message("t1", "later", "hello");
+    user["dispatchMode"] = json!({"type": "queue_after_active"});
+    dispatch(&engine, user).await;
+    apply(&engine, change(1, 1, LATER, OrbitTaskChange::Unbound)).await;
+    assert_eq!(
+        projection(&engine, "t1").await["runs"][1]["status"],
+        "queued"
+    );
+    apply(&engine, change(1, 2, LATER, OrbitTaskChange::Unbound)).await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["runs"][0]["status"], "running");
+    assert_eq!(p["runs"][1]["status"], "cancelled");
+    assert_eq!(p["runs"][2]["status"], "queued");
+    assert_eq!(p["runs"][3]["status"], "queued");
+}
+
+#[tokio::test]
+async fn a_later_end_sync_preserves_a_queued_terminal_wake() {
+    let db = TempDb::new("orbit-end-repeated");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    deliver(&engine, &change(1, 1, AT, upsert(1, "review")), "a").await;
+    deliver(
+        &engine,
+        &change(1, 1, AT, OrbitTaskChange::Ended),
+        "cancelled",
+    )
+    .await;
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Ended)).await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["runs"][1]["status"], "cancelled");
+    assert_eq!(p["runs"][2]["status"], "queued");
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    let p = run_to_end(&engine, "t1", "run:t1:3").await;
+    assert_eq!(p["runs"][2]["status"], "completed");
+}
+
+#[tokio::test]
+async fn queue_drain_and_failed_provider_check_skip_stale_wakes() {
+    for failed in [false, true] {
+        let db = TempDb::new(&format!("orbit-stale-head-{failed}"));
+        let (engine, _) = open(&db);
+        start_hanging_turn(&engine).await;
+        deliver(&engine, &change(1, 1, AT, upsert(1, "review")), "first").await;
+        deliver(&engine, &change(2, 1, AT, upsert(2, "review")), "next").await;
+        // Simulate persisted state that missed eager cancellation. In the failure case
+        // only the stale head uses the failed provider.
+        engine.inner().write(move |tx| {
+            if failed {
+                tx.sql().execute(
+                    "INSERT INTO orbit_task_wake_deliveries
+                     (thread_id, event_key, run_id, wake_id, task_id, sequence, updated_at, is_terminal)
+                     VALUES ('t1', 'newer', 'run:t1:1', 'steered', 1, 2, ?1, 0)", [AT]
+                ).map_err(crate::store::err)?;
+                let mut next = tx.entity("t1", "runs", "run:t1:3")?.unwrap();
+                next["modelSelection"]["instanceId"] = json!("other");
+                tx.append(crate::store::Draft::new("t1", "run.updated", next))?;
+                assert!(!crate::commands::next_runs_on_failed_provider(tx, "t1", "run:t1:1")?);
+                assert_eq!(tx.entity("t1", "runs", "run:t1:2")?.unwrap()["status"], "cancelled");
+            } else {
+                tx.sql().execute(
+                    "UPDATE orbit_tasks SET sequence = 2, removed = 1, task = NULL
+                     WHERE thread_id = 't1' AND task_id = 1", []
+                ).map_err(crate::store::err)?;
+            }
+            Ok(())
+        }).await.unwrap();
+        if !failed {
+            engine
+                .inner()
+                .end_run_for_test("t1", "run:t1:1", "completed")
+                .await;
+            let p = run_to_end(&engine, "t1", "run:t1:3").await;
+            assert_eq!(p["runs"][1]["status"], "cancelled");
+            assert_eq!(p["runs"][2]["status"], "completed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn upgrading_wake_deliveries_preserves_old_receipts_and_versions_new_wakes() {
+    let db = TempDb::new("orbit-upgrade");
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE orbit_task_wake_deliveries (
+           thread_id TEXT NOT NULL, event_key TEXT NOT NULL, run_id TEXT NOT NULL,
+           PRIMARY KEY(thread_id, event_key)
+         ) WITHOUT ROWID;
+         INSERT INTO orbit_task_wake_deliveries VALUES ('t1', 'old', 'origin');",
+    )
+    .unwrap();
+    drop(conn);
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let event = change(1, 1, AT, upsert(1, "review"));
+    assert_eq!(
+        post(&engine, &event, "old").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    assert_eq!(
+        engine
+            .orbit_wake_origin_run(&completion(1, "old"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("origin")
+    );
+    deliver(&engine, &event, "new").await;
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Unbound)).await;
+    assert_eq!(
+        projection(&engine, "t1").await["runs"][1]["status"],
+        "cancelled"
+    );
+}
+
+async fn completion_outcome(engine: &SqliteEngine, event: &'static str) -> String {
+    engine
+        .inner()
+        .write(move |tx| {
+            tx.sql().query_row(
+            "SELECT outcome FROM orbit_task_completions WHERE thread_id = 't1' AND event_key = ?1",
+            [event], |row| row.get(0),
+        ).map_err(crate::store::err)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_merge_is_kept_and_startup_repairs_a_previously_orphaned_target() {
+    let db = TempDb::new("orbit-kept-cancelled");
+    let (engine, _) = open(&db);
+    start_hanging_turn(&engine).await;
+    let end = merged(1, 1, "m", true);
+    deliver(&engine, &end, "m").await;
+    on_thread(
+        &engine,
+        "queued-run.cancel",
+        "cancel",
+        json!({"runId":"run:t1:2"}),
+    )
+    .await;
+    assert_eq!(completion_outcome(&engine, "m").await, "kept");
+    assert_eq!(target(&engine, 1, "m").await, None);
+    assert!(!apply(&engine, end.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &end, "m").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    assert!(!is_settled(&engine).await);
+
+    // Reproduce an older store that lost the watcher before it recorded the refusal.
+    // A second queued wake and a wake still awaiting admission must stay pending.
+    deliver(&engine, &merged(2, 1, "queued", true), "queued").await;
+    apply(&engine, merged(3, 1, "unsent", true)).await;
+    let old = Arc::downgrade(engine.inner());
+    engine.shutdown().await;
+    drop(engine);
+    old_tasks_end(old).await;
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "UPDATE orbit_task_completions SET outcome = 'pending' WHERE event_key = 'm'",
+            [],
+        )
+        .unwrap();
+    let (engine, _) = open(&db);
+    assert_eq!(completion_outcome(&engine, "m").await, "kept");
+    assert_eq!(completion_outcome(&engine, "queued").await, "pending");
+    assert_eq!(completion_outcome(&engine, "unsent").await, "pending");
+    assert!(!is_settled(&engine).await);
+}
+
+#[tokio::test]
+async fn unsuccessful_completion_targets_leave_no_pending_settlement() {
+    for status in ["failed", "interrupted", "cancelled"] {
+        let db = TempDb::new(&format!("orbit-kept-{status}"));
+        let (engine, _) = open(&db);
+        start_hanging_turn(&engine).await;
+        assert!(apply(&engine, merged(1, 1, "end", false)).await.settles);
+        assert_eq!(completion_outcome(&engine, "end").await, "pending");
+        engine
+            .inner()
+            .end_run_for_test("t1", "run:t1:1", status)
+            .await;
+        assert_eq!(completion_outcome(&engine, "end").await, "kept", "{status}");
+        assert_eq!(target(&engine, 1, "end").await, None);
+        assert!(!is_settled(&engine).await);
     }
 }

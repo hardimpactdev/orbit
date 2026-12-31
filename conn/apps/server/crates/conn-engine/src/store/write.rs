@@ -556,6 +556,11 @@ impl Tx<'_> {
                 None => None,
             },
         };
+        self.unsuccessful_run |= event_type == "run.updated"
+            && matches!(
+                payload["status"].as_str(),
+                Some("cancelled" | "failed" | "interrupted")
+            );
         let collection = collection_of(event_type);
         let mut inserted = false;
         let payload_sets_updated_at =
@@ -946,6 +951,9 @@ impl Tx<'_> {
     pub(crate) fn commit(mut self, receipt: Option<&ReceiptKey<'_>>) -> StoreResult<u64> {
         let mut limited_thread_changed = false;
         for (thread_id, seq) in std::mem::take(&mut self.touched) {
+            if self.unsuccessful_run {
+                crate::orbit_tasks::reconcile_failed_targets(&self.tx, Some(&thread_id))?;
+            }
             let previous: Option<(Option<String>, bool)> = self
                 .tx
                 .query_row(

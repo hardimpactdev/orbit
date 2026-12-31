@@ -1084,6 +1084,18 @@ pub trait Engine: Send + Sync {
         )))
     }
 
+    /// Ends a declined settlement without settling. False means the watcher must
+    /// recheck the target because a steer or rebind may have moved the wake.
+    fn keep_orbit_completion(
+        &self,
+        _completion: &OrbitCompletion,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
+    }
+
     /// Settles the thread of a finished task chain, unless it may not settle by itself any more:
     /// the completion then ends without a settle. An error leaves the completion waiting, as when
     /// a run after `latest_run_id` started.

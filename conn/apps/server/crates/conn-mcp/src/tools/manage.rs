@@ -351,33 +351,38 @@ async fn settle_when_run_ends(
                     Ok(Ok(_)) | Err(_) => return Ok(()),
                     Ok(Err(error)) => return Err(error),
                 }
-                if run["status"] != "completed" {
-                    return Ok(());
-                }
                 waiting_for_end = false;
                 // Re-read after waiting on an in-flight steer so any run that arrived meanwhile
-                // is seen before `try_settle` decides.
+                // is seen before deciding whether to settle.
                 continue;
-            }
-            if run["status"] != "completed" {
-                return Ok(());
             }
             waiting_for_end = false;
         }
-        if !waiting_for_end
-            && let Some(done) = try_settle(
-                service,
-                thread_id,
-                run,
-                completion,
-                origin_run_id.as_deref(),
-                &projection,
-                sequence,
-            )
-            .await
-            && done
-        {
-            return Ok(());
+        if !waiting_for_end {
+            let decision = if run["status"] == "completed" {
+                following_work(run, completion, origin_run_id.as_deref(), &projection)
+            } else {
+                Settlement::Keep
+            };
+            match decision {
+                Settlement::Keep => {
+                    if let Some(completion) = completion
+                        && !engine.keep_orbit_completion(completion, &run_id).await?
+                    {
+                        waiting_for_end = true;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Settlement::Ready => {
+                    if try_settle(service, thread_id, run, completion, &projection, sequence)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Settlement::Wait => {}
+            }
         }
         // The next run change, or the end of the wait.
         loop {
@@ -396,17 +401,20 @@ async fn settle_when_run_ends(
     }
 }
 
-/// One `trySettle`: `Some(true)` when done (settled or given up), `Some(false)` to wait for
-/// the next run change.
-async fn try_settle(
-    service: &McpService,
-    thread_id: &str,
+#[derive(Debug, PartialEq, Eq)]
+enum Settlement {
+    Ready,
+    Wait,
+    Keep,
+}
+
+/// Only work that survived the queue can block settlement once cancelled.
+fn following_work(
     run: &Value,
     completion: Option<&OrbitCompletion>,
     origin_run_id: Option<&str>,
     projection: &Value,
-    sequence: u64,
-) -> Option<bool> {
+) -> Settlement {
     let target_ordinal = run["ordinal"].as_u64().unwrap_or(0);
     // When a wake was rebound to a later follow-up or promoted run, runs queued after the
     // wake's original run (e.g. a user follow-up between run 1 and an unread-steer run 3) still
@@ -420,17 +428,18 @@ async fn try_settle(
     };
     let wake_id = completion.map(OrbitCompletion::wake_id);
     let target_id = run["id"].as_str();
-    let runs: Vec<&Value> = projection["runs"].as_array()?.iter().collect();
-    let following: Vec<&Value> = runs
-        .iter()
-        .copied()
+    let following: Vec<&Value> = projection["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|r| {
             r["ordinal"].as_u64().unwrap_or(0) > since_ordinal
                 && r["id"].as_str() != target_id
                 && !(r["status"] == "cancelled"
-                    && wake_id
-                        .as_deref()
-                        .is_some_and(|w| r["userMessageId"].as_str() == Some(w)))
+                    && (r["startedAt"].is_null()
+                        || wake_id
+                            .as_deref()
+                            .is_some_and(|id| r["userMessageId"] == id)))
         })
         .collect();
     if !following.is_empty() {
@@ -447,10 +456,16 @@ async fn try_settle(
                         .is_some_and(|id| following_ids.contains(id))
             })
             .collect();
+        let active_wakes: HashSet<&str> = messages
+            .iter()
+            .filter(|m| m["creationSource"] == "server" && m["activeWake"] == true)
+            .filter_map(|m| m["id"].as_str())
+            .collect();
         let automatic: HashSet<&str> = messages
             .iter()
             .filter(|m| !m["notification"].is_null() || !m["delegatedCompletion"].is_null())
             .filter_map(|m| m["id"].as_str())
+            .chain(active_wakes.iter().copied())
             .collect();
         let by_person = messages
             .iter()
@@ -460,24 +475,39 @@ async fn try_settle(
                     .as_str()
                     .is_some_and(|id| automatic.contains(id))
             });
-        if by_person {
-            return Some(true);
-        }
-        if following
-            .iter()
-            .any(|r| r["status"] != "queued" && !is_terminal(r))
+        if by_person
+            || following
+                .iter()
+                .any(|r| is_terminal(r) && r["status"] != "completed")
         {
-            return Some(false);
+            return Settlement::Keep;
         }
-        if following
-            .iter()
-            .any(|r| r["status"] != "queued" && r["status"] != "completed")
-        {
-            return Some(true);
+        // A server wake can carry the last task result. Let it run before settling.
+        if following.iter().any(|r| {
+            (r["status"] != "queued" && !is_terminal(r))
+                || (r["status"] == "queued"
+                    && r["userMessageId"]
+                        .as_str()
+                        .is_some_and(|id| active_wakes.contains(id)))
+        }) {
+            return Settlement::Wait;
         }
     }
+    Settlement::Ready
+}
+
+/// Guard the write with the highest ordinal, including cancelled queue entries, just
+/// as the engine does. A new run between the read and the write calls for another look.
+async fn try_settle(
+    service: &McpService,
+    thread_id: &str,
+    run: &Value,
+    completion: Option<&OrbitCompletion>,
+    projection: &Value,
+    sequence: u64,
+) -> Result<bool, String> {
     let Some(latest) = view::latest_run(projection) else {
-        return Some(true);
+        return Ok(true);
     };
     if let Some(completion) = completion {
         let latest = latest["id"].as_str();
@@ -485,7 +515,7 @@ async fn try_settle(
             .config
             .engine
             .settle_orbit_completion(completion, latest);
-        return Some(settled.await.is_ok());
+        return Ok(settled.await.is_ok());
     }
     let command = json!({
         "type": "thread.settle",
@@ -493,9 +523,9 @@ async fn try_settle(
         "threadId": thread_id,
         "expectedLatestRunId": latest["id"],
     });
-    let command = from_json(command).ok()?;
+    let command = from_json(command).map_err(|e| e.to_string())?;
     // A notification can start between the read and the guarded dispatch: then wait.
-    Some(service.config.engine.dispatch(command).await.is_ok())
+    Ok(service.config.engine.dispatch(command).await.is_ok())
 }
 
 /// `QUEUE_LIST_TEXT_LIMIT` and the `read` limit, in code points (`Array.from`).
@@ -735,6 +765,35 @@ mod tests {
         filings::fake::FakeFilings,
         tests::{Client, agent_of, client, fixture, launch_as_swamp, thread_field},
     };
+
+    #[test]
+    fn only_a_cancelled_run_that_never_started_is_ignored_and_server_wakes_are_automatic() {
+        use super::{Settlement, following_work};
+        let run = json!({"id":"active","ordinal":6,"status":"completed"});
+        let mut p = json!({
+            "runs":[{"id":"later","ordinal":7,"userMessageId":"m","status":"cancelled","startedAt":null}],
+            "messages":[{"id":"m","runId":"later","role":"user","creationSource":"web"}],
+        });
+        let decide = |p: &Value| following_work(&run, None, None, p);
+        assert_eq!(decide(&p), Settlement::Ready);
+        p["runs"][0]["startedAt"] = json!("2026-01-01T00:00:00Z");
+        assert_eq!(decide(&p), Settlement::Keep);
+        p["messages"][0]["creationSource"] = json!("server");
+        p["messages"][0]["activeWake"] = json!(true);
+        assert_eq!(decide(&p), Settlement::Keep);
+        for (status, decision) in [
+            ("failed", Settlement::Keep),
+            ("interrupted", Settlement::Keep),
+            ("running", Settlement::Wait),
+            ("completed", Settlement::Ready),
+            ("queued", Settlement::Wait),
+        ] {
+            p["runs"][0]["status"] = json!(status);
+            assert_eq!(decide(&p), decision, "{status}");
+        }
+        p["messages"][0]["activeWake"] = json!(false);
+        assert_eq!(decide(&p), Settlement::Keep);
+    }
 
     /// The organize result schema takes a Hub filing (third branch) besides `sequence` and
     /// `settlesWhenTurnEnds`, and refuses a malformed filing.

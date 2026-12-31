@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{
-    CommandError, Outcome, decode, is_live, live_thread, patch_thread, reject, settle,
+    CommandError, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject, settle,
     thread_pull_request_link,
 };
 use crate::store::{StoreResult, Tx, err};
@@ -74,17 +74,26 @@ CREATE TABLE IF NOT EXISTS orbit_task_completions (
   created_ms INTEGER NOT NULL,
   PRIMARY KEY (thread_id, task_id, event_key)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS orbit_pending_targets ON orbit_task_completions(thread_id, run_id)
+WHERE outcome = 'pending' AND idle = 0;
 -- `pr_key`: the canonical `host/repository#number`.
 CREATE TABLE IF NOT EXISTS orbit_task_pr_links (
   thread_id TEXT NOT NULL,
   pr_key    TEXT NOT NULL,
   PRIMARY KEY (thread_id, pr_key)
 ) WITHOUT ROWID;
--- `run_id`: the run the event's wake started.
+-- `run_id` is the original run for settlement. The message id (`wake_id`) stays with
+-- the wake through promotion and steer recovery. Older rows only recorded the origin.
 CREATE TABLE IF NOT EXISTS orbit_task_wake_deliveries (
-  thread_id TEXT NOT NULL,
-  event_key TEXT NOT NULL,
-  run_id    TEXT NOT NULL,
+  thread_id   TEXT NOT NULL,
+  event_key   TEXT NOT NULL,
+  run_id      TEXT NOT NULL,
+  wake_id     TEXT,
+  task_id     INTEGER,
+  sequence    INTEGER,
+  updated_at  TEXT,
+  is_terminal INTEGER,
+  revoked     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (thread_id, event_key)
 ) WITHOUT ROWID;
 ";
@@ -257,9 +266,25 @@ pub(crate) fn mark_wake(command: &mut Value, sync: &OrbitTaskSync, event_key: &s
     command[WAKE_EVENT] = json!(event_key);
 }
 
-/// The event `command` is the wake of. An archived thread takes no wake.
-pub(crate) fn wake_event(command: &Value) -> Option<String> {
-    command[WAKE_EVENT].as_str().map(str::to_owned)
+pub(crate) struct Wake {
+    event_key: String,
+    task_id: i64,
+    version: Version,
+}
+
+pub(crate) fn wake_event(command: &Value) -> Result<Option<Wake>, CommandError> {
+    let Some(event_key) = command[WAKE_EVENT].as_str() else {
+        return Ok(None);
+    };
+    let sync: OrbitTaskSync = decode(command[DELIVERY].clone())?;
+    let Some(version) = sync.version() else {
+        return reject("Invalid Orbit task sequence or updatedAt.");
+    };
+    Ok(Some(Wake {
+        event_key: event_key.to_owned(),
+        task_id: sync.task_id,
+        version,
+    }))
 }
 
 /// Checks a delivery's wake or pull request link in the write that would admit it: a removal
@@ -274,10 +299,16 @@ pub(crate) fn admit(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
     if sync.is_superseded(tx.sql(), thread_id)? {
         return reject(SUPERSEDED);
     }
-    if let Some(event_key) = command[WAKE_EVENT].as_str()
-        && wake_delivered(tx.sql(), thread_id, event_key)?
-    {
-        return reject(DELIVERED);
+    if let Some(event_key) = command[WAKE_EVENT].as_str() {
+        if wake_delivered(tx.sql(), thread_id, event_key)? {
+            return reject(DELIVERED);
+        }
+        // A newer state alone need not wake the owner. Only a newer wake replaces this one.
+        if let Some(version) = sync.version()
+            && newer_wake(tx.sql(), thread_id, sync.task_id, &version)?
+        {
+            return reject(SUPERSEDED);
+        }
     }
     Ok(())
 }
@@ -325,6 +356,26 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
     };
     let thread = live_thread(tx, &thread_id)?;
     write_record(tx.sql(), &thread_id, &sync, &version)?;
+    if sync.is_removal() {
+        // An unread steer can outlive the removal and even a later rebind. Keep the
+        // removal on the delivery when the next upsert replaces the task record.
+        tx.sql()
+            .execute(
+                "UPDATE orbit_task_wake_deliveries SET revoked = 1
+                 WHERE thread_id = ?1 AND task_id = ?2 AND revoked = 0
+                   AND (sequence, updated_at, is_terminal) < (?3, ?4, ?5)
+                   AND NOT (is_terminal AND ?5)",
+                params![
+                    thread_id,
+                    sync.task_id,
+                    version.sequence,
+                    version.updated_at,
+                    version.is_terminal
+                ],
+            )
+            .map_err(err)?;
+        cancel_stale_wakes(tx, &thread_id, sync.task_id)?;
+    }
     let shown = shown(tx.sql(), &thread_id)?;
     if thread[FIELD].as_array().map_or(&[][..], Vec::as_slice) != shown {
         // `updatedAt` stays: a task that moves on is no activity in the thread.
@@ -551,43 +602,138 @@ fn newest<'a>(runs: impl Iterator<Item = &'a Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Records the event's wake and the run it started or steered into, in the write that admits its
-/// message.
-pub(crate) fn bind_wake(
+fn newer_wake(
     conn: &Connection,
     thread_id: &str,
-    event_key: &str,
+    task_id: i64,
+    version: &Version,
+) -> StoreResult<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM orbit_task_wake_deliveries WHERE thread_id = ?1 AND task_id = ?2
+         AND (sequence, updated_at, is_terminal) > (?3, ?4, ?5)",
+    )
+    .and_then(|mut stmt| {
+        stmt.exists(params![
+            thread_id,
+            task_id,
+            version.sequence,
+            version.updated_at,
+            version.is_terminal
+        ])
+    })
+    .map_err(err)
+}
+
+/// A steer keeps its message id through promotion and recovery. The run it joins
+/// may also carry wakes of other tasks, so only check the message being delivered.
+pub(crate) fn stale_wake(tx: &Tx<'_>, thread_id: &str, message_id: &str) -> StoreResult<bool> {
+    let conn = tx.sql();
+    let wake = conn
+        .prepare_cached(
+            "SELECT task_id, sequence, updated_at, is_terminal, revoked
+             FROM orbit_task_wake_deliveries WHERE thread_id = ?1 AND wake_id = ?2",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([thread_id, message_id], |row| {
+                let version = Version {
+                    sequence: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    is_terminal: row.get(3)?,
+                };
+                Ok((row.get(0)?, version, row.get::<_, bool>(4)?))
+            })
+        })
+        .optional()
+        .map_err(err)?;
+    let Some((task_id, version, revoked)) = wake else {
+        return Ok(false);
+    };
+    if revoked || newer_wake(conn, thread_id, task_id, &version)? {
+        return Ok(true);
+    }
+    let Some((stored, true)) = record(conn, thread_id, task_id)? else {
+        return Ok(false);
+    };
+    Ok(version < stored && !(stored.is_terminal && version.is_terminal))
+}
+
+fn cancel_stale_wakes(tx: &mut Tx<'_>, thread_id: &str, task_id: i64) -> StoreResult<()> {
+    let mut stmt = tx
+        .sql()
+        .prepare_cached(
+            "SELECT r.id, w.wake_id FROM entities r JOIN orbit_task_wake_deliveries w
+               ON w.thread_id = r.thread_id AND w.wake_id = r.body ->> '$.userMessageId'
+             WHERE r.thread_id = ?1 AND r.kind = 'runs' AND r.body ->> '$.status' = 'queued'
+               AND w.task_id = ?2",
+        )
+        .map_err(err)?;
+    let runs = stmt
+        .query_map(params![thread_id, task_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    drop(stmt);
+    for (id, message_id) in runs {
+        if stale_wake(tx, thread_id, &message_id)? {
+            finish_run(tx, thread_id, &id, "cancelled", None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Record delivery once, including for a steer. Reusing the message on another run
+/// only moves its pending completion. The delivery keeps its original run for settlement.
+pub(crate) fn bind_wake(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    wake: Option<&Wake>,
     wake_id: &str,
     run_id: &str,
 ) -> StoreResult<()> {
-    conn.execute(
-        "INSERT INTO orbit_task_wake_deliveries (thread_id, event_key, run_id)
-         VALUES (?1, ?2, ?3)",
-        params![thread_id, event_key, run_id],
-    )
-    .map_err(err)?;
-    conn.execute(
-        "UPDATE orbit_task_completions SET run_id = ?3 WHERE thread_id = ?1 AND wake_id = ?2",
-        params![thread_id, wake_id, run_id],
-    )
-    .map(drop)
-    .map_err(err)
+    let Some(wake) = wake else {
+        return rebind_wake_run(tx.sql(), thread_id, wake_id, run_id);
+    };
+    let version = &wake.version;
+    tx.sql()
+        .execute(
+            "INSERT INTO orbit_task_wake_deliveries
+               (thread_id, event_key, run_id, wake_id, task_id, sequence, updated_at, is_terminal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                thread_id,
+                wake.event_key,
+                run_id,
+                wake_id,
+                wake.task_id,
+                version.sequence,
+                version.updated_at,
+                version.is_terminal
+            ],
+        )
+        .map_err(err)?;
+    cancel_stale_wakes(tx, thread_id, wake.task_id)?;
+    // The command and message ids can differ. Bind by the event on first delivery,
+    // then follow the actual message id through the steer outbox and any rebind.
+    tx.sql()
+        .execute(
+            "UPDATE orbit_task_completions SET wake_id = ?4, run_id = ?5
+             WHERE thread_id = ?1 AND task_id = ?2 AND event_key = ?3 AND wake_id IS NOT NULL",
+            params![thread_id, wake.task_id, wake.event_key, wake_id, run_id],
+        )
+        .map(drop)
+        .map_err(err)
 }
 
 /// Moves a pending completion bound to `wake_id` onto the run that now carries its wake
 /// (a declined steer's follow-up run, or the active run a queued wake was promoted into).
-pub(crate) fn rebind_wake_run(
+fn rebind_wake_run(
     conn: &Connection,
     thread_id: &str,
     wake_id: &str,
     run_id: &str,
 ) -> StoreResult<()> {
-    if !wake_id
-        .strip_prefix(WAKE)
-        .is_some_and(|rest| rest.starts_with(':'))
-    {
-        return Ok(());
-    }
     conn.execute(
         "UPDATE orbit_task_completions SET run_id = ?3
          WHERE thread_id = ?1 AND wake_id = ?2 AND outcome = ?4",
@@ -610,6 +756,55 @@ fn has_unsettled_steer(conn: &Connection, thread_id: &str, wake_id: &str) -> Sto
     .map_err(err)
 }
 
+/// A promotion cancels a queued run and moves its wake in the same write. Check the
+/// final binding after all appends and steer effects, including during startup recovery.
+pub(crate) fn reconcile_failed_targets(
+    conn: &Connection,
+    thread_id: Option<&str>,
+) -> StoreResult<()> {
+    conn.prepare_cached(
+        "UPDATE orbit_task_completions AS c SET outcome = 'kept'
+         WHERE c.outcome = 'pending' AND c.idle = 0 AND (?1 IS NULL OR c.thread_id = ?1)
+           AND EXISTS (
+             SELECT 1 FROM entities r WHERE r.thread_id = c.thread_id AND r.kind = 'runs'
+               AND r.id = c.run_id AND r.body ->> '$.status' IN ('cancelled', 'failed', 'interrupted'))
+           AND NOT EXISTS (
+             SELECT 1 FROM effect_outbox e WHERE e.thread_id = c.thread_id
+               AND e.effect_type = 'provider-turn.steer' AND e.status IN ('pending', 'running')
+               AND e.payload ->> '$.messageId' = c.wake_id)",
+    )
+    .and_then(|mut stmt| stmt.execute([thread_id]))
+    .map(drop)
+    .map_err(err)
+}
+
+/// A watcher saw a permanent refusal. A new target or a steer still in flight
+/// needs another look before the watcher can give up.
+pub(crate) fn keep_completion(
+    tx: &Tx<'_>,
+    completion: &OrbitCompletion,
+    run_id: &str,
+) -> StoreResult<bool> {
+    let (target, steering) = settle_state(tx.sql(), completion)?;
+    let Some(OrbitSettleTarget::AfterRun(target)) = target else {
+        return Ok(true);
+    };
+    if steering || target != run_id {
+        return Ok(false);
+    }
+    let run = tx.entity(&completion.thread_id, "runs", run_id)?;
+    if !run.is_some_and(|run| {
+        matches!(
+            run["status"].as_str(),
+            Some("completed" | "cancelled" | "failed" | "interrupted")
+        )
+    }) {
+        return Ok(false);
+    }
+    end_completion(tx.sql(), completion, KEPT)?;
+    Ok(true)
+}
+
 /// `thread.auto-settle` for a finished task chain ([`COMPLETION`]). It settles at most once, and
 /// only while the thread may still settle by itself and the user did not take it up again.
 pub(crate) fn settle_completion(tx: &mut Tx<'_>, command: Value) -> Outcome {
@@ -626,6 +821,14 @@ pub(crate) fn settle_completion(tx: &mut Tx<'_>, command: Value) -> Outcome {
     else {
         return Ok(vec![]);
     };
+    if let Some(wake_id) = row.wake_id.as_deref()
+        && has_unsettled_steer(tx.sql(), &completion.thread_id, wake_id)?
+    {
+        return reject(format!(
+            "Orbit wake steer for thread {} is still in flight.",
+            completion.thread_id
+        ));
+    }
     let thread = live_thread(tx, &completion.thread_id)?;
     let taken_up = thread["unsettledAt"]
         .as_str()
@@ -640,14 +843,6 @@ pub(crate) fn settle_completion(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if row.idle && crate::is_settled(&thread) {
         end_completion(tx.sql(), &completion, IDLE_SETTLED)?;
         return Ok(vec![]);
-    }
-    if let Some(wake_id) = row.wake_id.as_deref()
-        && has_unsettled_steer(tx.sql(), &completion.thread_id, wake_id)?
-    {
-        return reject(format!(
-            "Orbit wake steer for thread {} is still in flight.",
-            completion.thread_id
-        ));
     }
     let effects = settle(tx, command)?;
     let outcome = if row.idle { IDLE_SETTLED } else { SETTLED };
