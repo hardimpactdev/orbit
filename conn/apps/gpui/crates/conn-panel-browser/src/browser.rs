@@ -1617,9 +1617,11 @@ impl BrowserPanel {
         url: String,
         allow_unlock: bool,
     ) -> tokio::task::JoinHandle<VaultLoginsResponse> {
-        conn_ui::RT.spawn(async move {
+        let hangs = inline::stub_hangs(&url);
+        let task = conn_ui::RT.spawn(async move {
             inline::bounded_lookup(allow_unlock, inline::stub_lookup(url, allow_unlock)).await
-        })
+        });
+        if hangs { task } else { inline::answered(task) }
     }
 
     /// Reads one field of a Vault login off the UI thread.
@@ -1645,7 +1647,7 @@ impl BrowserPanel {
         item_id: String,
         _field: VaultLoginField,
     ) -> tokio::task::JoinHandle<VaultLoginFillLookup> {
-        conn_ui::RT.spawn(async move { inline::stub_fill(&item_id) })
+        inline::answered(conn_ui::RT.spawn(async move { inline::stub_fill(&item_id) }))
     }
 
     /// A lookup that could not run reads as a Vault error.
