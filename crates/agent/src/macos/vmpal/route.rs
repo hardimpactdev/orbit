@@ -1749,10 +1749,10 @@ pub(crate) mod fake {
         released(|| claim(at)).unwrap_or_else(|e| panic!("{at} is not released: {e}"))
     }
 
-    /// The [`owned`] endpoints a route has bound.
+    /// The [`owned`] endpoints a route has bound, or a test's holder that then let go.
     static BOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
 
-    /// Records that a route bound `at`.
+    /// Records that a route bound `at`, or that a test closed its holder there: the closed socket may linger in a child.
     pub(super) fn bound(at: SocketAddrV4) {
         if owned(at.port()) {
             BOUND
@@ -1762,9 +1762,10 @@ pub(crate) mod fake {
         }
     }
 
-    /// Whether a route had the [`owned`] endpoint `at` before. Its next bind there waits for a concurrent `fork()` child to
-    /// let go of the socket that route closed. It waits on `AddrInUse` alone and for [`SOCKET_RELEASE_WAIT`] at most:
-    /// every other refusal, and the first bind of an endpoint, fails as it would in the agent.
+    /// Whether this process had a socket on the [`owned`] endpoint `at` before ([`bound`]). The route's next bind there waits
+    /// for a concurrent `fork()` child to let go of the closed one. It waits on `AddrInUse` alone and for
+    /// [`SOCKET_RELEASE_WAIT`] at most: every other refusal, and the first bind of an endpoint, fails as it would in the
+    /// agent.
     pub(super) fn rebound(at: SocketAddrV4) -> bool {
         BOUND
             .lock()
@@ -3409,29 +3410,29 @@ mod tests {
             let Some((_, listen)) = stand_in() else {
                 return Ok(());
             };
-            let endpoint = || {
-                let guest = FakeGuest::start("env-7", &[TOKEN]);
-                let at = on_host(SocketAddrV4::new(listen, guest.forward.port()));
-                assert_eq!(placed(at), at);
-                (guest, at)
-            };
-            let taken = |at| StdListener::bind(at).unwrap_err().kind();
+            let guest = FakeGuest::start("env-7", &[TOKEN]);
+            let at = on_host(SocketAddrV4::new(listen, guest.forward.port()));
+            assert_eq!(placed(at), at);
+            let taken = || StdListener::bind(at).unwrap_err().kind();
             let routes = routes_for(listen);
 
-            let (_guest, held) = endpoint();
-            let _holder = StdListener::bind(held)?;
-            let error = routes.open(7, held).unwrap_err();
+            let holder = StdListener::bind(at)?;
+            let error = routes.open(7, at).unwrap_err();
             assert!(
                 error.starts_with("conn.listen_conflict: cannot listen on "),
                 "{error}"
             );
             assert_eq!(routes.at(7), None);
-            assert_eq!(taken(held), std::io::ErrorKind::AddrInUse, "it stays");
+            assert!(routes.instances().is_empty());
+            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the holder stays");
 
-            let (guest, at) = endpoint();
+            // The holder lets go: the very endpoint that was refused opens. Only from here on may a child have a copy.
+            drop(holder);
+            bound(at);
             routes.open(7, at).unwrap();
+            assert_eq!(routes.at(7), Some(at));
             assert!(routes.active(7));
-            assert_eq!(taken(at), std::io::ErrorKind::AddrInUse, "the route's");
+            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the route has it");
             assert_eq!(environment(guest.forward).unwrap().id, "env-7");
             routes.close(7);
             bind_released(at).map(drop)
