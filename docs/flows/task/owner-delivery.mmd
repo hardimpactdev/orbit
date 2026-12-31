@@ -34,7 +34,7 @@ sequenceDiagram
     %%> What it does:
     %%> - nothing is recorded for the task afterwards
     %%> - `chainComplete` says that every task connected through `blocked_by` and owned by the same thread has ended. Otherwise `nextTaskKey` names the next open one
-  else an agent turn still runs after more than 15 minutes
+  else an agent turn makes no observable progress for more than 15 minutes
     G->>D: turn_stalled<br/>once per accepted run
     %%> What it does:
     %%> - the run is kept for the task, so an owner bound during the same turn is not told again. A run that ended and only waits for its thread to settle tells nothing

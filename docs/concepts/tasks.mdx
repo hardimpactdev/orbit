@@ -390,6 +390,8 @@ A Project's `task_mode` ([`project:update`](/api/project/update)) is the mode of
 | `review_finished` | The independent reviewer approved the commit or requested changes. | `implement`, and `publish` while the check covers the objectives. |
 | `post_publish_attention` | Red CI, a merge conflict or requested changes reached the published pull request. The task instance is woken first. | `implement`. |
 
+Every new candidate commit needs an independent review before `publish`, including a commit that fixes earlier findings. At `implement_finished`, the check must pass before you can choose `review`. Only at `review_finished` can the owner use `override_reason` to publish over the reviewer's verdict on that commit.
+
 Use [`task:update`](/api/task/update) to edit a manual task's brief before the first turn, during implementation, retries or checks, while waiting for `task:finish` or at a gate. A queued implementer prompt picks up the new brief. A running turn keeps its original prompt. Review and publication lock the brief.
 
 Omit `objectives` unless the workflow is idle with no pending retry. At a gate you can change both fields. A changed objective command needs a new commit that passes it before a review or publication, whatever the reviewer or an override said. Any other change of the objectives after the review needs a new commit and review before a publication. `interventions` on [`task:show`](/api/task/show) records each time a caller steered, overrode or edited the task, and [task insights](/api/task/task-insights) counts them per Project. A Project whose manual tasks are mostly untouched is ready for `autopilot`.
@@ -404,7 +406,7 @@ Orbit sends the thread each event of the task. The thread shows the task's curre
 
 - `implement_finished`, `review_finished` and `post_publish_attention`: the task waits at a gate.
 - `instance_ready`: the task instance is ready to look at.
-- `turn_stalled`: an agent turn has run for more than 15 minutes. The thread hears of it once per turn.
+- `turn_stalled`: an agent turn has made no observable progress for more than 15 minutes. The Hub measures from the last progress, or from acceptance until it sees progress. The thread hears of it once per run.
 - `pr_published`: a commit reached the pull request.
 - `start_failed`, `check_failed` and `publish_failed`: the task needs attention for that reason.
 - `merged` and `cancelled`: the task ended. The thread hears nothing more about it.

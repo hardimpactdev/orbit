@@ -5,7 +5,7 @@
 //! Two independent facts must both hold:
 //!
 //! - **The patch is the same.** Each side's patch against its own merge base with the target is compared byte for byte.
-//!   Only what a moved base alone changes is left out: line positions, section headings and blob names. A rebase also
+//!   We omit unchanged context, line positions, section headings and blob names since the base can change them. A rebase also
 //!   compares every commit's own patch, author and message, in order.
 //! - **The integration is the clean one.** Every added merge, and every rebased commit, is replayed here without a
 //!   conflict and must give exactly the tree the candidate has. This also catches what a patch text cannot show.
@@ -216,7 +216,7 @@ impl Repo<'_> {
                 "--patch",
                 "--binary",
                 "--full-index",
-                "--unified=3",
+                "--unified=0",
                 "--diff-algorithm=myers",
                 "--no-renames",
                 "--no-color",
@@ -370,7 +370,7 @@ fn normalized(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     for line in raw.split_inclusive(|byte| *byte == b'\n') {
         if line.starts_with(b"@@ -") {
-            // `@@ -12,7 +14,8 @@ heading`: how many lines each side has stays.
+            // Keep both counts, including zero. A range without a comma spans one line.
             let ranges = line.split(|byte| *byte == b' ').skip(1).take(2);
             out.extend_from_slice(b"@@");
             for range in ranges {
@@ -533,6 +533,76 @@ mod tests {
                     assert!(reason.contains(expected), "{case}: {reason}");
                 }
                 proven => panic!("{case}: {proven:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn zero_context_keeps_counts_modes_and_patch_bytes() {
+        let patch = b"diff --git a/x b/x\nindex abc..def 100755\n--- a/x\n+++ b/x\n@@ -3,0 +4 @@ heading\n+index x\n@@ -9 +9,0 @@\n-@@ -x\nGIT binary patch\nliteral 1\nKcmZQz\n";
+        assert_eq!(
+            normalized(patch),
+            b"diff --git a/x b/x\nindex 100755\n--- a/x\n+++ b/x\n@@ 0 1\n+index x\n@@ 1 0\n-@@ -x\nGIT binary patch\nliteral 1\nKcmZQz\n"
+        );
+    }
+
+    async fn prove_nearby_update(base: &str, approved: &str, main: &str) {
+        let mut f = Fixture::new();
+        f.git(&["checkout", "-q", "main"]);
+        f.write("code", base);
+        f.base = f.commit("shared code");
+        f.git(&["checkout", "-qB", "task"]);
+        f.write("code", approved);
+        f.approved = f.commit("approved edits");
+        f.git(&["checkout", "-q", "main"]);
+        f.write("code", main);
+        f.commit("nearby edit");
+        f.reset();
+        f.proven(&f.merge(), BaseUpdateKind::Merge).await;
+        f.reset();
+        f.proven(&f.rebase(), BaseUpdateKind::Rebase).await;
+    }
+
+    #[tokio::test]
+    async fn clean_base_update_edits_the_previous_test() {
+        let base = "#[test]\nfn previous() {\n    check();\n}\n";
+        prove_nearby_update(
+            base,
+            &format!("{base}\n#[test]\nfn added() {{ verify(); }}\n"),
+            &base.replace("check()", "check_more()"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn clean_base_update_inserts_between_approved_hunks() {
+        prove_nearby_update(
+            "old\na\nb\nc\nd\nend\n",
+            "new\na\nb\nc\nd\nfinish\n",
+            "old\na\nb\nx\ny\nz\nc\nd\nend\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn clean_base_update_rejects_convergent_and_adjacent_edits() {
+        for (line, replacement) in [(30, "thirty"), (29, "adjacent")] {
+            let f = Fixture::new();
+            f.git(&["checkout", "-q", "main"]);
+            let code = std::fs::read_to_string(f.at.join("code")).unwrap();
+            f.write(
+                "code",
+                code.replace(&format!("line {line}\n"), &format!("{replacement}\n")),
+            );
+            f.commit("target edit");
+            for rebase in [false, true] {
+                f.reset();
+                if rebase {
+                    f.git(&["rebase", "-q", "-Xtheirs", "main"]);
+                } else {
+                    f.git(&["merge", "-q", "--no-edit", "-Xours", "main"]);
+                }
+                f.unproven(replacement, &f.head(), "patch changed").await;
             }
         }
     }

@@ -1449,6 +1449,69 @@ pub async fn awake_linux_task_slots_by_node() -> Result<std::collections::HashMa
     Ok(by_node)
 }
 
+/// Node views report awake usage only. Linux task instances take their Project's weight.
+/// A macOS task instance occupies one VM regardless of the Project's Linux configuration.
+macro_rules! awake_task_usage {
+    () => {
+        concat!(
+            "SELECT i.node, ",
+            task_slot_weight!(),
+            " AS slots FROM instances AS i WHERE ",
+            counted_linux_task_copy!(),
+            " UNION ALL
+             SELECT i.node, 1 FROM instances AS i
+             WHERE i.kind != ?2 AND i.name != ?3 AND i.status IN (?4, ?5, ?6) AND i.power = ?7
+             AND EXISTS (SELECT 1 FROM instance_vm_templates AS v WHERE v.instance_id = i.id)
+             AND ",
+            task_guest!("i.id")
+        )
+    };
+}
+
+/// Slots used by awake task instances on one node, excluding reservations.
+pub async fn awake_task_slots(node: &str) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(slots), 0) FROM (",
+        awake_task_usage!(),
+        ") WHERE node = (SELECT id FROM nodes WHERE name = ?1)"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
+}
+
+/// [`awake_task_slots`] for all nodes with at least one awake task instance.
+pub async fn awake_task_slots_by_node() -> Result<HashMap<String, usize>> {
+    sql(concat!(
+        "SELECT n.name, SUM(u.slots) FROM (",
+        awake_task_usage!(),
+        ") AS u JOIN nodes AS n ON n.id = u.node WHERE ?1 = 1 GROUP BY u.node"
+    ))?
+    .bind(1_i64)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        let slots: i64 = row.try_get(1)?;
+        Ok((row.try_get(0)?, usize::try_from(slots).unwrap_or(0)))
+    })
+    .collect()
+}
+
 /// The `task_slots` on `node` that running `instance.transfer` Operations hold for the restricted Linux task Instances
 /// they move there, until their records cut over to `node`, so concurrent transfers or creates into the same
 /// destination cannot race past `task_slots`.
@@ -2075,7 +2138,54 @@ mod unit_tests {
         assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 1);
     }
 
-    /// Every count weighs a task Instance by its Project: two slots with a `nested_fleet`, one without. A wake counts
+    #[laravel::test(app = crate::testing::testing)]
+    async fn awake_task_slots_count_each_mac_task_vm_once() {
+        let now = Utc::now();
+        db::access::insert_operator_node("n1", "10.44.0.5", "macos", now)
+            .await
+            .unwrap();
+        let project = project("fleet").await;
+        let fleet = serde_json::from_value(
+            serde_json::json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]}),
+        )
+        .unwrap();
+        db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+        let ids = restricted_copies(project, now).await;
+        for &id in &ids {
+            set_vm_template(id, "template").await.unwrap();
+        }
+        let feature = insert(&new(project, "feature", None), now).await.unwrap();
+        set_vm_template(feature.id, "template").await.unwrap();
+        for name in [DEFAULT, "production"] {
+            let vm = insert(&new(project, name, None), now).await.unwrap();
+            if name == "production" {
+                set_production(vm.id, feature.id, "main", &"a".repeat(40), now)
+                    .await
+                    .unwrap();
+            }
+            restrict_guest(vm.id, RestrictedGuestOwner::Task)
+                .await
+                .unwrap();
+            set_vm_template(vm.id, "template").await.unwrap();
+        }
+        let used = async |expected: usize| {
+            assert_eq!(awake_task_slots("n1").await.unwrap(), expected);
+            let all = awake_task_slots_by_node().await.unwrap();
+            assert_eq!(all.get("n1").copied(), (expected > 0).then_some(expected));
+            assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 0);
+            assert!(awake_linux_task_slots_by_node().await.unwrap().is_empty());
+        };
+        for status in [status::CREATING, status::ACTIVE, status::DESTROYING] {
+            set_status(ids[0], status, now).await.unwrap();
+            used(2).await;
+        }
+        set_power(ids[1], power::ASLEEP, now).await.unwrap();
+        used(1).await;
+        set_status(ids[0], status::FAILED, now).await.unwrap();
+        used(0).await;
+    }
+
+    /// Every Linux count weighs a task instance by its Project: two slots with a `nested_fleet`, one without. A wake counts
     /// once, claimed, recorded or both, and stops counting as a wake once its Instance is awake.
     #[laravel::test(app = crate::testing::testing)]
     async fn every_slot_count_weighs_a_nested_fleet_project_twice() {
@@ -2102,6 +2212,11 @@ mod unit_tests {
             ids.push(copy.id);
         }
         let nested = ids[1];
+        assert_eq!(awake_task_slots("n1").await.unwrap(), 3);
+        assert_eq!(
+            awake_task_slots_by_node().await.unwrap(),
+            HashMap::from([("n1".to_owned(), 3)])
+        );
         assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
         assert_eq!(
             awake_linux_task_slots_by_node().await.unwrap(),

@@ -27,7 +27,7 @@ use crate::{
     tasks, workflow,
 };
 
-/// How long one agent turn runs before its owner is told once.
+/// How long a turn can go without observable progress before its owner is told.
 pub(crate) const LONG_TURN: Duration = Duration::from_mins(15);
 
 /// Whom a task last told what.
@@ -227,8 +227,8 @@ pub(crate) async fn deleted(task: &Row) -> HostResult<()> {
     }
 }
 
-/// Tells the owner of each task once about an agent turn that has run for more than `limit` at `now`. A turn is one
-/// accepted run: the next one counts from its own start, and an owner bound during the same one is not told again.
+/// Tell the owner once per accepted run after more than `limit` without progress.
+/// A change of owner during the same run does not repeat the wake.
 pub(crate) async fn long_turns(now: DateTime<Utc>, limit: Duration) -> HostResult<()> {
     let owned: Vec<i64> = sql("SELECT id FROM tasks
          WHERE owner_thread_id IS NOT NULL AND parent_id IS NULL AND status IN ('running', 'reviewing', 'waiting_for_review')
@@ -252,7 +252,7 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
     let Some(turn) = workflow::gate::standing(task).await?.turn else {
         return Ok(());
     };
-    let Some(elapsed) = (now - turn.accepted_at)
+    let Some(elapsed) = (now - turn.last_progress_at)
         .to_std()
         .ok()
         .filter(|elapsed| *elapsed > limit)
@@ -281,7 +281,7 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
     }
     let mut event = Facts::read(&row).await?.told(TaskEventKind::TurnStalled);
     event.summary = Some(format!(
-        "{}: the {} turn has run for {} minutes (stage {}).",
+        "{}: the {} turn has made no progress for {} minutes (stage {}).",
         event.task_key,
         turn.role.as_str(),
         elapsed.as_secs() / 60,

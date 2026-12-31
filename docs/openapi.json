@@ -34740,7 +34740,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux copies of tasks and schedule runs count; defaults, feature Instances (also the restricted ones that a caller created), sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
+            "description": "Slots used by awake task instances and schedule runs in creating, active or destroying status. Linux counts 2 for a Project with a `nested_fleet` and 1 otherwise. Each macOS task VM counts as 1 against `max_concurrent_vms` regardless of the Project. Excludes feature instances (including caller-restricted VMs), default instances, production instances, pending wakes and incoming transfers."
           },
           "conn": {
             "oneOf": [

@@ -184,7 +184,7 @@ impl Facts {
                 "has red CI, a merge conflict or requested changes on its pull request".into()
             }
             // The watchdog writes this one: only it knows the turn.
-            TaskEventKind::TurnStalled => "has a long-running agent turn".into(),
+            TaskEventKind::TurnStalled => "has an inactive agent turn".into(),
             TaskEventKind::PrPublished => "published its pull request".into(),
             TaskEventKind::TurnFailed => "needs attention after an agent turn failed".into(),
             TaskEventKind::StartFailed => "could not start".into(),
