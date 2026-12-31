@@ -28543,7 +28543,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Takes one step of a manual task from the gate it is paused at (`manual_gate`). `implement` sends the implementer the turn the gate holds, or a new one in place of a review or publication, with the optional `guidance`; every gate takes it. `review` starts Orbit's own independent reviewer on the checked commit; only `implement_finished` takes it, once the check passed. `publish` publishes the commit; only `review_finished` takes it, once the check passed and both the check and the review still cover the objectives, and a commit the reviewer did not approve needs an `override_reason`. The reason is recorded with the task and never put in the public pull request. A sleeping task instance is woken first and the step goes out when it is awake. After a publication the task instance parks. Guidance, reasons, overrides and extra turns are recorded in `interventions`.",
+        "description": "Takes one step of a manual task from the gate it is paused at (`manual_gate`). `implement` sends the implementer the turn the gate holds, or a new one in place of a review or publication, with the optional `guidance`; every gate takes it. `review` starts Orbit's own independent reviewer on the checked commit; only `implement_finished` takes it, once the check passed or is `unconfigured`. `publish` publishes the commit; only `review_finished` takes it, once the check passed or is `unconfigured` and both the check and the review still cover the objectives, and a commit the reviewer did not approve needs an `override_reason`. The reason is recorded with the task and never put in the public pull request. A sleeping task instance is woken first and the step goes out when it is awake. After a publication the task instance parks. Guidance, reasons, overrides and extra turns are recorded in `interventions`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -43723,7 +43723,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`, and `passed` once a rerun turned every selected check of that head green, unless GitHub evicted the head from the merge queue for red CI; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`, and `passed` once a rerun turned every selected check of that head green, unless GitHub evicted the head from the merge queue for red CI; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, `pending` while unverified, or `not_applicable` with the warning in `detail` when no Project check was configured). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
                     },
                     "preview": {
                       "type": "object",
@@ -44925,7 +44925,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows."
+            "description": "Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows."
           },
           "stuck_prs": {
             "type": [
@@ -46152,23 +46152,24 @@
             "type": "string",
             "enum": [
               "passed",
+              "unconfigured",
               "failed",
               "refused",
               "unverified",
               "error"
             ],
-            "description": "`passed` and `failed`: the check ran. `refused`: the delivery named a commit that cannot have changed, so nothing ran. `unverified`: the node found no clean checkout at the candidate commit. `error`: the check could not run."
+            "description": "`passed` and `failed`: the check ran. `unconfigured`: no Project check was configured when this check was ordered; the clean checkout and every objective command verified, which is a warning and no pass. `refused`: the delivery named a commit that cannot have changed, so nothing ran. `unverified`: the node found no clean checkout at the candidate commit. `error`: the check could not run."
           },
           "exit_code": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Overall exit code, or null if nothing ran. Any failed objective fails the check."
+            "description": "Overall exit code, or null if nothing ran or the check is `unconfigured`. Any failed objective fails the check."
           },
           "summary": {
             "type": "string",
-            "description": "One bounded line: the outcome, the refusal or the error."
+            "description": "One bounded line: the outcome, the refusal or the error. For `unconfigured` it starts with \"Warning \u2014 No Project check configured\" and says what was verified."
           },
           "created_at": {
             "type": "string"
@@ -49212,7 +49213,7 @@
               "object",
               "null"
             ],
-            "description": "How the Project check of the commit settled.",
+            "description": "How the check of the commit settled, as in `evidence.checks`. `unconfigured` lets the commit go on like `passed`.",
             "required": [
               "status",
               "exit_code",

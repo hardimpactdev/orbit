@@ -4485,7 +4485,7 @@ fn assumptions_text(lines: &[String]) -> String {
     text
 }
 
-/// Only a passing check of the pending delivery may open an autopilot draft.
+/// Only a check of the pending delivery that [admits](task_checks::Observation::admits) it may open an autopilot draft.
 pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
@@ -4495,6 +4495,10 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
             return Ok(None);
         };
         if let Some(check) = task_checks::observation(task, task, &review.commit).await? {
+            // The text of a commit published over its review states the check already.
+            if let Some(warning) = check.warning().filter(|text| !review.body.contains(text)) {
+                let _ = write!(review.body, "\n\n{warning}");
+            }
             let lines = store::assumptions(task, check.handoff, &check.commit).await?;
             review.body.push_str(&assumptions_text(&lines));
         }
@@ -4507,21 +4511,20 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
         || group
             .hold()
             .is_some_and(|a| a.reason != AttentionReason::PublishFailed)
-        || !task_checks::observation(task, task, commit)
-            .await?
-            .is_some_and(|check| {
-                check.handoff == delivery && check.status == "passed" && check.exit_code == Some(0)
-            })
     {
         return Err(stale_check());
     }
+    let check = task_checks::observation(task, task, commit)
+        .await?
+        .filter(|check| check.handoff == delivery && check.admits(group.objectives.as_deref()))
+        .ok_or_else(stale_check)?;
     Ok(Some(ReviewedPullRequest {
         commit: commit.clone(),
         draft: true,
         title: group.title,
         body: format!(
-            "Orbit task #{task}. Local checks passed on {}. Hosted checks and independent review are pending.{}",
-            commit.as_str(),
+            "Orbit task #{task}. {} Hosted checks and independent review are pending.{}",
+            check.statement(),
             assumptions_text(&store::assumptions(task, delivery, commit).await?)
         ),
         pull_request: None,

@@ -19,7 +19,9 @@ sequenceDiagram
   participant G as Hub<br/>tasks extension
   participant D as Database<br/>task records
   participant GH as GitHub<br/>pull request · webhooks
-  I-->>G: Passing Project and objective checks · candidate commit
+  I-->>G: Passing Project and objective checks, or unconfigured without a Project check · candidate commit
+  %%> Checks:
+  %%> - A draft needs the check of exactly this delivery and commit: `passed` with exit code 0, or `unconfigured` with a null exit code and a passing result for every objective command. Anything else refuses with `tasks.stale_check`.
   G->>D: Keep the candidate · stop on recorded merge
   G->>GH: Restore draft before pushing a revision · tasks.sync · tasks.publish
   %%> - For a revision, verify ancestry and require the recorded publication SHA at the remote ref update. A reset or deletion blocks the push.
@@ -33,6 +35,7 @@ sequenceDiagram
   else pushed
     G->>GH: Open or update the pull request<br/>tasks.pr_ready
     %%> What it does:
+    %%> - after an `unconfigured` check the text says "Warning — No Project check configured" and what was verified, never that local checks passed. An approved text gets the same warning. A later revision with a configured check drops it
     %%> - ends the text with the reversible assumptions of exactly the published delivery, one redacted, bounded line each in a code block, so GitHub reads no markup, mention or issue reference in them. A delivery without any adds nothing, and each update replaces the text of the revision before
     %%> Checks:
     %%> - GitHub can briefly return the previous head after a push. If the head still differs after three more reads, the step refuses with `tasks.pull_request_head_mismatch`
@@ -274,7 +277,7 @@ sequenceDiagram
       else task instance awake and ready
         G->>I: Repair in the same Instance<br/>implementer · tasks.check · fresh read-only reviewer
         %%> What it does:
-        %%> - Check the changed commit with the configured Project check and ordered objective commands. Only a passing check reaches a fresh independent read-only reviewer.
+        %%> - Check the changed commit with the configured Project check and ordered objective commands. Only a passing check, or an `unconfigured` one, reaches a fresh independent read-only reviewer.
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         G->>GH: Update the same draft with the checked revision

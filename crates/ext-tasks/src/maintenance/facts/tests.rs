@@ -500,14 +500,19 @@ async fn checks_reruns_counts_only_executed_settlements(_app: laravel::Applicati
     seed_check(2, "op-6", "failed").await;
     seed_check(2, "op-7", "passed").await;
 
+    // Task 3: a failed run, then one without a Project check, which also executed -> 1 rerun.
+    seed_task(3).await;
+    seed_check(3, "op-8", "failed").await;
+    seed_check(3, "op-9", "unconfigured").await;
+
     let node = Node::new(at("2026-12-24T18:00:00Z"));
     node.follow().await;
     let report = node.report(Some(1), Period::Day).await;
     assert_eq!(
         (report.current.merged, report.current.checks_reruns),
-        (2, Some(0.5))
+        (3, Some(2.0 / 3.0))
     );
-    for (task, reruns) in [(1, 0.0), (2, 1.0)] {
+    for (task, reruns) in [(1, 0.0), (2, 1.0), (3, 1.0)] {
         let own = in_own_hour(&report, task);
         assert_eq!(
             (own.merged, own.checks_reruns),

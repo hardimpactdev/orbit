@@ -400,7 +400,7 @@ const FACTS: &str = concat!(
                          WHERE h.task_id = t.id AND h.kind = 'review' AND ", verdict!(), " <> 'blocked')),
         'reviewed_subtasks', (SELECT count(DISTINCT h.work_id) FROM task_handoffs h
                               WHERE h.task_id = t.id AND h.kind = 'review' AND ", verdict!(), " <> 'blocked'),
-        'check_runs', (SELECT count(*) FROM task_checks c WHERE c.task_id = t.id AND c.status IN ('passed', 'failed')),
+        'check_runs', (SELECT count(*) FROM task_checks c WHERE c.task_id = t.id AND c.status IN ('passed', 'unconfigured', 'failed')),
         'publication', json(iif(p.task_id IS NULL, NULL, json_object(
             'published', ", ms!("p.published_at"), ", 'ready', ", ms!("p.pr_ready_at"), ",
             'enqueued', ", ms!("p.pr_enqueued_at"), ",

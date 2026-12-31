@@ -7172,6 +7172,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             &commit(HEAD),
             task_checks::Run {
                 kind: task_checks::Kind::Command,
+                project: true,
                 refusal: None,
             },
             &Ok(Checked {

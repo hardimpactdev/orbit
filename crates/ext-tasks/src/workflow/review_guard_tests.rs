@@ -15,6 +15,7 @@ use super::*;
 /// A run of the Project command that was not refused.
 const COMMAND_RUN: task_checks::Run = task_checks::Run {
     kind: task_checks::Kind::Command,
+    project: true,
     refusal: None,
 };
 
@@ -254,6 +255,7 @@ pub(super) async fn run_check_as(task: i64, kind: task_checks::Kind) -> Option<R
     });
     let run = task_checks::Run {
         kind,
+        project: kind == task_checks::Kind::Command,
         refusal: refused,
     };
     Box::pin(tasks::transaction(async {
@@ -3822,6 +3824,169 @@ async fn assumptions_show_on_the_review_and_the_pull_request_of_their_delivery(_
     review(task, "r2", &approve_open(task, &sha(2)).await).await;
     let plain = publication(task).await.unwrap().unwrap().body;
     assert!(!plain.contains("assumptions"), "{plain}");
+}
+
+/// A Project without a check command: the delivery goes through draft, a retried publication and review with the warning,
+/// and no gate of its CI or review is any easier. A later configured check drops the warning again.
+#[laravel::test(app = super::wake_tests::app)]
+async fn an_unconfigured_check_warns_and_still_delivers(_app: Application) {
+    use super::setup_failure_tests::settle_as;
+    const WARNING: &str = "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 2 passing objective commands.";
+    let task = commanded().await;
+    let unconfigured = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        project: false,
+        refusal: None,
+    };
+    let passed = || ran(0, &[("api", 0), ("docs", 0)]);
+    deliver_both(task, "d1", &sha(1), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+
+    // The live prompt and one rebuilt from the kept row say the same.
+    let live = reviewer_turn(task).await.2;
+    let group = tasks::find(task).await.unwrap();
+    let facts = context::gather(&group, Some(&sha(1)), Pins::default())
+        .await
+        .unwrap();
+    for prompt in [&live, &context::render(&facts)] {
+        for expected in [
+            "  - Ran: objective commands only. The Hub ordered no Project check.\n  - Status: unconfigured\n",
+            &format!("  - Summary: {WARNING}\n"),
+            "  - Objective api: passed, exit code 0",
+            "  - Objective docs: passed, exit code 0",
+        ] {
+            assert!(prompt.contains(expected), "{expected}\n{prompt}");
+        }
+        assert!(!prompt.contains("  - Report:"), "{prompt}");
+    }
+
+    // The draft and the retry of a failed publication.
+    let text = format!(
+        "Orbit task #{task}. {WARNING} Checked commit: {}. Hosted checks and independent review are pending.",
+        sha(1).as_str()
+    );
+    assert_eq!(publication(task).await.unwrap().unwrap().body, text);
+    tasks_store::flag(task, AttentionReason::PublishFailed, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(publication(task).await.unwrap().unwrap().body, text);
+    tasks_store::clear(task, Utc::now()).await.unwrap();
+
+    // Evidence that is incomplete, not clean or of another delivery opens nothing.
+    let stale = async || publication(task).await.unwrap_err().code == "tasks.stale_check";
+    let whole = "SELECT objective_results FROM task_checks WHERE task_id = ?1";
+    let whole = tasks_store::sql(whole)
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut part: Vec<Value> = serde_json::from_str(&whole).unwrap();
+    part.pop();
+    let results = "UPDATE task_checks SET objective_results = ?2 WHERE task_id = ?1";
+    change(results, task, json!(part).to_string()).await;
+    assert!(stale().await, "a missing objective result");
+    change(results, task, whole).await;
+    let status = "UPDATE task_checks SET status = ?2 WHERE task_id = ?1";
+    change(status, task, "unverified".into()).await;
+    assert!(stale().await, "an unverified checkout");
+    change(status, task, "unconfigured".into()).await;
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let delivery = workflow.review.delivery.unwrap();
+    workflow.review.delivery = Some(delivery + 1);
+    store::save(task, &workflow).await.unwrap();
+    assert!(stale().await, "another delivery");
+    workflow.review.delivery = Some(delivery);
+    store::save(task, &workflow).await.unwrap();
+
+    // The draft still needs its review, and green CI of this same head.
+    publish(task, &sha(1)).await;
+    assert!(ready(task, &sha(1)).await.is_err());
+    assert!(dispatch_pending(task).await.unwrap());
+    review(task, "r1", &changes_on(&sha(1), "Broken.")).await;
+    assert!(ready(task, &sha(1)).await.is_err());
+    assert!(
+        tasks::transaction(return_findings(task, &sha(1), None))
+            .await
+            .unwrap()
+    );
+
+    // A repair without a Project check goes the same way. Its approval waits for green CI of the same head.
+    deliver_both(task, "d2", &sha(2), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+    publish(task, &sha(2)).await;
+    assert!(dispatch_pending(task).await.unwrap());
+    let mut approval = approve_open(task, &sha(2)).await;
+    approval["objective_evidence"] =
+        json!([{"id": "api", "evidence": "Read it."}, {"id": "docs", "evidence": "Read it."}]);
+    review(task, "r2", &approval).await;
+    assert!(!join(task, &sha(2), None).await.unwrap(), "CI is pending");
+    assert!(ready(task, &sha(2)).await.is_err());
+    observe_ci(task, &sha(2), CiOutcome::Green, Some("tests passed"))
+        .await
+        .unwrap();
+    assert!(join(task, &sha(2), None).await.unwrap());
+    ready(task, &sha(2)).await.unwrap();
+}
+
+/// The text of an updated pull request says what holds for its own commit: a revision checked after the Project got a
+/// command drops the warning of the one before.
+#[laravel::test(app = app)]
+async fn a_configured_check_drops_the_warning_of_the_revision_before(_app: Application) {
+    use super::setup_failure_tests::{settle, settle_as};
+    let task = commanded().await;
+    let passed = || ran(0, &[("api", 0), ("docs", 0)]);
+    let unconfigured = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        project: false,
+        refusal: None,
+    };
+    deliver_both(task, "d1", &sha(1), &[]).await;
+    assert!(settle_as(task, unconfigured, passed()).await.is_none());
+    let draft = publication(task).await.unwrap().unwrap().body;
+    assert!(draft.contains(task_checks::UNCONFIGURED_WARNING), "{draft}");
+    review(task, "r1", &changes_on(&sha(1), "Broken.")).await;
+
+    // The Project got its command meanwhile, and the updated text says what holds for the new commit.
+    deliver_both(task, "d2", &sha(2), &[]).await;
+    assert!(settle(task, passed()).await.is_none());
+    let update = publication(task).await.unwrap().unwrap().body;
+    assert!(
+        update.contains(&format!("Local checks passed on {}.", sha(2).as_str())),
+        "{update}"
+    );
+    assert!(!update.contains("Warning"), "{update}");
+    let checks = task_checks::list(task, None).await.unwrap();
+    let kept: Vec<_> = checks
+        .iter()
+        .map(|check| (&check["status"], &check["exit_code"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (&json!("unconfigured"), &Value::Null),
+            (&json!("passed"), &json!(0))
+        ]
+    );
+}
+
+/// An approval published without a draft before it, as after Finish, gets the warning below the reviewer's own text.
+#[laravel::test(app = app)]
+async fn an_unconfigured_check_warns_below_the_reviewers_text(_app: Application) {
+    let task = group_task().await.id;
+    deliver(task, "d1", &sha(1)).await;
+    assert!(
+        run_check_as(task, task_checks::Kind::Verification)
+            .await
+            .is_none()
+    );
+    review(task, "r1", &approval_of(&sha(1))).await;
+    let body = publication(task).await.unwrap().unwrap().body;
+    assert_eq!(
+        body,
+        "Describe what changed.\n\nWarning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran."
+    );
 }
 
 /// The lines a review prompt labels as the delivery's claims, apart from everything the Hub states itself.

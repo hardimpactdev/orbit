@@ -20,9 +20,9 @@ sequenceDiagram
   %%> - a task an annotation batch created has no gates: it edits in turns of its own until `task:finish` (see `task/turn`)
   %%> - a manual task is saved so that the previous Hub reads an idle interactive task. After a release switches back, that Hub sends, checks and publishes nothing of it by itself, and the next upgrade finds the task where it was. If someone went on with it there, it waits as the next item says
   %%> - when the Hub starts, an interactive task of the previous Hub that no annotation batch created moves to the gates. What is under way goes on and ends at its gate, a delivery that waited for `task:finish` is checked, and a task that waits without one pauses at `implement_finished` with the next implementer turn held. A follow-up turn that Conn never acknowledged is settled with `task:turn` first, and the check of its delivery starts as it settles
-  alt the check of an implementer turn settled, passed or failed
+  alt the check of an implementer turn settled, passed, unconfigured or failed
     G->>D: Pause at implement_finished<br/>commit · line diff · check outcome · held turn
-    %%> - a passed check holds the reviewer's turn. A failed one holds the repair, however often it failed before: no repair budget applies
+    %%> - a passed or `unconfigured` check holds the reviewer's turn, and the outcome shows the warning of the latter. A failed one holds the repair, however often it failed before: no repair budget applies
   else the reviewer decided
     G->>D: Pause at review_finished<br/>verdict · findings · held repair or publication
     %%> - no review limit applies. The step after a loop that would have stopped begins the next loop
@@ -40,7 +40,7 @@ sequenceDiagram
   %%> Checks:
   %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`), a top-level task (`404 not_found`, `409 tasks.subtask_lifecycle`) no other command holds (`409 extension.busy`)
   %%> - the task is manual (`409 tasks.not_manual`) and paused at a gate (`409 tasks.not_at_gate`)
-  %%> - `implement` goes from every gate. `review` goes from `implement_finished` and `publish` from `review_finished`, each only while the commit's check passed and still covers the objectives (`409 tasks.check_not_passed`, whatever the review or `override_reason` says). Anything else is `409 tasks.step_not_allowed`
+  %%> - `implement` goes from every gate. `review` goes from `implement_finished` and `publish` from `review_finished`, each only while the commit's check passed or is `unconfigured`, and still covers the objectives (`409 tasks.check_not_passed`, whatever the review or `override_reason` says). Anything else is `409 tasks.step_not_allowed`
   %%> - `publish` needs a review of the commit for the objectives as they are now, titles and notes included (`409 tasks.review_outdated`, whatever `override_reason` says), and then its approval or a nonblank `override_reason` (`422 tasks.override_required`)
   %%> - a wake under way refuses `409 tasks.instance_waking` and records nothing: send the same step again once it is awake
   alt refused

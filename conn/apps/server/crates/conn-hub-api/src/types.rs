@@ -1190,7 +1190,7 @@ pub struct TaskInsightsDailyItem {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1271,7 +1271,7 @@ pub struct TaskInsightsHourlyItem {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.
@@ -1472,7 +1472,7 @@ pub struct TaskInsightsSummary {
     ///Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub blocked_by_wait_ms: ::std::option::Option<i64>,
-    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
+    ///Mean per merged row of executed Hub check reruns after the first run (task_checks with status passed, unconfigured or failed; runs minus one, never below zero), counting both same-commit reruns and runs triggered by a new revision. Null when there are no merged rows.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub checks_reruns: ::std::option::Option<f64>,
     ///Rows whose task completed.

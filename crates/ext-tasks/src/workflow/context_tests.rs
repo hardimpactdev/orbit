@@ -390,6 +390,7 @@ fn live(kind: task_checks::Kind, checked: Checked) -> task_checks::Observation {
         &commit(CANDIDATE),
         task_checks::Run {
             kind,
+            project: kind == task_checks::Kind::Command,
             refusal: None,
         },
         &Ok(checked),
@@ -485,11 +486,43 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
     for expected in [
         "  - Ran: no command. Only the candidate commit",
         "Check the objectives yourself",
-        "The candidate commit verified. The Project has no check command.",
+        "  - Status: unconfigured\n",
+        "  - Summary: Warning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran.\n",
     ] {
         assert!(commandless.contains(expected), "{expected}\n{commandless}");
     }
     assert!(!commandless.contains("Report:"), "{commandless}");
+
+    let objectives = rendered(objectives_only());
+    for expected in [
+        "  - Ran: objective commands only. The Hub ordered no Project check.\n",
+        "  - Status: unconfigured\n",
+        "  - Summary: Warning — No Project check configured. Verified the clean checkout of the candidate commit and 1 passing objective command.\n",
+        "  - Objective api: passed, exit code 0",
+        "Verify uncovered objectives against the candidate",
+    ] {
+        assert!(objectives.contains(expected), "{expected}\n{objectives}");
+    }
+    assert!(!objectives.contains("Report:"), "{objectives}");
+}
+
+/// A clean run of one objective command of a Project without a check command.
+fn objectives_only() -> task_checks::Observation {
+    let checked = serde_json::from_value(json!({
+        "exit_code": 0, "output": "",
+        "objective_results": [{"id": "api", "status": "passed", "exit_code": 0, "output": "", "seconds": 0.1}],
+    }))
+    .unwrap();
+    task_checks::Observation::live(
+        7,
+        &commit(CANDIDATE),
+        task_checks::Run {
+            kind: task_checks::Kind::Command,
+            project: false,
+            refusal: None,
+        },
+        &Ok(checked),
+    )
 }
 
 /// Exit code 2 alone is an ordinary check failure; only a valid setup-failure report classifies a setup failure.
@@ -608,6 +641,7 @@ async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64
     });
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     task_checks::record(
@@ -910,6 +944,7 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
     let check_variants = [
         (Some(passed), true),
         (Some(verification), true),
+        (Some(objectives_only()), false),
         (None, true),
         (None, false),
     ];
@@ -1545,6 +1580,7 @@ fn acceptance_proof_decides_what_blocks_an_orbit_review_in_every_scope() {
         None,
         Some(ran(task_checks::Kind::Command)),
         Some(ran(task_checks::Kind::Verification)),
+        Some(objectives_only()),
     ] {
         for orbit in [true, false] {
             for (scope, facts) in review_scopes() {

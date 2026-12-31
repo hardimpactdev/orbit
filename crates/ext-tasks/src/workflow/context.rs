@@ -292,7 +292,10 @@ fn policy(facts: &Facts) -> String {
     if facts.candidate.is_some() {
         rules.push_str("- Review the pinned commit independently without editing or committing. Inspect all pages of the diff with orbit_review_read, and use view paths, search or file to check callers, tests and seams outside the diff. No shell, writes or delegation. ");
         match facts.check.as_ref() {
-            Some(check) if check.status == "passed" && check.kind == Kind::Command => {
+            Some(check)
+                if check.kind == Kind::Command
+                    && task_checks::settled_clean(&check.status, check.exit_code) =>
+            {
                 rules.push_str("Use the verified observations instead of re-running passing checks to transcribe their results. Verify uncovered objectives against the candidate and available evidence. ");
             }
             Some(check) if check.kind == Kind::Verification => {
@@ -383,7 +386,9 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
         check.handoff,
         check.commit.as_str()
     );
+    let unconfigured = check.warning().is_some();
     match check.kind {
+        Kind::Command if unconfigured => out.push_str("  - Ran: objective commands only. The Hub ordered no Project check.\n"),
         Kind::Command if !check.objective_results.is_empty() => out.push_str("  - Ran: objective commands and any configured Project check.\n"),
         Kind::Command => out.push_str("  - Ran: the Project's task_check command.\n"),
         Kind::Verification => out.push_str(
@@ -404,7 +409,7 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
         Some(_) => out.push_str("  - Classification: check failure.\n"),
         None => {}
     }
-    if check.report.is_none() && check.kind == Kind::Command {
+    if check.report.is_none() && check.kind == Kind::Command && !unconfigured {
         out.push_str("  - Report: none. The command sent no structured report, so no step results or setup classification are known.\n");
     }
     evidence(out, check);

@@ -11,6 +11,7 @@ sequenceDiagram
   G->>I: tasks.check · verify clean branch and candidate<br/>run Project task_check if configured
   %%> What it does:
   %%> - Recovery preflight only verifies the checkout. Verify the clean checkout, branch, commit and any merge ancestry. Run the Project check if configured. Keep its own exit code and report.
+  %%> - The command ordered for this attempt decides whether a Project check ran. A later change of the setting changes neither this check nor its result.
   loop While checks pass, take saved commands in position order, including checked items
     I->>I: Resolve the directory inside the workspace and run or reuse a verified command
     %%> What it does:
@@ -21,6 +22,7 @@ sequenceDiagram
   I-->>G: Project result and ordered results through the first failure
   G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
   %%> What it does:
+  %%> - The status is `passed` with exit code 0 only when a Project command was ordered and everything passed. Without one, a clean checkout and passing objective commands are `unconfigured` with a null exit code, and each objective keeps its own result. A report cannot turn that into a pass. Failures, refusals and errors keep their own status. A check from before this status stays as it was saved.
   %%> - When a Hub restart interrupts `tasks.check`, recovery of a pending check reuses the first Operation's `instance.check` order ID, even across repeated restarts. The Agent finishes the running check or returns its journaled result. An interrupted Operation alone does not cancel the order. Keep raw logs out of the report.
   %%> - The commands get the same `CARGO_BUILD_JOBS` as the Instance's Conn Server unit, from the container's memory and CPU limits. When those cannot be read, the check is an error (`instance.limits_unreadable`), not a verdict.
   alt Missing, duplicate or unknown result
@@ -42,6 +44,11 @@ sequenceDiagram
     %%> - The correction is the one that uncommitted work and receipt defects share (see `task/deliver`). A handoff that already had it stops as above. It asks the worker to fix the objective, commit and deliver again. No command runs again before that. When a stall or a failed turn interrupts it, a retry continues the work in the same conversation and the correction stays spent.
     %%> - An objective command that passes but leaves the checkout changed counts as a failed objective.
     %%> - Project repairs and the correction are separate budgets: neither spends or resets the other. A setup recovery spends neither.
+  else No Project command ordered · checkout clean · every objective command passed
+    G->>D: Save unconfigured · null exit code<br/>Warning — No Project check configured
+    %%> What it does:
+    %%> - The summary carries the warning and says what was verified: the clean checkout of the candidate commit, and the objective commands that passed. Task evidence, the delivery stage, the reviewer and the pull request show that same text.
+    %%> - The missing setting alone neither blocks the delivery nor counts as a pass. The commit advances as below.
   else Check passed
     Note over G,I: Checked commit advances to publication and independent review<br/>see task/review and task/publish-and-merge
   end

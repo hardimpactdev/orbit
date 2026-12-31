@@ -54,7 +54,11 @@ async fn settle(
     }
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refusal = check::refusal(task, &pending).await.unwrap();
-    let run = task_checks::Run { kind, refusal };
+    let run = task_checks::Run {
+        kind,
+        project: kind == task_checks::Kind::Command,
+        refusal,
+    };
     let settled = replay(task, &pending, run, result(refusal)).await;
     (pending, run, settled)
 }
@@ -135,20 +139,154 @@ async fn durable_task_checks_replayed_commandless_settlements_keep_one_row(_app:
     )
     .await;
     assert!(settled.unwrap().is_none(), "the retry verified");
-    let passed = (
+    let unconfigured = (
         Some(retry.to_string()),
         "verification".to_owned(),
-        "passed".to_owned(),
-        Some(0),
-        "The candidate commit verified. The Project has no check command.".to_owned(),
+        "unconfigured".to_owned(),
+        None,
+        "Warning — No Project check configured. Verified the clean checkout of the candidate commit; no command ran.".to_owned(),
     );
-    assert_eq!(kept(group.id).await, [unverified.clone(), passed.clone()]);
+    assert_eq!(
+        kept(group.id).await,
+        [unverified.clone(), unconfigured.clone()]
+    );
     // The workflow moved on to the reviewer: the replay is stale and keeps nothing.
     let stale = replay(group.id, &pending, run, Ok(checked(0, "")))
         .await
         .unwrap_err();
     assert_eq!(stale.code, "tasks.stale_check");
-    assert_eq!(kept(group.id).await, [unverified, passed]);
+    assert_eq!(kept(group.id).await, [unverified, unconfigured]);
+
+    // A row from before the status reads as it was kept, and still counts for its delivery.
+    tasks_store::sql(
+        "UPDATE task_checks SET status = 'passed', exit_code = 0, safe_summary = 'The candidate commit verified.'
+         WHERE operation_id = ?1",
+    )
+    .unwrap()
+    .bind(retry.to_string())
+    .statement()
+    .await
+    .unwrap();
+    let legacy = task_checks::observation(group.id, group.id, &sha(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (legacy.status.as_str(), legacy.exit_code),
+        ("passed", Some(0))
+    );
+    assert_eq!(legacy.warning(), None);
+    assert!(legacy.admits(group.objectives.as_deref()));
+    let listed = &task_checks::list(group.id, None).await.unwrap()[1];
+    assert_eq!(listed["summary"], "The candidate commit verified.");
+}
+
+/// A run of a Project command and objective commands.
+const COMMANDS: task_checks::Run = task_checks::Run {
+    kind: task_checks::Kind::Command,
+    project: true,
+    refusal: None,
+};
+
+#[laravel::test(app = app)]
+async fn durable_task_checks_without_a_project_command_are_unconfigured(_app: Application) {
+    objective_settlement(task_checks::Run {
+        project: false,
+        ..COMMANDS
+    })
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn durable_task_checks_with_a_project_command_still_pass(_app: Application) {
+    objective_settlement(COMMANDS).await;
+}
+
+/// Objective commands without a Project command: the Operation's output and the kept row agree on `unconfigured` without
+/// an exit code, each objective keeps its result in order, and a passing report changes neither. With a Project command
+/// the same answer is a pass.
+async fn objective_settlement(run: task_checks::Run) {
+    let project = run.project;
+    let mut group = group_task().await;
+    group.objectives = Some(
+        serde_json::from_value(json!([
+            {"id":"b","position":1,"title":"B","verify_command":"true"},
+            {"id":"a","position":2,"title":"A","verify_command":"true"}
+        ]))
+        .unwrap(),
+    );
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let run_id = format!("delivery-{project}");
+    let turn = super::tests::accept(group.id, &run_id, Role::Implementer, "").await;
+    let mut receipt = super::review_guard_tests::delivery_of(&sha(1));
+    receipt["objective_evidence"] =
+        json!([{"id":"b","evidence":"Ran it."},{"id":"a","evidence":"Ran it."}]);
+    super::tests::observe_receipt(group.id, &turn, &run_id, &receipt).await;
+
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    let answer = || {
+        let mut answer = checked(0, "TOKEN=synthetic-private-value");
+        answer.report = Some(passing_report());
+        answer.objective_results = serde_json::from_value(json!([
+                {"id":"b","status":"passed","exit_code":0,"seconds":0.5,"output":"TOKEN=synthetic-private-value"},
+                {"id":"a","status":"passed","exit_code":0,"seconds":0.25,"output":"ok"}
+            ]))
+            .unwrap();
+        Ok(answer)
+    };
+    let settle = || {
+        Box::pin(tasks::transaction(Box::pin(settle_and_record(
+            group.id,
+            pending.handoff_id,
+            pending.commit.clone(),
+            run,
+            answer(),
+        ))))
+    };
+    let (failure, output) = settle().await.unwrap();
+    assert!(failure.is_none());
+    assert_eq!(settle().await.unwrap_err().code, "tasks.stale_check");
+
+    let rows = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let (status, exit_code) = if project {
+        ("passed", json!(0))
+    } else {
+        ("unconfigured", Value::Null)
+    };
+    for shown in [&output, &rows[0]] {
+        assert_eq!(shown["status"], status);
+        assert_eq!(shown["exit_code"], exit_code);
+        let ids: Vec<_> = shown["objective_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| (result["id"].as_str().unwrap(), &result["exit_code"]))
+            .collect();
+        assert_eq!(ids, [("b", &json!(0)), ("a", &json!(0))]);
+        assert!(!shown.to_string().contains("synthetic-private-value"));
+    }
+    assert_eq!(rows[0]["kind"], "command");
+    assert_eq!(rows[0]["report"].is_null(), !project);
+    assert_eq!(output.get("steps").is_some(), project);
+    assert_eq!(
+        rows[0]["summary"],
+        if project {
+            "The task check passed."
+        } else {
+            "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 2 passing objective commands."
+        }
+    );
+    let live = task_checks::Observation::live(pending.handoff_id, &sha(1), run, &answer());
+    let kept = task_checks::observation(group.id, group.id, &sha(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (kept.warning(), kept.exit_code, &kept.report),
+        (live.warning(), live.exit_code, &live.report)
+    );
+    assert_eq!(kept.warning().is_some(), !project);
 }
 
 /// A refusal of the rejected commit is kept as `refused` with no exit code and the refusal as its summary, never as a
@@ -338,6 +476,7 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
     let pending = pending_check(group.id).await.unwrap().unwrap();
     let run = task_checks::Run {
         kind: task_checks::Kind::Command,
+        project: true,
         refusal: None,
     };
     let result = Ok(Checked {

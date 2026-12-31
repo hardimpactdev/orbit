@@ -1927,6 +1927,13 @@ fn assert_checked(check: &db::Operation, shown: &Value) {
     assert!(prompt.contains(&format!("Independently review checked commit {COMMIT_1}")));
     assert!(prompt.contains("Objective tests: passed"));
     assert!(prompt.contains("| verified tests"));
+    // Finish goes on to the review with or without a Project check, and says which it was.
+    let kept = &shown["evidence"]["checks"][0];
+    let unconfigured = kept["status"] == "unconfigured";
+    assert!(unconfigured || kept["status"] == "passed", "{kept}");
+    assert_eq!(kept["exit_code"].is_null(), unconfigured);
+    let warned = prompt.contains("Warning — No Project check configured");
+    assert_eq!(warned, unconfigured, "{prompt}");
 }
 
 fn assert_refused(check: &db::Operation, shown: &Value) {

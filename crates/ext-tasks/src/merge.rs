@@ -10,7 +10,9 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::{conflict, database_error, interventions, publish, receipt, store, workflow};
+use crate::{
+    conflict, database_error, interventions, publish, receipt, store, task_checks, workflow,
+};
 
 /// The latest task reviewer receipt for this commit must belong to the parent or
 /// exactly match the migrated verdict. Check scope after selecting the latest
@@ -54,7 +56,7 @@ pub(crate) async fn approval(
         return Ok(None);
     }
     if overrides(&group, commit).await? {
-        return Ok(Some(overridden(&group, commit)));
+        return Ok(Some(overridden(&group, commit).await?));
     }
     Ok(verified_review(&group, commit, review))
 }
@@ -81,18 +83,21 @@ fn assessed_now(group: &store::Row, assessed: Option<&str>) -> HostResult<bool> 
 
 /// The pull request of a commit the caller of a manual task publishes over its review. The public text names the
 /// decision, never the caller's reason.
-fn overridden(group: &store::Row, commit: &Commit) -> ReviewedPullRequest {
-    ReviewedPullRequest {
+async fn overridden(group: &store::Row, commit: &Commit) -> HostResult<ReviewedPullRequest> {
+    let checked = task_checks::observation(group.id, group.id, commit)
+        .await?
+        .filter(|check| check.admits(group.objectives.as_deref()))
+        .map_or_default(|check| format!(" {}", check.statement()));
+    Ok(ReviewedPullRequest {
         draft: false,
         commit: commit.clone(),
         title: group.title.clone(),
         body: format!(
-            "Orbit task #{}. Local checks passed on {}. The task's caller published this commit over the findings of its independent review.",
-            group.id,
-            commit.as_str()
+            "Orbit task #{}.{checked} The task's caller published this commit over the findings of its independent review.",
+            group.id
         ),
         pull_request: None,
-    }
+    })
 }
 
 pub(crate) fn verified_review(

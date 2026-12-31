@@ -147,10 +147,7 @@ pub(crate) fn start(
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let unchanged = refusal(task, &pending).await?;
-        let run = task_checks::Run {
-            kind: task_checks::Kind::of(command.as_deref(), &objectives),
-            refusal: unchanged,
-        };
+        let run = task_checks::Run::of(command.as_deref(), &objectives, unchanged);
         let PendingCheck {
             handoff_id,
             commit,
@@ -313,6 +310,7 @@ mod tests {
         let commit = Commit::parse(&"a".repeat(40)).unwrap();
         let run = task_checks::Run {
             kind: task_checks::Kind::Command,
+            project: true,
             refusal: None,
         };
         let mut checked: Checked = serde_json::from_value(json!({
@@ -349,5 +347,13 @@ mod tests {
             {"group":"rust","label":"[redacted]","result":"skipped"}
         ]);
         assert_eq!(receipt(&result), expected);
+
+        // Without a Project command that same report proves nothing and is left out.
+        let run = task_checks::Run::of(None, &[], None);
+        let settlement = task_checks::Settlement::of(run, &result);
+        assert_eq!(
+            summary(7, &commit, &settlement, &result),
+            json!({"task_id":7,"commit":commit,"status":"unconfigured","exit_code":null})
+        );
     }
 }

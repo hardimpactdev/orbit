@@ -11,6 +11,7 @@ import { githubApp, taskRecords, taskSettings } from "./records";
 
 const node = "dev";
 const missing = "f".repeat(40);
+const unconfigured = "Warning — No Project check configured. Verified the clean checkout of the candidate commit and 1 passing objective command.";
 
 test(
   "a task waits for its turn, works on a copy of its own behind a private preview, is reviewed once, and takes everything along",
@@ -185,7 +186,9 @@ test(
         const reviewed = task(web);
         expect(reviewed).toMatchObject({ status: "waiting_for_review", instance_id: copy.id, interactive: { phase: "finishing", turns: 2, candidate_commit: candidate, ready_to_finish: false } });
         expect(reviewed.evidence.checks).toHaveLength(1);
-        expect(reviewed.evidence.checks[0]).toMatchObject({ status: "passed", objective_results: [{ id: "tests", status: "passed" }] });
+        // This Project has no check command, so the check is a warning that says what was verified, never a pass.
+        expect(reviewed.evidence.checks[0]).toMatchObject({ kind: "command", status: "unconfigured", exit_code: null, report: null, summary: unconfigured, objective_results: [{ id: "tests", status: "passed" }] });
+        expect(check.result).toMatchObject({ commit: candidate, status: "unconfigured", exit_code: null });
         // One review of the exact candidate, with nothing left to resolve.
         expect(reviewed.evidence.reviews).toMatchObject([{ verdict: "approved", commit: candidate, blocking_findings: [] }]);
         expect(reviewed.evidence.findings).toEqual([]);
@@ -295,8 +298,9 @@ test(
         ok("PATCH", "/tasks/" + id, { status: "todo" });
         // As above, the publication that this Hub cannot finish ends the run.
         await until("the end of the corrected objective", 300, () => task(id).attention?.reason === "publish_failed");
-        const checks = records(w, `SELECT status, commit_sha FROM task_checks WHERE task_id = ${id} ORDER BY id`);
-        expect(checks.map((check) => check.status)).toEqual(["failed", "passed"]);
+        const checks = records(w, `SELECT status, exit_code, commit_sha FROM task_checks WHERE task_id = ${id} ORDER BY id`);
+        expect(checks.map(({ status, exit_code }) => [status, exit_code])).toEqual([["failed", 1], ["unconfigured", null]]);
+        expect(task(id).evidence.checks[1].summary).toBe(unconfigured);
         const deliveries = records(w, `SELECT commit_sha, json_extract(receipt, '$.assumptions') AS assumptions FROM task_handoffs WHERE task_id = ${id} AND kind = 'delivery' ORDER BY id`);
         // Each delivery was checked once, and only the second, on a new commit, went on.
         expect(deliveries).toEqual([
