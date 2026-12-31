@@ -5,8 +5,8 @@ sequenceDiagram
   participant H as Hub · Metrics
   participant A as Metrics node<br/>orbit-agent
   participant P as Prometheus · 19090
-  C->>H: Ask for one resource, a UTC end and a period
-  %%> - the resource is one Project or one node, by its ID. The periods are `24h` in 24 hours, `7d` in 56 parts of three hours and `30d` in 30 UTC days
+  C->>H: Ask for one resource or all it has access to, a UTC end and a period
+  %%> - a resource is one Project or one node, by its ID. The periods are `24h` in 24 hours, `7d` in 56 parts of three hours and `30d` in 30 UTC days
   %%> - a question holds nothing else: no URL, no label and no query. It is internal to the Hub, and no browser asks it
   alt No resource, an unknown period or an end in the future
     H-->>C: 422 validation.failed
@@ -19,30 +19,63 @@ sequenceDiagram
     H-->>C: 409 metrics.node_unavailable
     %%> The placement holds the node's ID. Another node that takes its name is not asked
   else Admitted
-    H->>A: metrics.dashboard with the resource, the epoch of the counters, the end and the period
+    H->>H: Resolve what the question reaches
+    %%> - one resource reaches itself. All of a caller with Hub access is the whole fleet. All of any other caller is its own node, the nodes it has a grant to and the Projects on them
+    %%> - a machine goes along with its ID, name, WireGuard address and the time it was added, because exporters label their series with the name and address
+    H->>A: metrics.dashboard with the resource, its reach, the epoch of the counters, the end and the period
     %%> The question changes nothing on the node. While no agent takes calls it is sent again
-    A->>P: Read the fixed queries over whole hours
-    %%> - every selector names the resource before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
-    %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
-    %%> - 10 seconds, 1000 series for a counter and 512 KiB for an answer are the most
+    par What the Hub counted, in whole hours
+      A->>P: Read deploys and task results by Project, and Operations by node
+      %%> - every selector names what the question reaches before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
+      %%> - succeeded, failed and cancelled are series of their own, and so are completed and cancelled tasks
+      %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
+      opt The question reaches the whole fleet
+        A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
+        %%> Their series name no single node or Project. For any other question the answer leaves them out and lists them as omitted, and nothing is read
+      end
+    and How busy the machines are, in the buckets of the period
+      A->>P: Read CPU time, memory, the samples of each and the scrapes of all machines at once
+      %%> - no query is made for each machine. A series counts for a machine when it has both its name and its address, and only from when the machine was added
+      %%> - busy CPU is the share of CPU time that is neither `idle` nor `iowait`
+      %%> - an exporter that moved to another port in a bucket counts at each: the memory of each port counts by its samples, and the CPU time of each is read again for these machines and buckets alone, from one scrape to the next. So a port that is used again later has nothing of the time in between, and a restart takes away no more than itself. The bucket has the reason `moved`, because what passed between two ports is not known
+      %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
+    and Their volumes, at the end of the period
+      A->>P: Read size, free and available space, and a week of both
+      %%> Every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+    end
+    %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000
+    %%> - a part that fails or takes too long is a gap with its reason, and the others stay. The tokens by model say by themselves whether there are none or they could not be read. One of the four queries at a time is always kept for the smaller parts
     P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
     A->>A: Add the hours up to buckets, the current window and the previous one
     %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
     %%> - the previous window is the current one a period earlier, so as much time has passed in both
     %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
     %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
+    %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation there is none
+    %%> - CPU and memory of a window are the mean of its buckets, by their length
     alt Every scrape is there and has the counter
       Note over A: complete
     else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch
       Note over A: incomplete with its reasons<br/>A balance that was there before counts in no value
     else More than five minutes without a scrape, no counter, or no scrape yet since the bucket began
       Note over A: gap without a value
+      %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
     end
     opt Both windows are complete
       A->>A: Compare them
     end
+    A->>A: Forecast when the fullest volume of each machine is full
+    alt Its size changed within the week
+      Note over A: no forecast: resized
+    else An hour of the week has no scrape of it, or the machine is newer
+      Note over A: no forecast: missing_history
+    else It does not grow, or takes more than a year to fill at its pace
+      Note over A: no forecast: not_growing
+    else It grows
+      Note over A: When the available space ends at the pace of the week
+    end
     alt The node answers the question
-      A-->>H: Buckets, both totals, their coverage and the newest scrape
+      A-->>H: Buckets, both totals, their coverage, the newest scrapes and what is omitted
       %%> The Hub checks that the answer fits the question and compares only complete windows. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable

@@ -29,6 +29,9 @@ mod test_nats;
 /// The node's way to the Hub, and what the Hub gives notice of there.
 pub use orbit_ai_forwarder::{Notice, Uplink};
 
+/// What the node that runs Metrics answers the Dashboard.
+#[cfg(target_os = "linux")]
+pub mod dashboard;
 pub mod dependencies;
 pub mod hub_calls;
 #[cfg(unix)]

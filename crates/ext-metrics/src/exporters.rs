@@ -12,8 +12,9 @@ use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CadvisorConverge, CadvisorReads, DockerProcess,
     DockerRestart, DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host,
-    HostInspection, HostLock, HostResult, NATIVE_CADVISOR_PORT, NODE_EXPORTER_PORT, NodeExposure,
-    NodeFacts, Refusal, StartProcess, cadvisor_arguments, reads_instances,
+    HostInspection, HostLock, HostResult, NATIVE_CADVISOR_PORT, NODE_EXPORTER_JOB,
+    NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess, cadvisor_arguments,
+    reads_instances,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ impl Exporter {
 
     pub(super) fn job(self) -> &'static str {
         match self {
-            Self::Node => "node_exporter",
+            Self::Node => NODE_EXPORTER_JOB,
             Self::Cadvisor => "cadvisor",
         }
     }

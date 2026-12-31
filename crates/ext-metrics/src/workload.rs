@@ -162,11 +162,15 @@ fn grafana_files() -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
+mod loopback;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn docker_specs_provision_loopback_services_and_checked_in_dashboards() {
+    #[tokio::test]
+    async fn docker_specs_provision_loopback_services_and_checked_in_dashboards() {
         let stack = Stack {
             node_id: "services-id".into(),
             node: "services".into(),
@@ -246,5 +250,9 @@ mod tests {
                 "orbit-prometheus"
             );
         }
+        // The Metrics node asks this Prometheus on its loopback address only, and answers the Dashboard from it.
+        assert!(flags.contains(&format!("--web.listen-address=127.0.0.1:{PROMETHEUS_PORT}")));
+        #[cfg(target_os = "linux")]
+        Box::pin(loopback::assert_answers_the_dashboard()).await;
     }
 }
