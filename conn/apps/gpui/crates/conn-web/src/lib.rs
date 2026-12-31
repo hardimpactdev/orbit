@@ -856,6 +856,22 @@ impl WebRuntime {
         mac::host::shutdown_pumped();
     }
 
+    /// Makes the next [`WebRuntime::shutdown_pumped`] take at least `duration`, by keeping one of
+    /// Chromium's shutdown-blocking threads busy that long: a test's stand-in for a busy machine.
+    /// `false` when Chromium does not run.
+    #[must_use]
+    pub fn hold_shutdown(&self, duration: std::time::Duration) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::hold_shutdown(duration)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = duration;
+            false
+        }
+    }
+
     /// Whether this process holds its browser profile's lock (from a start until
     /// [`WebRuntime::shutdown_pumped`] or the end of an in-process shutdown).
     #[must_use]
