@@ -265,12 +265,34 @@ test("reports platform support and conditional sign-in, but no conditional creat
 // What a login page does as it loads: offer a passkey under its form, with no user gesture.
 const offer = (sandbox, extra = {}) =>
   sandbox.navigator.credentials.get({ ...getOptions({ allowCredentials: [] }), mediation: "conditional", ...extra });
+// Listens for both outcomes first, then gives them a whole turn to arrive.
 const isPending = async (promise) => {
-  const pending = Symbol("pending");
+  let pending = true;
+  const settled = () => {
+    pending = false;
+  };
+  promise.then(settled, settled);
   await new Promise((resolve) => setImmediate(resolve));
-  return (await Promise.race([promise.catch((error) => error), Promise.resolve(pending)])) === pending;
+  return pending;
 };
+// A reply whose credential names the request it answers, so a test can tell whose it got.
+const replyFor = (id, answer = assertion) => JSON.stringify({ ...answer, id: `credential-of-${id}` });
 const ops = (sent) => sent().map((message) => `${message.op}:${message.id}`);
+
+test("the pending check tells a settled promise from a pending one", async () => {
+  assert.equal(await isPending(new Promise(() => {})), true);
+  assert.equal(await isPending(Promise.resolve("a credential")), false);
+  assert.equal(await isPending(Promise.reject(new Error("no"))), false);
+  // As the shim settles one: by a reply to the request.
+  const { sandbox, sent } = page();
+  const answered = offer(sandbox);
+  assert.equal(await isPending(answered), true);
+  sandbox.__CONN_PASSKEY_REPLY__(sent()[0].id, true, JSON.stringify(assertion));
+  assert.equal(await isPending(answered), false);
+  const refused = offer(sandbox);
+  sandbox.__CONN_PASSKEY_REPLY__(sent()[1].id, false, "SecurityError");
+  assert.equal(await isPending(refused), false);
+});
 
 test("a conditional sign-in says so on the wire and resolves with the credential", async () => {
   const { sandbox, sent, timers } = page();
@@ -370,12 +392,12 @@ test("an explicit ceremony takes the place of a conditional sign-in at once", as
     assert.deepEqual(ops(sent), ["start:request-1", "abort:request-1", "start:request-2"]);
 
     // A late credential for the offer reaches neither promise.
-    sandbox.__CONN_PASSKEY_REPLY__("request-1", true, JSON.stringify(assertion));
-    assert.ok(await isPending(passive));
-    assert.ok(await isPending(explicit));
+    sandbox.__CONN_PASSKEY_REPLY__("request-1", true, replyFor("request-1"));
+    assert.ok(await isPending(passive), `${method}: the lost offer`);
+    assert.ok(await isPending(explicit), `${method}: the ceremony`);
 
-    sandbox.__CONN_PASSKEY_REPLY__("request-2", true, JSON.stringify(answer));
-    assert.equal((await explicit).id, "AQID");
+    sandbox.__CONN_PASSKEY_REPLY__("request-2", true, replyFor("request-2", answer));
+    assert.equal((await explicit).id, "credential-of-request-2", "its own credential, not the offer's");
     assert.ok(await isPending(passive), "the page hears nothing of the offer it lost");
     controller.abort();
     await assert.rejects(passive, (error) => error.name === "AbortError");
@@ -392,8 +414,9 @@ test("a conditional sign-in never disturbs an explicit ceremony", async () => {
   sandbox.__CONN_PASSKEY_REPLY__("request-2", false, "NotAllowedError");
   assert.ok(await isPending(passive));
   assert.ok(await isPending(explicit));
-  sandbox.__CONN_PASSKEY_REPLY__("request-1", true, JSON.stringify(assertion));
-  assert.equal((await explicit).id, "AQID");
+  sandbox.__CONN_PASSKEY_REPLY__("request-1", true, replyFor("request-1"));
+  assert.equal((await explicit).id, "credential-of-request-1");
+  assert.ok(await isPending(passive));
 });
 
 test("a newer conditional sign-in takes the place of the last one", async () => {
@@ -401,10 +424,12 @@ test("a newer conditional sign-in takes the place of the last one", async () => 
   const first = offer(sandbox);
   const second = offer(sandbox);
   assert.deepEqual(ops(sent), ["start:request-1", "abort:request-1", "start:request-2"]);
-  sandbox.__CONN_PASSKEY_REPLY__("request-1", true, JSON.stringify(assertion));
+  sandbox.__CONN_PASSKEY_REPLY__("request-1", true, replyFor("request-1"));
   assert.ok(await isPending(first));
-  sandbox.__CONN_PASSKEY_REPLY__("request-2", true, JSON.stringify(assertion));
-  assert.equal((await second).id, "AQID");
+  assert.ok(await isPending(second));
+  sandbox.__CONN_PASSKEY_REPLY__("request-2", true, replyFor("request-2"));
+  assert.equal((await second).id, "credential-of-request-2");
+  assert.ok(await isPending(first));
 });
 
 test("rejects options it cannot encode", async () => {
