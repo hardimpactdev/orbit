@@ -11,6 +11,15 @@
   --m-hl10: color-mix(in srgb, var(--color-foreground) 10%, transparent);
   position: static;
   background: transparent;
+  /* A card's corners are the composer's; what is in it runs parallel, less the 3px between them. */
+  --thread-card-radius: var(--composer-radius);
+}
+/* In a message of one's own a card follows the bubble's corners. */
+.desktop-card-feed .m-user-bubble {
+  --thread-card-radius: 20px;
+}
+.desktop-card-feed .m-user-bubble .m-code-body {
+  border-radius: calc(var(--thread-card-radius) - 2 * var(--thread-card-inset));
 }
 .desktop-card-feed .m-feed,
 .desktop-card-feed .m-feed-inner,
