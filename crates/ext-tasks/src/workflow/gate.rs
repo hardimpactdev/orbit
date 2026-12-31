@@ -694,9 +694,15 @@ pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
         &workflow.step,
         Step::Agent(active) if active.candidate.is_none()
             && !active.correcting
-            && matches!(active.turn, Turn::Pending { prompt: Some(_), .. })
+            && matches!(
+                &active.turn,
+                Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } if prompt != super::failed_turn::CONTINUE_PROMPT
+            )
     ) {
-        // Sent turns keep their text. Handoff corrections stay handoff-only, and callers supply interactive follow-ups.
+        // Sent turns keep their text. Corrections, failed-turn continuations and interactive follow-ups stay as queued.
         return Ok(());
     }
     Box::pin(render(now, workflow)).await?;
@@ -710,7 +716,12 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
     };
     let candidate = match &workflow.step {
         Step::Agent(active)
-            if !active.correcting && matches!(active.turn, Turn::Pending { .. }) =>
+            if !active.correcting
+                && matches!(
+                    &active.turn,
+                    Turn::Pending { prompt, .. }
+                        if prompt.as_deref() != Some(super::failed_turn::CONTINUE_PROMPT)
+                ) =>
         {
             active.candidate.clone()
         }
@@ -734,6 +745,12 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         },
     ))
     .await?;
+    let role = if candidate.is_some() {
+        Role::Reviewer
+    } else {
+        Role::Implementer
+    };
+    let instruction = super::with_guidance(instruction, role, &workflow.review.guidance);
     let text = prompt(group, &instruction, &facts);
     if let Step::Agent(ActiveAgent {
         turn: Turn::Pending { prompt, .. },
@@ -1044,7 +1061,11 @@ async fn implement(
         workflow.review.guide(guidance);
     }
     if matches!(&workflow.step, Step::Agent(active) if active.candidate.is_none()) {
-        workflow.guide_pending();
+        if workflow.instruction.is_some() {
+            Box::pin(render(group, workflow)).await?;
+        } else if input.guidance.is_some() {
+            workflow.guide_pending();
+        }
         return tasks_progress(group.id, workflow, TaskStatus::Running).await;
     }
     let commit = gate.candidate.as_ref().ok_or_else(super::stale_check)?;

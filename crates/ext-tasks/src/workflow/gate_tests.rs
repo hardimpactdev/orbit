@@ -474,6 +474,44 @@ async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
     reviewed(&fake, task, 1, &changes_on(&sha(1), "Fix the cart.")).await;
+    // A failed check after a guided repair keeps prior guidance; stepping and editing the brief must not duplicate it.
+    let prior = "Keep helper A untouched.";
+    step(
+        &fake,
+        task,
+        json!({"action": "implement", "guidance": prior}),
+    )
+    .await
+    .unwrap();
+    answer(task, &delivery_of(&sha(2))).await;
+    let pending = pending_check(task).await.unwrap().unwrap();
+    let failed = Ok(Checked {
+        objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
+        exit_code: 7,
+        output: "boom".into(),
+        report: None,
+    });
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    let refusal = Box::pin(tasks::transaction(async {
+        Box::pin(settle_and_record(
+            task,
+            pending.handoff_id,
+            pending.commit,
+            run,
+            failed,
+        ))
+        .await
+    }))
+    .await
+    .unwrap()
+    .0
+    .unwrap();
+    assert_eq!(refusal.code, "tasks.check_failed");
     park::asked(&host, task).await.unwrap();
     super::park_tests::parked(&fake).await;
     assert_eq!(fake.power(), "asleep");
@@ -497,7 +535,8 @@ async fn a_brief_edit_during_wake_keeps_step_guidance(_app: Application) {
         sent.contains("Brief updated during wake") && !sent.contains("Fix checkout"),
         "{sent}"
     );
-    assert!(sent.contains(guidance), "{sent}");
+    assert_eq!(sent.matches(prior).count(), 1, "{sent}");
+    assert_eq!(sent.matches(guidance).count(), 1, "{sent}");
 }
 
 #[laravel::test(app = app)]
@@ -555,6 +594,31 @@ async fn a_brief_edit_preserves_handoff_corrections_retries_and_unchanged_prompt
     change_brief(task, "Updated before retry dispatch").await;
     assert_eq!(raw_state(task).await, before_noop);
     assert_eq!(interventions::view(task).await.unwrap(), before_history);
+
+    // Automatic failed-turn continuation keeps CONTINUE_PROMPT even if an earlier instruction lingered.
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut workflow.step {
+        active.correcting = false;
+        active.queue_prompt(super::failed_turn::CONTINUE_PROMPT.to_owned());
+    }
+    workflow.instruction = Some("Implement the requested work.".to_owned());
+    store::save(task, &workflow).await.unwrap();
+    change_brief(
+        task,
+        "Updated while failed-turn continuation awaits dispatch",
+    )
+    .await;
+    let after_continue = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(kept), ..
+        },
+        ..
+    }) = after_continue.step
+    else {
+        panic!("expected a pending failed-turn continuation prompt");
+    };
+    assert_eq!(kept, super::failed_turn::CONTINUE_PROMPT);
 
     // A pending handoff correction keeps its handoff-only prompt even if an earlier instruction lingered.
     let mut workflow = store::workflow(task).await.unwrap().unwrap();

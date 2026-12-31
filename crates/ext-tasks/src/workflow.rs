@@ -1452,6 +1452,19 @@ async fn queue_with(
     implementer: Option<i64>,
     pins: Pins<'_>,
 ) -> HostResult<Workflow> {
+    queue_with_guidance(group, role, candidate, instruction, &[], implementer, pins).await
+}
+
+/// [`queue_with`], keeping caller guidance out of `Workflow.instruction` so prompt re-renders apply it once.
+async fn queue_with_guidance(
+    group: &Row,
+    role: Role,
+    candidate: Option<Commit>,
+    instruction: &str,
+    guidance: &[String],
+    implementer: Option<i64>,
+    pins: Pins<'_>,
+) -> HostResult<Workflow> {
     let id = match implementer.filter(|_| role == Role::Implementer) {
         Some(agent) => {
             store::state(agent, AgentState::Idle).await?;
@@ -1468,7 +1481,8 @@ async fn queue_with(
         instruction.push_str("\n\n");
         instruction.push_str(&note);
     }
-    let prompt = prompt(group, &instruction, &facts);
+    let guided = with_guidance(instruction.clone(), role, guidance);
+    let prompt = prompt(group, &guided, &facts);
     let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
         id,
@@ -1815,7 +1829,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     None => "Resume in a restricted conversation",
                     _ => "Retry the previous failed turn",
                 };
-                let instruction = if let Some(commit) = &active.candidate {
+                let (role, instruction) = if let Some(commit) = &active.candidate {
                     let review = Box::pin(review_instruction(
                         task,
                         commit,
@@ -1826,8 +1840,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                         workflow.feedback_source.as_deref(),
                     ))
                     .await?;
-                    let instruction = format!("{previous}. {review}");
-                    with_guidance(instruction, Role::Reviewer, &workflow.review.guidance)
+                    (Role::Reviewer, format!("{previous}. {review}"))
                 } else {
                     let action = if interactive_editing {
                         INTERACTIVE_START_INSTRUCTION
@@ -1842,7 +1855,7 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                     let instruction = with_merge_round(instruction, pending_merge);
                     let instruction =
                         with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
-                    with_guidance(instruction, Role::Implementer, &workflow.review.guidance)
+                    (Role::Implementer, instruction)
                 };
                 let facts = Box::pin(context::gather(
                     &group,
@@ -1860,7 +1873,8 @@ async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<boo
                 // A new work prompt: only receipts of dispatches from here on count. It hands off the same work, so a
                 // spent correction stays spent.
                 active.handoffs.clear();
-                active.queue_prompt(prompt(&group, &instruction, &facts));
+                let guided = with_guidance(instruction.clone(), role, &workflow.review.guidance);
+                active.queue_prompt(prompt(&group, &guided, &facts));
                 workflow.instruction = group.mode.is_manual().then_some(instruction);
                 store::state(active.id, AgentState::Working).await?;
                 if let Some(draft) = &mut workflow.review.draft {
@@ -2018,12 +2032,12 @@ pub(crate) async fn failed_objective(task: i64, pending: &PendingCheck) -> HostR
 async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.pending_merge_round());
     let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
-    let prompt = with_guidance(prompt, Role::Implementer, &workflow.review.guidance);
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         group,
         Role::Implementer,
         None,
         &prompt,
+        &workflow.review.guidance,
         workflow.conflict_implementer,
         workflow.pins(),
     )
@@ -2190,12 +2204,12 @@ pub(crate) async fn begin_merge_round(
             || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let guidance = current.review.guidance;
-    let instruction = with_guidance(instruction, Role::Implementer, &guidance);
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         &group,
         Role::Implementer,
         None,
         &instruction,
+        &guidance,
         Some(implementer),
         Pins {
             round: true,
@@ -4327,13 +4341,6 @@ impl Workflow {
                 Role::Implementer,
                 &self.review.guidance,
             );
-            if let Some(instruction) = &mut self.instruction {
-                *instruction = with_guidance(
-                    std::mem::take(instruction),
-                    Role::Implementer,
-                    &self.review.guidance,
-                );
-            }
         }
     }
 
@@ -7381,7 +7388,6 @@ async fn checked_delivery(
         workflow.feedback_source.as_deref(),
     )
     .await?;
-    let instruction = with_guidance(instruction, Role::Reviewer, &workflow.review.guidance);
     let mut review = workflow.review;
     review.needs_parent_check = false;
     let fixup = workflow.feedback_base.is_some();
@@ -7416,11 +7422,12 @@ async fn checked_delivery(
         prior_approved: prior_approved.as_ref(),
         check: Some(check),
     };
-    let mut next = queue_with(
+    let mut next = queue_with_guidance(
         &group,
         Role::Reviewer,
         Some(commit),
         &instruction,
+        &review.guidance,
         None,
         pins,
     )
