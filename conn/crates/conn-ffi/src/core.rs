@@ -1107,6 +1107,13 @@ impl ConnCore {
         ))
     }
 
+    /// Starts a voice call on an existing Codex thread with the WebRTC offer `sdp`. The call
+    /// belongs to the session that is up now: without one it fails as disconnected, and it is
+    /// never sent again after a reconnect.
+    pub fn start_voice_call(&self, thread_id: String, sdp: String) -> Arc<crate::VoiceCall> {
+        crate::VoiceCall::start(&self.connection, &self.runtime_handle, &thread_id, sdp)
+    }
+
     pub async fn turn_patch(
         &self,
         thread_id: String,

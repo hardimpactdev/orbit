@@ -63,6 +63,8 @@ pub use crate::review_coordinates::{
 mod session;
 mod theme;
 mod types;
+mod voice_call;
+pub use crate::voice_call::{FfiVoiceCallEnd, FfiVoiceCallError, FfiVoiceCallEvent, VoiceCall};
 
 uniffi::setup_scaffolding!();
 

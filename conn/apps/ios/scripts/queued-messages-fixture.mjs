@@ -11,7 +11,20 @@
 // "qolder" is an older settled thread the shell leaves out: only its own stream serves it, so it
 // opens from a `conn://thread/primary/qolder` link.
 // GET /drop?ms=N closes every socket and refuses new ones for N ms, so the app reconnects.
+// The header and voice calls: "qlong" has a long title, "qbare" nothing but one, "qcall" runs on a
+// Codex instance with a name of its own, "qfake" on a Claude instance named like Codex, "qmystery" on
+// an instance the server does not list, "qworking" has a running turn and "qgoal" an active goal. A
+// second environment, "twin", has its own "qcall": it opens from `conn://thread/twin/qcall`.
+// GET /provider?env=E&thread=T&instance=I moves a thread to another provider instance.
+// GET /voice lists the starts, stops and interrupts each environment received, never their SDP.
+// GET /voice/mode?value=hold|busy|unsupported says what the next starts get: no answer, or a refusal.
+// GET /voice/offer has the held start's offer for a test that is Codex's peer, which answers with
+// POST /voice/answer. GET /voice/say?user=..&assistant=.. adds finished speech to that thread.
+// GET /voice/end?ms=N makes the server take N ms to end a call after the hang-up or a lost connection:
+// until then it refuses messages on the thread, as Conn Server does while Codex closes the call.
+// GET /accepted lists the messages it took, with their thread, and the ones it refused for a call.
 import { readFileSync } from "node:fs";
+import { createHub, toResponse } from "./thread-inventory-hub.mjs";
 
 const root = process.argv[2];
 const read = (p) => JSON.parse(readFileSync(root + "/crates/conn-state/tests/fixtures/" + p, "utf8"));
@@ -92,17 +105,35 @@ const children = childDefs.map(([title, provider, modelSelection, status, second
   };
 });
 const gitInitialized = new Set();
+const config = read("server-config-snapshot.json");
+config.config.environment.environmentId = "primary";
+// Names say nothing about the driver: only this list does.
+for (const [instanceId, driver, displayName] of [["team-review", "codex", "Team review"], ["codex-notes", "claudeAgent", "Notes"]]) {
+  const provider = config.config.providers.find((p) => p.instanceId === driver);
+  config.config.providers.push({ ...structuredClone(provider), instanceId, displayName });
+}
+const on = (instanceId) => ({ providerInstanceId: instanceId, modelSelection: { instanceId, model: "gpt-6.1-sol" } });
+const headerThreads = [
+  { id: "qlong", projectId: "project-apps", branch: "feat/a-branch-name-that-is-much-longer-than-any-phone-is-wide",
+    title: "Move every scheduled worker to the new queue without losing a single message on the way", ...on("team-review") },
+  { id: "qbare", projectId: "project-gone", branch: null, title: "Bare thread" },
+  { id: "qcall", projectId: "project-apps", branch: "feat/voice", title: "Call Codex here", ...on("team-review") },
+  { id: "qfake", projectId: "project-apps", branch: "main", title: "Claude in disguise", ...on("codex-notes") },
+  { id: "qmystery", projectId: "project-apps", branch: "main", title: "Unknown provider", ...on("codex-unlisted") },
+  { id: "qworking", projectId: "project-apps", branch: "main", title: "Codex at work", running: true, ...on("team-review") },
+  { id: "qgoal", projectId: "project-apps", branch: "main", title: "Codex with a goal", ...on("team-review"),
+    goal: { objective: "Ship the header", status: "active" } },
+];
 
-for (const [i, def] of detailsThreads.entries()) {
+for (const [i, def] of [...detailsThreads, ...headerThreads].entries()) {
   const at = iso(now + (2 - i) * 60_000);
-  const { pullRequests } = def;
+  const { running = false, ...rest } = def;
   threads.push({
-    ...base, id: def.id, title: def.title, projectId: def.projectId, branch: def.branch,
-    pullRequests,
+    ...base, pullRequests: [], ...rest,
     lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: def.id },
-    createdAt: at, updatedAt: at, latestRunCompletedAt: at, settledAt: null, status: "idle",
+    createdAt: at, updatedAt: at, latestRunCompletedAt: at, settledAt: null, status: running ? "running" : "idle",
   });
-  threadDefs.push({ id: def.id, title: def.title, running: false, queued: 0 });
+  threadDefs.push({ id: def.id, title: def.title, running, queued: 0 });
 }
 threads.push(...children);
 
@@ -115,6 +146,12 @@ const unlisted = [{
   createdAt: iso(now - 3 * 86_400_000), updatedAt: iso(now - 3 * 86_400_000),
   settledOverride: "settled", settledAt: iso(now - 3 * 86_400_000), status: "idle",
 }];
+// The other machine: the same thread id, another conversation. Its rows go by "twin/<id>" here.
+const twin = { ...threads.find((t) => t.id === "qcall"), title: "Twin on another machine", branch: "twin/main",
+  projectId: "project-notes", ...on("codex-notes") };
+threadDefs.push({ id: "twin/qcall", running: false, queued: 0 });
+const keyOf = (env, id) => (env === "primary" ? id : env + "/" + id);
+const threadOf = (key) => (key === "twin/qcall" ? twin : threads.find((t) => t.id === key) ?? unlisted.find((t) => t.id === key));
 threadDefs.push({ id: "qolder", title: unlisted[0].title, running: false, queued: 0 });
 
 const queuedTexts = [
@@ -128,6 +165,9 @@ const projections = new Map();
 const sequences = new Map();
 const subscribers = new Map(); // threadId -> [{ ws, requestId }]
 const commands = [];
+const shells = new Map(); // environment -> [{ ws, requestId }]
+const voice = { mode: "hold", log: [], calls: new Map(), endDelay: 0 };
+const accepted = [], refusedInCall = [];
 
 function message(p, run, id, role, text, at, threadId) {
   return { attachments: [], createdAt: at, createdBy: role === "user" ? "user" : "agent",
@@ -146,11 +186,13 @@ function turnItem(run, mid, role, text, at, threadId, ordinal, status = "complet
 
 function buildProjection(id) {
   const def = threadDefs.find((t) => t.id === id) ?? threadDefs[2];
-  const thread = threads.find((t) => t.id === def.id) ?? unlisted.find((t) => t.id === def.id);
+  const thread = threadOf(def.id);
   const p = structuredClone(stream.projection);
   const template = p.runs[0];
   const { pullRequests } = thread;
-  Object.assign(p.thread, { id: def.id, title: thread.title, projectId: thread.projectId, branch: thread.branch,
+  id = thread.id;
+  Object.assign(p.thread, { id, title: thread.title, projectId: thread.projectId, branch: thread.branch,
+    providerInstanceId: thread.providerInstanceId, modelSelection: thread.modelSelection, goal: thread.goal ?? null,
     worktreePath: thread.worktreePath ?? null, pullRequests: pullRequests ?? [] });
   p.turnItems = [];
   p.messages = [];
@@ -226,6 +268,70 @@ function push(id) {
   }
 }
 
+function shell(env) {
+  const rows = env === "twin" ? [twin] : threads;
+  return { kind: "snapshot", snapshot: { schemaVersion: 1, snapshotSequence: ++shellSequence, projects, threads: rows, archivedThreads: [] } };
+}
+let shellSequence = 0;
+
+function send(sub, message) {
+  try { sub.ws.send(JSON.stringify({ requestId: sub.requestId, ...message })); } catch {}
+}
+
+/// Switches a thread's provider as Conn Server does: the row and the open thread both say so.
+function switchProvider(env, id, instance) {
+  const key = keyOf(env, id);
+  Object.assign(threadOf(key), on(instance));
+  Object.assign(projection(key).thread, on(instance));
+  push(key);
+  for (const sub of shells.get(env) ?? []) send(sub, { _tag: "Chunk", values: [shell(env)] });
+}
+
+/// Ends the call on `key` and its stream. `reason` is the contract's end reason.
+function endCall(key, reason) {
+  const call = voice.calls.get(key);
+  if (!call) return;
+  voice.calls.delete(key);
+  console.log("call ended", key, reason);
+  send(call, { _tag: "Chunk", values: [{ kind: "ended", callId: call.callId, reason }] });
+  send(call, { _tag: "Exit", exit: { _tag: "Success", value: null } });
+}
+
+/// The owner is done with the call. The thread is free, and `ended` goes out, once the server is too.
+function leaveCall(key) {
+  const call = voice.calls.get(key);
+  if (!call || call.leaving) return;
+  call.leaving = true;
+  setTimeout(() => { if (voice.calls.get(key) === call) endCall(key, "stopped"); }, voice.endDelay);
+}
+
+function startCall(ws, requestId, { threadId, callId, sdp }) {
+  const env = ws.data.env, key = keyOf(env, threadId), call = { ws, requestId, callId, sdp };
+  const media = [...sdp.matchAll(/^m=(\w+)/gm)].map((m) => m[1]);
+  voice.log.push({ type: "start", env, socket: ws.data.id, threadId, media, answered: voice.mode === "hold" });
+  const fail = (cause) => send(call, { _tag: "Exit", exit: { _tag: "Failure", cause: [cause] } });
+  if (voice.mode === "unsupported") {
+    fail({ _tag: "Die", defect: { name: "ConnServerNotSupported", message: "conn-server does not support it yet" } });
+  } else if (voice.mode === "busy" || voice.calls.has(key)) {
+    fail({ _tag: "Fail", error: { _tag: "OrchestrationVoiceCallError", threadId, reason: "busy", retryable: true,
+      message: "This thread is working or in another call. Try again when it is idle." } });
+  } else {
+    voice.calls.set(key, call);
+  }
+}
+
+/// Finished speech, as Conn Server stores it: messages of the thread without a run.
+function say(key, words) {
+  const p = projection(key), at = iso(Date.now());
+  for (const [role, text] of words) {
+    const id = "voice-" + p.messages.length;
+    const run = { id: null, rootNodeId: null };
+    p.messages.push(message(p, run, id, role, text, at, p.thread.id));
+    p.turnItems.push(turnItem(run, id, role, text, at, p.thread.id, Math.max(0, ...p.turnItems.map((t) => t.ordinal)) + 1));
+  }
+  push(key);
+}
+
 /// Moves the queued run's message into `targetRun` as a started user message.
 function startMessage(p, queued, targetRun, at) {
   const msg = p.messages.find((m) => m.id === queued.userMessageId);
@@ -234,8 +340,7 @@ function startMessage(p, queued, targetRun, at) {
   p.turnItems.push(turnItem(targetRun, msg.id, "user", msg.text, at, p.thread.id, maxOrdinal + 1, "completed"));
 }
 
-function apply(cmd) {
-  const id = cmd.threadId;
+function apply(cmd, id) {
   const p = projection(id);
   const at = iso(Date.now());
   switch (cmd.type) {
@@ -287,40 +392,97 @@ function apply(cmd) {
       startMessage(p, queued, target, at);
       return null;
     }
+    case "message.dispatch": {
+      // The thread shows what it took, so the app's own row for the message goes.
+      const run = { id: null, rootNodeId: null };
+      p.messages.push(message(p, run, cmd.messageId, "user", cmd.text, at, p.thread.id));
+      p.turnItems.push(turnItem(run, cmd.messageId, "user", cmd.text, at, p.thread.id,
+        Math.max(0, ...p.turnItems.map((t) => t.ordinal)) + 1));
+      accepted.push({ thread: id, commandId: cmd.commandId, text: cmd.text });
+      return null;
+    }
     default:
       return null;
   }
 }
 
 const sockets = new Set();
-let refuseUntil = 0;
+let refuseUntil = 0, socketId = 0;
 
-const server = Bun.serve({
-  hostname: "127.0.0.1", port: Number(process.env.PORT ?? 0),
-  fetch(req, server) {
+// The Hub names both machines, and which Orbit Project each thread is filed under. The twin's thread
+// is unfiled, so it keeps its folder's name.
+const projectSync = { data: {
+  environments: ["primary", "twin"],
+  projects: [
+    { id: 7, slug: "relay", name: "Relay", icon: { kind: "lucide", name: "rocket", color: "sky" }, icon_revision: 1 },
+    { id: 8, slug: "field-notes", name: "Field Notes", icon: { kind: "emoji", emoji: "📚" }, icon_revision: 1 },
+    { id: 9, slug: "harbor", name: "Harbor", icon: null, icon_revision: 0 },
+  ],
+  filings: [["qdetails", 7], ["qcall", 8], ["qlong", 9]].map(([thread_id, project_id]) => ({
+    environment_id: "primary", thread_id, project_id, updated_at: "2026-12-01T00:00:00Z" })),
+  limits: { projects: 100, filings: 100 },
+} };
+
+const serve = (env, port) => Bun.serve({
+  hostname: "127.0.0.1", port,
+  async fetch(req, server) {
     const url = new URL(req.url);
     const path = url.pathname;
+    const query = (name) => url.searchParams.get(name);
+    if (path === "/provider") {
+      switchProvider(query("env"), query("thread"), query("instance"));
+      return Response.json({ ok: true });
+    }
+    if (path === "/voice") return Response.json(voice.log);
+    if (path === "/voice/mode") {
+      voice.mode = query("value");
+      return Response.json({ ok: true });
+    }
+    if (path === "/voice/end") {
+      voice.endDelay = Number(query("ms"));
+      return Response.json({ ok: true });
+    }
+    if (path === "/accepted") return Response.json({ accepted, refused: refusedInCall });
+    if (path === "/voice/offer") {
+      const [key, call] = [...voice.calls][0] ?? [];
+      return call ? Response.json({ key, sdp: call.sdp }) : new Response(null, { status: 404 });
+    }
+    if (path === "/voice/answer" && req.method === "POST") {
+      const [, call] = [...voice.calls][0] ?? [];
+      if (call) send(call, { _tag: "Chunk", values: [{ kind: "answer", callId: call.callId, sdp: await req.text() }] });
+      return Response.json({ ok: Boolean(call) });
+    }
+    if (path === "/voice/say") {
+      say(query("key"), [["user", query("user")], ["assistant", query("assistant")]]);
+      return Response.json({ ok: true });
+    }
     if (path === "/drop") {
       refuseUntil = Date.now() + Number(url.searchParams.get("ms") ?? 0);
       for (const ws of sockets) ws.close();
       return Response.json({ ok: true });
     }
     if (path === "/ws" && Date.now() < refuseUntil) { console.log("refused ws"); return new Response(null, { status: 503 }); }
-    if (path === "/ws" && server.upgrade(req)) return;
+    if (path === "/ws" && server.upgrade(req, { data: { env, id: ++socketId } })) return;
     if (path === "/commands") return Response.json(commands);
     if (path === "/reset") {
       gitInitialized.clear();
       projections.clear();
       sequences.clear();
       commands.length = 0;
+      for (const key of [...voice.calls.keys()]) endCall(key, "closed");
+      Object.assign(voice, { mode: "hold", log: [], endDelay: 0 });
+      accepted.length = refusedInCall.length = 0;
+      Object.assign(threadOf("qcall"), on("team-review"));
+      Object.assign(twin, on("codex-notes"));
       return Response.json({ ok: true });
     }
     if (path.endsWith("/outline")) return Response.json({ snapshotSequence: 1, markers: [] });
     if (path === "/api/auth/session") return Response.json({ authenticated: true });
     if (path === "/oauth/token") return Response.json({ access_token: "fixture" });
-    if (path === "/.well-known/conn/environment") return Response.json({ environmentId: "primary" });
-    if (path === "/api/v1/conn/me") return Response.json({ data: { id: 1, name: "phone", wireguard_ip: "127.0.0.1" } });
-    if (path === "/api/v1/conn/environments") return Response.json({ data: [] });
+    if (path === "/.well-known/conn/environment") return Response.json({ environmentId: env });
+    if (path === "/api/v1/conn/me") return Response.json({ data: { id: 1, name: "phone", wireguard_ip: "127.0.0.1", profile: null } });
+    if (path === "/api/v1/project-sync") return Response.json(projectSync);
+    if (path.startsWith("/api/v1/")) return toResponse(await hub.handle(req.method, path + url.search));
     console.log("404", path);
     return new Response(null, { status: 404 });
   },
@@ -329,13 +491,31 @@ const server = Bun.serve({
     message(ws, text) {
       for (const frame of [JSON.parse(text)].flat()) {
         if (frame._tag === "Ping") { ws.send(JSON.stringify({ _tag: "Pong" })); continue; }
+        if (frame._tag === "Interrupt") {
+          const [key] = [...voice.calls].find(([, call]) => call.ws === ws && call.requestId === frame.requestId) ?? [];
+          if (key) {
+            voice.log.push({ type: "interrupt", env: ws.data.env, socket: ws.data.id });
+            leaveCall(key);
+          }
+          continue;
+        }
         if (frame._tag !== "Request") continue;
         const chunk = (value) => ws.send(JSON.stringify({ _tag: "Chunk", requestId: frame.id, values: [value, marker] }));
         const exit = (exit) => ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
         if (frame.tag === "orchestration.subscribeShell") {
-          chunk({ kind: "snapshot", snapshot: { schemaVersion: 1, snapshotSequence: 1, projects, threads, archivedThreads: [] } });
+          shells.set(ws.data.env, [...(shells.get(ws.data.env) ?? []).filter((s) => s.ws !== ws), { ws, requestId: frame.id }]);
+          chunk(shell(ws.data.env));
+        } else if (frame.tag === "subscribeServerConfig") {
+          chunk(config);
+        } else if (frame.tag === "orchestration.startVoiceCall") {
+          startCall(ws, frame.id, frame.payload);
+        } else if (frame.tag === "orchestration.stopVoiceCall") {
+          const key = keyOf(ws.data.env, frame.payload.threadId);
+          voice.log.push({ type: "stop", env: ws.data.env, socket: ws.data.id, threadId: frame.payload.threadId });
+          exit({ _tag: "Success", value: null });
+          if (voice.calls.get(key)?.callId === frame.payload.callId) leaveCall(key);
         } else if (frame.tag === "orchestration.subscribeThread") {
-          const id = frame.payload.threadId;
+          const id = keyOf(ws.data.env, frame.payload.threadId);
           const list = (subscribers.get(id) ?? []).filter((s) => s.ws !== ws);
           list.push({ ws, requestId: frame.id });
           subscribers.set(id, list);
@@ -356,14 +536,20 @@ const server = Bun.serve({
           exit({ _tag: "Success", value: {} });
         } else if (frame.tag === "orchestration.dispatchCommand") {
           const cmd = frame.payload;
+          const key = keyOf(ws.data.env, cmd.threadId);
           commands.push(cmd);
           console.log("command", cmd.type, JSON.stringify(cmd));
-          const refused = apply(cmd);
-          if (refused) {
+          const refused = voice.calls.has(key) ? null : apply(cmd, key);
+          if (voice.calls.has(key)) {
+            refusedInCall.push({ thread: key, commandId: cmd.commandId, text: cmd.text });
+            exit({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError",
+              message: "This thread is in a voice call.",
+              cause: { _tag: "OrchestrationThreadInVoiceCallError", threadId: cmd.threadId, retryable: true } } }] });
+          } else if (refused) {
             exit({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "OrchestrationDispatchCommandError", message: refused } }] });
           } else {
-            exit({ _tag: "Success", value: { sequence: (sequences.get(cmd.threadId) ?? 1) + 1 } });
-            push(cmd.threadId);
+            exit({ _tag: "Success", value: { sequence: (sequences.get(key) ?? 1) + 1 } });
+            push(key);
           }
         } else {
           console.log("unhandled", frame.tag);
@@ -372,8 +558,19 @@ const server = Bun.serve({
     },
     close(ws) {
       sockets.delete(ws);
+      for (const [key, call] of voice.calls) if (call.ws === ws) leaveCall(key);
+      for (const [env, list] of shells) shells.set(env, list.filter((s) => s.ws !== ws));
       for (const [id, list] of subscribers) subscribers.set(id, list.filter((s) => s.ws !== ws));
     },
   },
+});
+const server = serve("primary", Number(process.env.PORT ?? 0));
+const twinServer = serve("twin", 0);
+const hub = createHub({
+  servers: {
+    primary: { kind: "node", primary: true, url: server.url.href },
+    twin: { kind: "node", label: "Twin machine", url: twinServer.url.href },
+  },
+  token: () => "fixture",
 });
 console.log("fixture", server.url.href);

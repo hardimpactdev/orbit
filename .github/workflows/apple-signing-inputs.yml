@@ -3216,6 +3216,11 @@ jobs:
           app="$derived/Build/Products/Release-iphoneos/Conn.app"
           test -d "$app"
           /usr/bin/plutil -replace OrbitAppCommit -string "$GITHUB_SHA" "$app/Info.plist"
+          # WebRTC's package ships a universal file with the arm64 slice alone. Signing takes thin code.
+          webrtc="$app/Frameworks/WebRTC.framework/WebRTC"
+          /usr/bin/lipo "$webrtc" -thin arm64 -output "$webrtc.thin"
+          mv -f "$webrtc.thin" "$webrtc"
+          chmod 755 "$webrtc"
           zip_name="conn-$VERSION-ios-arm64-unsigned.zip"
           ditto -c -k --keepParent --norsrc --noextattr --noacl "$app" "dist/unsigned/$zip_name"
           actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
@@ -3476,6 +3481,10 @@ jobs:
               b"\x7fELF", b"!<arch>\n", b"#!",
           )
 
+          # The one framework the app embeds: WebRTC, pinned in conn/apps/ios/project.yml.
+          framework = "Conn.app/Frameworks/WebRTC.framework"
+          framework_binary = framework + "/WebRTC"
+
           with zipfile.ZipFile(zip_path) as zf:
               infos = zf.infolist()
               if not infos:
@@ -3513,7 +3522,14 @@ jobs:
                       raise SystemExit(f"{zip_name}: AppleDouble entry refused {name!r}")
                   rel = name[len("Conn.app/"):].rstrip("/") if name.startswith("Conn.app/") else ""
                   if rel:
-                      parts = rel.split("/")
+                      # The rules below apply inside the framework too, from its own root on.
+                      embedded = name.startswith(framework + "/") or name.rstrip("/") in ("Conn.app/Frameworks", framework)
+                      if embedded and name.rstrip("/") in ("Conn.app/Frameworks", framework):
+                          if not info.is_dir():
+                              raise SystemExit(f"{zip_name}: {name!r} is not a directory")
+                          names.add(name)
+                          continue
+                      parts = (name[len(framework) + 1:].rstrip("/") if embedded else rel).split("/")
                       if parts[0].lower() in forbidden_top_dirs:
                           raise SystemExit(f"{zip_name}: forbidden top-level bundle entry {name!r}")
                       for part in parts:
@@ -3523,7 +3539,7 @@ jobs:
                       if not info.is_dir():
                           if any(parts[-1].lower().endswith(sfx) for sfx in forbidden_file_suffixes):
                               raise SystemExit(f"{zip_name}: forbidden file suffix {name!r}")
-                          if name != "Conn.app/Conn":
+                          if name not in ("Conn.app/Conn", framework_binary):
                               with zf.open(info, "r") as efh:
                                   head = efh.read(8)
                               if any(head.startswith(p) for p in forbidden_magic_prefixes):
@@ -3534,6 +3550,8 @@ jobs:
                   raise SystemExit(f"{zip_name}: missing Conn.app/Info.plist")
               if "Conn.app/Conn" not in names:
                   raise SystemExit(f"{zip_name}: missing Conn.app/Conn")
+              if framework_binary not in names:
+                  raise SystemExit(f"{zip_name}: missing {framework_binary}")
 
               plist = plistlib.loads(zf.read("Conn.app/Info.plist"))
               if (
@@ -3559,40 +3577,42 @@ jobs:
                   ):
                       raise SystemExit(f"{zip_name}: Info.plist contains disallowed key {key!r}")
 
-              macho = zf.read("Conn.app/Conn")
-              if len(macho) < 32:
-                  raise SystemExit(f"{zip_name}: Conn.app/Conn is truncated")
-              magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<IIIIIIII", macho, 0)
-              if magic != 0xFEEDFACF or cputype != 0x0100000C or (cpusubtype & 0x00FFFFFF) != 0 or filetype != 2:
-                  raise SystemExit(
-                      f"{zip_name}: Conn.app/Conn is not a thin arm64 MH_EXECUTE "
-                      f"(magic={hex(magic)}, cputype={hex(cputype)}, subtype={hex(cpusubtype)}, filetype={filetype})"
-                  )
-              end_cmds = 32 + sizeofcmds
-              if ncmds == 0 or end_cmds > len(macho):
-                  raise SystemExit(f"{zip_name}: Conn.app/Conn load commands out of bounds")
-              pos = 32
-              has_ios_platform = False
-              for _ in range(ncmds):
-                  if pos + 8 > end_cmds:
-                      raise SystemExit(f"{zip_name}: truncated Mach-O load command header")
-                  cmd, cmdsize = struct.unpack_from("<II", macho, pos)
-                  if cmdsize < 8 or (cmdsize % 4) != 0 or pos + cmdsize > end_cmds:
-                      raise SystemExit(f"{zip_name}: invalid Mach-O load command size {cmdsize}")
-                  if cmd == 0x32:  # LC_BUILD_VERSION
-                      if cmdsize < 24:
-                          raise SystemExit(f"{zip_name}: truncated LC_BUILD_VERSION")
-                      platform = struct.unpack_from("<I", macho, pos + 8)[0]
-                      if platform != 2:  # PLATFORM_IOS
-                          raise SystemExit(f"{zip_name}: Conn.app/Conn targets non-iOS platform {platform}")
-                      has_ios_platform = True
-                  elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS
-                      has_ios_platform = True
-                  pos += cmdsize
-              if pos != end_cmds:
-                  raise SystemExit(f"{zip_name}: Mach-O sizeofcmds mismatch")
-              if not has_ios_platform:
-                  raise SystemExit(f"{zip_name}: Conn.app/Conn lacks LC_BUILD_VERSION platform=iOS")
+              # Mach-O file types: 2 is MH_EXECUTE, 6 is MH_DYLIB.
+              for binary, expected_type, kind_name in (("Conn.app/Conn", 2, "MH_EXECUTE"), (framework_binary, 6, "MH_DYLIB")):
+                  macho = zf.read(binary)
+                  if len(macho) < 32:
+                      raise SystemExit(f"{zip_name}: {binary} is truncated")
+                  magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<IIIIIIII", macho, 0)
+                  if magic != 0xFEEDFACF or cputype != 0x0100000C or (cpusubtype & 0x00FFFFFF) != 0 or filetype != expected_type:
+                      raise SystemExit(
+                          f"{zip_name}: {binary} is not a thin arm64 {kind_name} "
+                          f"(magic={hex(magic)}, cputype={hex(cputype)}, subtype={hex(cpusubtype)}, filetype={filetype})"
+                      )
+                  end_cmds = 32 + sizeofcmds
+                  if ncmds == 0 or end_cmds > len(macho):
+                      raise SystemExit(f"{zip_name}: {binary} load commands out of bounds")
+                  pos = 32
+                  has_ios_platform = False
+                  for _ in range(ncmds):
+                      if pos + 8 > end_cmds:
+                          raise SystemExit(f"{zip_name}: truncated Mach-O load command header")
+                      cmd, cmdsize = struct.unpack_from("<II", macho, pos)
+                      if cmdsize < 8 or (cmdsize % 4) != 0 or pos + cmdsize > end_cmds:
+                          raise SystemExit(f"{zip_name}: invalid Mach-O load command size {cmdsize}")
+                      if cmd == 0x32:  # LC_BUILD_VERSION
+                          if cmdsize < 24:
+                              raise SystemExit(f"{zip_name}: truncated LC_BUILD_VERSION")
+                          platform = struct.unpack_from("<I", macho, pos + 8)[0]
+                          if platform != 2:  # PLATFORM_IOS
+                              raise SystemExit(f"{zip_name}: {binary} targets non-iOS platform {platform}")
+                          has_ios_platform = True
+                      elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS
+                          has_ios_platform = True
+                      pos += cmdsize
+                  if pos != end_cmds:
+                      raise SystemExit(f"{zip_name}: Mach-O sizeofcmds mismatch")
+                  if not has_ios_platform:
+                      raise SystemExit(f"{zip_name}: {binary} lacks LC_BUILD_VERSION platform=iOS")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"zip_name={zip_name}\n")

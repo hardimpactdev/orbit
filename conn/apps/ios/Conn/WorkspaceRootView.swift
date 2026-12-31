@@ -219,6 +219,11 @@ struct WorkspaceRootView: View {
                 }
             }
         }
+        .background {
+            ForEach(store.allOwners + [store.agentPeek.destination?.owner].compactMap(\.self), id: \.identity) { owner in
+                ProjectIdentityReader(store: owner, active: scenePhase == .active)
+            }
+        }
         .sheet(isPresented: $showingSettings) {
             SettingsRootSheet(store: store)
                 .presentationDetents([.large])
@@ -378,8 +383,6 @@ struct WorkspaceRootView: View {
             store: owner,
             threadId: threadId,
             initialTitle: summary?.title ?? "Thread",
-            initialProjectTitle: summary?.orbitProjectSlug ?? projectTitle,
-            initialBranch: summary?.branch,
             initialSettled: summary?.settled ?? false,
             onOpenThread: { childId, environment in
                 guard let scope else {
@@ -477,6 +480,22 @@ struct WorkspaceRootView: View {
             navigationPath = [.task(taskId)]
         }
     }
+}
+
+/// Reads a machine's Orbit Project names and icons whenever it connects or the app comes back.
+private struct ProjectIdentityReader: View {
+    let store: CoreStore
+    let active: Bool
+
+    var body: some View {
+        Color.clear.task(id: active ? store.liveConnection : nil) {
+            if active { await store.refreshProjectIdentity() }
+        }
+    }
+}
+
+private extension CoreStore {
+    var identity: ObjectIdentifier { ObjectIdentifier(self) }
 }
 
 /// A navigation bar title as the lab's `.m-header-title`: 17/22 semibold, and a 12/16 muted

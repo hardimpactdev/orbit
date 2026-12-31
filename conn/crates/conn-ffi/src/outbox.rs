@@ -1243,6 +1243,8 @@ pub(crate) mod tests {
             pub drop_dispatches: bool,
             pub commit_before_drop: bool,
             pub dispatch_dropped: Option<oneshot::Sender<()>>,
+            /// A voice call still holds the thread: a new message is refused and not recorded.
+            pub in_call: bool,
         }
 
         async fn wait_stop(stop: &mut Option<watch::Receiver<bool>>) {
@@ -1358,7 +1360,20 @@ pub(crate) mod tests {
                                         // before claiming pending uploads; fail without a receipt
                                         // when a pending upload expired.
                                         let seen = ledger.receipts.contains(&command);
-                                        if !seen
+                                        if !seen && ledger.in_call {
+                                            Some(FromServer::Exit {
+                                                request_id: req.id,
+                                                exit: Exit::fail(json!({
+                                                    "_tag": "OrchestrationV2DispatchCommandError",
+                                                    "message": "This thread is in a voice call. Try again after the call ends.",
+                                                    "cause": {
+                                                        "_tag": "OrchestrationThreadInVoiceCallError",
+                                                        "threadId": req.payload["threadId"],
+                                                        "retryable": true,
+                                                    },
+                                                })),
+                                            })
+                                        } else if !seen
                                             && att_ids
                                                 .iter()
                                                 .any(|id| ledger.expired_uploads.contains(id))
@@ -1607,6 +1622,55 @@ pub(crate) mod tests {
                 .len(),
             2
         );
+    }
+
+    /// The server still closes the thread's last voice call, as after a hang-up or a lost
+    /// connection: the message waits, with its ids, and lands once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_waits_while_a_voice_call_still_holds_its_thread() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let outbox = Outbox::open(
+            &dir.path().join("local.sqlite3"),
+            conn_cache::OutboxScope {
+                account: "a".to_owned(),
+                environment: "e".to_owned(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let (url, ledger) = fake::spawn().await;
+        let held = |held| ledger.lock().unwrap_or_else(|e| e.into_inner()).in_call = held;
+        held(true);
+        outbox
+            .enqueue(conn_cache::NewMessage {
+                thread_id: "t".to_owned(),
+                text: "after the call".to_owned(),
+                files: Vec::new(),
+                intent: conn_cache::SendIntent::Queue,
+                ids: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (_status, status) = watch::channel(FfiConnectionStatus::Connected);
+        let (_task, nudge, mut rows, _echo) =
+            start(outbox, dir.path().join("files"), connect_fake(url), status);
+        let waiting = rows_until(&mut rows, &nudge, "the refusal is known", |rows| {
+            rows.first().is_some_and(|row| {
+                row.state == FfiOutboxState::Failed || row.detail.is_some() && row.editable
+            })
+        })
+        .await;
+        assert_eq!(waiting[0].state, FfiOutboxState::Retrying, "{waiting:?}");
+        held(false);
+        rows_until(&mut rows, &nudge, "the server has it", |rows| {
+            rows.first()
+                .is_some_and(|row| row.state == FfiOutboxState::Queued)
+        })
+        .await;
+        let ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(ledger.posted, ["after the call"], "once");
+        let ids: HashSet<_> = ledger.dispatches.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids.len(), 1, "always the same command");
     }
 
     fn connect_fake(url: url::Url) -> Connection {

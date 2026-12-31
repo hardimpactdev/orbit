@@ -45,7 +45,7 @@ nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 [features]
 default = []
 # Exposes `vault::fake`, an in-process Vault transport for tests in this and dependent crates.
-test-support = []
+test-support = ["conn-orbit/testkit"]
 
 [lints]
 workspace = true
