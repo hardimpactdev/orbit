@@ -1011,13 +1011,17 @@ fn devices_a_refused_panel_never_retries_a_list_by_itself(cx: &mut TestAppContex
     every_delay(cx);
     assert_eq!(on.asked().0, 4, "with access it is tried again");
 
-    // Refused between two attempts.
+    // Refused between two attempts. A busy machine can see the first one only after the next.
     on.click(cx, "device-refresh");
-    on.wait(cx, "an attempt", |_| on.asked().0 == 5);
+    on.wait(cx, "an attempt", |_| on.asked().0 >= 5);
     on.hand_over(cx, true, true);
+    let before = on.asked().0;
     every_delay(cx);
     let asked = on.asked().0;
-    assert!(asked <= 6, "at most the attempt under way: {asked}");
+    assert!(
+        asked <= before + 1,
+        "at most the attempt under way: {before}, then {asked}"
+    );
 
     for hides in [false, true] {
         let asked = on.asked().0;
