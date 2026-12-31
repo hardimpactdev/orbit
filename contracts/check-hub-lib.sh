@@ -59,37 +59,29 @@ expect_ran() {
     echo "   ok  $name"
   done
 }
-# run_lanes <0|1> <folder> <function...>: each function in its own shell and process group, side by side with 1,
-# one after another with 0. A lane's output goes to <folder>/<function>.out and is printed whole, in the given
-# order. Every lane runs to its end; then any that failed fails the script. A lane is always a background job:
-# called in a condition, it would run without `set -e`.
+# run_lanes <folder> <function...>: each function in its own shell and process group, one after another. A
+# lane's output goes to <folder>/<function>.out and is printed whole when it ends. Every lane runs to its end;
+# then any that failed fails the script. A lane is a background job that is waited for: called in a condition, it
+# would run without `set -e`.
 run_lanes() {
-  local side_by_side=$1 folder=$2 lane i
-  shift 2
-  local names=("$@")
-  lane_pids=() lanes_failed=()
-  for i in "${!names[@]}"; do
-    lane=${names[$i]}
+  local folder=$1 lane status lanes_failed=()
+  shift
+  for lane in "$@"; do
     set -m
     (set +m; SECONDS=0; "$lane"; echo "   ($lane: ${SECONDS}s)") >"$folder/$lane.out" 2>&1 </dev/null &
-    lane_pids[i]=$!
+    lane_pid=$!
     set +m
-    [ "$side_by_side" = 1 ] || end_lane "$i" "$folder/$lane.out" "$lane"
+    status=0
+    wait "$lane_pid" || status=$?
+    lane_pid=
+    cat "$folder/$lane.out"
+    [ "$status" = 0 ] || { lanes_failed+=("$lane"); echo "== FAILED $lane (exit $status)"; }
   done
-  for i in "${!lane_pids[@]}"; do end_lane "$i" "$folder/${names[$i]}.out" "${names[$i]}"; done
   [ "${#lanes_failed[@]}" = 0 ] || fail "failed: ${lanes_failed[*]}"
 }
-end_lane() { # end_lane <index> <output> <function>
-  local status=0
-  wait "${lane_pids[$1]}" || status=$?
-  unset "lane_pids[$1]"
-  cat "$2"
-  [ "$status" = 0 ] || { lanes_failed+=("$3"); echo "== FAILED $3 (exit $status)"; }
-}
-# stop_lanes: for the EXIT trap. An interrupted script leaves no lane's cargo behind.
-stop_lanes() {
-  local pid
-  for pid in "${lane_pids[@]:-}"; do [ -z "$pid" ] || kill -- "-$pid" 2>/dev/null || true; done
+# stop_lane: for the EXIT trap. An interrupted script leaves no lane's cargo behind.
+stop_lane() {
+  [ -z "${lane_pid:-}" ] || kill -- "-$lane_pid" 2>/dev/null || true
 }
 # exactly_failed <step> <log> <expected failing tests, sorted, space-separated> <diagnostics...>:
 # the tests failed on exactly those tests, each binary that failed failed only on them, nothing
