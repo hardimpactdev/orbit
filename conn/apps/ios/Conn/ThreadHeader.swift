@@ -189,6 +189,8 @@ struct ThreadCallStatus: View {
                 .glassEffect(.regular, in: .rect(cornerRadius: 19))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("thread.callNotice")
+            } else if call.isEnding(on: threadId) {
+                status { progress("Ending call…") }
             }
         }
         .font(.system(size: 13, weight: .medium))
@@ -197,10 +199,11 @@ struct ThreadCallStatus: View {
         .padding(.top, 8)
         .animation(.easeOut(duration: 0.2), value: call.phase)
         .animation(.easeOut(duration: 0.2), value: call.notice)
+        .animation(.easeOut(duration: 0.2), value: call.isEnding(on: threadId))
     }
 
     private func live(_ call: VoiceCallController) -> some View {
-        HStack(spacing: 6) {
+        status {
             switch call.phase {
             case .connected:
                 Circle().fill(theme.success).frame(width: 7, height: 7)
@@ -209,13 +212,21 @@ struct ThreadCallStatus: View {
                     Text(since, style: .timer).monospacedDigit().foregroundStyle(theme.mutedForeground)
                 }
             case .reconnecting:
-                ProgressView().controlSize(.mini)
-                Text("Reconnecting…")
+                progress("Reconnecting…")
             case .connecting, .idle:
-                ProgressView().controlSize(.mini)
-                Text("Connecting…")
+                progress("Connecting…")
             }
         }
+    }
+
+    @ViewBuilder
+    private func progress(_ text: String) -> some View {
+        ProgressView().controlSize(.mini)
+        Text(text)
+    }
+
+    private func status(@ViewBuilder _ content: () -> some View) -> some View {
+        HStack(spacing: 6) { content() }
         .padding(.horizontal, 14)
         .frame(height: 32)
         .glassEffect(.regular, in: .capsule)

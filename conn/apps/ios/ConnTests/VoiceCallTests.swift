@@ -26,6 +26,7 @@ final class VoiceCallTests: XCTestCase {
         let start = try XCTUnwrap(rig.server.starts.first)
         XCTAssertEqual(start.thread, "t")
         XCTAssertTrue(start.sdp.hasPrefix("v=0\r\n") && start.sdp.contains("a=candidate:"), "a complete offer")
+        XCTAssertTrue(start.sdp.contains(" 127.0.0.1 "), "the test needs no network of its computer")
         XCTAssertEqual(Self.sections(start.sdp), ["audio", "application"], "audio and events, no video")
         XCTAssertTrue(start.sdp.contains("a=sendrecv"))
         XCTAssertEqual(microphone.captures, 0, "nothing is captured before Codex answers")
@@ -38,7 +39,7 @@ final class VoiceCallTests: XCTestCase {
         XCTAssertEqual(rig.call.phase, .connecting)
         XCTAssertNil(rig.call.connectedAt)
         start.call.send(.answer(sdp: answer))
-        try await rig.wait { rig.call.phase == .connected }
+        try await rig.waitUntilConnected()
         XCTAssertNotNil(rig.call.connectedAt)
         try await rig.wait { codex.channelLabels == ["oai-events"] }
 
@@ -74,6 +75,9 @@ final class VoiceCallTests: XCTestCase {
         XCTAssertEqual(start.call.stops, 1)
         XCTAssertFalse(microphone.isRunning, "WebRTC let the microphone and speaker go")
         XCTAssertEqual(rig.audio.log, ["activate", "deactivate"])
+
+        start.call.send(.ended(reason: .stopped))
+        try await rig.wait { rig.store.voiceCallBlock("t") == nil }
 
         let draft = rig.store.composerDraft(.thread("t"))
         draft.text = "Which word did I say?"
@@ -210,8 +214,12 @@ final class VoiceCallTests: XCTestCase {
         await waiting.call.released()
         waiting.assertReleased(calls: 1)
 
-        // Then a new call works, and the old one's end does not touch it.
+        // Once the server ended it, a new call works.
+        XCTAssertEqual(waiting.store.voiceCallBlock("t"), .ending)
+        waiting.store.startVoiceCall(threadId: "t")
+        XCTAssertEqual(waiting.call.phase, .idle)
         start.call.send(.ended(reason: .stopped))
+        try await waiting.wait { waiting.store.voiceCallBlock("t") == nil }
         _ = try await waiting.connect()
         XCTAssertEqual(waiting.server.starts.count, 2)
         waiting.call.hangUp()
@@ -262,6 +270,10 @@ final class VoiceCallTests: XCTestCase {
             XCTAssertEqual(start.call.stops, stops, name)
             await rig.call.released()
             rig.assertReleased(calls: 1, name)
+            // The thread is held exactly while the server still has a stopped call to end.
+            XCTAssertEqual(rig.call.isEnding(on: "t"), stops == 1 && !["sign-out", "another account"].contains(name), name)
+            start.call.send(.ended(reason: .stopped))
+            try await rig.wait(name) { !rig.call.isEnding(on: "t") }
         }
     }
 
@@ -358,7 +370,7 @@ final class VoiceCallTests: XCTestCase {
         XCTAssertNil(rig.store.voiceCallBlock("t"), "it can be tried again")
 
         // A message typed during a call stays a draft until it is sent after the hang-up.
-        _ = try await rig.connect()
+        let second = try await rig.connect()
         let draft = rig.store.composerDraft(.thread("t"))
         draft.text = "Later"
         _ = await rig.store.submit(draft, for: .thread("t"), to: .reply(threadId: "t", mode: .queue))
@@ -368,6 +380,8 @@ final class VoiceCallTests: XCTestCase {
         rig.call.hangUp()
         await rig.call.released()
         XCTAssertEqual(draft.text, "Later")
+        second.call.send(.ended(reason: .stopped))
+        try await rig.wait { rig.store.voiceCallBlock("t") == nil }
         XCTAssertEqual(rig.server.submissions, [], "the hang-up sends nothing")
         _ = await rig.store.submit(draft, for: .thread("t"), to: .reply(threadId: "t", mode: .queue))
         XCTAssertEqual(rig.server.submissions, ["t: Later"])
@@ -386,6 +400,60 @@ final class VoiceCallTests: XCTestCase {
         rig.publish()
         rig.show()
         XCTAssertNil(rig.store.voiceCallBlock("t"), "another connection may reach a newer server")
+    }
+
+    /// After a hang-up the server still closes the call and refuses messages. The iPhone is done at
+    /// once, but what the person sends stays in the composer until the server says the call ended.
+    func testHangUpKeepsTheDraftUntilTheServerEndedTheCall() async throws {
+        let rig = VoiceRig()
+        rig.show()
+        let start = try await rig.connect()
+        let draft = rig.store.composerDraft(.thread("t"))
+        draft.text = "Later"
+        rig.server.refuses = true
+        rig.call.hangUp()
+        XCTAssertEqual(start.call.stops, 1)
+        await rig.call.released()
+        rig.assertReleased(calls: 1, "the microphone does not wait for the server")
+        try await rig.send(draft)
+        XCTAssertEqual(draft.text, "Later", "kept while the server ends the call")
+        // Leaving and coming back changes nothing about that.
+        rig.store.closeThread("t")
+        rig.store.openThread("t")
+        rig.show()
+        try await rig.send(draft)
+        XCTAssertEqual(draft.text, "Later")
+        XCTAssertEqual(rig.server.refused, [], "nothing went out to be refused")
+        XCTAssertNotNil(rig.store.voiceCallBlock("t"), "no new call on it either")
+        // Another thread is not held.
+        let other = rig.store.composerDraft(.thread("other"))
+        other.text = "Elsewhere"
+        rig.server.refuses = false
+        try await rig.send(other, to: "other")
+        XCTAssertEqual(rig.server.submissions, ["other: Elsewhere"])
+
+        start.call.send(.ended(reason: .stopped))
+        try await rig.wait { rig.store.voiceCallBlock("t") == nil }
+        XCTAssertEqual(rig.server.submissions, ["other: Elsewhere"], "the end of the call sends nothing")
+        try await rig.send(draft)
+        try await rig.send(draft)
+        XCTAssertEqual(rig.server.submissions, ["other: Elsewhere", "t: Later"], "once, by hand")
+        XCTAssertEqual(rig.server.refused, [])
+
+        // The connection goes before the server says anything: the thread is usable again.
+        _ = try await rig.connect()
+        rig.call.hangUp()
+        rig.server.online = false
+        rig.publish()
+        rig.server.online = true
+        rig.server.connection += 1
+        rig.publish()
+        rig.show()
+        XCTAssertNil(rig.store.voiceCallBlock("t"))
+        draft.text = "After the loss"
+        try await rig.send(draft)
+        XCTAssertEqual(rig.server.submissions.last, "t: After the loss")
+        XCTAssertEqual(draft.text, "")
     }
 
     /// The same thread id on two machines: each call goes to the store it was made in.
@@ -478,6 +546,12 @@ private final class SyntheticServer: ConnSession, @unchecked Sendable {
 
     var starts: [SyntheticStart] { record.starts.withLock { $0 } }
     var submissions: [String] { record.submissions.withLock { $0 } }
+    /// Messages that arrived while the server refused them for a call.
+    var refused: [String] { record.refused.withLock { $0 } }
+    var refuses: Bool {
+        get { record.refuses.withLock { $0 } }
+        set { record.refuses.withLock { $0 = newValue } }
+    }
 
     /// Another object for the same core each time, as UniFFI returns it.
     override func core() -> ConnCore? {
@@ -505,6 +579,8 @@ private final class SyntheticServer: ConnSession, @unchecked Sendable {
 private final class SyntheticRecord: Sendable {
     let starts = Mutex<[SyntheticStart]>([])
     let submissions = Mutex<[String]>([])
+    let refused = Mutex<[String]>([])
+    let refuses = Mutex(false)
 }
 
 private final class SyntheticCore: ConnCore, @unchecked Sendable {
@@ -518,7 +594,11 @@ private final class SyntheticCore: ConnCore, @unchecked Sendable {
     override func submitComposer(target: FfiComposerTarget, key: String, text: String,
                                  files: [FfiComposerFile]) async throws -> String {
         guard case let .reply(threadId, _) = target else { throw FfiError.Closed }
-        record.submissions.withLock { $0.append(threadId + ": " + text) }
+        if record.refuses.withLock({ $0 }) {
+            record.refused.withLock { $0.append(threadId + ": " + text) }
+        } else {
+            record.submissions.withLock { $0.append(threadId + ": " + text) }
+        }
         return threadId
     }
     override func probe(rebindQuic: Bool) {}
@@ -599,6 +679,11 @@ private final class CountingMicrophone: DictationMicrophone, @unchecked Sendable
     func speak() { sink.withLock { $0 }?(Array(repeating: 1, count: 1600)) }
 }
 
+private final class PeerBox: Sendable {
+    private let peer = Mutex<RealtimePeer?>(nil)
+    func withLock<R: Sendable>(_ body: (inout sending RealtimePeer?) -> R) -> R { peer.withLock { body(&$0) } }
+}
+
 /// A store on a synthetic server and phone, with thread "t" open.
 @MainActor
 private final class VoiceRig {
@@ -608,6 +693,8 @@ private final class VoiceRig {
     let microphones: MicrophoneAccess
     let store: CoreStore
     private(set) var permissionAnswers: [CheckedContinuation<Bool, Never>] = []
+    /// The call's real peer, when the rig uses WebRTC.
+    private let peers = PeerBox()
     private var environment = VoiceCallEnvironment()
     private var revision: UInt64 = 0
 
@@ -630,9 +717,10 @@ private final class VoiceRig {
 
     /// Real WebRTC on a synthetic device, with time for its handshake.
     func useWebRTC(_ device: SyntheticAudioDevice) {
-        environment.media = {
-            try RealtimePeer(webRTC: RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: nil, audioDevice: device),
-                             changed: $0)
+        environment.media = { [peers] in
+            let peer = try RealtimePeer(webRTC: .synthetic(device), changed: $0)
+            peers.withLock { $0 = peer }
+            return peer
         }
         environment.answerLimit = .seconds(15)
         environment.connectLimit = .seconds(15)
@@ -647,6 +735,10 @@ private final class VoiceRig {
     }
 
     func publish() { store.handleState(server.state()) }
+
+    func send(_ draft: ComposerDraft, to thread: String = "t") async throws {
+        _ = await store.submit(draft, for: .thread(thread), to: .reply(threadId: thread, mode: .queue))
+    }
 
     /// A call the server answered, whose peer is still connecting.
     func start() async throws -> SyntheticStart {
@@ -674,6 +766,19 @@ private final class VoiceRig {
         XCTAssertEqual(audio.log, Array(repeating: ["activate", "deactivate"], count: calls).flatMap(\.self), name,
                        file: file, line: line)
         XCTAssertNotNil(microphones.take(.call), name, file: file, line: line)
+    }
+
+    /// Waits for a usable call. A call that ends instead fails at once, with where WebRTC stood.
+    func waitUntilConnected(file: StaticString = #filePath, line: UInt = #line) async throws {
+        var state = ""
+        for _ in 0..<3000 {
+            if call.phase == .connected { return }
+            guard call.isActive else { break }
+            state = peers.withLock { $0?.summary } ?? "no peer"
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Not connected: phase=\(call.phase) notice=\(call.notice ?? "none") last \(state)", file: file, line: line)
+        throw CancellationError()
     }
 
     func wait(_ name: String = "", file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {

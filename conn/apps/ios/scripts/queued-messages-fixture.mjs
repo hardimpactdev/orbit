@@ -20,6 +20,9 @@
 // GET /voice/mode?value=hold|busy|unsupported says what the next starts get: no answer, or a refusal.
 // GET /voice/offer has the held start's offer for a test that is Codex's peer, which answers with
 // POST /voice/answer. GET /voice/say?user=..&assistant=.. adds finished speech to that thread.
+// GET /voice/end?ms=N makes the server take N ms to end a call after the hang-up or a lost connection:
+// until then it refuses messages on the thread, as Conn Server does while Codex closes the call.
+// GET /accepted lists the messages it took, with their thread, and the ones it refused for a call.
 import { readFileSync } from "node:fs";
 import { createHub, toResponse } from "./thread-inventory-hub.mjs";
 
@@ -163,7 +166,8 @@ const sequences = new Map();
 const subscribers = new Map(); // threadId -> [{ ws, requestId }]
 const commands = [];
 const shells = new Map(); // environment -> [{ ws, requestId }]
-const voice = { mode: "hold", log: [], calls: new Map() };
+const voice = { mode: "hold", log: [], calls: new Map(), endDelay: 0 };
+const accepted = [], refusedInCall = [];
 
 function message(p, run, id, role, text, at, threadId) {
   return { attachments: [], createdAt: at, createdBy: role === "user" ? "user" : "agent",
@@ -288,8 +292,17 @@ function endCall(key, reason) {
   const call = voice.calls.get(key);
   if (!call) return;
   voice.calls.delete(key);
+  console.log("call ended", key, reason);
   send(call, { _tag: "Chunk", values: [{ kind: "ended", callId: call.callId, reason }] });
   send(call, { _tag: "Exit", exit: { _tag: "Success", value: null } });
+}
+
+/// The owner is done with the call. The thread is free, and `ended` goes out, once the server is too.
+function leaveCall(key) {
+  const call = voice.calls.get(key);
+  if (!call || call.leaving) return;
+  call.leaving = true;
+  setTimeout(() => { if (voice.calls.get(key) === call) endCall(key, "stopped"); }, voice.endDelay);
 }
 
 function startCall(ws, requestId, { threadId, callId, sdp }) {
@@ -379,6 +392,15 @@ function apply(cmd, id) {
       startMessage(p, queued, target, at);
       return null;
     }
+    case "message.dispatch": {
+      // The thread shows what it took, so the app's own row for the message goes.
+      const run = { id: null, rootNodeId: null };
+      p.messages.push(message(p, run, cmd.messageId, "user", cmd.text, at, p.thread.id));
+      p.turnItems.push(turnItem(run, cmd.messageId, "user", cmd.text, at, p.thread.id,
+        Math.max(0, ...p.turnItems.map((t) => t.ordinal)) + 1));
+      accepted.push({ thread: id, commandId: cmd.commandId, text: cmd.text });
+      return null;
+    }
     default:
       return null;
   }
@@ -416,6 +438,11 @@ const serve = (env, port) => Bun.serve({
       voice.mode = query("value");
       return Response.json({ ok: true });
     }
+    if (path === "/voice/end") {
+      voice.endDelay = Number(query("ms"));
+      return Response.json({ ok: true });
+    }
+    if (path === "/accepted") return Response.json({ accepted, refused: refusedInCall });
     if (path === "/voice/offer") {
       const [key, call] = [...voice.calls][0] ?? [];
       return call ? Response.json({ key, sdp: call.sdp }) : new Response(null, { status: 404 });
@@ -443,7 +470,8 @@ const serve = (env, port) => Bun.serve({
       sequences.clear();
       commands.length = 0;
       for (const key of [...voice.calls.keys()]) endCall(key, "closed");
-      Object.assign(voice, { mode: "hold", log: [] });
+      Object.assign(voice, { mode: "hold", log: [], endDelay: 0 });
+      accepted.length = refusedInCall.length = 0;
       Object.assign(threadOf("qcall"), on("team-review"));
       Object.assign(twin, on("codex-notes"));
       return Response.json({ ok: true });
@@ -467,7 +495,7 @@ const serve = (env, port) => Bun.serve({
           const [key] = [...voice.calls].find(([, call]) => call.ws === ws && call.requestId === frame.requestId) ?? [];
           if (key) {
             voice.log.push({ type: "interrupt", env: ws.data.env, socket: ws.data.id });
-            endCall(key, "stopped");
+            leaveCall(key);
           }
           continue;
         }
@@ -485,7 +513,7 @@ const serve = (env, port) => Bun.serve({
           const key = keyOf(ws.data.env, frame.payload.threadId);
           voice.log.push({ type: "stop", env: ws.data.env, socket: ws.data.id, threadId: frame.payload.threadId });
           exit({ _tag: "Success", value: null });
-          if (voice.calls.get(key)?.callId === frame.payload.callId) endCall(key, "stopped");
+          if (voice.calls.get(key)?.callId === frame.payload.callId) leaveCall(key);
         } else if (frame.tag === "orchestration.subscribeThread") {
           const id = keyOf(ws.data.env, frame.payload.threadId);
           const list = (subscribers.get(id) ?? []).filter((s) => s.ws !== ws);
@@ -513,6 +541,7 @@ const serve = (env, port) => Bun.serve({
           console.log("command", cmd.type, JSON.stringify(cmd));
           const refused = voice.calls.has(key) ? null : apply(cmd, key);
           if (voice.calls.has(key)) {
+            refusedInCall.push({ thread: key, commandId: cmd.commandId, text: cmd.text });
             exit({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError",
               message: "This thread is in a voice call.",
               cause: { _tag: "OrchestrationThreadInVoiceCallError", threadId: cmd.threadId, retryable: true } } }] });
@@ -529,7 +558,7 @@ const serve = (env, port) => Bun.serve({
     },
     close(ws) {
       sockets.delete(ws);
-      for (const [key, call] of voice.calls) if (call.ws === ws) voice.calls.delete(key);
+      for (const [key, call] of voice.calls) if (call.ws === ws) leaveCall(key);
       for (const [env, list] of shells) shells.set(env, list.filter((s) => s.ws !== ws));
       for (const [id, list] of subscribers) subscribers.set(id, list.filter((s) => s.ws !== ws));
     },

@@ -21,7 +21,8 @@ struct VoiceCallEnvironment {
 /// and ends it with the thread, the connection or the foreground.
 ///
 /// Every way out goes through `finish`. It counts the call out first, so a late permission, offer,
-/// answer or peer event of an ended call finds another generation and does nothing.
+/// answer or peer event of an ended call finds another generation and does nothing. The microphone
+/// is free at once; the thread is free when the server has ended the call too (`isEnding`).
 @MainActor @Observable
 final class VoiceCallController {
     enum Phase: Equatable {
@@ -41,6 +42,17 @@ final class VoiceCallController {
     private(set) var connectedAt: Date?
     /// The connection whose server turned out to have no voice calls.
     private(set) var unsupportedConnection: UInt64?
+
+    /// Calls that are over here while the server still closes them, by thread. Codex may need some
+    /// seconds for the last words. Until then the server refuses messages and calls on the thread.
+    private var ending: [String: Ending] = [:]
+
+    private struct Ending {
+        let call: VoiceCall
+        let connection: UInt64?
+    }
+
+    func isEnding(on thread: String) -> Bool { ending[thread] != nil }
 
     var isActive: Bool { phase != .idle }
     func isActive(on thread: String) -> Bool { isActive && threadId == thread }
@@ -62,7 +74,7 @@ final class VoiceCallController {
 
     /// Starts one call. `signal` sends the offer on the connection the call belongs to.
     func start(thread: String, connection: UInt64, signal: @escaping @MainActor (String) throws -> VoiceCall) {
-        guard phase == .idle, unsupportedConnection != connection else { return }
+        guard phase == .idle, !isEnding(on: thread), unsupportedConnection != connection else { return }
         generation += 1
         phase = .connecting
         threadId = thread
@@ -82,8 +94,15 @@ final class VoiceCallController {
         if reason == nil { notice = nil }
     }
 
+    /// The store left its server: the thread ids of its calls mean nothing on the next one.
+    func leaveServer() {
+        end()
+        ending = [:]
+    }
+
     /// The store's connection changed: a call lives only on the one it started on.
     func connectionChanged(to current: UInt64?) {
+        ending = ending.filter { $0.value.connection == current }
         guard isActive, connection != current else { return }
         // The server ended the call with the connection: there is nothing to stop.
         signaling = nil
@@ -125,33 +144,45 @@ final class VoiceCallController {
             let call = try signal(offer)
             signaling = call
             arm(environment.answerLimit, Text.notConnected, id)
-            while let event = try await call.next() {
-                guard generation == id else { return }
+            await follow(call, id)
+        } catch {
+            guard generation == id else { return }
+            finish((error as? FfiVoiceCallError).map(Text.refused) ?? Text.notConnected)
+        }
+    }
+
+    /// Reads the server's side of the call to its end, also past the hang-up: until then the
+    /// server holds the thread.
+    private func follow(_ call: VoiceCall, _ id: Int) async {
+        var message = Text.ended(.closed)
+        do {
+            reading: while let event = try await call.next() {
                 switch event {
                 case let .answer(sdp):
-                    try await media.accept(answer: sdp)
-                    guard generation == id else { return }
+                    guard generation == id else { continue }
+                    do { try await media?.accept(answer: sdp) } catch {
+                        if generation == id { finish(Text.notConnected) }
+                        continue
+                    }
+                    guard generation == id else { continue }
                     answered = true
                     arm(environment.connectLimit, Text.notConnected, id)
                     mediaChanged(id)
                 case let .ended(reason):
-                    signaling = nil
-                    return finish(Text.ended(reason))
+                    message = Text.ended(reason)
+                    break reading
                 }
             }
-            guard generation == id else { return }
-            signaling = nil
-            finish(Text.ended(.closed))
-        } catch let error as FfiVoiceCallError {
-            // The server ended the call with this answer.
-            guard generation == id else { return }
-            signaling = nil
-            if error == .Unavailable { unsupportedConnection = connection }
-            finish(Text.refused(error))
         } catch {
-            guard generation == id else { return }
-            finish(Text.notConnected)
+            let error = error as? FfiVoiceCallError ?? .Failed
+            if error == .Unavailable, generation == id { unsupportedConnection = connection }
+            message = Text.refused(error)
         }
+        ending = ending.filter { $0.value.call !== call }
+        guard generation == id else { return }
+        // The server ended the call: there is nothing to stop.
+        signaling = nil
+        finish(message)
     }
 
     private func mediaChanged(_ id: Int) {
@@ -193,10 +224,13 @@ final class VoiceCallController {
         notice = message
         connectedAt = nil
         answered = false
-        connection = nil
         deadline?.cancel()
-        signaling?.stop()
+        if let signaling, let threadId {
+            signaling.stop()
+            ending[threadId] = Ending(call: signaling, connection: connection)
+        }
         signaling = nil
+        connection = nil
         let (media, audio, lease) = (media, audio, lease)
         (self.media, self.audio, self.lease) = (nil, nil, nil)
         guard lease != nil else { return }
@@ -228,6 +262,7 @@ extension VoiceCallController {
         static let interrupted = "Another app took the microphone, so the call ended."
         static let audioFailed = "The microphone could not start, so the call ended."
         static let background = "The call ended when you left Conn."
+        static let stillEnding = "The call is still ending. Your message stays here. Send it again in a moment."
         static let hangUpFirst = "Hang up before you send. Your message stays here."
 
         static func ended(_ reason: FfiVoiceCallEnd) -> String? {

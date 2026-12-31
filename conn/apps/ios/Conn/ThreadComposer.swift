@@ -14,6 +14,8 @@ struct ThreadComposerArea: View {
     let readingHistory: Bool
     /// A voice call is on: what the person types waits until they hang up.
     let inCall: Bool
+    /// The call is over here, and the server still closes it: it takes no message yet.
+    let callEnding: Bool
     let viewHeight: CGFloat
     let model: ComposerModel
     let onModelChip: () -> Void
@@ -95,7 +97,11 @@ struct ThreadComposerArea: View {
 
     /// During a call the server takes no message and no answer sent as one. A question of a run
     /// that works is waiting for its answer, also when the person asked for that run by voice.
-    private var keepsForAfterCall: Bool { inCall && !(pendingQuestion != nil && isWorking) }
+    private var keepsForAfterCall: Bool { (inCall || callEnding) && !(pendingQuestion != nil && isWorking) }
+
+    private func keepForAfterCall() {
+        if inCall { asksToHangUp = true } else { composer.error = VoiceCallController.Text.stillEnding }
+    }
 
     var body: some View {
         GlassEffectContainer(spacing: 8) {
@@ -130,7 +136,7 @@ struct ThreadComposerArea: View {
                         UISelectionFeedbackGenerator().selectionChanged()
                         setQuestionStep(step, for: question)
                     },
-                    onSubmit: { if keepsForAfterCall { asksToHangUp = true } else { submitQuestion(question) } },
+                    onSubmit: { if keepsForAfterCall { keepForAfterCall() } else { submitQuestion(question) } },
                     onDismiss: { dismissQuestion(question) }
                 )
                 .modifier(ComposerDeck(remaining: question.questions.count - Int(panel.step)))
@@ -152,7 +158,7 @@ struct ThreadComposerArea: View {
                 canSend: composerCanSend,
                 allowsDictation: !inCall,
                 onSend: {
-                    if keepsForAfterCall { asksToHangUp = true } else if composer.queuedEdit != nil {
+                    if keepsForAfterCall { keepForAfterCall() } else if composer.queuedEdit != nil {
                         Task { await store.saveQueuedEdit(threadId: threadId) }
                     } else if let question = pendingQuestion, let panel = questionPanelModel {
                         if hasDraft {
@@ -206,6 +212,9 @@ struct ThreadComposerArea: View {
             Button("Keep talking", role: .cancel) {}
         } message: {
             Text("Your message stays in the composer. Send it after the call.")
+        }
+        .onChange(of: callEnding) { _, ending in
+            if !ending, composer.error == VoiceCallController.Text.stillEnding { composer.error = nil }
         }
         .onChange(of: pendingQuestion?.requestId) { _, current in
             // Drafts of answered, skipped or expired questions go (`pruneResolvedRequestDrafts`).

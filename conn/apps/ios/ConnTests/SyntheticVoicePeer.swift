@@ -23,7 +23,7 @@ final class SyntheticVoicePeer: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var interruptions: Int { interrupted.withLock { $0 } }
 
     override init() {
-        webRTC = RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: nil, audioDevice: device)
+        webRTC = .synthetic(device)
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
         peer = webRTC.peerConnection(with: configuration, constraints: Self.constraints, delegate: nil)!

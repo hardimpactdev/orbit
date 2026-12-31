@@ -117,4 +117,23 @@ final class SyntheticAudioDevice: NSObject, RTCAudioDevice, @unchecked Sendable 
         if played { onTone.withLock { $0 }?() }
     }
 }
+
+extension RTCPeerConnectionFactory {
+    /// WebRTC on `device` between two peers of this computer, over loopback alone. By default WebRTC
+    /// leaves loopback out and uses the computer's network addresses, which on a machine with a VPN or
+    /// a firewall need not reach themselves: the peers then never connect.
+    static func synthetic(_ device: SyntheticAudioDevice) -> RTCPeerConnectionFactory {
+        let made = RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: nil, audioDevice: device)
+        let options = RTCPeerConnectionFactoryOptions()
+        options.ignoreLoopbackNetworkAdapter = false
+        options.ignoreEthernetNetworkAdapter = true
+        options.ignoreWiFiNetworkAdapter = true
+        options.ignoreVPNNetworkAdapter = true
+        options.ignoreCellularNetworkAdapter = true
+        // The system's network monitor does not list loopback, and WebRTC drops what it does not list.
+        options.disableNetworkMonitor = true
+        made.setOptions(options)
+        return made
+    }
+}
 #endif

@@ -13,7 +13,8 @@
 //!   on, so the entry keeps its ids and accepts no edit or cancel until the server answers.
 //! - [`OutboxState::Retrying`]: a dispatch ended without an answer (connection lost, timeout,
 //!   process death). It goes again with the same ids: the server answers a repeat from its
-//!   receipt for the `commandId`, so the message lands once.
+//!   receipt for the `commandId`, so the message lands once. An entry the server put off for a
+//!   voice call waits here too: the server has nothing of it, so it can still change.
 //! - [`OutboxState::Accepted`]: the server took it. It shows as queued on the server until the
 //!   thread's own row for `messageId` arrives, which removes the entry ([`Outbox::reconcile`]).
 //!   Acceptance does not mean a turn started.
@@ -63,6 +64,9 @@ CREATE TABLE IF NOT EXISTS legacy_outbox_imports (
 pub const RETRY_BASE_MS: i64 = 1_000;
 /// The longest wait between retries.
 pub const RETRY_MAX_MS: i64 = 60_000;
+/// The longest wait of a message that a voice call holds back: the server frees the thread within
+/// seconds of the hang-up.
+pub const HELD_RETRY_MAX_MS: i64 = 5_000;
 /// How long an accepted entry waits for its thread's row before a restart drops it.
 pub const ACCEPTED_KEEP_MS: i64 = 10 * 60_000;
 
@@ -178,7 +182,7 @@ pub struct OutboxEntry {
     pub files: Vec<OutboxFile>,
     pub intent: SendIntent,
     pub state: OutboxState,
-    /// A dispatch of these ids was started at least once: the server may have them.
+    /// A dispatch of these ids was started, and the server may have them.
     pub dispatched: bool,
     pub attempts: i64,
     /// Why the last dispatch failed, for the row. Never the message text.
@@ -196,7 +200,8 @@ impl OutboxEntry {
     pub fn editable(&self) -> bool {
         match self.state {
             OutboxState::Pending | OutboxState::Rejected => true,
-            OutboxState::Sending | OutboxState::Retrying | OutboxState::Accepted => false,
+            OutboxState::Retrying => !self.dispatched,
+            OutboxState::Sending | OutboxState::Accepted => false,
         }
     }
 
@@ -230,6 +235,9 @@ pub enum Delivery {
     Unsendable(String),
     /// No answer: it may have landed. Goes again with the same ids.
     NoAnswer(String),
+    /// A voice call still holds the thread. The server took and recorded nothing: it goes again
+    /// with the same ids.
+    Held(String),
 }
 
 /// Why a change was refused.
@@ -884,8 +892,14 @@ impl Outbox {
                 let Some(attempts) = attempts else {
                     return Ok(None);
                 };
+                let nothing_there = matches!(delivery, Delivery::Held(_));
                 let (state, error, retry_at) = match delivery {
                     Delivery::Accepted => ("accepted", None, 0),
+                    Delivery::Held(error) => (
+                        "retrying",
+                        Some(error),
+                        now + retry_delay_ms(attempts).min(HELD_RETRY_MAX_MS),
+                    ),
                     Delivery::Rejected(error) | Delivery::Unsendable(error) => {
                         ("rejected", Some(error), 0)
                     }
@@ -894,13 +908,15 @@ impl Outbox {
                     }
                 };
                 let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE outbox SET state = ?, error = ?, retry_at = ?, updated_at = ?
+                    "UPDATE outbox SET state = ?, error = ?, retry_at = ?, updated_at = ?,
+                       dispatched = CASE WHEN ? THEN 0 ELSE dispatched END
                      WHERE account = ? AND env = ? AND message_id = ? RETURNING {COLUMNS}"
                 )))
                 .bind(state)
                 .bind(error)
                 .bind(retry_at)
                 .bind(now)
+                .bind(nothing_there)
                 .bind(&scope.account)
                 .bind(&scope.environment)
                 .bind(&message_id)
@@ -985,8 +1001,10 @@ impl Outbox {
                 if !current.editable() {
                     return Ok(Err(OutboxError::InFlight));
                 }
-                // Ids the server refused stay refused: an edit of one is a new message.
-                let (command_id, new_message_id) = if current.dispatched {
+                // Ids the server refused stay refused, and a waiting retry's ids are the old text's:
+                // an edit of one is a new message.
+                let retrying = current.state == OutboxState::Retrying;
+                let (command_id, new_message_id) = if current.dispatched || retrying {
                     fresh
                 } else {
                     (current.command_id.clone(), current.message_id.clone())
@@ -1023,7 +1041,8 @@ impl Outbox {
             Box::pin(async move {
                 let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM outbox WHERE account = ? AND env = ? AND message_id = ?
-                           AND state IN ('pending', 'rejected') RETURNING {COLUMNS}"
+                           AND (state IN ('pending', 'rejected')
+                             OR (state = 'retrying' AND dispatched = 0)) RETURNING {COLUMNS}"
                 )))
                 .bind(&scope.account)
                 .bind(&scope.environment)
@@ -1153,12 +1172,24 @@ pub trait Transport: Sync {
     ) -> impl std::future::Future<Output = Result<conn_contract::ChatAttachment, UploadFailure>> + Send;
 }
 
-/// How a `dispatchCommand` error settles an entry: only a server answer is terminal.
+/// Whether the server refused a message only because a voice call holds the thread. It records no
+/// receipt for that, so the same command goes through later (`apps/server/docs/voice-calls.md`,
+/// "Messages during a call").
+fn held_by_call(cause: &Value) -> bool {
+    let why = &cause[0]["error"]["cause"];
+    why["_tag"] == "OrchestrationThreadInVoiceCallError" && why["retryable"] == true
+}
+
+/// How a `dispatchCommand` error settles an entry: only a server answer is terminal, and not the
+/// one that a voice call holds the thread.
 #[must_use]
 pub fn delivery_of(result: &Result<Value, conn_client::ClientError>) -> Delivery {
     use conn_client::ClientError;
     match result {
         Ok(_) => Delivery::Accepted,
+        Err(ClientError::Rpc(cause)) if held_by_call(cause) => Delivery::Held(
+            "This thread is in a voice call. The message goes when the call has ended.".to_owned(),
+        ),
         // The server answered with a refusal and keeps it in the receipt: these ids are spent.
         Err(err @ (ClientError::Rpc(_) | ClientError::Codec(_) | ClientError::InvalidUrl(_))) => {
             Delivery::Rejected(format!("The server refused this message: {err}"))

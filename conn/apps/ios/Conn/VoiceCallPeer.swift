@@ -73,7 +73,7 @@ final class RealtimePeer: NSObject, VoiceMedia, RTCPeerConnectionDelegate, RTCDa
         if ProcessInfo.processInfo.environment["CONN_TEST_VOICE_AUDIO"] == "synthetic" {
             let device = SyntheticAudioDevice()
             device.speaking = true
-            return RTCPeerConnectionFactory(encoderFactory: nil, decoderFactory: nil, audioDevice: device)
+            return .synthetic(device)
         }
         #endif
         // No codec factories: a call has no video.
@@ -91,6 +91,16 @@ final class RealtimePeer: NSObject, VoiceMedia, RTCPeerConnectionDelegate, RTCDa
         case (.connected, .open): .usable
         default: .connecting
         }
+    }
+
+    /// Where the connection stands, for a failure message: states only, never SDP or an address.
+    var summary: String {
+        func name(_ names: [String], _ value: Int) -> String { names.indices.contains(value) ? names[value] : "\(value)" }
+        let connection = name(["new", "connecting", "connected", "disconnected", "failed", "closed"], peer.connectionState.rawValue)
+        let ice = name(["new", "checking", "connected", "completed", "failed", "disconnected", "closed"], peer.iceConnectionState.rawValue)
+        let gathering = name(["new", "gathering", "complete"], peer.iceGatheringState.rawValue)
+        let events = name(["connecting", "open", "closing", "closed"], channel.readyState.rawValue)
+        return "connection=\(connection) ice=\(ice) gathering=\(gathering) channel=\(events)"
     }
 
     func offer() async throws -> String {

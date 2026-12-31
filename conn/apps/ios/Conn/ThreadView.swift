@@ -466,6 +466,7 @@ struct ThreadView: View {
             Int(viewSize.height.rounded()),
             composerModel,
             inCall,
+            store.voiceCall.isEnding(on: threadId),
             theme.themeId
         )
     }
@@ -483,6 +484,7 @@ struct ThreadView: View {
             isWorking: isWorking,
             readingHistory: readingHistory,
             inCall: inCall,
+            callEnding: store.voiceCall.isEnding(on: threadId),
             viewHeight: viewSize.height,
             model: composerModel,
             onModelChip: { showingModelPicker = true },

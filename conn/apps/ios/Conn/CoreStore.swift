@@ -890,11 +890,12 @@ final class CoreStore {
 
     /// Why the phone of the open thread cannot start a call now.
     enum VoiceCallBlock: Equatable {
-        case notConnected, working, goal, sending, unsupported
+        case notConnected, ending, working, goal, sending, unsupported
 
         var hint: String {
             switch self {
             case .notConnected: "Not connected"
+            case .ending: "The last call is still ending"
             case .working: "Codex is working"
             case .goal: "Codex is working toward a goal"
             case .sending: "A message is on its way"
@@ -906,6 +907,7 @@ final class CoreStore {
     func voiceCallBlock(_ threadId: String) -> VoiceCallBlock? {
         guard let connection = liveConnection, let thread = openThread, thread.threadId == threadId else { return .notConnected }
         if voiceCall.unsupportedConnection == connection { return .unsupported }
+        if voiceCall.isEnding(on: threadId) { return .ending }
         if thread.working { return .working }
         switch thread.openState.goal?.status {
         case .active, .checking: return .goal
@@ -1083,8 +1085,10 @@ final class CoreStore {
         // needs the server now.
         guard sender.status == .connected || reply, let core = sender.core, drafts[draftKey] === draft,
               draft.hasContent, !draft.locked else { return nil }
-        if case let .reply(threadId, _) = target, voiceCall.isActive(on: threadId) {
-            draft.error = VoiceCallController.Text.hangUpFirst
+        // The server refuses messages until it has ended the thread's call, not only until the hang-up.
+        if case let .reply(threadId, _) = target, voiceCall.isActive(on: threadId) || voiceCall.isEnding(on: threadId) {
+            draft.error = voiceCall.isActive(on: threadId)
+                ? VoiceCallController.Text.hangUpFirst : VoiceCallController.Text.stillEnding
             return nil
         }
         draft.error = nil
@@ -1702,7 +1706,7 @@ final class CoreStore {
     }
 
     func disconnect() {
-        voiceCall.end()
+        voiceCall.leaveServer()
         supersedeLinks()
         imageThumbnails.clear()
         discardComposerDrafts()
@@ -1998,7 +2002,7 @@ final class CoreStore {
             hasFleetAnswer = false
             orbitOff = false
             hasPrimaryInventory = false
-            voiceCall.end()
+            voiceCall.leaveServer()
             openThread = nil
             coveredThread = nil
             openThreadId = nil
