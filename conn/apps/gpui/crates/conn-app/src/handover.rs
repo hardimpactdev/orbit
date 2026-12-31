@@ -1058,7 +1058,7 @@ pub(crate) fn hide_all() {
 }
 
 /// When process `pid` started, in microseconds since the epoch.
-fn process_start_time(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         mac::process_start_time(pid)

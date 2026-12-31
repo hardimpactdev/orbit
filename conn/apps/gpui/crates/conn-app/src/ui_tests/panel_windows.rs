@@ -199,8 +199,9 @@ impl World {
                     .iter()
                     .find(|element| name_of(element).starts_with(&tab))
                     .unwrap_or_else(|| panic!("no tab {place}"))
-                    .bounds()
-                    .center();
+                    .bounds();
+                // Low on the tab, so the menu leaves the rest of the bar free.
+                let at = point(at.center().x, at.bottom() - px(2.0));
                 window.pointer_down(at, gpui_kit::MouseButton::Right, cx);
                 window.pointer_up(at, gpui_kit::MouseButton::Right, cx);
                 window.render_frame(cx);
@@ -968,7 +969,7 @@ fn panel_windows_come_back_after_a_restart(cx: &mut TestAppContext) {
         let mode = std::fs::metadata(&file).expect("it").permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "private");
     }
-    // The test platform has one display, so this window was on one that is gone now.
+    // That display is gone now.
     saved.set_window(&second, elsewhere);
     std::fs::write(&file, saved.to_json()).expect("written");
 
@@ -1010,6 +1011,37 @@ fn panel_windows_come_back_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(placed.0.size, size(px(640.0), px(480.0)));
     assert!(placed.1.contains(&placed.0.origin), "{placed:?}");
     assert!(placed.1.contains(&placed.0.bottom_right()), "{placed:?}");
+}
+
+/// A window saved on a second display is opened there while that is attached, and whole on the
+/// other one when it is not. The test platform opens every window on its first display, so this is
+/// what the app asks for.
+#[gpui_kit::test]
+fn a_window_on_a_second_display_is_opened_there(cx: &mut TestAppContext) {
+    use crate::session_state::{SavedWindowBounds, place_on_displays};
+    let second = gpui_kit::DisplayId::new(2);
+    cx.simulate_display_added(second, None);
+    let (first, uuid) = cx.update(|cx| {
+        let displays = cx.displays();
+        let display = displays.iter().find(|display| display.id() == second);
+        let uuid = display.expect("attached").uuid().expect("its own id");
+        (cx.primary_display().expect("a display").id(), uuid)
+    });
+    let saved = SavedWindowBounds::from_group(&conn_state::GroupWindowBounds {
+        mode: conn_state::GroupWindowMode::Windowed,
+        x: 140.0,
+        y: 110.0,
+        width: 700.0,
+        height: 500.0,
+        display_uuid: Some(uuid.to_string()),
+    });
+    let bounds = Bounds::new(point(px(140.0), px(110.0)), size(px(700.0), px(500.0)));
+    for display in [second, first] {
+        let placed = cx.update(|cx| place_on_displays(&saved, 360.0, 280.0, cx));
+        let expected = gpui_kit::WindowBounds::Windowed(bounds);
+        assert_eq!(placed, Some((expected, Some(display))));
+        cx.simulate_display_removed(second);
+    }
 }
 
 /// Where a saved window goes, with its display attached and without it.
@@ -1112,4 +1144,355 @@ impl World {
         .expect("the window");
         self.settle(cx);
     }
+}
+
+/// Presses the left button at `at`.
+fn press_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: gpui_kit::Point<Pixels>) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("the window");
+}
+
+/// The native pages are a profile's as the web pages are: another one starts with its own, and the
+/// first gets its SQL, its result and its viewer back. General's connections are this Mac's.
+#[gpui_kit::test]
+fn another_profile_never_sees_this_ones_native_pages(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a folder");
+    let file = dir.path().join("database.json");
+    cx.update(|cx| {
+        conn_panel_database::DatabasePanel::keep_store_at_for_test(file.clone(), cx);
+    });
+    let world = World::new(cx);
+    let databases = world.open(cx, RightPanelTab::Database);
+    let devices = world.open(cx, RightPanelTab::Device);
+    let database = |cx: &mut TestAppContext| {
+        let (_, view) = world.window(cx, &databases).expect("its window");
+        let (_, panel) = world.panels(cx, &databases);
+        cx.read(|cx| view.read(cx).database_for_test(&panel))
+            .expect("a page")
+    };
+    let device = |cx: &mut TestAppContext| {
+        let (_, view) = world.window(cx, &devices).expect("its window");
+        let (_, panel) = world.panels(cx, &devices);
+        cx.read(|cx| view.read(cx).device_for_test(&panel))
+            .expect("a page")
+    };
+    let sql = |cx: &mut TestAppContext, page: &Entity<conn_panel_database::DatabasePanel>| {
+        cx.read(|cx| page.read(cx).sql_for_test(cx))
+    };
+    let (mine, my_viewer) = (database(cx), device(cx));
+    cx.update(|cx| {
+        mine.update(cx, |page, cx| {
+            page.add_connection_for_test("shared", cx);
+            page.edit_sql_for_test("select 'mine'", cx);
+        });
+    });
+    world.settle(cx);
+    assert_eq!(sql(cx, &mine).as_deref(), Some("select 'mine'"));
+
+    world.register(cx, 2);
+    let (theirs, their_viewer) = (database(cx), device(cx));
+    assert_ne!(theirs, mine, "the query and its result are not on view");
+    assert_ne!(their_viewer, my_viewer, "nor the open screen");
+    assert!(
+        !cx.read(|cx| my_viewer.read(cx).is_visible()),
+        "it is put away"
+    );
+    assert_eq!(sql(cx, &theirs), None, "nothing of the choice or the SQL");
+    let names = cx.read(|cx| theirs.read(cx).connection_names_for_test(cx));
+    assert!(
+        names.contains(&"shared".to_owned()),
+        "General's connections"
+    );
+    cx.update(|cx| {
+        theirs.update(cx, |page, cx| {
+            page.add_connection_for_test("another", cx);
+            page.edit_sql_for_test("select 'theirs'", cx);
+        });
+    });
+    // The fleet still reaches the viewer that shows, and the one put away when it is back.
+    let mut fleet = conn_panel_device::DeviceFleet {
+        read: 7,
+        ..conn_panel_device::DeviceFleet::default()
+    };
+    fleet.local_node = Some("studio".to_owned());
+    let (_, view) = world.window(cx, &devices).expect("its window");
+    cx.update(|cx| view.update(cx, |view, cx| view.set_fleet(&fleet, cx)));
+
+    world.register(cx, 1);
+    assert_eq!(database(cx), mine);
+    assert_eq!(device(cx), my_viewer);
+    assert!(cx.read(|cx| my_viewer.read(cx).is_visible()));
+    assert_eq!(sql(cx, &mine).as_deref(), Some("select 'mine'"));
+
+    // Each profile's SQL is saved apart, and closing the panel removes both.
+    let saved = std::fs::read_to_string(&file).expect("saved");
+    assert!(saved.contains("select 'mine'") && saved.contains("select 'theirs'"));
+    let (handle, _) = world.window(cx, &databases).expect("its window");
+    world.press(cx, handle, "cmd-w");
+    let saved = std::fs::read_to_string(&file).expect("saved");
+    assert!(!saved.contains("select 'mine'") && !saved.contains("select 'theirs'"));
+    assert!(saved.contains("shared"), "General's connections stay");
+}
+
+/// A page paints only while its window is on screen: not while that is covered or minimized, and
+/// still while another window is in front.
+#[gpui_kit::test]
+fn a_page_of_a_covered_window_stops_painting(cx: &mut TestAppContext) {
+    use gpui_kit::WindowVisibility::{Hidden, Visible};
+    script_pages(cx, true);
+    let world = World::new(cx);
+    let browser = world.open(cx, RightPanelTab::Browser);
+    world.add(cx, &browser, RightPanelTab::Browser);
+    let groups = [
+        browser,
+        world.open(cx, addon(MISSION_CONTROL_ADDON_ID)),
+        world.open(cx, RightPanelTab::Device),
+    ];
+    // What the shown page of each window does, and how many others paint behind it.
+    let paints = |cx: &mut TestAppContext, group: &WindowGroupId| {
+        let (_, view) = world.window(cx, group).expect("its window");
+        let (panels, active) = world.panels(cx, group);
+        let visible = |cx: &mut TestAppContext, id: &WindowPanelId| {
+            cx.read(|cx| {
+                let view = view.read(cx);
+                view.browser_for_test(id)
+                    .map(|page| page.read(cx).visible_for_test())
+                    .or_else(|| Some(view.web_page_for_test(id)?.read(cx).is_visible(cx)))
+                    .or_else(|| Some(view.device_for_test(id)?.read(cx).is_visible()))
+                    .unwrap_or_default()
+            })
+        };
+        let behind = panels.iter().filter(|(id, _)| *id != active);
+        let behind = behind.filter(|(id, _)| visible(cx, id)).count();
+        (visible(cx, &active), behind)
+    };
+    for group in &groups {
+        let (handle, view) = world.window(cx, group).expect("its window");
+        let before = world.panels(cx, group);
+        assert_eq!(paints(cx, group), (true, 0));
+
+        // Another window is in front: it goes on, as on a second display.
+        cx.update_window(world.main, |_, window, _| window.activate_window())
+            .expect("the main window");
+        cx.run_until_parked();
+        assert_eq!(paints(cx, group), (true, 0), "inactive, and visible");
+
+        cx.simulate_window_visibility_change(handle, Hidden);
+        cx.run_until_parked();
+        assert_eq!(paints(cx, group), (false, 0), "covered or minimized");
+        // Nothing the app hands on meanwhile starts it again.
+        world.update(cx, |app, cx| app.select_thread(OTHER, cx));
+        cx.update(|cx| {
+            let id = before.1.clone();
+            view.update(cx, |_, cx| cx.notify());
+            let groups = world.app.read(cx).panel_groups_for_test();
+            groups.update(cx, |groups, cx| {
+                groups.change(cx, |groups| groups.select(&id))
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(paints(cx, group), (false, 0));
+
+        cx.simulate_window_visibility_change(handle, Visible);
+        cx.run_until_parked();
+        assert_eq!(paints(cx, group), (true, 0), "the same page resumes");
+        assert_eq!(world.panels(cx, group), before);
+    }
+}
+
+/// A web panel that needs a project stays in the thread: neither menu offers it a window, and both
+/// offer one for the others.
+#[gpui_kit::test]
+fn both_menus_agree_on_which_panels_open_in_a_window(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    world.open(cx, RightPanelTab::Device);
+    let mut project_board = super::panels::registered_mission_control_addon();
+    project_board.manifest.id = "project-board".to_owned();
+    project_board.manifest.name = "Project board".to_owned();
+    project_board.manifest.needs_project = true;
+    let mission_control = super::panels::registered_mission_control_addon();
+    world.update(cx, |app, cx| {
+        app.set_panel_addons_for_test(vec![mission_control, project_board], cx);
+    });
+    for (kind, name, slug, offered) in [
+        (
+            addon("project-board"),
+            "Project board",
+            "addon.project-board",
+            false,
+        ),
+        (
+            addon(MISSION_CONTROL_ADDON_ID),
+            "Mission Control",
+            "addon.orbit",
+            true,
+        ),
+    ] {
+        world.select_tab(cx, kind.clone());
+        assert!(world.thread_tabs(cx).contains(&PanelSurface::Kind(kind)));
+        let words = world.tab_menu(cx);
+        assert_eq!(
+            words.len(),
+            if offered { 3 } else { 1 },
+            "{name}: {words:?}"
+        );
+        world.press(cx, world.main, "escape");
+        world.update(cx, |app, cx| {
+            app.right_panel_menu_for_test(true, cx);
+        });
+        let row = world.bounds(cx, world.main, &format!("right-panel-add-{slug}"));
+        assert!(row.is_some(), "{name} opens in the thread");
+        for button in ["new-window", "last-window"] {
+            let button = format!("right-panel-add-{slug}-{button}");
+            let shown = world.bounds(cx, world.main, &button).is_some();
+            assert_eq!(shown, offered, "{button}");
+        }
+        world.update(cx, |app, cx| {
+            app.right_panel_menu_for_test(false, cx);
+        });
+    }
+}
+
+/// A left press beside a menu closes it, on a page as on another tab, and its letters are only
+/// letters again. The menu's own items and its trigger do their one thing.
+#[gpui_kit::test]
+fn a_press_beside_a_menu_closes_it(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    world.update(cx, |app, _| app.run_terminals_on_servers_for_test());
+    let group = world.open(cx, RightPanelTab::Browser);
+    world.add(cx, &group, RightPanelTab::Device);
+    let (handle, _) = world.window(cx, &group).expect("its window");
+    let count = |cx: &mut TestAppContext| world.panels(cx, &group).0.len();
+    let menu_open =
+        |cx: &mut TestAppContext, window, menu: &str| world.bounds(cx, window, menu).is_some();
+    let (add, tab) = ("right-panel-add-menu", "panel-tab-menu");
+    let page = point(px(600.0), px(600.0));
+
+    // The group's "+" menu: another tab, the shown tab, the page.
+    for place in [Some(0), Some(0), None] {
+        world.click(cx, handle, "right-panel-add-btn");
+        assert!(menu_open(cx, handle, add));
+        match place {
+            Some(place) => world.click_tab(cx, handle, place),
+            None => {
+                press_at(cx, handle, page);
+                world.settle(cx);
+            }
+        }
+        assert!(!menu_open(cx, handle, add), "{place:?}");
+        world.press(cx, handle, "m");
+        assert_eq!(count(cx), 2, "{place:?}: its letters open nothing now");
+    }
+    // Its trigger opens and closes it, and an item opens one panel.
+    world.click(cx, handle, "right-panel-add-btn");
+    world.click(cx, handle, "right-panel-add-btn");
+    assert!(!menu_open(cx, handle, add));
+    world.click(cx, handle, "right-panel-add-btn");
+    world.click(cx, handle, "right-panel-add-Database");
+    assert_eq!(count(cx), 3);
+    assert!(!menu_open(cx, handle, add));
+
+    // The menu of a tab, in the group: opened low on the tab, it leaves the bar beside it free.
+    let open_tab_menu = |cx: &mut TestAppContext| {
+        let at = world
+            .bounds(cx, handle, "right-panel-tab-1-")
+            .expect("a tab");
+        let at = point(at.center().x, at.bottom() - px(2.0));
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_down(at, gpui_kit::MouseButton::Right, cx);
+            window.pointer_up(at, gpui_kit::MouseButton::Right, cx);
+        })
+        .expect("the window");
+        world.settle(cx);
+        assert!(menu_open(cx, handle, tab));
+    };
+    for place in [Some(0), Some(0), None] {
+        open_tab_menu(cx);
+        match place {
+            Some(place) => world.click_tab(cx, handle, place),
+            None => {
+                press_at(cx, handle, page);
+                world.settle(cx);
+            }
+        }
+        assert!(!menu_open(cx, handle, tab), "{place:?}");
+    }
+    open_tab_menu(cx);
+    world.click(cx, handle, "right-panel-add-btn");
+    assert!(!menu_open(cx, handle, tab) && menu_open(cx, handle, add));
+    world.click(cx, handle, "right-panel-add-btn");
+    open_tab_menu(cx);
+    world.click(cx, handle, "panel-tab-menu-close");
+    assert_eq!(count(cx), 2, "one tab closed");
+
+    // The menu of a tab over the thread.
+    world.select_tab(cx, RightPanelTab::Device);
+    world.select_tab(cx, RightPanelTab::Diff);
+    let chat = world
+        .bounds(cx, world.main, "conn-chat-column")
+        .expect("the thread")
+        .center();
+    world.tab_menu(cx);
+    press_at(cx, world.main, chat);
+    world.settle(cx);
+    assert!(!menu_open(cx, world.main, tab), "a press on the thread");
+    world.tab_menu(cx);
+    world.click_tab(cx, world.main, 0);
+    assert!(!menu_open(cx, world.main, tab), "another tab");
+    world.tab_menu(cx);
+    world.click(cx, world.main, "right-panel-add-btn");
+    assert!(!menu_open(cx, world.main, tab), "the add menu's trigger");
+}
+
+/// Every row of the "+" menu can be reached in the smallest window, however many panels there are.
+#[gpui_kit::test]
+fn a_long_add_menu_scrolls_inside_the_smallest_window(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    let group = world.open(cx, RightPanelTab::Device);
+    let more: Vec<_> = (0..12)
+        .map(|place| {
+            let mut addon = super::panels::registered_mission_control_addon();
+            if place > 0 {
+                addon.manifest.id = format!("extra-{place:02}");
+                addon.manifest.name = format!("Extra {place:02}");
+            }
+            addon
+        })
+        .collect();
+    world.update(cx, |app, cx| app.set_panel_addons_for_test(more, cx));
+    let (handle, _) = world.window(cx, &group).expect("its window");
+    cx.simulate_window_resize(handle, size(px(360.0), px(280.0)));
+    world.settle(cx);
+    world.click(cx, handle, "right-panel-add-btn");
+    let menu = world
+        .bounds(cx, handle, "right-panel-add-menu")
+        .expect("the menu");
+    assert!(
+        menu.top() >= px(0.0) && menu.bottom() <= px(280.0),
+        "inside the window: {menu:?}"
+    );
+    let first = world
+        .bounds(cx, handle, "right-panel-add-addon.orbit")
+        .expect("the first row");
+    assert_eq!(first.size.height, px(28.0), "the rows keep their height");
+    let last = "right-panel-add-addon.extra-11";
+    cx.update_window(handle, |_, window, cx| {
+        let delta = gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-2_000.0)));
+        window.scroll("right-panel-add-menu", delta, cx);
+    })
+    .expect("its window");
+    world.settle(cx);
+    let row = world.bounds(cx, handle, last).expect("the last row");
+    assert!(row.top() >= menu.top() && row.bottom() <= menu.bottom());
+    assert_eq!(row.size.height, px(28.0));
+    world.click(cx, handle, last);
+    assert_eq!(
+        world.kinds(cx, &group),
+        [RightPanelTab::Device, addon("extra-11")]
+    );
 }

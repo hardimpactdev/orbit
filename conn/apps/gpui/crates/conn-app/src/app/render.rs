@@ -466,6 +466,7 @@ impl ConnMacApp {
                     Rc::new(move |tab, _, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
+                            this.dismiss_panel_tab_menu(cx);
                             this.select_open_tab(&tab, cx);
                         });
                     })
@@ -490,6 +491,7 @@ impl ConnMacApp {
                     Rc::new(move |window, cx| {
                         app.update(cx, |this, cx| {
                             this.panel_route_menu_open = false;
+                            this.dismiss_panel_tab_menu(cx);
                             this.right_panel_add_menu_open = !this.right_panel_add_menu_open;
                             if this.right_panel_add_menu_open {
                                 this.reload_panel_addons(cx);

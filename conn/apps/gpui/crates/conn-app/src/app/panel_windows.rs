@@ -199,7 +199,7 @@ impl ConnMacApp {
             addons: std::sync::Arc::clone(&self.panel_addons),
             scope: self.tab_sync.page_scope(),
             connection: self.connection.clone(),
-            fleet: self.device_fleet(),
+            fleet: self.device_fleet(None),
             orbit_tasks: std::sync::Arc::clone(&self.orbit_tasks),
         }
     }

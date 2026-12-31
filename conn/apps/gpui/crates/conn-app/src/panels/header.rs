@@ -67,6 +67,8 @@ const MENU_ROW_RADIUS_PX: f32 = 8.0;
 const MENU_ROW_HEIGHT_PX: f32 = 28.0;
 const MENU_MIN_WIDTH_PX: f32 = 160.0;
 const MENU_SIDE_OFFSET_PX: f32 = 6.0;
+/// How far the add menu stays from the window's edges.
+const MENU_WINDOW_MARGIN_PX: f32 = 8.0;
 /// Launcher rows (`RightPanelEmptyState`): `h-8` rows in a `max-w-xs` (320px) column.
 const LAUNCHER_ROW_HEIGHT_PX: f32 = 32.0;
 const LAUNCHER_MAX_WIDTH_PX: f32 = 320.0;
@@ -1024,6 +1026,8 @@ pub(crate) fn render_panel_header_with(
         render_add_menu(AddMenu {
             tokens: props.tokens,
             items: panel_menu_items(props.available_tabs, props.addons, props.has_project),
+            addons: props.addons,
+            window_height: props.room.map(|(_, window)| window.viewport_size().height),
             top: look.add_button + look.menu_gap,
             on_add_tab: callbacks.on_add_tab,
             on_dismiss: callbacks.on_toggle_add_menu.clone(),
@@ -1594,6 +1598,10 @@ pub(crate) use conn_ui::chrome::dropdown_glass_shadow;
 pub(crate) struct AddMenu<'a> {
     pub(crate) tokens: &'a Tokens,
     pub(crate) items: Vec<PanelMenuItem>,
+    /// The panels registered now, which decide what opens in a window.
+    pub(crate) addons: &'a [PanelAddon],
+    /// The window's height: a menu that does not fit in it scrolls.
+    pub(crate) window_height: Option<Pixels>,
     /// How far under the top of the "+" the menu starts.
     pub(crate) top: f32,
     pub(crate) on_add_tab: Rc<dyn Fn(RightPanelTab, &mut Window, &mut App)>,
@@ -1614,6 +1622,8 @@ pub(crate) fn render_add_panel_menu(
     render_add_menu(AddMenu {
         tokens,
         items: panel_menu_items(available_tabs, addons, has_project),
+        addons,
+        window_height: None,
         top: ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX,
         on_add_tab,
         on_dismiss,
@@ -1660,10 +1670,12 @@ fn add_menu_window_button(
         )
 }
 
-pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
+pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement + use<> {
     let AddMenu {
         tokens,
         items,
+        addons,
+        window_height,
         top,
         on_add_tab,
         on_dismiss,
@@ -1693,14 +1705,18 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
         .border_color(glass_border)
         .shadow(vec![shadow])
         .floating_surface()
-        .dismissed_by_press_on_sheet(move |window, cx| on_dismiss(window, cx));
+        .dismissed_by_press_on_sheet(move |window, cx| on_dismiss(window, cx))
+        .when_some(window_height, |list, height| {
+            list.max_h(height - px(2.0 * MENU_WINDOW_MARGIN_PX))
+                .overflow_y_scroll()
+        });
 
     for item in items {
         let slug = item.slug();
         let group = SharedString::from(item.add_menu_element_id());
         let windows = windows
             .as_ref()
-            .filter(|_| item.available && conn_state::opens_in_window(&item.tab))
+            .filter(|_| item.available && super::window::offered_in_window(&item.tab, addons))
             .map(|windows| (windows.clone(), item.tab.clone(), item.label.clone()));
         let on_click = add_menu_row_on_click(&item, on_add_tab.clone());
         let PanelMenuItem {
@@ -1721,6 +1737,7 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
             )
             .w_full()
             .min_h(px(MENU_ROW_HEIGHT_PX))
+            .flex_shrink_0()
             .px(px(8.0))
             .py(px(4.0))
             .gap(px(8.0))
@@ -1760,7 +1777,7 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
             continue;
         };
         // Beside the row, not in it: each is a control of its own.
-        let row = row.w_auto().flex_1();
+        let row = row.w_auto().min_w_0().flex_1();
         let last = windows.last.map(|(group, name)| {
             let (tab, on_open) = (tab.clone(), windows.on_open.clone());
             let words = open_in_window_label(&name);
@@ -1787,6 +1804,7 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
                 .id(SharedString::from(format!("right-panel-add-row-{slug}")))
                 .a11y_group(format!("panel.add-menu.{slug}.row"), label.clone())
                 .w_full()
+                .flex_shrink_0()
                 .child(row)
                 .children(last)
                 .child(new),
@@ -1796,7 +1814,7 @@ pub(crate) fn render_add_menu(menu: AddMenu<'_>) -> impl IntoElement {
     div().absolute().top(px(top)).left_0().child(
         conn_ui::overlay::deferred(
             gpui_kit::anchored()
-                .snap_to_window_with_margin(px(8.0))
+                .snap_to_window_with_margin(px(MENU_WINDOW_MARGIN_PX))
                 .child(list),
         )
         .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),

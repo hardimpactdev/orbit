@@ -414,6 +414,11 @@ fn profile_key(key: String, scope: Option<i64>) -> String {
     }
 }
 
+/// Whether `key` is that of `unscoped`'s page in any profile ([`profile_key`]).
+fn is_page_key_of(key: &str, unscoped: &str) -> bool {
+    key.split(PROFILE_MARK).next() == Some(unscoped)
+}
+
 /// The thread and scope of the page [`page_owner_key`] knows by `key`.
 pub(crate) fn owner_of_page_key(key: &str) -> Option<(conn_state::PanelOwner, Option<i64>)> {
     let (owner, scope) = match key.split_once(PROFILE_MARK) {
@@ -3177,6 +3182,11 @@ impl RightPanel {
     #[cfg(test)]
     pub(crate) fn device_mounted_for_test(&self) -> bool {
         self.device.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_fleet_for_test(&self) -> &device::DeviceFleet {
+        &self.device_fleet
     }
 
     #[cfg(test)]

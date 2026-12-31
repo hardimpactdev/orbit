@@ -47,7 +47,7 @@ use super::web_panel::{
 };
 #[cfg(feature = "panel-web-toolbar")]
 use super::web_toolbar::WebToolbarEvent;
-use super::{chrome, pages, profile_key};
+use super::{chrome, is_page_key_of, pages, profile_key};
 use crate::a11y::ConnA11yExt as _;
 use crate::app::{FocusBrowserAddress, NewRightPanelSurface};
 use crate::shell::{CardClip, outer_shell_fill, window_drag_area};
@@ -180,12 +180,6 @@ enum Page {
 }
 
 impl Page {
-    /// Whether it belongs to the bound Orbit profile, so another profile gets a page of its own.
-    /// The connections of Database and the devices of a fleet that changes are this Mac's.
-    fn of_profile(&self) -> bool {
-        matches!(self, Self::Browser(_) | Self::Web { .. })
-    }
-
     fn set_visible(&self, visible: bool, cx: &mut App) {
         match self {
             Self::Browser(page) => page.update(cx, |page, cx| page.set_visible(visible, cx)),
@@ -258,12 +252,15 @@ pub(crate) struct PanelWindow {
     /// The addresses of browser tabs opened here, until their page is made: the user opened them,
     /// where one a restart left is only restored.
     opened: HashMap<WindowPanelId, String>,
+    /// Whether any part of the window is on screen. It is not while it is covered or minimized,
+    /// and still is while another window is in front.
+    on_screen: bool,
     tab_bar: TabBarScroll,
     add_menu_open: bool,
     tab_menu: Option<(WindowPanelId, Point<Pixels>)>,
     focus: FocusHandle,
     retry_focus: FocusHandle,
-    _subscriptions: [gpui_kit::Subscription; 3],
+    _subscriptions: [gpui_kit::Subscription; 4],
 }
 
 impl EventEmitter<PanelWindowEvent> for PanelWindow {}
@@ -293,6 +290,10 @@ impl PanelWindow {
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| this.record_bounds(window, cx)),
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.on_screen = visibility.is_visible();
+                this.sync_visibility(cx);
+            }),
         ];
         // The red button closes the window with all its panels.
         let view = cx.weak_entity();
@@ -310,6 +311,7 @@ impl PanelWindow {
             pages: HashMap::new(),
             parked: HashMap::new(),
             opened: HashMap::new(),
+            on_screen: window.is_visible(),
             tab_bar: TabBarScroll::default(),
             add_menu_open: false,
             tab_menu: None,
@@ -402,7 +404,17 @@ impl PanelWindow {
         Ok(opened)
     }
 
+    /// Closes the open menu, as a press beside it does.
+    fn dismiss_menus(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let open = self.tab_menu.take().is_some() | std::mem::take(&mut self.add_menu_open);
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
     fn select(&mut self, id: &WindowPanelId, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.dismiss_menus(cx);
         if self.group(cx).is_none_or(|group| group.active().id() == id) {
             return;
         }
@@ -418,7 +430,7 @@ impl PanelWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.tab_menu = None;
+        self.dismiss_menus(cx);
         window.focus(&self.focus, cx);
         let closed = self.change(cx, |groups| groups.close(id));
         self.end_pages(id, cx);
@@ -456,8 +468,7 @@ impl PanelWindow {
         let Some(hidden) = self.group(cx).map(WindowGroup::bar_hidden) else {
             return;
         };
-        self.add_menu_open = false;
-        self.tab_menu = None;
+        self.dismiss_menus(cx);
         let id = self.id.clone();
         self.change(cx, |groups| groups.set_bar_hidden(&id, !hidden));
         crate::window_buttons::set_shown(window, hidden);
@@ -546,11 +557,7 @@ impl PanelWindow {
                 left.places.insert(panel.id().clone(), place.clone());
             }
         }
-        let (going, staying) = std::mem::take(&mut self.pages)
-            .into_iter()
-            .partition(|(_, page)| page.of_profile());
-        left.pages = going;
-        self.pages = staying;
+        left.pages = std::mem::take(&mut self.pages);
         for page in left.pages.values() {
             page.set_visible(false, cx);
         }
@@ -563,10 +570,20 @@ impl PanelWindow {
             self.links.addons = addons;
         }
         for (id, page) in next.pages {
+            // What changed while it was away.
             page.set_tokens(&self.links.tokens, cx);
-            if let Page::Web { host, .. } = &page {
-                let connection = self.links.connection.clone();
-                host.update(cx, |host, cx| host.set_connection(connection, cx));
+            match &page {
+                Page::Web { host, .. } => {
+                    let connection = self.links.connection.clone();
+                    host.update(cx, |host, cx| host.set_connection(connection, cx));
+                }
+                Page::Device(device) => {
+                    let fleet = self.links.fleet.clone();
+                    device.update(cx, |device, cx| device.set_fleet(fleet, cx));
+                }
+                Page::Browser(_) => {}
+                #[cfg(feature = "panel-database")]
+                Page::Database(_) => {}
             }
             self.pages.insert(id, page);
         }
@@ -583,7 +600,7 @@ impl PanelWindow {
     fn sync_visibility(&self, cx: &mut Context<'_, Self>) {
         let active = self.group(cx).map(|group| group.active().id().clone());
         for (id, page) in &self.pages {
-            page.set_visible(active.as_ref() == Some(id), cx);
+            page.set_visible(self.on_screen && active.as_ref() == Some(id), cx);
         }
     }
 
@@ -606,7 +623,7 @@ impl PanelWindow {
             }
         }
         #[cfg(feature = "panel-database")]
-        DatabasePanel::forget_general_panel(id.as_str(), cx);
+        DatabasePanel::forget_general_panels(|key| is_page_key_of(key, id.as_str()), cx);
     }
 
     /// Makes the page of `panel` when it shows for the first time.
@@ -625,7 +642,7 @@ impl PanelWindow {
             #[cfg(feature = "panel-database")]
             RightPanelTab::Database => {
                 let tokens = self.links.tokens.clone();
-                let key = id.as_str().to_owned();
+                let key = self.page_key(id);
                 Page::Database(cx.new(|cx| DatabasePanel::general(key, tokens, window, cx)))
             }
             RightPanelTab::Device => self.make_device(window, cx),
@@ -718,12 +735,17 @@ impl PanelWindow {
         Page::Device(device)
     }
 
+    /// What panel `id`'s page and what it saves are known by, in the bound profile.
+    fn page_key(&self, id: &WindowPanelId) -> String {
+        profile_key(id.as_str().to_owned(), self.links.scope)
+    }
+
     /// What the page of web panel `addon` is told: nothing of any thread.
     fn web_context(&self, id: &WindowPanelId, addon: &PanelAddon) -> WebPanelContext {
         WebPanelContext {
             #[cfg(feature = "panel-api")]
             requests_scope: Some(conn_api_client::store::ApiProjectScope::general()),
-            owner_key: profile_key(id.as_str().to_owned(), self.links.scope),
+            owner_key: self.page_key(id),
             settings: addon.manifest.settings.clone(),
             ..WebPanelContext::default()
         }
@@ -1041,7 +1063,12 @@ impl PanelWindow {
         })
     }
 
-    fn render_bar(&self, group: &WindowGroup, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_bar(
+        &self,
+        group: &WindowGroup,
+        window_height: Pixels,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
         let tokens = &self.links.tokens;
         let look = StripLook {
             radius: chrome::BAR_CONTROL_RADIUS_PX,
@@ -1115,6 +1142,8 @@ impl PanelWindow {
             render_add_menu(AddMenu {
                 tokens,
                 items: window_menu_items(&self.links.addons),
+                addons: &self.links.addons,
+                window_height: Some(window_height),
                 top: look.add_button + look.menu_gap,
                 on_add_tab: Rc::new(move |kind, _, cx| {
                     view.update(cx, |this, cx| {
@@ -1328,9 +1357,8 @@ impl PanelWindow {
             return;
         }
         if keystroke.key == "escape" {
-            if self.tab_menu.take().is_some() || std::mem::take(&mut self.add_menu_open) {
+            if self.dismiss_menus(cx) {
                 cx.stop_propagation();
-                cx.notify();
             }
         } else if self.add_menu_open
             && let Some(item) = window_menu_items(&self.links.addons)
@@ -1359,6 +1387,10 @@ impl Render for PanelWindow {
                 this.focus_address(window, cx);
             }))
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            // A press beside an open menu closes it. The menus and their triggers keep theirs.
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.dismiss_menus(cx);
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -1409,7 +1441,8 @@ impl Render for PanelWindow {
                     .overflow_hidden()
                     .child(content),
             );
-        let bar = (!group.bar_hidden()).then(|| self.render_bar(&group, cx));
+        let bar = (!group.bar_hidden())
+            .then(|| self.render_bar(&group, window.viewport_size().height, cx));
         let handle = group.bar_hidden().then(|| {
             window_drag_area(
                 div()

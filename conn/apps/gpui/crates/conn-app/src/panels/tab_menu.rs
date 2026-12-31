@@ -31,8 +31,8 @@ pub(crate) struct TabMenuItem {
     pub(crate) on_press: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-/// Renders the menu at `at`, in the window that shows the tab. `on_dismiss` closes it: a press
-/// beside it does, and a choice.
+/// Renders the menu at `at`, in the window that shows the tab. `on_dismiss` closes it, for a choice
+/// and a press on a sheet; the window's root closes it for every other press beside it.
 pub(crate) fn render_tab_menu(
     items: Vec<TabMenuItem>,
     at: Point<Pixels>,
@@ -52,15 +52,6 @@ pub(crate) fn render_tab_menu(
         .dismissed_by_press_on_sheet({
             let on_dismiss = on_dismiss.clone();
             move |window, cx| on_dismiss(window, cx)
-        })
-        .on_mouse_down_out({
-            let on_dismiss = on_dismiss.clone();
-            // The left button's is the sheet's press above.
-            move |event, window, cx| {
-                if event.button != MouseButton::Left {
-                    on_dismiss(window, cx);
-                }
-            }
         });
     for item in items {
         if item.separator_before {

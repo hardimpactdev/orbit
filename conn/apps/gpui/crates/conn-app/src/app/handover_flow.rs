@@ -500,7 +500,8 @@ impl ConnMacApp {
         Some((bundle, below, frame, handover::new_nonce()?))
     }
 
-    /// Writes session state (with the live focus), drafts, sidebar, panels and panel windows now.
+    /// Writes session state (with the live focus), drafts, sidebar, panels, panel windows and what
+    /// Database could not save before now.
     /// Whether all of it is on disk.
     pub(super) fn flush_all_state_now(
         &mut self,
@@ -513,6 +514,8 @@ impl ConnMacApp {
             self.sidebar.save(),
             self.flush_thread_panels_sync(cx),
             self.flush_panel_windows_now(cx),
+            #[cfg(feature = "panel-database")]
+            conn_panel_database::DatabasePanel::save_now(cx),
         ]
         .into_iter()
         .all(|saved| saved)
@@ -2170,7 +2173,7 @@ impl ConnMacApp {
     clippy::too_many_arguments,
     reason = "the click's whole state, moved into its task"
 )]
-async fn hand_over_ready(
+pub(super) async fn hand_over_ready(
     this: WeakEntity<ConnMacApp>,
     cx: &mut AsyncWindowContext,
     dir: PathBuf,
@@ -2221,7 +2224,16 @@ async fn hand_over_ready(
                     Err(_) => return,
                 }
             }
-            let prepared = this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
+            // A panel window opened since the click cannot come along: nothing is prepared then,
+            // and the handover is called off. An automatic one learned it from the gate above.
+            // After this the app opens none ([`handover::exclusive`]).
+            let prepared = this.update_in(cx, |app, window, cx| {
+                if app.has_panel_windows(cx) {
+                    handover::note("abort reason=panel_window_open sealed=false");
+                    return None;
+                }
+                app.prepare_go(&dir, window, cx)
+            });
             // The final admission gate: new agent calls are refused from here, and GO
             // waits for every admitted one to reply (its server reply included). An automatic
             // handover never waits: a call admitted since its check defers it instead.

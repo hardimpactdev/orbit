@@ -2670,7 +2670,7 @@ fn general_database_panels_keep_their_own_sql(cx: &mut TestAppContext) {
     assert_eq!(names(cx, &new), ["shared"]);
 
     // Closing A for good leaves B and the connection.
-    cx.update(|cx| DatabasePanel::forget_general_panel("window-a", cx));
+    cx.update(|cx| DatabasePanel::forget_general_panels(|id| id == "window-a", cx));
     cx.run_until_parked();
     let saved = on_disk(&path);
     let kept: Vec<&str> = saved.general.panels.keys().map(String::as_str).collect();

@@ -1499,11 +1499,18 @@ impl ConnMacApp {
         }
     }
 
-    /// The Hub's nodes and ready VMs, as Devices shows them. Neither needs a connected server.
-    pub(super) fn device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
+    /// The fleet as Devices of the shown thread has it, with the machine that thread runs on.
+    fn thread_device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
         let current = self
             .context_environment()
             .unwrap_or_else(|| self.primary_environment_id());
+        self.device_fleet(Some(&current))
+    }
+
+    /// The Hub's nodes and ready VMs, as Devices shows them. Neither needs a connected server.
+    /// `current` is the environment whose machine is the current one: `None` where no thread is.
+    pub(super) fn device_fleet(&mut self, current: Option<&str>) -> conn_panel_device::DeviceFleet {
+        let is_current = |environment: Option<&str>| current.is_some() && environment == current;
         let hub = self.orbit.fleet_client();
         let fleet = &self.orbit.fleet;
         let vms = hub.iter().flat_map(|hub| {
@@ -1512,7 +1519,7 @@ impl ConnMacApp {
                 .map(|vm| conn_panel_device::ScreenCandidate {
                     label: vm.name.clone(),
                     host: vm.node_name.clone(),
-                    current: vm.environment_id.as_deref() == Some(current.as_str()),
+                    current: is_current(vm.environment_id.as_deref()),
                     instance_id: vm.instance_id,
                     hub: hub.clone(),
                     runtime: crate::live::RT.handle().clone(),
@@ -1532,7 +1539,7 @@ impl ConnMacApp {
             current_node: fleet
                 .nodes
                 .iter()
-                .find(|target| target.server_id == current)
+                .find(|target| is_current(Some(&target.server_id)))
                 .and_then(|target| target.node_name())
                 .map(str::to_owned),
             hub: hub.clone(),
@@ -1570,11 +1577,13 @@ impl ConnMacApp {
         self.linked.chat_env.as_deref() == environment
     }
 
-    /// Hands [`Self::device_fleet`] to the right panel.
+    /// Hands [`Self::device_fleet`] to the right panel, and to the panel windows, which belong to
+    /// no thread, without a current machine.
     pub(super) fn sync_device_fleet(&mut self, cx: &mut Context<'_, Self>) {
-        let fleet = self.device_fleet();
+        let fleet = self.thread_device_fleet();
         self.right_panel
-            .update(cx, |panel, cx| panel.set_device_fleet(fleet.clone(), cx));
+            .update(cx, |panel, cx| panel.set_device_fleet(fleet, cx));
+        let fleet = self.device_fleet(None);
         self.update_panel_windows(cx, |view, cx| view.set_fleet(&fleet, cx));
     }
 

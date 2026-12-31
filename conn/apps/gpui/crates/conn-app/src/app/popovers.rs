@@ -623,14 +623,15 @@ impl ConnMacApp {
         .detach();
     }
 
-    /// Closes transient shell popovers (Thread Actions menu and details card sub-menus)
-    /// while preserving the Thread Details panel's open/closed state.
+    /// Closes transient shell popovers (Thread Actions menu, a panel tab's menu and details card
+    /// sub-menus) while preserving the Thread Details panel's open/closed state.
     /// Returns whether anything closed.
     pub(crate) fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let mut changed = self.thread_menu.take().is_some();
         if changed {
             self.thread_menu_copy_close_gen = self.thread_menu_copy_close_gen.wrapping_add(1);
         }
+        changed |= self.dismiss_panel_tab_menu(cx);
         let details = &mut self.thread_details;
         if details.copy_menu.take().is_some() {
             changed = true;

@@ -55,8 +55,7 @@ impl SharedStore {
     }
 
     /// Makes the file at `path` the app's store, as a start of the app does; without one the
-    /// store starts empty and is kept in memory.
-    #[cfg(test)]
+    /// store starts empty and is kept in memory. For tests.
     pub(crate) fn start_at(path: Option<PathBuf>, cx: &mut App) {
         Self::install(path, cx);
     }
@@ -85,6 +84,20 @@ impl SharedStore {
         self.unsaved = !self.write();
         cx.emit(StoreChanged { by });
         cx.notify();
+    }
+
+    /// Tries a failed write again. Whether the state is on disk; no panel asked for it yet when
+    /// there is no store.
+    pub(crate) fn save_now(cx: &mut App) -> bool {
+        let Some(shared) = cx.try_global::<AppStore>().map(|store| store.0.clone()) else {
+            return true;
+        };
+        shared.update(cx, |shared, _| {
+            if shared.unsaved {
+                shared.unsaved = !shared.write();
+            }
+            !shared.unsaved
+        })
     }
 
     /// Replaces the file. Returns whether the state is saved; a failed write leaves the earlier
