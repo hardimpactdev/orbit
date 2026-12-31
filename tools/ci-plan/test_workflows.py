@@ -4951,6 +4951,28 @@ exit "$status"
                     zf.writestr("Conn.app/Info.plist", plistlib.dumps(plist_obj))
                     zf.writestr("Conn.app/Conn", macho)
                     zf.writestr("Conn.app/PkgInfo", b"APPL????")
+                    # The app embeds WebRTC and no other framework.
+                    webrtc = "Conn.app/Frameworks/WebRTC.framework/"
+                    if mutate == "webrtc_file":
+                        zf.writestr(webrtc.rstrip("/"), make_ios_macho(filetype=6))
+                    elif mutate != "webrtc_missing":
+                        for folder in ("Conn.app/Frameworks/", webrtc):
+                            zf.writestr(folder, b"")
+                        zf.writestr(webrtc + "Info.plist", b"plist")
+                        zf.writestr(webrtc + "WebRTC", (
+                            make_ios_macho(filetype=6, platform=7) if mutate == "webrtc_sim"
+                            else make_ios_macho(filetype=6, magic=0xCAFEBABE) if mutate == "webrtc_fat"
+                            else make_ios_macho() if mutate == "webrtc_executable"
+                            else make_ios_macho(filetype=6)
+                        ))
+                    if mutate == "webrtc_stray_macho":
+                        zf.writestr(webrtc + "helper", make_ios_macho(filetype=6))
+                    if mutate == "webrtc_nested_framework":
+                        zf.writestr(webrtc + "Frameworks/Bad.framework/Bad", b"bad")
+                    if mutate == "webrtc_codesig":
+                        zf.writestr(webrtc + "_CodeSignature/CodeResources", b"sig")
+                    if mutate == "frameworks_dylib":
+                        zf.writestr("Conn.app/Frameworks/libbad.dylib", b"bad")
                     if mutate == "codesig":
                         zf.writestr("Conn.app/_CodeSignature/CodeResources", b"sig")
                     if mutate == "mobileprovision":
@@ -4996,6 +5018,15 @@ exit "$status"
             "nested_framework",
             "nested_appex",
             "stray_macho",
+            "webrtc_missing",
+            "webrtc_file",
+            "webrtc_sim",
+            "webrtc_fat",
+            "webrtc_executable",
+            "webrtc_stray_macho",
+            "webrtc_nested_framework",
+            "webrtc_codesig",
+            "frameworks_dylib",
         ):
             with self.subTest(ios_negative=bad):
                 proc, _ = run_ios(bad)

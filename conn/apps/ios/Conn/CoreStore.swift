@@ -438,6 +438,16 @@ final class CoreStore {
         }
     }
 
+    /// The connection that is up now.
+    var liveConnection: UInt64? { status == .connected ? state?.connectionId : nil }
+
+    /// Reads the Hub's Project names and icons into this store's thread list. A failed read keeps
+    /// what is shown.
+    func refreshProjectIdentity() async {
+        guard liveConnection != nil, let session else { return }
+        _ = try? await session.refreshProjectIdentity()
+    }
+
     var isPaired: Bool {
         if case .live = state?.phase { true } else { false }
     }
@@ -873,6 +883,50 @@ final class CoreStore {
         return try await core.turnPatch(threadId: thread, turn: turn)
     }
 
+    // MARK: Voice call
+
+    /// This store's call with Codex. Tests replace its hardware.
+    @ObservationIgnored var voiceCall = VoiceCallController()
+
+    /// Why the phone of the open thread cannot start a call now.
+    enum VoiceCallBlock: Equatable {
+        case notConnected, working, goal, sending, unsupported
+
+        var hint: String {
+            switch self {
+            case .notConnected: "Not connected"
+            case .working: "Codex is working"
+            case .goal: "Codex is working toward a goal"
+            case .sending: "A message is on its way"
+            case .unsupported: "This server does not support voice calls yet"
+            }
+        }
+    }
+
+    func voiceCallBlock(_ threadId: String) -> VoiceCallBlock? {
+        guard let connection = liveConnection, let thread = openThread, thread.threadId == threadId else { return .notConnected }
+        if voiceCall.unsupportedConnection == connection { return .unsupported }
+        if thread.working { return .working }
+        switch thread.openState.goal?.status {
+        case .active, .checking: return .goal
+        default: break
+        }
+        // A reply that is still going would start its turn under the call.
+        return thread.outbox.contains { $0.state != .failed } ? .sending : nil
+    }
+
+    /// Calls Codex on the open thread, on the connection that is up now. The server has the last
+    /// word: it refuses a thread that became busy meanwhile.
+    func startVoiceCall(threadId: String) {
+        guard voiceCallBlock(threadId) == nil, let connection = liveConnection else { return }
+        voiceCall.start(thread: threadId, connection: connection) { [weak self] sdp in
+            guard let self, liveConnection == connection, openThreadId == threadId, let core else {
+                throw FfiVoiceCallError.Disconnected
+            }
+            return core.startVoiceCall(threadId: threadId, sdp: sdp)
+        }
+    }
+
     func setupFeed(thread: String) throws -> WorktreeSetupFeed {
         guard let core, status == .connected else { throw URLError(.notConnectedToInternet) }
         return try core.worktreeSetup(threadId: thread)
@@ -881,7 +935,10 @@ final class CoreStore {
     func openThread(_ threadId: String) {
         guard openThreadId != threadId else { return }
         perfMark(stage: "swift.open_thread_call")
-        if let previous = openThreadId { persist(position, for: previous) }
+        if let previous = openThreadId {
+            persist(position, for: previous)
+            voiceCall.end(on: previous)
+        }
         if let openThread { coveredThread = openThread }
         openThread = nil
         resyncing = false
@@ -1000,6 +1057,7 @@ final class CoreStore {
     }
 
     func closeThread(_ threadId: String) {
+        voiceCall.end(on: threadId)
         if openThreadId == threadId {
             persist(position, for: threadId)
             openThreadId = nil
@@ -1025,6 +1083,10 @@ final class CoreStore {
         // needs the server now.
         guard sender.status == .connected || reply, let core = sender.core, drafts[draftKey] === draft,
               draft.hasContent, !draft.locked else { return nil }
+        if case let .reply(threadId, _) = target, voiceCall.isActive(on: threadId) {
+            draft.error = VoiceCallController.Text.hangUpFirst
+            return nil
+        }
         draft.error = nil
         let epoch = identityEpoch
         let senderEpoch = sender.identityEpoch
@@ -1640,6 +1702,7 @@ final class CoreStore {
     }
 
     func disconnect() {
+        voiceCall.end()
         supersedeLinks()
         imageThumbnails.clear()
         discardComposerDrafts()
@@ -1680,6 +1743,9 @@ final class CoreStore {
             discoveryRun = nil
             demandRefreshTask?.cancel()
             let sessions = stores.compactMap(\.session)
+            // Before the connection pauses, so the hang-up still goes out on it.
+            let calls = stores.map(\.voiceCall)
+            for call in calls { call.end(because: VoiceCallController.Text.background) }
             let task = UIApplication.shared.beginBackgroundTask(withName: "Save conversations") { [weak self] in
                 self?.endBackgroundTask()
             }
@@ -1694,6 +1760,7 @@ final class CoreStore {
                     for session in sessions {
                         group.addTask { await session.finishBackground() }
                     }
+                    for call in calls { group.addTask { await call.released() } }
                 }
                 if backgroundTask == task { endBackgroundTask() }
             }
@@ -1931,6 +1998,7 @@ final class CoreStore {
             hasFleetAnswer = false
             orbitOff = false
             hasPrimaryInventory = false
+            voiceCall.end()
             openThread = nil
             coveredThread = nil
             openThreadId = nil
@@ -1938,6 +2006,7 @@ final class CoreStore {
         // The pump may publish its first inventory before the session attaches its core.
         let wasAttached: Bool = if case .live = state?.phase { state?.connectionId == newState.connectionId } else { false }
         state = newState
+        voiceCall.connectionChanged(to: liveConnection)
         if case .live = newState.phase, !wasAttached { handleShell(connectionId: newState.connectionId) }
         if newState.hasConnected { coldLaunchSession = nil }
         switch newState.phase {
@@ -2037,6 +2106,7 @@ final class CoreStore {
 
     private func discardThread(_ threadId: String) {
         drafts[.thread(threadId)] = nil
+        voiceCall.end(on: threadId)
         if openThreadId == threadId {
             position = nil
             pendingSeek = nil

@@ -194,4 +194,6 @@ Clients must not log SDP: `conn-client` and the contract types leave it out of `
 `stop`. Without a connection, also while one is being set up, a call fails at once as
 `Disconnected` and is not kept for later. `stop` returns at once when the call or its connection is
 gone. Dropping the `VoiceCall`
-hangs up. `conn-ffi` does not expose it yet.
+hangs up. `conn-ffi` has the same as `ConnCore.startVoiceCall(threadId:sdp:)` and `VoiceCall`, which
+Swift can read and stop at the same time. The iPhone app's side is in its
+[guide](../../ios/README.md#voice-calls).

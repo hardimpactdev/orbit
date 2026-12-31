@@ -1027,6 +1027,13 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func settleThread(threadId: String, settled: Bool) async throws 
     
     /**
+     * Starts a voice call on an existing Codex thread with the WebRTC offer `sdp`. The call
+     * belongs to the session that is up now: without one it fails as disconnected, and it is
+     * never sent again after a reconnect.
+     */
+    func startVoiceCall(threadId: String, sdp: String)  -> VoiceCall
+    
+    /**
      * Stops the running turn on `thread_id` (`thread.stop`).
      *
      * # Errors
@@ -2032,6 +2039,22 @@ open func settleThread(threadId: String, settled: Bool)async throws   {
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * Starts a voice call on an existing Codex thread with the WebRTC offer `sdp`. The call
+     * belongs to the session that is up now: without one it fails as disconnected, and it is
+     * never sent again after a reconnect.
+     */
+open func startVoiceCall(threadId: String, sdp: String) -> VoiceCall  {
+    return try!  FfiConverterTypeVoiceCall_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_start_voice_call(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(sdp),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -6966,6 +6989,166 @@ public func FfiConverterTypeThreadMcpApp_lift(_ handle: UInt64) throws -> Thread
 #endif
 public func FfiConverterTypeThreadMcpApp_lower(_ value: ThreadMcpApp) -> UInt64 {
     return FfiConverterTypeThreadMcpApp.lower(value)
+}
+
+
+
+
+
+
+/**
+ * One call this device owns, on the connection it started on. Releasing it hangs up.
+ */
+public protocol VoiceCallProtocol: AnyObject, Sendable {
+    
+    /**
+     * The next thing that happened. `None` after the end or an error.
+     *
+     * # Errors
+     *
+     * Returns [`FfiVoiceCallError`] once, when the call was refused or broke off.
+     */
+    func next() async throws  -> FfiVoiceCallEvent?
+    
+    /**
+     * Hangs up, also while the call starts. It returns at once, and a repeat changes nothing.
+     */
+    func stop() 
+    
+}
+/**
+ * One call this device owns, on the connection it started on. Releasing it hangs up.
+ */
+open class VoiceCall: VoiceCallProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_conn_ffi_fn_clone_voicecall(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_conn_ffi_fn_free_voicecall(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The next thing that happened. `None` after the end or an error.
+     *
+     * # Errors
+     *
+     * Returns [`FfiVoiceCallError`] once, when the call was refused or broke off.
+     */
+open func next()async throws  -> FfiVoiceCallEvent?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_voicecall_next(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeFfiVoiceCallEvent.lift,
+            errorHandler: FfiConverterTypeFfiVoiceCallError_lift
+        )
+}
+    
+    /**
+     * Hangs up, also while the call starts. It returns at once, and a repeat changes nothing.
+     */
+open func stop()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_voicecall_stop(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVoiceCall: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = VoiceCall
+
+    public static func lift(_ handle: UInt64) throws -> VoiceCall {
+        return VoiceCall(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: VoiceCall) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VoiceCall {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: VoiceCall, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVoiceCall_lift(_ handle: UInt64) throws -> VoiceCall {
+    return try FfiConverterTypeVoiceCall.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVoiceCall_lower(_ value: VoiceCall) -> UInt64 {
+    return FfiConverterTypeVoiceCall.lower(value)
 }
 
 
@@ -27576,6 +27759,297 @@ public func FfiConverterTypeFfiUserInputAnswerValue_lower(_ value: FfiUserInputA
 }
 
 
+
+/**
+ * Why a call ended.
+ */
+
+public enum FfiVoiceCallEnd: Equatable, Hashable {
+    
+    /**
+     * This client hung up.
+     */
+    case stopped
+    /**
+     * Codex ended it.
+     */
+    case closed
+    /**
+     * Codex reported an error on it.
+     */
+    case failed
+    /**
+     * The thread's Codex session went away.
+     */
+    case lost
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallEnd: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallEnd: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEnd
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallEnd {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .stopped
+        
+        case 2: return .closed
+        
+        case 3: return .failed
+        
+        case 4: return .lost
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallEnd, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .stopped:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .closed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .lost:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEnd_lift(_ buf: RustBuffer) throws -> FfiVoiceCallEnd {
+    return try FfiConverterTypeFfiVoiceCallEnd.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEnd_lower(_ value: FfiVoiceCallEnd) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallEnd.lower(value)
+}
+
+
+
+/**
+ * Why a call did not start or broke off. The messages are safe to show.
+ */
+public 
+enum FfiVoiceCallError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * An older server: it has no voice calls.
+     */
+    case Unavailable
+    case Forbidden
+    /**
+     * A turn, an active goal or another call runs on the thread. It is left alone.
+     */
+    case Busy(reason: String
+    )
+    case Refused(reason: String
+    )
+    case Disconnected
+    case Failed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Unavailable
+        case 2: return .Forbidden
+        case 3: return .Busy(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Refused(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .Disconnected
+        case 6: return .Failed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Unavailable:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .Forbidden:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .Busy(reason):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Refused(reason):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .Disconnected:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .Failed:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallError_lift(_ buf: RustBuffer) throws -> FfiVoiceCallError {
+    return try FfiConverterTypeFfiVoiceCallError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallError_lower(_ value: FfiVoiceCallError) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallError.lower(value)
+}
+
+
+/**
+ * What happened on a call: the answer once, then the end once.
+ */
+
+public enum FfiVoiceCallEvent: Equatable, Hashable {
+    
+    /**
+     * The remote description for the peer connection.
+     */
+    case answer(sdp: String
+    )
+    case ended(reason: FfiVoiceCallEnd
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiVoiceCallEvent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVoiceCallEvent: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEvent
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVoiceCallEvent {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .answer(sdp: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .ended(reason: try FfiConverterTypeFfiVoiceCallEnd.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVoiceCallEvent, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .answer(sdp):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(sdp, into: &buf)
+            
+        
+        case let .ended(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeFfiVoiceCallEnd.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEvent_lift(_ buf: RustBuffer) throws -> FfiVoiceCallEvent {
+    return try FfiConverterTypeFfiVoiceCallEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVoiceCallEvent_lower(_ value: FfiVoiceCallEvent) -> RustBuffer {
+    return FfiConverterTypeFfiVoiceCallEvent.lower(value)
+}
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -29203,6 +29677,30 @@ fileprivate struct FfiConverterOptionTypeFfiUploadStatus: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiUploadStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiVoiceCallEvent: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVoiceCallEvent?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiVoiceCallEvent.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiVoiceCallEvent.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -31907,6 +32405,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_settle_thread() != 64028) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_start_voice_call() != 59148) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_stop_thread() != 56935) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -32244,6 +32745,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_sessionlistener_on_thread_deleted() != 2089) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_voicecall_next() != 21976) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_voicecall_stop() != 30311) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_constructor_conncore_connect() != 19757) {

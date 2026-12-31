@@ -6,8 +6,6 @@ struct ThreadView: View {
     @Bindable var store: CoreStore
     let threadId: String
     let initialTitle: String
-    let initialProjectTitle: String?
-    let initialBranch: String?
     let initialSettled: Bool
     let onOpenThread: (String, String?) -> Void
     /// Opens a thread link from a message (`conn://` or `orbit://`), with the
@@ -27,7 +25,6 @@ struct ThreadView: View {
     @ScaledMetric(relativeTo: .body) private var feedTextSize: CGFloat = ThreadText.size
     /// The paragraph gap below a fold row, less the feed spacing the stack already adds.
     private var foldGap: CGFloat { feedTextSize * 0.85 - ThreadFeed.spacing }
-    private static let titleInset: CGFloat = 16 + 44 + 16
     @State private var showsDetails = false
     /// What a details row asked for, done once the sheet has gone.
     @State private var afterDetails: (() -> Void)?
@@ -52,14 +49,14 @@ struct ThreadView: View {
 
     /// The chip's provider and the sheet; `model_picker` in conn-ffi builds both.
     @State private var modelPicker: FfiModelPicker?
+    /// The provider instance `modelPicker` was read for.
+    @State private var modelPickerInstance: String?
     @State private var showingModelPicker = false
 
     init(
         store: CoreStore,
         threadId: String,
         initialTitle: String,
-        initialProjectTitle: String?,
-        initialBranch: String?,
         initialSettled: Bool,
         onOpenThread: @escaping (String, String?) -> Void,
         onOpenLink: @escaping (ThreadLink) -> Void,
@@ -69,8 +66,6 @@ struct ThreadView: View {
         self.store = store
         self.threadId = threadId
         self.initialTitle = initialTitle
-        self.initialProjectTitle = initialProjectTitle
-        self.initialBranch = initialBranch
         self.initialSettled = initialSettled
         self.onOpenThread = onOpenThread
         self.onOpenLink = onOpenLink
@@ -106,17 +101,15 @@ struct ThreadView: View {
         return initialTitle.isEmpty ? "Thread" : initialTitle
     }
 
-    private var displaySubtitle: String? {
-        var parts: [String] = []
-        if let project = initialProjectTitle, !project.isEmpty {
-            parts.append(project)
-        }
-        let branch = snapshot?.branch ?? initialBranch
-        if let branch, !branch.isEmpty {
-            parts.append(branch)
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    /// Only a thread the server's own provider list puts on Codex has a phone. A picker read for
+    /// the thread's previous provider does not count.
+    private var offersCall: Bool {
+        guard let instance = snapshot?.modelInstanceId, instance == modelPickerInstance else { return false }
+        return modelPicker?.selectedDriver == "codex"
     }
+
+    /// A call is on: the composer keeps its text and dictation has no microphone.
+    private var inCall: Bool { store.voiceCall.isActive(on: threadId) }
 
     private var isWorking: Bool {
         snapshot?.working == true
@@ -175,46 +168,18 @@ struct ThreadView: View {
         .navigationBarBackButtonHidden()
         .background { ThreadEdgePopGesture() }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button { dismiss() } label: {
-                    ThreadGlyph(name: "chevron-left", size: 22)
-                        .flipsForRightToLeftLayoutDirection(true)
-                        .foregroundStyle(theme.foreground)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
-                .accessibilityLabel("Back")
-            }
-            .sharedBackgroundVisibility(.hidden)
+            // The whole header is the bar's title view: iOS folds a wide leading item, Back with it,
+            // into an overflow menu.
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 0) {
-                    // Lab `.m-header-title-text`: 17/22 at 600; `.m-header-subtitle`: 12/16, muted.
-                    Text(displayTitle).font(.system(size: 17, weight: .semibold)).lineHeight(.exact(points: 22))
-                    if let displaySubtitle {
-                        Text(displaySubtitle).font(.system(size: 12)).lineHeight(.exact(points: 16))
-                            .foregroundStyle(theme.mutedForeground)
-                    }
-                }
-                .lineLimit(1)
-                .truncationMode(.tail)
-                // 16 from the screen edge, the 44 pt button, then a clear 16 pt gap on each side.
-                .frame(width: viewSize.width > Self.titleInset * 2 ? viewSize.width - Self.titleInset * 2 : nil)
-                .foregroundStyle(theme.foreground)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
+                ThreadHeader(
+                    store: store, threadId: threadId, fallbackTitle: initialTitle, open: .init(snapshot),
+                    offersCall: offersCall, width: viewSize.width,
+                    onBack: { dismiss() },
+                    onDetails: { showsDetails = true }
+                )
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showsDetails = true } label: {
-                    ThreadGlyph(name: "more-horizontal", size: 22)
-                        .foregroundStyle(theme.foreground)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
-                .accessibilityLabel("Thread details")
-                .accessibilityIdentifier("thread.moreButton")
-            }
-            .sharedBackgroundVisibility(.hidden)
         }
+        .overlay(alignment: .top) { ThreadCallStatus(store: store, threadId: threadId) }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { viewSize = $0 }
         .animation(.easeOut(duration: 0.2), value: snapshot?.pendingApprovals.first?.requestId)
         .animation(.easeOut(duration: 0.2), value: pendingQuestion?.requestId)
@@ -306,8 +271,9 @@ struct ThreadView: View {
         }
         .task(id: feedSignature(threadId, store.identityEpoch, store.providersRevision,
                                 snapshot?.modelInstanceId, snapshot?.modelLabel)) {
+            let instance = snapshot?.modelInstanceId
             let result = await store.modelPicker(target: .thread(threadId: threadId))
-            if !Task.isCancelled { modelPicker = result }
+            if !Task.isCancelled { (modelPicker, modelPickerInstance) = (result, instance) }
         }
         .sheet(isPresented: $showingModelPicker) {
             ModelPickerSheet(store: store, destination: .thread(threadId))
@@ -499,6 +465,7 @@ struct ThreadView: View {
             readingHistory,
             Int(viewSize.height.rounded()),
             composerModel,
+            inCall,
             theme.themeId
         )
     }
@@ -515,6 +482,7 @@ struct ThreadView: View {
             pendingQuestion: pendingQuestion,
             isWorking: isWorking,
             readingHistory: readingHistory,
+            inCall: inCall,
             viewHeight: viewSize.height,
             model: composerModel,
             onModelChip: { showingModelPicker = true },

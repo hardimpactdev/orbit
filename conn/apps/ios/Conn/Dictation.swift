@@ -256,6 +256,7 @@ struct DictationEnvironment {
         DictationStream(request: $0, timeline: $1, onEarlyText: $2)
     }
     var transcribe: (URL, VoiceRoute) async throws -> String = { try await VoiceTranscription.transcribe($0, route: $1) }
+    var access = MicrophoneAccess.shared
 }
 
 /// One composer's dictation: tap to record, stop to transcribe and hand the text back.
@@ -362,11 +363,17 @@ final class DictationController {
         }
     }
 
+    static let microphoneInCall = "Hang up before you dictate."
     private static let microphoneDenied = "Allow microphone access for Conn in Settings to dictate."
 
     private func beginCapture(_ settings: VoiceSettings, _ timeline: DictationTimeline) {
         let id = generation
         let route = OperatorVoice.route(for: settings)
+        guard let lease = environment.access.take(.dictation) else {
+            phase = .idle
+            error = Self.microphoneInCall
+            return
+        }
         do {
             var stream: (any DictationStreaming)?
             if case let .operator(speech, token) = route, let request = StreamProtocol.request(speech: speech, token: token) {
@@ -375,7 +382,8 @@ final class DictationController {
                 }
             }
             let capture = try DictationCapture(
-                route: route, microphone: environment.microphone(settings.engine), stream: stream, timeline: timeline
+                route: route, microphone: environment.microphone(settings.engine), stream: stream, timeline: timeline,
+                lease: lease
             )
             self.capture = capture
             phase = .recording
