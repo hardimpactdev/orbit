@@ -141,7 +141,82 @@ fn cycle_time_uses_nearest_rank_and_has_no_percentiles_without_samples() {
             p95: None
         },
     );
+
+    // The same over the rolling window of a fixed clock, which ends in the middle of an hour and holds its first millisecond
+    // but not its last.
+    let query = RollingQuery {
+        until: at("2026-12-12T10:42:05.5Z"),
+        epoch: uuid::Uuid::nil(),
+        revision: 0,
+    };
+    let (from, until) = (at("2026-11-12T10:42:05.5Z"), query.until);
+    assert_eq!(query.window(), from..until);
+    let (from, until) = (from.timestamp_millis(), until.timestamp_millis());
+    let mut tasks = BTreeMap::new();
+    let mut add = |project_id, status: &str, minutes: i64, merged: Option<i64>, ended| {
+        let id = i64::try_from(tasks.len()).unwrap() + 1;
+        let done: i64 = merged.or(ended).unwrap();
+        let facts = Facts {
+            id,
+            project_id,
+            status: status.into(),
+            started: Some(done - minutes * 60_000),
+            merged,
+            ended,
+            reviews: vec![done],
+            ..Facts::default()
+        };
+        tasks.insert(id, facts);
+    };
+    // Ten samples of 1 to 10 minutes, from the first moment of the window to its last. Each merged a day before it ended, so
+    // the time goes up to the merge. The last one has not ended in the window.
+    for minutes in 1..=10 {
+        let merged = from + (until - 1 - from) * (minutes - 1) / 9;
+        let status = ["completed", "waiting_for_review"][usize::from(minutes == 10)];
+        let ended = (minutes < 10).then_some(merged + DAY);
+        add(1, status, minutes, Some(merged), ended);
+    }
+    // A moment too early and a moment too late.
+    add(1, "completed", 500, None, Some(from - 1));
+    add(1, "completed", 500, None, Some(until));
+    // Merged before the window and ended in it: a completion, and no merge.
+    add(2, "completed", 20, Some(from - 1), Some(from + DAY - 1));
+    // Nothing to take a percentile of, which is not a zero.
+    add(3, "failed", 5, None, Some(from));
+    let summary = |project_id, completed, failed, merged, cycle_time_seconds, review_rounds| {
+        ProjectTaskInsights {
+            project_id,
+            throughput: TaskThroughput {
+                completed,
+                failed,
+                merged,
+            },
+            cycle_time_seconds,
+            unblocked_queue_wait_seconds: TaskCycleTime::of(vec![]),
+            blocked_by_wait_seconds: TaskCycleTime::of(vec![]),
+            review_rounds,
+            failure_causes: BTreeMap::new(),
+        }
+    };
+    let ten = TaskCycleTime {
+        samples: 10,
+        p50: Some(300.0),
+        p90: Some(540.0),
+        p95: Some(600.0),
+    };
+    let day = 86_400.0;
+    assert_eq!(
+        rolling(&tasks, &query),
+        [
+            summary(1, 9, 0, 10, ten, 10),
+            summary(2, 1, 0, 0, TaskCycleTime::of(vec![day + 1200.0]), 1),
+            summary(3, 0, 1, 0, TaskCycleTime::of(vec![]), 1),
+        ]
+    );
 }
+
+/// A day in milliseconds.
+const DAY: i64 = 86_400_000;
 
 #[test]
 fn windows_end_at_the_next_utc_boundary_and_follow_an_equal_previous_one() {

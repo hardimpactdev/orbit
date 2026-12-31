@@ -16,7 +16,7 @@ use orbit_extension::{
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
     TaskSlots, TaskTurnStatus, Transactions,
-    counters::{EndedTask, EventCounters, ModelLabel},
+    counters::{EndedTask, EventCounters, ModelLabel, ReviewVerdict},
     live::PendingEvent,
     task_groups::TaskEnd,
 };
@@ -1828,6 +1828,14 @@ impl<S: Resources> Host for HubHost<S> {
         Box::pin(task_insights(&self.state, node_id, query))
     }
 
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::task_insights::RollingReply>> {
+        Box::pin(task_insights(&self.state, node_id, query))
+    }
+
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         Box::pin(async move {
             instances::metrics_web_instances(node)
@@ -2160,6 +2168,30 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_merge(project, cycle_ms)
+                .await
+                .map_err(db_error)
+        })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            db::counters::count_review(project, verdict)
+                .await
+                .map_err(db_error)
+        })
     }
 
     fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>> {

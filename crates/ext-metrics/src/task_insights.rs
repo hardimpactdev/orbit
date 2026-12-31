@@ -1,20 +1,20 @@
+//! The rolling 30-day gauges of task delivery. The Metrics node computes them from its copy of the task facts, and this only
+//! renders its answer. Without a current answer the scrape fails, so that Prometheus has a gap and no false zero.
+
 use std::fmt::Write as _;
 
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use orbit_extension::{
     Host, HostResult,
     task_insights::{ProjectTaskInsights, TaskInsights},
 };
-
-const WINDOW: TimeDelta = TimeDelta::days(30);
 
 pub(super) async fn scrape(host: &dyn Host, insights: &dyn TaskInsights) -> HostResult<String> {
     if !host.extension_enabled("tasks").await? {
         return Ok(String::new());
     }
 
-    let now = Utc::now();
-    match insights.summary(host, None, now - WINDOW..now).await {
+    match insights.rolling(host, Utc::now()).await {
         Ok(projects) => Ok(exposition(&projects)),
         Err(error) if error.status == 409 && error.code == "extension.disabled" => {
             Ok(String::new())
@@ -198,5 +198,25 @@ mod tests {
             ]
         );
         assert!(text.ends_with('\n'));
+
+        // Without a sample there is no percentile, and without a Project there is nothing at all.
+        assert!(!text.contains(r#"quantile="0.5"} 0"#));
+        assert!(!text.contains(r#"cycle_time_seconds{project_id="2""#));
+        assert_eq!(exposition(&[]), "");
+        // Every family is a gauge of its own. The event counters have none of these names, so no signal is scraped twice.
+        let families: Vec<_> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# TYPE "))
+            .collect();
+        assert_eq!(
+            families,
+            [
+                "orbit_task_throughput gauge",
+                "orbit_task_cycle_time_seconds gauge",
+                "orbit_task_cycle_time_samples gauge",
+                "orbit_task_review_rounds gauge",
+                "orbit_task_failures_by_cause gauge",
+            ]
+        );
     }
 }

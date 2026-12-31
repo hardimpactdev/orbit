@@ -1345,6 +1345,14 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .await
         .assert_forbidden()
         .assert_json_path("error.code", "metrics.scraper_required");
+    // The same holds for the rolling task metrics, which are empty while Tasks is off.
+    app.get(TASK_INSIGHTS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    let rolling = app.get(TASK_INSIGHTS).with_ip(NODE_IP).await;
+    assert_eq!(rolling.assert_ok().text(), "");
     let scraped = app.get(COUNTERS).with_ip(NODE_IP).await;
     scraped
         .assert_ok()

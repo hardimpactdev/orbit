@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use orbit_extension::counters::ReviewVerdict;
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
@@ -427,6 +428,14 @@ impl Review {
             } => (objective_evidence, Coverage::Subset),
         };
         validate_reports(items, reports, coverage)
+    }
+
+    /// The verdict as the event counters know it.
+    pub(crate) const fn verdict(&self) -> ReviewVerdict {
+        match self {
+            Self::Approved { .. } => ReviewVerdict::Approved,
+            Self::ChangesRequested { .. } => ReviewVerdict::ChangesRequested,
+        }
     }
 
     /// The reviewed commit.

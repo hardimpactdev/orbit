@@ -62,9 +62,21 @@ fn query(epoch: Uuid, revision: u64) -> Query {
     }
 }
 
-/// How many tasks the report over everything up to `revision` counts and how many merged of them, or how far the copy is.
+/// How many tasks the report over everything up to `revision` counts and how many merged of them, or how far the copy is. The
+/// rolling summary has an answer exactly when the report has one.
 fn counted(store: &Store, revision: u64) -> Result<(u64, u64), Cursor> {
-    match store.answer(&query(EPOCH, revision)).unwrap() {
+    let report = store.answer(&query(EPOCH, revision)).unwrap();
+    let rolling = RollingQuery {
+        until: now(),
+        epoch: EPOCH,
+        revision,
+    };
+    match (&report, store.rolling(&rolling).unwrap()) {
+        (Reply::Report(_), RollingReply::Summary(summary)) => assert_eq!(summary.until, now()),
+        (Reply::Behind(report), RollingReply::Behind(rolling)) => assert_eq!(*report, rolling),
+        (report, rolling) => panic!("{report:?}\n{rolling:?}"),
+    }
+    match report {
         Reply::Report(report) => Ok((report.current.tasks, report.current.merged)),
         Reply::Behind(cursor) => Err(cursor),
     }
