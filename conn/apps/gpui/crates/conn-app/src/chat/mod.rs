@@ -418,7 +418,7 @@ pub(crate) enum ChatEvent {
     SlashCommand(String),
     /// `Compact context` in the context meter: send `/compact` to the selected thread.
     CompactContext,
-    /// An action on the goal strip: send `command` (`/goal clear`, `/goal pause`,
+    /// An action on the goal strip: send `command` (`/goal clear`, `/goal <text>`, `/goal pause`,
     /// `/goal resume`) to the goal's thread `thread_id`.
     GoalCommand {
         thread_id: String,

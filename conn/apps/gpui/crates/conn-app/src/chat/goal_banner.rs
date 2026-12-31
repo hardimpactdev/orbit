@@ -3,19 +3,20 @@
 //! It is the queue tray turned upside down: inset from the card's sides, its top tucked behind
 //! the card's bottom edge, with rounded bottom corners. One line shows the open thread's goal
 //! from the thread shell (`goal`): its glyph, `Goal`, a status chip, the objective and its meta
-//! (Claude's checks; Codex's tokens and time). The last check's reason shows nowhere: not
-//! inline, not on hover (Nick, 2026-12-06).
+//! (Claude's checks; Codex's tokens and time; Antigravity reports neither). The last check's
+//! reason shows nowhere: not inline, not on hover (Nick, 2026-12-06).
 //!
-//! Its actions are icons: Codex goals pause and resume (Claude cannot pause a goal), Edit turns
-//! the objective into a field whose Enter or ✓ sends `/goal <text>` (a replace, which restarts
-//! goal work) and whose Esc or × cancels, and the bin sends `/goal clear`, which lets the running
-//! turn finish. A met goal settles into a quiet `Goal met` marker with only a dismiss ×; a goal
-//! the thread clears shows `Goal cleared` for a few seconds, then the tray goes away.
+//! Its actions are icons: Codex goals pause and resume (Claude and Antigravity goals cannot),
+//! Edit turns the objective into a field whose Enter or ✓ sends `/goal <text>` (a replace, which
+//! restarts goal work) and whose Esc or × cancels, and the bin sends `/goal clear`, which also
+//! stops a run that works toward the goal. A met goal settles into a quiet `Goal met` marker with
+//! only a dismiss ×; a goal the thread clears shows `Goal cleared` for a few seconds, then the
+//! tray goes away.
 //!
 //! Active and Checking goals show the pink `circle-dashed-dot`. Only Checking turns it: its
 //! glyph is a slot on the window's turning host (`crate::turning`), which Core Animation turns.
 //!
-//! Only Claude (`claudeAgent`) and Codex (`codex`) threads show it.
+//! Every provider the `/` menu offers `/goal` for shows it ([`goal_command_supported`]).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use gpui_kit::{
 };
 
 use super::color::{hsla, hsla_alpha};
+use super::composer::goal_command_supported;
 use super::{ChatEvent, ChatView, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons, queue_tray};
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
@@ -70,7 +72,7 @@ const PLAY: &str = "superhero/play.svg";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GoalInput {
     pub(crate) thread_id: String,
-    /// The provider driver behind the thread (`claudeAgent`, `codex`, …).
+    /// The provider driver behind the thread (`claudeAgent`, `codex`, `antigravity`, …).
     pub(crate) driver: String,
     /// The open thread's goal with its shared state; `None` when the thread has none.
     pub(crate) goal: Option<GoalFacts>,
@@ -132,7 +134,7 @@ pub(crate) struct GoalBanner {
     pub(crate) checks: Option<i64>,
     /// Codex's token and time use, such as `12.4k tokens · 3m 5s`.
     pub(crate) usage: Option<String>,
-    /// Codex can pause and resume its goals; Claude cannot.
+    /// Codex can pause and resume its goals; the engine refuses both on Claude and Antigravity.
     pub(crate) pausable: bool,
 }
 
@@ -191,18 +193,13 @@ impl PauseAction {
     }
 }
 
-/// The `/goal` command each strip action sends; the engine parses these for Claude and Codex
+/// The `/goal` command the bin sends; the engine parses it for every provider with native goals
 /// (`conn_provider::goal::parse_command`).
 pub(crate) const CLEAR_COMMAND: &str = "/goal clear";
 
-/// Whether the thread's provider runs native goals the strip shows.
-fn supported(driver: &str) -> bool {
-    matches!(driver, "claudeAgent" | "codex")
-}
-
-/// The strip for a set goal: `None` without one or on another provider.
+/// The strip for a set goal: `None` without one or on a provider without native goals.
 pub(crate) fn goal_banner(input: &GoalInput) -> Option<GoalBanner> {
-    if !supported(&input.driver) {
+    if !goal_command_supported(Some(&input.driver)) {
         return None;
     }
     let goal = input.goal.as_ref()?;
@@ -947,6 +944,45 @@ mod tests {
             goal_banner(&input("codex", Some(blocked))).map(|b| b.status.label()),
             Some("Blocked")
         );
+    }
+
+    /// Antigravity's row carries no checks, tokens or time (`conn-provider-acp`'s mapper).
+    fn antigravity_goal() -> OrchestrationV2ProviderGoal {
+        OrchestrationV2ProviderGoal {
+            checks: None,
+            ..claude_goal(0, None)
+        }
+    }
+
+    #[test]
+    fn an_antigravity_goal_shows_while_set_and_while_running_and_never_pauses() {
+        for (live, status) in [(false, GoalStatus::Active), (true, GoalStatus::Checking)] {
+            let input = run_input("antigravity", Some(antigravity_goal()), live, false);
+            let banner = goal_banner(&input).expect("banner");
+            assert_eq!(banner.status, status);
+            assert_eq!(banner.objective, "Make the build green");
+            assert_eq!(banner.pause_action(), None, "{status:?}");
+            assert_eq!((banner.checks_label(), banner.usage), (None, None));
+        }
+    }
+
+    /// The tray and the `/` menu's `/goal` never disagree about a provider.
+    #[test]
+    fn the_strip_shows_exactly_where_the_menu_offers_goal() {
+        for driver in [
+            "antigravity",
+            "claudeAgent",
+            "codex",
+            "grok",
+            "opencode",
+            "",
+        ] {
+            assert_eq!(
+                goal_banner(&input(driver, Some(claude_goal(1, None)))).is_some(),
+                goal_command_supported(Some(driver)),
+                "{driver:?}"
+            );
+        }
     }
 
     #[test]

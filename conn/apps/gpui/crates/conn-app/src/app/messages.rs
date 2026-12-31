@@ -894,10 +894,11 @@ impl ConnMacApp {
         })
     }
 
-    /// An action on the goal strip: sends `command` (`/goal clear`, `/goal pause` or
-    /// `/goal resume`) to the goal's thread as its own message, as if typed. The engine runs it as
-    /// a native goal command for Claude and Codex. Nobody typed it: a failed send shows its error
-    /// and leaves the composer draft alone. A strip left over from another thread sends nothing.
+    /// An action on the goal strip: sends `command` (`/goal clear`, `/goal <text>`, `/goal pause`
+    /// or `/goal resume`) to the goal's thread as its own message, as if typed. The engine runs it
+    /// as a native goal command on every provider that shows the strip. Nobody typed it: a failed
+    /// send shows its error and leaves the composer draft alone. A strip left over from another
+    /// thread sends nothing.
     pub(crate) fn send_goal_command(
         &mut self,
         thread_id: String,
