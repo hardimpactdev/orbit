@@ -1304,7 +1304,7 @@ async fn deliveries(project: i64) -> ([u64; 2], u64) {
     ([own.cumulative[3], own.cumulative[12]], deploys)
 }
 
-/// Runs `operation`, a deploy or rollback of the only Instance of `project` to `commit` that finishes at `at`, and tells the
+/// Runs `operation`, a deploy or rollback of the live Instance of `project` to `commit` that finishes at `at`, and tells the
 /// extensions, twice as after a restart.
 async fn released(
     app: &Application,
@@ -1317,13 +1317,15 @@ async fn released(
     use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
     use db::deployments::{self as ddb, Finish, Start, kind, origin};
 
-    let instance: i64 = db::sql("SELECT id FROM instances WHERE project_id = ?1")
-        .unwrap()
-        .bind(project)
-        .scalar()
-        .await
-        .unwrap()
-        .unwrap();
+    let instance: i64 = db::sql(
+        "SELECT id FROM instances WHERE project_id = ?1 ORDER BY kind = 'production' DESC LIMIT 1",
+    )
+    .unwrap()
+    .bind(project)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
     let (kind, of) = match back_from {
         Some(_) => (kind::ROLLBACK, INSTANCE_ROLLBACK),
         None => (kind::DEPLOY, DEPLOY),
@@ -1406,7 +1408,7 @@ async fn merges_count_to_their_first_production_release(
             None,
         )
         .await;
-        db::sql("UPDATE tasks SET merge_commit_sha = ?2 WHERE id = ?1")
+        db::sql("UPDATE tasks SET merge_commit_sha = ?2, merge_time = merged_at WHERE id = ?1")
             .unwrap()
             .bind(id)
             .bind(commit)
@@ -1430,7 +1432,7 @@ async fn merges_count_to_their_first_production_release(
         |merge: &str, release: &str| format!("*/repos/acme/shop/compare/{merge}...{release}*");
     let answer =
         |merge: &str, status: &str| json!({"status": status, "base_commit": {"sha": merge}});
-    let _http = laravel::http::client::fake()
+    let http = laravel::http::client::fake()
         .with("*/repos/acme/shop/installation", json!({"id": 8}))
         .with(
             "*/app/installations/8/access_tokens",
@@ -1498,6 +1500,14 @@ async fn merges_count_to_their_first_production_release(
     released(app, default, "default", None, &older, after(8)).await;
     deploy_outcome(&[task], "default", "verified").await;
     assert_eq!(deliveries(default).await, ([0, 0], 0));
+    // Its commit is the first one of the production Instance that comes next. Nobody is asked, and the task keeps what the
+    // default recorded.
+    let asked = http.sent().len();
+    instance(default, "production", "production", 0).await;
+    released(app, default, "promoted", None, &older, after(25)).await;
+    assert_eq!(deliveries(default).await, ([0, 1], 1));
+    deploy_outcome(&[task], "default", "verified").await;
+    assert_eq!(http.sent().len(), asked);
 
     let early = project(s, "delivers-early").await;
     instance(early, "production", "production", 0).await;

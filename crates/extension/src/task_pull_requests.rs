@@ -39,7 +39,8 @@ pub trait TaskPullRequests: Send + Sync + 'static {
     ///
     /// `merge_commit_sha` is the commit GitHub's merge created on `base`, when the delivery names it. The task records
     /// it with the merge so a later live release containing it can verify the task deployed; a task merged without it
-    /// is never verified.
+    /// is never verified. Without `merged_at`, which a delivery can leave out, the task records the merge as of now, and
+    /// how long the merge takes to production stays unknown.
     fn merged(
         &self,
         project: i64,
@@ -47,7 +48,7 @@ pub trait TaskPullRequests: Send + Sync + 'static {
         base: Option<String>,
         head: Option<Commit>,
         merge_commit_sha: Option<String>,
-        merged_at: DateTime<Utc>,
+        merged_at: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, HostResult<usize>>;
 
     /// A person, not a bot, changed open pull request `number` in Project `project`'s repository on GitHub: converted

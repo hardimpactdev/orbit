@@ -87,7 +87,7 @@ async fn annotator_reservation_a_merge_releases_before_teardown(_app: Applicatio
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -159,7 +159,7 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();

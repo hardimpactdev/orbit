@@ -177,8 +177,7 @@ async fn outcomes(backend: Backend) {
         let found = found.find(|one| (one.metric, &*one.group) == (metric, group));
         let found = found.unwrap();
         for count in [&found.current, &found.previous] {
-            let value = count.value.unwrap();
-            assert!((value - expected).abs() < expected * 0.01, "{found:?}");
+            assert!(near(count.value, expected), "{found:?}");
         }
     }
 

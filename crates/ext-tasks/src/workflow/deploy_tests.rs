@@ -95,14 +95,16 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
     )
     .await
     .unwrap();
-    tasks_store::sql("UPDATE tasks SET merged_at = ?2, merge_commit_sha = ?3 WHERE id = ?1")
-        .unwrap()
-        .bind(id)
-        .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(5)))
-        .bind(merge_commit_sha)
-        .statement()
-        .await
-        .unwrap();
+    tasks_store::sql(
+        "UPDATE tasks SET merged_at = ?2, merge_time = ?2, merge_commit_sha = ?3 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(tasks_store::ts(Utc::now() - TimeDelta::minutes(5)))
+    .bind(merge_commit_sha)
+    .statement()
+    .await
+    .unwrap();
     id
 }
 
@@ -457,6 +459,16 @@ async fn running_publication() -> Row {
 /// Delivers the merge of `group`'s pull request 7 into `base`, at a head other than its publication, through the Tasks
 /// extension's own handler.
 async fn deliver(group: &Row, base: &str, merge_commit_sha: Option<&str>) {
+    deliver_at(group, base, merge_commit_sha, Some(Utc::now())).await;
+}
+
+/// [`deliver`] with the time of the merge that the delivery gives, if any.
+async fn deliver_at(
+    group: &Row,
+    base: &str,
+    merge_commit_sha: Option<&str>,
+    merged_at: Option<DateTime<Utc>>,
+) {
     crate::merged::PullRequests
         .merged(
             group.project_id,
@@ -464,7 +476,7 @@ async fn deliver(group: &Row, base: &str, merge_commit_sha: Option<&str>) {
             Some(base.to_owned()),
             Some(commit(BASELINE)),
             merge_commit_sha.map(str::to_owned),
-            Utc::now(),
+            merged_at,
         )
         .await
         .unwrap();
@@ -556,7 +568,7 @@ async fn merge_at(number: u64, head: Option<&str>) {
             Some("main".to_owned()),
             head.map(commit),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();
@@ -640,7 +652,7 @@ async fn a_merge_webhook_after_its_release_settled_is_verified(_app: Application
 async fn verified_long_ago(task: i64, age: TimeDelta, commit: &str, release_id: &str) {
     let at = Utc::now() - age;
     tasks_store::sql(
-        "UPDATE tasks SET merged_at = ?2, deployed_at = ?3, deploy_commit = ?4, deploy_release_id = ?5,
+        "UPDATE tasks SET merged_at = ?2, merge_time = ?2, deployed_at = ?3, deploy_commit = ?4, deploy_release_id = ?5,
              deploy_outcome = 'verified'
          WHERE id = ?1",
     )
@@ -1302,7 +1314,7 @@ async fn what_is_no_first_production_release_counts_nothing(_app: Application) {
     let reads = fake.ancestry_reads.load(Ordering::SeqCst);
     settle(&host, &production(&fake, 4, MERGE, 20)).await;
     verified(unsure).await;
-    assert_eq!(first_release(MERGE).await, Some((true, None)));
+    assert_eq!(first_release(MERGE).await, None);
     assert_eq!(
         fake.ancestry_reads.load(Ordering::SeqCst),
         reads,
@@ -1325,23 +1337,136 @@ async fn a_late_confirmation_counts_the_time_the_release_finished(_app: Applicat
     assert_eq!(delivered(&fake), [3]);
 }
 
-/// Merges that a release settled before the upgrade have an unknown first release. One that waits can still count.
+/// The upgrade cannot tell which merges have GitHub's time, so none from before it has one. Such a merge can have been in
+/// production before, and a release after the upgrade is not taken for its first one.
 #[laravel::test(app = app)]
 async fn the_upgrade_takes_no_earlier_delivery_for_a_first_one(_app: Application) {
-    fake("awake").await;
+    let fake = fake("awake").await;
+    let host = fake.host();
     let settled = merged_task(Some(MERGE)).await;
     verified_long_ago(settled, TimeDelta::days(2), RELEASE, "deployment:1").await;
-    merged_task(Some(OLDER)).await;
-    for statement in ["DROP TABLE task_first_releases"]
-        .into_iter()
-        .chain(crate::first_releases_migration::STATEMENTS)
-    {
-        tasks_store::sql(statement)
-            .unwrap()
-            .statement()
-            .await
-            .unwrap();
-    }
-    assert_eq!(first_release(MERGE).await, Some((true, None)));
+    let waiting = merged_task(Some(OLDER)).await;
+    tasks_store::sql("UPDATE tasks SET merge_time = NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    knows(&fake, &[(OLDER, MERGE, true)]);
+    settle(&host, &production(&fake, 2, MERGE, 10)).await;
+    assert_eq!(
+        deploy_state(waiting).await.outcome.as_deref(),
+        Some("verified")
+    );
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+    assert_eq!(first_release(MERGE).await, None);
     assert_eq!(first_release(OLDER).await, None);
+}
+
+/// A delivery without the time of the merge leaves the way to production unmeasured. One that gives it later measures from
+/// that time to the release that finished meanwhile.
+#[laravel::test(app = app)]
+async fn a_merge_is_measured_from_the_time_that_github_gives(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let group = running_publication().await;
+    deliver_at(&group, "main", Some(MERGE), None).await;
+    let recorded = tasks::find(group.id).await.unwrap().merged_at;
+    assert!(recorded.is_some(), "the task merged");
+    let release = production(&fake, 1, MERGE, 10);
+    settle(&host, &release).await;
+    until_task(group.id, |task| task.deploy.deployed_at.is_some()).await;
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    *fake.settled_deployments.lock().unwrap() = vec![release.clone()];
+    let merged_at = release.settled_at - TimeDelta::minutes(7);
+    for _ in 0..2 {
+        deliver_at(&group, "main", Some(MERGE), Some(merged_at)).await;
+        crate::merged::after_merge(&*host, 1).await.unwrap();
+        assert_eq!(delivered(&fake), [7]);
+    }
+    assert_eq!(tasks::find(group.id).await.unwrap().merged_at, recorded);
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads);
+}
+
+/// A default Instance verifies two merges before the Project has a production one. Its commit then goes to production: that
+/// is the first production release of both, which takes no lookup, and the tasks stay as the default left them.
+#[laravel::test(app = app)]
+async fn merges_a_default_verified_count_at_their_first_production_release(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let tasks = [
+        merged_task(Some(MERGE)).await,
+        merged_task(Some(OLDER)).await,
+    ];
+    knows(&fake, &[(OLDER, MERGE, true)]);
+    let default = deploy(
+        "deployment:1",
+        DeploymentOutcome::Verified,
+        Some(MERGE),
+        None,
+    );
+    settle(&host, &default).await;
+    let before = [deploy_state(tasks[0]).await, deploy_state(tasks[1]).await];
+    assert!(before.iter().all(|state| state.deployed_at.is_some()));
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    let release = production(&fake, 2, MERGE, 30);
+    for _ in 0..2 {
+        settle(&host, &release).await;
+        assert_eq!(delivered(&fake), [30, 30]);
+    }
+    *fake.settled_deployments.lock().unwrap() = vec![release];
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    assert_eq!(delivered(&fake), [30, 30]);
+    assert_eq!(
+        [deploy_state(tasks[0]).await, deploy_state(tasks[1]).await],
+        before
+    );
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads);
+}
+
+/// GitHub does not answer about the first release. The rollback of it asks whether it had the merge, as ever, and that
+/// answer decides the first release too.
+#[laravel::test(app = app)]
+async fn a_rollback_that_finds_the_merge_in_the_first_release_counts_it(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let task = merged_task(Some(MERGE)).await;
+    let first = production(&fake, 1, RELEASE, 10);
+    settle(&host, &first).await;
+    assert_eq!(deploy_state(task).await.outcome, None);
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+
+    knows(&fake, &[(MERGE, RELEASE, true), (MERGE, BASELINE, false)]);
+    let rollback = deploy(
+        "deployment:2",
+        DeploymentOutcome::RolledBack,
+        Some(BASELINE),
+        Some(RELEASE),
+    );
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    settle(&host, &rollback).await;
+    // Whether the release has it, and whether the restored one does: what a rollback always asked.
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 2);
+    let state = deploy_state(task).await;
+    assert_eq!(state.outcome.as_deref(), Some("rolled_back"));
+    assert_eq!(state.deployed_at, None);
+    assert_eq!(delivered(&fake), [10]);
+    let decided = Some((true, Some("deployment:1".to_owned())));
+    assert_eq!(first_release(MERGE).await, decided);
+
+    *fake.settled_deployments.lock().unwrap() = vec![first, rollback];
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    assert_eq!(deploy_state(task).await, state);
+    knows(&fake, &[(MERGE, LATER, true)]);
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    settle(&host, &production(&fake, 3, LATER, 60)).await;
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 1);
+    let again = deploy_state(task).await;
+    assert_eq!(again.outcome.as_deref(), Some("verified"));
+    assert_eq!(again.release_id.as_deref(), Some("deployment:3"));
+    assert_eq!(delivered(&fake), [10]);
+    assert_eq!(first_release(MERGE).await, decided);
 }

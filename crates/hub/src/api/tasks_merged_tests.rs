@@ -978,27 +978,12 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
     assert_eq!(operations("tasks.provision").await.len(), 2);
 }
 
-/// The merge records GitHub's merge commit and still ends the task and removes its task Instance. Once the Project's
-/// live Instance (its default, as it has no production Instance) verifies a release of that commit, `task:show` shows
-/// the ended task deployed; a feature Instance deploying it changes nothing.
-#[laravel::test(app = app)]
-async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: Application) {
-    const MERGE_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
-    let (s, project) = hub(&app).await;
-    db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
-        .unwrap()
-        .bind(project)
-        .statement()
-        .await
-        .unwrap();
-    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+/// Delivers GitHub's signed webhook of `pull`, a pull request that closed.
+async fn deliver_merge(s: &TestState, pull: Value) {
     let body = json!({
         "action": "closed",
         "repository": {"full_name": "acme/shop"},
-        "pull_request": {
-            "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
-            "merged": true, "merged_at": Utc::now(), "merge_commit_sha": MERGE_COMMIT,
-        },
+        "pull_request": pull,
     })
     .to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
@@ -1021,65 +1006,109 @@ async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: A
         "{}",
         response.text()
     );
+}
+
+/// A new development Instance of `project`.
+async fn instance(project: i64, name: &str) -> i64 {
+    instances::insert(
+        &instances::NewInstance {
+            project_id: project,
+            node: NODE.into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+/// A new production Instance of `project`.
+async fn production(project: i64) -> i64 {
+    let instance = instance(project, "production").await;
+    db::sql("UPDATE instances SET kind = 'production' WHERE id = ?1")
+        .unwrap()
+        .bind(instance)
+        .statement()
+        .await
+        .unwrap();
+    instance
+}
+
+/// A deploy of `instance` to `commit` that succeeds now, and its deployment.
+async fn deploy(instance: i64, commit: &str) -> i64 {
+    let now = Utc::now();
+    let mut op = orbit_hub_core::operations::record(
+        NODE,
+        orbit_hub_core::operations::kinds::instances::DEPLOY,
+        json!({"instance_id": instance}),
+    )
+    .await
+    .unwrap();
+    let operation = op.id.to_string();
+    db::deployments::open(
+        &db::deployments::Start {
+            instance_id: instance,
+            operation: &operation,
+            kind: db::deployments::kind::DEPLOY,
+            origin: db::deployments::origin::MANUAL,
+            branch: Some("main"),
+            commit: Some(commit),
+            from_commit: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::deployments::finish(
+        &operation,
+        &db::deployments::Finish {
+            succeeded: true,
+            ..Default::default()
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    op.status = db::Status::Succeeded;
+    op.finished_at = Some(now);
+    db::finish_operation(&op).await.unwrap();
+    db::deployments::last_id(instance).await.unwrap()
+}
+
+/// The merge records GitHub's merge commit and still ends the task and removes its task Instance. Once the Project's
+/// live Instance (its default, as it has no production Instance) verifies a release of that commit, `task:show` shows
+/// the ended task deployed; a feature Instance deploying it changes nothing.
+#[laravel::test(app = app)]
+async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: Application) {
+    const MERGE_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    let (s, project) = hub(&app).await;
+    db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
+        .unwrap()
+        .bind(project)
+        .statement()
+        .await
+        .unwrap();
+    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+    let pull = json!({
+        "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
+        "merged": true, "merged_at": Utc::now(), "merge_commit_sha": MERGE_COMMIT,
+    });
+    deliver_merge(&s, pull).await;
     let shown = completed(&s, task).await;
     assert_eq!(shown["merge_commit_sha"], MERGE_COMMIT, "{shown}");
     assert_eq!(shown["deployed_at"], Value::Null, "{shown}");
     assert_eq!(shown["deploy_outcome"], Value::Null, "{shown}");
 
     let deploy = async |name: &str| {
-        let now = Utc::now();
-        let instance = instances::insert(
-            &instances::NewInstance {
-                project_id: project,
-                node: NODE.into(),
-                worker_node: None,
-                name: name.into(),
-                branch: Some("main".into()),
-                root: None,
-                domain: None,
-                source_instance_id: None,
-                environment: Default::default(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        let mut op = orbit_hub_core::operations::record(
-            NODE,
-            orbit_hub_core::operations::kinds::instances::DEPLOY,
-            json!({"instance_id": instance.id}),
-        )
-        .await
-        .unwrap();
-        let operation = op.id.to_string();
-        db::deployments::open(
-            &db::deployments::Start {
-                instance_id: instance.id,
-                operation: &operation,
-                kind: db::deployments::kind::DEPLOY,
-                origin: db::deployments::origin::MANUAL,
-                branch: Some("main"),
-                commit: Some(MERGE_COMMIT),
-                from_commit: None,
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::deployments::finish(
-            &operation,
-            &db::deployments::Finish {
-                succeeded: true,
-                ..Default::default()
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        op.status = db::Status::Succeeded;
-        op.finished_at = Some(now);
-        db::finish_operation(&op).await.unwrap();
-        db::deployments::last_id(instance.id).await.unwrap()
+        let instance = instance(project, name).await;
+        self::deploy(instance, MERGE_COMMIT).await
     };
 
     deploy("feature-x").await;
@@ -1380,4 +1409,59 @@ async fn a_held_merge_keeps_dependants_waiting_until_the_blocker_completes(app: 
     crate::extensions::settle_background().await;
     crate::api::tests::task_settled(&app, &id).await;
     assert_eq!(super::provisions().await, 1);
+}
+
+/// How many merges of `project` were counted on their way to production, and its succeeded and failed production deploys.
+async fn counted(project: i64) -> (u64, [u64; 2]) {
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let merges = all.deliveries.iter().find(|one| one.label == project);
+    let merges = merges.map_or(0, |one| one.cumulative[one.cumulative.len() - 1]);
+    let deploys = ["succeeded", "failed"].map(|result| {
+        let mut deploys = all.deploys.iter();
+        let own = deploys.find(|one| one.labels == [project.as_str(), result]);
+        own.map_or(0, |one| one.value)
+    });
+    (merges, deploys)
+}
+
+/// GitHub's delivery can leave out when the pull request merged. The task ends and is verified as ever, and the time of the
+/// delivery is not taken for that of the merge: only the deploy counts.
+#[laravel::test(app = app)]
+async fn a_merge_without_its_time_is_deployed_and_measures_nothing(app: Application) {
+    let (s, project) = hub(&app).await;
+    db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
+        .unwrap()
+        .bind(project)
+        .statement()
+        .await
+        .unwrap();
+    let instance = production(project).await;
+    let given: [(&str, fn() -> Option<Value>, u64, u64); 3] = [
+        ("1", || Some(Value::Null), 1, 0),
+        ("2", || None, 2, 0),
+        // With its time, after the deploys before it, a merge counts.
+        ("3", || Some(json!(Utc::now())), 3, 1),
+    ];
+    for (digit, merged_at, deploys, merges) in given {
+        let commit = digit.repeat(40);
+        let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+        let mut pull = json!({
+            "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
+            "merged": true, "merge_commit_sha": commit,
+        });
+        if let Some(merged_at) = merged_at() {
+            pull["merged_at"] = merged_at;
+        }
+        deliver_merge(&s, pull).await;
+        let shown = completed(&s, task).await;
+        assert_eq!(shown["merge_commit_sha"], commit, "{shown}");
+        assert!(shown["merged_at"].is_string(), "{shown}");
+        let release = deploy(instance, &commit).await;
+        crate::api::tests::admission_signals_settled(&app).await;
+        let shown = show(&s, &json!(task)).await;
+        assert_eq!(shown["deploy_outcome"], "verified", "{shown}");
+        assert_eq!(shown["deploy_release_id"], format!("deployment:{release}"));
+        assert_eq!(counted(project).await, (merges, [deploys, 0]), "{digit}");
+    }
 }

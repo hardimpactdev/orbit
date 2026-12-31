@@ -351,7 +351,7 @@ async fn annotator_late_arrival_held_through_a_merge_reaches_the_fresh_task(_app
             Some("main".into()),
             Some(commit(HEAD)),
             None,
-            Utc::now(),
+            Some(Utc::now()),
         )
         .await
         .unwrap();

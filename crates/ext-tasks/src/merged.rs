@@ -76,7 +76,7 @@ impl TaskPullRequests for PullRequests {
         base: Option<String>,
         head: Option<Commit>,
         merge_commit_sha: Option<String>,
-        merged_at: DateTime<Utc>,
+        merged_at: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(merged(
             project,
@@ -116,14 +116,14 @@ async fn host() -> HostResult<Arc<dyn Host>> {
 /// on the default branch. A Project with no recorded default branch, or a delivery without its base, is not checked.
 /// A merge known to be into the default branch at a task's recorded publication `head` ends that task even while it is
 /// still at work, and records `merge_commit_sha` when it is a full commit. A delivery repeated with the commit after
-/// one without it fills it in on a task not yet ended.
+/// one without it fills it in on a task not yet ended, and so does one with GitHub's time of the merge.
 async fn merged(
     project: i64,
     number: u64,
     base: Option<String>,
     head: Option<Commit>,
     merge_commit_sha: Option<String>,
-    merged_at: DateTime<Utc>,
+    merged_at: Option<DateTime<Utc>>,
 ) -> HostResult<usize> {
     let host = host().await?;
     if !host.extension_enabled(SLUG).await? {
@@ -205,12 +205,14 @@ fn follow_deploy(host: &Arc<dyn Host>, project: i64) {
 /// Records the merge evidence on open task `task`, in one transaction with the return of its Project reservation:
 /// `merged_at`, the `merge_commit_sha` of a merge known to be into the default branch, and `external_commit` when the
 /// merged `head` is no commit Orbit published, an agent delivered or a conflict round published. Evidence already
-/// recorded stays; a repeat only fills in a missing merge commit. Answers whether a merge commit was recorded now.
+/// recorded stays; a repeat only fills in a missing merge commit or time. Without GitHub's time the task merged now, and
+/// `merge_time`, which only ever holds GitHub's, stays empty: nothing is measured from it then. Answers whether a merge
+/// commit was recorded now, or the time of one.
 async fn record(
     task: i64,
     head: Option<&Commit>,
     merge_commit: Option<&str>,
-    merged_at: DateTime<Utc>,
+    merged_at: Option<DateTime<Utc>>,
 ) -> HostResult<bool> {
     tasks::transaction(async {
         let recorded = store::sql(
@@ -228,7 +230,7 @@ async fn record(
              WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
         )?
         .bind(task)
-        .bind(store::ts(merged_at))
+        .bind(store::ts(merged_at.unwrap_or_else(Utc::now)))
         .bind(store::ts(Utc::now()))
         .bind(merge_commit)
         .bind(head.map(Commit::as_str))
@@ -238,10 +240,19 @@ async fn record(
         if recorded > 0 {
             workflow::changed(task).await?;
         }
+        let timed = store::sql(
+            "UPDATE tasks SET merge_time = ?2 WHERE id = ?1 AND merge_time IS NULL AND ?2 IS NOT NULL
+             RETURNING merge_commit_sha IS NOT NULL",
+        )?
+        .bind(task)
+        .bind(merged_at.map(store::ts))
+        .scalar::<bool>()
+        .await
+        .map_err(crate::database_error)?;
         // The merge is the task's durable end: its Project reservation goes with this record, before the end and
         // the removal of its Instance run, and only if this task owns it.
         crate::reservation::release(task).await?;
-        Ok(recorded > 0 && merge_commit.is_some())
+        Ok((recorded > 0 && merge_commit.is_some()) || timed == Some(true))
     })
     .await
 }
@@ -311,7 +322,7 @@ pub(crate) async fn record_live(
         task,
         merged.head.as_ref(),
         merge_commit.as_deref(),
-        merged.merged_at,
+        Some(merged.merged_at),
     )
     .await?
     {
