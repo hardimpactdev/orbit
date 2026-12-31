@@ -70,6 +70,10 @@ pub(crate) async fn set_command(project: i64, value: &Value) -> HostResult<()> {
 /// The `tasks.check` Operation's code when a Hub restart cut it off while it ran.
 pub(crate) const INTERRUPTED: &str = "operation.interrupted";
 
+/// What a node answers when it must run an interrupted check again whose Project command was removed since
+/// ([`resent_command`]).
+pub(crate) const COMMAND_REMOVED: &str = "The Project check command of the interrupted check was removed, so the check cannot run again.";
+
 /// Whether `op` is a check a Hub restart cut off: its node may still be running its order, or have run it.
 pub(crate) fn interrupted(op: &OperationFacts) -> bool {
     op.kind == "tasks.check"
@@ -85,6 +89,32 @@ fn order_operation(op: &OperationFacts) -> Uuid {
         .and_then(Value::as_str)
         .and_then(|id| id.parse().ok())
         .unwrap_or(op.id)
+}
+
+/// The Project command to send with the interrupted check `op`'s order again, while the setting is `today`. The node only
+/// reads it when it has no result of the first order. It is there exactly when the first order had one, so the check
+/// settles by what was ordered then. A command removed since is unknown: one that fails and says so takes its place,
+/// so that a run without it never passes for it.
+fn resent_command(op: &OperationFacts, today: Option<String>) -> Option<String> {
+    match op.input.get("project_check").and_then(Value::as_bool) {
+        Some(false) => None,
+        Some(true) => {
+            Some(today.unwrap_or_else(|| format!("printf '%s\\n' '{COMMAND_REMOVED}'; exit 1")))
+        }
+        // A Hub before this record sent the order. Today's setting is all that is known.
+        None => today,
+    }
+}
+
+/// The node's answer, or the error when it had to run the stand-in of a removed command.
+fn repeated(checked: Checked) -> HostResult<Checked> {
+    if checked.exit_code != 0 && checked.output.starts_with(COMMAND_REMOVED) {
+        return Err(Refusal::conflict(
+            "tasks.check_command_removed",
+            COMMAND_REMOVED,
+        ));
+    }
+    Ok(checked)
 }
 
 /// Called with the task lock. The Operation holds a separate claim while the node runs the check. A pending check whose
@@ -109,10 +139,8 @@ pub(crate) fn start(
         if workflow::failed_objective(task, &pending).await? {
             return Ok(());
         }
-        let order_operation = previous
-            .as_ref()
-            .filter(|op| interrupted(op))
-            .map(order_operation);
+        let cut_off = previous.as_ref().filter(|op| interrupted(op));
+        let order_operation = cut_off.map(order_operation);
         let group = tasks::find(task).await?;
         if let Err(error) = crate::objective::require(group.objectives.as_deref()) {
             crate::flag_attention(
@@ -124,6 +152,10 @@ pub(crate) fn start(
             return Ok(());
         }
         let command = command(group.project_id).await?;
+        let command = match cut_off {
+            Some(op) => resent_command(op, command),
+            None => command,
+        };
         let objectives: Vec<_> = crate::objective::commands(group.objectives.as_deref())
             .map(|(item, command)| ObjectiveCommand {
                 id: item.id.clone(),
@@ -155,6 +187,7 @@ pub(crate) fn start(
             ..
         } = pending;
         let mut input = crate::operation_input(task);
+        input["project_check"] = json!(run.project);
         if let Some(id) = order_operation {
             input["order_operation"] = json!(id.to_string());
         }
@@ -187,6 +220,7 @@ pub(crate) fn start(
                                 order_operation,
                             )
                             .await
+                            .and_then(repeated)
                     };
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());

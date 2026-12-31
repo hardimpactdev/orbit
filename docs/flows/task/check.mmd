@@ -24,6 +24,8 @@ sequenceDiagram
   %%> What it does:
   %%> - The status is `passed` with exit code 0 only when a Project command was ordered and everything passed. Without one, a clean checkout and passing objective commands are `unconfigured` with a null exit code, and each objective keeps its own result. A report cannot turn that into a pass. Failures, refusals and errors keep their own status. A check from before this status stays as it was saved.
   %%> - When a Hub restart interrupts `tasks.check`, recovery of a pending check reuses the first Operation's `instance.check` order ID, even across repeated restarts. The Agent finishes the running check or returns its journaled result. An interrupted Operation alone does not cancel the order. Keep raw logs out of the report.
+  %%> - The Operation input records as `project_check` whether the first order had a Project command, never the command itself. Recovery settles the replay by that record, whatever the setting is by then: a command added meanwhile is not sent, and a removed one still counts as ordered.
+  %%> - When the command was removed and the node has no result of the first order, the check cannot be repeated. It is the error `tasks.check_command_removed` with `check_failed`, never a pass. `task:start` then checks the delivery under today's setting.
   %%> - The commands get the same `CARGO_BUILD_JOBS` as the Instance's Conn Server unit, from the container's memory and CPU limits. When those cannot be read, the check is an error (`instance.limits_unreadable`), not a verdict.
   alt Missing, duplicate or unknown result
     G->>D: Record a check error and flag check_failed
