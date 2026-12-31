@@ -120,6 +120,7 @@
               "guides/add-a-node",
               "guides/first-project-and-instance",
               "guides/follow-an-operation",
+              "guides/retire-ufw",
               "guides/switch-firewall-access",
               "guides/adopt-a-github-app",
               "guides/restore-a-hub",
@@ -359,7 +360,8 @@
               "api/firewall-rule/destroy",
               "api/firewall/audit",
               "api/node/firewall-access-show",
-              "api/node/firewall-access-set"
+              "api/node/firewall-access-set",
+              "api/node/ufw-retire"
             ]
           },
           {

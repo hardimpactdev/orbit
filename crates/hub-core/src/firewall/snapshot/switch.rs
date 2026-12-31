@@ -15,8 +15,12 @@
 //! - An order that never began changed nothing: the Hub did not send it, the node refused it before it did anything, or its
 //!   journal fenced it ([`fence`]).
 //! - A switch that was taken back keeps its number, and nobody confirms its snapshot any more.
+//! - A retirement of `ufw` ([`retire`]) is such a switch too: of who decides on the node, not of its access. It has the same number,
+//!   the same one order and the same place on the row, and a rule of its own for what ends it.
 //! - One to strict access is announced before it waits for its turn ([`crate::locks::paths`]). From then until it is settled no
 //!   Operation starts to use a path to the node ([`resolved`]), and its snapshot has the paths of those that did before.
+
+use std::borrow::Cow;
 
 use orbit_proto::firewall::PolicyMode;
 use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
@@ -30,6 +34,8 @@ use crate::db::websockets::{UnresolvedListener, unresolved_listeners};
 use crate::db::{Operation, Status};
 use crate::node_id::NodeId;
 use crate::operations::{interrupt, kinds};
+
+pub mod retire;
 
 /// The node has yet to say what became of a switch, so nothing else is sent to it.
 pub const UNSETTLED: &str = "firewall.switch_unsettled";
@@ -64,15 +70,21 @@ enum Standing {
     /// The node has what it had before, for this reason.
     Reverted(Failure),
     /// Nobody can tell yet, for this reason. With `unheard` the node knows nothing of the order, and has what it had before.
-    Open { why: &'static str, unheard: bool },
+    Open {
+        why: Cow<'static, str>,
+        unheard: bool,
+    },
 }
 
 /// Reads `report` for `switch`. It ends one only when the node says so of this very order and snapshot, nothing in the report
 /// speaks against it, and the node holds what fits: which snapshot it holds alone proves nothing. An agent that `tells` its
 /// access also keeps what became of the order.
 fn standing(switch: &Switch, report: &Report, tells: bool) -> Standing {
-    let open = |why| Standing::Open {
-        why,
+    if switch.retires.is_some() {
+        return retire::standing(switch, report);
+    }
+    let open = |why: &'static str| Standing::Open {
+        why: why.into(),
         unheard: false,
     };
     if !report.is_stable() {
@@ -86,18 +98,11 @@ fn standing(switch: &Switch, report: &Report, tells: bool) -> Standing {
             || !tells && report.applied == Some(switch.former);
         if switch.sent || !is_former {
             return Standing::Open {
-                why: "it says nothing about the order",
+                why: "it says nothing about the order".into(),
                 unheard: switch.sent && is_former,
             };
         }
-        let refused = switch.refused.clone();
-        return Standing::Reverted(refused.unwrap_or_else(|| Failure {
-            code: interrupt::CODE.into(),
-            reason: format!(
-                "{}: the switch ended before its order went out",
-                interrupt::CODE
-            ),
-        }));
+        return Standing::Reverted(never_ran(switch));
     };
     if told.candidate != switch.candidate.applied || told.access != switch.access {
         return open("it names another snapshot for the order");
@@ -118,6 +123,18 @@ fn standing(switch: &Switch, report: &Report, tells: bool) -> Standing {
     }
 }
 
+/// Why the order of `switch` never ran, once nothing says that it did.
+fn never_ran(switch: &Switch) -> Failure {
+    let refused = switch.refused.clone();
+    refused.unwrap_or_else(|| Failure {
+        code: interrupt::CODE.into(),
+        reason: format!(
+            "{}: the switch ended before its order went out",
+            interrupt::CODE
+        ),
+    })
+}
+
 /// What `report` says of the order of `switch`.
 fn about<'a>(switch: &Switch, report: &'a Report) -> Option<&'a Progress> {
     let told = report.switch.as_ref();
@@ -128,7 +145,12 @@ fn about<'a>(switch: &Switch, report: &'a Report) -> Option<&'a Progress> {
 /// has, holds one of the two snapshots, and knows nothing of the order. The next number then comes after both of them, and what the
 /// node holds is what the other one begins from ([`fdb::reserve_switch`]). What it does know of the order is still to settle that
 /// one.
+///
+/// A retirement never gives way: it decides whether `ufw` protects the node.
 fn gives_way(open: &Switch, report: &Report) -> bool {
+    if open.retires.is_some() {
+        return false;
+    }
     let holds = [
         (open.former, open.former_access),
         (open.candidate.applied, open.access),
@@ -167,7 +189,7 @@ fn never_began(receipt: &ActionResult) -> Option<Failure> {
 fn unsettled(node: &str, why: &str) -> JobError {
     JobError::coded(
         UNSETTLED,
-        format_args!("node {node} has yet to say what became of the switch of its access: {why}"),
+        format_args!("node {node} has yet to say what became of the switch of its firewall: {why}"),
     )
 }
 
@@ -300,9 +322,7 @@ async fn ready(
     when: When,
 ) -> Result<(), NotReady> {
     let name = &node.name;
-    if operations::online(state, name).await? != Some(true) {
-        return Err(Refusal::new(OFFLINE, format_args!("node {name} is offline")).into());
-    }
+    is_online(state, name).await?;
     let known = state.node_states.known_roles(name);
     let mut needs = vec![FIREWALL_STRICT_CAPABILITY, FIREWALL_ACCESS_CAPABILITY];
     if access == Access::Strict {
@@ -316,13 +336,32 @@ async fn ready(
     if access == Access::Legacy {
         return Ok(());
     }
-    settled_firewall(state, node, when)?;
+    settled_firewall(state, node, when, PolicyMode::Enforce)?;
+    finished_rules(name, |_| false).await?;
+    let records = Records::load(state, None).await?;
+    let derived = records.derive_strict(name).unwrap_or_default();
+    match unresolved(name, &derived.unresolved) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
+}
+
+async fn is_online(state: &AppState, node: &str) -> Result<(), NotReady> {
+    if operations::online(state, node).await? == Some(true) {
+        return Ok(());
+    }
+    Err(Refusal::new(OFFLINE, format_args!("node {node} is offline")).into())
+}
+
+/// Refuses while a rule of the node `name` is not active and on it, unless it is `spared`.
+async fn finished_rules(name: &str, spared: impl Fn(&fdb::Rule) -> bool) -> Result<(), NotReady> {
     let rules = fdb::list(Some(name))
         .await
         .map_err(db_err)
         .map_err(JobError::from)?;
-    let is_unfinished =
-        |rule: &&fdb::Rule| rule.status != fdb::status::ACTIVE || rule.held != Some(true);
+    let is_unfinished = |rule: &&fdb::Rule| {
+        (rule.status != fdb::status::ACTIVE || rule.held != Some(true)) && !spared(rule)
+    };
     let unfinished: Vec<i64> = rules.iter().filter(is_unfinished).map(|r| r.id).collect();
     if !unfinished.is_empty() {
         let ids: Vec<String> = unfinished.iter().map(i64::to_string).collect();
@@ -336,27 +375,32 @@ async fn ready(
         }
         .into());
     }
-    let records = Records::load(state, None).await?;
-    let derived = records.derive_strict(name).unwrap_or_default();
-    match unresolved(name, &derived.unresolved) {
-        Some(refusal) => Err(refusal.into()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
-/// Refuses a node whose firewall is not known, or not settled, by its last report.
-fn settled_firewall(state: &AppState, node: &db::Node, when: When) -> Result<(), Refusal> {
+/// Refuses a node whose firewall is not known, or not settled, or in another than this `mode`, by its last report.
+fn settled_firewall(
+    state: &AppState,
+    node: &db::Node,
+    when: When,
+    mode: PolicyMode,
+) -> Result<(), Refusal> {
     let name = &node.name;
     let reported = state.node_states.latest(name);
     let Some(firewall) = reported.and_then(|report| report.firewall) else {
         let why = format_args!("node {name} has yet to report its firewall");
         return Err(Refusal::new(UNKNOWN, why));
     };
-    if firewall.mode == PolicyMode::Coexist {
-        let why = format_args!(
-            "ufw is active on node {name} and decides there, so strict access would have no effect"
-        );
-        return Err(Refusal::new(UFW_ACTIVE, why));
+    if firewall.mode != mode {
+        return Err(match mode {
+            PolicyMode::Coexist => retire::not_shared(name),
+            _ => {
+                let why = format_args!(
+                    "ufw is active on node {name} and decides there, so strict access would have no effect"
+                );
+                Refusal::new(UFW_ACTIVE, why)
+            }
+        });
     }
     if firewall.access.is_none() {
         let why = format_args!("node {name} does not say which access it confirmed");
@@ -624,7 +668,7 @@ async fn begin<'a>(
         snapshot,
         recorded,
         listens,
-    } = queue.candidate(&numbered, access).await?;
+    } = queue.candidate(&numbered, access, &BTreeSet::new()).await?;
     let reserved = db::transaction(async |_| {
         let now = db::get_node(node).await?;
         if now.is_none_or(|now| now.firewall != numbered)
@@ -646,19 +690,12 @@ async fn begin<'a>(
             operation,
             order: format!("firewall-switch-{operation}"),
             access,
-            candidate: Given {
-                applied: snapshot.applied(),
-                exposures: snapshot.strict_digest(),
-                peer_addresses: queue
-                    .takes_addresses()
-                    .then(|| snapshot.peer_addresses.clone()),
-                sources: Some(wireguard_sources(&snapshot)),
-                recorded,
-            },
+            candidate: queue.given(&snapshot, recorded),
             former,
             former_access,
             sent: false,
             refused: None,
+            retires: None,
         };
         fdb::reserve_switch(node, &switch, replaces).await?;
         Ok(Ok(switch))
@@ -783,13 +820,18 @@ struct Candidate {
 }
 
 impl Queue<'_> {
-    /// The snapshot that differs from what the node holds in the access alone, with the next number that nobody ever got.
+    /// The snapshot that differs from what the node holds in the access and in the `waiting` allows alone, with the next number that
+    /// nobody ever got.
     async fn candidate(
         &self,
         numbered: &fdb::Numbered,
         access: Access,
+        waiting: &BTreeSet<i64>,
     ) -> Result<Candidate, JobError> {
-        let rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
+        let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
+        for rule in rules.iter_mut().filter(|rule| waiting.contains(&rule.id)) {
+            rule.held = Some(true);
+        }
         let records = Records::load(self.state, None).await?;
         let records = records.with_access(self.node, access);
         let (mut snapshot, recorded) =
@@ -801,6 +843,18 @@ impl Queue<'_> {
             recorded,
             listens: record.is_some_and(|node| records.may_listen(node)),
         })
+    }
+
+    /// What a [`Switch`] keeps of its `snapshot`.
+    fn given(&self, snapshot: &Snapshot, recorded: Recorded) -> Given {
+        let addresses = || snapshot.peer_addresses.clone();
+        Given {
+            applied: snapshot.applied(),
+            exposures: snapshot.strict_digest(),
+            peer_addresses: self.takes_addresses().then(addresses),
+            sources: Some(wireguard_sources(snapshot)),
+            recorded,
+        }
     }
 
     /// Sends the order of `switch` and answers how the switch ended.
@@ -833,22 +887,31 @@ impl Queue<'_> {
             if let Some(refused) = refused {
                 switch = self.refuse(switch, refused).await?;
             }
-            match self.ask().await {
-                Ok(report) => match self.settle_switch(&switch, &report).await {
-                    Err(error) if error.code() != UNSETTLED => return Err(error),
-                    Err(error) => tracing::warn!(%node, %error, "a switch of the firewall's access waits for the node's report"),
-                    Ok(()) => {}
-                },
-                Err(error) => {
-                    tracing::warn!(%node, %error, "a switch of the firewall's access waits for the node's report");
-                }
-            }
-            Ok(())
+            self.look(&switch).await
         })
         .await?;
         // Whoever has the turn next can settle it.
         drop(self);
         settled(state, node, operation).await
+    }
+
+    /// Asks the node what became of `switch`, whose order went out, and settles it when the node can tell. Otherwise its next report
+    /// is another try.
+    async fn look(&self, switch: &Switch) -> Result<(), JobError> {
+        let node = self.node;
+        match self.ask().await {
+            Ok(report) => match self.settle_switch(switch, &report).await {
+                Err(error) if error.code() != UNSETTLED => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%node, %error, "a switch of the firewall waits for the node's report");
+                }
+                Ok(()) => {}
+            },
+            Err(error) => {
+                tracing::warn!(%node, %error, "a switch of the firewall waits for the node's report");
+            }
+        }
+        Ok(())
     }
 
     /// Records that the order of `switch` never began.
@@ -870,22 +933,34 @@ impl Queue<'_> {
         let tells = report.access.is_some() || tells(self.state, self.node);
         let mut switch = switch.clone();
         let mut standing = standing(&switch, report, tells);
-        if matches!(standing, Standing::Open { unheard: true, .. }) && self.fence(&switch).await {
-            let refused = Failure {
-                code: interrupt::CODE.into(),
-                reason: format!(
-                    "{}: the order of the switch never reached the node",
-                    interrupt::CODE
-                ),
-            };
-            switch = self.refuse(switch, refused).await?;
-            standing = self::standing(&switch, report, tells);
+        if matches!(standing, Standing::Open { unheard: true, .. }) {
+            let kind = switch
+                .retires
+                .as_ref()
+                .map_or(action::FIREWALL_APPLY, |_| action::FIREWALL_UFW_RETIRE);
+            let reply = self.fence(&switch, kind).await;
+            if reply == Some(CancelOrderReply::Fenced) {
+                let refused = Failure {
+                    code: interrupt::CODE.into(),
+                    reason: format!(
+                        "{}: the order of the switch never reached the node",
+                        interrupt::CODE
+                    ),
+                };
+                switch = self.refuse(switch, refused).await?;
+                standing = self::standing(&switch, report, tells);
+            } else if reply == Some(CancelOrderReply::Finished)
+                && switch.retires.is_some()
+                && let Some(refused) = self.refused_retirement(&switch).await
+            {
+                switch = self.refuse(switch, refused).await?;
+                // The order can have ended after the node answered this report.
+                standing = self::standing(&switch, &self.ask().await?, tells);
+            }
         }
         match standing {
             Standing::Confirmed => {
-                fdb::confirm_switch(self.node, &switch)
-                    .await
-                    .map_err(db_err)?;
+                self.keep(&switch).await.map_err(db_err)?;
                 let applied = Some(switch.candidate.applied);
                 self.state.firewall_attempts.take(self.node, applied);
             }
@@ -894,23 +969,31 @@ impl Queue<'_> {
                     .await
                     .map_err(db_err)?;
             }
-            Standing::Open { why, .. } => return Err(unsettled(self.node, why)),
+            Standing::Open { why, .. } => return Err(unsettled(self.node, &why)),
         }
         self.state.firewall_attempts.wake();
         Ok(())
     }
 
-    /// Has the node promise that the order of `switch`, of which it knows nothing, never runs. Answers whether it did: one that
+    /// Records in one write that the node confirmed `switch`, and what the extensions keep for it with that.
+    fn keep<'s>(&'s self, switch: &'s Switch) -> BoxFuture<'s, db::Result<()>> {
+        Box::pin(db::transaction(async move |_| {
+            let was_open = fdb::confirm_switch(self.node, switch).await?;
+            if was_open && switch.retires.is_some() {
+                crate::extensions::ufw_retired(self.node).await?;
+            }
+            Ok(())
+        }))
+    }
+
+    /// Has the node promise that the order of `switch`, a `kind` of which it knows nothing, never runs. Answers what it said: one that
     /// began, or ended, is not promised.
-    async fn fence(&self, switch: &Switch) -> bool {
+    async fn fence(&self, switch: &Switch, kind: &str) -> Option<CancelOrderReply> {
         let order = CancelOrder {
             id: switch.order.clone(),
-            kind: action::FIREWALL_APPLY.to_owned(),
+            kind: kind.to_owned(),
         };
-        matches!(
-            call(self.state, self.node, &order).await,
-            Ok(CancelOrderReply::Fenced)
-        )
+        call(self.state, self.node, &order).await.ok()
     }
 
     /// Takes the access that the node just said it confirmed for its own, before anything is built for it: a Hub restored from

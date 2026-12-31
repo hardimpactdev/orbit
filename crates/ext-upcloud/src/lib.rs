@@ -87,6 +87,18 @@ impl Extension for UpCloud {
     fn firewall_changed<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(sync::check(Some(node)))
     }
+
+    fn ufw_retirement_ready<'a>(
+        &'a self,
+        node: &'a str,
+        allows: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(sync::ufw_retirement_ready(node, allows))
+    }
+
+    fn ufw_retired<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(store::enforce(node))
+    }
 }
 
 /// Registers `UpCloud` with the Hub.

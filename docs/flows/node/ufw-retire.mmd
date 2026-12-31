@@ -1,0 +1,102 @@
+sequenceDiagram
+  %% command: node:ufw:retire
+  %% kind: firewall.ufw_retire
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane E icon=cloud pill=provider tone=gray
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant N as Shared node<br/>orbit-agent
+  participant E as UpCloud<br/>provider firewall
+  %% path: main
+  C->>GW: node:ufw:retire<br/>POST /api/v1/nodes/{node}/ufw/retire · ufw_rules_sha256
+  Note over GW: Check identity, Hub authority,<br/>the node and the input
+  %%> Requirements:
+  %%> - WireGuard peer identity and Hub authority: a grant to the node alone is not enough
+  %%> - the node exists, runs Linux and has an agent; `ufw_rules_sha256` is absent, null or 64 lowercase hex digits, and there is no other field
+  GW->>D: Read the node, its rules<br/>and its open Operations
+  Note over GW: Check that the node can retire ufw
+  %%> Requirements:
+  %%> - no rule change, no switch of the access and no other retirement of the node is open, also none that the node has yet to settle
+  %%> - the node is online, and its agent announces `firewall.snapshot`, `firewall.strict`, `firewall.access` and `firewall.ufw_retire`
+  %%> - by its last report `ufw` decides on it, it has legacy access, and `node:show` has no drift for its firewall
+  %%> - every operator rule is active and on the node, or waits for this
+  GW->>N: Read the rules in ufw that are not Orbit's<br/>firewall.ufw.preflight
+  N-->>GW: Every such rule, and their digest
+  %%> - a list that is cut, unreadable or does not fit its own digest is a refusal, never a shorter list
+  opt the node has an UpCloud profile
+    GW->>E: Read the server and its rules
+    E-->>GW: Inventory and policy
+    Note over GW: Check the profile as it is<br/>then as it will be, with the waiting allows
+    %%> - the first check has the mode `coexist` and no waiting allow, the second `enforce` and all of them. Nothing is written
+  end
+  Note over GW: Compare the digest
+  %%> - without a rule in `ufw` that is not Orbit's, no digest is needed
+  alt refused
+    %% path: refused
+    GW--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required<br/>404 not_found<br/>409 node.offline · operation.target_busy · firewall.ufw_retire_unsupported<br/>firewall.coexist_required · firewall.legacy_required · firewall.rules_unfinished<br/>firewall.ufw_rules_unowned · firewall.ufw_rules_changed · firewall.ufw_unreadable · upcloud.*<br/>422 validation.failed · firewall_rule.platform_unsupported · node.agent_required
+    %%> Failure:
+    %%> - nothing was recorded, numbered or changed
+    %%> - `firewall.ufw_rules_unowned` has the rules and their digest in `details`. Sending that digest back accepts that they stop applying
+    %%> - a drift has the code that `node:show` gives it
+  else admitted
+    GW->>D: Record the queued Operation<br/>firewall.ufw_retire
+    %%> - its input is the digest the node just gave, also for an empty list. From now on no rule of the node is created or destroyed
+    GW-->>C: 202 Operation
+    Note over GW: Wait for the node's firewall queue
+    %%> - a cancel ends the wait, and nothing changed. A Hub restart starts it again
+    GW->>N: Bring it to what the Hub wants already<br/>firewall.list · firewall.apply when it differs
+    N-->>GW: Mode, access and snapshot
+    GW->>N: Read the rules in ufw once more
+    N-->>GW: Every rule, and their digest
+    Note over GW: Make all of the checks again
+    alt something changed meanwhile
+      %% path: changed
+      %% outcome: rules-changed | GW | failed | firewall.ufw_rules_changed | The rules in ufw are not the accepted ones when the retirement has its turn.
+      Note over GW: Fail<br/>nothing changed on the node
+      %%> - `firewall.ufw_rules_changed` has the rules and the digest of now
+    else it is as it was
+      GW->>D: Start the Operation and save the candidate<br/>with its number and the waiting allows in it
+      %%> What it does:
+      %%> - the snapshot is what the node holds, with the waiting allows. Its number is above every one that was ever given out or reserved for the node
+      %%> - what is confirmed of the node stays on record beside it: the mode, the snapshot, the waiting allows and the UpCloud profile
+      %%> - from now on the node may ask to have this candidate confirmed, also after a restart of the Hub
+      GW->>N: Send the order once<br/>firewall.ufw.retire
+      %%> What it does:
+      %%> - the node switches `ufw` off between two confirmations by the Hub, see firewall/ufw-retire. Whatever fails before the end brings `ufw` back
+      %%> - the order's time covers its wait, both confirmations, every `ufw` command and the way back
+      N-->>GW: Answer
+      GW->>N: Ask what became of it<br/>firewall.list
+      %%> When:
+      %%> - after every answer, also a success; after a lost one; after a restart of the Hub; and with each report of the node while this is open. The order is never sent again
+      N-->>GW: Mode, access, snapshot and retirement
+      alt the node kept this order, enforces and holds its snapshot
+        %% path: retired
+        GW->>D: In one write: the new revision, the waiting allows<br/>active, the UpCloud profile in enforce mode
+        Note over GW: Succeed<br/>mode · access · revision
+        %%> Result:
+        %%> - the node has legacy access: everything on WireGuard and SSH from anywhere stays open. Strict access is a step of its own
+        %%> - `ufw` stays installed with all of its rules, switched off. No API brings it back
+      else this order was undone, ufw decides and the node holds what it had
+        %% path: undone
+        %% outcome: unconfirmed | N | failed | firewall.unconfirmed | The Node did not reach the Hub over a new connection, so ufw decides there again.
+        %% outcome: interrupted | GW | failed | operation.interrupted | The Hub stopped before the order reached the Node.
+        GW->>D: Close the candidate<br/>its number is never given out again
+        %%> - the waiting allows wait on, and the UpCloud profile stays in `coexist` mode
+        %%> - an order that never began ends here too: the Hub did not send it, the node refused it before it wrote anything down, or its journal promised that it never runs
+        Note over GW: Fail with the reason
+      else anything else
+        %% path: open
+        Note over GW: Keep the Operation and the candidate open<br/>firewall.switch_unsettled
+        %%> When:
+        %%> - the retirement is still pending, also because `ufw` does not come back (`firewall.ufw_restore_failed`), or what the node says is missing, unstable or contradicts itself. Neither the time that passed nor the state from before proves an undo
+        %%> Result:
+        %%> - no other snapshot goes to the node, an order that would carry one fails with the reason, and so does a converge. A cancel ends nothing
+        %%> - the node's next report is another try
+      end
+    end
+  end

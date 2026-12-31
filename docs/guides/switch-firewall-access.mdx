@@ -17,7 +17,7 @@ The examples use the node `node-a` with the WireGuard address `10.44.0.5` and th
 
 - Hub authority, and a client on a node in the preview's `admin` list.
 - A machine outside the fleet, on neither its WireGuard network nor its LAN, with working IPv4 and IPv6. Every public check runs from there.
-- An `Enforce` node. On a shared host with an active `ufw`, strict access has no effect and the Hub refuses it.
+- An `Enforce` node. On a shared host with an active `ufw`, strict access has no effect and the Hub refuses it. [Retire UFW](/guides/retire-ufw) there first.
 - No deploy, move or attachment change that you need soon. The switch waits for those that already use the node, and new ones wait for the switch.
 
 <Steps>

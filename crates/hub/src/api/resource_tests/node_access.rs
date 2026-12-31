@@ -2378,6 +2378,27 @@ async fn a_switch_of_the_firewall_access_needs_hub_authority(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn a_retirement_of_ufw_needs_hub_authority(app: Application) {
+    let now = Utc::now();
+    db::insert_node("sabre", "10.0.0.7", &[], now)
+        .await
+        .unwrap();
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let path = "/api/v1/nodes/sabre/ufw/retire";
+    let (status, body) = from(&app, MAC, Method::POST, path).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "node_access.required");
+    let serving = &body["error"]["details"]["serving_node"]["name"];
+    assert_eq!(serving, SERVING_NODE);
+    grant(&app, SERVING_NODE, "nick").await;
+    // It gets as far as the node, which never checked in.
+    let (status, body) = from(&app, MAC, Method::POST, path).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.offline");
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
     let now = Utc::now();
     for (node, address) in [("sabre", "10.0.0.7"), ("shark", "10.0.0.8")] {

@@ -88,6 +88,45 @@ pub fn firewall_changed(node: String) {
     });
 }
 
+/// Asks each enabled extension whether what it keeps for the firewall of `node` can follow a retirement of `ufw` that brings the
+/// waiting `allows` to the node ([`orbit_extension::Extension::ufw_retirement_ready`]).
+///
+/// # Errors
+///
+/// The first refusal, or when the switches cannot be read.
+pub async fn ufw_retirement_ready(
+    node: &str,
+    allows: &[i64],
+) -> Result<(), orbit_extension::Refusal> {
+    let enabled = crate::db::extensions::enabled().await.map_err(|error| {
+        tracing::error!(%error, node, "could not read enabled extensions before a retirement of ufw");
+        orbit_extension::Refusal::new(500, "internal", "Could not read the enabled extensions.")
+    })?;
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        extension.ufw_retirement_ready(node, allows).await?;
+    }
+    Ok(())
+}
+
+/// Has each extension record that `ufw` is retired on `node`, in the caller's transaction
+/// ([`orbit_extension::Extension::ufw_retired`]).
+///
+/// # Errors
+///
+/// When one of them cannot, so that the caller records nothing either.
+pub async fn ufw_retired(node: &str) -> crate::db::Result<()> {
+    for extension in registry().iter() {
+        extension.ufw_retired(node).await.map_err(|error| {
+            laravel::Error::msg(format!(
+                "extension {} could not record that ufw is retired: {}",
+                extension.slug(),
+                error.code
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Dispatches post-converge hooks without changing the node Operation's outcome.
 pub async fn node_converged(node: &str) {
     let enabled = match crate::db::extensions::enabled().await {

@@ -42,7 +42,7 @@ The Operation in the reply has already succeeded, with `result.outcome: waiting`
 
 - **It opens nothing.** The node gets no order. Its table, the rules in `ufw` and an [UpCloud firewall](/concepts/upcloud#how-host-rules-sync) stay as they are, and the player still needs its rule in `ufw`.
 - **It holds nothing up.** Other rule changes, converges and Hub restarts pass it by. [`firewall-rule:destroy`](/api/firewall-rule/destroy) deletes it even while the node is away.
-- **It never applies by itself.** When the node reports `enforce`, create the same rule again to apply it.
+- **It applies when `ufw` is retired.** [`node:ufw:retire`](/api/node/ufw-retire) brings every waiting allow to the node and makes it `active`. If the retirement is undone, the allow waits on. When `ufw` is switched off any other way, create the same rule again to apply it.
 - **It is only for access from outside Orbit.** A waiting allow creates no attachment, role or grant. When an Instance or another node that Orbit manages can't reach something, [attach the database or service](/api/instance/node-service-attach), or fix the Route, role or grant. Don't keep a rule for a temporary operation either.
 - **The node has to report its mode first.** Until it has, the allow goes to the node, which refuses it with `firewall_rule.allow_unavailable`. Create it again after the node reported, and it waits.
 - **A rule the node already holds doesn't wait.** Repeating it checks it with the node as usual.

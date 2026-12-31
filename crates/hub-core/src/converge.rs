@@ -17,6 +17,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::firewall::switch::Phase;
 use orbit_proto::firewall::{
     Applied, BootUnitState, FirewallState, PolicyMode, TransportPorts, Unconfirmed,
 };
@@ -1801,6 +1802,9 @@ pub(crate) fn snapshot_drift(
     (!settled && (takes_snapshots || last.is_some())).then_some(REVISION_MISMATCH)
 }
 
+/// The node could not bring `ufw` back after a retirement that was not kept, so Orbit's own table stays loaded.
+const UFW_RESTORE_FAILED: &str = "firewall.ufw_restore_failed";
+
 /// What is wrong with the firewall a node reported, beside its `snapshot`.
 pub(crate) struct FirewallDrift {
     pub codes: Vec<&'static str>,
@@ -1832,6 +1836,16 @@ pub(crate) fn firewall_drift(
     }
     if firewall.revoking {
         drift.push("firewall.revoking");
+    }
+    // The node retired `ufw` without an end, and cannot tell that `ufw` protects it again. It tries that by itself.
+    if firewall.retirement.as_ref().is_some_and(|told| {
+        told.phase == Phase::Pending
+            && told
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.code == UFW_RESTORE_FAILED)
+    }) {
+        drift.push(UFW_RESTORE_FAILED);
     }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
         drift.push("firewall.transport_ports_mismatch");
@@ -2595,6 +2609,31 @@ mod tests {
             ..healthy.clone()
         };
         assert_eq!(shown(revoking), ["firewall.revoking"]);
+        // Only `ufw` that does not come back needs somebody. A retirement on its way, or one that ended, is no drift.
+        let retiring = |phase, code: Option<&str>| FirewallState {
+            retirement: Some(orbit_proto::firewall::switch::Retirement {
+                order: "ufw-retire-1".into(),
+                candidate: Applied {
+                    revision: 5,
+                    digest: "ab".repeat(32).parse().unwrap(),
+                },
+                phase,
+                failure: code.map(|code| orbit_proto::firewall::switch::Failure {
+                    code: code.into(),
+                    reason: "synthetic".into(),
+                }),
+            }),
+            ..healthy.clone()
+        };
+        let stuck = retiring(Phase::Pending, Some(UFW_RESTORE_FAILED));
+        assert_eq!(shown(stuck), ["firewall.ufw_restore_failed"]);
+        for quiet in [
+            retiring(Phase::Pending, None),
+            retiring(Phase::Confirmed, None),
+            retiring(Phase::Reverted, Some(UFW_RESTORE_FAILED)),
+        ] {
+            assert!(firewall_item(&quiet, None, None).matches, "{quiet:?}");
+        }
         // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
         assert!(!open.needs_reconcile());
     }

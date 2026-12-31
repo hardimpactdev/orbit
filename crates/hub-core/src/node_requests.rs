@@ -337,6 +337,32 @@ pub(crate) fn unchecked(client: &Client, node: &str, reply: &str, payload: Vec<u
     }
 }
 
+/// What `node` gets for the question `asked` from the Hub `state`: over NATS, and over the message bus once that answers there
+/// ([`answer_firewall_confirmation`]). None where the Hub has no answer.
+#[cfg(test)]
+pub(crate) async fn test_confirmation(
+    state: &crate::AppState,
+    node: &str,
+    asked: confirm::Request,
+) -> [Option<Vec<u8>>; 2] {
+    let payload = serde_json::to_vec(&asked).unwrap();
+    let wire = crate::db::node_wire::token(node).await.unwrap().unwrap();
+    let message = test_message(
+        confirm::subject(&state.subject_prefix, &wire),
+        Some(&format!("_INBOX.{wire}.abc")),
+        payload.clone(),
+    );
+    let pattern = confirm::subject(&state.subject_prefix, "*");
+    let mut requests = NodeRequests::fixture(&state.nats, pattern, [message]);
+    let request = requests.next().await.expect("the node may ask");
+    let over_nats = confirmation(&request).await.ok();
+    let over_bus = state.asks.test_ask(ask::FIREWALL_CONFIRM, node, payload);
+    [
+        over_nats.map(|reply| serde_json::to_vec(&reply).unwrap()),
+        over_bus.await.ok().map(|reply| reply.to_vec()),
+    ]
+}
+
 /// Whether `reply` is a concrete `_R_.<tokens>` subject, with which `nats-server` replaces the reply inbox of a request
 /// it takes from another account. It hands the answer to that request's own inbox and nowhere else.
 fn service_reply(reply: &str) -> bool {
