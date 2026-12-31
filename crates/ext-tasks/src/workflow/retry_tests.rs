@@ -770,6 +770,85 @@ async fn turn_failure_causes_follow_each_refused_dispatch(_app: Application) {
     assert_eq!(rows(task).await, 1);
 }
 
+/// Everything `work` logs.
+async fn logged(work: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber as _;
+
+    // With a single subscriber alive, a line first written by another test's thread counts as one nobody wants, for good.
+    // A second one that stays makes `tracing` ask them all.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| tracing_subscriber::registry().into());
+    std::sync::LazyLock::force(&ANOTHER);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen().unwrap()))
+        .finish();
+    work.with_subscriber(subscriber).await;
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+/// The warning of a turn that did not start names the refused Conn tool and its code beside the Hub's own code. A message
+/// that is not exactly that text is left out, and none of it reaches the log or the task's attention.
+#[laravel::test(app = app)]
+async fn a_refused_dispatch_logs_the_conn_tool_and_code_and_no_free_text(_app: Application) {
+    const TOOL: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
+    const SECRET: &str = "synthetic-test-value";
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut first = true;
+    for (message, refusal) in [
+        (
+            format!("{TOOL} (folder_owned_by_other_project)"),
+            Some("conn_thread_launch (folder_owned_by_other_project)"),
+        ),
+        (TOOL.to_owned(), Some("conn_thread_launch")),
+        (format!("{TOOL} (folder_owned) TOKEN={SECRET}"), None),
+        (format!("{TOOL} (TOKEN={SECRET})"), None),
+        (format!("{TOOL} ({})", "x".repeat(65)), None),
+        (format!("{TOOL} (folder\nowned)"), None),
+        (format!("{TOOL} (földer)"), None),
+        (format!("{TOOL} ()"), None),
+        (format!("{TOOL}: {SECRET}"), None),
+        (format!("conn.unavailable: {TOOL} {SECRET}"), None),
+        (format!("TOKEN={SECRET}"), None),
+    ] {
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(502, "conn.prompt_failed", message.clone()));
+        let logs = logged(Box::pin(async {
+            if std::mem::take(&mut first) {
+                let _ = start_claimed(&host, task).await;
+            } else {
+                let _ = dispatch_with_host(&host, task).await;
+            }
+        }))
+        .await;
+        let warnings: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Could not start task agent turn"))
+            .collect();
+        let [warning] = warnings[..] else {
+            panic!("expected one warning for {message:?}: {logs}");
+        };
+        assert!(warning.contains("code=\"conn.prompt_failed\""), "{warning}");
+        match refusal {
+            Some(refusal) => assert!(
+                warning.contains(&format!("refusal=\"{refusal}\"")),
+                "{warning}"
+            ),
+            None => assert!(!warning.contains("refusal="), "{warning}"),
+        }
+        assert!(!logs.contains(SECRET), "{logs}");
+        let shown = tasks::find(task).await.unwrap().attention.unwrap();
+        assert_eq!(
+            shown.message.unwrap(),
+            "Conn did not acknowledge the agent prompt. Use task:start to retry it."
+        );
+    }
+}
+
 #[laravel::test(app = app)]
 async fn a_positive_refusal_ends_the_dispatch_retry(_app: Application) {
     let group = task_with_instance().await;

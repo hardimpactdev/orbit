@@ -2911,7 +2911,12 @@ fn dispatch_inner<'a>(
                         if !store::workflow(task).await?.as_ref().is_some_and(current) {
                             return Ok(());
                         }
-                        tracing::warn!(task, code = error.code, "Could not start task agent turn");
+                        tracing::warn!(
+                            task,
+                            code = error.code,
+                            refusal = refused_tool(&error),
+                            "Could not start task agent turn"
+                        );
                         if refused.is_some() && refusal_conclusive {
                             crate::roles::settle(
                                 agent_id,
@@ -3950,6 +3955,27 @@ fn conn_refusal(error: &Refusal) -> Option<String> {
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
     safe.then(|| format!("{code} {text}"))
+}
+
+/// The Conn tool that refused the turn and the code it gave, as `<tool>` or `<tool> (<code>)`, for the log. Only the exact
+/// `conn.prompt_refused` text of `orbit-agent` has them, and only when both are plain words: any other message can hold
+/// free text, so it is never logged.
+fn refused_tool(error: &Refusal) -> Option<&str> {
+    let refusal = error
+        .message
+        .strip_prefix("conn.prompt_refused: Conn refused ")?;
+    let plain = |word: &str| orbit_redact::plain_word(word).is_some_and(|plain| plain == word);
+    let safe = match refusal.split_once(' ') {
+        None => plain(refusal),
+        Some((tool, code)) => {
+            plain(tool)
+                && code
+                    .strip_prefix('(')
+                    .and_then(|code| code.strip_suffix(')'))
+                    .is_some_and(plain)
+        }
+    };
+    safe.then_some(refusal)
 }
 
 async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {

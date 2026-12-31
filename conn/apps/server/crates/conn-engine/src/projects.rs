@@ -308,6 +308,78 @@ fn bootstrap(tx: &mut Tx<'_>, title: &str, root: &str) -> ProjectResult<(String,
     Ok((id, true))
 }
 
+/// Moves the project of the folder `link` to `folder`, the same directory by its real path. The
+/// project gets the id of `folder`, as if it had been added there: it keeps its settings, takes its
+/// threads along and leaves the row of `link` deleted. When a live project has `folder` already,
+/// the threads join that one. A project a client removed stays removed. A store without a project
+/// on `link`, or one that moved it before, does not change.
+pub(crate) fn move_project(tx: &mut Tx<'_>, link: &str, folder: &str) -> Result<(), String> {
+    let Some(mut old) = tx.project_by_root(link)? else {
+        return Ok(());
+    };
+    let live = |project: &Value| project["deletedAt"].is_null();
+    let current = tx.project_by_root(folder)?;
+    if !live(&old) && current.is_some() {
+        return Ok(());
+    }
+    let now = tx.now().to_owned();
+    let id = match current.filter(live) {
+        Some(project) => project["id"].as_str().unwrap_or_default().to_owned(),
+        None => {
+            let id = tx.free_project_id(&project_id(folder), folder)?;
+            let mut project = old.clone();
+            project["id"] = json!(id);
+            project["workspaceRoot"] = json!(folder);
+            project["updatedAt"] = json!(now);
+            tx.put_project(&project)?;
+            id
+        }
+    };
+    if !live(&old) {
+        return Ok(());
+    }
+    let old_id = old["id"].as_str().unwrap_or_default().to_owned();
+    for thread_id in tx.project_thread_ids(&old_id)? {
+        let Some(mut thread) = tx.thread(&thread_id)? else {
+            continue;
+        };
+        // `updatedAt` stays: the move is no activity of the thread.
+        rename_project(&mut thread, &old_id, &id);
+        tx.append(
+            crate::store::Draft::new(&thread_id, "thread.metadata-updated", thread)
+                .payload_instance(),
+        )?;
+    }
+    old["deletedAt"] = json!(now);
+    old["updatedAt"] = json!(now);
+    tx.put_project(&old)?;
+    Ok(())
+}
+
+/// Names project `to` where `thread` and its pull request and issue links name `from`.
+fn rename_project(thread: &mut Value, from: &str, to: &str) {
+    let rename = |value: &mut Value| {
+        if value["projectId"] == from {
+            value["projectId"] = json!(to);
+        }
+    };
+    rename(thread);
+    if let Some(link) = thread
+        .get_mut("linkedPullRequest")
+        .filter(|link| link.is_object())
+    {
+        rename(link);
+    }
+    for links in ["pullRequests", "issues"] {
+        if let Some(links) = thread.get_mut(links).and_then(Value::as_array_mut) {
+            links
+                .iter_mut()
+                .filter(|link| link.is_object())
+                .for_each(rename);
+        }
+    }
+}
+
 /// The No project's folder when none is configured: `<home>/scratch`, as upstream.
 pub(crate) fn default_scratch_root(home: &Path) -> String {
     home.join("scratch").to_string_lossy().into_owned()

@@ -64,6 +64,10 @@ pub struct EngineConfig {
     /// folder they ran in (`place_scratch`).
     pub scratch: Option<PathBuf>,
     pub projects: Vec<ProjectConfig>,
+    /// Folders that are links to the folder of a project, as `(link, folder)`. At open, before
+    /// `projects` are added, the project of a link moves to the folder with its settings and
+    /// threads (`projects::move_project`). The caller has checked that both are one directory.
+    pub linked_roots: Vec<(String, String)>,
     pub providers: Vec<Arc<dyn Provider>>,
     /// The server's shared, changing list of instances. When set, it replaces `providers`.
     pub provider_set: Option<conn_provider::ProviderSet>,
@@ -175,6 +179,7 @@ impl EngineConfig {
             home: None,
             scratch: None,
             projects: vec![],
+            linked_roots: vec![],
             providers: vec![],
             provider_set: None,
             idle_session: IdleTimeout::ProviderDefault,
@@ -527,6 +532,9 @@ impl SqliteEngine {
             .unwrap_or_else(|| home.join("scratch"));
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
+        for (link, folder) in &config.linked_roots {
+            crate::projects::move_project(&mut tx, link, folder)?;
+        }
         for project in &config.projects {
             // A configured folder that is the scratch folder: a row there (deleted, or the No
             // project) settles it, and `place_scratch` refuses another live one. Without a row

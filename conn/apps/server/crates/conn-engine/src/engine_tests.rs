@@ -46,6 +46,9 @@ mod settled_wakes;
 #[path = "engine_tests/steer_fallback.rs"]
 mod steer_fallback;
 
+#[path = "engine_tests/linked_roots.rs"]
+mod linked_roots;
+
 #[path = "engine_tests/orbit_tasks.rs"]
 mod orbit_tasks;
 
