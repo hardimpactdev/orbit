@@ -73,8 +73,10 @@ const choice = (key: string, label: string, options: readonly string[], fallback
 const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
-/** Only to compare: the design is 16, as macOS has it. */
-const cornersChoice = choice("corners", "Corners", ["16", "14"]);
+/** The line along the panel's card, with or without it. */
+const lineChoice = choice("line", "Line along the card", ["on", "off"]);
+/** What the windows stand on, on the bare desktop: something to see through the glass, or a plain colour. */
+const desktopChoice = choice("desktop", "Desktop", ["picture", "plain"]);
 /** The value of a choice. An old link may have one that is no longer there. */
 function useChoice({ section, key, label, options, fallback }: LabChoice, visible = true) {
   const value = useLabChoice(section, key, label, options, fallback, visible);
@@ -236,7 +238,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
   const shown = groups.length > 0;
   const bar = useChoice(barChoice, shown);
   const size = useChoice(sizeChoice, shown) as Size;
-  const corners = useChoice(cornersChoice, shown);
+  const line = useChoice(lineChoice, shown);
   const active = useChoice(activeChoice, shown) === "active";
   const front = order.at(-1);
   // On the bare desktop the URL has the page of the first Mission Control that was opened.
@@ -324,7 +326,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
               groups={all}
               appearance={appearance}
               linked={linked}
-              corners={corners}
+              line={line}
               bare={hides(group.id)}
               active={active && group.id === front}
               level={order.indexOf(group.id) + 1}
@@ -346,7 +348,7 @@ function PanelGroupWindow({
   groups,
   appearance,
   linked,
-  corners,
+  line,
   bare,
   active,
   level,
@@ -361,7 +363,7 @@ function PanelGroupWindow({
   appearance: string;
   /** The Mission Control whose page is in the URL. */
   linked: number | undefined;
-  corners: string;
+  line: string;
   /** Without its bar. */
   bare: boolean;
   active: boolean;
@@ -381,7 +383,7 @@ function PanelGroupWindow({
   function press(event: PointerEvent) {
     if (event.button) return;
     const target = event.target as HTMLElement;
-    // The window is held by its bar beside what stands in it, and without a bar by the panel's top edge.
+    // The window is held by its shell beside what stands in the bar, and without a bar by the top edge.
     const holds =
       target.matches(".group-window > .panel, .group-edge") ||
       (target.closest(".group-window > .panel > header") && !target.closest("button, [role=tab], [popover]"));
@@ -434,7 +436,7 @@ function PanelGroupWindow({
       data-id={group.id}
       data-panels="separate"
       data-theme={appearance}
-      data-corners={corners}
+      data-line={line}
       data-bare={bare}
       data-active={active}
       data-dragging={dragging ?? undefined}
@@ -587,6 +589,7 @@ export function PanelGroupLab() {
   };
   const all = usePanelGroups(value, (next) => show(PARAM, next, next.includes("mission-control")));
   const [first] = all.groups;
+  const desktop = useChoice(desktopChoice);
   return (
     <div
       className="lab-shell group-lab"
@@ -594,7 +597,7 @@ export function PanelGroupLab() {
       style={Object.fromEntries(Object.entries(theme.colors).map(([key, color]) => ["--native-" + key, color])) as CSSProperties}
     >
       <PanelGroupScenes value={value} onShow={show} />
-      <div className="lab-stage group-display">
+      <div className="lab-stage group-display" data-desktop={desktop}>
         {!first && (
           <p>
             {value
