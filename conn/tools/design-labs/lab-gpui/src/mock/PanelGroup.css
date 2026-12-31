@@ -44,8 +44,6 @@
      card (`--shell-radius`), and a container in it, 4px further in, its 10px: every curve is parallel. */
   --group-window-radius: 16px;
   --group-window-inset: 2px;
-  /* The line along the card. */
-  --group-line: 1px;
   /* The bar: the tabs, and as much over and under them as a container has around it. */
   --bar: calc(var(--bar-control) + 2 * var(--control-inset));
   /* The window's three buttons, as large and as far apart as in Conn's own window (`.traffic`). The first one is
@@ -54,7 +52,7 @@
   --light-size: 14px;
   --light-gap: 9px;
   --light-inset: calc((var(--bar) - var(--light-size)) / 2 + var(--group-window-inset));
-  /* The half pixel that a card has at its edge would part a panel's dividers from the line along it. */
+  /* Without the half pixel that a card has at its edge, so that a panel's dividers reach the card's own. */
   --shell-edge: 0 solid transparent;
   --card-edge: 0px;
   --window-shadow: 0 24px 68px rgb(0 0 0 / 0.45), 0 8px 24px rgb(0 0 0 / 0.25);
@@ -66,10 +64,6 @@
   isolation: isolate;
   background: none;
   pointer-events: auto;
-}
-/* Without the line, to compare (`state.panel-group.line`). */
-.desktop.group-window[data-line="off"] {
-  --group-line: 0px;
 }
 .desktop.group-window[data-theme="light"] {
   --window-shadow: 0 24px 64px rgb(0 0 0 / 0.24), 0 8px 20px rgb(0 0 0 / 0.12);
@@ -95,14 +89,11 @@
 .group-window[data-bare="true"] > .panel {
   padding-top: var(--group-window-inset);
 }
-.group-window > .panel::before,
-.group-window > .panel::after {
+.group-window > .panel::before {
   position: absolute;
   z-index: -1;
-  content: "";
-}
-.group-window > .panel::before {
   inset: 0;
+  content: "";
   border-radius: var(--group-window-radius);
   background: var(--chrome);
 }
@@ -123,28 +114,11 @@
 .desktop.group-window[data-theme="dark"] > .panel > header :is(.menu, .lab-menu) {
   --muted: var(--native-textMuted);
 }
-/* A line runs along the card's sides and under it, in the colour of a panel's own dividers, which so run into it. It is
-   the card's shape, and on it the panel, 1px smaller at those three edges and not at the top: so the line gets thinner
-   along the two top corners until it is gone. The panel is cut and not moved: all in it stays where it is. */
-.group-window > .panel::after {
-  inset: var(--bar) var(--group-window-inset) var(--group-window-inset);
-  border-radius: var(--shell-radius);
-  background: var(--list-line);
-}
-.group-window[data-bare="true"] > .panel::after {
-  top: var(--group-window-inset);
-}
-.group-window[data-line="off"] > .panel::after {
-  display: none;
-}
+/* The card, with all that a panel draws up to its edge, is cut once. */
 .group-window > .panel > .panel-body {
-  --inner: calc(var(--shell-radius) - var(--group-line));
   cursor: auto;
   border-radius: 0;
-  clip-path: inset(
-    0 var(--group-line) var(--group-line) round var(--inner) / var(--shell-radius) var(--shell-radius) var(--inner)
-      var(--inner)
-  );
+  clip-path: inset(0 round var(--shell-radius));
 }
 .group-window > .panel > header {
   flex: none;
@@ -230,10 +204,9 @@
   color: rgb(0 0 0 / 0.6);
 }
 
-/* Outside the window's edge, so that nothing in it reacts to them, and over the shell and the line along the panel. */
+/* Outside the window's edge and over the shell around the card, so that nothing in the panel reacts to them. */
 .group-resize {
   --reach: 6px;
-  --over: calc(var(--group-window-inset) + var(--group-line));
   --size: calc(var(--reach) + var(--control-inset));
   position: absolute;
   z-index: 4;
@@ -242,7 +215,7 @@
 .group-resize:is([data-edge="n"], [data-edge="s"]) {
   right: 0;
   left: 0;
-  height: calc(var(--reach) + var(--over));
+  height: calc(var(--reach) + var(--group-window-inset));
   cursor: ns-resize;
 }
 .group-resize[data-edge="n"] {
@@ -251,7 +224,7 @@
 .group-resize:is([data-edge="e"], [data-edge="w"]) {
   top: 0;
   bottom: 0;
-  width: calc(var(--reach) + var(--over));
+  width: calc(var(--reach) + var(--group-window-inset));
   cursor: ew-resize;
 }
 .group-resize:is([data-edge="ne"], [data-edge="nw"], [data-edge="se"], [data-edge="sw"]) {

@@ -558,8 +558,7 @@ From top to bottom: the bar, and right under it the panel's card, with 2px of th
 | Bar | 36px: 4px, the tabs' 28px, 4px. From the window's top edge to the card, over the window's whole width | `--bar-control`, `--control-inset` |
 | Window's corners | 16px, all four: those that macOS (27.2) gives every normal window. The native window has the system's own shape | `--group-window-radius` |
 | Around the card | 2px of the shell at the left, the right and the bottom, so that all curves are parallel: the window's 16px less 2 are the card's 14px, and less the 4px in it the 10px of a container | `--group-window-inset` |
-| Card | 14px on all four corners, as every card. Behind them is the shell | `--shell-radius` |
-| Line along the card | 1px at the left, the right and the bottom, on the card's outermost pixel, none at the top | `--list-line` |
+| Card | 14px on all four corners, as every card, and no line around it. Behind the corners is the shell | `--shell-radius` |
 | Window buttons | the centre of the red one 20px from the left and 18px from the top. In the mock dots of 14px, 9px apart, so the first starts 13px from the left and 11px from the top, and the others have their centres at 43px and 66px | |
 | First tab | starts at 82px. Its icon has its centre at 100px, its name starts at 114px | |
 | "+" | 28px square, 4px after the last tab, 10px corners, a 16px icon | `--bar-control`, `--control-corner` |
@@ -570,7 +569,6 @@ From top to bottom: the bar, and right under it the panel's card, with 2px of th
 | --- | --- | --- | --- |
 | Shell: the bar and around the card | `--shell-fill` over the window's material in dark, `--chrome` in light | `#25292d` at 60%; `#27292b` on a neutral grey | `#eeeeee`, opaque |
 | Card, opaque | `--side` | `#1a1e21` | `#fbfbfb` |
-| Line along the card | `--list-line` | `#272b2e` | `#e9e9eb` |
 | Open tab, hovered tab | `--selected` on the bar | `#ffffff` 7.5% | `#000000` 9%, so `#d8d8d8` |
 | A tab while it is dragged, opaque | the bar with 12% of the text colour | `#3c3e41` | `#d3d3d4` |
 | Hovered "+" | `--hover` on the bar | `#ffffff` 5% | `#000000` 6%, so `#e0e0e0` |
@@ -585,12 +583,10 @@ From top to bottom: the bar, and right under it the panel's card, with 2px of th
 - **Nothing more:** no highlight, no reflection, no refraction. The card and all in the panel are opaque (`card_solid_fill`), unlike the cards in Conn's own window, which in dark let some of the shell through.
 - **Quiet text is brighter in this bar:** over a bright desktop the shell gets brighter too, and `#8e9092` would fall to 2.8:1. In the mock the brighter one keeps at least 4.5:1, also with white behind the window. Menus are opaque and keep the usual one.
 
-**The card and its line**
+**The card**
 
-- **The line** is that of a panel's own dividers, so that these run into it, without a gap and without a darker crossing. It takes no room: the panel does not move for it.
-- **How the line ends:** it gets thinner along the card's two top corners until it is gone, with no end to see. That is what a border of 1px at three sides and 0 at the top does on a shape with 14px corners: its inner edge has corners of 13px at the bottom, and of 13 by 14px at the top. There is no line around the bar and none between the bar and the card.
-- **The corners** cut all that a panel draws up to its edge, the line included.
-- **No half pixel:** a card in Conn's own window has an unseen edge of half a pixel (`--card-edge`). Here it has none, or the dividers would end before the line.
+- **The corners** cut all that a panel draws up to its edge.
+- **No half pixel:** a card in Conn's own window has an unseen edge of half a pixel (`--card-edge`). Here it has none, so that a panel's dividers reach the card's edge.
 - **Window buttons and the panel's first icon:** the red button stands right over the first button in a panel's bar, and does not move when another tab shows. Where a panel starts with a row or a field, its icon stands with those of every list and field, a little further in. That is meant to be so; do not move them.
 
 | Panel | Centre of its first icon | From the red button's |
@@ -610,7 +606,7 @@ From top to bottom: the bar, and right under it the panel's card, with 2px of th
 
 **⌘B** [hides the bar](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.bar=hidden) of the active window and brings it back; another window keeps its own.
 
-- The card then starts 2px under the window's top, so that the shell goes all round it and all four corners stay parallel. The line along it ends at the top corners as before.
+- The card then starts 2px under the window's top, so that the shell goes all round it and all four corners stay parallel.
 - The window's size and place stay. The tabs and the window buttons are gone until ⌘B is pressed again.
 - The top 4px of the window, where no panel has a control, still move it, and a double click there zooms it.
 - In Conn's own window ⌘B keeps hiding the thread list.
@@ -676,7 +672,7 @@ None of this is the design.
 
 - **The display** is the lab's stage, and a zoomed window fills all of it. Windows open in fixed places, 1000 by 720px, 420 by 640px as "small", two of them side by side or 28px apart. Over a thread they lie on Conn's window, in the same page.
 - **What macOS does** is drawn: the window's shape with its 16px corners, the window buttons with their colours (`#ff6058`, `#ffbd2e`, `#28c841`, grey: in dark a quarter of the text colour over the glass, in light `#d1d1d1`) and signs, the shadow, and the 6px outside the window that resize it. The yellow button does nothing, and the green one zooms, as a double click does. In the app all of them are the system's and do what they do in Conn's own window.
-- **The State inspector** sets the bar, the size and active or not for all windows at once. `state.panel-group.line=off` shows the card [without its line](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.line=off), only to compare. Ctrl+B does what ⌘B does.
+- **The State inspector** sets the bar, the size and active or not for all windows at once. Ctrl+B does what ⌘B does.
 - **The glass** is imitated with CSS. The shell's colour and its 60% are the app's; the material under it is not macOS's: a blur of 30px, 1.6 times the saturation and a grey tint (`#2a2a2a`, 60%), chosen by eye. What the app shows is right.
 - **The desktop picture** is made of gradients, with bright and dark parts to see the glass on.
 - **Two panels of a kind** share what the inspector sets, so MCP's section and what is open in Devices too. In the app every panel has its own.

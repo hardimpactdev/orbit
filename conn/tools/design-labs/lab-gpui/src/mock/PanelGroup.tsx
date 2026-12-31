@@ -73,8 +73,6 @@ const choice = (key: string, label: string, options: readonly string[], fallback
 const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
-/** The line along the panel's card, with or without it. */
-const lineChoice = choice("line", "Line along the card", ["on", "off"]);
 /** What the windows stand on, on the bare desktop: something to see through the glass, or a plain colour. */
 const desktopChoice = choice("desktop", "Desktop", ["picture", "plain"]);
 /** The value of a choice. An old link may have one that is no longer there. */
@@ -238,7 +236,6 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
   const shown = groups.length > 0;
   const bar = useChoice(barChoice, shown);
   const size = useChoice(sizeChoice, shown) as Size;
-  const line = useChoice(lineChoice, shown);
   const active = useChoice(activeChoice, shown) === "active";
   const front = order.at(-1);
   // On the bare desktop the URL has the page of the first Mission Control that was opened.
@@ -326,7 +323,6 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
               groups={all}
               appearance={appearance}
               linked={linked}
-              line={line}
               bare={hides(group.id)}
               active={active && group.id === front}
               level={order.indexOf(group.id) + 1}
@@ -348,7 +344,6 @@ function PanelGroupWindow({
   groups,
   appearance,
   linked,
-  line,
   bare,
   active,
   level,
@@ -363,7 +358,6 @@ function PanelGroupWindow({
   appearance: string;
   /** The Mission Control whose page is in the URL. */
   linked: number | undefined;
-  line: string;
   /** Without its bar. */
   bare: boolean;
   active: boolean;
@@ -436,7 +430,6 @@ function PanelGroupWindow({
       data-id={group.id}
       data-panels="separate"
       data-theme={appearance}
-      data-line={line}
       data-bare={bare}
       data-active={active}
       data-dragging={dragging ?? undefined}
