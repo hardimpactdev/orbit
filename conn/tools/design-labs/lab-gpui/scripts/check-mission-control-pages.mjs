@@ -738,6 +738,51 @@ const presses = async () => {
 };
 
 /**
+ * Runs in the page. How long something takes is read without an explanation: every column stands on the floor, a taller
+ * one is a slower moment, the light line of what is usual lies in it, and the word "usually" has that line before it.
+ * On Operations twice as high is twice as long. Only Activity, from milliseconds to seconds, has heights with a name.
+ */
+const standing = async (view) => {
+  const problems = [];
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 40)), 40));
+  const row = '.mc-page [data-track="duration"]';
+  const time = (words) => words.split(" ").reduce((sum, part) => sum + parseFloat(part) * (part.endsWith("ms") ? 0.001 : part.endsWith("h") ? 3600 : part.endsWith("m") ? 60 : 1), 0);
+  for (const state of ["dashboardPeriod=24h", "dashboardPeriod=7d", "dashboardPeriod=30d", view === "activity" ? "activityState=many%20errors" : "operationsState=takes%20longer"]) {
+    const fail = (what) => problems.push({ rule: "stands", what, where: `${view}, ${state}` });
+    await go(`panel=mission-control&view=${view}&state.mission-control.${state}`);
+    for (let i = 0; i < 100 && !document.querySelector(`${row} svg .mcx-recording-range`); i++) await settle();
+    await settle();
+    const heads = [...document.querySelectorAll(".mc-page .mcx-recording-values thead th")].map((head) => head.textContent);
+    const said = [...document.querySelectorAll(".mc-page .mcx-recording-values tbody tr")].map((line) => line.children[heads.indexOf("Duration")].textContent);
+    const floor = document.querySelector(`${row} .mcx-recording-chart > svg`).getBoundingClientRect().bottom - 4;
+    const columns = [...document.querySelectorAll(`${row} .mcx-recording-chart > svg > g`)].map((moment, at) => {
+      const own = moment.querySelector(".mcx-recording-range");
+      const slow = /over (.+)$/.exec(said[at] ?? "")?.[1];
+      if (!own || !slow) return own || slow ? fail(`"${said[at]}", but ${own ? "a" : "no"} column`) : undefined;
+      const [column, line] = [own.firstElementChild, own.lastElementChild].map((part) => part.getBoundingClientRect());
+      if (Math.abs(column.bottom - floor) > 0.6) fail(`the column of "${said[at]}" ends ${(floor - column.bottom).toFixed(1)}px over the floor`);
+      if (line.top < column.top - 0.6 || line.bottom > floor + 0.6) fail(`what is usual lies outside the column of "${said[at]}"`);
+      const usual = /^(.+?), usually/.exec(said[at])[1];
+      if (usual === slow && Math.abs(line.top - column.top) > 0.6) fail(`"${said[at]}" is one value, but two heights`);
+      return { slow: time(slow), height: column.height, said: said[at] };
+    }).filter(Boolean);
+    if (columns.length < 5) fail(`only ${columns.length} columns`);
+    const sorted = [...columns].sort((a, b) => a.slow - b.slow);
+    const wrong = sorted.find((column) => sorted.some((other) => other.slow < column.slow && other.height > column.height + 1));
+    if (wrong) fail(`"${wrong.said}" is lower than a faster moment`);
+    const top = sorted.at(-1);
+    // The words are rounded, to a minute from ten on
+    if (view === "operations") for (const { slow, height, said } of columns) if (Math.abs(height - Math.max(2, (slow / top.slow) * top.height)) > 3.5) fail(`"${said}" is ${height.toFixed(1)}px high beside ${top.height.toFixed(1)}px for "${top.said}"`);
+    const names = document.querySelectorAll(`${row} .mcx-recording-scale-name`).length;
+    if (!!names !== (view === "activity")) fail(`${names} heights have a name`);
+    const mark = getComputedStyle(document.querySelector(`${row} .mcx-recording-whose`), "::before");
+    const light = getComputedStyle(document.querySelector(`${row} .mcx-recording-range > :last-child`)).fill;
+    if (mark.backgroundColor !== light || parseFloat(mark.width) < 8) fail(`"usually" has a mark of ${mark.width} in ${mark.backgroundColor}, the line is ${light}`);
+  }
+  return problems;
+};
+
+/**
  * Runs in the page. On Operations a name, a number and a moment narrow the list to as many operations as they say, in every
  * period, and a second press shows all again. How long they took is said twice and is the same. What takes far longer than
  * it usually does stands over the rows, in its row and in the list, and only then.
@@ -1144,6 +1189,7 @@ export function pageJobs({ results, crashes }) {
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
         if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
         if (view === "operations") for (const width of [1500, 700]) await promised(page, "operations, a press narrows the list", jobs, "", width);
+        if (view === "operations" || view === "activity") await everywhere(page, `${view}, the columns of a duration`, standing, [view], [2100, 1500, 800]);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
         if (view === "runners") await promised(page, "runners, one story", runners);

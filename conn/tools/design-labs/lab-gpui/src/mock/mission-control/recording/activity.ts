@@ -186,7 +186,6 @@ export function activityRows(summary: Summary, by: By, is: (choice: Choice) => b
       keyOf: keyed,
       say: lasted,
       scale: [
-        { value: 10, words: "10ms" },
         { value: 1_000, words: "1s" },
         { value: 100_000, words: "2m" },
       ],

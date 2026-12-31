@@ -82,11 +82,11 @@ export interface Track {
   readonly change?: { readonly change: string; readonly tone: string };
   readonly words: (at?: number) => Words;
   /** Columns for what happened, a level for how many there are, a line per machine for how full, a range for how long
-   *  something usually takes (`low`) and at the slowest, each step of its scale ten times the one before. */
+   *  something takes: a column up to the slowest, and a line in it at what is usual (`low`). */
   readonly form: "columns" | "level" | "lines" | "range";
   readonly values: Values;
   readonly low?: Values;
-  /** The heights of a range's scale that have a name. */
+  /** For a range from next to nothing to very much: every tenfold is as long, and these heights have a name. */
   readonly scale?: readonly { readonly value: number; readonly words: string }[];
   /** The red part of it. */
   readonly bad?: Values;

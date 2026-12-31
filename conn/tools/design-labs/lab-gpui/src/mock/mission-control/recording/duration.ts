@@ -19,8 +19,8 @@ interface Lasting {
   readonly least?: number;
   /** A time in words, in the unit of the records. */
   readonly say: (value: number) => string;
-  /** The heights of the chart that have a name. */
-  readonly scale: NonNullable<Track["scale"]>;
+  /** Where the slowest take a thousand times as long as usual: the heights that have a name. Else twice as high is twice as long. */
+  readonly scale?: NonNullable<Track["scale"]>;
   /** What its number does. */
   readonly press: NonNullable<Track["press"]>;
   /** What a name does, and what its tooltip says first. */
@@ -60,7 +60,7 @@ export function durationRow({ page, every, groups, keyOf, least = 3, say, scale,
     form: "range",
     values: every.slow.values,
     low: every.usual.values,
-    scale: scale.filter(({ value }) => value < top * 0.7),
+    ...(scale && { scale: scale.filter(({ value }) => value < top * 0.7) }),
     parts: groups.map((group) => ({ key: keyOf(group), name: group.id, values: group.slow.values, low: group.usual.values })),
     peak: say,
     entries: (at?: number, pointed?: Pointed) =>

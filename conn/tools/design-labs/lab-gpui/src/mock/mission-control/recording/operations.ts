@@ -111,11 +111,6 @@ export function operationRows(fleet: Fleet, summary: Summary, is: (choice: Choic
       keyOf,
       least: 1,
       say: seconds,
-      scale: [
-        { value: 60, words: "1m" },
-        { value: 600, words: "10m" },
-        { value: 3_600, words: "1h" },
-      ],
       press: {
         // Who looks for an average finds it, and why it is not the number
         label: is(slowest) ? "Shows all again" : `Half of them took no longer. The average is ${seconds(mean)}, for a few long ones pull it up. Shows the slowest 5%`,

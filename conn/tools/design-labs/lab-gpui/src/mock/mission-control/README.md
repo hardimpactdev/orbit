@@ -221,8 +221,8 @@ them. A page for which nothing is measured has none. How they look and work is
   and `onChoose`; it then stays, and its names are what was behind it. The list has to hold as many as the number says, so
   both are counted from the same records and the list ends with the period. Its bar says to what it is narrowed, and
   below 900px a line under it.
-- **A range** (`form: "range"`) is for how long something takes: a column from what is usual to the slowest 5%, on a scale
-  on which every step is ten times the last. An average would say nothing: most take milliseconds, a few seconds.
+- **A range** (`form: "range"`) is for how long something takes: a column up to the slowest 5% with a light line at
+  what is usual. With a `scale` every tenfold is as long: only where the slowest take a thousand times as long as usual. An average would say nothing: most take milliseconds, a few seconds.
   `durationRow` in `recording/duration.ts` makes the whole row from the records that `summaryOf` has counted
   (`recording/summary.ts`), so that it reads alike wherever it stands. On Operations its tooltip has the average, for who
   looks for one.

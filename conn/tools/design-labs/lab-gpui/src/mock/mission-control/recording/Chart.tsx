@@ -87,9 +87,9 @@ export function Chart({
   const top = track.top ?? (Math.max(highest, track.least ?? 0) || 1);
   // A scale of its own starts at the ground and ends under the figure; a full machine reaches the cell's upper line
   const head = track.top ? INSET : HEAD;
-  /** From the ground to the top of the scale, 0 to 1. A range's is the same length for every tenfold. */
-  const part10 = (value: number) => (form === "range" ? Math.log(Math.max(1, value)) / Math.log(Math.max(10, top)) : value / top);
-  const y = (value: number) => ground - part10(value) * (ground - head);
+  /** From the ground to the top of the scale, 0 to 1. With named heights every tenfold is as long, else twice as high is twice as much. */
+  const share = (value: number) => (track.scale ? Math.log(Math.max(1, value)) / Math.log(Math.max(10, top)) : value / top);
+  const y = (value: number) => ground - share(value) * (ground - head);
   const x = (index: number) => middleOf(index, buckets, width);
   const slot = (width - 2 * INSET) / buckets;
   const thick = Math.max(1, Math.min(24, slot - GAP));
@@ -119,16 +119,18 @@ export function Chart({
       </g>
     );
   };
-  /** From what is usual to what the slowest take, with a step at both ends. */
+  /** A column as high as what the slowest take, and a light line in it at what is usual. Of one alone both are the same. */
   const range = (index: number, low: number | undefined, high: number | undefined, kind: "all" | "own") => {
     if (low === undefined || high === undefined) return null;
-    const [over, under] = [y(high), Math.max(y(low), y(high) + 3)];
+    const over = Math.min(y(high), ground - 2);
+    const usual = Math.min(Math.max(y(low), over), ground - 1.5);
     const place = { x: x(index) - thick / 2, width: thick };
     return (
       <g className="mcx-recording-column mcx-recording-range" data-kind={kind}>
-        <rect {...place} y={over} height={under - over} fill={kind === "all" ? `url(#${fill})` : undefined} />
-        <rect {...place} y={over} height="1.5" />
-        <rect {...place} y={under - 1.5} height="1.5" />
+        <rect {...place} y={over} height={ground - over} fill={kind === "all" ? `url(#${fill})` : undefined} />
+        {/* Nearer than this the two would be one thick line */}
+        {usual - over >= 3 && <rect {...place} y={over} height="1.5" />}
+        <rect {...place} y={usual - over < 3 ? over : usual} height="1.5" />
       </g>
     );
   };

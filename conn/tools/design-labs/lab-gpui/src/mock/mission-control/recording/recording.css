@@ -184,6 +184,16 @@ button.mcx-recording-what {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* The light line of the columns stands before the word for it, and so says which it is. */
+[data-form="range"] .mcx-recording-whose::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 1.5px;
+  margin-inline-end: 6px;
+  vertical-align: 4px;
+  background: var(--ink);
+}
 .mcx-recording-words {
   overflow: hidden;
   color: var(--muted);
@@ -264,12 +274,14 @@ button.mcx-recording-what {
 .mcx-recording-column[data-kind="own"] > :last-child {
   fill: var(--ink);
 }
-/* A range: what is usual at its foot stands out, for that is what one mostly gets. */
+/* How long: the line at what is usual is light, for that is what one mostly gets, and the column's end is as any other's. */
 .mcx-recording-range > :nth-child(2) {
   fill: color-mix(in srgb, var(--chart) 80%, var(--side));
 }
-.mcx-recording-range > :last-child,
 .mcx-recording-range[data-kind="own"] > :nth-child(2) {
+  fill: color-mix(in srgb, var(--ink) 55%, transparent);
+}
+.mcx-recording-range > :last-child {
   fill: var(--ink);
 }
 [data-part] .mcx-recording-range[data-kind="all"] {
