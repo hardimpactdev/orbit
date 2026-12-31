@@ -443,7 +443,7 @@ pub(super) async fn assert_answers_the_dashboard() {
         (&fleet, &all, &[(8, 9.0, 6.0), (7, 7.0, 5.0)][..]),
         (&own, &some, &[(7, 7.0, 5.0)]),
     ] {
-        let projects = &reply.projects;
+        let projects = reply.projects.as_ref().unwrap();
         assert_eq!(
             (projects.more, &projects.reasons),
             (false, &BTreeSet::new())

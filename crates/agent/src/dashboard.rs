@@ -114,7 +114,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
         }
     }
     reply.models = query.reach.fleet.then(|| counted.models(query));
-    reply.projects = counted.projects(query);
+    reply.projects = Some(counted.projects(query));
     reply.machines = machines;
     reply
 }

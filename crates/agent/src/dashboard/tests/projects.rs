@@ -51,6 +51,10 @@ fn three() -> World {
     done(world, 9, [20.0, 5.0], [10.0, 0.0])
 }
 
+fn list(reply: &Reply) -> &Projects {
+    reply.projects.as_ref().unwrap()
+}
+
 fn ids(projects: &Projects) -> Vec<i64> {
     projects.found.iter().map(|one| one.id).collect()
 }
@@ -79,7 +83,7 @@ async fn named(backend: Backend) {
     let query = about(true, &[6, 7, 8, 9]);
     let reply = source.ask(&query).await;
     assert_eq!(reply.fault(&query), None);
-    let projects = &reply.projects;
+    let projects = list(&reply);
     assert_eq!((ids(projects), projects.more), (vec![7, 9, 8], false));
     assert_eq!(projects.reasons, BTreeSet::new());
     for (one, tasks, deploys) in [
@@ -95,7 +99,7 @@ async fn named(backend: Backend) {
     let query = about(true, &[6, 7, 8]);
     let without = source.ask(&query).await;
     assert_eq!(without.fault(&query), None);
-    assert_eq!(ids(&without.projects), [7, 8]);
+    assert_eq!(ids(list(&without)), [7, 8]);
     assert_eq!(without.series, reply.series);
     let completed = &group(&without, "completed").current;
     assert!(close(completed.value.unwrap(), 11.0), "{completed:?}");
@@ -107,11 +111,8 @@ async fn limited(backend: Backend) {
     let query = about(false, &[8]);
     let reply = source.ask(&query).await;
     assert_eq!(reply.fault(&query), None);
-    assert_eq!(
-        (ids(&reply.projects), reply.projects.more),
-        (vec![8], false)
-    );
-    assert_counted(&reply.projects.found[0].completed_tasks, 1.0, 0.0);
+    assert_eq!((ids(list(&reply)), list(&reply).more), (vec![8], false));
+    assert_counted(&list(&reply).found[0].completed_tasks, 1.0, 0.0);
     // It is what the answer is without the others.
     let alone = done(
         World::new(START, |_| false).one_epoch(),
@@ -124,7 +125,7 @@ async fn limited(backend: Backend) {
     let nothing = about(false, &[]);
     let reply = source.ask(&nothing).await;
     assert_eq!(reply.fault(&nothing), None);
-    assert_eq!(reply.projects, Projects::default());
+    assert_eq!(*list(&reply), Projects::default());
 }
 
 /// Whatever keeps the total of one Project from being complete says the same of it in the list: both read the same counters by
@@ -188,7 +189,7 @@ async fn alike(backend: Backend) {
             };
             let reply = source.ask(&query).await;
             assert_eq!(reply.fault(&query), None, "{name}");
-            let [one] = &*reply.projects.found else {
+            let [one] = &*list(&reply).found else {
                 // It is not there before anything was counted.
                 assert!(name.starts_with("new") && end != NOW, "{name}: {reply:?}");
                 continue;
@@ -266,10 +267,7 @@ async fn dashboard_names_twenty_projects_of_those_the_caller_has() {
         let reply = source.ask(&query).await;
         assert_eq!(reply.fault(&query), None);
         let expected: Vec<_> = (last..=first).rev().collect();
-        assert_eq!(
-            (ids(&reply.projects), reply.projects.more),
-            (expected, more)
-        );
+        assert_eq!((ids(list(&reply)), list(&reply).more), (expected, more));
     }
 }
 
@@ -332,7 +330,7 @@ async fn dashboard_tells_projects_it_could_not_read_from_none() {
         for name in ["completed", "cancelled", "succeeded", "failed"] {
             assert_eq!(group(&reply, name).current.coverage, Coverage::Complete);
         }
-        let projects = &reply.projects;
+        let projects = list(&reply);
         assert_eq!(projects.reasons, BTreeSet::from([Reason::Unavailable]));
         assert_eq!((ids(projects), projects.more), (listed, false));
         let unknown = Count::new(None, BTreeSet::from([Reason::Unavailable]));
@@ -352,5 +350,5 @@ async fn dashboard_tells_projects_it_could_not_read_from_none() {
     );
     let query = about(true, &[6]);
     let reply = Backend::StandIn.store(world).await.ask(&query).await;
-    assert_eq!(reply.projects, Projects::default());
+    assert_eq!(*list(&reply), Projects::default());
 }

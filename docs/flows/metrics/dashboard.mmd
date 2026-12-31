@@ -94,6 +94,7 @@ sequenceDiagram
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
       %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore, and names only Projects that the question reaches. It calculates nothing
       H-->>C: The answer as it is
+      %%> The Hub is updated before the agents. An answer without the list of Projects comes from an older one: it stands, and only the list could not be read
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
     end

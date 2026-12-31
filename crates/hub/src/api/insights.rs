@@ -470,9 +470,12 @@ pub(crate) async fn read(
 
     let (mut reply, mut names) = (reply, HashMap::new());
     if let Ok(reply) = &mut reply {
-        match project_names(&reply.projects).await {
+        let unread = || Projects::gap(query, Reason::Unavailable);
+        // What the node did not say anything about could not be read.
+        let projects = reply.projects.get_or_insert_with(unread);
+        match project_names(projects).await {
             Ok(found) => names = found,
-            Err(_) => reply.projects = Projects::gap(query, Reason::Unavailable),
+            Err(_) => *projects = unread(),
         }
     }
     let metrics = metrics_state(&reply);
@@ -508,6 +511,9 @@ pub(crate) async fn read(
         blockers: SourceState::of(&blockers, query.end),
     };
 
+    let projects = reply.projects;
+    let projects = projects.unwrap_or_else(|| Projects::gap(query, Reason::Unavailable));
+    let projects = ProjectsView::new(projects, &names);
     let named = query.reach.machines.iter().zip(reply.machines);
     let (mut machines, mut disks) = (Vec::new(), Vec::new());
     for (machine, used) in named {
@@ -546,7 +552,7 @@ pub(crate) async fn read(
         sources,
         series: reply.series.into_iter().map(SeriesView::from).collect(),
         models: reply.models,
-        projects: ProjectsView::new(reply.projects, &names),
+        projects,
         machines,
         sites: sites.ok().map(|sites| SitesView {
             found: sites.found.into_iter().map(SiteView::from).collect(),
@@ -607,7 +613,8 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     // Models that were read have their own counts, also when some have no past.
     let unread = reply.models.iter().filter(|all| !all.reasons.is_empty());
     // So have the Projects.
-    let missed = !reply.projects.reasons.is_empty();
+    let mut projects = reply.projects.iter();
+    let missed = projects.any(|all| !all.reasons.is_empty());
     let unread = unread.map(|_| (false, false));
     let unread = unread.chain(missed.then_some((false, false)));
     let disks = reply.machines.iter().map(|one| one.disk.fullest.is_some());
@@ -939,6 +946,12 @@ pub(crate) mod tests {
         assert!(page.contains(&format!("```json\n{sample}```")));
         let sample: Value = serde_json::from_str(sample).unwrap();
         assert_documented(&sample["data"]);
+        // The document that the Hub serves has the same one.
+        let document: Value =
+            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+        let read = &document["paths"]["/api/v1/insights/dashboard"]["get"];
+        let answer = &read["responses"]["200"]["content"]["application/json"];
+        assert_eq!(answer["examples"]["granted"]["value"], sample);
     }
 
     /// The states, times and lists of the sample are ones that a read can give for the numbers it shows.

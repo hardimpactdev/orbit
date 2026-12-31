@@ -806,8 +806,9 @@ pub struct Reply {
     pub series: Vec<Series>,
     /// What each model used. `None` exactly when [`Omission::Tokens`] says that it is left out.
     pub models: Option<Models>,
-    /// What got done in each Project.
-    pub projects: Projects,
+    /// What got done in each Project. `None` when the node did not say: its agent is older than this list. That is not the answer
+    /// that there are none, and the rest stands without it.
+    pub projects: Option<Projects>,
     /// The machines, in the order of [`Reach::machines`].
     pub machines: Vec<MachineUse>,
     /// What is left out, as [`Query::omitted`] says.
@@ -839,7 +840,7 @@ impl Reply {
             newest_scrape,
             series,
             models: query.reach.fleet.then(|| Models::gap(Reason::Unavailable)),
-            projects: Projects::gap(query, Reason::Unavailable),
+            projects: Some(Projects::gap(query, Reason::Unavailable)),
             machines: machines.collect(),
             omitted: query.omitted().to_vec(),
         }
@@ -868,7 +869,7 @@ impl Reply {
         });
         let machines = query.reach.machines.iter();
         reply.models = query.reach.fleet.then(|| Models::gap(reason));
-        reply.projects = Projects::gap(query, reason);
+        reply.projects = Some(Projects::gap(query, reason));
         reply.machines = machines
             .map(|one| MachineUse::gap(query, one, reason))
             .collect();
@@ -888,7 +889,7 @@ impl Reply {
     pub fn counts(&self) -> impl Iterator<Item = &Count> {
         let models = self.models.iter().flat_map(|models| &models.found);
         let models = models.flat_map(|model| [&model.current, &model.previous]);
-        let projects = self.projects.found.iter();
+        let projects = self.projects.iter().flat_map(|all| &all.found);
         let projects = projects.flat_map(ProjectResults::counts);
         let series = self.every_series().flat_map(Series::counts);
         series.chain(models).chain(projects)
@@ -906,7 +907,7 @@ impl Reply {
         };
         let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
         let models = self.models.as_ref().map_or(0, |models| models.found.len());
-        let projects = self.projects.found.len();
+        let projects = self.projects.as_ref().map_or(0, |all| all.found.len());
         if series > most_series
             || buckets > most_buckets
             || models > MAX_MODELS
@@ -936,7 +937,7 @@ impl Reply {
         let sound = self.series.iter().all(Series::sound)
             && self.machines.iter().all(MachineUse::sound)
             && self.models.iter().all(Models::sound)
-            && self.projects.sound(query);
+            && self.projects.iter().all(|all| all.sound(query));
         (!same || !sound).then_some(Reason::Unavailable)
     }
 }
@@ -1056,6 +1057,29 @@ mod tests {
         assert_eq!(nothing.metrics(), []);
     }
 
+    /// An agent that does not know the list of Projects yet answers without it, and so does not say that there are none.
+    #[test]
+    fn an_answer_without_projects_keeps_the_rest() {
+        let sent = include_str!("../tests/fixtures/dashboard-reply-before-projects.json");
+        let reply: Reply = serde_json::from_str(sent).unwrap();
+        assert_eq!((reply.series.len(), reply.machines.len()), (20, 3));
+        let mut asked = granted(true);
+        asked.end = "2026-12-30T10:00:00Z".parse().unwrap();
+        let machine = asked.reach.machines[0].clone();
+        asked.reach.machines = [1, 2, 3]
+            .map(|id| Machine {
+                id: Uuid::from_u128(id),
+                ..machine.clone()
+            })
+            .into();
+        assert_eq!(reply.fault(&asked), None);
+        assert!(reply.counts().all(|one| one.coverage == Coverage::Complete));
+        assert_eq!(reply.projects, None);
+        // A part that a Hub does not know breaks nothing either.
+        let more = sent.replacen('{', "{\"later\":{\"found\":[]},", 1);
+        assert_eq!(serde_json::from_str::<Reply>(&more).unwrap(), reply);
+    }
+
     /// An answer names only Projects that its question reaches, each once, and no more than fit.
     #[test]
     fn an_answer_names_no_project_that_its_question_does_not_reach() {
@@ -1080,7 +1104,7 @@ mod tests {
         };
         let fault = |query: &Query, projects: Projects| {
             let mut reply = Reply::build(query, None, |_, _, _| whole(1.0));
-            reply.projects = projects;
+            reply.projects = Some(projects);
             reply.fault(query)
         };
         let refused = Some(Reason::Unavailable);
@@ -1118,7 +1142,7 @@ mod tests {
         let gap = Reply::gap(&asked, Reason::TimedOut);
         assert_eq!(
             (&gap.projects, gap.fault(&asked)),
-            (&Projects::default(), None)
+            (&Some(Projects::default()), None)
         );
         assert_eq!(
             fault(&asked, Projects::gap(&fleet, Reason::TimedOut)),
