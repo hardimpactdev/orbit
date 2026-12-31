@@ -36,6 +36,8 @@ struct State {
     reads: usize,
     /// A start waits for [`Mac::booted`].
     boots_slowly: bool,
+    /// The device boots, and what the relay does with it next fails, such as its first screenshot.
+    fails_after_boot: bool,
     /// Tokens nobody used yet, with their scope.
     live: Vec<(String, String)>,
     /// The Hub's answer to a token request instead of a token.
@@ -298,7 +300,11 @@ impl Mac {
                             device.0 = "emulator-5558".to_owned();
                         }
                     }
-                    json!({"type": "session", "session_id": "s1", "width": 8, "height": 16})
+                    if state.fails_after_boot && request["start"] == true {
+                        json!({"type": "error", "error": "failed"})
+                    } else {
+                        json!({"type": "session", "session_id": "s1", "width": 8, "height": 16})
+                    }
                 }
                 "shutdown" => {
                     let mut state = self.state.lock().unwrap();
@@ -513,7 +519,10 @@ async fn devices_a_started_emulator_is_found_under_its_new_id() {
     }))
     .unwrap();
     let started = crate::fleet::start_device(&source, &stopped).await;
-    assert_eq!(started.listed.unwrap().unwrap().len(), 2);
+    let crate::fleet::Listed::Read(Ok(listed)) = started.listed else {
+        panic!("the list from after the boot");
+    };
+    assert_eq!(listed.len(), 2);
     let running = started.device.unwrap();
     assert!(running.running);
     assert_eq!(running.id, "emulator-5558");
@@ -1083,6 +1092,90 @@ fn devices_a_start_the_user_left_reads_one_list(cx: &mut TestAppContext) {
         assert!(on.shows(cx, "Open Pixel_8 on mini"));
         assert!(on.shows(cx, "Open Pixel_9 on mini"), "the other emulator");
     }
+}
+
+/// A start can fail after the device booted. Its one list says so: the row offers Open and Power off, whether the user
+/// stayed or went back, and nothing connects.
+#[gpui_kit::test]
+fn devices_a_start_that_fails_after_the_boot_shows_what_runs(cx: &mut TestAppContext) {
+    for (left, hidden, drops) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let case = format!("left: {left}, hidden: {hidden}, drops: {drops}");
+        let on = Panel::open(cx);
+        on.mac.lists(&[
+            ("emulator-5554", "Pixel_9", "android", true),
+            ("Pixel_8", "Pixel_8", "android", false),
+        ]);
+        on.registry(cx, true);
+        show(cx, &on.panel, true);
+        on.listed(cx);
+        on.hand_over(cx, true, true);
+        settle(cx);
+        {
+            let mut state = on.mac.state.lock().unwrap();
+            state.boots_slowly = true;
+            state.fails_after_boot = true;
+        }
+        let before = on.asked().0;
+        on.click(cx, "device-open-mini-Pixel_8");
+        on.wait(cx, "the start", |_| on.asked().0 == before + 1);
+        if left {
+            cx.update(|cx| on.panel.update(cx, |p, cx| p.return_to_list(cx)));
+        }
+        if hidden {
+            show(cx, &on.panel, false);
+        }
+        settle(cx);
+        let reads = || on.mac.state.lock().unwrap().reads;
+        let before = reads();
+        on.mac.state.lock().unwrap().inventory_drops = drops;
+        on.mac.booted.notify_one();
+        settle(cx);
+        settle(cx);
+        for shown in [true, false, true] {
+            show(cx, &on.panel, shown);
+            settle(cx);
+        }
+        assert_eq!(reads(), before + 1, "{case}");
+        assert!(cx.read(|cx| on.panel.read(cx).open_device().is_none()));
+        assert_eq!(on.mac.served("/serve-emu/ws"), Vec::<String>::new());
+        let told = cx.read(|cx| on.panel.read(cx).notice().is_some());
+        assert_eq!(told, !left, "the one who waits is told: {case}");
+        if drops {
+            on.mac.state.lock().unwrap().inventory_drops = false;
+            on.click(cx, "device-refresh");
+            on.wait(cx, "the list", |_| reads() == before + 2);
+            on.listed(cx);
+        }
+        assert!(on.shows(cx, "Open Pixel_8 on mini"), "{case}");
+        assert!(on.shows(cx, "Power off Pixel_8 on mini"), "{case}");
+    }
+}
+
+/// A start that never reached the Mac changed nothing there, so nothing is read.
+#[gpui_kit::test]
+fn devices_a_start_the_hub_denies_reads_nothing(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.mac.lists(&[("Pixel_8", "Pixel_8", "android", false)]);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.hand_over(cx, true, true);
+    settle(cx);
+    let listed = on.mac.served("/v1/devices").len();
+    on.mac.state.lock().unwrap().denies = Some((403, "node_access.required"));
+    on.click(cx, "device-open-mini-Pixel_8");
+    on.wait(cx, "the reason", |p| p.notice().is_some());
+    on.mac.state.lock().unwrap().denies = None;
+    settle(cx);
+    assert_eq!(on.mac.served("/v1/devices").len(), listed);
+    assert!(on.shows(cx, "Start Pixel_8 on mini"));
 }
 
 /// A simulator that sends no picture ends with a reason after a refusal: the wait for the picture does not end in another

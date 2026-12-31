@@ -503,14 +503,14 @@ impl DevicePanel {
         .detach();
     }
 
-    /// Applies the list a start read once its device ran. An older read on its way knows less and is dropped.
-    fn take_list(
-        &mut self,
-        node: &str,
-        listed: Option<Result<Vec<RelayDevice>, Failure>>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(listed) = listed else { return };
+    /// Shows what a start left on the Mac: from the list it read, else from the one read it is owed now. An older read on
+    /// its way knows less and is dropped.
+    fn settle_start(&mut self, node: &str, listed: Listed, cx: &mut Context<'_, Self>) {
+        let listed = match listed {
+            Listed::Unchanged => return,
+            Listed::Unread => return self.reload_inventory(node, cx),
+            Listed::Read(listed) => listed,
+        };
         let Some(inventory) = self.hub.inventories.get_mut(node) else {
             return;
         };
@@ -784,17 +784,18 @@ impl DevicePanel {
         cx.spawn(async move |this, cx| {
             let started = started.await;
             let _ = this.update(cx, |panel, cx| {
-                // Unless the thread went back, or started another one. The device runs all the same.
+                // Unless the thread went back, or started another one. The device may run all the same.
                 let waits = panel.hub.starting.get(&owner) == Some(&open);
                 if waits {
                     panel.hub.starting.remove(&owner);
                 }
                 let Ok(Started { device, listed }) = started else {
+                    panel.settle_start(&open.node, Listed::Unread, cx);
                     cx.notify();
                     return;
                 };
                 if !waits {
-                    panel.take_list(&open.node, listed, cx);
+                    panel.settle_start(&open.node, listed, cx);
                     return;
                 }
                 match device {
@@ -808,7 +809,7 @@ impl DevicePanel {
                         // Another thread's device is not what was started.
                         panel.hub.connects |= panel.visible && panel.owner() == owner;
                         panel.hub.open.insert(owner, open);
-                        panel.take_list(&node, listed, cx);
+                        panel.settle_start(&node, listed, cx);
                         panel.sync_stream_session(cx);
                     }
                     Err(failure) => {
@@ -816,7 +817,7 @@ impl DevicePanel {
                         let name = &open.device.name;
                         let notice = format!("Could not start {name} on {}: {text}", open.node);
                         panel.hub.notices.insert(owner, notice);
-                        panel.take_list(&open.node, listed, cx);
+                        panel.settle_start(&open.node, listed, cx);
                     }
                 }
                 cx.notify();
@@ -1003,23 +1004,32 @@ async fn inventory_of(source: &DeviceSource) -> Result<Vec<RelayDevice>, Failure
 pub(super) struct Started {
     /// The device as the Mac lists it now: an emulator runs under another ID.
     pub(super) device: Result<RelayDevice, Failure>,
-    /// The Mac's list from after the boot, or why it did not come. `None` when nothing booted.
-    pub(super) listed: Option<Result<Vec<RelayDevice>, Failure>>,
+    pub(super) listed: Listed,
+}
+
+/// What a start knows of the Mac's list afterwards.
+#[derive(Debug)]
+pub(super) enum Listed {
+    /// The Mac was never asked to start anything.
+    Unchanged,
+    /// The start failed on the Mac, which may be after the boot: only a list can tell.
+    Unread,
+    /// The list from after the boot, or why it did not come. It is not read again.
+    Read(Result<Vec<RelayDevice>, Failure>),
 }
 
 /// Starts a stopped device and reads the Mac's list once it runs.
 pub(super) async fn start_device(source: &DeviceSource, device: &RelayDevice) -> Started {
-    let boot = async {
-        let access = source.access(DeviceAccess::Operate).await?;
-        open_device(access, &device.id, true)
-            .await
-            .map_err(Failure::from)
+    let failed = |failure, listed| Started {
+        device: Err(failure),
+        listed,
     };
-    if let Err(failure) = boot.await {
-        return Started {
-            device: Err(failure),
-            listed: None,
-        };
+    let access = match source.access(DeviceAccess::Operate).await {
+        Ok(access) => access,
+        Err(failure) => return failed(failure, Listed::Unchanged),
+    };
+    if let Err(error) = open_device(access, &device.id, true).await {
+        return failed(error.into(), Listed::Unread);
     }
     let listed = inventory_of(source).await;
     let running = listed.as_ref().map_err(Clone::clone).and_then(|devices| {
@@ -1029,6 +1039,6 @@ pub(super) async fn start_device(source: &DeviceSource, device: &RelayDevice) ->
     });
     Started {
         device: running,
-        listed: Some(listed),
+        listed: Listed::Read(listed),
     }
 }
