@@ -82,7 +82,14 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
     };
     let mut reply = Reply::assemble(query, newest, |metric, group, window| {
         match Counter::of(metric) {
-            Some(Counter::Durations) => counted.quantile(group, window),
+            Some(counter @ (Counter::Durations | Counter::Deliveries)) => {
+                // Every merge took a time, so the bucket that has all of them is their count.
+                if metric == Metric::DeliveredMerges {
+                    counted.total(counter, "+Inf", window)
+                } else {
+                    counted.quantile(counter, group, window)
+                }
+            }
             Some(counter) => counted.total(counter, group, window),
             None => Count::new(None, BTreeSet::from([Reason::Unavailable])),
         }
@@ -96,6 +103,8 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Counter {
     Deploys,
+    /// The merges that went live by the upper bound of the time they took.
+    Deliveries,
     Tasks,
     Operations,
     /// The finished Operations by the upper bound of the time they took.
@@ -120,6 +129,7 @@ impl Counter {
     const fn of(metric: Metric) -> Option<Self> {
         Some(match metric {
             Metric::ProductionDeploys => Self::Deploys,
+            Metric::DeliveredMerges | Metric::MergeToProductionSeconds => Self::Deliveries,
             Metric::TaskResults => Self::Tasks,
             Metric::Operations => Self::Operations,
             Metric::OperationSeconds => Self::Durations,
@@ -132,6 +142,7 @@ impl Counter {
     const fn name(self) -> &'static str {
         match self {
             Self::Deploys => "orbit_production_deploys_total",
+            Self::Deliveries => "orbit_merge_to_production_seconds_bucket",
             Self::Tasks => "orbit_task_results_total",
             Self::Operations => "orbit_operations_total",
             Self::Durations => "orbit_operation_duration_seconds_bucket",
@@ -145,7 +156,7 @@ impl Counter {
         match self {
             Self::Deploys | Self::Tasks => &["result"],
             Self::Operations => &["status"],
-            Self::Durations => &["le"],
+            Self::Durations | Self::Deliveries => &["le"],
             Self::Tokens | Self::UnattributedTokens => &["type"],
             Self::Models => &["provider", "model"],
         }
@@ -153,7 +164,7 @@ impl Counter {
 
     const fn owner(self) -> Owner {
         match self {
-            Self::Deploys | Self::Tasks => Owner::Project,
+            Self::Deploys | Self::Deliveries | Self::Tasks => Owner::Project,
             Self::Operations => Owner::Node,
             Self::Durations | Self::Tokens | Self::UnattributedTokens | Self::Models => {
                 Owner::Nobody
@@ -163,7 +174,7 @@ impl Counter {
 
     const fn load(self) -> Load {
         match self {
-            Self::Operations | Self::Durations => Load::Heavy,
+            Self::Operations | Self::Durations | Self::Deliveries => Load::Heavy,
             Self::Deploys
             | Self::Tasks
             | Self::Tokens
@@ -179,7 +190,7 @@ impl Counter {
             Self::Deploys => known(Metric::ProductionDeploys),
             Self::Tasks => known(Metric::TaskResults),
             Self::Operations => known(Metric::Operations),
-            Self::Durations => group.parse::<f64>().is_ok(),
+            Self::Durations | Self::Deliveries => group.parse::<f64>().is_ok(),
             Self::Tokens | Self::UnattributedTokens => known(Metric::Tokens),
             Self::Models => true,
         }
@@ -190,6 +201,8 @@ impl Counter {
 fn counters(query: &Query) -> Vec<Counter> {
     let metrics = query.metrics().into_iter();
     let mut counters: Vec<_> = metrics.filter_map(Counter::of).collect();
+    // The merges and their times are one histogram.
+    counters.dedup();
     if counters.contains(&Counter::Tokens) {
         counters.push(Counter::Models);
     }
@@ -411,9 +424,9 @@ impl Counted {
         }
     }
 
-    /// The `group` of the times that the Operations of `window` took, in seconds.
-    fn quantile(&self, group: &str, window: Window) -> Count {
-        let bounds = self.groups(Counter::Durations);
+    /// The `group` of the times that what `counter` counted in `window` took, in seconds.
+    fn quantile(&self, counter: Counter, group: &str, window: Window) -> Count {
+        let bounds = self.groups(counter);
         // Without any bound there is still a reason, which the last one has.
         let bounds = if bounds.is_empty() {
             BTreeSet::from(["+Inf"])
@@ -423,7 +436,7 @@ impl Counted {
         let mut reasons = BTreeSet::new();
         let mut buckets = Vec::new();
         for text in bounds {
-            let count = self.total(Counter::Durations, text, window);
+            let count = self.total(counter, text, window);
             if let (Ok(bound), Some(value)) = (text.parse::<f64>(), count.value) {
                 buckets.push((bound, value));
             }
@@ -461,7 +474,7 @@ impl Counted {
     }
 }
 
-/// The time that `share` of the Operations took at most, by how many took at most each bound. It is estimated as
+/// The time that `share` of the observations took at most, by how many took at most each bound. It is estimated as
 /// `histogram_quantile` does: evenly within a bucket, and the last finite bound for one that took longer than that.
 fn quantile(share: f64, mut buckets: Vec<(f64, f64)>) -> Option<f64> {
     buckets.sort_by(|a, b| a.0.total_cmp(&b.0));

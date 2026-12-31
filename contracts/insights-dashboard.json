@@ -20,6 +20,46 @@
     },
     "series": [
       {
+        "metric": "delivered_merges",
+        "group": "matched",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1.0, "ratio": 1.0}
+      },
+      {
+        "metric": "merge_to_production_seconds",
+        "group": "p50",
+        "estimated": true,
+        "current": {
+          "values": [null, null, null, null, 450.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 450.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 3, "coverage": "gap", "reasons": ["no_events"]}, {"first": 5, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "previous": {
+          "values": [null, null, null, null, null, null, null, 240.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 240.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 6, "coverage": "gap", "reasons": ["no_events"]}, {"first": 8, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "change": {"difference": 210.0, "ratio": 0.875}
+      },
+      {
         "metric": "operations",
         "group": "failed",
         "estimated": true,

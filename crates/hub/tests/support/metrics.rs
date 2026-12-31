@@ -1042,6 +1042,41 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
     .await;
     check("nothing finished", &shown, &available);
 
+    // Deploys succeeded and no merge is known to have come with them: there are none, and no time that they took.
+    let shown = show(Period::Day, |query, reply| {
+        use dashboard::{Metric, Series};
+        for series in &mut reply.series {
+            let count = match series.metric {
+                Metric::DeliveredMerges => whole(0.0),
+                Metric::MergeToProductionSeconds => missing(Reason::NoEvents),
+                _ => continue,
+            };
+            *series = Series::build(query, series.metric, &series.group, |_| count.clone());
+        }
+    })
+    .await;
+    check("no merge was matched", &shown, &available);
+    let one = |metric: &str, group: &str| {
+        let mut all = shown["series"].as_array().unwrap().iter();
+        let own = all.find(|one| one["metric"] == metric && one["group"] == group);
+        own.unwrap().clone()
+    };
+    assert_eq!(
+        one("production_deploys", "succeeded")["current"]["value"],
+        0.5
+    );
+    assert_eq!(one("delivered_merges", "matched")["current"]["value"], 0.0);
+    for quantile in ["p50", "p95"] {
+        let time = one("merge_to_production_seconds", quantile);
+        for window in ["current", "previous"] {
+            assert_eq!(time[window]["value"], Value::Null);
+            assert_eq!(time[window]["values"], json!(vec![Value::Null; 24]));
+            assert_eq!(time[window]["coverage"], "gap");
+            assert_eq!(time[window]["reasons"], json!(["no_events"]));
+        }
+        assert_eq!(time["change"], Value::Null);
+    }
+
     // Without any number the reason says why, and the last scrape is still known.
     let shown = show(Period::Day, |query, reply| {
         nothing(query, reply, Reason::TimedOut)

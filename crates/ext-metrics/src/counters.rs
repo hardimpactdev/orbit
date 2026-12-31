@@ -8,7 +8,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use orbit_extension::{
     Host, HostResult,
-    counters::{Baseline, Durations, EventCounters, Series},
+    counters::{Baseline, Bounds, Durations, EventCounters, Series},
 };
 
 /// Whether the scrape shows what Tasks counted. Its switch hides that, and the counting goes on without it.
@@ -45,7 +45,13 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
         ["kind", "node", "status"],
         &counters.operations,
     );
-    text.durations(&counters.durations);
+    text.durations(
+        "orbit_operation_duration",
+        "Time from the creation of an Operation to its finish by recorded kind.",
+        "kind",
+        &Durations::OPERATIONS,
+        &counters.durations,
+    );
     text.counter(
         "orbit_production_deploys",
         "Finished deploys of production Instances by first result.",
@@ -53,6 +59,13 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
         &counters.deploys,
     );
     if tasks == Tasks::Shown {
+        text.durations(
+            "orbit_merge_to_production",
+            "Time from a merge to the finish of the first production release that has it.",
+            "project_id",
+            &Durations::DELIVERIES,
+            &counters.deliveries,
+        );
         text.counter(
             "orbit_task_results",
             "Top-level tasks by the result they first ended with.",
@@ -148,33 +161,37 @@ impl Text<'_> {
         }
     }
 
-    fn durations(&mut self, durations: &[Durations]) {
+    /// The histogram `{name}_seconds` by `label`, and when each of its series started.
+    fn durations(
+        &mut self,
+        name: &str,
+        help: &str,
+        label: &str,
+        bounds: &Bounds,
+        durations: &[Durations],
+    ) {
         if durations.is_empty() {
             return;
         }
-        let metric = "orbit_operation_duration_seconds";
-        self.head(
-            metric,
-            "histogram",
-            "Time from the creation of an Operation to its finish by recorded kind.",
-        );
+        let metric = format!("{name}_seconds");
+        self.head(&metric, "histogram", help);
         let bucket = format!("{metric}_bucket");
         for one in durations {
-            let kind = ("kind", one.kind.as_str());
-            let bounds = Durations::BOUNDS.iter().map(u32::to_string);
+            let own = (label, one.label.as_str());
+            let bounds = bounds.iter().map(u32::to_string);
             let bounds = bounds.chain(["+Inf".to_owned()]);
             for (bound, count) in bounds.zip(one.cumulative) {
-                self.sample(&bucket, &[kind, ("le", &bound)], count);
+                self.sample(&bucket, &[own, ("le", &bound)], count);
             }
-            self.sample(&format!("{metric}_sum"), &[kind], in_seconds(one.sum_ms));
-            let count = one.cumulative[Durations::BOUNDS.len()];
-            self.sample(&format!("{metric}_count"), &[kind], count);
+            self.sample(&format!("{metric}_sum"), &[own], in_seconds(one.sum_ms));
+            let count = one.cumulative[one.cumulative.len() - 1];
+            self.sample(&format!("{metric}_count"), &[own], count);
         }
         self.baselines(
-            "orbit_operation_duration",
+            name,
             durations
                 .iter()
-                .map(|one| (vec![("kind".to_owned(), one.kind.clone())], one.baseline)),
+                .map(|one| (vec![(label.to_owned(), one.label.clone())], one.baseline)),
         );
     }
 }
@@ -199,7 +216,7 @@ mod tests {
             value: 2,
             baseline: baseline(zero),
         };
-        let mut cumulative = [3; Durations::BOUNDS.len() + 1];
+        let mut cumulative = [3; Durations::OPERATIONS.len() + 1];
         cumulative[0] = 1;
         let counters = EventCounters {
             epoch: "e1".into(),
@@ -210,12 +227,18 @@ mod tests {
                 baseline: baseline(false),
             }],
             durations: vec![Durations {
-                kind: "a\"b\\c".into(),
+                label: "a\"b\\c".into(),
                 cumulative,
                 sum_ms: 7250,
                 baseline: baseline(true),
             }],
             deploys: Vec::new(),
+            deliveries: vec![Durations {
+                label: "7".into(),
+                cumulative,
+                sum_ms: 90_000,
+                baseline: baseline(true),
+            }],
             tasks: vec![one(true)],
             tokens: Vec::new(),
             unattributed: vec![Series {
@@ -234,6 +257,12 @@ mod tests {
             r#"orbit_operation_duration_seconds_bucket{epoch="e1",kind="a\"b\\c",le="+Inf"} 3"#,
             r#"orbit_operation_duration_seconds_sum{epoch="e1",kind="a\"b\\c"} 7.25"#,
             r#"orbit_operation_duration_seconds_count{epoch="e1",kind="a\"b\\c"} 3"#,
+            "# TYPE orbit_merge_to_production_seconds histogram",
+            r#"orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="60"} 1"#,
+            r#"orbit_merge_to_production_seconds_bucket{epoch="e1",project_id="7",le="2592000"} 3"#,
+            r#"orbit_merge_to_production_seconds_sum{epoch="e1",project_id="7"} 90"#,
+            r#"orbit_merge_to_production_seconds_count{epoch="e1",project_id="7"} 3"#,
+            r#"orbit_merge_to_production_baseline_timestamp_seconds{epoch="e1",project_id="7",baseline="zero"} 1800000000.5"#,
             "# TYPE orbit_task_results_total counter",
             r#"orbit_task_results_total{epoch="e1",project_id="7",result="completed"} 2"#,
             r#"orbit_task_results_baseline_timestamp_seconds{epoch="e1",project_id="7",result="completed",baseline="zero"} 1800000000.5"#,
@@ -243,6 +272,7 @@ mod tests {
         }
         let hidden = exposition(&counters, Tasks::Hidden);
         assert!(!hidden.contains("orbit_task_"), "{hidden}");
+        assert!(!hidden.contains("orbit_merge_"), "{hidden}");
         assert!(shown.starts_with(&hidden));
     }
 }

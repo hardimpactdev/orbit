@@ -1290,6 +1290,227 @@ async fn counted(project: i64) -> ([u64; 2], Vec<(String, [u64; 4])>, [u64; 4]) 
     (results, models.into_iter().collect(), unattributed)
 }
 
+/// The merges of `project` that were matched to a production release, by how many took 10 minutes at most and in all, and the
+/// succeeded deploys, which count apart.
+async fn deliveries(project: i64) -> ([u64; 2], u64) {
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let own = all.deliveries.iter().find(|one| one.label == project);
+    let own = own.unwrap();
+    assert!(own.baseline.zero);
+    let mut deploys = all.deploys.iter();
+    let deploys = deploys.find(|one| one.labels == [project.as_str(), "succeeded"]);
+    let deploys = deploys.unwrap().value;
+    ([own.cumulative[3], own.cumulative[12]], deploys)
+}
+
+/// Runs `operation`, a deploy or rollback of the only Instance of `project` to `commit` that finishes at `at`, and tells the
+/// extensions, twice as after a restart.
+async fn released(
+    app: &Application,
+    project: i64,
+    operation: &str,
+    back_from: Option<&str>,
+    commit: &str,
+    at: DateTime<Utc>,
+) {
+    use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
+    use db::deployments::{self as ddb, Finish, Start, kind, origin};
+
+    let instance: i64 = db::sql("SELECT id FROM instances WHERE project_id = ?1")
+        .unwrap()
+        .bind(project)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    let (kind, of) = match back_from {
+        Some(_) => (kind::ROLLBACK, INSTANCE_ROLLBACK),
+        None => (kind::DEPLOY, DEPLOY),
+    };
+    let start = Start {
+        instance_id: instance,
+        operation,
+        kind,
+        origin: origin::MANUAL,
+        branch: None,
+        commit: Some(commit),
+        from_commit: back_from,
+    };
+    ddb::open(&start, at - TimeDelta::seconds(40))
+        .await
+        .unwrap();
+    let finish = Finish {
+        succeeded: true,
+        ..Finish::default()
+    };
+    ddb::finish(operation, &finish, at).await.unwrap();
+    let event = ddb::settled(of, operation).await.unwrap().unwrap();
+    for _ in 0..2 {
+        orbit_hub_core::extensions::spawn_deployment_settled(event.clone()).await;
+        crate::api::tests::admission_signals_settled(app).await;
+    }
+}
+
+/// Fails unless each of `tasks` has `outcome` from the release of `operation`.
+async fn deploy_outcome(tasks: &[i64], operation: &str, outcome: &str) {
+    let release: String =
+        db::sql("SELECT 'deployment:' || id FROM deployments WHERE operation = ?1")
+            .unwrap()
+            .bind(operation)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+    for task in tasks {
+        let row = db::sql(
+            "SELECT deploy_outcome, deploy_release_id, deployed_at IS NOT NULL FROM tasks WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(*task)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        let found: (Option<String>, Option<String>, bool) = (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+        );
+        let expected = (
+            Some(outcome.to_owned()),
+            Some(release.clone()),
+            outcome == "verified",
+        );
+        assert_eq!(found, expected, "task {task} after {operation}");
+    }
+}
+
+/// Two merges land in one production release. Each counts once with the time to the finish of that release, whatever is
+/// replayed, rolled back or delivered again, and the tasks follow each release as ever. A default Instance and a release
+/// from before the merge count none.
+async fn merges_count_to_their_first_production_release(
+    app: &Application,
+    s: &TestState,
+    end: DateTime<Utc>,
+) {
+    let [older, newer, base, later] = ["a", "b", "c", "d"].map(|digit| digit.repeat(40));
+    let merged = async |project: i64, commit: &str| {
+        let id = task(
+            project,
+            None,
+            "completed",
+            Some(end),
+            Some(end),
+            Some(end),
+            None,
+        )
+        .await;
+        db::sql("UPDATE tasks SET merge_commit_sha = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(commit)
+            .statement()
+            .await
+            .unwrap();
+        id
+    };
+    let after = |minutes| end + TimeDelta::minutes(minutes);
+
+    let shop = project(s, "delivers").await;
+    db::sql("UPDATE projects SET source_access = 'github_app', repository_identity = 'github.com/acme/shop' WHERE id = ?1")
+        .unwrap()
+        .bind(shop)
+        .statement()
+        .await
+        .unwrap();
+    instance(shop, "production", "production", 0).await;
+    orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
+    let compare =
+        |merge: &str, release: &str| format!("*/repos/acme/shop/compare/{merge}...{release}*");
+    let answer =
+        |merge: &str, status: &str| json!({"status": status, "base_commit": {"sha": merge}});
+    let _http = laravel::http::client::fake()
+        .with("*/repos/acme/shop/installation", json!({"id": 8}))
+        .with(
+            "*/app/installations/8/access_tokens",
+            json!({
+                "token": "ghs_synthetic", "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {"contents": "read", "metadata": "read"},
+            }),
+        )
+        .with(&compare(&older, &newer), answer(&older, "ahead"))
+        .with(&compare(&older, &later), answer(&older, "ahead"))
+        .with(&compare(&newer, &later), answer(&newer, "ahead"))
+        .with(&compare(&older, &base), answer(&older, "behind"))
+        .with(&compare(&newer, &base), answer(&newer, "behind"))
+        .with(&compare(&newer, &older), answer(&newer, "behind"));
+    let both = [merged(shop, &older).await, merged(shop, &newer).await];
+    let host = app.resolve::<dyn Host>().await;
+    let contained = host.commit_is_ancestor(shop, &older, &newer).await.unwrap();
+    assert_eq!(contained, Some(true), "the stand-in for GitHub answers");
+    assert_eq!(deliveries(shop).await, ([0, 0], 0));
+    released(app, shop, "first", None, &newer, after(8)).await;
+    deploy_outcome(&both, "first", "verified").await;
+    assert_eq!(deliveries(shop).await, ([2, 2], 1));
+    released(app, shop, "back", Some(&newer), &base, after(20)).await;
+    deploy_outcome(&both, "back", "rolled_back").await;
+    released(app, shop, "again", None, &later, after(90)).await;
+    deploy_outcome(&both, "again", "verified").await;
+    assert_eq!(
+        deliveries(shop).await,
+        ([2, 2], 2),
+        "two merges and two deploys"
+    );
+
+    // The deployment history forgets the first release, and the record of the merges keeps it.
+    let first: i64 = db::sql("SELECT id FROM deployments WHERE operation = 'first'")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    db::sql("DELETE FROM deployments WHERE id = ?1")
+        .unwrap()
+        .bind(first)
+        .statement()
+        .await
+        .unwrap();
+    let kept: i64 = db::sql(
+        "SELECT count(*) FROM task_first_releases
+         WHERE project_id = ?1 AND release_id = ?2 AND release_commit = ?3 AND released_at = ?4 AND merged_at = ?5",
+    )
+    .unwrap()
+    .bind(shop)
+    .bind(format!("deployment:{first}"))
+    .bind(&newer)
+    .bind(db::ts(after(8)))
+    .bind(db::ts(end))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept, 2);
+
+    let default = project(s, "delivers-default").await;
+    instance(default, "default", "development", 0).await;
+    let task = merged(default, &older).await;
+    released(app, default, "default", None, &older, after(8)).await;
+    deploy_outcome(&[task], "default", "verified").await;
+    assert_eq!(deliveries(default).await, ([0, 0], 0));
+
+    let early = project(s, "delivers-early").await;
+    instance(early, "production", "production", 0).await;
+    let task = merged(early, &older).await;
+    released(app, early, "early", None, &older, after(-1)).await;
+    deploy_outcome(&[task], "early", "verified").await;
+    assert_eq!(
+        deliveries(early).await,
+        ([0, 0], 1),
+        "a deploy, and no time"
+    );
+}
+
 /// `task:insights` for `project` over the last 24 hours.
 async fn current(s: &TestState, project: i64) -> Value {
     report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
@@ -1400,6 +1621,8 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
         ),
         (&json!(1.0), &Value::Null, &json!(0), &json!(0))
     );
+
+    merges_count_to_their_first_production_release(&app, &s, end).await;
 
     // No Instance: judged at once. An operator verb in the very millisecond the task became ready touches it.
     let plain = project(&s, "plain").await;
@@ -1968,6 +2191,11 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
         &format!(r#"{results}"failed""#),
         0,
     );
+    sample(
+        "orbit_merge_to_production_seconds_count",
+        &format!(r#"project_id="{project}""#),
+        0,
+    );
     let model = r#"provider="codex",model="gpt-sol",type="#;
     sample("orbit_task_tokens_total", &format!(r#"{model}"input""#), 90);
     sample(
@@ -2005,6 +2233,7 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
     let hidden = app.get(COUNTERS).await.assert_ok().text();
     assert!(!hidden.contains("orbit_task_"), "{hidden}");
+    assert!(!hidden.contains("orbit_merge_"), "{hidden}");
     assert!(hidden.contains("orbit_operations_total"), "{hidden}");
     assert!(
         hidden.contains("orbit_production_deploys_total"),

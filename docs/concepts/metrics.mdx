@@ -85,9 +85,12 @@ The Hub counts what happens in the fleet as it happens, and Prometheus reads the
 | `orbit_operations_total` | `kind`, `node`, `status` | Finished [Operations](/concepts/operations). `status` is `succeeded`, `failed` or `cancelled`. |
 | `orbit_operation_duration_seconds` | `kind` | A histogram of the time from an Operation's creation to its finish, with buckets from 1 second to 2 hours. |
 | `orbit_production_deploys_total` | `project_id`, `result` | Finished deploys of production Instances, `succeeded` or `failed`. Rollbacks, development Instances and Hub releases do not count. |
+| `orbit_merge_to_production_seconds` | `project_id` | A histogram of the time from a task's merge to the finish of the first production deploy that contains it, with buckets from 1 minute to 30 days. |
 | `orbit_task_results_total` | `project_id`, `result` | Top-level tasks that were `completed` or `cancelled`. Subtasks do not count. |
 | `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
 | `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
+
+`orbit_merge_to_production_seconds` counts merges, not deploys: one deploy can bring several merges or none. Each merge counts once, when Orbit confirms the deploy, with the time at which the deploy finished. A rollback or a later deploy does not count it again. A merge does not count when its first production deploy is not known, for example because GitHub did not say whether an earlier deploy already had it, or when that deploy finished before the merge. Deploys of a `default` Instance and Hub releases never count here, also when they verify a task.
 
 The four token types add up to every token. Input includes cached input, output includes reasoning, and the `other` types hold what the provider counted apart for subagents. Every conversation of a task counts, also one that a retry replaced. A conversation with a turn whose usage is missing does not count.
 
@@ -95,7 +98,7 @@ The four token types add up to every token. Input includes cached input, output 
 
 The series of a Project stay when it is destroyed, and no later Project gets its ID.
 
-Counting goes on while the `metrics` or `tasks` extension is off. The switches only hide series: `metrics` all of them, and `tasks` those of tasks and tokens.
+Counting goes on while the `metrics` or `tasks` extension is off, except that no merge is matched to a deploy while `tasks` is. The switches only hide series: `metrics` all of them, and `tasks` those of tasks, tokens and merges.
 
 ### Read increases across gaps
 

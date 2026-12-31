@@ -32,9 +32,11 @@
 //! `external_touch` on the task instead ([`touched`]): the task was not touchless, but its commits are still Orbit's.
 //!
 //! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
-//! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
+//! delivery names a full one; [`deploy`] then follows that commit into the Project's live release, and
+//! [`production`] counts how long it took to the first production one.
 
 mod deploy;
+mod production;
 
 #[cfg(test)]
 pub(crate) use deploy::{after_merge, settled_paged};

@@ -10,12 +10,14 @@
 //! - Hub start and a delayed merge webhook apply releases that already settled, a rollback after the latest
 //!   verified release included;
 //! - a release reads merged tasks of any age, page by page, and a rollback skips, without asking GitHub per task, a
-//!   task whose verified release the restored commit holds.
+//!   task whose verified release the restored commit holds;
+//! - each merge counts once, with the time to the first production release that has it, and only when that is known.
 
 use std::sync::atomic::Ordering;
 
 use orbit_extension::{
-    DeploymentOutcome, DeploymentSettled, DeploymentSource, task_pull_requests::TaskPullRequests,
+    DeploymentOutcome, DeploymentSettled, DeploymentSource, ProductionRelease,
+    task_pull_requests::TaskPullRequests,
 };
 
 use super::*;
@@ -1139,4 +1141,207 @@ async fn a_hub_failure_or_rollback_skips_untracked_merges_but_still_blames_waiti
     assert_eq!(settled_other.deployed_at, None);
     assert_eq!(settled_other.commit, None);
     assert_eq!(settled_other.release_id, None);
+}
+
+/// A verified deploy of `commit` that finished `minutes` after the merges of [`merged_task`], in the history of a production
+/// Instance.
+fn production(fake: &Fake, id: i64, commit: &str, minutes: i64) -> DeploymentSettled {
+    let release = DeploymentSettled {
+        settled_at: Utc::now() + TimeDelta::minutes(minutes - 5),
+        ..deploy(
+            &format!("deployment:{id}"),
+            DeploymentOutcome::Verified,
+            Some(commit),
+            None,
+        )
+    };
+    let mut releases = fake.production.lock().unwrap();
+    releases.found.push(ProductionRelease {
+        release_id: release.release_id.clone(),
+        commit: release.target_commit.clone(),
+        finished_at: release.settled_at,
+    });
+    releases.found.sort_by_key(|one| one.finished_at);
+    release
+}
+
+/// The whole minutes that each counted merge took.
+fn delivered(fake: &Fake) -> Vec<u64> {
+    let delivered = fake.delivered.lock().unwrap();
+    assert!(delivered.iter().all(|(project, _)| *project == 1));
+    delivered
+        .iter()
+        .map(|(_, took)| took.as_secs() / 60)
+        .collect()
+}
+
+/// The recorded first release of the merge `commit`: whether it was decided, and which one it is.
+async fn first_release(commit: &str) -> Option<(bool, Option<String>)> {
+    let row = tasks_store::sql(
+        "SELECT judged_at IS NOT NULL, release_id FROM task_first_releases WHERE merge_commit_sha = ?1",
+    )
+    .unwrap()
+    .bind(commit)
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+}
+
+#[laravel::test(app = app)]
+async fn each_merge_counts_once_with_the_time_to_its_first_production_release(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let tasks = [
+        merged_task(Some(MERGE)).await,
+        merged_task(Some(OLDER)).await,
+        // Another task of the same merge.
+        merged_task(Some(MERGE)).await,
+    ];
+    knows(
+        &fake,
+        &[
+            (MERGE, BASELINE, false),
+            (OLDER, BASELINE, false),
+            (MERGE, RELEASE, true),
+            (OLDER, RELEASE, true),
+            (MERGE, LATER, true),
+            (OLDER, LATER, true),
+        ],
+    );
+    // One that was under way at the merge brings neither.
+    settle(&host, &production(&fake, 1, BASELINE, 1)).await;
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+    assert_eq!(first_release(MERGE).await, Some((false, None)));
+
+    // Two merges land in one release.
+    let first = production(&fake, 2, RELEASE, 10);
+    settle(&host, &first).await;
+    assert_eq!(delivered(&fake), [10, 10]);
+    let decided = Some((true, Some("deployment:2".to_owned())));
+    assert_eq!(first_release(MERGE).await, decided);
+    assert_eq!(first_release(OLDER).await, decided);
+
+    // Its replay, a rollback and another delivery follow the tasks as ever, and count nothing again.
+    *fake.settled_deployments.lock().unwrap() = vec![first.clone()];
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    crate::merged::after_merge(&*host, 1).await.unwrap();
+    let rollback = deploy(
+        "deployment:3",
+        DeploymentOutcome::RolledBack,
+        Some(BASELINE),
+        Some(RELEASE),
+    );
+    settle(&host, &rollback).await;
+    for task in tasks {
+        let state = deploy_state(task).await;
+        assert_eq!(state.outcome.as_deref(), Some("rolled_back"));
+        assert_eq!(state.deployed_at, None);
+    }
+    settle(&host, &production(&fake, 4, LATER, 60)).await;
+    for task in tasks {
+        let state = deploy_state(task).await;
+        assert_eq!(state.outcome.as_deref(), Some("verified"));
+        assert_eq!(state.release_id.as_deref(), Some("deployment:4"));
+    }
+    assert_eq!(delivered(&fake), [10, 10]);
+    // The history can drop the deploy: the record of it stays.
+    fake.production.lock().unwrap().found.clear();
+    assert_eq!(first_release(MERGE).await, decided);
+}
+
+#[laravel::test(app = app)]
+async fn what_is_no_first_production_release_counts_nothing(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let verified = async |task: i64| {
+        assert_eq!(
+            deploy_state(task).await.outcome.as_deref(),
+            Some("verified"),
+            "the task follows its release as ever"
+        );
+        assert_eq!(delivered(&fake), [0_u64; 0]);
+    };
+
+    // The default Instance of a Project without a production one: its deploys are in no production history.
+    let by_default = merged_task(Some(&nth(1))).await;
+    let default = deploy(
+        "deployment:1",
+        DeploymentOutcome::Verified,
+        Some(&nth(1)),
+        None,
+    );
+    settle(&host, &default).await;
+    verified(by_default).await;
+    assert_eq!(first_release(&nth(1)).await, None);
+
+    // A Hub release has a Project of its own, which has no production deploy either.
+    fake.release_projects.lock().unwrap().push(1);
+    let by_hub = merged_task(Some(&nth(2))).await;
+    let release = event(
+        DeploymentSource::HubRelease,
+        "hub_release:1",
+        DeploymentOutcome::Verified,
+        Some(&nth(2)),
+        None,
+    );
+    settle(&host, &release).await;
+    verified(by_hub).await;
+    fake.release_projects.lock().unwrap().clear();
+
+    // A release that finished before the merge.
+    let early = merged_task(Some(&nth(3))).await;
+    settle(&host, &production(&fake, 2, &nth(3), -1)).await;
+    verified(early).await;
+    assert_eq!(first_release(&nth(3)).await, Some((true, None)));
+
+    // GitHub did not say whether the release at minute 10 has the merge. The next one has it, and may not be the first.
+    let unsure = merged_task(Some(MERGE)).await;
+    settle(&host, &production(&fake, 3, RELEASE, 10)).await;
+    assert_eq!(deploy_state(unsure).await.outcome, None);
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    settle(&host, &production(&fake, 4, MERGE, 20)).await;
+    verified(unsure).await;
+    assert_eq!(first_release(MERGE).await, Some((true, None)));
+    assert_eq!(
+        fake.ancestry_reads.load(Ordering::SeqCst),
+        reads,
+        "the first release takes no lookup of its own"
+    );
+}
+
+/// GitHub answers about a release only when it is replayed: the time is still the one at which that release finished.
+#[laravel::test(app = app)]
+async fn a_late_confirmation_counts_the_time_the_release_finished(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    merged_task(Some(MERGE)).await;
+    let release = production(&fake, 1, RELEASE, 3);
+    settle(&host, &release).await;
+    assert_eq!(delivered(&fake), [0_u64; 0]);
+    knows(&fake, &[(MERGE, RELEASE, true)]);
+    *fake.settled_deployments.lock().unwrap() = vec![release];
+    crate::merged::reconcile_deployments(&*host).await.unwrap();
+    assert_eq!(delivered(&fake), [3]);
+}
+
+/// Merges that a release settled before the upgrade have an unknown first release. One that waits can still count.
+#[laravel::test(app = app)]
+async fn the_upgrade_takes_no_earlier_delivery_for_a_first_one(_app: Application) {
+    fake("awake").await;
+    let settled = merged_task(Some(MERGE)).await;
+    verified_long_ago(settled, TimeDelta::days(2), RELEASE, "deployment:1").await;
+    merged_task(Some(OLDER)).await;
+    for statement in ["DROP TABLE task_first_releases"]
+        .into_iter()
+        .chain(crate::first_releases_migration::STATEMENTS)
+    {
+        tasks_store::sql(statement)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+    }
+    assert_eq!(first_release(MERGE).await, Some((true, None)));
+    assert_eq!(first_release(OLDER).await, None);
 }

@@ -28,6 +28,9 @@
 //! merges that changed no shipped runtime, such as docs or tests, through the second with `deploy_commit = V`, and pure
 //! non-Hub merges are marked `untracked` through the second.
 //!
+//! A production Instance that verifies a merge also decides its first production release and counts the time to it, once
+//! ([`super::production`]). That changes nothing on the task.
+//!
 //! A compare GitHub could not answer changes nothing. A Project on the Hub's release repository (Orbit itself)
 //! deploys through `hub.release`, so only Hub releases verify its tasks, never its default Instance; every
 //! other Project follows its production Instance, or its default when it has none. A task merged before
@@ -42,11 +45,12 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::{
     DeploymentOutcome, DeploymentSettled, DeploymentSource, Host, HostResult, HubReleaseRollout,
 };
 
+use super::production::{Delivery, Production};
 use crate::{SLUG, store, tasks, workflow};
 
 /// One release applies at a time, so an older one never interleaves with a newer one.
@@ -129,9 +133,11 @@ async fn apply_paged(
 }
 
 /// A merged task a release may concern.
-struct Merged {
+pub(super) struct Merged {
     id: i64,
-    commit: String,
+    pub(super) commit: String,
+    /// `merged_at` of the task.
+    pub(super) at: DateTime<Utc>,
     /// Set while a verified release holds the task deployed.
     deployed: bool,
     /// The release commit its outcome is about.
@@ -190,6 +196,15 @@ impl Compare<'_> {
         answer
     }
 
+    /// What is known already about whether `release` contains `commit`, without asking GitHub.
+    fn known(&self, commit: &str, release: &str) -> Option<bool> {
+        if commit == release {
+            return Some(true);
+        }
+        let key = (commit.to_owned(), release.to_owned());
+        self.answers.get(&key).copied().flatten()
+    }
+
     /// Whether nothing `commit` needs besides the released commit itself is still to come, or whether `commit` changed
     /// only runtimes the Hub does not deploy. Only a Hub release distinguishes fleet rollouts and untracked runtimes.
     async fn rolled_out(&mut self, event: &DeploymentSettled, commit: &str) -> HubReleaseRollout {
@@ -246,6 +261,7 @@ async fn apply_to(
         DeploymentOutcome::RolledBack if displaced.is_some() => Candidates::Rollback,
         _ => return Ok(()),
     };
+    let production = Production::of(compare.host, compare.project, event).await?;
     let mut cursor = None;
     loop {
         let (tasks, next) = batch(compare.project, event, candidates, cursor, page).await?;
@@ -259,10 +275,18 @@ async fn apply_to(
                         // `Waiting` (and any future variant) skips without spending a compare.
                         _ => None,
                     };
-                    if let Some(outcome) = outcome
-                        && compare.contains(&task.commit, target).await == Some(true)
-                    {
-                        record(task.id, outcome, event, target).await?;
+                    let Some(outcome) = outcome else { continue };
+                    let contained = compare.contains(&task.commit, target).await;
+                    let known = |release: &str| compare.known(&task.commit, release);
+                    match (contained, &production) {
+                        (Some(true), Some(production)) => {
+                            let delivery = production.delivers(&task, known).await?;
+                            let delivery = Some((compare.host, &delivery));
+                            record(task.id, outcome, event, target, delivery).await?;
+                        }
+                        (Some(true), None) => record(task.id, outcome, event, target, None).await?,
+                        (Some(false), Some(production)) => production.lacks(&task, known).await?,
+                        _ => {}
                     }
                 }
                 (DeploymentOutcome::Failed, Some(target), _) => {
@@ -271,7 +295,7 @@ async fn apply_to(
                         && compare.rolled_out(event, &task.commit).await
                             != HubReleaseRollout::Untracked
                     {
-                        record(task.id, Record::Failed, event, target).await?;
+                        record(task.id, Record::Failed, event, target, None).await?;
                     }
                 }
                 (DeploymentOutcome::RolledBack, _, Some(bad)) => {
@@ -287,7 +311,7 @@ async fn apply_to(
                         && compare.rolled_out(event, &task.commit).await
                             != HubReleaseRollout::Untracked
                     {
-                        record(task.id, Record::RolledBack, event, bad).await?;
+                        record(task.id, Record::RolledBack, event, bad, None).await?;
                     }
                 }
                 _ => {}
@@ -349,11 +373,13 @@ async fn batch(
         query = query.bind(event.target_commit.as_deref());
     }
     let rows = query.select().await.map_err(crate::database_error)?;
-    let read = |row: &laravel::db::Row| -> laravel::Result<(Merged, Option<String>, Cursor)> {
+    let read = |row: &laravel::db::Row| -> store::Result<(Merged, Option<String>, Cursor)> {
+        let merged_at = store::parse_time(&row.try_get::<String>(3)?)?;
         Ok((
             Merged {
                 id: row.try_get(0)?,
                 commit: row.try_get(1)?,
+                at: merged_at,
                 deployed: row.try_get(4)?,
                 deploy_commit: row.try_get(5)?,
             },
@@ -364,7 +390,7 @@ async fn batch(
     let mut tasks = Vec::with_capacity(rows.len());
     let mut last = None;
     for row in &rows {
-        let (task, recorded, at) = read(row).map_err(crate::database_error)?;
+        let (task, recorded, at) = read(row)?;
         last = Some(at);
         if !superseded(recorded.as_deref(), &event.release_id) {
             tasks.push(task);
@@ -385,12 +411,14 @@ enum Record {
 
 /// Records the release's outcome on task `task`, about release commit `commit`, unless the task changed since it was
 /// read: a verified `deployed_at` or `untracked` outcome stays, and a rollback never undoes an outcome a later release
-/// of the same kind recorded ([`superseded`], by release ID, so clock skew between releases does not matter).
+/// of the same kind recorded ([`superseded`], by release ID, so clock skew between releases does not matter). What a
+/// production release delivers with it is recorded in the same transaction.
 async fn record(
     task: i64,
     record: Record,
     event: &DeploymentSettled,
     commit: &str,
+    delivery: Option<(&dyn Host, &Delivery)>,
 ) -> HostResult<()> {
     let settled = store::ts(event.settled_at);
     let now = store::ts(Utc::now());
@@ -453,6 +481,9 @@ async fn record(
         .map_err(crate::database_error)?;
         if changed > 0 {
             workflow::changed(task).await?;
+            if let Some((host, delivery)) = delivery {
+                delivery.record(host).await?;
+            }
         }
         Ok(())
     })
@@ -470,6 +501,11 @@ mod tests {
         assert!(!superseded(Some("hub_release:7"), "hub_release:8"));
         assert!(!superseded(Some("deployment:9"), "hub_release:8"));
         assert!(!superseded(None, "deployment:1"));
+        // A production release: a replay of it or of an earlier one, and a later one.
+        assert!(superseded(Some("deployment:9"), "deployment:8"));
+        assert!(!superseded(Some("deployment:8"), "deployment:8"));
+        assert!(!superseded(Some("deployment:8"), "deployment:9"));
+        assert!(!superseded(Some("hub_release:9"), "deployment:8"));
         assert!(!superseded(Some("nonsense"), "deployment:1"));
     }
 }

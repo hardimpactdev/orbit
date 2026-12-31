@@ -29,7 +29,7 @@
       "    %%> - the Hub takes the time once, in whole seconds. Every source gets this end and this reach before it adds anything up",
       "    par Counted series, in the current and the previous window",
       "      G->>M: Ask the Metrics node (metrics/dashboard)",
-      "      %%> One question, however many tasks, Operations and machines there are. The node owns the queries and the arithmetic, and the Hub only rearranges the answer",
+      "      %%> One question, however many tasks, Operations and machines there are. The node owns the queries and the arithmetic, and the Hub only rearranges the answer. How long merges took to production comes from there too: the Hub joins no tasks with deployments",
       "    and Distinct visitors of each tracked site whose Instance the caller may read",
       "      G->>M: Ask Plausible for the total of each window, and for its hours or days",
       "      %%> - a total is Plausible's own count of the window. A visitor who comes back is in several buckets and once in the total, so neither is made from the other",

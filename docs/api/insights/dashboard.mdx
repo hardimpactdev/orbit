@@ -11,7 +11,7 @@ Reads the Dashboard in one request: what was counted in the period and in the on
 curl -s "$HUB/api/v1/insights/dashboard?period=24h"
 ```
 
-This answer is for a caller with a grant to one node. Only one of its counted series is shown.
+This answer is for a caller with a grant to one node. Only three of its counted series are shown.
 
 ```json
 {
@@ -35,6 +35,46 @@ This answer is for a caller with a grant to one node. Only one of its counted se
       "blockers": {"status": "unavailable", "reason": "fleet_access_required", "observed_at": null}
     },
     "series": [
+      {
+        "metric": "delivered_merges",
+        "group": "matched",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1.0, "ratio": 1.0}
+      },
+      {
+        "metric": "merge_to_production_seconds",
+        "group": "p50",
+        "estimated": true,
+        "current": {
+          "values": [null, null, null, null, 450.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 450.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 3, "coverage": "gap", "reasons": ["no_events"]}, {"first": 5, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "previous": {
+          "values": [null, null, null, null, null, null, null, 240.0, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null],
+          "value": 240.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": [{"first": 0, "last": 6, "coverage": "gap", "reasons": ["no_events"]}, {"first": 8, "last": 23, "coverage": "gap", "reasons": ["no_events"]}]
+        },
+        "change": {"difference": 210.0, "ratio": 0.875}
+      },
       {
         "metric": "operations",
         "group": "failed",
@@ -211,14 +251,15 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 - What is not known is `null`, never `0`. Counted numbers say how much of their window they cover (`coverage`), why (`reasons`) and in which buckets (`incomplete`).
 - A list in `items` that could not be read is `null`. An empty list with an `available` source means that there is none. Do not take a missing series of failures for success: read its `coverage`.
-- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. So a model that the fleet has just started to use makes `metrics` partial: it has no previous value, though the tokens by type are complete. Three things are no missing number: buckets with `unsupported_granularity`, which no read could have, a time with `no_events`, as nothing finished, and a volume without a `forecast`, which says why itself.
+- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. So a model that the fleet has just started to use makes `metrics` partial: it has no previous value, though the tokens by type are complete. Three things are no missing number: buckets with `unsupported_granularity`, which no read could have, a time with `no_events`, as nothing finished or no merge was matched, and a volume without a `forecast`, which says why itself.
 - `observed_at` is how new the source is, also when it is `partial` or has no number: the newest scrape of the counters or of a machine, the collection of the AI limits, or `end`. It is `null` when that is not known, such as without a scrape in the five minutes before `end`.
 
 ## Numbers
 
 | Field | Meaning |
 | --- | --- |
-| `series`, `machines` | Estimates of the Metrics node with their fraction, as Prometheus extrapolates between scrapes. `value` is the whole window: a sum, for `cpu` and `memory` a mean, and for `operation_seconds` a quantile. `change` is only there between two complete windows. |
+| `series`, `machines` | Estimates of the Metrics node with their fraction, as Prometheus extrapolates between scrapes. `value` is the whole window: a sum, for `cpu` and `memory` a mean, and for `operation_seconds` and `merge_to_production_seconds` a quantile. `change` is only there between two complete windows. |
+| `delivered_merges`, `merge_to_production_seconds` | How many merges were matched to their first production deploy in the window (`matched`), and the estimated median (`p50`) and 95th percentile (`p95`) of the time from the merge to the finish of that deploy. They count when Orbit confirms the deploy. They are apart from `production_deploys`: one deploy can bring several merges or none. A merge whose first deploy is not known is in neither. Without a matched merge the time is `null` with `no_events`, never `0`. |
 | `sites` | Plausible's own counts. A visitor who comes back is in several buckets and once in `value`, so do not add buckets or sites up. `24h` has hours and `30d` has UTC days when those of the site's timezone begin at the same times. Otherwise, and always for `7d`, `values` is `null` with `unsupported_granularity`, and `value` stays. |
 | `items` | The first five that finished in the current window, the last one first. An Instance keeps its 50 newest deployments, so an old failure can be counted in `series` and not be listed. |
 | `now` | What is true at `end` and has no history here. `restarts` says which machines wait for a restart after updates. `blockers` are the tasks that need a person, the one that waits longest first. `disks` is the fullest volume of each machine. |

@@ -1,4 +1,5 @@
-//! The Hub's durable event counters: what Tasks counts when a task ends, and what Metrics reads to expose them.
+//! The Hub's durable event counters: what Tasks counts when a task ends or its merge goes live, and what Metrics reads to
+//! expose them.
 //!
 //! The Hub owns the counters, the caps on their labels and the epoch they belong to. It counts whether or not an
 //! extension is on; a switch only hides series.
@@ -138,17 +139,20 @@ pub struct Series<const LABELS: usize> {
     pub baseline: Baseline,
 }
 
-/// The durations of the Operations of one kind.
+/// The upper bounds of the finite buckets of a histogram, in seconds.
+pub type Bounds = [u32; 12];
+
+/// How long something took, for one value of a label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_structs,
     reason = "Metrics renders every part of the histogram"
 )]
 pub struct Durations {
-    /// The kind.
-    pub kind: String,
-    /// Observations up to each of [`Self::BOUNDS`], and then of every length. Each count includes the ones before it.
-    pub cumulative: [u64; Self::BOUNDS.len() + 1],
+    /// The label value, as the field of [`EventCounters`] documents.
+    pub label: String,
+    /// Observations up to each bound of the histogram, and then of every length. Each count includes the ones before it.
+    pub cumulative: [u64; Self::OPERATIONS.len() + 1],
     /// The sum of the observations.
     pub sum_ms: u64,
     /// Where the histogram started.
@@ -156,8 +160,12 @@ pub struct Durations {
 }
 
 impl Durations {
-    /// The upper bounds of the finite buckets, in seconds.
-    pub const BOUNDS: [u32; 12] = [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
+    /// The bounds of [`EventCounters::durations`]: from a second to two hours.
+    pub const OPERATIONS: Bounds = [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
+    /// The bounds of [`EventCounters::deliveries`]: from a minute to 30 days.
+    pub const DELIVERIES: Bounds = [
+        60, 180, 300, 600, 1200, 3600, 7200, 21600, 86400, 259_200, 604_800, 2_592_000,
+    ];
 }
 
 /// Every counter as one read of the database found it, each list in the order of its labels.
@@ -177,6 +185,9 @@ pub struct EventCounters {
     pub durations: Vec<Durations>,
     /// Finished production deploys by Project ID and result.
     pub deploys: Vec<Series<2>>,
+    /// The time from a merge to the finish of the first production release that has it, by Project ID. Only a merge whose
+    /// first release is known counts, once.
+    pub deliveries: Vec<Durations>,
     /// Ended top-level tasks by Project ID and result.
     pub tasks: Vec<Series<2>>,
     /// Final task tokens by provider, model and type.

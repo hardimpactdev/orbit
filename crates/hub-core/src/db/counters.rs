@@ -1,9 +1,11 @@
 //! The Hub's durable event counters, which Metrics exposes to Prometheus ([`read`]).
 //!
 //! Each event is counted once, as the last writes of the transaction that ends it first: a finished Operation
-//! ([`super::finish_operation_in_tx`]), a production deploy ([`super::deployments::finish`]) and a top-level task with its
-//! final tokens (`Host::count_ended_task`). A rollback takes the count with it, and a repeated end finds the event ended.
-//! Counting needs no switch, no network and no history: it reads the event's own record and never the node it names.
+//! ([`super::finish_operation_in_tx`]), a production deploy ([`super::deployments::finish`]), a top-level task with its
+//! final tokens (`Host::count_ended_task`) and a merge whose first production release is known
+//! (`Host::count_delivered_merge`). A deploy and the merges it brought count apart. A rollback takes the count with it, and
+//! a repeated end finds the event ended. Counting needs no switch, no network and no history: it reads the event's own
+//! record and never the node it names.
 //!
 //! Every series belongs to the one epoch in `counter_epoch`. A restart keeps it. A database restore turns the counts
 //! back, so it starts another epoch with every series at zero ([`ROTATE`]).
@@ -16,7 +18,8 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use laravel::db::Row;
 use orbit_extension::counters::{
-    Baseline, Durations, EndedTask, EventCounters, ModelLabel, Series, TaskResult, TokenCounts,
+    Baseline, Bounds, Durations, EndedTask, EventCounters, ModelLabel, Series, TaskResult,
+    TokenCounts,
 };
 
 use super::{Operation, Result, Status, json_list, sql, time, ts};
@@ -41,11 +44,13 @@ const MAX: u64 = (1 << 53) - 1;
 const OPERATIONS: &str = "operations";
 const OPERATION_MS: &str = "operation_ms";
 const DEPLOYS: &str = "deploys";
+const DELIVERY_MS: &str = "delivery_ms";
 const TASKS: &str = "tasks";
 const TOKENS: &str = "tokens";
 const UNATTRIBUTED: &str = "unattributed";
 
-/// The [`OPERATION_MS`] row of a kind that holds the sum. The others are its buckets, by upper bound in seconds.
+/// The row of an [`OPERATION_MS`] kind or a [`DELIVERY_MS`] Project that holds the sum. The others are its buckets, by upper
+/// bound in seconds.
 const SUM: &str = "sum";
 /// The bucket above the last bound.
 const INF: &str = "inf";
@@ -165,10 +170,7 @@ pub(super) async fn count_operation(op: &Operation) -> Result<()> {
         (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
     // A clock that was set back makes no negative time.
     let elapsed = u64::try_from((time(&row, 4)? - time(&row, 3)?).num_milliseconds()).unwrap_or(0);
-    let bucket = Durations::BOUNDS
-        .iter()
-        .find(|bound| elapsed <= u64::from(**bound) * 1000)
-        .map_or_else(|| INF.to_owned(), u32::to_string);
+    let bucket = bucket(&Durations::OPERATIONS, elapsed);
     let kind = kind_label(&kind).await?;
     add(&[
         (OPERATIONS, kind, &node, &status, 1),
@@ -179,12 +181,24 @@ pub(super) async fn count_operation(op: &Operation) -> Result<()> {
     expect(&operation_cells(kind, &node)).await
 }
 
+/// The histogram row that counts an observation of `elapsed` milliseconds.
+fn bucket(bounds: &Bounds, elapsed: u64) -> String {
+    let own = bounds
+        .iter()
+        .find(|bound| elapsed <= u64::from(**bound) * 1000);
+    own.map_or_else(|| INF.to_owned(), u32::to_string)
+}
+
 fn deploy_cells(project: &str) -> [Cell<'_>; 2] {
     DEPLOYED.map(|succeeded| (DEPLOYS, project, deploy_result(succeeded), "", 0))
 }
 
 fn task_cells(project: &str) -> [Cell<'_>; 2] {
     TaskResult::ALL.map(|result| (TASKS, project, result.as_str(), "", 0))
+}
+
+const fn delivery_cell(project: &str) -> Cell<'_> {
+    (DELIVERY_MS, project, SUM, "", 0)
 }
 
 /// The highest ID of a Project that has series, 0 without any. They outlive the Project, so no other one may take its ID.
@@ -202,7 +216,9 @@ pub(super) async fn newest_project() -> Result<i64> {
 /// Records the series of a new Project.
 pub(super) async fn expect_project(project: i64) -> Result<()> {
     let project = project.to_string();
-    expect(&[task_cells(&project), deploy_cells(&project)].concat()).await
+    let mut cells = [task_cells(&project), deploy_cells(&project)].concat();
+    cells.push(delivery_cell(&project));
+    expect(&cells).await
 }
 
 /// Counts a deploy of a production Instance of `project`, which this transaction ended.
@@ -210,6 +226,18 @@ pub(super) async fn count_deploy(project: i64, succeeded: bool) -> Result<()> {
     let project = project.to_string();
     add(&[(DEPLOYS, &project, deploy_result(succeeded), "", 1)]).await?;
     expect(&deploy_cells(&project)).await
+}
+
+/// Counts a merge of `project` that went live after `delay`. It leaves the count of deploys alone.
+pub async fn count_delivery(project: i64, delay: std::time::Duration) -> Result<()> {
+    let project = project.to_string();
+    let elapsed = u64::try_from(delay.as_millis()).unwrap_or(MAX).min(MAX);
+    let bucket = bucket(&Durations::DELIVERIES, elapsed);
+    add(&[
+        (DELIVERY_MS, &project, &bucket, "", 1),
+        (DELIVERY_MS, &project, SUM, "", elapsed),
+    ])
+    .await
 }
 
 /// Records the token series of `models` at zero.
@@ -272,11 +300,13 @@ pub async fn read() -> Result<EventCounters> {
         operations: Vec::new(),
         durations: Vec::new(),
         deploys: Vec::new(),
+        deliveries: Vec::new(),
         tasks: Vec::new(),
         tokens: Vec::new(),
         unattributed: Vec::new(),
     };
     let mut durations: BTreeMap<String, Durations> = BTreeMap::new();
+    let mut deliveries: BTreeMap<String, Durations> = BTreeMap::new();
     for row in &rows {
         let Some(series) = row.try_get::<Option<String>>(2)? else {
             break;
@@ -316,10 +346,15 @@ pub async fn read() -> Result<EventCounters> {
                     baseline,
                 });
             }
-            OPERATION_MS => {
-                let [kind, part, _] = labels;
-                let histogram = durations.entry(kind.clone()).or_insert(Durations {
-                    kind,
+            OPERATION_MS | DELIVERY_MS => {
+                let [label, part, _] = labels;
+                let (all, bounds) = if series == OPERATION_MS {
+                    (&mut durations, Durations::OPERATIONS)
+                } else {
+                    (&mut deliveries, Durations::DELIVERIES)
+                };
+                let histogram = all.entry(label.clone()).or_insert(Durations {
+                    label,
                     cumulative: Default::default(),
                     sum_ms: 0,
                     baseline,
@@ -328,10 +363,10 @@ pub async fn read() -> Result<EventCounters> {
                     histogram.sum_ms = value;
                     histogram.baseline = baseline;
                 } else {
-                    let own = Durations::BOUNDS
+                    let own = bounds
                         .iter()
                         .position(|bound| bound.to_string() == part)
-                        .unwrap_or(Durations::BOUNDS.len());
+                        .unwrap_or(bounds.len());
                     for count in &mut histogram.cumulative[own..] {
                         *count += value;
                     }
@@ -341,6 +376,7 @@ pub async fn read() -> Result<EventCounters> {
         }
     }
     all.durations = durations.into_values().collect();
+    all.deliveries = deliveries.into_values().collect();
     Ok(all)
 }
 
