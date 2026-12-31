@@ -275,14 +275,29 @@ impl ConnMacApp {
             {
                 tabs.keep(&id);
             }
-        } else if self.thread_panels.owner() == Some(owner) {
-            self.close_right_panel_tab(&surface, cx);
-            return;
         } else {
-            self.thread_panels.close_parked_tab(owner, &surface);
-            self.right_panel
-                .update(cx, |panel, cx| panel.close_followed(owner, &surface, cx));
+            self.close_tab_of(owner, &surface, cx);
+            return;
         }
+        self.save_thread_panels(cx);
+        self.sync_preview_host(cx);
+        cx.notify();
+    }
+
+    /// Closes the tab of `surface` in thread `owner`, whether the thread shows or not.
+    pub(super) fn close_tab_of(
+        &mut self,
+        owner: &PanelOwner,
+        surface: &PanelSurface,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.thread_panels.owner() == Some(owner) {
+            self.close_right_panel_tab(surface, cx);
+            return;
+        }
+        self.thread_panels.close_parked_tab(owner, surface);
+        self.right_panel
+            .update(cx, |panel, cx| panel.close_followed(owner, surface, cx));
         self.save_thread_panels(cx);
         self.sync_preview_host(cx);
         cx.notify();

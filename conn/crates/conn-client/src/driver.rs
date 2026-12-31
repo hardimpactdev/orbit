@@ -8,7 +8,7 @@ use conn_contract::{
     AnnotationList, AnnotationProjectInput, OrchestrationV2ShellStreamItem,
     OrchestrationV2SubscribeShellInput, OrchestrationV2SubscribeThreadInput,
     OrchestrationV2ThreadStreamItem, ServerConfigStreamEvent, SubscribeServerConfigPayload,
-    source::DesktopPanelSubscription,
+    source::PanelSubscriptionFrame,
 };
 use conn_ws::{Exit, FromClient, FromServer, Request, RequestId, frame_parts};
 use futures::{SinkExt, StreamExt};
@@ -111,7 +111,7 @@ pub(crate) enum Command {
         after: i64,
     },
     UnsubscribeThread(String),
-    SubscribePanelRequests(DesktopPanelSubscription),
+    SubscribePanelRequests(PanelSubscriptionFrame),
     UnsubscribePanelRequests,
     SubscribeAnnotations(String),
     UnsubscribeAnnotations(String),
@@ -296,7 +296,7 @@ struct DriverState {
     /// Last observed stream sequence per thread, preserved across `UnsubscribeThread` ->
     /// `SubscribeThread` so switching back replays deltas instead of re-downloading a snapshot.
     thread_last_sequences: HashMap<String, i64>,
-    panel_subscription: Option<DesktopPanelSubscription>,
+    panel_subscription: Option<PanelSubscriptionFrame>,
     panel_request_id: Option<RequestId>,
     annotation_subs: HashMap<String, Option<RequestId>>,
     pending_calls: Vec<PendingCall>,
@@ -2951,8 +2951,7 @@ where
         }
         Some(ActiveStream::PanelRequests) => {
             for raw in values {
-                match serde_json::from_str::<conn_contract::source::DesktopPanelRequest>(raw.get())
-                {
+                match serde_json::from_str::<conn_contract::source::PanelRequestFrame>(raw.get()) {
                     Ok(request) => {
                         if events_tx
                             .send(ClientEvent::PanelRequest(request))

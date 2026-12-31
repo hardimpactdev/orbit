@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use conn_client::Connection;
+use conn_panel_browser::panel_session::PanelSessions;
 use conn_state::thread_tabs::{Destination, TabId};
 use conn_state::{
     PanelRefused, RightPanelTab, WindowGroup, WindowGroupId, WindowGroups, WindowPanel,
@@ -25,18 +26,19 @@ use gpui_kit::{
     AnyElement, App, Context, Corners, Entity, EventEmitter, FocusHandle, Pixels, Point,
     SharedString, Window, div, px,
 };
+use tokio::sync::oneshot;
 
 use super::addons::{self, PanelAddon};
 use super::browser::{BrowserPanel, BrowserTabEvent, Navigation};
 #[cfg(feature = "panel-database")]
-use super::database::DatabasePanel;
+use super::database::{DatabasePanel, DatabaseWork};
 use super::device::{self, DeviceFleet, DevicePanel, DeviceView};
 use super::header::{
     AddMenu, PanelMenuItem, StripLook, StripTab, TabBarScroll, TabStrip, TabStripCallbacks,
     panel_tab_icon_path, render_add_button, render_add_menu, render_tab_strip,
 };
 use super::pull_request_open::{
-    AskedPage, PullRequestCall, PullRequestError, PullRequestFailure, PullRequestOpens,
+    AskedPage, Opened, PullRequestCall, PullRequestError, PullRequestFailure, PullRequestOpens,
     PullRequestTarget,
 };
 use super::tab_menu::{MenuPlace, TabMenuItem, render_tab_menu};
@@ -203,6 +205,17 @@ impl Page {
         }
     }
 
+    /// What closing the page would lose or cut off.
+    fn work(&self, cx: &App) -> Option<&'static str> {
+        match self {
+            Self::Browser(page) => page.read(cx).has_unsaved_text().then_some(TYPED_TEXT),
+            Self::Web { host, .. } => web_work(host.read(cx)),
+            #[cfg(feature = "panel-database")]
+            Self::Database(page) => page.read(cx).work_in_general(cx).map(database_work),
+            Self::Device(_) => None,
+        }
+    }
+
     /// Where the page is, for its panel's saved place. `None` when it says nothing new: a page
     /// nobody used is still where the panel left it.
     fn place(&self, cx: &App) -> Option<Option<Destination>> {
@@ -222,12 +235,34 @@ impl Page {
     }
 }
 
+/// What a panel holds that closing it would lose or cut off, as an agent reads it.
+pub(crate) const TYPED_TEXT: &str = "it has text that was typed into its page";
+pub(crate) const RUNNING_CALL: &str = "a tool call is running in it";
+
+#[cfg(feature = "panel-database")]
+pub(crate) fn database_work(work: DatabaseWork) -> &'static str {
+    match work {
+        DatabaseWork::RunningQuery => "a query is running in it",
+        DatabaseWork::OpenForm => "its connection form is open",
+        DatabaseWork::UnsavedSql => "it has SQL that is not saved",
+    }
+}
+
 /// Nobody's Devices: no thread has the screen that is open in it.
 fn device_view(shown: bool) -> DeviceView {
     DeviceView {
         owner: None,
         shown,
         uncovered: shown,
+    }
+}
+
+/// What closing the web page of `host` would lose or cut off.
+pub(crate) fn web_work(host: &WebPanelHost) -> Option<&'static str> {
+    if host.busy() {
+        Some(RUNNING_CALL)
+    } else {
+        host.has_unsaved_work().then_some(TYPED_TEXT)
     }
 }
 
@@ -268,10 +303,12 @@ pub(crate) struct PanelWindow {
 impl EventEmitter<PanelWindowEvent> for PanelWindow {}
 
 impl PanelWindow {
+    /// The window of group `id`. `opened` is the address of a browser tab it was opened for.
     pub(crate) fn new(
         id: WindowGroupId,
         groups: Entity<PanelGroups>,
         links: WindowLinks,
+        opened: HashMap<WindowPanelId, String>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -312,7 +349,7 @@ impl PanelWindow {
             card_clip: CardClip::default(),
             pages: HashMap::new(),
             parked: HashMap::new(),
-            opened: HashMap::new(),
+            opened,
             on_screen: window.is_visible(),
             tab_bar: TabBarScroll::default(),
             add_menu_open: false,
@@ -407,6 +444,20 @@ impl PanelWindow {
         Ok(opened)
     }
 
+    /// As [`Self::open`], asked for from outside this window. The panel that hides gives the
+    /// keyboard back.
+    pub(crate) fn add(
+        &mut self,
+        kind: RightPanelTab,
+        address: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<WindowPanelId, PanelRefused> {
+        let opened = self.open(kind, address, false, cx)?;
+        window.focus(&self.focus, cx);
+        Ok(opened)
+    }
+
     /// Closes the open menu, as a press beside it does.
     fn dismiss_menus(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let open = self.tab_menu.take().is_some() | std::mem::take(&mut self.add_menu_open);
@@ -416,7 +467,12 @@ impl PanelWindow {
         open
     }
 
-    fn select(&mut self, id: &WindowPanelId, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(crate) fn select(
+        &mut self,
+        id: &WindowPanelId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.group(cx).is_none_or(|group| group.active().id() == id) {
             return;
         }
@@ -434,11 +490,90 @@ impl PanelWindow {
     ) {
         self.dismiss_menus(cx);
         window.focus(&self.focus, cx);
+        self.end(id, window, cx);
+    }
+
+    /// Ends panel `id`, and the window with its last one. Whether the window went.
+    fn end(&mut self, id: &WindowPanelId, window: &mut Window, cx: &mut Context<'_, Self>) -> bool {
         let closed = self.change(cx, |groups| groups.close(id));
         self.end_pages(id, cx);
-        if closed.is_some_and(|closed| closed.group_ended) {
+        let ended = closed.is_some_and(|closed| closed.group_ended);
+        if ended {
             window.remove_window();
         }
+        ended
+    }
+
+    /// Closes `panels` for an agent, all or none: none while any of them holds work, and then the
+    /// error names those. Whether the window went with them. The user's keyboard and menus stay,
+    /// except those of a panel that closes.
+    pub(crate) fn close_idle(
+        &mut self,
+        panels: &[WindowPanelId],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<bool, String> {
+        let mut held = Vec::new();
+        for id in panels {
+            let panel = self.panel(id, cx).cloned();
+            if let Some(panel) = panel
+                && let Some(work) = self.work(&panel, cx)
+            {
+                held.push(format!(
+                    "{} {}: {work}",
+                    id.as_str(),
+                    self.title(&panel, cx)
+                ));
+            }
+        }
+        if !held.is_empty() {
+            return Err(format!("Conn closed nothing. {}.", held.join("; ")));
+        }
+        if self
+            .tab_menu
+            .as_ref()
+            .is_some_and(|(id, _)| panels.contains(id))
+        {
+            self.tab_menu = None;
+        }
+        let shown = self.group(cx).map(|group| group.active().id().clone());
+        if shown.is_some_and(|shown| panels.contains(&shown)) {
+            window.focus(&self.focus, cx);
+        }
+        let mut ended = false;
+        for id in panels {
+            ended |= self.end(id, window, cx);
+        }
+        cx.notify();
+        Ok(ended)
+    }
+
+    /// What closing `panel` would lose or cut off, in any profile: its pages of all of them end.
+    fn work(&self, panel: &WindowPanel, cx: &mut App) -> Option<&'static str> {
+        let id = panel.id();
+        let parked = self.parked.values().map(|parked| &parked.pages);
+        let pages = std::iter::once(&self.pages).chain(parked);
+        let work = pages
+            .filter_map(|pages| pages.get(id))
+            .find_map(|page| page.work(cx));
+        // What it had before a restart, and did not show since.
+        work.or_else(|| {
+            let left = PanelSessions::any_holds_text(
+                |key| {
+                    let owner = key.split('\u{1f}').next();
+                    owner.is_some_and(|owner| is_page_key_of(owner, id.as_str()))
+                },
+                cx,
+            );
+            left.then_some(TYPED_TEXT)
+        })
+        .or_else(|| {
+            #[cfg(feature = "panel-database")]
+            if DatabasePanel::general_panels_hold_sql(|key| is_page_key_of(key, id.as_str()), cx) {
+                return Some(database_work(DatabaseWork::UnsavedSql));
+            }
+            None
+        })
     }
 
     /// `CloseWindow` (`⌘W`): closes the panel that shows.
@@ -658,6 +793,31 @@ impl PanelWindow {
         self.sync_visibility(cx);
     }
 
+    /// The page of web panel `id`, made hidden when it has none, with its registration. The error
+    /// says why there is none.
+    pub(crate) fn web_page(
+        &mut self,
+        id: &WindowPanelId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(Entity<WebPanelHost>, PanelAddon), String> {
+        let gone = || "This panel is closed.".to_owned();
+        let panel = self.panel(id, cx).cloned().ok_or_else(gone)?;
+        let Some(addon) = panel.kind().addon_id() else {
+            let name = pages::window_panel_name(panel.kind(), &self.links.addons);
+            return Err(format!("{name} has no tools that agents can call."));
+        };
+        self.ensure_page(&panel, window, cx);
+        let mut addons = self.links.addons.iter();
+        let registered = addons.find(|registered| registered.manifest.id == addon);
+        match (self.pages.get(id), registered) {
+            (Some(Page::Web { host, .. }), Some(addon)) => Ok((host.clone(), addon.clone())),
+            (_, registered) => Err(registered
+                .and_then(PanelAddon::unavailable_reason)
+                .unwrap_or_else(|| self.missing_message(addon))),
+        }
+    }
+
     fn make_browser(
         &mut self,
         panel: &WindowPanel,
@@ -816,7 +976,11 @@ impl PanelWindow {
         match event {
             WebPanelEvent::CallsFinished | WebPanelEvent::PageChanged => {}
             WebPanelEvent::AddressChanged => self.note_place(id, cx),
-            WebPanelEvent::FocusRequested => self.select(id, window, cx),
+            // A tool asks for the user: they see the page, and keep the keyboard.
+            WebPanelEvent::FocusRequested => {
+                self.select(id, window, cx);
+                crate::window_buttons::order_front(window);
+            }
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             WebPanelEvent::OpenQuery(sql) => self.open_query(sql.clone(), window, cx),
             // Files belong to a thread's folder.
@@ -962,7 +1126,18 @@ impl PanelWindow {
     ) {
         let id = self.mission_control(from, window, cx);
         match call {
-            Ok(call) => self.open_pull_request(&id, call, Some(answer.clone()), cx),
+            Ok(call) => {
+                let (opened, answer) = (self.open_pull_request(&id, call, cx), answer.clone());
+                cx.spawn(async move |_, _| {
+                    if let Ok(outcome) = opened.await {
+                        answer.send(outcome.map(drop).map_err(|failure| HostActionFailure {
+                            invalid: failure.error == PullRequestError::Invalid,
+                            message: failure.to_string(),
+                        }));
+                    }
+                })
+                .detach();
+            }
             Err(failure) => {
                 answer.send(Err(HostActionFailure {
                     invalid: failure.error == PullRequestError::Invalid,
@@ -977,24 +1152,18 @@ impl PanelWindow {
     }
 
     /// Opens a pull request in this window's Mission Control `id`, by the route every other one
-    /// takes ([`AskedPage`]).
-    fn open_pull_request(
+    /// takes ([`AskedPage`]). It selects nothing.
+    pub(crate) fn open_pull_request(
         &mut self,
         id: &WindowPanelId,
         call: PullRequestCall,
-        answer: Option<HostActionAnswer>,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> oneshot::Receiver<Opened> {
+        let (tx, rx) = oneshot::channel();
         let Some(Page::Web { host, pull_request }) = self.pages.get_mut(id) else {
-            if let Some(answer) = answer {
-                let why = pages::missing_addon(addons::MISSION_CONTROL_ADDON_ID);
-                let failure = call.failed(PullRequestError::Failed).because(why);
-                answer.send(Err(HostActionFailure {
-                    invalid: false,
-                    message: failure.to_string(),
-                }));
-            }
-            return;
+            let why = pages::missing_addon(addons::MISSION_CONTROL_ADDON_ID);
+            let _ = tx.send(Err(call.failed(PullRequestError::Failed).because(why)));
+            return rx;
         };
         let ticket = pull_request.begin((None, None), call.clone());
         let asked = AskedPage::new(host, cx);
@@ -1019,14 +1188,10 @@ impl PanelWindow {
                 this.note_place(&id, cx);
                 cx.notify();
             });
-            if let Some(answer) = answer {
-                answer.send(outcome.map(drop).map_err(|failure| HostActionFailure {
-                    invalid: failure.error == PullRequestError::Invalid,
-                    message: failure.to_string(),
-                }));
-            }
+            let _ = tx.send(outcome);
         })
         .detach();
+        rx
     }
 
     // What it draws.
@@ -1234,7 +1399,7 @@ impl PanelWindow {
             let (view, id) = (view.clone(), id.clone());
             move |_: &mut Window, cx: &mut App| {
                 view.update(cx, |this, cx| {
-                    this.open_pull_request(&id, call.clone(), None, cx);
+                    drop(this.open_pull_request(&id, call.clone(), cx));
                 });
             }
         });
@@ -1517,6 +1682,11 @@ impl PanelWindow {
             Page::Database(database) => Some(database.clone()),
             _ => None,
         }
+    }
+
+    /// The panel is as after a restart, before it shows.
+    pub(crate) fn forget_page_for_test(&mut self, id: &WindowPanelId) {
+        self.pages.remove(id);
     }
 
     pub(crate) fn has_page_for_test(&self, id: &WindowPanelId) -> bool {

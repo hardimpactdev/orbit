@@ -1,4 +1,5 @@
-//! The system's own close, minimise and zoom buttons of a window.
+//! What Conn asks of a window's own `NSWindow`: its close, minimise and zoom buttons, and its place
+//! in front of the others.
 
 use gpui_kit::Window;
 
@@ -18,6 +19,49 @@ pub(crate) fn ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2::ru
         let view: &AnyObject = handle.ns_view.cast::<AnyObject>().as_ref();
         objc2::msg_send![view, window]
     }
+}
+
+/// Brings `window` in front of every other one, also while another app is active, and out of the Dock
+/// when it is minimized. The keyboard stays where it is: `window` does not become the active one.
+#[cfg(target_os = "macos")]
+pub(crate) fn order_front(window: &Window) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    #[cfg(test)]
+    ORDERED_FRONT.with_borrow_mut(|windows| windows.push(window.window_handle()));
+    let (Some(ns_window), Some(ns_app)) = (ns_window(window), AnyClass::get(c"NSApplication"))
+    else {
+        return;
+    };
+    // SAFETY: `+sharedApplication` returns the app, `keyWindow` a window or nil, and
+    // `orderFrontRegardless` and `makeKeyWindow` take nothing, all on the main thread.
+    unsafe {
+        let app: Retained<AnyObject> = objc2::msg_send![ns_app, sharedApplication];
+        let had_keyboard: Option<Retained<AnyObject>> = objc2::msg_send![&*app, keyWindow];
+        let _: () = objc2::msg_send![&*ns_window, orderFrontRegardless];
+        // A window that leaves the Dock takes the keyboard. It goes back before a key can arrive.
+        if let Some(had_keyboard) = had_keyboard {
+            let has_keyboard: Option<Retained<AnyObject>> = objc2::msg_send![&*app, keyWindow];
+            if has_keyboard.is_none_or(|window| !std::ptr::eq(&*window, &*had_keyboard)) {
+                let _: () = objc2::msg_send![&*had_keyboard, makeKeyWindow];
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn order_front(window: &Window) {
+    #[cfg(test)]
+    ORDERED_FRONT.with_borrow_mut(|windows| windows.push(window.window_handle()));
+    let _ = window;
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The windows [`order_front`] brought to the front: a test window has no place among others.
+    pub(crate) static ORDERED_FRONT: std::cell::RefCell<Vec<gpui_kit::AnyWindowHandle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Shows or hides the three buttons.

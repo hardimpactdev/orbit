@@ -221,6 +221,50 @@ fn a_normal_launch_serves_agent_panels_on_connect(cx: &mut TestAppContext) {
     assert_eq!(handover::panel_subscriptions(), 2);
 }
 
+/// What the primary and the linked server were told about the windows of this Mac, if anything.
+fn hosts_groups(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Vec<Option<bool>> {
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let linked = app.linked_connections();
+        let connections = app.connection.iter().chain(&linked);
+        connections
+            .map(|connection| {
+                let subscription = connection.panel_subscription();
+                subscription.map(|frame| frame.hosts_panel_groups)
+            })
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn the_mac_announces_group_windows_only_once_it_owns_the_app(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let connect = |cx: &mut TestAppContext, app: &Entity<ConnMacApp>| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.connect_primary_for_test(silent_config().http_base_url, "primary", cx);
+                app.connect_linked_for_test("env-x", silent_config(), cx);
+            });
+        });
+    };
+    // A pre-warmed copy connects, and says nothing to any server while the old one runs.
+    let state = TestHandover::prewarmed();
+    let (window, app) = mount(cx, None);
+    connect(cx, &app);
+    cx.update(|cx| app.update(cx, |app, _| app.sync_files_subscription()));
+    assert_eq!(hosts_groups(cx, &app), [None, None]);
+    take_over(cx, window, &app, Some(Go::default()));
+    assert_eq!(hosts_groups(cx, &app), [None, None], "the old app serves");
+    outgoing_gone(cx, &app);
+    assert_eq!(hosts_groups(cx, &app), [Some(true), Some(true)]);
+    drop(state);
+
+    let _state = TestHandover::outgoing();
+    let (_window, app) = mount(cx, None);
+    connect(cx, &app);
+    assert_eq!(hosts_groups(cx, &app), [Some(true), Some(true)]);
+}
+
 fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| app.click_update(window, cx));

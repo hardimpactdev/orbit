@@ -874,14 +874,22 @@ impl ConnMacApp {
     /// The shown thread's browser tab titles: whichever changed last, the title of the page here or
     /// the one another Mac gave the tab. A tab without a page here has the title it was left with.
     pub(super) fn browser_tab_titles(&self, cx: &App) -> Vec<(conn_state::BrowserTabId, String)> {
+        self.browser_tab_titles_of(self.thread_panels.owner(), &self.right_panel_tabs, cx)
+    }
+
+    /// As [`Self::browser_tab_titles`], for `tabs` of thread `owner`, shown or not.
+    pub(super) fn browser_tab_titles_of(
+        &self,
+        owner: Option<&PanelOwner>,
+        tabs: &conn_state::RightPanelTabs,
+        cx: &App,
+    ) -> Vec<(conn_state::BrowserTabId, String)> {
         let panel = self.right_panel.read(cx);
-        let tabs = &self.right_panel_tabs;
         let mut titles = panel.browser_titles(tabs.browser_ids(), cx);
         for (id, title) in &mut titles {
             let Some(tab) = tabs.id_of(&PanelSurface::Browser(*id)) else {
                 continue;
             };
-            let owner = self.thread_panels.owner();
             let elsewhere = owner.is_some_and(|owner| self.retitled(owner, tab));
             if (elsewhere || !panel.browser_is_live(*id, cx))
                 && let Some(shared) = tabs.title(tab)
@@ -967,7 +975,7 @@ impl ConnMacApp {
             .is_some_and(|id| self.addon_needs_project(id))
     }
 
-    fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
+    pub(super) fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
         match surface {
             PanelSurface::Kind(tab) => self.tab_needs_project(tab),
             PanelSurface::File(_) | PanelSurface::Browser(_) | PanelSurface::OrbitDocument(_) => {

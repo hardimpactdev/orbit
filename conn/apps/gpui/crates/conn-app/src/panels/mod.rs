@@ -1254,6 +1254,25 @@ impl RightPanel {
         pages.get(&RightPanelTab::Addon(id.to_owned()))
     }
 
+    /// The page of web panel `id` in thread `owner`, once it was made.
+    pub(crate) fn web_page_of(
+        &self,
+        owner: &conn_state::PanelOwner,
+        id: &str,
+    ) -> Option<&Entity<web_panel::WebPanelHost>> {
+        self.addon_host_of(owner, id)
+    }
+
+    /// What thread `owner` has open in Database that closing its tab could lose.
+    #[cfg(feature = "panel-database")]
+    pub(crate) fn database_work_of(
+        &self,
+        owner: &conn_state::PanelOwner,
+        cx: &App,
+    ) -> Option<database::DatabaseWork> {
+        self.database.as_ref()?.read(cx).work_of_thread(owner)
+    }
+
     /// Whether closing `surface` of thread `owner` could lose typed text or stop a running call.
     pub(crate) fn has_unsaved_work(
         &self,

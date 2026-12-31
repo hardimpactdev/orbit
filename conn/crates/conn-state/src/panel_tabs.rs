@@ -724,6 +724,17 @@ impl ThreadPanels {
         self.mark_open(owner);
     }
 
+    /// Selects tab `id` of a thread that is not shown, and opens its panel, for when that thread
+    /// shows. `false` when it has no such tab.
+    pub fn select_parked(&mut self, owner: &PanelOwner, id: &TabId) -> bool {
+        let Some(panel) = self.parked.get_mut(owner) else {
+            return false;
+        };
+        let selected = panel.tabs.select(id);
+        panel.open |= selected;
+        selected
+    }
+
     /// Close a tab on a parked thread without selecting it.
     pub fn close_parked_tab(&mut self, owner: &PanelOwner, surface: &PanelSurface) {
         if let Some(panel) = self.parked.get_mut(owner)

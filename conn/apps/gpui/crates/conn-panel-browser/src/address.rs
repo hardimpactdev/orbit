@@ -32,6 +32,15 @@ pub(crate) fn resolve_address(raw: &str) -> String {
     format!("{SEARCH_URL}{}", encode_uri_component(typed))
 }
 
+/// The `http` or `https` URL that an agent's `raw` names, as the address bar reads it. `None` for
+/// any other scheme, and for text the address bar would search for.
+#[must_use]
+pub fn web_address(raw: &str) -> Option<String> {
+    let url = resolve_address(raw);
+    let is_web = url::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    (is_web && !url.starts_with(SEARCH_URL)).then_some(url)
+}
+
 /// `scheme://`, as `http://` or `file://`.
 fn has_scheme_with_authority(text: &str) -> bool {
     let Some((scheme, _)) = text.split_once("://") else {
@@ -184,5 +193,22 @@ mod tests {
             resolve_address("what is 2+2?"),
             "https://duckduckgo.com/?q=what%20is%202%2B2%3F"
         );
+    }
+
+    #[test]
+    fn an_agents_address_is_a_web_address() {
+        for (raw, url) in [
+            ("https://example.test/a", Some("https://example.test/a")),
+            (" localhost:5173 ", Some("http://localhost:5173")),
+            ("example.com", Some("https://example.com")),
+            ("file:///etc/hosts", None),
+            ("data:text/html,x", None),
+            ("about:blank", None),
+            ("javascript:alert(1)", None),
+            ("rust lifetimes", None),
+            ("", None),
+        ] {
+            assert_eq!(web_address(raw).as_deref(), url, "{raw}");
+        }
     }
 }

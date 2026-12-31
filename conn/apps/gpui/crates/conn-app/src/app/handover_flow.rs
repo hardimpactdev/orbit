@@ -2120,6 +2120,8 @@ impl ConnMacApp {
         for connection in self.connection.iter().chain(&self.linked_connections()) {
             #[cfg(test)]
             handover::note_panel_subscription();
+            // From here this copy answers for the windows too.
+            connection.set_hosts_panel_groups(true);
             match &files {
                 Some((files_connection, thread))
                     if files_connection.same_connection(connection) =>
@@ -2461,6 +2463,7 @@ pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: S
     }
     #[cfg(test)]
     handover::note_panel_subscription();
+    connection.set_hosts_panel_groups(true);
     connection.subscribe_panel_requests(Some(device));
 }
 

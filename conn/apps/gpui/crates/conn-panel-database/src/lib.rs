@@ -111,11 +111,21 @@ struct QueryState {
     error: Option<String>,
 }
 
+/// What a Database panel holds that closing it would lose or cut off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatabaseWork {
+    RunningQuery,
+    OpenForm,
+    UnsavedSql,
+}
+
 /// A query the runner has not answered yet, and where its answer belongs. It outlives what the
 /// panel shows: a visit to another project neither ends it nor lets it start twice.
 #[derive(Debug)]
 struct QueryRun {
     id: u64,
+    /// The thread that showed when it started; `None` in General.
+    owner: Option<conn_state::PanelOwner>,
     place: Option<PanelPlace>,
     key: String,
     statement: String,
@@ -492,6 +502,61 @@ impl DatabasePanel {
             || !self.pending.is_empty()
     }
 
+    /// What closing this panel of General would lose or cut off, if anything. Its SQL is
+    /// [`Self::general_panels_hold_sql`]'s to tell.
+    #[must_use]
+    pub fn work_in_general(&self, cx: &App) -> Option<DatabaseWork> {
+        self.work(
+            !self.runs.is_empty(),
+            self.sql_dirty || self.shared.read(cx).unsaved(),
+            true,
+        )
+    }
+
+    /// What thread `owner` has open in this panel, which every thread shares.
+    #[must_use]
+    pub fn work_of_thread(&self, owner: &conn_state::PanelOwner) -> Option<DatabaseWork> {
+        let shown = self.owner.as_ref() == Some(owner);
+        self.work(
+            self.runs
+                .iter()
+                .any(|run| run.owner.as_ref() == Some(owner)),
+            self.pending.waiting(owner).is_some() || (shown && self.sql_dirty),
+            shown,
+        )
+    }
+
+    fn work(&self, running: bool, unsaved: bool, shown: bool) -> Option<DatabaseWork> {
+        if running {
+            Some(DatabaseWork::RunningQuery)
+        } else if shown && self.editing.is_some() {
+            Some(DatabaseWork::OpenForm)
+        } else {
+            unsaved.then_some(DatabaseWork::UnsavedSql)
+        }
+    }
+
+    /// Whether a General panel that `is_panel` names by its id has SQL, which goes when that panel
+    /// closes ([`Self::forget_general_panels`]). It need not have been shown since Conn started.
+    pub fn general_panels_hold_sql(is_panel: impl Fn(&str) -> bool, cx: &mut App) -> bool {
+        let shared = SharedStore::of_app(cx);
+        let mut panels = shared.read(cx).store().general.panels.iter();
+        panels.any(|(id, panel)| {
+            is_panel(id)
+                && panel
+                    .sql_by_connection
+                    .values()
+                    .any(|sql| !sql.trim().is_empty())
+        })
+    }
+
+    /// Test helper: the connection form is open.
+    #[doc(hidden)]
+    pub fn open_form_for_test(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let draft = new_connection(None);
+        self.editing = Some(ConnectionFormState::new(draft, None, window, cx));
+    }
+
     /// Test helper: the last write of the store failed (`false`) or succeeded.
     #[doc(hidden)]
     pub fn note_persisted_for_test(&self, saved: bool, cx: &mut Context<'_, Self>) {
@@ -550,11 +615,25 @@ impl DatabasePanel {
         self.run_id = self.run_id.wrapping_add(1);
         self.runs.push(QueryRun {
             id: self.run_id,
+            owner: self.owner.clone(),
             place: self.place.clone(),
             key: "synthetic".to_owned(),
             statement: "select 1".to_owned(),
             superseded: false,
         });
+    }
+
+    /// Test helper: the connection form closes.
+    #[doc(hidden)]
+    pub fn close_form_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.editing = None;
+        cx.notify();
+    }
+
+    /// Test helper: every query that [`Self::hold_query_for_test`] started has its answer.
+    #[doc(hidden)]
+    pub fn end_queries_for_test(&mut self) {
+        self.runs.clear();
     }
 
     /// The editor's SQL for the chosen connection, if one is chosen.
@@ -1059,6 +1138,7 @@ impl DatabasePanel {
         self.run_id = self.run_id.wrapping_add(1);
         self.runs.push(QueryRun {
             id: self.run_id,
+            owner: self.owner.clone(),
             place: self.place.clone(),
             key: key.clone(),
             statement,
