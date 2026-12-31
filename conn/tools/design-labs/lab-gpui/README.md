@@ -770,7 +770,7 @@ An instance [in production](http://127.0.0.1:5800/?panel=mission-control&view=in
 
 ## Mission Control pages
 
-The navigation is approved. The rest of this section is about Tasks and Pull requests, which are still being designed: do not build from it yet. Every other page is a folder in
+The navigation is approved. The rest of this section is about Tasks, Pull requests and [Runners](#runners), which are still being designed: do not build from it yet. Every other page is a folder in
 [`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab; of these the [approved ones](#the-approved-pages-of-mission-control) have their own section.
 
 ### Navigation
@@ -923,6 +923,57 @@ It follows its own page width.
 - **Row from 600px:** `16px | 1fr | auto`, gaps 12px and 2px, padding 10px 8px. The project's letter with its state badge; title (14/20) and age; then `owner/repo · #number · author · checks · Conflicts · review` (12/20) and the line diff. When that line does not fit, the owner shortens first, then the author, which then goes.
 - **Row below 600px:** a title of up to two lines beside the age; repository, number and author with the diff; checks, Conflicts and review on a line of their own when there are any. Column gap 10px.
 - **Values:** checks read `4/12`, muted, or `Failures` with its icon in red once one fails. A queued pull request reads `In merge queue · 2nd`, muted, in place of the review. Words have the colours of [their state](#states). A missing value leaves no gap.
+
+### Runners
+
+Still being designed. [The page](http://127.0.0.1:5800/?panel=mission-control&view=runners) is a timetable: every runner is a line, every job a bar, and the right edge is now. It says whether CI can be trusted, what runs and waits this minute and why, and who carried the load. Its order: the sentence, the timetable, then a list of workflows or of runs.
+
+- **The sentence,** 18/24 medium under the bar, at least 82px with its second line: at most two problems, each a link that shows its jobs in the timetable while it is pointed at. First what waits in vain (no runner that is online has its label, and which one would), then a workflow whose last three runs or more failed, then a wait over 15 minutes. Without one: a runner that is offline, else "Nothing waits, and nothing keeps failing." Under it (13/20, muted) how long a job that comes now would wait for a Mac, on Linux and at GitHub, and a job that takes much longer than usual.
+- **The timetable,** 28px a line, in three columns: 200px what it is, with the share of these hours in which it worked; its time; 300px (360px from 1200px of page width) what it does now.
+
+| Line | Time | Now |
+| --- | --- | --- |
+| **A system,** `macOS` or `Linux`: how many are online, and how long all of them were busy at once | who waited for one of its runners, a line each over each other, so as high as the queue was long | who waits, with how long; amber and "needs mac-3" where nothing online can take it |
+| **A runner,** with its node | its jobs. The thin line through them is there as long as it is online | its job with its change, and how far it is against what is usual; Idle or Offline, and since when |
+| **GitHub's machines** | their jobs over each other, as high as there were at once | the runs it works on, with how many jobs |
+
+- **Colours:** muted is over, blue runs, red failed, light waits for its turn, amber waits in vain or is what a job takes longer than usual (from 30% and 2 minutes on). A runner that went offline during a job has a red bar at its end.
+- **Now and then:** pointing at the time draws one line through all, and the last column becomes that moment's, under the heading "Then". Pointing at a job also lights up all that the same push started, on every machine, and its workflow or run in the list; the rest stands back at 28%. A job leads to the checks of its pull request, else to its workflow. A finger shows with the first touch and opens with the second.
+- **What stands still:** a system has room for as many as waited at once in these hours, three lines at most, so no moment moves the lines under it. More than six runners of a system: those that did nothing share a line. Those that nobody saw for a week have one too, "4 others", and count nowhere.
+- **Hours:** the last 6 or 24, a choice of its own, because single jobs are drawn. Only the timetable and its shares follow it; the list counts runs, not hours.
+- **Workflows:** the last 30 runs of each as columns, as high as they took long, so that one sees since when it fails or is slow; what it usually takes, how many failed ("Last 5 failed" in red from three in a row), when it ran last. What keeps failing comes first. **[Runs](http://127.0.0.1:5800/?panel=mission-control&view=runners&section=runs):** all that one push started is one line, with its pull request's title, how many of its jobs are over, and how long one of them waited at most.
+- **[A runner](http://127.0.0.1:5800/?panel=mission-control&view=runners&item=mac-1):** the same timetable with a line for each of its last 7 days. Then what it runs, with its speed against what the same jobs take on all runners; its node, labels and that node's load; its latest jobs. [One that a job waits for](http://127.0.0.1:5800/?panel=mission-control&view=runners&item=mac-3) says so in a notice, [one that is left over](http://127.0.0.1:5800/?panel=mission-control&view=runners&item=builder-1) has only its properties.
+- **[A workflow](http://127.0.0.1:5800/?panel=mission-control&view=runners&item=relay-tests):** its last 30 runs large, against what is usual; since when it fails and what went well last; [where its jobs ran](http://127.0.0.1:5800/?panel=mission-control&view=runners&item=orbit-checks), with how each runner did; its runs.
+- **Narrow,** below 640px of page width: what it is and what it does side by side, their time under both; the shares go.
+- **Keyboard:** the axis is one stop. Left and Right go through time, Page Up and Page Down by a sixth, Home and End; Up and Down choose a line, and from then on Left and Right go from job to job; Enter opens the job, Escape is now. A screen reader hears the moment, or the job with how long it waited and took, and of each line a sentence.
+
+| State | |
+| --- | --- |
+| Good news | [all well](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=all%20well), [all idle](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=all%20idle) |
+| Little known | [GitHub refuses](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=GitHub%20refused): the time after it is hatched, and the last column says "At 14:12"; [200 jobs](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=200%20jobs), what the Hub answers today; [offline](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.connection=offline) |
+| Much and little | [many runners](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=many%20runners), [no runner](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=no%20runners), [nothing has run yet](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=nothing%20yet) |
+| Not there | [loading](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=loading), with the lines it had last; [no access](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=no%20access); [failed](http://127.0.0.1:5800/?panel=mission-control&view=runners&state.mission-control.runnersState=error) |
+
+**What Orbit has of it.** Checked on 31 December 2026 against `docs/openapi.json`, `ci_inventory.rs` and `db/actions.rs`. "Has" is in `GET /ci/inventory` today, "cheap" needs no new measuring.
+
+| Shown | |
+| --- | --- |
+| Runners, their system, labels, online or busy now | has. A system GitHub calls `unknown` follows from the labels |
+| Jobs with workflow, change, runner, result, wait and run time | has, of the repositories the Hub observes. Skipped jobs are not drawn |
+| 6 and 24 hours of them | cheap. The answer ends at 200 jobs of 24 hours, on a busy day one or two hours. The Hub keeps every job for 30 days: the page needs an answer for a time, in a short form (runner, workflow, change, start, end, result), read once and then followed |
+| Who waits, why, and how long a new job would | cheap: from the labels of the waiting jobs and of the runners, and what is usual. GitHub's runner groups can still refuse a runner, which nothing here knows |
+| What is usual for a job | cheap, with the job's name. GitHub sends it and the Hub reads it, but does not keep it, and without it a workflow's 20 seconds and its 10 minutes are one kind. Then a median of each job, renewed when one ends |
+| A workflow's last 30 runs; a runner's 7 days and speed | cheap from the same records, but not by reading them all with each view: a few numbers for each run when it ends, and for each runner and day |
+| Busy share, all busy at once | busy follows from the jobs. For how long a runner was online see the next line |
+| Since when a runner is offline, and when it was before | lacks it. GitHub only says how it is now. The Hub would note each change it sees when it reads the list |
+| The node of a runner | lacks it. The contract has no link. For runners that Orbit sets up it knows the node; for others a name or label can only be a guess, so leave it out |
+| The pull request of a run in the merge queue | lacks it: `pull_request` is empty there. The branch name that GitHub sends has the number |
+| Title of a change | has, from its pull request's own record. A push has only its commit |
+| When GitHub may be asked again | cheap: the Hub keeps `retry_after`, and the answer leaves it out |
+| Jobs that went to GitHub because no runner of one's own was free | not shown, though it is how too few runners show themselves on Linux: such a job never waits. The Hub decides it (`POST /ci/runner-lease`) and could count it |
+| Steps and progress inside a job, costs | not shown. How far a job is, is its time against the usual |
+
+A job that GitHub never ended stays `in_progress` in the answer for weeks. Leave it out of what runs: on GitHub's machines from 6 hours on, where every job is stopped, and on a runner of one's own once that runner is offline, idle or has a newer job.
 
 ### The check
 

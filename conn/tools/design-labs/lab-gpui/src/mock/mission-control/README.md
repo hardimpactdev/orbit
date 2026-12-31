@@ -253,6 +253,22 @@ them. A page for which nothing is measured has none. How they look and work is
   (`nodesIn`, `recordsIn`, `operationsIn`). `useRowState` gives a row that did not load its words while the list
   stays; a list that did not load leaves its rows. `state.mission-control.eachInstance` is `measured` or `not measured`.
 
+## Runners
+
+It has no rows of the recording but a timetable of single jobs, [specified](../../../README.md#runners) beside Tasks. In
+the lab:
+
+- **Data:** `fixture.ts` has the runners, the workflows and what started them over a week, the last hour and a half told
+  one by one. `schedule.ts` gives each job to the first runner that has its labels, is online and is free, so who waited,
+  who was busy and what is usual is never written down but follows. It goes on for five hours after the page has loaded:
+  jobs end and new ones begin while one looks.
+- **Reading:** `reading.ts` answers for any moment, now is one of them. `Known` has until when GitHub was read and from
+  when on jobs are known.
+- **Picture:** `Timetable.tsx` draws lines of bars and knows nothing of runners: the page gives it a line for each
+  runner, a runner's page one for each day.
+- **States:** `state.mission-control.runnersState` and `runnersPeriod`. "all well" and "all idle" are other moments of the
+  same week.
+
 ## State colours
 
 One rule for all of Mission Control. A page knows what a thing's state is; `shared/health.ts` says how
