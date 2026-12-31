@@ -41,14 +41,18 @@ interface Counted {
   /** What the others are, together. */
   readonly many: string;
   readonly summary: string;
+  /** A moment that was chosen: those with most then come first. */
+  readonly chosen?: number | undefined;
 }
 
 /** Those with most that went wrong first, then those with most. */
-const inOrder = (sources: readonly Source[]) =>
-  sources.filter(({ all }) => all.total).sort((a, b) => (b.bad?.total ?? 0) - (a.bad?.total ?? 0) || (b.all.total ?? 0) - (a.all.total ?? 0));
+const inOrder = (sources: readonly Source[], chosen?: number) =>
+  sources
+    .filter(({ all }) => all.total)
+    .sort((a, b) => (chosen === undefined ? 0 : (of(b.all, chosen) ?? 0) - (of(a.all, chosen) ?? 0)) || (b.bad?.total ?? 0) - (a.bad?.total ?? 0) || (b.all.total ?? 0) - (a.all.total ?? 0));
 
-export function countedRow({ id, label, page, to, all, bad, second, change, say = count, words, sources, wrong, notes = ({ note }) => note, firm, each, many, summary }: Counted): Track {
-  const sorted = inOrder(sources).map((source) => ({ ...source, id: source.key, values: source.all.values, total: source.all.total, before: undefined }));
+export function countedRow({ id, label, page, to, all, bad, second, change, say = count, words, sources, wrong, notes = ({ note }) => note, firm, each, many, summary, chosen }: Counted): Track {
+  const sorted = inOrder(sources, chosen).map((source) => ({ ...source, id: source.key, values: source.all.values, total: source.all.total, before: undefined }));
   const sum = (measures: readonly (Measure | undefined)[], at?: number) => measures.reduce((total, measure) => total + (of(measure, at) ?? 0), 0);
   /** One list has one measure: how many went wrong where something did, for every line, else how many there were. */
   const said = (some: readonly Source[], at?: number): Pick<Entry, "value" | "standing"> => {

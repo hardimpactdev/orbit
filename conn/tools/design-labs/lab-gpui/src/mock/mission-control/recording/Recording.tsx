@@ -136,7 +136,7 @@ export function Names({
                 {words}
               </a>
             ) : entry.run ? (
-              <button type="button" {...shared} onClick={entry.run}>
+              <button type="button" aria-pressed={entry.pressed} {...shared} onClick={entry.run}>
                 {words}
               </button>
             ) : (
@@ -160,6 +160,8 @@ export function Recording({
   lineTo,
   things = "the machines",
   long,
+  chosen,
+  onChoose,
 }: {
   history: History;
   tracks: readonly Track[];
@@ -177,6 +179,10 @@ export function Recording({
   things?: string;
   /** Its names have what they belong to beside them, so they get more room in a wide page. */
   long?: boolean;
+  /** The moment that is chosen: it stays when nothing else is pointed at. */
+  chosen?: number | undefined;
+  /** Makes a press on a moment choose it, and a second one let it go. */
+  onChoose?: (at: number | undefined) => void;
 }) {
   const [axis, { width }] = useSize<HTMLDivElement>();
   const [moment, setAt] = useState<number>();
@@ -188,7 +194,9 @@ export function Recording({
   // Tells the page what is pointed at. A name and a line are left and entered in one move, so neither can tell alone
   useEffect(() => onPoint?.(here), [named, line]);
   const buckets = history.starts.length;
-  const at = moment === undefined || waiting ? undefined : Math.min(moment, buckets - 1);
+  const seen = moment ?? chosen;
+  const at = seen === undefined || waiting ? undefined : Math.min(seen, buckets - 1);
+  const choose = (next: number) => onChoose?.(next === chosen ? undefined : next);
   const measured = buckets - history.from;
   /** The machines that lead a row have a colour, the same one in all rows. There are two, and a third is the text's. */
   const lines = tracks.filter(({ form }) => form === "lines");
@@ -223,7 +231,14 @@ export function Recording({
       setAt(now);
     }
     const next = { ArrowLeft: now - 1, ArrowRight: now + 1, Home: history.from, End: buckets - 1, PageUp: now - Math.round(buckets / 7), PageDown: now + Math.round(buckets / 7) }[event.key];
-    if (event.key === "Escape") leave();
+    if (event.key === "Escape") {
+      leave();
+      onChoose?.(undefined);
+    }
+    if (onChoose && !waiting && ["Enter", " "].includes(event.key)) {
+      event.preventDefault();
+      choose(now);
+    }
     if (next === undefined) return;
     event.preventDefault();
     setAt(Math.max(history.from, Math.min(buckets - 1, next)));
@@ -253,6 +268,14 @@ export function Recording({
       className="mcx-recording"
       data-bare={!names || undefined}
       data-long={long}
+      data-chooses={(onChoose && !waiting) || undefined}
+      {...(onChoose &&
+        !waiting && {
+          onClick: (event: { target: EventTarget; clientX: number }) => {
+            if ((event.target as Element).closest("[data-time]") && !(event.target as Element).closest("button, a"))
+              choose(Math.max(history.from, bucketAt(event.clientX - axis.current!.getBoundingClientRect().left, buckets, width)));
+          },
+        })}
       onPointerMove={follow}
       onPointerDown={follow}
       // A finger that is lifted leaves its moment to be read, until it touches something else
@@ -273,14 +296,14 @@ export function Recording({
           role="slider"
           tabIndex={waiting ? undefined : 0}
           aria-label="Moment"
-          aria-description={`Left and right go through time${machines.length ? `, up and down through ${inside ? "what runs on it" : things}` : ""}`}
+          aria-description={`Left and right go through time${machines.length ? `, up and down through ${inside ? "what runs on it" : things}` : ""}${onChoose ? ", Enter shows a moment in the list" : ""}`}
           aria-orientation="horizontal"
           aria-valuemin={0}
           aria-valuemax={Math.max(0, measured - 1)}
           aria-valuenow={(at ?? buckets - 1) - history.from}
           aria-valuetext={at === undefined ? "The whole period" : spoken(at)}
           onKeyDown={step}
-          onFocus={(event: FocusEvent<HTMLDivElement>) => event.currentTarget.matches(":focus-visible") && setAt(buckets - 1)}
+          onFocus={(event: FocusEvent<HTMLDivElement>) => event.currentTarget.matches(":focus-visible") && setAt(chosen ?? buckets - 1)}
           onBlur={leave}
         >
           {ticks.map(({ at: index, words, left }) => (
@@ -289,7 +312,7 @@ export function Recording({
             </span>
           ))}
           {at !== undefined && (
-            <output style={{ left: middle, ["--share" as string]: `${(-100 * middle) / width}%` }}>{momentOf(history, at)}</output>
+            <output data-chosen={at === chosen || undefined} style={{ left: middle, ["--share" as string]: `${(-100 * middle) / width}%` }}>{momentOf(history, at)}</output>
           )}
         </div>
       </div>
@@ -316,6 +339,11 @@ export function Recording({
                 {what}
                 <span className="mcx-sr">Opens {track.page}</span>
               </a>
+            ) : track.press && !quiet ? (
+              <button type="button" className="statistic-cell mcx-recording-what" aria-pressed={track.press.pressed} data-tip={track.press.label} onClick={track.press.run}>
+                {what}
+                <span className="mcx-sr">{track.press.label}</span>
+              </button>
             ) : (
               <div className="mcx-recording-what">{what}</div>
             )}

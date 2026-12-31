@@ -193,9 +193,7 @@ safe, never what there is: do not add a list or a bare count to it. In the lab:
 ## Rows on a resource's page
 
 A page of a resource opens with those of the Dashboard's rows that are about it, one to three, and its list stands under
-them. A page for which nothing is measured has none, and
-neither has Activity: what ran and failed is Operations' row already, a request that was refused is nothing to put right,
-and one opens the page to look something up. How they look and work is
+them. A page for which nothing is measured has none. How they look and work is
 [specified](../../../README.md#what-they-share); this is how to make them.
 
 | | the list opens with | a thing's own page opens with |
@@ -204,6 +202,7 @@ and one opens the page to look something up. How they look and work is
 | Projects | production deployments, project vulnerabilities | the same, then tasks finished or visitors: three at most |
 | Instances | visitors, production deployments | the same in production, in development CPU and memory |
 | Operations | operations, with the failed ones | – |
+| Activity | what stands out, in a sentence; failed commands, commands, how long they took; by command or by caller | – |
 | AI router | tokens, the week ahead; a limit says how much is used, never what is left | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
 | Schedules | runs, with the failed ones; longest run | – |
@@ -214,6 +213,13 @@ and one opens the page to look something up. How they look and work is
 - **Rows of one page:** what only one page tells is in a file of its own beside the Dashboard's rows, `recording/routes.ts`.
   `countedRow` makes one that counts: what went wrong is named first, in red. Its line in the README's table says where
   the number would come from.
+- **Rows that narrow the list** (Activity): `choose` and `is` in `recording/activity.ts` are one choice and whether it is
+  made. A name has it as its `run` and `pressed`, a row's number as its `press`, and a moment as the recording's `chosen`
+  and `onChoose`; it then stays, and its names are what was behind it. The list has to hold as many as the number says, so
+  both are counted from the same records and the list ends with the period. Its bar says to what it is narrowed, and
+  below 900px a line under it.
+- **A range** (`form: "range"`) is for how long something takes: a column from what is usual to the slowest 5%, on a scale
+  on which every step is ten times the last. An average would say nothing: most take milliseconds, a few seconds.
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period
   (`PeriodFilter`) is one choice for all pages. Projects count only what is vulnerable in projects, so the last line

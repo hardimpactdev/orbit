@@ -29,7 +29,7 @@ const PAGES = [
   ["schedules", "schedulesState", ["item=node-1-dump-databases", "item=node-1-dump-databases&section=log"]],
   ["databases", "databasesState", ["item=ledger", "item=kite", "item=postgres-main&section=server", "item=postgres-dev&section=server"], [...LIST_STATES, "no servers"]],
   ["operations", "operationsState", ["item=8838", "item=8838&section=log"]],
-  ["activity", "activityState", ["item=48231"]],
+  ["activity", "activityState", ["item=48231", "item=48222"], [...LIST_STATES, "many errors", "older failed"]],
   ["ai-router", "aiRouterState", ["item=claude", "item=kimi"]],
 ];
 
@@ -276,6 +276,7 @@ const OPENS = {
   processes: { own: ["restarts", "cpu", "memory"], search: "horizon", state: "ready" },
   schedules: { own: ["runs", "longest"], search: "backup", state: "ready" },
   databases: { own: ["connections", "slow"], search: "ledger", state: "ready" },
+  activity: { own: ["failed", "commands", "duration"], search: "instance:wake", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -568,6 +569,130 @@ const limits = async () => {
   return problems;
 };
 
+/**
+ * Runs in the page. On Activity a name, a number, a moment and what stands out narrow the list: to as many records as the
+ * number says, of exactly that, and the list says so. A second press shows all again.
+ */
+const presses = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 40)), 40));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const one = (selector) => all(selector)[0];
+  const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
+  const number = (words) => Number(words.replaceAll(",", ""));
+  const show = async (state = "") => {
+    await go(`panel=mission-control&view=activity${state}`);
+    for (let i = 0; i < 100 && !all(".mcx-table tbody tr").length; i++) await settle();
+    await settle();
+  };
+  /** How many the list says it shows, of how many, and where it says so there is something to read. */
+  const said = () => {
+    const words = all(".mcx-activity-count, .mcx-activity-said > span").find((part) => part.checkVisibility());
+    const [, shown, of] = /^([\d,]+) of ([\d,]+)/.exec(text(words)) ?? [];
+    return shown ? { shown: number(shown), of: number(of) } : undefined;
+  };
+  const row = (id) => `.mcx-recording-track[data-track="${id}"]`;
+  const heads = () => all(".mcx-table th").map(text);
+  const lines = () => all(".mcx-table tbody tr").map((line) => text(line));
+  const press = async (part) => {
+    part.click();
+    await settle();
+  };
+  await show();
+  const whole = number(text(one(`${row("commands")} strong`)));
+  const letGo = async (part, where) => {
+    await press(part());
+    if (said()) fail("press", `a second one still shows ${said().shown}`, where);
+  };
+  for (const by of ["By command", "By caller"]) {
+    await press(all(".mcx-page-bar button").find((button) => text(button) === by));
+    for (const id of ["failed", "commands", "duration"])
+      for (const index of [0, 1]) {
+        const entry = () => all(`${row(id)} button.mcx-recording-entry`)[index];
+        const [name, value] = [".mcx-recording-name", ".mcx-recording-value"].map((part) => text(entry().querySelector(part)));
+        const where = `${by}, ${id}, ${name}`;
+        await press(entry());
+        if (entry().getAttribute("aria-pressed") !== "true") fail("press", "the name does not say that it is chosen", where);
+        const now = said();
+        if (!now) fail("press", "the list does not say that it is narrowed", where);
+        else if (id !== "duration" && now.shown !== number(value)) fail("press", `${value} up there, ${now.shown} in the list`, where);
+        else if (now.of !== whole) fail("press", `of ${now.of}, but there are ${whole} commands`, where);
+        const word = name === "Orbit itself" ? "Orbit" : name;
+        const others = lines().filter((line) => !line.includes(word) || (id === "failed" && !line.includes("Failed")));
+        if (others.length || !lines().length) fail("press", `${others.length} of ${lines().length} lines are of something else: ${others[0]}`, where);
+        await letGo(entry, where);
+      }
+  }
+  await press(all(".mcx-page-bar button").find((button) => text(button) === "By command"));
+  // A number: all that failed, and the slowest five of a hundred, the slowest first
+  const failed = () => one(`${row("failed")} button.mcx-recording-what`);
+  await press(failed());
+  if (said()?.shown !== number(text(failed().querySelector("strong")))) fail("press", `${text(failed().querySelector("strong"))} failed, ${said()?.shown} in the list`, "the number of failed ones");
+  await letGo(failed, "the number of failed ones");
+  const slow = () => one(`${row("duration")} button.mcx-recording-what`);
+  await press(slow());
+  const share = said() && said().shown / said().of;
+  if (!(share > 0.04 && share < 0.065)) fail("press", `the slowest 5% are ${(share * 100).toFixed(1)}%`, "the number of the duration");
+  const ms = (words) => words.split(" ").reduce((sum, part) => sum + parseFloat(part) * (part.endsWith("ms") ? 1 : part.endsWith("m") ? 60_000 : 1000), 0);
+  if (heads().includes("Duration")) {
+    const times = all(`.mcx-table tbody td:nth-child(${heads().indexOf("Duration") + 1})`).map((cell) => ms(text(cell)));
+    if (times.some((time, at) => at && time > times[at - 1])) fail("press", `not the slowest first: ${times.slice(0, 8).join(" ")}`, "the number of the duration");
+  }
+  await letGo(slow, "the number of the duration");
+  // A moment, by key and by pointer
+  const slider = one(".mcx-recording-axis [role=slider]");
+  const key = async (name) => {
+    slider.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+    await settle();
+  };
+  slider.focus();
+  for (const name of ["End", "ArrowLeft", "ArrowLeft", "Enter"]) await key(name);
+  slider.blur();
+  await settle();
+  const then = number(text(one(`${row("commands")} strong`)));
+  if (said()?.shown !== then || then >= whole) fail("press", `${then} commands at the moment, ${said()?.shown} in the list`, "a moment, by key");
+  if (!one(".mcx-recording-axis output[data-chosen]")) fail("press", "the moment does not stay", "a moment, by key");
+  slider.focus();
+  await key("Escape");
+  slider.blur();
+  await settle();
+  if (said()) fail("press", "Escape does not let go", "a moment, by key");
+  const chart = one('[data-time="failed"]');
+  const box = chart.getBoundingClientRect();
+  const click = () => chart.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: box.left + box.width * 0.55, clientY: box.top + 20 }));
+  click();
+  await settle();
+  const at = number(text(one(`${row("commands")} strong`)));
+  if (said()?.shown !== at) fail("press", `${at} commands at the moment, ${said()?.shown} in the list`, "a moment, by pointer");
+  // What was behind a moment is named first
+  const names = all(`${row("failed")} .mcx-recording-value`).map((value) => number(text(value)));
+  if (names.length > 2 && names[0] < names[1]) fail("press", `the names of the moment are not in order: ${names.join(" ")}`, "a moment, by pointer");
+  click();
+  await settle();
+  if (said()) fail("press", "a second one still shows some", "a moment, by pointer");
+  // What stands out, and that nothing does
+  const finding = () => one(".mcx-activity-findings button");
+  if (!finding()) fail("stands out", "nothing, though much fails");
+  else {
+    await press(finding());
+    if (!said() || lines().some((line) => !line.includes(text(finding())))) fail("press", "the list has something else", `what stands out: ${text(finding())}`);
+    await letGo(finding, "what stands out");
+  }
+  // It is about commands, not about the jobs of Operations: they have no number in common
+  const own = ["failed", "commands"].map((id) => text(one(`${row(id)} strong`)));
+  for (const [state, want] of [["&state.mission-control.dashboardState=all%20clear", /^Nothing stands out/], ["&state.mission-control.dashboardState=new", /^There is nothing to compare/], ["&state.mission-control.activityState=many%20errors", /fails since/]]) {
+    await show(state);
+    if (!want.test(text(one(".mcx-activity-findings")))) fail("stands out", `"${text(one(".mcx-activity-findings"))}"`, state);
+  }
+  await go("panel=mission-control&view=operations");
+  for (let i = 0; i < 100 && !one(row("operations")); i++) await settle();
+  await settle();
+  const jobs = [text(one(`${row("operations")} strong`)), text(one(`${row("operations")} .mcx-recording-second b`))];
+  if (jobs.some((job) => own.includes(job))) fail("apart", `Operations says ${jobs.join(" and ")}, Activity ${own.join(" and ")}`);
+  return problems;
+};
+
 /** The page's widths, from a phone to a large window. Columns drop out in between, and each time a row can change. */
 const WIDTHS = [2100, 1700, 1500, 1300, 1180, 1100, 1000, 900, 800, 700, 560, 440, 360];
 /** Every page whose list is a table. */
@@ -624,8 +749,7 @@ const still = async (view) => {
     await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${state}`);
     for (let i = 0; i < 100 && !document.querySelector(`.mc-page ${state === "ready" ? ".mcx-recording-entry" : ".mcx-recording-axis"}`); i++) await new Promise((done) => setTimeout(done, 20));
     await settle();
-    // The week ahead has no place before there is a limit to show, and the bar stands under it
-    const parts = document.querySelectorAll(`.mc-page :is(.mcx-recording-axis, .mcx-recording-track:not(.mcx-recording-ahead)${view === "ai-router" ? "" : ", .mcx-list-bar"})`);
+    const parts = document.querySelectorAll(`.mc-page :is(.mcx-recording-axis, .mcx-recording-track, .mcx-list-bar)`);
     places[state] = [...parts].map((part) => Math.round(part.getBoundingClientRect().top)).join(" ");
   }
   if (!places.ready || places.ready !== places.loading) problems.push({ rule: "stands still", what: `at ${places.loading} while it loads, then at ${places.ready}`, where: view });
@@ -717,6 +841,7 @@ export function pageJobs({ results, crashes }) {
           for (const value of OPENS[view] && state !== "dashboardState" ? ["all safe", "new", "one part failed", "loading", "error"] : [])
             await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
+        if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
         },

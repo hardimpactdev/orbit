@@ -16,7 +16,8 @@ import {
   PropertyLink,
   type PageProps,
 } from "../shared";
-import { duration, utc } from "../processes/workload";
+import { utc } from "../processes/workload";
+import { lasted, ORBIT } from "../recording/activity";
 import { flatten, NONE, type Activity } from "./fixture";
 import { ActivityState } from "./index";
 
@@ -82,10 +83,10 @@ export function ActivityDetail({ activity, state, open }: { activity: Activity; 
             {utc(activity.at)}
           </Value>
           <Value icon="clock" label="Duration">
-            {activity.duration !== undefined && duration(activity.duration)}
+            {activity.duration !== undefined && lasted(activity.duration)}
           </Value>
           <Value icon="server" label="Caller">
-            {node(activity.caller)}
+            {node(activity.caller) ?? ORBIT}
           </Value>
           <Value icon="globe" label="Caller address" copy={activity.address} mono />
           <Value icon="target" label="Target">

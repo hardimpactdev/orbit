@@ -32,8 +32,9 @@ export interface Entry {
   /** The value is a state in words, that needs a person, a look or neither, or how long the note's is. */
   readonly standing?: "urgent" | "look" | "quiet" | "age";
   readonly to?: Place;
-  /** What it does here, where it leads to no other place. */
+  /** What it does here, where it leads to no other place, and whether that is done. */
   readonly run?: () => void;
+  readonly pressed?: boolean;
   readonly tip?: string;
   /** What else it stands for: a model for its provider. Pointing at one points at these too. */
   readonly of?: readonly string[];
@@ -45,6 +46,8 @@ export interface Part {
   readonly key: string;
   readonly name: string;
   readonly values: Values;
+  /** Of a range, where it begins. */
+  readonly low?: Values;
   /** It is drawn only while it is pointed at. */
   readonly quiet?: boolean;
 }
@@ -70,15 +73,21 @@ export interface Track {
   readonly to?: Place | undefined;
   /** The name of the page that `to` leads to. */
   readonly page: string;
+  /** What a press on its number does here, in words, and whether that is done. */
+  readonly press?: { readonly label: string; readonly run: () => void; readonly pressed: boolean };
   readonly value: (at?: number) => string;
   /** The machine that the number is of, beside it, or what it is a part of. */
   readonly whose?: (at?: number) => string | undefined;
   readonly second?: Second;
   readonly change?: { readonly change: string; readonly tone: string };
   readonly words: (at?: number) => Words;
-  /** Columns for what happened, a level for how many there are, a line per machine for how full. */
-  readonly form: "columns" | "level" | "lines";
+  /** Columns for what happened, a level for how many there are, a line per machine for how full, a range for how long
+   *  something usually takes (`low`) and at the slowest, each step of its scale ten times the one before. */
+  readonly form: "columns" | "level" | "lines" | "range";
   readonly values: Values;
+  readonly low?: Values;
+  /** The heights of a range's scale that have a name. */
+  readonly scale?: readonly { readonly value: number; readonly words: string }[];
   /** The red part of it. */
   readonly bad?: Values;
   readonly parts: readonly Part[];
@@ -496,9 +505,9 @@ export function tonedChange(measure: Measure, better: "more" | "less") {
 }
 
 /** A row's number in words, with its second one and whose it is. */
-export function spokenOf({ value, second, whose }: Track, at: number) {
+export function spokenOf({ value, second, whose, form, words }: Track, at: number) {
   const more = second?.count(at);
-  return [value(at), more && `${count(more)} ${second!.words(more)}`, whose?.(at)].filter(Boolean).join(", ");
+  return [value(at), more && `${count(more)} ${second!.words(more)}`, whose?.(at), form === "range" && words(at).text].filter(Boolean).join(", ");
 }
 
 /** A moment by name: "Sat 26 Dec, 09:00–12:00". The last one still runs. */

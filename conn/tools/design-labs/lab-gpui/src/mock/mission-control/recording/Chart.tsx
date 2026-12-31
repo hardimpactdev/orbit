@@ -87,7 +87,9 @@ export function Chart({
   const top = track.top ?? (Math.max(highest, track.least ?? 0) || 1);
   // A scale of its own starts at the ground and ends under the figure; a full machine reaches the cell's upper line
   const head = track.top ? INSET : HEAD;
-  const y = (value: number) => ground - (value / top) * (ground - head);
+  /** From the ground to the top of the scale, 0 to 1. A range's is the same length for every tenfold. */
+  const part10 = (value: number) => (form === "range" ? Math.log(Math.max(1, value)) / Math.log(Math.max(10, top)) : value / top);
+  const y = (value: number) => ground - part10(value) * (ground - head);
   const x = (index: number) => middleOf(index, buckets, width);
   const slot = (width - 2 * INSET) / buckets;
   const thick = Math.max(1, Math.min(24, slot - GAP));
@@ -114,6 +116,19 @@ export function Chart({
       <g className="mcx-recording-column" data-kind={kind}>
         <rect {...place} height={ground - over} fill={kind === "all" ? `url(#${fill})` : undefined} />
         <rect {...place} height="1.5" />
+      </g>
+    );
+  };
+  /** From what is usual to what the slowest take, with a step at both ends. */
+  const range = (index: number, low: number | undefined, high: number | undefined, kind: "all" | "own") => {
+    if (low === undefined || high === undefined) return null;
+    const [over, under] = [y(high), Math.max(y(low), y(high) + 3)];
+    const place = { x: x(index) - thick / 2, width: thick };
+    return (
+      <g className="mcx-recording-column mcx-recording-range" data-kind={kind}>
+        <rect {...place} y={over} height={under - over} fill={kind === "all" ? `url(#${fill})` : undefined} />
+        <rect {...place} y={over} height="1.5" />
+        <rect {...place} y={under - 1.5} height="1.5" />
       </g>
     );
   };
@@ -162,6 +177,17 @@ export function Chart({
                 </g>
               );
             })}
+          {form === "range" && (
+            <>
+              {track.scale?.map(({ value }) => <line key={value} className="mcx-recording-scale" x1={INSET} x2={width - INSET} y1={Math.round(y(value)) - 0.5} y2={Math.round(y(value)) - 0.5} />)}
+              {values.map((value, index) => (
+                <g key={index} data-at={index === at || undefined} data-running={index === buckets - 1 || undefined}>
+                  {range(index, track.low?.[index], value, "all")}
+                  {range(index, part?.low?.[index], part?.values[index], "own")}
+                </g>
+              ))}
+            </>
+          )}
           {form === "level" && (
             <>
               {level(values, "all")}
@@ -178,6 +204,7 @@ export function Chart({
           {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-recording-dot" data-alone data-hue={hues[parts[0]!.key]} />}
           {at !== undefined &&
             form !== "columns" &&
+            form !== "range" &&
             (form === "level" ? [{ key: "all", name: "all", values }] : drawn).map((item) => {
               const value = item.values[at];
               // Among many machines only those that can be told apart have a dot
@@ -188,6 +215,14 @@ export function Chart({
             })}
         </svg>
       )}
+      {width > 0 &&
+        !still &&
+        // Of names that would stand on each other the lower one goes
+        track.scale?.filter(({ value }, index, all) => index === all.length - 1 || y(value) - y(all[index + 1]!.value) >= 14).map(({ value, words }) => (
+          <span key={value} className="mcx-recording-scale-name" aria-hidden="true" style={{ top: y(value) }}>
+            {words}
+          </span>
+        ))}
       {width > 0 && !still && (form !== "lines" || !track.top) && highest > 0 && (
         <span className="mcx-recording-peak" aria-hidden="true" hidden={at !== undefined || !!part} data-side={side} style={{ left: x(peakAt), top: y(highest) }}>
           {track.peak(highest)}
