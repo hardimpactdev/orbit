@@ -95,6 +95,7 @@ stop() {
   pid "$1"
   [ "$pid" != 0 ] || return 0
   [ "$1" != orbit-bus.service ] || rm -rf "$BOX/run/orbit-bus"
+  rm -f "$home/proc/$pid/environ"
   rm "$home/proc/$pid/exe" "$BOX/proc/$pid/exe" "$home/pids/$1" && rmdir "$home/proc/$pid" "$BOX/proc/$pid"
 }
 start() {
@@ -128,6 +129,8 @@ start() {
   exec 8>&-
   ln -s "$exe" "$home/proc/$pid/exe"
   ln -s "$exe" "$BOX/proc/$pid/exe"
+  # As its EnvironmentFile: what the file holds at the start, whatever is written to it later.
+  [ "$1" != orbit-hub.service ] || tr '\n' '\0' <"$BOX/hub.env" >"$home/proc/$pid/environ"
   printf %s "$pid" >"$home/pids/$1"
 }
 case "$1" in
@@ -177,6 +180,7 @@ for node in ("app-dev", "app-prod"):
 CURL = r'''#!/bin/bash
 hub=$(readlink "$BOX/proc/$(cat "$BOX/$GUEST/pids/orbit-hub.service" 2>/dev/null)/exe") || exit 7
 data=$BOX/state/hub.db
+environ=$BOX/$GUEST/proc/$(cat "$BOX/$GUEST/pids/orbit-hub.service")/environ
 case "${*: -1}" in
   */hub/status)
     if [ -e "$BOX/no-database" ]; then echo '{"data": {"database_ok": false}}'; exit 0; fi
@@ -188,6 +192,10 @@ case "${*: -1}" in
     nats=false
     if [ -e "$BOX/$GUEST/pids/nats-server.service" ] && [ ! -e "$BOX/no-nats" ]; then nats=true; fi
     echo "{\"data\": {\"database_ok\": true, \"nats_connected\": $nats}}" ;;
+  # As node:whoami: the origin the running Hub started with, or none.
+  */nodes/whoami)
+    url=$(tr '\0' '\n' <"$environ" | sed -n 's/^ORBIT_HUB_URL=//p' | tail -n 1)
+    echo "{\"data\": {\"node\": \"app-dev\"${url:+, \"hub_url\": \"$url\"}}}" ;;
   */realtime)
     if [ -e "$BOX/$GUEST/pids/orbit-bus.service" ] && [ ! -e "$BOX/no-bus" ]; then
       echo '{"data": {"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": "token=synthetic-secret"}}}'
@@ -1054,6 +1062,7 @@ class BuildsTest(unittest.TestCase):
                     self.refresh("agents", code=None)
                 self.refresh()
                 self.assert_bus(os.readlink(self.rt / "current"))
+                self.assertEqual(self.told(), self.ORIGIN)
                 self.assertIn(self.NOW, self.held(self.rt))
             if done:
                 break
@@ -1331,6 +1340,85 @@ cmd_runtime c
         (self.box / "release/orbit-agent").unlink()
         out = self.clone_runtime(code=9)
         self.assertIn("building the runtime (the last publish was not finished", out)
+
+    # ---- the Hub's HTTP origin
+
+    ORIGIN = "http://10.232.2.11:8080"
+
+    def seeded_env(self):
+        """The hub.env that inner-setup.sh gave a fleet before its Hub told nodes an origin, with the secrets added later."""
+        setup = (HERE / "inner-setup.sh").read_text()
+        seeded = setup.split("cat > /etc/orbit/hub.env <<'ENV'\n")[1].split("\nENV\n")[0]
+        lines = [line for line in seeded.splitlines() if not line.startswith("ORBIT_HUB_URL=")]
+        self.assertIn("ORBIT_LISTEN=0.0.0.0:8080", lines)
+        return "\n".join([*lines, f"ORBIT_NATS_SEED={SECRET}"]) + "\n"
+
+    def hub_env(self, text):
+        """The fleet's hub.env is `text`, and its Hub runs with it."""
+        (self.box / "hub.env").write_text(text)
+        (self.box / "hub.env").chmod(0o600)
+        self.start(HUB, "orbit-hub")
+        self.log()
+
+    def told(self):
+        """The origin the running Hub tells a node."""
+        done = subprocess.run([self.box / "bin/curl", "http://hub/api/v1/nodes/whoami"], env=self.env(GUEST=HUB),
+                              capture_output=True, text=True, check=True)
+        return json.loads(done.stdout)["data"].get("hub_url")
+
+    def test_a_deploy_gives_a_fleet_seeded_without_the_origin_its_own(self):
+        # Only what the outer orbit-agent runs: the reservation and the publish, no fanout-common.sh.
+        for bus in (False, True):
+            with self.subTest(bus=bus), tempfile.TemporaryDirectory() as box:
+                self.make(Path(box))
+                self.converted()
+                hub = BUS_HUB.replace("{name}", "new") if bus else "hub new"
+                if bus:
+                    self.stage_bus("new")
+                before = self.seeded_env()
+                self.hub_env(before)
+                self.assertIsNone(self.told())
+                self.outer_publish(hub, "agent new")
+                self.assertEqual(self.told(), self.ORIGIN)
+                self.assertEqual((self.box / "hub.env").read_text(), before + f"ORBIT_HUB_URL={self.ORIGIN}\n")
+                self.assertEqual((self.box / "hub.env").stat().st_mode & 0o777, 0o600)
+                self.assertEqual([p.name for p in self.box.glob("hub.env*")], ["hub.env"])
+                self.assertIn(f"{HUB} restart orbit-hub", self.log())
+                self.prove()
+
+    def test_the_origin_reaches_a_hub_whose_build_did_not_change(self):
+        # Also where an earlier publish wrote the setting and was cut off before the Hub restarted with it.
+        self.publish("hub same", "agent")
+        for written in ("", f"ORBIT_HUB_URL={self.ORIGIN}\n"):
+            with self.subTest(written=written):
+                self.hub_env(self.seeded_env())
+                (self.box / "hub.env").write_text(self.seeded_env() + written)
+                (self.box / "pending").unlink(missing_ok=True)
+                self.publish("hub same", "agent")
+                self.assertEqual(self.told(), self.ORIGIN)
+                self.assertEqual(self.log(), [f"{HUB} restart orbit-hub"])
+                (self.box / "pending").unlink()
+                self.publish("hub same", "agent")
+                self.assertEqual(self.log(), [], "a Hub that has the origin stays up")
+
+    def test_an_origin_that_is_set_stays_and_an_empty_one_does_not(self):
+        own = "ORBIT_HUB_URL=https://hub.example.com:8443"
+        for text, origin in ((f"{own}\nORBIT_NATS_SEED={SECRET}\n", own.split("=")[1]),
+                             (f"ORBIT_HUB_URL=\nORBIT_NATS_SEED={SECRET}\n", self.ORIGIN),
+                             # A last line without its end stays a line of its own.
+                             (f"ORBIT_NATS_SEED={SECRET}", self.ORIGIN)):
+            with self.subTest(origin=origin, text=text.count("\n")):
+                self.hub_env(text)
+                (self.box / "pending").unlink(missing_ok=True)
+                self.publish("hub set", "agent")
+                self.assertEqual(self.told(), origin)
+                self.assertIn(f"ORBIT_NATS_SEED={SECRET}", (self.box / "hub.env").read_text().splitlines())
+
+    def test_every_way_to_set_a_fleet_up_names_the_same_origin(self):
+        common = subprocess.run(["bash", "-c", '. "$1/fanout-common.sh"; printf %s "$INNER_HUB_URL"', "t", str(HERE)],
+                                env={**os.environ, "FANOUT_HOST": "beast", "PROG": "t"}, capture_output=True, text=True, check=True)
+        self.assertEqual(common.stdout, self.ORIGIN)
+        self.assertIn(f"\nORBIT_HUB_URL={self.ORIGIN}\n", (HERE / "inner-setup.sh").read_text())
 
     def test_an_unknown_mode_changes_nothing(self):
         self.assertIn("usage", self.refresh("share", code=2))
