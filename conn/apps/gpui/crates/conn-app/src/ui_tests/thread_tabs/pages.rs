@@ -1278,16 +1278,19 @@ fn leave_running(
     session
 }
 
-/// How often a [`FilledPage`] was asked anything.
-static QUESTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    /// How often the [`FilledPage`]s of this test were asked anything. Each test has a thread of its
+    /// own, and its pages hold this count, so no other test that runs meanwhile can raise it.
+    static QUESTIONS: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+}
 
 /// A document with filled-in fields, as a panel with saved headers has. To a script they look like
 /// typed text, so Conn has nothing to ask it.
-struct FilledPage;
+struct FilledPage(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Cdp for FilledPage {
     fn send(&self, _: &str, _: Value) -> CdpFuture {
-        QUESTIONS.fetch_add(1, Ordering::SeqCst);
+        self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(json!({"result": {"value": true}})) })
     }
 
@@ -1299,7 +1302,7 @@ impl Cdp for FilledPage {
 fn fill_pages(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
-            make_page: |_| Arc::new(FilledPage),
+            make_page: |_| Arc::new(FilledPage(QUESTIONS.with(Arc::clone))),
             loaded: false,
         });
     });
@@ -1379,11 +1382,12 @@ fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
         let page = mission_control(cx, &studio, &owner);
         let now = cx.read(|cx| page.read(cx).session_id());
         assert_eq!(now, Some(session), "the page that was there");
-        QUESTIONS.store(0, Ordering::SeqCst);
+        let questions = QUESTIONS.with(Arc::clone);
+        questions.store(0, Ordering::SeqCst);
         if has_page {
             takes_over(cx, &page, &format!("{ORBIT_URL}/#/tasks/42"));
         }
-        assert_eq!(QUESTIONS.load(Ordering::SeqCst), 0, "{case}");
+        assert_eq!(questions.load(Ordering::SeqCst), 0, "{case}");
         let route = "/#/pull-requests/github.com/acme/app/7";
         assert_eq!(place(cx, &studio, &owner), Destination::route(route));
         assert_eq!(route_of(cx, &page) == route, !typed, "{case}");

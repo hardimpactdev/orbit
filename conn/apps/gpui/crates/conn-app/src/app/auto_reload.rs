@@ -533,7 +533,9 @@ impl ConnMacApp {
             observer_no_host: warm.and_then(|warm| warm.observer_no_host),
             offered_cef_host: warm.map(|warm| warm.offered_cef_host),
             host_absent: Some(self.cef_host_absent(cx)),
-            can_hand_over: Some(handover::outgoing_spot(window).is_some()),
+            can_hand_over: Some(
+                !self.has_panel_windows(cx) && handover::outgoing_spot(window).is_some(),
+            ),
             // Frontmost app and Space both readable; whether they make GO activating is
             // decided at GO ([`handover::may_activate`]).
             space_verified: Some(

@@ -343,20 +343,23 @@ impl DatabasePanel {
         panel
     }
 
-    /// Removes the choice and SQL of the General panel `panel_id`, once it is closed for good.
-    /// General's connections and its other panels stay as they are.
-    pub fn forget_general_panel(panel_id: &str, cx: &mut App) {
+    /// Removes the choice and SQL of the General panels `closed` names by their id, once they are
+    /// closed for good. General's connections and its other panels stay as they are.
+    pub fn forget_general_panels(closed: impl Fn(&str) -> bool, cx: &mut App) {
         SharedStore::of_app(cx).update(cx, |shared, cx| {
-            if shared.store().general.panels.contains_key(panel_id) {
-                shared.change(
-                    None,
-                    |store| {
-                        store.general.panels.remove(panel_id);
-                    },
-                    cx,
-                );
+            if shared.store().general.panels.keys().any(|id| closed(id)) {
+                let forget = |store: &mut DatabaseStore| {
+                    store.general.panels.retain(|id, _| !closed(id));
+                };
+                shared.change(None, forget, cx);
             }
         });
+    }
+
+    /// Writes what the last write of the saved state could not, for a restart that would lose it.
+    /// Whether everything is on disk. A query that runs is not saved, so it does not count.
+    pub fn save_now(cx: &mut App) -> bool {
+        SharedStore::save_now(cx)
     }
 
     fn is_general(&self) -> bool {
@@ -508,6 +511,50 @@ impl DatabasePanel {
         if let Some(sql) = self.pending.take(self.owner.as_ref(), has_connection) {
             self.set_agent_sql(sql, cx);
         }
+    }
+
+    /// Test helper: keeps the app's store in the file at `path` instead of in memory.
+    #[doc(hidden)]
+    pub fn keep_store_at_for_test(path: std::path::PathBuf, cx: &mut App) {
+        SharedStore::start_at(Some(path), cx);
+    }
+
+    /// Test helper: saves a connection called `name` and chooses it.
+    #[doc(hidden)]
+    pub fn add_connection_for_test(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        let mut connection = new_connection(None);
+        name.clone_into(&mut connection.name);
+        self.change_store(cx, |store, place| store.save_connection(place, connection));
+        cx.notify();
+    }
+
+    /// Test helper: the names of the connections the panel lists.
+    #[doc(hidden)]
+    pub fn connection_names_for_test(&self, cx: &App) -> Vec<String> {
+        self.connections(cx).into_iter().map(|c| c.name).collect()
+    }
+
+    /// Test helper: the editor's SQL for the chosen connection is `sql` now.
+    #[doc(hidden)]
+    pub fn edit_sql_for_test(&mut self, sql: &str, cx: &mut Context<'_, Self>) {
+        if let Some(connection) = self.selected_connection(cx) {
+            self.change_store(cx, |store, place| {
+                store.set_sql(place, &connection.id, sql.to_owned());
+            });
+        }
+    }
+
+    /// Test helper: a query runs, and no answer comes.
+    #[doc(hidden)]
+    pub fn hold_query_for_test(&mut self) {
+        self.run_id = self.run_id.wrapping_add(1);
+        self.runs.push(QueryRun {
+            id: self.run_id,
+            place: self.place.clone(),
+            key: "synthetic".to_owned(),
+            statement: "select 1".to_owned(),
+            superseded: false,
+        });
     }
 
     /// The editor's SQL for the chosen connection, if one is chosen.

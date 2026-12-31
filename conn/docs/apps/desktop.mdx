@@ -64,6 +64,22 @@ A fresh General draft starts on the fleet's primary agent Node (`select_primary_
 - **Attached files lock the chip.** A file's upload ID is only valid on the server that issued it. A stash keeps that server with each file. Restored on another machine, the file is marked **Remove and reattach** and holds the send. So does a file from a draft saved before Conn kept its server.
 - **Implement in a new thread** stays on the plan's machine.
 
+## Panels in windows of their own
+
+A panel can stand in a window of its own, for example Mission Control or Devices on another display, and stays there while you change threads. Right-click a panel's tab and choose **Open in new window**, or use the button at the end of its row in the **+** menu. The windows used last are listed there too, so a panel can join one of them as a tab.
+
+- **Which panels:** Mission Control, Browser, Database, MCP, API, Devices and other registered web panels that need no project. Terminal, Files, Diff and Linked items belong to a thread and offer no window. The same panel can be open any number of times, also twice in one window.
+- **Always a new panel:** the thread's tab stays as it is. Nothing moves or is shared between the two.
+- **No thread:** the page is told no thread, project, folder or environment, whatever the main window shows. MCP, Database and API use their General scope, and Conn calls go to the primary server. A page's `sendPrompt` and `openPullRequestCode` need a thread, so they are answered with an error (`403`). The browser tab an agent drives is always one of its thread's, never one of these, and these windows offer no annotations.
+- **What a page opens:** a new tab and a pull request open in the page's own window, a task agent's thread in the main window.
+- **Out of sight:** a page stops painting while its window is minimized or fully covered. A window that is only inactive goes on, and so does one behind a translucent window, such as Conn's own, as macOS counts it as visible.
+- **The bar:** **⌘B** hides a window's bar and brings it back. **⌘W** closes the tab that shows, and the window with its last tab. In the main window ⌘W quits Conn, also while other windows are open.
+- **After a restart:** Conn saves the windows in `panel_windows.json` beside `session_state.json`, on this Mac only. They come back with their tabs, addresses and place, on the same display while it is attached, else on one that is. A window you close is forgotten. A file Conn cannot read is set aside as `panel_windows.json.bak`, and a panel that is no longer registered says so in its place.
+- **Another Orbit profile** gets its own pages in the same windows. Those of the profile before are put away, with the SQL typed in its General Database panels, until it is bound again.
+- **Updates:** Conn hands over to a new version without a restart only while no such window is open. A window opened while an update gets ready calls the handover off. With one open, the update button first asks, because the pages of all windows and threads then load again, and Conn never reloads by itself. If any state cannot be saved, SQL in a Database panel included, Conn says so and does not restart.
+
+A Mac's screen has one viewer at a time: the panel that opened it last.
+
 ## Orbit-hosted web panels
 
 Alongside native GPUI panels, Conn for Mac supports two kinds of web-panel add-ons hosted inside `conn-web`:

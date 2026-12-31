@@ -10,6 +10,17 @@
 use conn_theme::Appearance;
 use gpui_kit::{App, Styled as _, Window};
 
+/// `NSVisualEffectState` (NSVisualEffectView.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(isize)]
+enum MaterialState {
+    /// The main window's: it fades while another window or app is in front.
+    FollowsWindow = 0,
+    /// A panel group's window, which mostly stands on a second display while the user works
+    /// elsewhere: it always looks as it does in front.
+    Active = 1,
+}
+
 /// Adds the vibrancy view behind every new root window and clears `gpui-component`'s opaque root
 /// background so Conn's translucent shell fills composite over macOS vibrancy.
 pub(crate) fn install(cx: &mut App) {
@@ -22,7 +33,17 @@ pub(crate) fn install(cx: &mut App) {
         // `html.electron-macos, html.electron-macos body { background: transparent !important; }`).
         root.style().background = Some(gpui_kit::transparent_black().into());
         if let Some(window) = window {
-            add_vibrancy(window);
+            let panel_window = root
+                .view()
+                .clone()
+                .downcast::<crate::panels::window::PanelWindow>()
+                .is_ok();
+            let state = if panel_window {
+                MaterialState::Active
+            } else {
+                MaterialState::FollowsWindow
+            };
+            add_vibrancy(window, state);
         }
     })
     .detach();
@@ -140,7 +161,7 @@ pub(crate) fn system_appearance() -> Option<Appearance> {
 }
 
 #[cfg(target_os = "macos")]
-fn add_vibrancy(window: &Window) {
+fn add_vibrancy(window: &Window, state: MaterialState) {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -148,7 +169,6 @@ fn add_vibrancy(window: &Window) {
     // AppKit enum values (NSVisualEffectView.h, NSView.h, NSWindow.h).
     const MATERIAL_UNDER_WINDOW_BACKGROUND: isize = 21;
     const BLENDING_BEHIND_WINDOW: isize = 0;
-    const STATE_FOLLOWS_WINDOW_ACTIVE_STATE: isize = 0;
     const AUTORESIZE_WIDTH_AND_HEIGHT: usize = 2 | 16;
     const ORDERING_BELOW: isize = -1;
 
@@ -219,7 +239,7 @@ fn add_vibrancy(window: &Window) {
         let state = std::env::var("CONN_GPUI_VIBRANCY_STATE")
             .ok()
             .and_then(|v| v.parse::<isize>().ok())
-            .unwrap_or(STATE_FOLLOWS_WINDOW_ACTIVE_STATE);
+            .unwrap_or(state as isize);
         let _: () = objc2::msg_send![&*effect, setState: state];
         let _: () = objc2::msg_send![&*effect, setAutoresizingMask: AUTORESIZE_WIDTH_AND_HEIGHT];
         let _: () = objc2::msg_send![&*effect, setAccessibilityElement: false];
@@ -245,7 +265,7 @@ fn add_vibrancy(window: &Window) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn add_vibrancy(_window: &Window) {}
+fn add_vibrancy(_window: &Window, _state: MaterialState) {}
 
 #[cfg(all(test, feature = "automation"))]
 mod tests {

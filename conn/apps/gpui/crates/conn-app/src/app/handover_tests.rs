@@ -853,6 +853,398 @@ mod prewarm {
         assert!(!dir.exists());
     }
 
+    /// A panel in a window of its own, with its group's id.
+    fn open_panel_window(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnMacApp>,
+    ) -> conn_state::WindowGroupId {
+        let groups = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let kind = conn_state::RightPanelTab::Browser;
+                app.open_in_window(kind, &crate::panels::header::WindowTarget::New, cx);
+                app.panel_groups_for_test()
+            })
+        });
+        cx.run_until_parked();
+        cx.read(|cx| groups.read(cx).get().groups()[0].id().clone())
+    }
+
+    /// An open panel window cannot be handed over: a click only asks, and nothing is lost before
+    /// the user agrees. A warm guest goes, and no reload starts by itself.
+    #[gpui_kit::test]
+    fn an_open_panel_window_asks_before_the_update_restarts(cx: &mut TestAppContext) {
+        use crate::app::panel_windows::PANEL_WINDOWS_FILE_NAME;
+        use crate::app::session::RELAUNCH_SUCCEEDS;
+        use crate::runtime_warmup::HostQuitMode;
+
+        let _spot = Spot::on(true);
+        let _state = TestHandover::outgoing();
+        let root = tempfile::tempdir().expect("tempdir");
+        let (running, plist) = bundle(root.path(), A);
+        let state = root.path().join("state");
+        let (window, app) = mount(cx, Some(state.join("session_state.json")));
+        let file = state.join(PANEL_WINDOWS_FILE_NAME);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_running_bundle_for_test(Some(running));
+                app.set_drafts_path_for_test(state.join("drafts.json"));
+                app.reload_prefs.auto_reload_when_idle = true;
+                cx.notify();
+            });
+        });
+        install(&plist, B);
+        set_update(cx, &app, Some(B));
+        reconcile(cx, window, &app, true, Instant::now());
+        assert!(warm(cx, &app).is_some());
+
+        // The group opens: the guest retires, and there is nothing to reload to by itself.
+        let group = open_panel_window(cx, &app);
+        assert_eq!(retired(cx, &app), [RetireReason::Ineligible]);
+        assert_eq!(warm(cx, &app), None);
+        let (panel_window, view) = cx
+            .read(|cx| app.read(cx).panel_window_for_test(&group))
+            .expect("its window");
+        let shown = |cx: &mut TestAppContext| {
+            cx.update_window(panel_window, |_, window, cx| window.draw(cx).clear(cx))
+                .expect("its window");
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let groups = app.read(cx).panel_groups_for_test();
+                groups.read(cx).get().groups()[0].active().id().clone()
+            })
+        };
+        let panel = shown(cx);
+        let page = cx
+            .read(|cx| view.read(cx).browser_for_test(&panel))
+            .expect("its page");
+        cx.update(|cx| page.update(cx, |page, _| page.type_text_for_test()));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let window = crate::panels::header::WindowTarget::Group(group.clone());
+                app.open_in_window(conn_state::RightPanelTab::Database, &window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let panel = shown(cx);
+        let database = cx
+            .read(|cx| view.read(cx).database_for_test(&panel))
+            .expect("its page");
+        cx.update(|cx| database.update(cx, |database, _| database.hold_query_for_test()));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.poll_auto_reload(window, cx);
+                app.start_auto_handover(window, cx);
+                let signals = app.auto_reload_signals(None, window, cx);
+                assert_eq!(signals.can_hand_over, Some(false));
+            });
+        })
+        .expect("window");
+        let stays = |cx: &mut TestAppContext, case: &str| {
+            assert_eq!(ui_state(cx, &app).1, 0, "{case}: no handover");
+            assert!(
+                cx.update(|cx| cx.windows().contains(&panel_window)),
+                "{case}"
+            );
+            cx.read(|cx| {
+                assert!(page.read(cx).has_unsaved_text(), "{case}: the typed text");
+                let busy = database.read(cx).has_active_or_unsaved_query(cx);
+                assert!(busy, "{case}: the running query");
+                assert_eq!(app.read(cx).host_quit_mode(), HostQuitMode::Shutdown);
+                assert!(!app.read(cx).session_saves.quitting, "{case}: it goes on");
+            });
+        };
+        stays(cx, "idle");
+
+        // A click only asks, and a second one asks no second time.
+        click(cx, window, &app);
+        click(cx, window, &app);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        stays(cx, "asked");
+        cx.simulate_prompt_answer("Not now");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "asked once");
+        stays(cx, "not now");
+
+        // The groups cannot be saved: it does not restart, says so and goes on.
+        let _ = std::fs::remove_file(&file);
+        std::fs::create_dir_all(file.join("in the way")).expect("a folder there");
+        click(cx, window, &app);
+        cx.simulate_prompt_answer("Restart now");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "it says why");
+        stays(cx, "a failed save");
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+        std::fs::remove_dir_all(&file).expect("out of the way");
+
+        RELAUNCH_SUCCEEDS.with(|ok| ok.set(true));
+        click(cx, window, &app);
+        cx.simulate_prompt_answer("Restart now");
+        cx.run_until_parked();
+        let saved = std::fs::read_to_string(&file).expect("the groups are saved first");
+        let saved = conn_state::WindowGroups::from_json(&saved).expect("readable");
+        assert_eq!(saved.groups().len(), 1);
+        assert_eq!(*saved.groups()[0].id(), group);
+        cx.read(|cx| {
+            assert_eq!(
+                app.read(cx).host_quit_mode(),
+                HostQuitMode::Detach,
+                "the restart for an update"
+            );
+        });
+    }
+
+    /// Clicks the update and answers its question with "Restart now".
+    fn restart_now(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnMacApp>) {
+        click(cx, window, app);
+        cx.simulate_prompt_answer("Restart now");
+        cx.run_until_parked();
+    }
+
+    /// SQL whose write failed is only in this process: a restart writes it first, and does not
+    /// happen while that fails. A query that runs does not stop a restart the user confirmed.
+    #[gpui_kit::test]
+    fn a_restart_saves_the_sql_a_failed_write_left_behind(cx: &mut TestAppContext) {
+        use crate::app::session::RELAUNCH_SUCCEEDS;
+        use crate::runtime_warmup::HostQuitMode;
+        use conn_panel_database::DatabasePanel;
+
+        let _state = TestHandover::outgoing();
+        let root = tempfile::tempdir().expect("tempdir");
+        let (running, _) = bundle(root.path(), A);
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).expect("a folder");
+        let file = state.join("database.json");
+        let store = file.clone();
+        cx.update(|cx| DatabasePanel::keep_store_at_for_test(store, cx));
+        let (window, app) = mount(cx, Some(state.join("session_state.json")));
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.set_running_bundle_for_test(Some(running));
+                app.set_drafts_path_for_test(state.join("drafts.json"));
+            });
+        });
+        set_update(cx, &app, Some(B));
+        let group = open_panel_window(cx, &app);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let target = crate::panels::header::WindowTarget::Group(group.clone());
+                app.open_in_window(conn_state::RightPanelTab::Database, &target, cx);
+            });
+        });
+        cx.run_until_parked();
+        let (panel_window, view) = cx
+            .read(|cx| app.read(cx).panel_window_for_test(&group))
+            .expect("its window");
+        cx.update_window(panel_window, |_, window, cx| window.draw(cx).clear(cx))
+            .expect("its window");
+        cx.run_until_parked();
+        let database = cx
+            .read(|cx| {
+                let groups = app.read(cx).panel_groups_for_test();
+                let panel = groups.read(cx).get().groups()[0].active().id().clone();
+                view.read(cx).database_for_test(&panel)
+            })
+            .expect("its page");
+        let edit = |cx: &mut TestAppContext, sql: &str| {
+            cx.update(|cx| database.update(cx, |page, cx| page.edit_sql_for_test(sql, cx)));
+        };
+        cx.update(|cx| {
+            database.update(cx, |page, cx| page.add_connection_for_test("shop", cx));
+        });
+        edit(cx, "select 'earlier'");
+
+        // The write fails, and goes on failing: Conn says so and goes on with the editor.
+        let blocked = state.join("database.json.tmp");
+        std::fs::create_dir(&blocked).expect("a folder in the way");
+        edit(cx, "select 'latest'");
+        RELAUNCH_SUCCEEDS.with(|ok| ok.set(true));
+        restart_now(cx, window, &app);
+        assert!(cx.has_pending_prompt(), "it says why it goes on");
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(app.read(cx).host_quit_mode(), HostQuitMode::Shutdown);
+            assert!(!app.read(cx).session_saves.quitting);
+            let sql = database.read(cx).sql_for_test(cx);
+            assert_eq!(sql.as_deref(), Some("select 'latest'"));
+        });
+        let on_disk = || std::fs::read_to_string(&file).expect("the file");
+        assert!(on_disk().contains("select 'earlier'"));
+
+        // It can be written again, and nobody edited since: the restart writes it. A query runs.
+        std::fs::remove_dir(&blocked).expect("out of the way");
+        cx.update(|cx| database.update(cx, |page, _| page.hold_query_for_test()));
+        restart_now(cx, window, &app);
+        assert!(!cx.has_pending_prompt());
+        assert!(on_disk().contains("select 'latest'"), "{}", on_disk());
+        cx.read(|cx| {
+            assert_eq!(app.read(cx).host_quit_mode(), HostQuitMode::Detach);
+        });
+    }
+
+    /// A stand-in for the new version: a process that runs until this app calls the handover off
+    /// or says GO, which it notes in `told`.
+    fn guest(dir: &Path, told: &Path) -> (handover::Started, std::thread::JoinHandle<()>) {
+        let wait = "until [ -e \"$0/outcome.json\" ]; do
+            if [ -e \"$0/go.json\" ]; then : > \"$1\"; exit; fi; sleep 0.02; done";
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", wait])
+            .args([dir, told])
+            .spawn()
+            .expect("a process");
+        let pid = child.id();
+        let start_time = handover::process_start_time(pid).expect("its start");
+        let reaped = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        (handover::Started { pid, start_time }, reaped)
+    }
+
+    /// A click hands over once the new version says READY, which takes a while. A panel window
+    /// opened meanwhile cannot come along, so the handover is called off and everything stays.
+    #[gpui_kit::test]
+    fn a_window_opened_before_ready_calls_a_manual_handover_off(cx: &mut TestAppContext) {
+        for opens in [true, false] {
+            let _state = TestHandover::outgoing();
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (window, app) = mount(cx, None);
+            set_update(cx, &app, Some(B));
+            let dir = temp.path().join("channel");
+            handover::create_channel(&dir).expect("a channel");
+            let told = temp.path().join("told-go");
+            let (started, reaped) = guest(&dir, &told);
+            cx.update(|cx| {
+                app.update(cx, |app, _| {
+                    app.handover.channel = Some(dir.clone());
+                    app.handover.state = HandoverUiState::Preparing;
+                });
+            });
+            // The app stays interactive while the new version starts.
+            let group = opens.then(|| open_panel_window(cx, &app));
+            let ready = {
+                let (app, dir) = (app.downgrade(), dir.clone());
+                cx.update_window(window, |_, window, cx| {
+                    window.spawn(cx, async move |cx| {
+                        super::super::handover_flow::hand_over_ready(
+                            app,
+                            cx,
+                            dir,
+                            Some(started),
+                            true,
+                            1,
+                            Instant::now(),
+                            false,
+                            None,
+                        )
+                        .await;
+                    })
+                })
+                .expect("window")
+            };
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let finished = std::rc::Rc::clone(&done);
+            cx.foreground_executor()
+                .spawn(async move {
+                    ready.await;
+                    finished.set(true);
+                })
+                .detach();
+            let since = Instant::now();
+            while !done.get() {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                assert!(since.elapsed() < Duration::from_secs(20), "it never ended");
+            }
+            reaped.join().expect("the guest ended");
+            assert_eq!(
+                told.exists(),
+                !opens,
+                "GO goes only without a panel window: {opens}"
+            );
+            let Some(group) = group else { continue };
+            assert!(!handover::handed_over(), "this app keeps its state");
+            let (panel_window, _) = cx
+                .read(|cx| app.read(cx).panel_window_for_test(&group))
+                .expect("its window stays");
+            assert!(cx.update(|cx| cx.windows().contains(&panel_window)));
+            // The next click asks, as with any open panel window.
+            click(cx, window, &app);
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer("Not now");
+            cx.run_until_parked();
+        }
+    }
+
+    /// Once the last panel window closed, an update hands over live as before.
+    #[gpui_kit::test]
+    fn after_the_last_panel_window_an_update_hands_over_again(cx: &mut TestAppContext) {
+        let _spot = Spot::on(true);
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx, None);
+        let group = open_panel_window(cx, &app);
+        set_update(cx, &app, Some(B));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.reconcile_prewarm(window, cx));
+        })
+        .expect("window");
+        assert_eq!(launches(cx, &app), 0, "nothing is warmed beside it");
+
+        let (panel_window, view) = cx
+            .read(|cx| app.read(cx).panel_window_for_test(&group))
+            .expect("its window");
+        cx.update_window(panel_window, |_, window, cx| {
+            view.update(cx, |view, cx| view.close_active(window, cx));
+        })
+        .expect("its window");
+        cx.run_until_parked();
+        assert_eq!(launches(cx, &app), 1, "a guest is warmed again");
+        click(cx, window, &app);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "nothing to ask");
+        assert_eq!(ui_state(cx, &app).1, 1, "the click hands over");
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    /// The new copy of an update finds a groups file: it opens no window, and writes nothing over
+    /// the file, before the old copy is gone.
+    #[gpui_kit::test]
+    fn a_guest_opens_no_panel_window_before_it_owns_the_state(cx: &mut TestAppContext) {
+        use crate::app::panel_windows::PANEL_WINDOWS_FILE_NAME;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(PANEL_WINDOWS_FILE_NAME);
+        let mut groups = conn_state::WindowGroups::new(conn_state::MacSeed::random());
+        groups
+            .open_group(conn_state::RightPanelTab::Device, None)
+            .expect("a group");
+        std::fs::write(&file, groups.to_json()).expect("written");
+        let _state = TestHandover::prewarmed();
+        let (window, app) = mount(cx, Some(dir.path().join("session_state.json")));
+        cx.run_until_parked();
+        let open = |cx: &mut TestAppContext| {
+            let windows = cx.read(|cx| app.read(cx).open_panel_windows_for_test());
+            assert_eq!(cx.update(|cx| cx.windows().len()), 1 + windows);
+            windows
+        };
+        assert_eq!(open(cx), 0, "a guest shows none");
+        take_over(cx, window, &app, None);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| assert!(app.flush_panel_windows_now(cx)));
+        });
+        assert_eq!(open(cx), 0, "the old copy still runs");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("it"),
+            groups.to_json(),
+            "nothing is written over what was not read"
+        );
+        outgoing_gone(cx, &app);
+        cx.run_until_parked();
+        assert_eq!(open(cx), 1, "now they are its own");
+    }
+
     #[gpui_kit::test]
     fn auto_reload_defers_prewarm_until_the_host_is_observable_or_absent(cx: &mut TestAppContext) {
         use super::super::auto_reload::{HOST_ABSENT_FOR_TEST, host_absent};

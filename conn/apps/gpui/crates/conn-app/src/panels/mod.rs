@@ -71,6 +71,9 @@ pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
 mod handover_pages;
+pub(crate) mod pages;
+pub(crate) mod tab_menu;
+pub(crate) mod window;
 pub(crate) use self::handover_pages::observer_image;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
@@ -409,6 +412,11 @@ fn profile_key(key: String, scope: Option<i64>) -> String {
         Some(profile) => format!("{key}{PROFILE_MARK}{profile}"),
         None => key,
     }
+}
+
+/// Whether `key` is that of `unscoped`'s page in any profile ([`profile_key`]).
+fn is_page_key_of(key: &str, unscoped: &str) -> bool {
+    key.split(PROFILE_MARK).next() == Some(unscoped)
 }
 
 /// The thread and scope of the page [`page_owner_key`] knows by `key`.
@@ -1653,8 +1661,7 @@ impl RightPanel {
         if let Some(browser) = self.browser(id) {
             return browser;
         }
-        let tokens = self.tokens.clone();
-        let browser = cx.new(|cx| BrowserPanel::new(tokens, self.card_clip.clone(), window, cx));
+        let browser = pages::browser_page(self.tokens.clone(), self.card_clip.clone(), window, cx);
         cx.subscribe(
             &browser,
             move |_, _, action: &annotations::AnnotationAction, cx| {
@@ -1697,10 +1704,6 @@ impl RightPanel {
             )
             .detach();
         }
-        let (project, root) = (self.project_id.clone(), self.workspace_root.clone());
-        let environment = self.environment_id.clone();
-        let history = (self.history_project.clone(), self.history_hostname.clone());
-        let annotations = self.annotations.clone();
         let host_handle = self
             .preview_handles
             .as_ref()
@@ -1710,26 +1713,16 @@ impl RightPanel {
             .iter()
             .position(|(tab, ..)| *tab == id)
             .map(|index| self.pending_browser_urls.remove(index));
-        browser.update(cx, |b, cx| {
-            if let Some(handle) = host_handle {
-                b.set_host_handle(handle);
-            }
-            b.set_project(project, cx);
-            b.set_workspace_root(root, cx);
-            if let Some(environment) = environment {
-                b.set_environment(environment, cx);
-            }
-            // Before the pending address: opening it records the visit under the project.
-            b.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, ready, moves)) = annotations {
-                b.sync_annotations(records, claimers, ready, moves, cx);
-            }
-            match pending {
-                Some((_, url, Navigation::User)) => b.navigate(url, cx),
-                Some((_, url, Navigation::Restore)) => b.restore(url, cx),
-                None => {}
-            }
-        });
+        let start = pages::BrowserStart {
+            host_handle,
+            project: self.project_id.clone(),
+            workspace_root: self.workspace_root.clone(),
+            environment: self.environment_id.clone(),
+            history: (self.history_project.clone(), self.history_hostname.clone()),
+            annotations: self.annotations.clone(),
+            first: pending.map(|(_, url, source)| (url, source)),
+        };
+        pages::start_browser(&browser, start, cx);
         self.parked_titles.retain(|(tab, _)| *tab != id);
         self.browsers.push((id, browser.clone()));
         // The newest browser is the last the cap closes.
@@ -2380,23 +2373,16 @@ impl RightPanel {
             .iter()
             .find(|a| a.manifest.id == id && a.placeholder.is_none())?
             .clone();
-        let tokens = self.tokens.clone();
-        let context = self.web_panel_context_for_addon(id);
-        let config = web_panel::WebPanelConfig::for_addon(&addon);
-        let connection = self.web_panel_connection.clone();
-        let orbit_tasks = Arc::clone(&self.orbit_tasks);
-        let host = cx.new(|cx| {
-            web_panel::WebPanelHost::new_with_host_runtime(
-                config,
-                tokens,
-                context,
-                connection,
-                Some(orbit_tasks),
-                self.card_clip.clone(),
-                window,
-                cx,
-            )
-        });
+        let host = pages::web_page(
+            &addon,
+            self.tokens.clone(),
+            self.web_panel_context_for_addon(id),
+            self.web_panel_connection.clone(),
+            Arc::clone(&self.orbit_tasks),
+            self.card_clip.clone(),
+            window,
+            cx,
+        );
         let visible = self.surface_visible
             && !self.page_covered_by_task_agent(id)
             && self.tab.addon_id() == Some(id);
@@ -2616,7 +2602,7 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) -> Result<Entity<web_panel::WebPanelHost>, String> {
         let shown = self.owner.as_ref() == Some(owner);
-        let config = match tab {
+        let addon = match tab {
             RightPanelTab::Addon(id) => {
                 let unavailable = self
                     .addons
@@ -2639,7 +2625,7 @@ impl RightPanel {
                 if let Some(reason) = addon.unavailable_reason() {
                     return Err(reason);
                 }
-                web_panel::WebPanelConfig::for_addon(addon)
+                addon.clone()
             }
             _ => return Err("Expected a web-based panel.".into()),
         };
@@ -2659,19 +2645,16 @@ impl RightPanel {
         } else {
             // Parked hosts only receive their owning environment's connection when foregrounded
             // via `set_context`, preventing cross-environment connection leaks.
-            let orbit_tasks = Arc::clone(&self.orbit_tasks);
-            let host = cx.new(|cx| {
-                web_panel::WebPanelHost::new_with_host_runtime(
-                    config,
-                    self.tokens.clone(),
-                    context,
-                    None,
-                    Some(orbit_tasks),
-                    self.card_clip.clone(),
-                    window,
-                    cx,
-                )
-            });
+            let host = pages::web_page(
+                &addon,
+                self.tokens.clone(),
+                context,
+                None,
+                Arc::clone(&self.orbit_tasks),
+                self.card_clip.clone(),
+                window,
+                cx,
+            );
             host.update(cx, |page, cx| {
                 page.set_environment(owner.environment.clone(), cx);
                 page.set_visible(false, cx);
@@ -2941,8 +2924,7 @@ impl RightPanel {
         if let Some(device) = &self.device {
             return device.clone();
         }
-        let tokens = self.tokens.clone();
-        let device = cx.new(|cx| DevicePanel::new(tokens, self.card_clip.clone(), window, cx));
+        let device = pages::device_page(self.tokens.clone(), self.card_clip.clone(), window, cx);
         cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
             cx.emit(RightPanelEvent::RefreshVirtualMachines);
         })
@@ -2957,16 +2939,8 @@ impl RightPanel {
             },
         )
         .detach();
-        let annotations = self.annotations.clone();
-        let view = self.device_view();
-        let fleet = self.device_fleet.clone();
-        device.update(cx, |p, cx| {
-            p.set_fleet(fleet, cx);
-            if let Some((records, claimers, ready, moves)) = annotations {
-                p.sync_annotations(records, claimers, ready, moves, cx);
-            }
-            p.set_view(view, cx);
-        });
+        let (fleet, view) = (self.device_fleet.clone(), self.device_view());
+        pages::start_device(&device, fleet, self.annotations.clone(), view, cx);
         self.device = Some(device.clone());
         device
     }
@@ -3208,6 +3182,11 @@ impl RightPanel {
     #[cfg(test)]
     pub(crate) fn device_mounted_for_test(&self) -> bool {
         self.device.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_fleet_for_test(&self) -> &device::DeviceFleet {
+        &self.device_fleet
     }
 
     #[cfg(test)]
@@ -4789,66 +4768,33 @@ impl RightPanel {
         let (call, failure) = self
             .pull_request_opens
             .failure(&self.shown_page_of_profile())?;
-        let call = call.cloned();
-        let message = failure.message().to_owned();
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let border = to_hsla(self.tokens.shell_divider);
-        let button = |id: &'static str, ax: &'static str, label: &'static str, color| {
-            div()
-                .id(id)
-                .test_support()
-                .a11y_button(ax, label)
-                .flex_shrink_0()
-                .px_2()
-                .cursor_pointer()
-                .text_color(color)
-                .child(label)
+        let panel = cx.entity();
+        let retry = call.cloned().map(|call| {
+            let panel = panel.clone();
+            move |_: &mut Window, cx: &mut App| {
+                panel.update(cx, |this, cx| {
+                    cx.emit(RightPanelEvent::OpenPullRequest {
+                        owner: this.owner.clone(),
+                        call: Ok(call.clone()),
+                        answer: None,
+                    });
+                });
+            }
+        });
+        let dismiss = move |_: &mut Window, cx: &mut App| {
+            panel.update(cx, |this, cx| {
+                let page = this.shown_page_of_profile();
+                this.pull_request_opens.forget(&page);
+                cx.notify();
+            });
         };
-        Some(
-            h_flex()
-                .id("pull-request-failure")
-                .test_support()
-                .a11y_group("panel.pull-request-failure", message.clone())
-                .w_full()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(border)
-                .child(div().flex_1().min_w_0().text_color(fg).child(message))
-                .children(call.map(|call| {
-                    button(
-                        "pull-request-failure-retry",
-                        "panel.pull-request-failure.retry",
-                        "Retry",
-                        fg,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.emit(RightPanelEvent::OpenPullRequest {
-                            owner: this.owner.clone(),
-                            call: Ok(call.clone()),
-                            answer: None,
-                        });
-                    }))
-                }))
-                .child(
-                    button(
-                        "pull-request-failure-dismiss",
-                        "panel.pull-request-failure.dismiss",
-                        "Dismiss",
-                        muted,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let page = this.shown_page_of_profile();
-                        this.pull_request_opens.forget(&page);
-                        cx.notify();
-                    })),
-                )
-                .into_any_element(),
-        )
+        let message = failure.message().to_owned();
+        Some(pages::pull_request_failure(
+            message,
+            &self.tokens,
+            retry,
+            dismiss,
+        ))
     }
 
     fn handle_web_panel_host_action(
@@ -4875,18 +4821,10 @@ impl RightPanel {
             web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
                 cx.emit(RightPanelEvent::OpenPullRequestsOverview);
             }
-            web_host_bridge::HostPanelAction::OpenIssue { url, .. }
-            | web_host_bridge::HostPanelAction::OpenExternal { url } => open_external(url),
-            web_host_bridge::HostPanelAction::ConnectGitHub => {
-                if !conn_ui::in_test() {
-                    conn_ui::RT.spawn(async move {
-                        if let Ok(client) = conn_desktop::orbit::OrbitPullRequestsClient::live()
-                            && let Ok(started) = client.start_github_oauth().await
-                        {
-                            open_external(&started.authorize_url);
-                        }
-                    });
-                }
+            web_host_bridge::HostPanelAction::OpenIssue { .. }
+            | web_host_bridge::HostPanelAction::OpenExternal { .. }
+            | web_host_bridge::HostPanelAction::ConnectGitHub => {
+                pages::act_outside(action);
             }
             web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
                 cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
@@ -5017,63 +4955,16 @@ impl RightPanel {
                 }
                 host.into_any_element()
             }
-            None if id == addons::MISSION_CONTROL_ADDON_ID => {
-                self.missing_addon_state(id, MISSION_CONTROL_MISSING, cx)
-            }
-            None => {
-                self.missing_addon_state(id, format!("Add-on panel \"{id}\" is not installed."), cx)
-            }
+            None => pages::missing_addon_state(
+                id,
+                pages::missing_addon(id),
+                &self.addons,
+                &self.registration_retry_focus,
+                &self.card_clip,
+                &self.tokens,
+                cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
+            ),
         }
-    }
-
-    /// What a web panel's place shows without a page: why the profile left it without one
-    /// (not loaded yet, not registered, a configuration error, turned off), else `missing`. A
-    /// place that awaits its registration offers a Retry that reads the profile again.
-    fn missing_addon_state(
-        &self,
-        id: &str,
-        missing: impl Into<gpui_kit::SharedString>,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let addon = self.addons.iter().find(|addon| addon.manifest.id == id);
-        let reason = addon.and_then(addons::PanelAddon::unavailable_reason);
-        let message: gpui_kit::SharedString = match reason {
-            Some(reason) => reason.into(),
-            None => missing.into(),
-        };
-        if addon.is_some_and(addons::PanelAddon::awaits_registration) {
-            let name = addon.map_or(id, |addon| addon.manifest.name.as_str());
-            return div()
-                .relative()
-                .size_full()
-                .child(conn_panel_browser::load_error_view::render_load_error(
-                    conn_panel_browser::load_error_view::LoadErrorIds {
-                        view: format!("panel.unavailable.{id}").into(),
-                        view_ax: format!("panel.unavailable.{id}").into(),
-                        view_label: format!("{name} is unavailable").into(),
-                        retry: format!("panel-unavailable-retry-{id}").into(),
-                        retry_ax: format!("panel.unavailable.{id}.retry").into(),
-                    },
-                    conn_panel_browser::load_error_view::LoadErrorText {
-                        message: message.to_string(),
-                        detail: "Waiting for the Hub panel registry".to_owned(),
-                        address: None,
-                    },
-                    &self.registration_retry_focus,
-                    &self.card_clip,
-                    &self.tokens,
-                    cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
-                ))
-                .into_any_element();
-        }
-        div()
-            .id(gpui_kit::SharedString::from(format!(
-                "panel.unavailable.{id}"
-            )))
-            .a11y_group(format!("panel.unavailable.{id}"), message.clone())
-            .size_full()
-            .child(chrome::empty_state(&self.tokens, message))
-            .into_any_element()
     }
 
     /// The message a web panel's place shows instead of a page, if any.

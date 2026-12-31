@@ -1678,3 +1678,204 @@ fn an_agents_request_never_reconnects_the_mac_opened_before(cx: &mut TestAppCont
     assert_eq!(studio.asked(), ["nick", "mini"]);
     assert_eq!((nicks(), studio.viewers()), (1, 1));
 }
+
+/// Devices in a window of its own belongs to no thread: whatever machine the shown thread runs on,
+/// the window's fleet marks none as current and lists them in one order. The thread's own Devices
+/// marks its machine as before.
+#[gpui_kit::test]
+fn a_devices_window_marks_no_machine_of_the_shown_thread(cx: &mut TestAppContext) {
+    use crate::panels::header::WindowTarget;
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let hub = OrbitFleetClient::new(Arc::new(Hub));
+    let mut fleet = RT.block_on(hub.list_fleet(None)).unwrap();
+    fleet.nodes.push(node_target("mini"));
+    fleet.nodes.push(node_target("nick"));
+    let (_events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(hub.clone(), rx, cx);
+            app.set_fleet_for_test(fleet);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+            app.open_in_window(RightPanelTab::Device, &WindowTarget::New, cx);
+        })
+    });
+    cx.run_until_parked();
+    let group = cx.read(|cx| {
+        let groups = app.read(cx).panel_groups_for_test();
+        groups.read(cx).get().groups()[0].id().clone()
+    });
+    let (devices, view) = cx
+        .read(|cx| app.read(cx).panel_window_for_test(&group))
+        .expect("its window");
+    let screens = |cx: &mut TestAppContext, window: AnyWindowHandle| {
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let mut rows: Vec<_> = window
+                .elements()
+                .iter()
+                .filter_map(|row| {
+                    let name = row
+                        .label()?
+                        .strip_prefix("Open ")?
+                        .strip_suffix(" screen")?;
+                    Some((f32::from(row.bounds().top()) as i32, name.to_owned()))
+                })
+                .collect();
+            rows.sort();
+            rows.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+        })
+        .expect("Devices")
+    };
+    let mut orders = Vec::new();
+    // The thread runs on the VM task-42, then on the Mac mini, then on the Mac nick.
+    for (environment, current_vm, current_node) in [
+        ("factory", true, None),
+        ("mini", false, Some("mini")),
+        ("nick", false, Some("nick")),
+    ] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.show_threads_of_for_test(environment);
+                app.select_right_panel_tab(RightPanelTab::Device, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let shown = view.read(cx).links_for_test().fleet.clone();
+            assert_eq!(shown.current_node, None, "{environment}: the window's");
+            assert!(!shown.vms.is_empty(), "{environment}: the VM is listed");
+            assert!(!shown.vms.iter().any(|vm| vm.current), "{environment}");
+            let panel = app.read(cx).right_panel_for_test().read(cx);
+            let thread = panel.device_fleet_for_test();
+            assert_eq!(
+                thread.current_node.as_deref(),
+                current_node,
+                "{environment}"
+            );
+            assert!(thread.vms.iter().all(|vm| vm.current == current_vm));
+        });
+        orders.push(screens(cx, devices));
+        assert!(!screens(cx, window).is_empty(), "the thread's own Devices");
+    }
+    assert!(orders[0].len() >= 3, "{orders:?}");
+    assert_eq!(orders[0], orders[1]);
+    assert_eq!(orders[1], orders[2]);
+}
+
+/// A live screen keeps every press for its Mac. A menu open beside it closes all the same, in a
+/// window of its own as over the thread, and the Mac gets the press once, as without a menu.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_press_on_a_live_screen_closes_an_open_menu(cx: &mut TestAppContext) {
+    use crate::panels::header::WindowTarget;
+    use gpui_kit::point;
+    use gpui_kit::test::TestEventExt as _;
+    use std::sync::atomic::Ordering::SeqCst;
+    let studio = Studio::open(cx);
+    studio.screen.show_picture();
+    let bounds = |cx: &mut TestAppContext, window: AnyWindowHandle, of: &str| {
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let elements = window.elements();
+            let named = |element: &&gpui_kit::test::ElementSnapshot| {
+                let id = element.path().last().map(ToString::to_string);
+                element.label() == Some(of) || id.is_some_and(|id| id.starts_with(of))
+            };
+            elements.iter().find(named).map(|element| element.bounds())
+        })
+        .expect("the window")
+    };
+    let press = |cx: &mut TestAppContext, window: AnyWindowHandle, at, button| {
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, button, cx);
+            window.pointer_up(at, button, cx);
+        })
+        .expect("the window");
+        render_frames(cx, window);
+    };
+    // `tab` is the place of the Devices tab. Both menus open, or only the tab's.
+    let check = |cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str, menus: &[&str]| {
+        let before = studio.viewers();
+        click_row(cx, window, "Open mini screen", MouseButton::Left);
+        wait_until(cx, |cx| {
+            render_frames(cx, window);
+            studio.viewers() == before + 1 && labelled(cx, window, "Disconnect")
+        });
+        // The middle of the picture, under the screen's own bar.
+        let bar = bounds(cx, window, "vm-toolbar").expect("the live screen's bar");
+        let height = cx
+            .update_window(window, |_, window, _| window.viewport_size().height)
+            .expect("the window");
+        let at = point(bar.center().x, (bar.bottom() + height) / 2.0);
+        let presses = || studio.screen.presses.load(SeqCst);
+        // The first press that arrives says that the picture is there.
+        let start = presses();
+        wait_until(cx, |cx| {
+            press(cx, window, at, MouseButton::Left);
+            presses() > start
+        });
+        settle(cx);
+        for menu in menus {
+            for button in [MouseButton::Left, MouseButton::Right] {
+                let (trigger, with) = match *menu {
+                    "panel-tab-menu" => (tab, MouseButton::Right),
+                    _ => ("right-panel-add-btn", MouseButton::Left),
+                };
+                let from = bounds(cx, window, trigger).expect("what opens the menu");
+                press(cx, window, from.center(), with);
+                let open = bounds(cx, window, menu).expect("the menu is open");
+                assert!(!open.contains(&at), "beside {menu}");
+                let before = presses();
+                press(cx, window, at, button);
+                assert!(bounds(cx, window, menu).is_none(), "{menu} {button:?}");
+                wait_until(cx, |_| presses() > before);
+                settle(cx);
+                assert_eq!(presses(), before + 1, "{menu} {button:?}: once");
+            }
+        }
+    };
+
+    cx.update(|cx| {
+        studio.app.update(cx, |app, cx| {
+            app.open_in_window(RightPanelTab::Browser, &WindowTarget::New, cx);
+        });
+    });
+    cx.run_until_parked();
+    let group = cx.read(|cx| {
+        let groups = studio.app.read(cx).panel_groups_for_test();
+        groups.read(cx).get().groups()[0].id().clone()
+    });
+    cx.update(|cx| {
+        studio.app.update(cx, |app, cx| {
+            app.open_in_window(
+                RightPanelTab::Device,
+                &WindowTarget::Group(group.clone()),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let (window, _) = cx
+        .read(|cx| studio.app.read(cx).panel_window_for_test(&group))
+        .expect("its window");
+    check(
+        cx,
+        window,
+        "right-panel-tab-1-",
+        &["right-panel-add-menu", "panel-tab-menu"],
+    );
+
+    // The same Mac over the thread: its newest viewer has it.
+    studio.select_tab(cx, RightPanelTab::Device);
+    let place = cx.read(|cx| {
+        let tabs = studio.app.read(cx).right_panel_tabs();
+        let open = tabs.active_id().expect("an open tab");
+        tabs.ids().position(|id| id == open).expect("its place")
+    });
+    let tab = format!("right-panel-tab-{place}-");
+    check(cx, studio.window, &tab, &["panel-tab-menu"]);
+}

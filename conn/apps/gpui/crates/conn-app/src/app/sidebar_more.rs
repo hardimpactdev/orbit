@@ -195,13 +195,14 @@ impl SidebarState {
         }
     }
 
-    pub(super) fn save(&self) {
+    /// Writes the shelf choice and widths. Whether they are on disk.
+    pub(super) fn save(&self) -> bool {
         let Some(path) = self
             .prefs_path
             .as_ref()
             .filter(|_| crate::handover::saves_allowed())
         else {
-            return;
+            return true;
         };
         let json = SidebarPrefs {
             settled_expanded: self.settled_expanded,
@@ -217,9 +218,11 @@ impl SidebarState {
             std::fs::write(&tmp, json)?;
             std::fs::rename(&tmp, path)
         };
-        if let Err(err) = write() {
+        let written = write();
+        if let Err(err) = &written {
             eprintln!("sidebar: could not save {}: {err}", path.display());
         }
+        written.is_ok()
     }
 
     /// Reads the saved shelf choice and widths again (an update handover's outgoing app may

@@ -149,6 +149,8 @@ impl ConnMacApp {
         self.push_server_config(cx);
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+        let primary = self.connection.clone();
+        self.update_panel_windows(cx, |view, cx| view.set_connection(primary.as_ref(), cx));
         self.sync_chat(cx);
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);

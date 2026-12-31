@@ -438,6 +438,7 @@ impl ConnMacApp {
                 }
             }
             self.right_panel_add_menu_open = false;
+            self.panel_windows.tab_menu = None;
             self.panel_route_menu_open = false;
             self.seam_drag = None;
             self.layout.right_panel_tab = panel
@@ -572,6 +573,9 @@ impl ConnMacApp {
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)
+        });
+        self.update_panel_windows(cx, |view, cx| {
+            view.set_addons(std::sync::Arc::clone(&shared), cx);
         });
         self.schedule_recovered_panel_retry(cx);
         cx.notify();

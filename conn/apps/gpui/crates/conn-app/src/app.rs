@@ -53,6 +53,7 @@ mod offline;
 mod orbit;
 mod orchestrator_thread;
 pub(crate) mod panel_route;
+pub(crate) mod panel_windows;
 mod popovers;
 mod preview;
 mod project_icon;
@@ -97,6 +98,7 @@ mod threads;
 pub(crate) use self::handover_flow::{DeferredControl, HandoverUiState};
 #[cfg(test)]
 pub(crate) use self::preview::PreviewQuit;
+pub(crate) use self::render::input_activity_probe;
 pub(crate) use self::sidebar_more::PressMode;
 
 actions!(
@@ -443,6 +445,8 @@ pub(crate) struct ConnMacApp {
     pending_recovered_panel_owners: std::collections::BTreeSet<String>,
     /// Where every thread's panel is saved, and its pending and last writes.
     panel_saves: thread_panels::PanelSaves,
+    /// Panel groups in windows of their own.
+    panel_windows: panel_windows::PanelWindows,
     /// What the panels' tabs last shared with the user's other Macs.
     tab_sync: tab_sync::TabSync,
     /// Hosts the browser tabs for agents, as upstream's desktop does (`hostDesktopTab`).
@@ -752,6 +756,7 @@ impl ConnMacApp {
             }
             initial_right_panel_tabs = restored_panel.tabs;
         }
+        let panel_windows = panel_windows::PanelWindows::new(session_path.as_ref(), cx);
         let session_saves =
             session::SessionSaves::new(session_path, &session_state, Some(window.window_handle()));
         // The widths the user dragged the panels to last time (`useResizableWidth`).
@@ -1220,7 +1225,12 @@ impl ConnMacApp {
             ..Default::default()
         };
         let this = cx.entity().downgrade();
+        let main_window = window.window_handle();
         let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            // Another window's keys are not for the thread that shows here.
+            if window.window_handle() != main_window {
+                return;
+            }
             let _ = this.update(cx, |app, cx| app.intercept_keystroke(event, window, cx));
         });
         let threads = threads::Threads::new(device_db.clone());
@@ -1305,6 +1315,7 @@ impl ConnMacApp {
             thread_panels: ThreadPanels::default(),
             pending_recovered_panel_owners: std::collections::BTreeSet::new(),
             panel_saves: thread_panels::PanelSaves::new(thread_panels::thread_panels_file_path()),
+            panel_windows,
             tab_sync: tab_sync::TabSync::default(),
             preview_host: crate::preview_host::PreviewHost::new(
                 crate::live::RT.handle().clone(),
@@ -1435,6 +1446,7 @@ impl ConnMacApp {
         app.start_update_check_poll(window, cx);
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
+        app.restore_panel_windows(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
             // The realtime follower starts bound to the profile this device was bound to last
             // time, so the launch read's bind changes nothing and opens no second connection.

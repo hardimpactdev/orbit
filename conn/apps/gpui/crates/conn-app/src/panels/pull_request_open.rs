@@ -10,9 +10,14 @@ use std::fmt;
 
 use conn_state::PanelOwner;
 use conn_state::thread_tabs::{Destination, ForgeHost, Repository, WebUrl};
+use gpui_kit::{App, AsyncApp, Entity, WeakEntity};
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 
 use super::addons::PanelAddonTool;
+use super::web_panel::{
+    PAGE_LOAD_WAIT_TIMEOUT, TOOL_CALL_TIMEOUT, ToolCallContextScope, WebPanelHost,
+};
 
 const INSPECT: &str = "orbit_inspect";
 const NAVIGATE: &str = "orbit_navigate";
@@ -317,6 +322,80 @@ impl PullRequestFailure {
 impl fmt::Display for PullRequestFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.error.code(), self.message)
+    }
+}
+
+/// How long a page that is not there yet may take to load.
+const LOAD_WAIT: std::time::Duration = PAGE_LOAD_WAIT_TIMEOUT.saturating_mul(2);
+
+/// What Mission Control showed, or why the pull request is not there.
+pub(crate) type Opened = Result<Value, PullRequestFailure>;
+
+/// A Mission Control page that is about to get a [`PullRequestCall`]: it loads, and says what it
+/// offers.
+pub(crate) struct AskedPage {
+    page: WeakEntity<WebPanelHost>,
+    tools: oneshot::Receiver<Option<Vec<PanelAddonTool>>>,
+    loaded: oneshot::Receiver<()>,
+}
+
+impl AskedPage {
+    pub(crate) fn new(page: &Entity<WebPanelHost>, cx: &mut App) -> Self {
+        let (tools, loaded) = page.update(cx, |page, cx| {
+            page.make_page_for_agent(cx);
+            if page.page_needs_load() {
+                // Nothing else would load it. There is no document that could hold text.
+                page.reload(cx);
+            }
+            (
+                page.wait_for_tools(LOAD_WAIT, cx),
+                page.wait_for_load(LOAD_WAIT, cx),
+            )
+        });
+        Self {
+            page: page.downgrade(),
+            tools,
+            loaded,
+        }
+    }
+
+    /// Sends `call` once the page is there, unless `latest` says a later one took its place, and
+    /// believes only an answer that proves it.
+    pub(crate) async fn open(
+        self,
+        call: &PullRequestCall,
+        latest: impl Fn(&mut AsyncApp) -> bool,
+        cx: &mut AsyncApp,
+    ) -> Opened {
+        // A page that reports no tools in time still gets the call: it answers for itself.
+        let offered = self.tools.await.ok().flatten();
+        let _ = self.loaded.await;
+        let gone = || call.failed(PullRequestError::Superseded);
+        if !latest(cx) {
+            return Err(gone());
+        }
+        if offered.is_some_and(|tools| !call.offered_by(&tools)) {
+            return Err(call.failed(PullRequestError::Failed).because(
+                "This Mission Control cannot open pull requests yet. Update the Orbit panel.",
+            ));
+        }
+        let args = call.args.clone();
+        let answer = self.page.update(cx, |page, cx| {
+            let any = ToolCallContextScope::Any;
+            (!page.is_loading(cx))
+                .then(|| page.invoke_tool_with(call.tool, args, TOOL_CALL_TIMEOUT, any, cx))
+        });
+        let answer = answer
+            .map_err(|_| gone())?
+            .ok_or_else(|| call.failed(PullRequestError::Timeout))?;
+        let answer = answer.await.map_err(|_| gone())?;
+        if !latest(cx) {
+            return Err(gone());
+        }
+        match answer {
+            Ok(answer) => call.proven_by(&answer),
+            Err(error) => Err(call.failed(PullRequestError::of_call(&error))),
+        }
     }
 }
 

@@ -67,6 +67,7 @@ mod orchestrator_thread;
 mod panel_route;
 mod panel_state;
 mod panel_tab_bar;
+mod panel_windows;
 mod panels;
 mod panels_load_errors;
 mod panels_takeover;

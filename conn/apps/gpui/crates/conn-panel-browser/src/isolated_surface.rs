@@ -592,6 +592,18 @@ impl IsolatedSurface {
         self.annotator_surface = Some(PanelSurface { id, label, state });
     }
 
+    /// Takes the page out of the Annotator's reach.
+    pub(crate) fn withhold_from_annotator(&mut self) {
+        if let Some(surface) = self.annotator_surface.take() {
+            annotator_surfaces::remove(&surface.id);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn offers_annotator(&self) -> bool {
+        self.annotator_surface.is_some()
+    }
+
     /// The same Web Panel can change serving tabs without loading another document.
     pub(crate) fn invalidate_annotator(&self, cx: &mut Context<'_, Self>) {
         if let Some(surface) = &self.annotator_surface {

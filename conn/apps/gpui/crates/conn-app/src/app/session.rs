@@ -8,7 +8,7 @@
 //! is at hand and the last reading is kept.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -79,6 +79,8 @@ pub(super) struct SessionSaves {
     /// The latest write this app scheduled. Per app, so another app in the process (tests run many
     /// at once) never makes this one's write stale.
     write_gen: Arc<AtomicU64>,
+    /// The last background write failed, so [`Self::last_written`] is not on disk.
+    write_failed: Arc<AtomicBool>,
     /// Last snapshot written to disk (or loaded from disk at startup).
     pub(super) last_written: Option<SessionState>,
     /// Last snapshot already queued for the pending timer, so unchanged state is a zero-cost no-op.
@@ -113,6 +115,7 @@ impl SessionSaves {
         Self {
             path,
             write_gen: Arc::default(),
+            write_failed: Arc::default(),
             last_written: Some(loaded.clone()),
             last_scheduled: Some(loaded.clone()),
             latest_window: initial_window,
@@ -417,13 +420,17 @@ impl ConnMacApp {
         }
         let written = snapshot.clone();
         let write_gen = Arc::clone(&self.session_saves.write_gen);
+        let write_failed = Arc::clone(&self.session_saves.write_failed);
         let generation = next_session_write_gen(&write_gen);
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) =
-                    write_session_state_serialized(&write_gen, &path, &snapshot, generation)
-                {
-                    eprintln!("session_state: could not save {}: {err}", path.display());
+                match write_session_state_serialized(&write_gen, &path, &snapshot, generation) {
+                    Ok(landed) if landed => write_failed.store(false, Ordering::Release),
+                    Ok(_) => {}
+                    Err(err) => {
+                        write_failed.store(true, Ordering::Release);
+                        eprintln!("session_state: could not save {}: {err}", path.display());
+                    }
                 }
             })
             .detach();
@@ -433,8 +440,8 @@ impl ConnMacApp {
 
     /// Captures window bounds and focus (if a window is provided) and writes
     /// `session_state.json` synchronously right now. Used before restarting for an update so the
-    /// relaunched process sees the exact latest screen state.
-    pub(super) fn flush_session_state_now(&mut self, window: Option<&Window>, cx: &App) {
+    /// relaunched process sees the exact latest screen state. Whether it is on disk.
+    pub(super) fn flush_session_state_now(&mut self, window: Option<&Window>, cx: &App) -> bool {
         self.session_saves.scheduled = None;
         if let Some(window) = window {
             self.session_saves.latest_window = Some(capture_window_bounds(window, cx));
@@ -446,24 +453,31 @@ impl ConnMacApp {
             .clone()
             .filter(|_| crate::handover::saves_allowed())
         else {
-            return;
+            return true;
         };
         let snapshot = self.current_session_state(cx);
         if self.session_saves.last_written.as_ref() == Some(&snapshot) {
             // Ensure any in-flight background write for this snapshot has finished renaming.
             drain_session_write_lock();
-            return;
+            if !self.session_saves.write_failed.load(Ordering::Acquire) {
+                return true;
+            }
         }
         let write_gen = &self.session_saves.write_gen;
         let generation = next_session_write_gen(write_gen);
         match write_session_state_serialized(write_gen, &path, &snapshot, generation) {
             Ok(true) => {
+                self.session_saves
+                    .write_failed
+                    .store(false, Ordering::Release);
                 self.session_saves.last_written = Some(snapshot.clone());
                 self.session_saves.last_scheduled = Some(snapshot);
+                true
             }
-            Ok(false) => {}
+            Ok(false) => true,
             Err(err) => {
                 eprintln!("session_state: could not save {}: {err}", path.display());
+                false
             }
         }
     }
@@ -561,11 +575,29 @@ impl ConnMacApp {
         self.session_saves.quitting = true;
 
         // Flush every persisted state file synchronously before quitting so the relaunched
-        // version restores the exact screen state.
-        self.flush_session_state_now(Some(window), cx);
-        self.flush_drafts_sync(cx);
-        self.sidebar.save();
-        self.flush_thread_panels_sync(cx);
+        // version restores the exact screen state. What is not on disk would be lost, so this copy
+        // goes on instead.
+        if !self.flush_all_state_now(Some(window), cx) {
+            self.session_saves.quitting = false;
+            self.handover.state = super::HandoverUiState::Idle;
+            log::warn!("update_check: did not restart, as not all state could be saved");
+            let answer = window.prompt(
+                gpui_kit::PromptLevel::Warning,
+                "Conn did not restart",
+                Some(
+                    "Conn could not save its state to this Mac, so it did not restart for the \
+                     update. Check that the disk has space, then try again.",
+                ),
+                &["OK"],
+                cx,
+            );
+            cx.spawn(async move |_, _| {
+                let _ = answer.await;
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
 
         // The updated Conn reattaches to this one's browser host: leave it running.
         self.host_quit_mode = crate::runtime_warmup::HostQuitMode::Detach;
