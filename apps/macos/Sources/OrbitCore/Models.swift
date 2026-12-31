@@ -257,32 +257,67 @@ public struct AgentSnapshot: Codable, Sendable, Equatable {
 }
 
 public struct WhoAmIData: Codable, Sendable, Equatable {
+    /// The node's identity, which the agent stores. A Hub from before identities answers none.
+    public var id: String? = nil
     public let node: String
     public let ip: String
-    public let natsUrl: String
+    public var natsUrl: String? = nil
     public let subjectPrefix: String
+    /// The Hub's HTTP origin. A Hub that has none configured answers none.
+    public var hubUrl: String? = nil
     /// The Hub's ed25519 public key, which the agent pins. A Hub from before the key answers none.
     public var hubPublicKey: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case node, ip
+        case id, node, ip
         case natsUrl = "nats_url"
         case subjectPrefix = "subject_prefix"
+        case hubUrl = "hub_url"
         case hubPublicKey = "hub_public_key"
     }
 }
 
+/// The node's one private key, under either name or both.
 public struct SelfEnrollCredentials: Codable, Sendable, Equatable {
-    public let natsSeed: String
+    public var natsSeed: String? = nil
+    public var nodeSeed: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case natsSeed = "nats_seed"
+        case nodeSeed = "node_seed"
     }
 }
 
+/// An enrollment the agent can use. Decoding refuses any other, and no refusal repeats a value from the answer.
 public struct SelfEnrollEnvelope: Codable, Sendable, Equatable {
     public let data: WhoAmIData
     public let credentials: SelfEnrollCredentials
+
+    public init(from decoder: Decoder) throws {
+        let answer = try decoder.container(keyedBy: CodingKeys.self)
+        data = try answer.decode(WhoAmIData.self, forKey: .data)
+        credentials = try answer.decodeIfPresent(SelfEnrollCredentials.self, forKey: .credentials) ?? .init()
+        if let problem { throw AgentClientError.hubRequest(problem) }
+    }
+
+    /// The agent's own rule (`HubAccess` in `crates/agent/src/macos/ipc.rs`), told before anything reaches the agent.
+    private var problem: String? {
+        func missing(_ text: String?) -> Bool { text?.isEmpty ?? true }
+        let (natsSeed, nodeSeed) = (credentials.natsSeed, credentials.nodeSeed)
+        if missing(natsSeed), missing(nodeSeed) { return "The Hub's enrollment answer has no node key." }
+        if let natsSeed, let nodeSeed, natsSeed != nodeSeed {
+            return "The Hub's enrollment answer has two different node keys."
+        }
+        if let url = data.hubUrl, !HubOrigin.isValid(url) {
+            return "The Hub's enrollment answer has an invalid Hub address."
+        }
+        if missing(data.natsUrl) || missing(natsSeed) {
+            if missing(data.hubUrl) { return "The Hub's enrollment answer has no Hub address." }
+            if missing(data.hubPublicKey) { return "The Hub's enrollment answer has no Hub public key." }
+            if missing(nodeSeed) { return "The Hub's enrollment answer has no node key." }
+        }
+        return nil
+    }
 }
 
 public struct ApiEnvelope<T: Codable & Sendable>: Codable, Sendable {
