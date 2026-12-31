@@ -225,14 +225,18 @@ pub(in crate::executor) fn sync_head(ctx: &Context, params: &Value) -> Result<Va
     bundle_ensure(&NodeSystem::new(), &bundle).map_err(|_| unavailable())?;
     cancellation::checkpoint()?;
     let guest = format!("/tmp/orbit-sync-{}.bundle", uuid::Uuid::new_v4());
-    incus::push_node_file(
+    if incus::push_node_file(
         &project,
         &name,
         path,
         &guest,
         (AGENT_UID, AGENT_UID, "0600"),
     )
-    .map_err(|_| unavailable())?;
+    .is_err()
+    {
+        let _ = incus::remove_file(&project, &name, &guest);
+        return Err(unavailable());
+    }
     let argv = task_sync::linux_argv(&order, &guest);
     let command = LocalCommand {
         argv: &argv,
@@ -297,14 +301,18 @@ pub(in crate::executor) fn fetch_merge_base(
     bundle_ensure(&system, &bundle).map_err(|_| failed())?;
     cancellation::checkpoint()?;
     let guest = format!("/tmp/orbit-merge-{}.bundle", uuid::Uuid::new_v4());
-    incus::push_node_file(
+    if incus::push_node_file(
         &project,
         &name,
         path,
         &guest,
         (AGENT_UID, AGENT_UID, "0600"),
     )
-    .map_err(|_| failed())?;
+    .is_err()
+    {
+        let _ = incus::remove_file(&project, &name, &guest);
+        return Err(failed());
+    }
     let tracking = format!("refs/remotes/origin/{}", order.base_branch);
     let fetched = FetchInput::bundle(WORKSPACE, &guest, &reference, &tracking, Some(at.clone()))
         .and_then(|input| orbit_git::fetch(&system, &input));

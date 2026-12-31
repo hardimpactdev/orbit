@@ -1370,6 +1370,104 @@ async fn queue_reentry_clears_a_permanent_enqueue_refusal_and_its_attention() {
     .await;
 }
 
+#[tokio::test]
+async fn delayed_enqueued_event_does_not_auto_enqueue_before_dequeue_arrives() {
+    // Task PR: green and currently out of queue with no hold recorded yet (human dequeued,
+    // `dequeued` webhook delayed). A delayed `enqueued` event must never auto-re-enqueue it.
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let _task = published(&s, &github).await;
+        github.lock().unwrap().no_merge_queue = false;
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert!(enqueues(&github).is_empty(), "{:?}", enqueues(&github));
+    })
+    .await;
+
+    // Standalone PR: same invariant on a non-Orbit repository.
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        github.lock().unwrap().no_merge_queue = false;
+        let event = json!({"action":"enqueued","pull_request":{"number":70,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &event, "ignored").await;
+        assert!(enqueues(&github).is_empty(), "{:?}", enqueues(&github));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_reconcile_records_concurrent_dequeue_during_ci_read_without_reenqueue() {
+    use tokio::sync::Notify;
+
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.pause_checks = Some((started.clone(), resume.clone()));
+        }
+        let opened = json!({"action":"opened","pull_request":{"number":70,"head":{"sha":HEAD}}});
+        let dequeued = json!({
+            "action": "dequeued",
+            "reason": "MANUAL",
+            "pull_request": {"number": 70, "head": {"sha": HEAD}}
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dequeue_go = Arc::new(Notify::new());
+            let dq_go = dequeue_go.clone();
+            tokio::join!(
+                super::webhook::deliver_signed(&s, "pull_request", &opened),
+                async {
+                    dq_go.notified().await;
+                    super::webhook::deliver_signed(&s, "pull_request", &dequeued).await;
+                },
+                async {
+                    started.notified().await;
+                    dequeue_go.notify_one();
+                    // Wait until `record(Dequeued)` commits MANUAL while the slow CI read is still paused.
+                    loop {
+                        let reason = db::sql(
+                            "SELECT dequeued_reason FROM task_pull_state WHERE pull_request = 70",
+                        )
+                        .unwrap()
+                        .scalar::<String>()
+                        .await
+                        .unwrap();
+                        if reason.as_deref() == Some("MANUAL") {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    resume.notify_one();
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert!(
+            enqueues(&github).is_empty(),
+            "concurrent manual dequeue during standalone CI read must prevent re-enqueue: {:?}",
+            enqueues(&github)
+        );
+        let reason = db::sql("SELECT dequeued_reason FROM task_pull_state WHERE pull_request = 70")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("MANUAL"));
+    })
+    .await;
+}
+
 /// Standalone trusted-author pull requests record a permanent enqueue refusal hold instead of
 /// failing the post-error reread with `outside_author`, so repeated ticks issue only one enqueue.
 #[tokio::test]

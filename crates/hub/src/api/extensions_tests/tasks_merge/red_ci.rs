@@ -4792,6 +4792,96 @@ async fn queue_reentry_during_eviction_ci_never_withdraws_or_records_a_retry() {
     }
 }
 
+#[tokio::test]
+async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group() {
+    let group2 = "9999999999999999999999999999999999999999";
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let _task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: evicted (dequeue arrived; GROUP destruction delayed).
+        evict(&s, false).await;
+        // Manual re-entry clears cycle 0 and advances queue_cycle.
+        github.lock().unwrap().queued.push(61);
+        let enqueued =
+            json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        accepted(&s, "pull_request", &enqueued, "ignored").await;
+        // Cycle 1: evicted again with group2.
+        github.lock().unwrap().queued.clear();
+        evict(&s, false).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits
+                .insert(group2, vec![("lint", "completed", Some("success"))]);
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+        }
+        let destroyed_g2 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":group2}});
+        deliver_signed(&s, "merge_group", &destroyed_g2).await;
+
+        // Now delayed cycle-0 destruction for GROUP arrives: must NOT overwrite group2.
+        let destroyed_g1 = json!({"action":"destroyed", "reason":"dequeued", "merge_group":{
+            "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main","head_sha":GROUP}});
+        deliver_signed(&s, "merge_group", &destroyed_g1).await;
+
+        let stored = db::sql(
+            "SELECT dequeued_group_sha, queue_cycle FROM task_pull_state WHERE pull_request = 61",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        let stored_group: Option<String> = stored.try_get(0).unwrap();
+        let stored_cycle: i64 = stored.try_get(1).unwrap();
+        assert_eq!(stored_group.as_deref(), Some(group2));
+        assert_eq!(stored_cycle, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paused_bare_eviction_does_not_act_after_reentry_and_second_bare_eviction() {
+    use tokio::sync::Notify;
+
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        // Cycle 0: bare CI eviction (no destroyed group recorded).
+        evict(&s, false).await;
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        github.lock().unwrap().pause_checks = Some((started.clone(), resume.clone()));
+
+        // Start a tick that reads cycle 0's bare eviction and pauses during CI read.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(tick(), async {
+                started.notified().await;
+                // Re-enter (advances queue_cycle to 1) while paused, then evict again bare on cycle 1.
+                github.lock().unwrap().queued.push(61);
+                let enqueued =
+                    json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+                deliver_signed(&s, "pull_request", &enqueued).await;
+                github.lock().unwrap().queued.clear();
+                evict(&s, false).await;
+                resume.notify_one();
+            });
+        })
+        .await
+        .unwrap();
+        crate::extensions::settle_background().await;
+        // Cycle 0's paused bare eviction must not have recorded a fix-up round for cycle 1.
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "stale bare eviction from cycle 0 must not act on cycle 1"
+        );
+    })
+    .await;
+}
+
 /// A merge-queue eviction caused by an unrelated file (such as another PR ahead in the merge queue)
 /// goes through the same attribution path as PR checks: it flags `check_failed` attention without
 /// redrafting, revoking approval, or waking the implementer, and subsequent ticks do not flap it

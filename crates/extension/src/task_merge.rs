@@ -300,7 +300,7 @@ pub enum MergeEvent {
         /// Its new tip.
         head: Commit,
     },
-    /// A pull request became ready, changed its head or entered the queue.
+    /// A pull request became ready or changed its head.
     PullRequest {
         /// Number in the Project's repository.
         number: u64,
@@ -308,6 +308,12 @@ pub enum MergeEvent {
         head: Commit,
         /// The pull request was reopened: a fresh request to queue it, which ends a manual dequeue's hold.
         reopened: bool,
+    },
+    /// GitHub added a pull request to its merge queue. Refreshes live queue membership for held
+    /// pull requests without triggering admission.
+    Enqueued {
+        /// Number in the Project's repository.
+        number: u64,
     },
     /// A pull request closed as merged and may unblock its dependency group.
     Merged {

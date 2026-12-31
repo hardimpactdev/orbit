@@ -308,16 +308,10 @@ pub(super) async fn hold(
     }
     // Reading the base and its logs can outlive a merge group. A superseded
     // eviction cannot open a repair on behalf of this pull request.
-    let _lock = if let red_ci::Checked::Group(group) = red.checked {
+    let _lock = if let (red_ci::Checked::Group(_), Some(eviction)) = (red.checked, &red.eviction) {
         let lock = host.lock(TASKS, &red.task.to_string()).await?;
-        if !super::reactive::current_eviction(
-            host,
-            red.repository,
-            red.number,
-            red.head,
-            Some(group),
-        )
-        .await?
+        if !super::reactive::current_eviction(host, red.repository, red.number, red.head, eviction)
+            .await?
         {
             return Ok(Shared::Own);
         }

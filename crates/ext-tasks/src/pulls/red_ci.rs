@@ -115,6 +115,8 @@ pub(super) struct RedCi<'a> {
     /// GitHub's ID of the repository, which reads a job's log.
     pub repository_id: Option<u64>,
     pub checked: Checked<'a>,
+    /// Queue cycle and destroyed group for an eviction read; `None` for ordinary head checks.
+    pub eviction: Option<super::reactive::EvictionCycle>,
     pub ci: &'a super::Ci,
 }
 
@@ -390,7 +392,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         }
         acted
     } else {
-        handle(red.repository.project, red.number, feedback).await?
+        handle_checked(
+            red.repository.project,
+            red.number,
+            feedback,
+            red.eviction.as_ref(),
+        )
+        .await?
     };
     // A real fix-up round ends a wait for shared repairs or for CI infrastructure.
     if round
@@ -433,13 +441,8 @@ pub(super) async fn published(
     red: &RedCi<'_>,
 ) -> HostResult<bool> {
     let project = red.repository.project;
-    let group = match red.checked {
-        Checked::Head => None,
-        Checked::Group(group) => Some(Some(group)),
-        Checked::Evicted(_) => Some(None),
-    };
-    if let Some(group) = group
-        && !super::reactive::current_eviction(host, red.repository, red.number, red.head, group)
+    if let Some(eviction) = &red.eviction
+        && !super::reactive::current_eviction(host, red.repository, red.number, red.head, eviction)
             .await?
     {
         return Ok(false);
@@ -840,6 +843,15 @@ pub(super) async fn handle(
     number: u64,
     feedback: GitHubFeedback,
 ) -> HostResult<bool> {
+    handle_checked(project, number, feedback, None).await
+}
+
+async fn handle_checked(
+    project: i64,
+    number: u64,
+    feedback: GitHubFeedback,
+    eviction_cycle: Option<&super::reactive::EvictionCycle>,
+) -> HostResult<bool> {
     // Red CI comes from the repository's own checks, not from an account.
     if !matches!(feedback.source, FeedbackSource::Checks(_))
         && !laravel::config()
@@ -848,7 +860,7 @@ pub(super) async fn handle(
     {
         return Ok(false);
     }
-    match apply(project, number, feedback).await {
+    match apply(project, number, feedback, eviction_cycle).await {
         Err(error)
             if matches!(
                 error.code,
@@ -864,7 +876,12 @@ pub(super) async fn handle(
     }
 }
 
-async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResult<bool> {
+async fn apply(
+    project: i64,
+    number: u64,
+    feedback: GitHubFeedback,
+    eviction_cycle: Option<&super::reactive::EvictionCycle>,
+) -> HostResult<bool> {
     let (host, reviews) = resolve_services().await?;
     enabled(&*host).await?;
     let matches = reviews
@@ -920,13 +937,16 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
         if !reviews.admits_feedback(task, &feedback).await? {
             return Ok(false);
         }
-        if let Some(eviction) = &feedback.eviction {
+        if feedback.eviction.is_some() {
+            let Some(eviction) = eviction_cycle else {
+                return Ok(false);
+            };
             if !super::reactive::current_eviction(
                 &*host,
                 &repository,
                 number,
                 &publication.commit,
-                eviction.group.as_ref(),
+                eviction,
             )
             .await?
             {

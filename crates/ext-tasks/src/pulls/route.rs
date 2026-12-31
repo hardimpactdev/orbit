@@ -295,7 +295,7 @@ pub(super) async fn refresh(
     host: &dyn Host,
     mut target: Target<'_>,
     base_branch: &str,
-    evicted_group: Option<&Commit>,
+    eviction: Option<&super::reactive::EvictionCycle>,
     trigger: RefreshTrigger,
 ) -> HostResult<bool> {
     let group = tasks::find(target.task).await?;
@@ -311,7 +311,7 @@ pub(super) async fn refresh(
     // A green published head evicted for a red merge group is judged by that group's CI so a
     // merge-group attention or pending rerun is not cleared on the very next read.
     if ci.green
-        && let Some(evicted) = evicted_group
+        && let Some(evicted) = eviction.and_then(|e| e.group.as_ref())
     {
         ci = Ci::read(target.repository, base_branch, evicted.clone()).await?;
         using_evicted_group = true;
@@ -319,12 +319,15 @@ pub(super) async fn refresh(
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
     if using_evicted_group {
+        let Some(eviction) = eviction else {
+            return Ok(false);
+        };
         if !super::reactive::current_eviction(
             host,
             target.repository,
             target.number,
             target.head,
-            evicted_group,
+            eviction,
         )
         .await?
         {
@@ -725,13 +728,13 @@ pub(super) async fn elsewhere(
     let worker = Arc::clone(host);
     let (task, number) = (red.task, red.number);
     let (head, repository) = (red.head.clone(), red.repository.clone());
-    let evicted_group = target.eviction.then(|| red.ci.head.clone());
+    let eviction = red.eviction.clone();
     host.start_internal_operation(
         RETRY,
         lock,
         Box::pin(async move {
             let target = Target {
-                eviction: evicted_group.is_some(),
+                eviction: eviction.is_some(),
                 task,
                 number,
                 head: &head,
@@ -742,8 +745,15 @@ pub(super) async fn elsewhere(
                 .await;
             // The rerun request can outlive its queue cycle too. Its answer must
             // never reopen attention or leave a pending retry on the new entry.
-            if let Some(group) = &evicted_group
-                && !super::reactive::current_eviction(&*worker, &repository, number, &head, Some(group)).await?
+            if let Some(eviction) = &eviction
+                && !super::reactive::current_eviction(
+                    &*worker,
+                    &repository,
+                    number,
+                    &head,
+                    eviction,
+                )
+                .await?
             {
                 return retry::settle(target.pull(), head.as_str(), State::Cleared).await;
             }
