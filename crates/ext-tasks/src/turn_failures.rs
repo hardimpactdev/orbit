@@ -33,6 +33,21 @@ fn word(text: Option<&str>) -> Option<String> {
     text.and_then(orbit_redact::plain_word)
 }
 
+/// The exact tool refusal safe to log, and its subcode (or the tool if no code was given).
+/// A plain word must match in full, including any whitespace the redactor would trim.
+pub(crate) fn refused_tool(error: &Refusal) -> Option<(&str, &str)> {
+    let refusal = error
+        .message
+        .strip_prefix("conn.prompt_refused: Conn refused ")?;
+    let plain = |word: &str| orbit_redact::plain_word(word).as_deref() == Some(word);
+    let code = match refusal.split_once(' ') {
+        None => refusal,
+        Some((tool, code)) if plain(tool) => code.strip_prefix('(')?.strip_suffix(')')?,
+        Some(_) => return None,
+    };
+    plain(code).then_some((refusal, code))
+}
+
 impl TurnFailure {
     /// What Conn said about a failed run. A missing reason is unknown.
     pub(crate) fn from_conn(
@@ -64,10 +79,28 @@ impl TurnFailure {
         }
     }
 
-    /// Why a turn's prompt did not go out, with the last part of the refusal's code. The message can hold a provider's or
-    /// a person's text, so it is never read.
+    /// Only known agent envelopes can refine a generic dispatch error. Never keep their free text.
     pub(crate) fn dispatch(error: &Refusal) -> Self {
-        let reason = match error.code {
+        let code = match error.code {
+            "conn.prompt_failed" if error.message.starts_with("conn.provider_cli_missing:") => {
+                "conn.provider_cli_missing"
+            }
+            "conn.prompt_failed" if error.message.starts_with("conn.instance_unavailable:") => {
+                "conn.instance_unavailable"
+            }
+            "conn.prompt_failed" => {
+                if let Some((_, code)) = refused_tool(error) {
+                    return Self {
+                        reason: TurnFailureReason::DispatchFailed,
+                        class: Some("prompt_refused".into()),
+                        code: Some(code.to_owned()),
+                    };
+                }
+                error.code
+            }
+            code => code,
+        };
+        let reason = match code {
             "tasks.instance_unavailable" | "conn.instance_unavailable" => {
                 TurnFailureReason::InstanceUnavailable
             }
@@ -80,7 +113,7 @@ impl TurnFailure {
         Self {
             reason,
             class: None,
-            code: word(error.code.rsplit('.').next()),
+            code: word(code.rsplit('.').next()),
         }
     }
 }
@@ -404,6 +437,76 @@ mod tests {
             assert_eq!(failure.class, None);
             assert!(!failure.reason.transient(), "{code}");
             assert!(!format!("{failure:?}").contains("synthetic"), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_keeps_only_exact_agent_subcodes() {
+        use TurnFailureReason::{DispatchFailed, InstanceUnavailable};
+        let dispatch = |message: &str| {
+            TurnFailure::dispatch(&Refusal::new(502, "conn.prompt_failed", message))
+        };
+        for (message, reason, class, code) in [
+            (
+                "conn.prompt_refused: Conn refused open_folder (folder_owned_by_other_project)",
+                DispatchFailed,
+                Some("prompt_refused"),
+                "folder_owned_by_other_project",
+            ),
+            (
+                "conn.prompt_refused: Conn refused open_folder",
+                DispatchFailed,
+                Some("prompt_refused"),
+                "open_folder",
+            ),
+            (
+                "conn.provider_cli_missing: TOKEN=synthetic-test-value",
+                DispatchFailed,
+                None,
+                "provider_cli_missing",
+            ),
+            (
+                "conn.instance_unavailable: /srv/private",
+                InstanceUnavailable,
+                None,
+                "instance_unavailable",
+            ),
+        ] {
+            let failure = dispatch(message);
+            assert_eq!(
+                (
+                    failure.reason,
+                    failure.class.as_deref(),
+                    failure.code.as_deref()
+                ),
+                (reason, class, Some(code))
+            );
+        }
+        let generic = dispatch("untrusted");
+        for suffix in [
+            "",
+            "tool (code) trailing",
+            "tool ( code)",
+            "tool (code )",
+            "tool (code",
+            "tool ()",
+            "tool  (code)",
+            "tool (TOKEN=synthetic-test-value)",
+            "/srv/private (code)",
+            "tool\n",
+        ] {
+            assert_eq!(
+                dispatch(&format!("conn.prompt_refused: Conn refused {suffix}")),
+                generic
+            );
+        }
+        for message in [
+            "prefix conn.provider_cli_missing:",
+            "conn.instance_unavailable_extra:",
+            "conn.prompt_refused: denied",
+            "conn.other: Conn refused tool",
+        ] {
+            assert_eq!(dispatch(message), generic);
         }
     }
 

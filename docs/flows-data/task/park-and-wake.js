@@ -164,6 +164,7 @@
       "        I--xG: 503 instance.wake_failed<br/>the wake's error",
       "        G->>D: Clear the wake request and flag needs_attention<br/>wake_failed · the wake's error · step kept",
       "        %%> What it does:",
+      "        %%> - a wake to probe an accepted turn marked `node_offline` keeps that flag and the run intact. It schedules no wake retry",
       "        %%> - if the Mac may have started the VM before the failure, the slot stays held. A later refusal by an outdated agent proves nothing about that earlier start, so it does not release the slot",
       "        %%> - the step does not start, so no turn is sent to a sleeping task instance and the task never ends a round as an unexplained `turn_failed`",
       "        %%> - the step stays recorded; `task:start` on the flagged task requests the wake again and the wake's end resumes the step; a Hub restart leaves a flagged task for `task:start`",

@@ -199,6 +199,9 @@ pub(crate) struct Fake {
     pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
+    /// While set, the next `task_turn` notifies `turn_entered` and waits until notified.
+    pub(super) turn_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) turn_entered: Arc<tokio::sync::Notify>,
     /// How the task Instance refuses to fetch a conflict round's base, while set.
     pub(super) merge_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
@@ -962,6 +965,11 @@ impl Host for Fake {
             };
             self.targets.lock().unwrap().push(target.clone());
             let turn = self.called("task_turn");
+            let gate = self.turn_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                self.turn_entered.notify_one();
+                gate.notified().await;
+            }
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }

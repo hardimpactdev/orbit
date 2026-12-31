@@ -136,6 +136,12 @@ impl Row {
             .filter(|attention| !attention.reason.owner_unreachable())
     }
 
+    pub(crate) fn node_offline(&self) -> bool {
+        self.attention
+            .as_ref()
+            .is_some_and(|a| a.reason == AttentionReason::NodeOffline)
+    }
+
     /// Whether the task's attention is only about its owner, whom no event reaches.
     pub(crate) fn owner_unreachable(&self) -> bool {
         self.attention.is_some() && self.hold().is_none()

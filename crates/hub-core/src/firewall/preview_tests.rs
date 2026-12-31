@@ -54,6 +54,7 @@ fn rule(id: i64, action: &str, port: &str, source: &str) -> Rule {
         protocol: "tcp".into(),
         port: port.into(),
         status: status::ACTIVE.into(),
+        waiting: false,
         error_code: None,
         drift: "in_sync".into(),
         drift_at: None,

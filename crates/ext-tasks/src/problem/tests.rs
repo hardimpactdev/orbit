@@ -250,8 +250,8 @@ async fn attention_is_a_problem_once_no_retry_and_no_agent_is_left(_app: Applica
             for (attempts, error, waits) in [
                 (0, Some("refused"), true),
                 (budget - 1, Some("refused"), true),
-                // The last attempt runs, then it failed too.
-                (budget, None, true),
+                // A claimed stall resend retains only the spent budget, even without an error.
+                (budget, None, *kind != RetryKind::StalledTurn),
                 (budget, Some("refused"), false),
             ] {
                 store::sql(

@@ -15,7 +15,7 @@ use crate::Failure;
 /// The socket of a system Incus, used when the input names none.
 pub(crate) const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
 /// Where Incus mounts each storage pool; a pool whose source is a disk image or block device is reached here.
-pub(crate) const STORAGE_POOLS: &str = "/var/lib/incus/storage-pools";
+pub const STORAGE_POOLS: &str = "/var/lib/incus/storage-pools";
 /// The instance key that records the snapshot a copy came from, as `<project>/<instance>/<snapshot>`.
 pub(crate) const SOURCE_KEY: &str = "user.source_snapshot";
 /// The code for a root the walk could not shift back.

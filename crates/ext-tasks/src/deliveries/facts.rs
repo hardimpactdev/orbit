@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     model::{AttentionReason, GateKind, TaskStatus},
     owner::Owner,
-    publish,
+    problem, publish, retries,
     store::{self, Row, sql},
     tasks,
     workflow::gate::{self, Paused},
@@ -24,6 +24,14 @@ pub(super) struct Seen {
     instance: Option<i64>,
     gate_since: Option<DateTime<Utc>>,
     attention_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    attention_retried: bool,
+    #[serde(default)]
+    hold_reason: Option<String>,
+    #[serde(default)]
+    hold_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    hold_head: Option<String>,
 }
 
 pub(super) struct Facts {
@@ -31,6 +39,7 @@ pub(super) struct Facts {
     updated_at: String,
     gate: Option<Paused>,
     attention: Option<AttentionReason>,
+    hold_explanation: Option<&'static str>,
     ended: Option<TaskEventKind>,
 }
 
@@ -45,6 +54,9 @@ impl Facts {
         let instance = Instance::of(row.id).await?;
         let standing = gate::standing(row.id).await?;
         let pull = publish::pull_request(row.id).await?;
+        let hold = pull
+            .as_ref()
+            .and_then(|pull| problem::immediate_hold(row, pull.commit.as_str()));
         let gate = standing.gate;
         let task = DeliveredTask {
             task_id: row.id,
@@ -86,10 +98,15 @@ impl Facts {
                 instance: instance.map(|instance| instance.id),
                 gate_since: gate.as_ref().map(|gate| gate.since),
                 attention_since: row.attention.as_ref().map(|attention| attention.since),
+                attention_retried: attention_retried(row).await?,
+                hold_reason: hold.map(|(hold, _)| hold.reason.clone()),
+                hold_since: hold.map(|(hold, _)| hold.since),
+                hold_head: hold.and_then(|(hold, _)| hold.head.clone()),
             },
             updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
             gate,
             attention: row.attention.as_ref().map(|attention| attention.reason),
+            hold_explanation: hold.map(|(_, explanation)| explanation),
             ended: match status {
                 TaskStatus::Completed => Some(TaskEventKind::Merged),
                 TaskStatus::Cancelled | TaskStatus::Failed => Some(TaskEventKind::Cancelled),
@@ -108,13 +125,24 @@ impl Facts {
             return Some(ended);
         }
         let now = &self.seen;
-        if let Some(failed) = self.attention.and_then(failure_event)
+        if !now.attention_retried
+            && let Some(failed) = self.attention.and_then(failure_event)
             && before.is_none_or(|before| {
-                before.attention_since != now.attention_since
+                before.attention_retried
+                    || before.attention_since != now.attention_since
                     || before.task.attention_reason != now.task.attention_reason
             })
         {
             return Some(failed);
+        }
+        if now.hold_reason.is_some()
+            && before.is_none_or(|before| {
+                before.hold_reason != now.hold_reason
+                    || before.hold_since != now.hold_since
+                    || before.hold_head != now.hold_head
+            })
+        {
+            return Some(TaskEventKind::MergeHeld);
         }
         if let Some(gate) = &self.gate
             && before.is_none_or(|before| {
@@ -185,6 +213,33 @@ impl Facts {
             }
             // The watchdog writes this one: only it knows the turn.
             TaskEventKind::TurnStalled => "has an inactive agent turn".into(),
+            TaskEventKind::NeedsAttention => match self.attention {
+                Some(AttentionReason::NodeOffline) => {
+                    "cannot reach its node. Start the task again when the node is online"
+                }
+                Some(AttentionReason::MissingReceipt) => "stopped without a valid receipt",
+                Some(AttentionReason::WakeFailed) => "could not wake its task instance",
+                Some(AttentionReason::ReviewLimit) => "reached its review limit",
+                Some(AttentionReason::UnsavedWork) => "has unsaved work on its task instance",
+                Some(AttentionReason::BlockerEnded) => {
+                    "is blocked by a task that ended without completing"
+                }
+                Some(AttentionReason::MergeRefused) => "could not merge its pull request",
+                Some(AttentionReason::PullRequestMerged) => {
+                    "had its pull request merged before work ended"
+                }
+                Some(AttentionReason::CleanupFailed) => {
+                    "could not remove its task instance after merging"
+                }
+                _ => unreachable!("only stopped tasks raise needs_attention"),
+            }
+            .into(),
+            TaskEventKind::MergeHeld => {
+                return hold_summary(
+                    &task.task_key,
+                    self.hold_explanation.expect("an immediate hold"),
+                );
+            }
             TaskEventKind::PrPublished => "published its pull request".into(),
             TaskEventKind::TurnFailed => "needs attention after an agent turn failed".into(),
             TaskEventKind::StartFailed => "could not start".into(),
@@ -213,13 +268,60 @@ fn gate_event(kind: GateKind) -> TaskEventKind {
     }
 }
 
+fn hold_summary(key: &str, explanation: &str) -> String {
+    format!("{key} is waiting to merge. {explanation}")
+}
+
+/// A failure stays silent while an automatic retry, a durable start or wake request, or an active
+/// in-process recovery covers it.
+async fn attention_retried(row: &Row) -> HostResult<bool> {
+    if let Some(attention) = &row.attention {
+        let kinds = retries::retried_by(attention.reason);
+        if !kinds.is_empty() && super::is_recovering(row.id).await {
+            return Ok(true);
+        }
+        if matches!(
+            attention.reason,
+            AttentionReason::WakeFailed
+                | AttentionReason::PublishFailed
+                | AttentionReason::TurnFailed
+        ) && store::wake_requested(row.id).await?
+        {
+            return Ok(true);
+        }
+        if attention.reason == AttentionReason::StartFailed
+            && store::start_record(row.id)
+                .await?
+                .is_some_and(|start| start.requested)
+        {
+            return Ok(true);
+        }
+        return retries::active(row.id, kinds).await;
+    }
+    Ok(false)
+}
+
 fn failure_event(reason: AttentionReason) -> Option<TaskEventKind> {
     match reason {
         AttentionReason::TurnFailed => Some(TaskEventKind::TurnFailed),
         AttentionReason::StartFailed => Some(TaskEventKind::StartFailed),
         AttentionReason::CheckFailed => Some(TaskEventKind::CheckFailed),
         AttentionReason::PublishFailed => Some(TaskEventKind::PublishFailed),
-        _ => None,
+        AttentionReason::NodeOffline
+        | AttentionReason::MissingReceipt
+        | AttentionReason::WakeFailed
+        | AttentionReason::ReviewLimit
+        | AttentionReason::UnsavedWork
+        | AttentionReason::BlockerEnded
+        | AttentionReason::MergeRefused
+        | AttentionReason::PullRequestMerged
+        | AttentionReason::CleanupFailed => Some(TaskEventKind::NeedsAttention),
+        AttentionReason::AgentQuestion
+        | AttentionReason::Approval
+        | AttentionReason::OwnerThreadMissing
+        | AttentionReason::OwnerThreadArchived
+        | AttentionReason::OwnerEnvironmentMissing
+        | AttentionReason::Unknown => None,
     }
 }
 
@@ -245,6 +347,9 @@ pub(super) async fn live(
                 })
         }
         Kind::TurnStalled => {
+            if row.node_offline() {
+                return Ok(false);
+            }
             let Some(turn) = gate::standing(row.id).await?.turn else {
                 return Ok(false);
             };
@@ -262,11 +367,26 @@ pub(super) async fn live(
                 .gate
                 .is_some_and(|gate| gate_event(gate.kind) == kind && gate.since <= queued)
         }
-        Kind::TurnFailed | Kind::StartFailed | Kind::CheckFailed | Kind::PublishFailed => {
+        Kind::TurnFailed
+        | Kind::StartFailed
+        | Kind::CheckFailed
+        | Kind::PublishFailed
+        | Kind::NeedsAttention => {
             row.attention.as_ref().is_some_and(|attention| {
-                failure_event(attention.reason) == Some(kind) && attention.since <= queued
-            })
+                failure_event(attention.reason) == Some(kind)
+                    && attention.since <= queued
+                    && task.attention_reason.as_deref() == Some(attention.reason.as_str())
+            }) && !attention_retried(row).await?
         }
+        Kind::MergeHeld => publish::pull_request(row.id).await?.is_some_and(|pull| {
+            let head = pull.commit.as_str();
+            task.pull_request.as_ref().and_then(|pr| pr.head.as_deref()) == Some(head)
+                && problem::immediate_hold(row, head).is_some_and(|(hold, explanation)| {
+                    hold.since <= queued
+                        && task.summary.as_deref()
+                            == Some(&hold_summary(&task.task_key, explanation))
+                })
+        }),
         Kind::PrPublished => publish::pull_request(row.id).await?.is_some_and(|pull| {
             task.pull_request.as_ref().is_some_and(|sent| {
                 sent.number == pull.number && sent.head.as_deref() == Some(pull.commit.as_str())

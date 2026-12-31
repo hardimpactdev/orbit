@@ -722,6 +722,8 @@ pub enum TaskEventKind {
     PostPublishAttention,
     TurnStalled,
     TurnFailed,
+    NeedsAttention,
+    MergeHeld,
     PrPublished,
     StartFailed,
     CheckFailed,
@@ -743,6 +745,8 @@ impl TaskEventKind {
             Self::PostPublishAttention => "post_publish_attention",
             Self::TurnStalled => "turn_stalled",
             Self::TurnFailed => "turn_failed",
+            Self::NeedsAttention => "needs_attention",
+            Self::MergeHeld => "merge_held",
             Self::PrPublished => "pr_published",
             Self::StartFailed => "start_failed",
             Self::CheckFailed => "check_failed",
@@ -757,7 +761,7 @@ impl TaskEventKind {
     #[must_use]
     pub fn for_agent(self) -> Self {
         match self {
-            Self::TurnFailed => Self::StateChanged,
+            Self::TurnFailed | Self::NeedsAttention | Self::MergeHeld => Self::StateChanged,
             Self::StateChanged
             | Self::OwnerUnbound
             | Self::InstanceReady
@@ -958,6 +962,8 @@ mod tests {
             (Kind::PostPublishAttention, true),
             (Kind::TurnStalled, true),
             (Kind::TurnFailed, true),
+            (Kind::NeedsAttention, true),
+            (Kind::MergeHeld, true),
             (Kind::PrPublished, true),
             (Kind::StartFailed, true),
             (Kind::CheckFailed, true),
@@ -967,7 +973,10 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
             assert_eq!(kind.wakes(), wakes, "{kind:?}");
-            let agent_kind = if kind == Kind::TurnFailed {
+            let agent_kind = if matches!(
+                kind,
+                Kind::TurnFailed | Kind::NeedsAttention | Kind::MergeHeld
+            ) {
                 Kind::StateChanged
             } else {
                 kind

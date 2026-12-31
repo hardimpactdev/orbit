@@ -121,9 +121,12 @@ impl World {
         let (name, labels) = selector.split_once('{').unwrap();
         let labels = labels.trim_end_matches('}').split(',');
         let labels: Vec<_> = labels
-            .map(|label| match label.split_once("=~") {
-                None => (label, None),
-                Some((name, pattern)) => (name, Some(whole_value(pattern))),
+            .map(|label| {
+                let one = |by| Some((label.split_once(by)?, by == "=~"));
+                match one("=~").or_else(|| one("!~")) {
+                    None => (label, None),
+                    Some(((name, pattern), is)) => (name, Some((whole_value(pattern), is))),
+                }
             })
             .collect();
         let matches = |series: &str| {
@@ -134,10 +137,13 @@ impl World {
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
             labels.iter().all(|(label, pattern)| match pattern {
                 None => own_labels.contains(label),
-                Some(pattern) => own_labels.iter().any(|own| {
-                    let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
-                    value.is_some_and(|value| pattern.is_match(value))
-                }),
+                Some((pattern, is)) => {
+                    let found = own_labels.iter().any(|own| {
+                        let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
+                        value.is_some_and(|value| pattern.is_match(value))
+                    });
+                    found == *is
+                }
             })
         };
         self.series

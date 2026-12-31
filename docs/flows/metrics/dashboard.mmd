@@ -57,6 +57,7 @@ sequenceDiagram
     and Their volumes, at the end of the period
       A->>P: Read size, free and available space, and a week of both
       %%> - every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
+      %%> - what Incus mounts under a storage pool does not count either: containers, virtual machines, custom volumes and their snapshots in `/var/lib/incus/storage-pools/<pool>/`. They share the space of the pool, and come and go with the Instances. A pool that is mounted itself counts
       %%> - at one end every period has the same volumes
     end
     %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000. They are counted over the time that is read: both windows, and for volumes the week before the end

@@ -92,7 +92,7 @@ An exposure with an `unfinished` reason has `unfinished: true`. Attach again wit
 
 A rule without effects changes no exposure, because it is about another port or its whole source is decided already. An allow for another port still opens that port.
 
-`unfinished_rules` holds the rules that failed or are still being changed. `on_node` says whether the node holds them now, or is null when the node has not said so yet.
+`unfinished_rules` holds the rules that failed, are still being changed or [wait for `ufw` to be retired](/api/firewall-rule/create#keep-an-allow-for-a-shared-host). `on_node` says whether the node holds them now, or is null when the node has not said so yet.
 
 ## Traffic that would close
 

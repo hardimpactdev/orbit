@@ -617,6 +617,211 @@ async fn dashboard_reads_the_same_disks_with_a_real_prometheus() {
     volumes(Backend::Prometheus).await;
 }
 
+/// Where Incus has the storage pool of the Instances, which is mounted nowhere itself.
+const POOL: &str = "/var/lib/incus/storage-pools/instances";
+
+impl World {
+    /// `count` volumes of Instances on a machine, which came and went through the week before [`NOW`]. Every scrape of their time has
+    /// a sample: most were there for some hours, and one in twenty for three days. They are nearly full.
+    fn instances(mut self, (name, host): (&str, u8), count: i64) -> Self {
+        const HOUR: i64 = 3600;
+        let kinds = [
+            "containers",
+            "containers",
+            "virtual-machines",
+            "custom",
+            "containers-snapshots",
+        ];
+        for i in 0..count {
+            let kind = kinds[usize::try_from(i).unwrap() % kinds.len()];
+            let life = if i % 20 == 0 { 72 } else { 2 + i % 3 } * HOUR;
+            let first = at(NOW) - 7 * DAY + i * 7 * DAY / count;
+            let own = format!(
+                "node=\"{name}\",instance=\"10.44.0.{host}:9100\",device=\"fast/instances/{kind}/task-{i}\",mountpoint=\"{POOL}/{kind}/task-{i}\",fstype=\"zfs\""
+            );
+            let scrapes = self.scrapes.iter().copied();
+            let scrapes: Vec<_> = scrapes
+                .filter(|t| (first..first + life).contains(t))
+                .collect();
+            for (what, value) in [
+                ("size_bytes", 100.0 * GIB),
+                ("avail_bytes", GIB),
+                ("free_bytes", GIB),
+                ("readonly", 0.0),
+            ] {
+                self.series.push((
+                    format!("node_filesystem_{what}{{job=\"node_exporter\",{own}}}"),
+                    scrapes.iter().map(|t| (*t, value)).collect(),
+                ));
+            }
+        }
+        self
+    }
+}
+
+/// More volumes of Instances came and went in the week than may be read, and each machine still has its own fullest disk.
+async fn instances(backend: Backend) {
+    const INSTANCES: i64 = 1500;
+    assert!(usize::try_from(INSTANCES).unwrap() > MAX_VOLUMES);
+    let (large, small, plain) = (("large", 1), ("small", 2), ("plain", 3));
+    let since = at("2026-12-22T00:00:00Z");
+    let mut world = World::new(START, |_| false);
+    for (name, host) in [large, small, plain] {
+        let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:9100\",version=\"1\"");
+        world = world.exports("node_exporter_build_info", &own, |_| Some(1.0));
+    }
+    let growing = |t: i64| Some(30.0 - (t - since) as f64 / DAY as f64);
+    for (own, volume, left) in [
+        (large, ("nvme0n1p2", "/", "ext4"), 60.0),
+        (large, ("nvme0n1p1", "/boot/efi", "vfat"), 90.0),
+        (large, ("fast/docker", "/fast/docker", "zfs"), 50.0),
+        (large, ("tank", "/tank", "zfs"), 55.0),
+        (large, ("tank/movies", "/tank/media/movies", "zfs"), 40.0),
+        (
+            large,
+            ("loop0", "/var/lib/incus/storage-pools/proof", "btrfs"),
+            45.0,
+        ),
+        (small, ("sda2", "/", "ext4"), 70.0),
+        (plain, ("sda1", "/boot/efi", "vfat"), 90.0),
+    ] {
+        world = world.volume(own, volume, false, |_| 100.0, |_| Some(left));
+    }
+    let world = world
+        .volume(large, ("fast", "/fast", "zfs"), false, |_| 100.0, growing)
+        .volume(plain, ("sda2", "/", "ext4"), false, |_| 100.0, growing)
+        .instances(large, INSTANCES - 300)
+        .instances(small, 300);
+    let source = backend.store(world).await;
+    for period in [Period::Day, Period::Week, Period::Month] {
+        let mut query = about(&["large", "small", "plain"]);
+        query.period = period;
+        let reply = source.ask(&query).await;
+        assert_eq!(reply.fault(&query), None);
+        let disks = reply.machines.iter().map(|machine| {
+            let disk = &machine.disk;
+            let volume = disk.fullest.as_ref();
+            volume.unwrap_or_else(|| panic!("{period:?}: {disk:?}"))
+        });
+        let disks: Vec<_> = disks.collect();
+        let names: Vec<_> = disks.iter().map(|disk| &*disk.mountpoint).collect();
+        assert_eq!(names, ["/fast", "/", "/"], "{period:?}");
+        for disk in [disks[0], disks[2]] {
+            let left = growing(at(NOW)).unwrap();
+            assert!((disk.available_bytes / GIB - left).abs() < 0.01, "{disk:?}");
+            let Forecast::Full { at: full } = disk.forecast else {
+                panic!("{disk:?}")
+            };
+            let expected = at(NOW) as f64 + left * DAY as f64;
+            assert!((full.timestamp() as f64 - expected).abs() < 600.0, "{full}");
+        }
+        let reason = NoForecast::NotGrowing;
+        assert_eq!(disks[1].forecast, Forecast::None { reason });
+    }
+}
+
+#[tokio::test]
+async fn dashboard_reads_the_disks_of_machines_however_many_instances_came_and_went() {
+    instances(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_reads_the_same_disks_beside_instances_with_a_real_prometheus() {
+    instances(Backend::Prometheus).await;
+}
+
+/// Only what Incus mounts under a pool is no disk of the machine. Each of these is the fullest file system of a machine of its own.
+async fn in_pools(backend: Backend) {
+    let pools = "/var/lib/incus/storage-pools";
+    let mounts = [
+        // The volumes of Incus, and what they hold.
+        (false, format!("{POOL}/containers/app_instance-1")),
+        (false, format!("{POOL}/virtual-machines/app_vm-1")),
+        (false, format!("{POOL}/custom/app_shared")),
+        (false, format!("{POOL}/containers-snapshots/app_i-1/before")),
+        (false, format!("{POOL}/virtual-machines-snapshots/vm/s")),
+        (false, format!("{POOL}/custom-snapshots/app_shared/s")),
+        (false, format!("{POOL}/containers/app_instance-1/rootfs")),
+        // The pools and the folders around them.
+        (true, POOL.to_owned()),
+        (true, format!("{pools}/containers")),
+        (true, format!("{POOL}/containers")),
+        (true, "/var/lib/incus".to_owned()),
+        (true, pools.to_owned()),
+        (true, "/var/lib/incus/disks".to_owned()),
+        // What only begins or ends alike.
+        (true, format!("{POOL}/containers-old/app_instance-1")),
+        (true, format!("{POOL}/customers/app")),
+        (true, "/var/lib/incus-old/storage-pools/p/custom/v".into()),
+        (true, "/var/lib/incus/storage-pools-old/p/custom/v".into()),
+        (true, format!("/mnt{POOL}/containers/app_instance-1")),
+        // An Incus with its data elsewhere.
+        (true, "/srv/incus/storage-pools/p/containers/i-1".into()),
+        (true, "/fast/instances".into()),
+    ];
+    let names: Vec<_> = (1..=mounts.len()).map(|i| format!("m{i}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut world = World::new("2026-12-30T09:00:00Z", |_| false);
+    for ((name, host), (_, mount)) in names.iter().zip(1_u8..).zip(&mounts) {
+        let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:9100\",version=\"1\"");
+        world = world
+            .exports("node_exporter_build_info", &own, |_| Some(1.0))
+            .volume(
+                (name, host),
+                ("vda1", "/", "ext4"),
+                false,
+                |_| 100.0,
+                |_| Some(50.0),
+            )
+            .volume(
+                (name, host),
+                ("vdb", mount, "zfs"),
+                false,
+                |_| 100.0,
+                |_| Some(5.0),
+            );
+    }
+    let query = about(&names);
+    let reply = backend.store(world).await.ask(&query).await;
+    assert_eq!(reply.fault(&query), None);
+    for (machine, (counts, mount)) in reply.machines.iter().zip(&mounts) {
+        let volume = machine.disk.fullest.as_ref().unwrap();
+        let expected = if *counts { mount } else { "/" };
+        assert_eq!(volume.mountpoint, expected, "{mount}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_leaves_out_only_what_incus_mounts_under_a_pool() {
+    in_pools(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_leaves_out_the_same_with_a_real_prometheus() {
+    in_pools(Backend::Prometheus).await;
+}
+
+/// The size check counts exactly the volumes that the queries read.
+#[tokio::test]
+async fn dashboard_checks_the_size_of_the_volumes_it_reads() {
+    let (url, asked) = stand_in(World::new("2026-12-30T09:00:00Z", |_| false)).await;
+    answer(&url, &about(&["app-dev"]), PATIENCE).await;
+    let asked = asked.lock().unwrap();
+    let asked = asked.iter().filter(|one| one.contains("node_filesystem_"));
+    let asked: Vec<_> = asked.collect();
+    assert_eq!(asked.len(), 7, "one check and six reads: {asked:?}");
+    let labels = asked.iter().flat_map(|one| {
+        let selectors = one.split("node_filesystem_").skip(1);
+        selectors.map(|one| &one[one.find('{').unwrap()..=one.find('}').unwrap()])
+    });
+    let labels: Vec<_> = labels.collect();
+    assert_eq!(labels.len(), 8, "sizes are read beside what is read-only");
+    assert!(labels[0].contains("fstype=~") && labels[0].contains("mountpoint!~"));
+    assert!(labels.iter().all(|one| *one == labels[0]), "{labels:?}");
+}
+
 /// However many machines there are, the number of queries is the same.
 #[tokio::test]
 async fn dashboard_asks_about_all_machines_at_once() {

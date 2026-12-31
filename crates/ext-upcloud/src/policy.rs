@@ -888,7 +888,8 @@ pub(super) async fn observe(
 }
 
 fn verified_rules(mut entries: Vec<Rule>, report: &Report) -> HostResult<Vec<Rule>> {
-    entries.retain(|r| r.status != status::FAILED);
+    // Neither is on the host: one failed, and one waits for `ufw` to be retired.
+    entries.retain(|r| r.status != status::FAILED && !r.waiting);
     if !report.in_sync
         || !entries.is_empty() && !report.present
         || entries.iter().any(|r| {

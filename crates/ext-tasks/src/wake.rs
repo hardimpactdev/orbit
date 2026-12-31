@@ -369,6 +369,14 @@ pub(crate) async fn ready_instance(host: &dyn Host, task: i64, instance: i64) ->
         }
         return Ok(true);
     }
+    if workflow::offline_recovery(&tasks::find(task).await?).await?
+        && host
+            .node(&facts.node)
+            .await?
+            .is_some_and(|node| !node.online)
+    {
+        return Err(workflow::node_offline());
+    }
     request(task).await?;
     Ok(false)
 }
@@ -1070,23 +1078,33 @@ async fn wake_and_resume(
         };
     }
     // The node of a wake that failed, whose agent's return pulls its automatic retry forward.
+    let offline_recovery = woken.is_err() && workflow::offline_recovery(&row).await?;
     let node = match (&woken, instance) {
-        (Err(_), Some(instance)) => host.instance(instance).await?.map(|facts| facts.node),
+        (Err(_), Some(instance)) if !offline_recovery => {
+            host.instance(instance).await?.map(|facts| facts.node)
+        }
         _ => None,
+    };
+    // Keep any suppressed failure silent from retiring the wake request until `workflow::resume` settles it.
+    let recovery = if woken.is_ok() {
+        Some(crate::deliveries::recovering(task).await)
+    } else {
+        None
     };
     tasks::transaction(async {
         retire(host, task).await?;
         clear_operation(host, task).await?;
         match &woken {
             Ok(()) => {
-                if flagged(&tasks::find(task).await?) {
+                if flagged(&row) {
                     store::clear(task, Utc::now()).await?;
                 }
                 crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
             }
+            Err(_) if offline_recovery => {}
             Err(error) => {
                 // A failed publication keeps its flag, so the next wake or start still retries it.
-                let reason = if workflow::publication_retry(&tasks::find(task).await?).await? {
+                let reason = if workflow::publication_retry(&row).await? {
                     AttentionReason::PublishFailed
                 } else {
                     AttentionReason::WakeFailed
@@ -1115,6 +1133,14 @@ async fn wake_and_resume(
     }
     // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
     let resumed = workflow::resume(host, task).await;
+    drop(recovery);
+    if let Err(error) = tasks::transaction(crate::deliveries::observe(task)).await {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not observe task after wake resumed"
+        );
+    }
     let status = tasks::status_of(&tasks::find(task).await?)?;
     // A resumed publication can still be Reviewing with no reviewer dispatched
     // and no CI event forthcoming. Refresh that draft after releasing the lock.

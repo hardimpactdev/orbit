@@ -270,7 +270,10 @@ pub(crate) async fn pending(ids: &str) -> store::Result<Vec<(i64, RetryKind)>> {
             continue;
         };
         let attempts = u32::try_from(row.try_get::<i64>(2)?).unwrap_or(u32::MAX);
-        if attempts < kind.policy().max_attempts || row.try_get(3)? {
+        // A claimed stall resend keeps its row only to prevent a second resend of the same turn.
+        if attempts < kind.policy().max_attempts
+            || (kind != RetryKind::StalledTurn && row.try_get(3)?)
+        {
             pending.push((row.try_get(0)?, kind));
         }
     }
@@ -327,12 +330,19 @@ pub(crate) async fn get(task: i64, kind: RetryKind) -> HostResult<Option<Retry>>
     read(task, kind, None).await
 }
 
+/// Whether any of these retries can still resolve the task's attention.
+pub(crate) async fn active(task: i64, kinds: &[RetryKind]) -> HostResult<bool> {
+    Ok(!kinds.is_empty()
+        && pending(&store::id_list(&[task]))
+            .await?
+            .iter()
+            .any(|(_, kind)| kinds.contains(kind)))
+}
+
 /// Whether `task` has an unspent automatic stall retry waiting to resend its turn, so parking must
 /// wait rather than freezing and thawing the instance before the retry runs.
 pub(crate) async fn pending_stalled_turn(task: i64) -> HostResult<bool> {
-    Ok(get(task, RetryKind::StalledTurn)
-        .await?
-        .is_some_and(|retry| retry.attempts < RetryKind::StalledTurn.policy().max_attempts))
+    active(task, &[RetryKind::StalledTurn]).await
 }
 
 /// The automatic retries spent on `task`'s consecutive failed turns.
