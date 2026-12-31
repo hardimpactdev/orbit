@@ -3,6 +3,15 @@
   color: var(--muted);
 }
 
+/* A try, on these pages only: headings on the page's own ground, with a line under them and none over them. */
+.mcx-nodes {
+  display: contents;
+}
+.mcx-nodes .mcx .mcx-table th {
+  border-top: 0;
+  background: var(--side);
+}
+
 /* Tables that stand over each other line up: what is not as wide as its column says shares the rest evenly. */
 .mcx .mcx-nodes-even .mcx-table table {
   table-layout: fixed;

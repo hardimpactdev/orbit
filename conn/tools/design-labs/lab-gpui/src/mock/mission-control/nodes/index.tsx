@@ -7,5 +7,5 @@ import "./nodes.css";
 
 export default function NodesPage(props: PageProps) {
   if (props.item === "new") return <CreateNode open={props.open} />;
-  return props.item ? <NodeDetail key={props.item} {...props} /> : <NodesList open={props.open} />;
+  return <div className="mcx-nodes">{props.item ? <NodeDetail key={props.item} {...props} /> : <NodesList open={props.open} />}</div>;
 }
