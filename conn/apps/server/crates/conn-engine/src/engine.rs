@@ -651,6 +651,9 @@ impl SqliteEngine {
             effects.extend(crate::families::finalize_tasks(&mut tx, thread_id)?);
         }
         tx.enqueue(None, &effects)?;
+        if config.recover_runs {
+            crate::orbit_tasks::reconcile_failed_targets(tx.sql(), None)?;
+        }
         tx.commit(None)?;
         let readers = Arc::new(ReadPool::open(
             &config.database,
@@ -1094,7 +1097,7 @@ impl Inner {
 
     /// Runs `f` on the writer connection and classifies a failed `StoreResult` as
     /// [`DispatchError::StoreBusy`] when SQLite reported `BUSY` or `LOCKED`.
-    async fn db_store<T: Send + 'static>(
+    pub(crate) async fn db_store<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
     ) -> Result<T, DispatchError> {
@@ -3379,6 +3382,16 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn pending_orbit_settlements(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<(crate::OrbitCompletion, String)>, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| store.pending_orbit_settlements())
+                .await
+        })
+    }
+
     fn orbit_settle_target(
         &self,
         completion: &crate::OrbitCompletion,
@@ -3439,6 +3452,20 @@ impl Engine for SqliteEngine {
                     () = shutdown => return Ok(None),
                 }
             }
+        })
+    }
+
+    fn keep_orbit_completion(
+        &self,
+        completion: &crate::OrbitCompletion,
+        run_id: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let completion = completion.clone();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .write(move |tx| crate::orbit_tasks::keep_completion(tx, &completion, &run_id))
+                .await
         })
     }
 

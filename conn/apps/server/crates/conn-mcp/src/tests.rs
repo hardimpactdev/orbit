@@ -2160,6 +2160,186 @@ async fn until_field(f: &Fixture, thread_id: &str, field: &str, want: &Value) ->
     false
 }
 
+#[tokio::test]
+async fn promoted_user_work_blocks_explicit_and_automatic_settlement() {
+    use conn_engine::{OrbitChainEnd, OrbitCompletion, OrbitTaskChange, OrbitTaskSync};
+    for automatic in [false, true] {
+        let f = fixture(if automatic {
+            "promote-auto"
+        } else {
+            "promote-explicit"
+        });
+        let mut client = Client::open(&f.service, client(true)).await;
+        let thread = launch_as_swamp(&mut client, "Queue", "hang", "full-access", "default").await;
+        until_provider_turn(&f, &thread).await;
+        let mut own = Client::open(&f.service, agent_of(&f, &thread)).await;
+        let target = projection_of(&f, &thread).await["runs"][0]["id"].clone();
+        let engine = &f.service.config.engine;
+        let completion = OrbitCompletion {
+            thread_id: thread.clone(),
+            task_id: 1,
+            event_key: "merge".into(),
+        };
+        if automatic {
+            let sync = OrbitTaskSync {
+                task_id: 1,
+                sequence: 1,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                change: OrbitTaskChange::Ended,
+                completes: Some(OrbitChainEnd {
+                    event_key: completion.event_key.clone(),
+                    wake: false,
+                }),
+            };
+            assert!(
+                engine
+                    .sync_orbit_task(&thread, sync)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .settles
+            );
+            f.service.settle_completion_after_run(
+                completion.clone(),
+                target.as_str().unwrap().to_owned(),
+            );
+        } else {
+            assert_eq!(
+                own.ok("conn_thread_organize", json!({"action":"settle"}))
+                    .await,
+                json!({"settlesWhenTurnEnds":true})
+            );
+        }
+        client
+            .ok(
+                "conn_thread_send",
+                json!({"threadId":thread,"message":"Review this too","mode":"queue"}),
+            )
+            .await;
+        let queued = projection_of(&f, &thread).await["runs"][1]["id"].clone();
+        own.ok(
+            "conn_queue",
+            json!({"action":"promote_to_steer","queuedRunId":queued,"targetRunId":target}),
+        )
+        .await;
+        for _ in 0..200 {
+            if crate::lock(&f.service.settling).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(crate::lock(&f.service.settling).is_empty());
+        let p = projection_of(&f, &thread).await;
+        assert_eq!(p["runs"][0]["status"], "completed");
+        assert_eq!(p["runs"][1]["status"], "cancelled");
+        assert!(p["runs"][1]["startedAt"].is_null());
+        assert_ne!(p["thread"]["settledOverride"], "settled");
+        if automatic {
+            assert!(
+                engine
+                    .orbit_settle_target(&completion)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_settle_ignores_later_queue_entries_cancelled_before_start() {
+    use conn_engine::{OrbitTaskChange, OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id};
+
+    let f = fixture("settle-cancelled-queue");
+    let mut client = Client::open(&f.service, client(true)).await;
+    let thread = launch_as_swamp(&mut client, "Queue", "hello", "full-access", "default").await;
+    for ordinal in 2..=6 {
+        client
+            .ok("conn_thread_wait", json!({"threadId": thread}))
+            .await;
+        let text = if ordinal == 6 { "hang" } else { "hello" };
+        client
+            .ok(
+                "conn_thread_send",
+                json!({"threadId": thread, "message": text, "mode":"queue"}),
+            )
+            .await;
+    }
+    until_provider_turn(&f, &thread).await;
+    let mut own = Client::open(&f.service, agent_of(&f, &thread)).await;
+    let engine = &f.service.config.engine;
+    for task_id in [1, 2] {
+        let sync = OrbitTaskSync {
+            task_id,
+            sequence: 1,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            change: OrbitTaskChange::Ended,
+            completes: None,
+        };
+        engine.sync_orbit_task(&thread, sync.clone()).await.unwrap();
+        let event = format!("finished-{task_id}");
+        let id = orbit_wake_id(&thread, task_id, &event);
+        let command = from_json(json!({
+            "type": "message.dispatch", "commandId": id, "threadId": thread,
+            "messageId": id, "text": "Task finished.", "attachments": [],
+            "createdBy": "user", "creationSource": "server",
+            "dispatchMode": {"type": "queue_after_active"},
+        }))
+        .unwrap();
+        assert_eq!(
+            engine
+                .post_orbit_wake(command, &sync, &event)
+                .await
+                .unwrap(),
+            OrbitWakeOutcome::Posted
+        );
+    }
+    for text in ["first", "second"] {
+        client
+            .ok(
+                "conn_thread_send",
+                json!({"threadId":thread,"message":text,"mode":"queue"}),
+            )
+            .await;
+    }
+    let p = projection_of(&f, &thread).await;
+    assert_eq!(p["runs"][5]["status"], "running");
+    for run in p["runs"].as_array().unwrap().iter().skip(6) {
+        own.ok(
+            "conn_queue",
+            json!({"action":"cancel","queuedRunId":run["id"]}),
+        )
+        .await;
+    }
+    let p = projection_of(&f, &thread).await;
+    assert_eq!(p["runs"].as_array().unwrap().len(), 10);
+    for run in p["runs"].as_array().unwrap().iter().skip(6) {
+        assert_eq!(run["status"], "cancelled");
+        assert!(run["startedAt"].is_null());
+    }
+    let deferred = own
+        .ok("conn_thread_organize", json!({"action":"settle"}))
+        .await;
+    assert_eq!(deferred, json!({"settlesWhenTurnEnds":true}));
+    client
+        .ok(
+            "conn_thread_send",
+            json!({"threadId":thread,"message":"finish","mode":"steer"}),
+        )
+        .await;
+    assert!(until_field(&f, &thread, "settledOverride", &json!("settled")).await);
+    assert_eq!(
+        projection_of(&f, &thread).await["runs"][5]["status"],
+        "completed"
+    );
+    assert_eq!(
+        client
+            .ok("conn_thread_read", json!({"threadId":thread}))
+            .await["thread"]["settled"],
+        true
+    );
+}
+
 /// `conn_thread_organize` (`toolkits/thread/handlers.ts`): `writesThreads([threadId])`, one
 /// engine command per action, and the own agent's settle deferred to the end of its turn.
 #[tokio::test(flavor = "current_thread")]

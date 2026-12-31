@@ -4342,6 +4342,37 @@ impl Inner {
                         .and_then(|s| from_json(s.clone()).ok()),
                     app_context,
                 };
+                // A newer delivery can arrive after this worker claimed its row.
+                // Recheck after resolving app context and the live provider turn.
+                if message["activeWake"] == true || message["creationSource"] == "server" {
+                    let mut failures = 0;
+                    loop {
+                        let (tid, rid, mid) =
+                            (thread_id.clone(), run_id.clone(), message_id.clone());
+                        let check = self
+                            .db_store(move |store| {
+                                let tx = store.tx()?;
+                                let skip =
+                                    crate::orbit_tasks::skip_stale_steer(&tx, &tid, &rid, &mid)?;
+                                tx.commit(None)?;
+                                Ok(skip)
+                            })
+                            .await;
+                        match check {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => break,
+                            Err(crate::engine::DispatchError::StoreBusy(error)) => {
+                                failures += 1;
+                                if !self.wait_steer_retry(failures).await {
+                                    return Err(format!(
+                                        "steer aborted during shutdown or ownership loss while checking wake: {error}"
+                                    ));
+                                }
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    }
+                }
                 // Atomically verify under the short gate lock after releasing `live.state` that
                 // neither `shutdown()` nor `Drop` closed admission while we waited on `live.state`,
                 // and run `steer_turn`'s first poll before releasing the lock.

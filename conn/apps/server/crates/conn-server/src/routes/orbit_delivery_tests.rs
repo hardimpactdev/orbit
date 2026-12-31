@@ -806,6 +806,28 @@ mod tasks {
             self.projection().await["thread"]["settledOverride"] == "settled"
         }
 
+        async fn wait_kept(&self, key: &str) {
+            let completion = conn_engine::OrbitCompletion {
+                thread_id: "t1".into(),
+                task_id: 987_654,
+                event_key: key.into(),
+            };
+            for _ in 0..200 {
+                if self
+                    .engine()
+                    .orbit_settle_target(&completion)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    assert!(!self.settled().await);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("completion {key} did not end as kept");
+        }
+
         async fn wait_settled(&self) {
             for _ in 0..200 {
                 if self.settled().await {
@@ -1303,6 +1325,133 @@ mod tasks {
     }
 
     #[tokio::test]
+    async fn edited_wake_survives_a_new_delivery_and_blocks_its_automatic_settlement() {
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        rig.wait_provider_turn_running().await;
+        let stalled = rig.event("first", "turn_stalled", true);
+        assert_eq!(rig.deliver(&stalled).await, answer(true));
+        rig.on_thread(
+            "queued-run.edit",
+            "edit",
+            json!({"runId":"run:t1:2","text":"Review the results"}),
+        )
+        .await;
+        assert_eq!(rig.deliver(&stalled).await, answer(false));
+        assert_eq!(
+            rig.deliver(&sequenced(rig.merged("last", true), 2)).await,
+            answer(true)
+        );
+        let p = rig.projection().await;
+        assert_eq!(p["runs"][1]["status"], "queued");
+        let edited = p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == p["runs"][1]["userMessageId"])
+            .unwrap();
+        assert_eq!(edited["text"], "Review the results");
+        assert_ne!(edited["activeWake"], true);
+        assert_eq!(edited["creationSource"], "web");
+        rig.on_thread(
+            "queued-message.promote-to-steer",
+            "promote",
+            json!({"queuedRunId":"run:t1:3","targetRunId":"run:t1:1"}),
+        )
+        .await;
+        rig.wait_kept("last").await;
+        assert_eq!(rig.projection().await["runs"][0]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn restart_restores_queued_and_already_completed_merge_watchers_without_a_retry() {
+        for queued in [true, false] {
+            // No watcher survives the first process. The route has already acknowledged the wake.
+            let rig = Rig::new().await;
+            if queued {
+                rig.send_user_message("active", "hang").await;
+                rig.wait_provider_turn_running().await;
+            }
+            assert_eq!(rig.deliver(&rig.merged("last", true)).await, answer(true));
+            let index = usize::from(queued);
+            let status = if queued { "queued" } else { "completed" };
+            for _ in 0..200 {
+                if rig.projection().await["runs"][index]["status"] == status {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(rig.projection().await["runs"][index]["status"], status);
+            assert!(!rig.settled().await);
+            rig.engine().shutdown().await;
+            drop(rig.state);
+            let rig = Rig::open(rig.dir, false).await.with_mcp();
+            assert_eq!(
+                rig.engine()
+                    .pending_orbit_settlements()
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            rig.state
+                .deps
+                .mcp
+                .as_ref()
+                .unwrap()
+                .restore_orbit_settlements()
+                .await
+                .unwrap();
+            if queued {
+                assert_eq!(rig.projection().await["runs"][index]["queueHeld"], true);
+                rig.on_thread("queue.resume", "resume", json!({})).await;
+            }
+            rig.wait_settled().await;
+            assert_eq!(rig.projection().await["runs"][index]["status"], "completed");
+            assert!(
+                rig.engine()
+                    .pending_orbit_settlements()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_merge_ends_the_completion_without_settling() {
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        rig.wait_provider_turn_running().await;
+        let event = rig.merged("m:1", true);
+        assert_eq!(rig.deliver(&event).await, answer(true));
+        rig.on_thread("queued-run.cancel", "cancel", json!({"runId":"run:t1:2"}))
+            .await;
+        rig.wait_kept("m:1").await;
+        assert_eq!(rig.deliver(&event).await, answer(false));
+        assert_eq!(rig.projection().await["runs"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn superseded_queued_wake_does_not_block_a_promoted_merge_from_settling() {
+        let rig = Rig::new().await.with_mcp();
+        rig.send_user_message("active", "hang").await;
+        rig.wait_provider_turn_running().await;
+        let stalled = rig.event("first", "turn_stalled", true);
+        assert_eq!(rig.deliver(&stalled).await, answer(true));
+        let merged = sequenced(rig.merged("last", true), 2);
+        assert_eq!(rig.deliver(&merged).await, answer(true));
+        assert_eq!(rig.projection().await["runs"][1]["status"], "cancelled");
+        rig.on_thread(
+            "queued-message.promote-to-steer",
+            "promote",
+            json!({"queuedRunId": "run:t1:3", "targetRunId": "run:t1:1"}),
+        )
+        .await;
+        rig.wait_settled().await;
+    }
+
+    #[tokio::test]
     async fn promoted_orbit_wake_settles_when_target_run_completes() {
         // Default FakeProvider has interrupting steering, so the wake queues as run 2 while run 1
         // is active, then gets promoted into run 1.
@@ -1548,7 +1697,7 @@ mod tasks {
         assert_eq!(proj["runs"].as_array().map(Vec::len), Some(3));
         assert_eq!(proj["runs"][1]["status"], "completed");
         assert_eq!(proj["runs"][2]["status"], "completed");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        rig.wait_kept("m:1").await;
         assert!(
             !rig.settled().await,
             "intervening user run 2 must prevent auto-settle after unread-steer rebind to run 3"
@@ -1627,7 +1776,7 @@ mod tasks {
         assert_eq!(proj["runs"][1]["status"], "cancelled");
         assert_eq!(proj["runs"][2]["status"], "completed");
         assert_eq!(proj["runs"][3]["status"], "completed");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        rig.wait_kept("m:1").await;
         assert!(
             !rig.settled().await,
             "intervening user run 3 must prevent auto-settle after cross-provider promotion to run 4"

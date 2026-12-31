@@ -255,6 +255,32 @@ impl StoreRead<'_> {
         crate::orbit_tasks::synced(self.conn, thread_id, sync).map(Some)
     }
 
+    /// Include runs that completed before the watcher could record its decision.
+    /// A wake awaiting admission has no target yet. Idle settlements have no watcher.
+    pub(crate) fn pending_orbit_settlements(
+        &self,
+    ) -> StoreResult<Vec<(crate::OrbitCompletion, String)>> {
+        self.conn
+            .prepare(
+                "SELECT thread_id, task_id, event_key, run_id FROM orbit_task_completions
+                 WHERE outcome = 'pending' AND idle = 0 AND run_id IS NOT NULL",
+            )
+            .map_err(err)?
+            .query_map([], |row| {
+                Ok((
+                    crate::OrbitCompletion {
+                        thread_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        event_key: row.get(2)?,
+                    },
+                    row.get(3)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
+    }
+
     pub(crate) fn orbit_settle_target(
         &self,
         completion: &crate::OrbitCompletion,
