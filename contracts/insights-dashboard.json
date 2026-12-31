@@ -81,6 +81,40 @@
       }
     ],
     "models": null,
+    "projects": {
+      "found": [
+        {
+          "ref": {"type": "project", "id": 7},
+          "name": "Shop",
+          "completed_tasks": {
+            "current": {"value": 6.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 4.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": 0.5}
+          },
+          "succeeded_deploys": {
+            "current": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": null}
+          }
+        },
+        {
+          "ref": {"type": "project", "id": 12},
+          "name": "Newsletter",
+          "completed_tasks": {
+            "current": {"value": 1.0, "coverage": "incomplete", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "succeeded_deploys": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
     "machines": [
       {
         "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
