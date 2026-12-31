@@ -449,6 +449,8 @@ enum Probe {
     Sources,
     /// How many of its minutes have a scrape at most five minutes before.
     Minutes,
+    /// How many scrapes the hour that a longer span ends in has, with the one before it.
+    LastHour,
 }
 
 impl Probe {
@@ -459,7 +461,7 @@ impl Probe {
             }
             Self::Observed(counter) => counter.observed_by(),
             Self::Sources => &["epoch"],
-            Self::Scrapes | Self::Minutes => &[],
+            Self::Scrapes | Self::Minutes | Self::LastHour => &[],
         }
     }
 
@@ -502,6 +504,11 @@ impl Probe {
             }
             Self::Scrapes => scrapes("sum", &epoch),
             Self::Sources => format!("count by (epoch) (count_over_time({epoch}[{range}ms]))"),
+            Self::LastHour => {
+                let hour = HOUR.num_milliseconds();
+                let range = (length - 1) % hour + 1 + SCRAPE;
+                format!("sum(count_over_time({epoch}[{range}ms]))")
+            }
             Self::Minutes => {
                 format!("count_over_time(count(last_over_time({epoch}[5m]))[{length}ms:60s])")
             }
@@ -1077,7 +1084,7 @@ impl Prometheus<'_> {
             | Probe::Observed(counter)
             | Probe::Resets(counter)
             | Probe::UnknownStart(counter) => counter.load(),
-            Probe::Scrapes | Probe::Sources | Probe::Minutes => Load::Light,
+            Probe::Scrapes | Probe::Sources | Probe::Minutes | Probe::LastHour => Load::Light,
         };
         let expression = probe.expression(query, run.length);
         let lines = self.range(expression, run, load).await?;

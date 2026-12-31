@@ -1479,28 +1479,99 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
 }
 
 /// The Hub is updated before the agents. The answer of one that does not know the list of Projects yet, as it sent it, keeps all
-/// that is in it, and the lists alone could not be read. A list that is there is checked all the same.
+/// that is in it, and the list alone could not be read. A list that is there is checked all the same.
 #[laravel::test(app = testing)]
 async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_projects(app: Application) {
-    keeps_an_older_answer(
+    // With a list the same answer is whole. A list with a Project that the reader does not reach makes it none.
+    let [shown, named, refused] = older_answers(
         &app,
         include_str!("../../../proto/tests/fixtures/dashboard-reply-before-projects.json"),
+        [7, 8].map(|id| added_kinds(1) + &added_project(id)),
     )
     .await;
+    let unread = json!({"found": [], "more": false, "reasons": ["unavailable"]});
+    assert_eq!(shown["projects"], unread);
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    assert_eq!(named["projects"]["found"][0]["name"], "Shop");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["projects"], unread);
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
 }
 
 /// The same for an agent that knows the Projects, and not the kinds of Operations.
 #[laravel::test(app = testing)]
 async fn the_dashboard_keeps_the_answer_of_an_agent_without_the_list_of_kinds(app: Application) {
-    keeps_an_older_answer(
-        &app,
-        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-operation-kinds.json"),
-    )
-    .await;
+    const SENT: &str =
+        include_str!("../../../proto/tests/fixtures/dashboard-reply-before-operation-kinds.json");
+
+    // It is on no node, so only the fleet has it.
+    add_project(8, "Newsletter", "none").await;
+    // More kinds than fit make the answer none.
+    let lists = [1, 21].map(added_kinds);
+    let [shown, named, refused] = older_answers(&app, SENT, lists).await;
+    let unread = |reason: &str| {
+        let gap = json!({"value": null, "coverage": "gap", "reasons": [reason]});
+        let mean = json!({"current": gap, "previous": gap, "change": null});
+        json!({"found": [], "more": false, "mean": mean, "reasons": [reason]})
+    };
+    assert_eq!(shown["operation_kinds"], unread("unavailable"));
+    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
+    let sent: Value = serde_json::from_str(SENT).unwrap();
+    let mut projects = sent["projects"].clone();
+    for (project, name) in Iterator::zip(
+        projects["found"].as_array_mut().unwrap().iter_mut(),
+        ["Newsletter", "Shop"],
+    ) {
+        let project = project.as_object_mut().unwrap();
+        let id = project.remove("id").unwrap();
+        project.insert("ref".into(), json!({"type": "project", "id": id}));
+        project.insert("name".into(), name.into());
+    }
+    assert_eq!(shown["projects"], projects);
+
+    assert_eq!(named["projects"], projects);
+    assert_eq!(named["operation_kinds"]["found"][0]["kind"], "synthetic.0");
+    assert_eq!(named["sources"]["metrics"]["status"], "available");
+    assert_eq!(refused["operation_kinds"], unread("too_large"));
+    assert_eq!(
+        refused["projects"],
+        json!({"found": [], "more": false, "reasons": ["too_large"]})
+    );
+    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
+    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
 }
 
-/// `recorded` is the literal answer of an older agent about a fleet with three machines.
-async fn keeps_an_older_answer(app: &Application, recorded: &'static str) {
+/// What a newer agent adds to its answer: one Project, or some kinds of Operations.
+fn added_project(id: i64) -> String {
+    let both = one_in_both();
+    let project = json!({"id": id, "completed_tasks": both, "succeeded_deploys": both});
+    let projects = json!({"found": [project], "more": false, "reasons": []});
+    format!("\"projects\":{projects},")
+}
+
+fn added_kinds(count: usize) -> String {
+    let both = one_in_both();
+    let found = (0..count).map(|at| {
+        json!({"kind": format!("synthetic.{at}"), "finished": both, "failed": both, "p50": both, "p95": both})
+    });
+    let found: Vec<_> = found.collect();
+    let kinds = json!({"found": found, "more": false, "mean": both, "reasons": []});
+    format!("\"operation_kinds\":{kinds},")
+}
+
+fn one_in_both() -> Value {
+    let count = json!({"value": 1.0, "coverage": "complete", "reasons": []});
+    json!({"current": count, "previous": count, "change": {"difference": 0.0, "ratio": 0.0}})
+}
+
+/// What the Hub shows of `recorded`, the literal answer of an older agent about a fleet with three machines, and then of the same
+/// answer with each of `lists` in it. All that the agent sent has to be in the first one.
+async fn older_answers(
+    app: &Application,
+    recorded: &'static str,
+    lists: [String; 2],
+) -> [Value; 3] {
     use orbit_bus_proto::fleet;
 
     seed_metrics_node(app).await;
@@ -1514,15 +1585,12 @@ async fn keeps_an_older_answer(app: &Application, recorded: &'static str) {
     .await
     .unwrap();
     add_project(7, "Shop", NODE).await;
-    // It is on no node, so only the fleet has it.
-    add_project(8, "Newsletter", "none").await;
     let state = (*state(app).await).clone();
     let bus = crate::live_bus::LiveBus::serving(&state).await;
     let agent = bus.join(&state, NODE).await;
     let subject = fleet::to_node(&crate::live_bus::identity(NODE).await, fleet::RPC);
-    // What is added to the recorded answer, as an agent that knows more would.
-    let lists = Arc::new(Mutex::new(String::new()));
-    let added = Arc::clone(&lists);
+    let list = Arc::new(Mutex::new(String::new()));
+    let added = Arc::clone(&list);
     let serving = agent.serve_calls(&subject, move |request| {
         let added = added.lock().unwrap().clone();
         async move {
@@ -1556,7 +1624,6 @@ async fn keeps_an_older_answer(app: &Application, recorded: &'static str) {
     };
     let shown = show().await;
     let sent: Value = serde_json::from_str(recorded).unwrap();
-    assert_eq!(sent.get("operation_kinds"), None);
     let values = |buckets: &Value, field: &str| -> Vec<Value> {
         let buckets = buckets[field].as_array().unwrap().iter();
         buckets.map(|one| one["value"].clone()).collect()
@@ -1597,73 +1664,14 @@ async fn keeps_an_older_answer(app: &Application, recorded: &'static str) {
         let disk = &shown["now"]["disks"][at];
         assert_eq!(disk["fullest"], sent["disk"]["fullest"]);
     }
-    let unread = json!({"found": [], "more": false, "reasons": ["unavailable"]});
-    let missing = json!({"value": null, "coverage": "gap", "reasons": ["unavailable"]});
-    let missing = json!({"current": missing, "previous": missing, "change": null});
-    let unread_kinds =
-        json!({"found": [], "more": false, "mean": missing, "reasons": ["unavailable"]});
-    assert_eq!(shown["operation_kinds"], unread_kinds);
-    assert_eq!(shown["sources"]["metrics"]["status"], "partial");
-    let knows_projects = sent.get("projects").is_some();
-    if knows_projects {
-        let (found, sent) = (&shown["projects"], &sent["projects"]);
-        assert_eq!(
-            (&found["more"], &found["reasons"]),
-            (&sent["more"], &sent["reasons"])
-        );
-        let (found, sent) = (
-            found["found"].as_array().unwrap(),
-            sent["found"].as_array().unwrap(),
-        );
-        assert_eq!((found.len(), sent.len()), (2, 2));
-        for (found, sent) in found.iter().zip(sent) {
-            assert_eq!(found["ref"]["id"], sent["id"]);
-            for field in ["completed_tasks", "succeeded_deploys"] {
-                assert_eq!(found[field], sent[field]);
-            }
-        }
-    } else {
-        assert_eq!(shown["projects"], unread);
+    let mut with = Vec::new();
+    for added in lists {
+        *list.lock().unwrap() = added;
+        with.push(show().await);
     }
-
-    // With the lists the same answer is whole.
-    let count = json!({"value": 1.0, "coverage": "complete", "reasons": []});
-    let both =
-        json!({"current": count, "previous": count, "change": {"difference": 0.0, "ratio": 0.0}});
-    let kinds = |found: usize| {
-        let one = |at: usize| json!({"kind": format!("synthetic.{at}"), "finished": both, "failed": both, "p50": both, "p95": both});
-        let found: Vec<_> = (0..found).map(one).collect();
-        let kinds = json!({"found": found, "more": false, "mean": both, "reasons": []});
-        format!("\"operation_kinds\":{kinds},")
-    };
-    let projects = |id: i64| {
-        let one = json!({"id": id, "completed_tasks": both, "succeeded_deploys": both});
-        let projects = json!({"found": [one], "more": false, "reasons": []});
-        format!("\"projects\":{projects},")
-    };
-    let more = if knows_projects {
-        String::new()
-    } else {
-        projects(7)
-    };
-    *lists.lock().unwrap() = kinds(1) + &more;
-    let named = show().await;
-    assert!(named["projects"]["found"].to_string().contains("Shop"));
-    assert_eq!(named["operation_kinds"]["found"][0]["kind"], "synthetic.0");
-    assert_eq!(named["sources"]["metrics"]["status"], "available");
-    // One with a Project that the reader does not reach, or with more kinds than fit, makes it none.
-    let wrong = if knows_projects {
-        kinds(21)
-    } else {
-        kinds(1) + &projects(9)
-    };
-    *lists.lock().unwrap() = wrong;
-    let refused = show().await;
-    assert_eq!(refused["projects"]["found"], json!([]));
-    assert_eq!(refused["operation_kinds"]["found"], json!([]));
-    assert_eq!(refused["sources"]["metrics"]["status"], "unavailable");
-    assert_eq!(refused["series"][0]["current"]["value"], Value::Null);
     agent.close().await;
+    let [first, second] = with.try_into().unwrap();
+    [shown, first, second]
 }
 
 async fn operation_count() -> i64 {

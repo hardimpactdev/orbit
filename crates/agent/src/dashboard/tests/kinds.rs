@@ -105,7 +105,12 @@ fn both(finished: [usize; 2], failed: [usize; 2], seconds: f64, node: Uuid) -> V
 /// Four kinds that ran in both windows and one that never did. What the Hub calls `other` failed most, and two failed as often in
 /// the current window. The faster one of these ran on the machine that a limited caller reaches, with one of the others.
 fn four() -> World {
-    let world = World::new(START, |_| false).one_epoch();
+    four_in(World::new(START, |_| false))
+}
+
+/// As [`four`], with the scrapes of `world`.
+fn four_in(world: World) -> World {
+    let world = world.one_epoch();
     let world = kind(world, "idle.kind", &both([0, 0], [0, 0], 1.0, OWN));
     let world = kind(world, "other", &both([30, 30], [9, 9], 3.0, OTHERS));
     let world = kind(
@@ -399,6 +404,69 @@ async fn real_shape(backend: Backend) {
     let mean = every.iter().map(|one| one.1).sum::<f64>() / every.len() as f64;
     let found = kinds.mean.current.value.unwrap();
     assert!((found - mean).abs() < 0.03 * mean, "{found} is not {mean}");
+}
+
+/// Until the first scrape of a new hour nothing is known about it, so a window that ends there is not whole: it has no time, and
+/// the reason is the one that the totals have. From that scrape on it has its times again.
+async fn first_scrapes(backend: Backend) {
+    // Each window can be scraped at another second of the minute. The second changes between the windows.
+    let between = at("2026-12-29T10:30:00Z");
+    for (before, now) in [(17, 17), (17, 3), (3, 17)] {
+        let minutes = (at(START)..at(NOW)).step_by(60);
+        let scrapes = minutes.map(|t| t + if t < between { before } else { now });
+        let world = World {
+            scrapes: scrapes.collect(),
+            series: Vec::new(),
+        };
+        let source = backend.store(four_in(world)).await;
+        for past in [0, 2, 3, 5, 16, 17, 30] {
+            let query = Query {
+                end: DateTime::from_timestamp(at("2026-12-30T10:00:00Z") + past, 0).unwrap(),
+                ..about(true)
+            };
+            let reply = source.ask(&query).await;
+            assert_eq!(reply.fault(&query), None);
+            let kinds = list(&reply);
+            let expected = ["instance.create", "tool.update", "process.start", "other"];
+            assert_eq!(kinds.found.len(), expected.len());
+            let pending = [before, now].map(|first| past > 0 && past < first);
+            let totals = reply.series.iter();
+            let totals = totals.filter(|one| one.metric == Metric::OperationSeconds);
+            for total in totals {
+                let found = [&total.previous, &total.current];
+                let found = found.map(|count| count.reasons.contains(&Reason::Pending));
+                assert_eq!(found, pending, "{past} s: {total:?}");
+            }
+            let times = kinds.found.iter().flat_map(|one| [&one.p50, &one.p95]);
+            for time in times.chain([&kinds.mean]) {
+                let case = format!("scraped at {before} and {now}, {past} s: {time:?}");
+                for (count, pending) in [&time.previous, &time.current].into_iter().zip(pending) {
+                    if pending {
+                        let gap = Count::new(None, BTreeSet::from([Reason::Pending]));
+                        assert_eq!(*count, gap, "{case}");
+                    } else {
+                        assert_eq!(count.coverage, Coverage::Complete, "{case}");
+                    }
+                }
+                assert_eq!(time.change.is_some(), pending == [false; 2], "{case}");
+            }
+            // The slowest of those with as many failures is first only while it is known how slow they are.
+            if !pending[1] {
+                assert_eq!(names(kinds), expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dashboard_knows_no_time_of_a_window_before_the_first_scrape_of_its_last_hour() {
+    first_scrapes(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_knows_no_time_before_the_same_scrape_with_a_real_prometheus() {
+    first_scrapes(Backend::Prometheus).await;
 }
 
 #[tokio::test]

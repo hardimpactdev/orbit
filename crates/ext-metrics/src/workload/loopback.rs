@@ -88,6 +88,7 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
                 () if has("timestamp(") => at(END) - 20.0,
                 () if has(":60s]") => minutes,
                 () if has("+ sum(") => minutes + 1.0,
+                () if has("sum(count_over_time(") => minutes,
                 () => 1.0,
             },
         )];

@@ -14,7 +14,7 @@ use super::{Counted, Counter, Due, Found, HOUR, Probe, quantile, target_reasons}
 
 /// What is asked about the times of a window. Every part of a histogram is scraped with the others and goes back with them, so its
 /// count alone says how much was observed.
-pub(super) const TIMES: [Probe; 7] = [
+pub(super) const TIMES: [Probe; 8] = [
     Probe::Increase(Counter::KindDurations),
     Probe::Increase(Counter::KindSums),
     Probe::Increase(Counter::KindCounts),
@@ -22,6 +22,7 @@ pub(super) const TIMES: [Probe; 7] = [
     Probe::Resets(Counter::KindCounts),
     Probe::UnknownStart(Counter::KindCounts),
     Probe::Scrapes,
+    Probe::LastHour,
 ];
 
 /// The label that the Hub gives to every kind after the first ones.
@@ -50,17 +51,24 @@ struct Histogram {
 
 impl<'a> Times<'a> {
     fn new(scrapes: &Found, own: &'a Found, window: Window) -> Self {
-        let hours = window.split(HOUR).into_iter();
+        let hours = window.split(HOUR);
         let mut times = Self {
             kinds: BTreeMap::new(),
             scrapes: 0.0,
             reasons: hours
-                .flat_map(|hour| target_reasons(scrapes, hour))
+                .iter()
+                .flat_map(|hour| target_reasons(scrapes, *hour))
                 .collect(),
         };
         let end = window.end.timestamp_millis();
+        let begun = own.get(&(Probe::LastHour, String::new(), end));
+        let last = hours.last().map(|hour| target_reasons(scrapes, *hour));
+        // Nothing has an increase before the second scrape. When none was missed, that one is not due yet.
+        if begun.is_none_or(|scrapes| *scrapes < 2.0) && last.is_some_and(|all| all.is_empty()) {
+            times.reasons.insert(Reason::Pending);
+        }
         for ((probe, group, at), &value) in own {
-            if *at != end {
+            if *at != end || *probe == Probe::LastHour {
                 continue;
             }
             let (kind, bound) = group.split_once('\n').unwrap_or((group, ""));
@@ -79,7 +87,7 @@ impl<'a> Times<'a> {
                 Probe::Observed(_) => kind.scrapes = value,
                 Probe::Resets(_) => kind.reset = value > 0.0,
                 Probe::UnknownStart(_) => kind.unknown_start = value > 0.0,
-                Probe::Scrapes | Probe::Sources | Probe::Minutes => {}
+                Probe::Scrapes | Probe::Sources | Probe::Minutes | Probe::LastHour => {}
             }
         }
         let length = (window.end - window.start).num_milliseconds();

@@ -77,7 +77,7 @@ sequenceDiagram
     A->>A: List the kinds of Operations that finished in either window
     %%> - at most 20, those with most failures in the current window first, by whole failures. Then the highest 95th percentile decides, then the number that finished, and then the name. `other`, which has the kinds after the first 128, is last. `more` says that the question reaches others
     %%> - each has the finished and the failed ones by the rules of the totals below, and the median and the 95th percentile of its time
-    %%> - a window that misses anything, or that the kind is newer than, has no median and no 95th percentile, and says why. The mean of all kinds has none either, but stays incomplete when it only misses what a new kind had finished before its first scrape
+    %%> - a window that misses anything, that the kind is newer than, or whose last hour has only begun and has no scrape yet, has no median and no 95th percentile, and says why. The mean of all kinds has none either, but stays incomplete when it only misses what a new kind had finished before its first scrape
     %%> - a question that does not reach the whole fleet gets `fleet_access_required` in place of each time, and no time is read
     %%> - when only the numbers or only the times could be read, the list has the kinds that these know, and says why the others are missing
     alt Every scrape is there and has the counter

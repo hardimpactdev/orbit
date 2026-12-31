@@ -415,6 +415,12 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         let count = minutes.filter(|m| seen(*m)).count();
         return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
     }
+    if let Some(p) = form("sum(count_over_time(SERIES[Nms]))") {
+        let counts = world.select(&p[0]).into_iter();
+        let counts = counts.map(|(_, samples)| within(samples, t, number(&p[1])).len());
+        let count = counts.sum::<usize>();
+        return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
+    }
     if let Some(p) = form("max(timestamp(SERIES))") {
         let newest = world.select(&p[0]).into_iter();
         let newest = newest
