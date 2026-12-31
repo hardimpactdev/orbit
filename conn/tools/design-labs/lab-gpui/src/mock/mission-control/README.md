@@ -205,6 +205,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | Activity | what stands out, in a sentence; failed commands, commands, how long they took; by command or by caller | – |
 | AI router | tokens, the week ahead; a limit says how much is used, never what is left | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
+| Runners | jobs, with the failed ones; longest wait | in use, jobs: a column for each of thirty days |
 | Schedules | runs, with the failed ones; longest run | – |
 | Databases | fullest server, slow queries | of a server: its connections by database, slow queries |
 | Routes | requests, failed answers | – |
@@ -255,19 +256,17 @@ them. A page for which nothing is measured has none. How they look and work is
 
 ## Runners
 
-It has no rows of the recording but a timetable of single jobs, [specified](../../../README.md#runners) beside Tasks. In
-the lab:
+[Specified](../../../README.md#runners) beside Tasks. In the lab:
 
-- **Data:** `fixture.ts` has the runners, the workflows and what started them over a week, the last hour and a half told
-  one by one. `schedule.ts` gives each job to the first runner that has its labels, is online and is free, so who waited,
-  who was busy and what is usual is never written down but follows. It goes on for five hours after the page has loaded:
-  jobs end and new ones begin while one looks.
-- **Reading:** `reading.ts` answers for any moment, now is one of them. `Known` has until when GitHub was read and from
-  when on jobs are known.
-- **Picture:** `Timetable.tsx` draws lines of bars and knows nothing of runners: the page gives it a line for each
-  runner, a runner's page one for each day.
-- **States:** `state.mission-control.runnersState` and `runnersPeriod`. "all well" and "all idle" are other moments of the
-  same week.
+- **Data:** `fixture.ts` has the runners, the workflows and what started them over two months, the last hour and a half
+  told one by one. `schedule.ts` gives each job to the first runner that has its labels, is online and is free, so who
+  waited and who was busy is never written down but follows. It goes on for five hours after the page has loaded: jobs
+  end and new ones begin while one looks.
+- **Numbers:** `recording/runners.ts` counts them by the hour, once for the rows, the list and a runner's own page.
+  `reading.ts` answers what is so at a moment: what waits and why, what keeps failing. `Known` has until when GitHub was
+  read.
+- **States:** the fleet's `dashboardState` holds here too; `state.mission-control.runnersState` has what only this page
+  can be in.
 
 ## State colours
 
