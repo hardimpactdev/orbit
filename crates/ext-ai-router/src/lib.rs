@@ -161,6 +161,9 @@ impl Extension for AiRouter {
         services.instance(runtime::Collector::default());
         services.instance(node_access::NodeAccess::default());
         services.instance(forwarding::ForwardingResponder::default());
+        services.instance_as::<dyn orbit_extension::insights::AiLimitsSource>(std::sync::Arc::new(
+            compatibility::Limits,
+        ));
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_hub_core::testing::NodeAccessFixture {
             state: |host, node| Box::pin(node_access::current_state(host, node)),

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -10,9 +10,11 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
+use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use laravel::Application;
+use orbit_extension::{Host, dashboard::Period};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -39,6 +41,82 @@ enum Reply {
 struct StatsApi {
     breakdown: Reply,
     requests: usize,
+    /// What the next question for the visitors of a whole span gets.
+    total: Reply,
+    /// Who visited the site when.
+    visits: Vec<(&'static str, DateTime<Utc>)>,
+    /// How many seconds east of UTC the site is.
+    offset: i32,
+    /// Every question for visitors.
+    questions: Vec<Value>,
+}
+
+/// Counts as Plausible does: each visitor once in the span and once in each of its hours or days, in the site's timezone.
+async fn query_api(
+    State(api): State<Mock>,
+    headers: HeaderMap,
+    Json(question): Json<Value>,
+) -> Response {
+    assert!(authorized(&headers));
+    assert_eq!(question["site_id"], DOMAIN);
+    assert_eq!(question["metrics"], json!(["visitors"]));
+    let reply = {
+        let mut api = api.lock().unwrap();
+        api.questions.push(question.clone());
+        if question["dimensions"].is_null() {
+            std::mem::take(&mut api.total)
+        } else {
+            Reply::Stats
+        }
+    };
+    match reply {
+        Reply::Stats => {}
+        Reply::Error(status) => return (status, API_KEY).into_response(),
+        Reply::Malformed => return Json(json!({"results": [], "error": API_KEY})).into_response(),
+        Reply::Stalled(started) => {
+            let _ = started.send(());
+            return futures::future::pending().await;
+        }
+    }
+    let api = api.lock().unwrap();
+    let zone = FixedOffset::east_opt(api.offset).unwrap();
+    let time = |at: usize| {
+        let at = question["date_range"][at].as_str().unwrap();
+        at.parse::<DateTime<Utc>>().unwrap().with_timezone(&zone)
+    };
+    let (first, last) = (time(0), time(1));
+    let format = match question["dimensions"][0].as_str() {
+        None => "",
+        Some("time:hour") => "%F %H:00:00",
+        Some("time:day") => "%F",
+        Some(dimension) => panic!("Unexpected Plausible dimension {dimension}"),
+    };
+    let mut found = BTreeMap::<String, BTreeSet<&str>>::new();
+    for (visitor, at) in &api.visits {
+        if (first..=last).contains(at) {
+            let label = at.with_timezone(&zone).format(format).to_string();
+            found.entry(label).or_default().insert(visitor);
+        }
+    }
+    let range = [first, last].map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let mut answer = json!({"results": [], "meta": {}, "query": {"date_range": range}});
+    answer["results"] = if format.is_empty() {
+        json!([{"metrics": [found.get("").map_or(0, BTreeSet::len)], "dimensions": []}])
+    } else {
+        assert_eq!(question["include"], json!({"time_labels": true}));
+        let mut labels = BTreeSet::new();
+        let mut at = first;
+        while at <= last {
+            labels.insert(at.format(format).to_string());
+            at += TimeDelta::minutes(15);
+        }
+        labels.insert(last.format(format).to_string());
+        answer["meta"]["time_labels"] = json!(labels);
+        let rows = found.iter();
+        rows.map(|(label, who)| json!({"metrics": [who.len()], "dimensions": [label]}))
+            .collect()
+    };
+    Json(answer).into_response()
 }
 
 type Mock = Arc<Mutex<StatsApi>>;
@@ -116,6 +194,7 @@ async fn configure_tracking(
     let mock = Mock::default();
     let router = Router::new()
         .route("/api/v1/stats/{*endpoint}", get(stats_api))
+        .route("/api/v2/query", post(query_api))
         .with_state(Arc::clone(&mock));
     let server = mock_plausible(app, router).await;
     let started = app
@@ -239,7 +318,161 @@ async fn instance_analytics_stats_share_live_reports_and_safe_errors_over_http_a
                 .is_some_and(|message| message.contains(API_KEY))
         );
     }
+    assert_dashboard_counts_distinct_visitors(&app, instance, &api).await;
     server.abort();
+}
+
+/// The Dashboard asks Plausible for each number it shows, and has no number that Plausible did not count.
+async fn assert_dashboard_counts_distinct_visitors(app: &Application, instance: i64, api: &Mock) {
+    let state = crate::api::tests::state(app).await;
+    let host = app.resolve::<dyn Host>().await;
+    let caller = crate::access::caller(crate::api::tests::SERVING_IP.into());
+    let caller = caller.await.unwrap().unwrap();
+    let now: DateTime<Utc> = "2026-12-30T10:42:05.5Z".parse().unwrap();
+    let show = async |period: Period| {
+        let read = crate::api::insights::read(&state, &*host, &caller, period, now);
+        let shown = serde_json::to_value(read.await.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+    let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    api.lock().unwrap().visits = vec![
+        // One visitor in three hours, and in the hour that has only begun.
+        ("ada", at("2026-12-29T11:00:00Z")),
+        ("ada", at("2026-12-30T08:10:00Z")),
+        ("ada", at("2026-12-30T09:10:00Z")),
+        ("ada", at("2026-12-30T10:42:04Z")),
+        ("bob", at("2026-12-30T09:59:59Z")),
+        // The end is not in the span, and the previous one ends as far into its last hour.
+        ("eve", at("2026-12-30T10:42:05Z")),
+        ("cid", at("2026-12-29T10:42:04Z")),
+        ("eve", at("2026-12-29T10:42:05Z")),
+        ("eve", at("2026-12-29T10:59:59Z")),
+    ];
+    let day = show(Period::Day).await;
+    let site = &day["sites"]["found"][0];
+    assert_eq!(day["sites"]["found"].as_array().unwrap().len(), 1);
+    assert_eq!(site["ref"], json!({"type": "instance", "id": instance}));
+    assert_eq!(site["name"], DOMAIN);
+    assert_eq!(site["estimated"], false);
+    let mut hours = [0; 24];
+    (hours[0], hours[21], hours[22], hours[23]) = (1, 1, 2, 1);
+    assert_eq!(
+        site["current"],
+        json!({"values": hours, "values_reason": null, "value": 2, "value_reason": null}),
+        "a visitor of four hours is one visitor of the day"
+    );
+    let mut hours = [0; 24];
+    hours[23] = 1;
+    assert_eq!(site["previous"]["values"], json!(hours));
+    assert_eq!(site["previous"]["value"], 1);
+    assert_eq!(day["sources"]["visitors"]["status"], "available");
+    let asked = |from| api.lock().unwrap().questions.split_off(from);
+    let questions = asked(0);
+    assert_eq!(questions.len(), 4);
+    for question in &questions {
+        let span = &question["date_range"];
+        assert!(
+            *span == json!(["2026-12-29T11:00:00Z", "2026-12-30T10:42:04Z"])
+                || *span == json!(["2026-12-28T11:00:00Z", "2026-12-29T10:42:04Z"]),
+            "{span}"
+        );
+    }
+
+    // Plausible has no parts of three hours, and adding up its hours would count a visitor again. The totals stay.
+    let week = show(Period::Week).await;
+    let site = &week["sites"]["found"][0];
+    let unsupported = |value: u64| json!({"values": null, "values_reason": "unsupported_granularity", "value": value, "value_reason": null});
+    assert_eq!(site["current"], unsupported(4));
+    assert_eq!(asked(0).len(), 2);
+    let month = show(Period::Month).await;
+    let site = &month["sites"]["found"][0];
+    assert_eq!(site["current"]["values"][28], 3);
+    assert_eq!(site["current"]["values"][29], 2);
+    assert_eq!(site["current"]["value"], 4);
+    // The days of another timezone are other days. Its hours are the same ones.
+    api.lock().unwrap().offset = 3600;
+    let month = show(Period::Month).await;
+    assert_eq!(month["sites"]["found"][0]["current"], unsupported(4));
+    let paris = show(Period::Day).await;
+    assert_eq!(paris["sites"], day["sites"]);
+    api.lock().unwrap().offset = 0;
+
+    let nothing = |reason: &str, values: &Value| {
+        let known = !values.is_null();
+        json!({"values": values, "values_reason": if known { Value::Null } else { json!(reason) }, "value": null, "value_reason": reason})
+    };
+    for (reply, reason) in [
+        (Reply::Error(StatusCode::UNAUTHORIZED), "unauthorized"),
+        (Reply::Error(StatusCode::NOT_FOUND), "site_missing"),
+        (Reply::Error(StatusCode::TOO_MANY_REQUESTS), "refused"),
+        (Reply::Error(StatusCode::BAD_GATEWAY), "unavailable"),
+        (Reply::Malformed, "unavailable"),
+    ] {
+        api.lock().unwrap().total = reply;
+        let shown = show(Period::Day).await;
+        assert_eq!(shown["sources"]["visitors"]["status"], "partial");
+        let site = &shown["sites"]["found"][0];
+        let (current, previous) = (&site["current"], &site["previous"]);
+        let failed = [current, previous]
+            .into_iter()
+            .find(|window| window["value"].is_null());
+        let failed = failed.expect("one total is not known");
+        assert_eq!(*failed, nothing(reason, &failed["values"]));
+        assert!(failed["values"].is_array(), "the hours do not depend on it");
+        assert!(!shown.to_string().contains(API_KEY));
+    }
+
+    // A Plausible that does not answer costs only what it was asked for then.
+    asked(0);
+    let (started, reading) = oneshot::channel();
+    api.lock().unwrap().total = Reply::Stalled(started);
+    let late = show(Period::Day);
+    tokio::pin!(late);
+    tokio::select! {
+        _ = &mut late => panic!("Expected Plausible to stall"),
+        ready = reading => ready.unwrap(),
+    }
+    // All four questions have to be there first, or one arrives after the time that this skips.
+    tokio::select! {
+        _ = &mut late => panic!("Expected Plausible to stall"),
+        () = async {
+            while api.lock().unwrap().questions.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let late = late.await;
+    let site = &late["sites"]["found"][0];
+    let totals = [&site["current"], &site["previous"]].map(|window| &window["value_reason"]);
+    assert!(totals.contains(&&json!("timed_out")), "{totals:?}");
+    assert!(!late.to_string().contains(API_KEY));
+
+    // Nothing sends the visits of a site whose tracking is not published, so its silence is no zero.
+    asked(0);
+    let publish = async |status: &str| {
+        db::sql("UPDATE routes SET status = ?1 WHERE domain = 'analytics.shop.orbit'")
+            .unwrap()
+            .bind(status)
+            .statement()
+            .await
+            .unwrap();
+    };
+    publish("failed").await;
+    let unbound = show(Period::Day).await;
+    let site = &unbound["sites"]["found"][0];
+    for window in ["current", "previous"] {
+        assert_eq!(site[window], nothing("unbound", &Value::Null));
+    }
+    assert_eq!(unbound["sources"]["visitors"]["reason"], "unbound");
+    publish("active").await;
+    app.request(Method::DELETE, CREDENTIALS).await.assert_ok();
+    let locked = show(Period::Day).await;
+    assert_eq!(locked["sources"]["visitors"]["reason"], "key_missing");
+    assert_eq!(asked(0).len(), 0, "neither is asked about");
 }
 
 #[laravel::test(app = testing)]

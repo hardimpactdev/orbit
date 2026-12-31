@@ -568,6 +568,8 @@ pub enum Scope<'a> {
     Project(String),
     /// A hold Operation can be read by the consumer that started it.
     Operation(uuid::Uuid),
+    /// One deployment: a grant to every node its Instance is on.
+    Deployment(i64),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
     Conn(String),
 }
@@ -634,6 +636,13 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
             .map_or(Scope::Hub, Scope::Operation),
+        "deployments/{deployment}" if matches!(*method, Method::GET | Method::HEAD) => {
+            param("deployment")
+                .and_then(|id| id.parse().ok())
+                .map_or(Scope::Hub, Scope::Deployment)
+        }
+        // The Dashboard holds only what the caller reaches: the handler resolves that once for all of its sources.
+        "insights/dashboard" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -831,6 +840,21 @@ pub async fn admit(
             }
             None
         }
+        Scope::Deployment(id) => {
+            if let Some(instance) = db::deployments::instance_of(*id).await?
+                && let Some(i) = db::instances::get(instance).await?
+                && adb::holds_any_grant(caller.node_id).await?
+                && reaches(caller, &i.node).await?
+                && match &i.worker_node {
+                    Some(worker) => reaches(caller, worker).await?,
+                    None => true,
+                }
+            {
+                return Ok(Ok(()));
+            }
+            // Naming the Instance's node here would tell that there is such a deployment.
+            None
+        }
         Scope::Hub | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => {
@@ -848,6 +872,19 @@ pub async fn admit(
         Some(serving) => require_grants(caller, &[&serving]).await,
         None => Ok(Err(Refused { serving: hub })),
     }
+}
+
+/// The nodes whose records `caller` finds in a list that is limited to what it reaches: `None` is every node, and what is on
+/// several of them.
+pub async fn reached_nodes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<Option<Vec<uuid::Uuid>>> {
+    if admit(state, caller, &Scope::Hub).await?.is_ok() {
+        return Ok(None);
+    }
+    let reach = adb::reach(caller.node_id, false).await?;
+    Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
 }
 
 /// Whether `caller` is the node `serving` or holds a grant to it.

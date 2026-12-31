@@ -14,6 +14,7 @@ curl  https://hub.example/api/v1/deployments/81
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Access**: Hub access, or access to every node that the Instance is on. Anything else is refused exactly as a deployment that does not exist.
 - **Execution**: Reads the Deployment row from the Hub database by numeric ID (`404 not_found` when absent or non-numeric) and returns HTTP `200 OK` with the same fields as [`instance:deployment:list`](/api/instance/deployment-list) plus `events`, an array of `{ "type": "phase", "phase": "...", "state": "...", "seconds": ... }` records. Holds no command output and no secrets.
 
 ## Flow

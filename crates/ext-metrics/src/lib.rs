@@ -11,10 +11,13 @@ mod store;
 mod task_insights;
 mod workload;
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use futures::future::BoxFuture;
-use laravel::{container::Inject, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{
     Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
     Refusal, Registry,
@@ -111,6 +114,12 @@ impl Extension for Metrics {
 
     fn private_route_authorization(&self, label: &str) -> Option<&'static str> {
         (label == SLUG).then_some(AUTHORIZE_PATH)
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn orbit_extension::insights::MetricsSource>(Arc::new(
+            dashboard::Source,
+        ));
     }
 
     fn migrations(&self) -> Migrations {

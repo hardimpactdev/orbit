@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use orbit_extension::{
     Caller, Host, Refusal, TaskPageAsk, TaskPageFacts,
+    insights::{FinishedPlace, finished_window},
     live::{self, Audience, LiveEvent, RecordId},
     task_groups::TaskEnd,
 };
@@ -574,6 +575,8 @@ pub(crate) struct ListArgs {
     pub filter: Filter,
     pub limit: usize,
     pub before: Option<i64>,
+    /// The end and the ID of the last task shown, when [`Filter::ended`] orders them.
+    pub after: Option<(String, i64)>,
 }
 
 impl ListArgs {
@@ -623,15 +626,46 @@ impl ListArgs {
                     Some(n @ 1..=PAGE_MAX) => parsed.limit = n,
                     _ => e.add("limit", format!("must be between 1 and {PAGE_MAX}")),
                 },
-                "cursor" => match value.as_str().and_then(decode_cursor) {
-                    Some(id) => parsed.before = Some(id),
-                    None => e.add("cursor", "is not a cursor from meta.next_cursor"),
-                },
+                "finished_from" | "finished_before" if value.is_string() => {}
+                "finished_from" | "finished_before" => e.add(key.clone(), "must be a string"),
+                // It is read below, as what it holds depends on the order.
+                "cursor" => {}
                 _ => e.add(key.clone(), "is not a task:list filter"),
             }
         }
         if args.contains_key("status") && args.contains_key("lane") {
             e.add("lane", "cannot be combined with status");
+        }
+        let text = |name: &str| args.get(name).and_then(Value::as_str);
+        match finished_window(text("finished_from"), text("finished_before")) {
+            Ok(ended) => parsed.filter.ended = ended,
+            Err((name, message)) => e.add(name, message),
+        }
+        let status = parsed.filter.status.as_deref();
+        if parsed.filter.ended.is_some()
+            && !matches!(status, Some("completed" | "failed" | "cancelled"))
+        {
+            e.add(
+                "status",
+                "must be completed, failed or cancelled with finished_from",
+            );
+        }
+        if let Some(cursor) = args.get("cursor") {
+            let cursor = cursor.as_str().and_then(cursor_text);
+            let known = match &parsed.filter.ended {
+                None => {
+                    parsed.before = cursor.and_then(|text| task_position(&text));
+                    parsed.before.is_some()
+                }
+                Some(ended) => {
+                    let place = cursor.and_then(|text| FinishedPlace::parse(&text, ended));
+                    parsed.after = place.and_then(|p| Some((p.at, task_position(&p.id)?)));
+                    parsed.after.is_some()
+                }
+            };
+            if !known {
+                e.add("cursor", "is not a cursor from meta.next_cursor");
+            }
         }
         e.finish()?;
         Ok(parsed)
@@ -648,14 +682,26 @@ pub(crate) fn whole(value: &Value) -> Option<i64> {
 
 /// Cursors are opaque to callers; inside they are the hex of the last id shown.
 pub(crate) fn encode_cursor(id: i64) -> String {
+    encode_text(&id.to_string())
+}
+
+fn encode_text(position: &str) -> String {
     use std::fmt::Write as _;
-    id.to_string().bytes().fold(String::new(), |mut hex, b| {
+    position.bytes().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
     })
 }
 
 pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
+    task_position(&cursor_text(cursor)?)
+}
+
+fn task_position(text: &str) -> Option<i64> {
+    text.parse().ok().filter(|id| *id >= 1)
+}
+
+fn cursor_text(cursor: &str) -> Option<String> {
     if cursor.is_empty() || !cursor.len().is_multiple_of(2) {
         return None;
     }
@@ -663,19 +709,32 @@ pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
         .step_by(2)
         .map(|i| u8::from_str_radix(cursor.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes)
-        .ok()?
-        .parse()
-        .ok()
-        .filter(|id| *id >= 1)
+    String::from_utf8(bytes).ok()
 }
 
-/// Top-level tasks, newest first, with the cursor and board totals.
+/// Top-level tasks with the cursor and board totals: the newest first, or those that ended in a span by their end.
 pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
-    let mut rows = store::list(&args.filter, args.before, args.limit + 1).await?;
+    let (filter, limit) = (&args.filter, args.limit + 1);
+    // The rows, and the cursor of each: its ID, or its end and its ID.
+    let (mut rows, mut places) = match &filter.ended {
+        None => {
+            let rows = store::list(filter, args.before, limit).await?;
+            let places = rows.iter().map(|row| encode_cursor(row.id)).collect();
+            (rows, places)
+        }
+        Some(ended) => {
+            let found = store::list_ended(filter, ended, args.after.as_ref(), limit).await?;
+            let place = |(at, row): (String, Row)| {
+                let id = row.id.to_string();
+                (row, encode_text(&FinishedPlace { at, id }.position()))
+            };
+            found.into_iter().map(place).unzip::<_, _, _, Vec<_>>()
+        }
+    };
     let next = if rows.len() > args.limit {
         rows.truncate(args.limit);
-        rows.last().map(|r| encode_cursor(r.id))
+        places.truncate(args.limit);
+        places.pop()
     } else {
         None
     };

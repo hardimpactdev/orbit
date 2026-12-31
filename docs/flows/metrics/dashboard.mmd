@@ -7,7 +7,7 @@ sequenceDiagram
   participant P as Prometheus · 19090
   C->>H: Ask for one resource or all it has access to, a UTC end and a period
   %%> - a resource is one Project or one node, by its ID. The periods are `24h` in 24 hours, `7d` in 56 parts of three hours and `30d` in 30 UTC days
-  %%> - a question holds nothing else: no URL, no label and no query. It is internal to the Hub, and no browser asks it
+  %%> - a question holds nothing else: no URL, no label and no query. It is internal to the Hub, and no browser asks it. The Dashboard read (`insights/dashboard`) asks it about all that its caller has access to
   alt No resource, an unknown period or an end in the future
     H-->>C: 422 validation.failed
   else The caller has no access to the resource, or it does not exist
@@ -48,7 +48,7 @@ sequenceDiagram
     P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
     A->>A: Add the hours up to buckets, the current window and the previous one
     %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
-    %%> - the previous window is the current one a period earlier, so as much time has passed in both
+    %%> - the previous window is the current one a period earlier, so as much time has passed in both. It has the same buckets, each a period earlier
     %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
     %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
     %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation there is none
@@ -75,7 +75,7 @@ sequenceDiagram
       Note over A: When the available space ends at the pace of the week
     end
     alt The node answers the question
-      A-->>H: Buckets, both totals, their coverage, the newest scrapes and what is omitted
+      A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
       %%> The Hub checks that the answer fits the question and compares only complete windows. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable

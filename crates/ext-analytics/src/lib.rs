@@ -7,10 +7,11 @@ mod stack;
 mod stats;
 mod store;
 mod tracking;
+mod visitors;
 mod workload;
 
 use futures::future::BoxFuture;
-use laravel::db::Migrations;
+use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry};
 
 const SLUG: &str = "analytics";
@@ -66,6 +67,12 @@ impl Extension for Analytics {
 
     fn reserved_route_labels(&self) -> &'static [&'static str] {
         &[SLUG]
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn orbit_extension::insights::VisitorsSource>(std::sync::Arc::new(
+            visitors::Source,
+        ));
     }
 
     fn migrations(&self) -> Migrations {

@@ -141,7 +141,7 @@ impl Drop for Grafana {
 }
 
 fn testing() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    let builder = crate::app::testing_builder(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
         let agent = Agent::new(|kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
@@ -150,7 +150,10 @@ fn testing() -> Application {
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
-    })
+    });
+    crate::app::testing_mcp_from(builder.with_services(|services| {
+        services.instance(orbit_hub_core::testing::SnapshotFixture::default());
+    }))
 }
 
 async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
@@ -529,6 +532,254 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     }
 }
 
+/// The Dashboard read has one time and one scope for all of its sources, and one that is late takes nothing from the others. What
+/// it asks for stays the same however much there is.
+async fn assert_dashboard_keeps_what_a_late_source_leaves(app: &Application) {
+    use orbit_hub_core::testing::SnapshotFixture;
+
+    const EMAIL: &str = "synthetic-owner@example.test";
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    let caller = async |node: &str| {
+        let ip = db::get_node(node).await.unwrap().unwrap().wireguard_ip;
+        let ip = ip.unwrap().parse().unwrap();
+        crate::access::caller(ip).await.unwrap().unwrap()
+    };
+    let hub = caller(SERVING_NODE).await;
+    let now: chrono::DateTime<Utc> = "2026-12-30T10:42:05.250Z".parse().unwrap();
+    let show = async |state: &AppState, host: &dyn Host, caller: &crate::access::Caller| {
+        let period = dashboard::Period::Day;
+        let read = crate::api::insights::read(state, host, caller, period, now);
+        let shown = serde_json::to_value(read.await.unwrap()).unwrap();
+        crate::api::insights::tests::assert_documented(&shown);
+        shown
+    };
+
+    // What is off is a gap of its own, and its numbers are not zero.
+    let off = show(&state, &*host, &hub).await;
+    let gap =
+        |reason: &str| json!({"status": "unavailable", "reason": reason, "observed_at": null});
+    for source in ["visitors", "ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(off["sources"][source], gap("disabled"), "{source}");
+    }
+    assert_eq!(off["sites"], Value::Null);
+    assert_eq!(off["now"]["blockers"], Value::Null);
+    assert_eq!(off["now"]["ai_limits"], Value::Null);
+    assert_eq!(off["items"]["cancelled_tasks"], Value::Null);
+    assert_eq!(off["sources"]["metrics"]["status"], "partial");
+
+    for slug in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{slug}/enable");
+        app.post(&path).await.assert_ok();
+    }
+    let unset = show(&state, &*host, &hub).await;
+    assert_eq!(unset["sources"]["ai_limits"], gap("not_configured"));
+    db::sql(
+        "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
+         VALUES (1, 'http://127.0.0.1:1', ?1, '', '')",
+    )
+    .unwrap()
+    .bind(db::encrypt("synthetic-hunter2".to_owned()).await.unwrap())
+    .statement()
+    .await
+    .unwrap();
+    let windows = |used: f64, resets: &str| {
+        json!([
+            {"label": "5h", "used_percent": used, "remaining_percent": 100.0 - used, "resets_at": resets},
+            {"label": "7d", "used_percent": 99.0, "remaining_percent": 1.0, "resets_at": "2026-12-30T10:00:00Z"},
+        ])
+    };
+    let account = |id: &str, windows: Value| {
+        json!({"id": id, "auth_file": "synthetic.json", "provider": "claude", "label": EMAIL, "disabled": false,
+            "status": "enabled", "windows": windows, "success": 1, "failed": 0})
+    };
+    let accounts = json!([
+        account("a", windows(20.0, "2026-12-30T12:00:00Z")),
+        account("b", windows(40.0, "2026-12-30T11:00:00Z")),
+        account("c", json!([])),
+    ]);
+    let fixture = app.resolve::<SnapshotFixture>().await;
+    *fixture.0.lock().unwrap() = Some(
+        serde_json::to_vec(&json!({
+            "collected_at": "2026-12-30T10:40:00Z", "accounts": accounts, "models": [], "offered": {},
+            "providers": [{"provider": "claude", "accounts": accounts, "windows": []}],
+        }))
+        .unwrap(),
+    );
+    let mut report =
+        json!({"node": NODE, "observed_at": now, "roles": {}, "tools": {}, "settings": ""});
+    report["reboot_required"] = json!(true);
+    let reported = serde_json::from_value(report).unwrap();
+    assert!(state.node_states.record(reported, now));
+
+    let full = show(&state, &*host, &hub).await;
+    assert_eq!(full["scope"], "fleet");
+    // One time for everything, in whole seconds.
+    assert_eq!(full["end"], "2026-12-30T10:42:05Z");
+    assert_eq!(full["start"], "2026-12-29T11:00:00Z");
+    assert_eq!(
+        full["previous"],
+        json!({"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"})
+    );
+    assert_eq!(
+        json!([full["step_seconds"], full["buckets"], full["last_partial"]]),
+        json!([3600, 24, true])
+    );
+    let runs = agent.runs();
+    let asked = runs
+        .iter()
+        .rev()
+        .find(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+    assert_eq!(asked.unwrap().params["end"], full["end"]);
+    let series = |body: &Value, metric: &str, group: &str| {
+        let all = body["series"].as_array().unwrap().iter();
+        let mut own = all.filter(|one| one["metric"] == metric && one["group"] == group);
+        own.next().unwrap_or(&Value::Null).clone()
+    };
+    let failed = series(&full, "operations", "failed");
+    for (window, total) in [("current", 18.0), ("previous", 18.0)] {
+        let window = &failed[window];
+        assert_eq!(window["values"], json!(vec![0.75; 24]));
+        assert_eq!(window["value"], total);
+        assert_eq!(window["coverage"], "complete");
+        assert_eq!(window["incomplete"], json!([]));
+    }
+    assert_eq!(failed["estimated"], true);
+
+    // The limits that still hold, with how many accounts report them, and no account.
+    let limits = json!([{
+        "ref": {"type": "ai_provider", "id": "claude"}, "name": "Claude", "active_accounts": 3, "disabled_accounts": 0,
+        "windows": [{"id": "5h", "used_percent": 30.0, "resets_at": "2026-12-30T11:00:00Z", "covered_accounts": 2, "total_accounts": 3}],
+        "path": "/api/v1/ai-router/providers/claude",
+    }]);
+    assert_eq!(full["now"]["ai_limits"], limits);
+    assert_eq!(
+        full["sources"]["ai_limits"],
+        json!({"status": "partial", "reason": null, "observed_at": "2026-12-30T10:40:00Z"})
+    );
+    let restarts = full["now"]["restarts"].as_array().unwrap();
+    let restart = |name: &str| restarts.iter().find(|one| one["name"] == name).unwrap();
+    assert_eq!(restart(NODE)["required"], true);
+    assert_eq!(
+        restart(EXPORTER)["required"],
+        Value::Null,
+        "no report is no answer"
+    );
+    assert_eq!(full["sources"]["restarts"]["status"], "partial");
+    assert_eq!(full["sources"]["blockers"]["status"], "available");
+    assert_eq!(full["now"]["blockers"]["count"], 0);
+
+    // Metrics answers too late. Its series are there as gaps, and all else is as before.
+    let slow = Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(Arc::clone(agent));
+    let late = AppState {
+        bus: Arc::new(slow.with_call_delay(Duration::from_mins(1))),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late_host = crate::extension_host::host(Arc::new(late), github);
+    let left = show(&state, &late_host, &hub).await;
+    assert_eq!(left["sources"]["metrics"], gap("timed_out"));
+    let failed = series(&left, "operations", "failed");
+    assert_eq!(failed["current"]["values"], json!(vec![Value::Null; 24]));
+    assert_eq!(failed["current"]["value"], Value::Null);
+    assert_eq!(
+        failed["current"]["incomplete"],
+        json!([{"first": 0, "last": 23, "coverage": "gap", "reasons": ["timed_out"]}])
+    );
+    assert_eq!(left["now"]["ai_limits"], limits);
+    for part in ["ai_limits", "restarts", "blockers", "failed_operations"] {
+        assert_eq!(left["sources"][part], full["sources"][part], "{part}");
+    }
+    assert_eq!(left["now"]["restarts"], full["now"]["restarts"]);
+
+    // However many tasks and Operations there are, the node is asked once, and the database as often as before.
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::clone(&statements);
+    laravel::db::listen(move |_| {
+        counting.fetch_add(1, Ordering::Relaxed);
+    });
+    let cost = async || {
+        let (before, asked) = (statements.load(Ordering::Relaxed), agent.runs().len());
+        let shown = show(&state, &*host, &hub).await;
+        let cost = statements.load(Ordering::Relaxed) - before;
+        ((cost, agent.runs().len() - asked), shown)
+    };
+    let (few, _) = cost().await;
+    assert_eq!(few.1, 1);
+    for statement in [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
+         SELECT printf('00000000-0000-4000-8000-%012d', i), (SELECT id FROM nodes WHERE name = 'services'), 'node.action',
+             '{\"secret\": \"synthetic-hunter2\"}', 'failed', '\"synthetic-hunter2\"', 'synthetic-hunter2', 'synthetic.failed',
+             '2026-12-30 09:00:00+00:00', '2026-12-30 09:30:00+00:00' FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at, attention_reason, attention_message, attention_since)
+         SELECT 42, i, 'Task ' || i, 'synthetic-hunter2', CASE WHEN i % 2 THEN 'cancelled' ELSE 'reviewing' END, 't', 't',
+             CASE WHEN i % 2 THEN '2026-12-30 08:00:00+00:00' END, CASE WHEN i % 2 THEN NULL ELSE 'check_failed' END,
+             'synthetic-hunter2', CASE WHEN i % 2 THEN NULL ELSE '2026-12-30 08:00:00+00:00' END FROM n",
+    ] {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+    let (many, shown) = cost().await;
+    assert_eq!(many, few);
+    let names = |list: &Value| -> Vec<_> {
+        let found = list["found"].as_array().unwrap().iter();
+        found
+            .map(|one| {
+                (
+                    one["name"].clone(),
+                    one["ref"]["id"].clone(),
+                    one["code"].clone(),
+                )
+            })
+            .collect()
+    };
+    let blockers = names(&shown["now"]["blockers"]);
+    assert_eq!(shown["now"]["blockers"]["count"], 150);
+    assert_eq!(blockers.len(), 5);
+    assert_eq!(
+        (&blockers[0].0, &blockers[0].2),
+        (&json!("Task 2"), &json!("check_failed"))
+    );
+    let cancelled = names(&shown["items"]["cancelled_tasks"]);
+    assert_eq!((cancelled.len(), &cancelled[0].0), (5, &json!("Task 299")));
+    assert_eq!(shown["items"]["failed_operations"]["more"], true);
+    // No key, account, brief, message or result comes along.
+    for secret in ["hunter2", EMAIL, "synthetic.json"] {
+        assert!(!shown.to_string().contains(secret), "{secret}");
+    }
+
+    // A caller without Hub access is told nothing about the fleet, and these sources are not asked for it.
+    let limited = show(&state, &*host, &caller(EXPORTER).await).await;
+    assert_eq!(limited["scope"], "granted");
+    for source in ["ai_limits", "blockers", "cancelled_tasks"] {
+        assert_eq!(limited["sources"][source], gap("fleet_access_required"));
+    }
+    assert_eq!(limited["now"]["ai_limits"], Value::Null);
+    assert_eq!(series(&limited, "tokens", "input"), Value::Null);
+    assert_eq!(limited["models"], Value::Null);
+    assert_eq!(
+        limited["omitted"],
+        json!(["multi_node_operations", "operation_seconds", "tokens"])
+    );
+    assert_eq!(limited["items"]["failed_operations"]["found"], json!([]));
+
+    for (path, code) in [
+        ("", 422),
+        ("?period=1h", 422),
+        ("?period=24h&scope=fleet", 422),
+        ("?period=24h", 200),
+    ] {
+        let response = app.get(format!("/api/v1/insights/dashboard{path}")).await;
+        response.assert_status(code);
+    }
+    let over_mcp = tool(app, "insights-dashboard", json!({"period": "7d"})).await;
+    // The agent says too much about a week, so nothing of that is shown.
+    assert_eq!(over_mcp["data"]["sources"]["metrics"], gap("unavailable"));
+    assert_eq!(over_mcp["data"]["buckets"], 56);
+}
+
 /// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
 /// that they answer the question and compare what is complete.
 #[laravel::test(app = testing)]
@@ -810,6 +1061,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         "{scraped}"
     );
     assert_dashboard_stays_in_scope(&app).await;
+    assert_dashboard_keeps_what_a_late_source_leaves(&app).await;
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())

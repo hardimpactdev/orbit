@@ -3,7 +3,7 @@ use laravel::{
     db::{Connection, Row},
     model::FillValue,
 };
-use orbit_extension::{HostResult, Refusal, Secret};
+use orbit_extension::{HostResult, Refusal, Secret, dashboard::Reach};
 use uuid::Uuid;
 
 use crate::image::{INITIAL_IMAGE, INITIAL_VERSION, Version};
@@ -212,6 +212,41 @@ pub(super) async fn tracking(db: &Connection, instance: i64) -> HostResult<Optio
             })
         })
         .transpose()
+}
+
+/// The tracked sites whose Instance `reach` holds, by domain: all of them for the whole fleet, and otherwise those with every
+/// machine that the Instance is on. That is the access its own analytics read needs.
+pub(super) async fn sites(
+    db: &Connection,
+    reach: &Reach,
+    limit: usize,
+) -> HostResult<Vec<(i64, Tracking)>> {
+    let machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+    let machines = serde_json::to_string(&machines).map_err(|_| storage_error())?;
+    let rows = db
+        .query(
+            "SELECT t.instance_id, t.domain, t.host FROM analytics_tracking t JOIN instances i ON i.id = t.instance_id
+             WHERE ?1 OR (i.node IN (SELECT value FROM json_each(?2))
+                 AND (i.worker_node IS NULL OR i.worker_node IN (SELECT value FROM json_each(?2))))
+             ORDER BY t.domain LIMIT ?3",
+        )
+        .bind(reach.fleet)
+        .bind(machines)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .select()
+        .await
+        .map_err(|_| storage_error())?;
+    let site = |row: &Row| {
+        let tracking = Tracking {
+            domain: row.try_get(1)?,
+            host: row.try_get(2)?,
+        };
+        Ok((row.try_get(0)?, tracking))
+    };
+    rows.iter()
+        .map(site)
+        .collect::<laravel::Result<_>>()
+        .map_err(|_| storage_error())
 }
 
 pub(super) async fn record_tracking(

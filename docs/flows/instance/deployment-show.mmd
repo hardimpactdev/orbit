@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `GET /api/v1/deployments/{deployment}` and numeric Deployment ID
   Note over G: Authenticate and parse ID<br/>WireGuard peer · numeric id
   %%> Guards:
-  %%> - requires WireGuard peer identity and node access (`403`) and numeric Deployment ID (`404 not_found`)
+  %%> - requires WireGuard peer identity and access to every node that the Instance is on (`403`, the same for a deployment that does not exist unless the caller has Hub access) and numeric Deployment ID (`404 not_found`)
   alt allowed
     G->>D: Read the deployment row<br/>deployments (including events)
     %%> What it does:

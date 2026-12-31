@@ -431,6 +431,9 @@ pub struct Series {
     pub group: String,
     /// The buckets of the current window, oldest first.
     pub buckets: Vec<Bucket>,
+    /// Those of the previous window, each exactly a period before the one at its place in [`Self::buckets`]. The last one is as
+    /// partial as that is.
+    pub earlier: Vec<Count>,
     /// All of the current window.
     pub current: Count,
     /// All of the previous window.
@@ -455,11 +458,13 @@ impl Series {
             partial: window.end - window.start < step,
             count: count(window),
         });
+        let earlier = query.previous().split(step).into_iter().map(&count);
         let (current, previous) = (count(query.current()), count(query.previous()));
         Self {
             metric,
             group: group.to_owned(),
             buckets: buckets.collect(),
+            earlier: earlier.collect(),
             change: Change::between(&previous, &current),
             current,
             previous,
@@ -467,13 +472,19 @@ impl Series {
     }
 
     /// What it is about and the spans it has, without what was found in them.
-    fn shape(&self) -> (Metric, &str, Vec<(Window, bool)>) {
+    fn shape(&self) -> (Metric, &str, Vec<(Window, bool)>, usize) {
         let buckets = self.buckets.iter().map(|b| (b.window, b.partial));
-        (self.metric, &self.group, buckets.collect())
+        (
+            self.metric,
+            &self.group,
+            buckets.collect(),
+            self.earlier.len(),
+        )
     }
 
     fn sound(&self) -> bool {
         self.buckets.iter().all(|bucket| bucket.count.sound())
+            && self.earlier.iter().all(Count::sound)
             && self.current.sound()
             && self.previous.sound()
             && compares_fairly(self.change, &self.previous, &self.current)
@@ -712,7 +723,9 @@ impl Reply {
     pub fn fault(&self, query: &Query) -> Option<Reason> {
         let expected = Self::gap(query, Reason::Unavailable);
         let size = |reply: &Self| {
-            let buckets = reply.every_series().map(|one| one.buckets.len());
+            let buckets = reply
+                .every_series()
+                .map(|one| one.buckets.len() + one.earlier.len());
             (reply.every_series().count(), buckets.sum::<usize>())
         };
         let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
@@ -946,6 +959,8 @@ mod tests {
             Some(Reason::TooLarge)
         );
         assert_eq!(with(|r| r.scope = Scope::Project { id: 8 }), unavailable);
+        assert_eq!(with(|r| drop(r.series[0].earlier.pop())), unavailable);
+        assert_eq!(with(|r| r.series[0].earlier[0].value = None), unavailable);
         assert_eq!(with(|r| drop(r.series.pop())), unavailable);
         assert_eq!(
             with(|r| r.series[0].buckets[0].count.value = None),
@@ -1011,6 +1026,12 @@ mod tests {
             (series.previous.value, series.current.value),
             (Some(11.0), Some(1.0))
         );
+        // Both windows have their buckets, at the same places.
+        let first = |values: Vec<Option<f64>>| (values.len(), values[0], values[1]);
+        let now = series.buckets.iter().map(|one| one.count.value).collect();
+        let before = series.earlier.iter().map(|one| one.value).collect();
+        assert_eq!(first(now), (24, Some(1.0), Some(0.0)));
+        assert_eq!(first(before), (24, Some(11.0), Some(0.0)));
         let change = series.change.unwrap();
         assert_eq!(change.difference, -10.0);
         assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);

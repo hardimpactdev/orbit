@@ -490,3 +490,135 @@ async fn approved_summaries_reuse_page_records(_app: Application) {
     assert!(next["data"][0]["hub"]["head_sha"].is_null());
     assert_eq!(next["data"][1]["hub"], rows[1]["hub"]);
 }
+
+/// Tasks that ended at once are ordered by ID, so every page goes on where the last one stopped. The start of the span is in it
+/// and its end is not.
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn tasks_that_ended_in_a_span_are_paged_by_their_end(_app: Application) {
+    projects().await;
+    let host = fake("asleep").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    let ended = async |project, status, at: &str| {
+        let task = seed(project, status, None, TaskMode::Autopilot).await;
+        let update = store::sql("UPDATE tasks SET ended_at = ?2 WHERE id = ?1").unwrap();
+        let update = update.bind(task).bind(at.to_owned());
+        update.statement().await.unwrap();
+        task
+    };
+    let start = ended(1, "cancelled", "2026-12-30 08:00:00+00:00").await;
+    let mut expected = Vec::new();
+    for project in [1, 2, 1, 2, 1] {
+        expected.push(ended(project, "cancelled", "2026-12-30 08:30:00.5+00:00").await);
+    }
+    expected.reverse();
+    expected.push(start);
+    ended(1, "cancelled", "2026-12-30 09:00:00+00:00").await;
+    ended(1, "cancelled", "2026-12-30 07:59:59.999+00:00").await;
+    ended(1, "completed", "2026-12-30 08:30:00+00:00").await;
+    let parent = seed(1, "reviewing", None, TaskMode::Autopilot).await;
+    let child = seed(1, "cancelled", Some((parent, 1)), TaskMode::Autopilot).await;
+    store::sql("UPDATE tasks SET ended_at = '2026-12-30 08:30:00+00:00' WHERE id = ?1")
+        .unwrap()
+        .bind(child)
+        .statement()
+        .await
+        .unwrap();
+
+    let span = json!({"view": "summary", "status": "cancelled",
+        "finished_from": "2026-12-30T08:00:00Z", "finished_before": "2026-12-30T10:00:00+01:00"});
+    for limit in [1, 2, 6, 200] {
+        let (mut found, mut query) = (Vec::new(), span.clone());
+        query["limit"] = json!(limit);
+        loop {
+            let page = page(reader, query.clone()).await;
+            for row in page["data"].as_array().unwrap() {
+                assert!(row.get("brief").is_none() && row.get("objectives").is_none());
+                found.push(row["id"].as_i64().unwrap());
+            }
+            if page["meta"]["next_cursor"].is_null() {
+                break;
+            }
+            assert!(
+                found.len() <= expected.len(),
+                "a page came again: {found:?}"
+            );
+            query["cursor"] = page["meta"]["next_cursor"].clone();
+        }
+        assert_eq!(found, expected, "limit {limit}");
+    }
+
+    let refused = |change: Value| {
+        let mut query = span.clone();
+        for (key, value) in change.as_object().unwrap() {
+            query[key] = value.clone();
+        }
+        query
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        ListArgs::parse(query.as_object().unwrap()).is_err()
+    };
+    assert!(!refused(json!({})));
+    for change in [
+        json!({"status": null}),
+        json!({"status": "todo"}),
+        json!({"finished_from": null}),
+        json!({"finished_before": "2026-12-30T08:00:00Z"}),
+        json!({"finished_before": 5}),
+        json!({"cursor": encode_cursor(start)}),
+    ] {
+        assert!(refused(change.clone()), "{change}");
+    }
+
+    let plan = async |statement: String| -> String {
+        let mut query = store::sql(Box::leak(
+            format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str(),
+        ))
+        .unwrap();
+        for at in 1..=9 {
+            if statement.contains(&format!("?{at}")) {
+                query = query.bind(None::<String>);
+            }
+        }
+        let steps = query.select().await.unwrap();
+        let steps = steps.iter().map(|row| row.try_get::<String>(3).unwrap());
+        steps.collect::<Vec<_>>().join("\n")
+    };
+    let window = "2026-12-30T08:00:00Z".parse().unwrap().."2026-12-30T09:00:00Z".parse().unwrap();
+    let queries = store::QUERIES
+        .scope(std::cell::RefCell::default(), async {
+            use orbit_extension::insights::TaskItemsSource as _;
+            page(reader, span.clone()).await;
+            let read = crate::dashboard::Source
+                .cancelled(&*host, window, 2)
+                .await
+                .unwrap();
+            assert_eq!((read.found.len(), read.more), (2, true));
+            assert_eq!(
+                read.found[0].path,
+                Some(format!("/api/v1/tasks/{}", expected[0]))
+            );
+            crate::dashboard::Source.blockers(&*host, 2).await.unwrap();
+            store::QUERIES.with(|queries| queries.borrow().clone())
+        })
+        .await;
+    for (own, index) in [
+        ("ended_at >= ?", "tasks_ended"),
+        ("ORDER BY t.attention_since", "tasks_attention"),
+    ] {
+        let mut some = false;
+        for sql in queries
+            .iter()
+            .filter(|sql| sql.contains(own) && sql.contains("LIMIT"))
+        {
+            let steps = plan((*sql).to_owned()).await;
+            assert!(steps.contains(index), "{sql}\n{steps}");
+            assert!(!steps.contains("B-TREE FOR ORDER BY"), "{steps}");
+            some = true;
+        }
+        assert!(some, "{own}");
+    }
+}

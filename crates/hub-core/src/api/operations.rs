@@ -6,12 +6,16 @@
 //! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Orbit exposes live phases under `progress`.
 
+use std::ops::Range;
+
 use axum::{
+    Extension,
     extract::{Path, Query, rejection::QueryRejection},
     response::Response,
 };
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
+use orbit_extension::insights::{FinishedPlace, finished_window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -24,7 +28,8 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor, page,
     page_limit,
 };
-use crate::db::{self, Operation, OperationFilter, OperationSummary, Status};
+use crate::access::Caller;
+use crate::db::{self, FinishedFilter, Operation, OperationFilter, OperationSummary, Status};
 
 /// Minimum seconds a caller waits before reading a running Operation again.
 pub const POLL_AFTER_SECS: u64 = 2;
@@ -257,13 +262,65 @@ struct ListQuery {
     node: Option<String>,
     kind: Option<String>,
     status: Option<String>,
+    finished_from: Option<String>,
+    finished_before: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
+async fn list(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
-    list_page(q).await
+    let window = finished_window(q.finished_from.as_deref(), q.finished_before.as_deref());
+    match window.map_err(|(parameter, message)| {
+        ApiError::validation(parameter, format!("{parameter} {message}"))
+    })? {
+        Some(window) => finished_page(&state, &caller, q, window).await,
+        None => list_page(q).await,
+    }
+}
+
+/// The Operations that finished in `window` with one status on the nodes that `caller` reaches, the last one first.
+async fn finished_page(
+    state: &crate::AppState,
+    caller: &Caller,
+    q: ListQuery,
+    window: Range<DateTime<Utc>>,
+) -> ApiResult {
+    let limit = page_limit(q.limit)?;
+    let status = q.status.as_deref().and_then(Status::parse);
+    let status = status.filter(|status| !status.is_open()).ok_or_else(|| {
+        ApiError::validation(
+            "status",
+            "status must be succeeded, failed or cancelled with finished_from",
+        )
+    })?;
+    let after = match q.cursor.as_deref() {
+        None => None,
+        Some(cursor) => Some(
+            FinishedPlace::parse(&decode_cursor(cursor)?, &window)
+                .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))?,
+        ),
+    };
+    let nodes = crate::access::reached_nodes(state, caller).await?;
+    let filter = FinishedFilter {
+        status,
+        window,
+        nodes: nodes.as_deref(),
+        node: q.node.as_deref(),
+        kind: q.kind.as_deref(),
+        after: after.as_ref(),
+    };
+    let mut rows = db::finished_operations(&filter, limit + 1).await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = rows.last().filter(|_| more);
+    let next = next.map(|(place, _)| encode_cursor(&place.position()));
+    let items: Vec<Value> = rows.into_iter().map(|(_, op)| row(op)).collect();
+    Ok(page(items, next))
 }
 
 async fn list_page(q: ListQuery) -> ApiResult {

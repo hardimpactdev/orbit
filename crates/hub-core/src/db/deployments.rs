@@ -278,6 +278,63 @@ pub async fn get(id: i64) -> Result<Option<Deployment>> {
     .transpose()
 }
 
+/// A failed deploy of a production Instance, named and without its phases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedDeploy {
+    pub id: i64,
+    pub project: String,
+    pub instance: String,
+    pub error_code: Option<String>,
+    pub finished_at: DateTime<Utc>,
+}
+
+/// The deploys of production Instances that failed in the half-open `window`, the last one first, at most `limit`. `nodes` are
+/// the nodes that count, `None` for all: a deploy counts when all that its Instance is on do, as for a read of the Instance.
+///
+/// `deployments_finished` leads to them. An Instance keeps only its [`KEEP`] newest rows.
+pub async fn failed_production(
+    window: &std::ops::Range<DateTime<Utc>>,
+    nodes: Option<&[uuid::Uuid]>,
+    limit: usize,
+) -> Result<Vec<FailedDeploy>> {
+    let nodes = nodes.map(super::json_list).transpose()?;
+    sql(
+        "SELECT d.id, p.slug, i.name, d.error_code, d.finished_at
+         FROM deployments d INDEXED BY deployments_finished JOIN instances i ON i.id = d.instance_id JOIN projects p ON p.id = i.project_id
+         WHERE d.status = ?1 AND d.finished_at >= ?2 AND d.finished_at < ?3 AND d.kind = ?4 AND i.kind = 'production'
+           AND (?5 IS NULL OR (i.node IN (SELECT value FROM json_each(?5))
+               AND (i.worker_node IS NULL OR i.worker_node IN (SELECT value FROM json_each(?5)))))
+         ORDER BY d.finished_at DESC, d.id DESC LIMIT ?6",
+    )?
+    .bind(status::FAILED)
+    .bind(ts(window.start))
+    .bind(ts(window.end))
+    .bind(kind::DEPLOY)
+    .bind(nodes)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(FailedDeploy {
+            id: r.try_get(0)?,
+            project: r.try_get(1)?,
+            instance: r.try_get(2)?,
+            error_code: r.try_get(3)?,
+            finished_at: time(r, 4)?,
+        })
+    })
+    .collect()
+}
+
+/// The Instance that deployment `id` is of.
+pub async fn instance_of(id: i64) -> Result<Option<i64>> {
+    sql("SELECT instance_id FROM deployments WHERE id = ?1")?
+        .bind(id)
+        .scalar()
+        .await
+}
+
 /// The newest row's id, 0 when there is none: where automatic deployment resumes.
 pub async fn last_id(instance_id: i64) -> Result<i64> {
     Ok(
