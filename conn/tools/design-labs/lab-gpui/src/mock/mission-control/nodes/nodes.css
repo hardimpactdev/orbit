@@ -16,7 +16,7 @@
 }
 /* What a cell says has the text's colour, so that only headings, a dash and what stands beside a value are grey. So has a meter
    that is in good shape, with its track. */
-.mcx-nodes .mcx-table :is(td[data-muted]:not([data-none]), .mcx-status),
+.mcx-nodes .mcx-table :is(td[data-muted]:not([data-none]), .mcx-status, .mcx-recording-asks),
 .mcx-nodes .mcx-meter:not([data-tone]) {
   color: var(--ink);
 }
