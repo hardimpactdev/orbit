@@ -1,18 +1,16 @@
 // What the Activity page opens with: which commands failed, how many there were and how long they took, each by command
 // or by who gave it, and what of that stands out. All of it is counted from the records of its list, so that a number
 // up here is as many lines down there.
-import { JOB_COMMANDS, type Activity } from "../activity/fixture";
-import { bucketsOf, HOURS, PERIODS, spanOf, THIS_HOUR } from "./clock";
+import { JOB_COMMANDS } from "../activity/fixture";
+import { PERIODS } from "./clock";
 import { countedRow, of } from "./counted";
-import type { History, Measure } from "./history";
+import { durationRow, news } from "./duration";
 import { NOW } from "./outlook";
-import { listed, MORE_LINES, tonedChange, type Entry, type Pointed, type Track } from "./tracks";
-import { changed, count, plural, seconds, smallShare, tokens, when } from "./words";
+import { callerOf, type Known, type Summary, type Told } from "./summary";
+import { tonedChange, type Entry, type Track } from "./tracks";
+import { count, plural, seconds, smallShare, tokens, when } from "./words";
 
 export type By = "command" | "caller";
-/** Who gave a command that has no caller. */
-export const ORBIT = "Orbit itself";
-export const callerOf = ({ caller }: Pick<Activity, "caller">) => caller ?? ORBIT;
 
 /** "6ms", "1.4s", "12s", "1m 24s". */
 export const lasted = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : ms < 9_950 ? `${(ms / 1000).toFixed(1)}s` : seconds(ms / 1000));
@@ -21,101 +19,6 @@ export function shortError(error: string, command: string) {
   const [family, ...rest] = error.split(".");
   const own = command.split(":").map((part) => part.replaceAll("-", "_"));
   return rest.length && (own.includes(family!) || own.includes(family!.replace(/s$/, ""))) ? rest.join(".") : error;
-}
-
-const HOUR = 3_600_000;
-const hourOf = ({ at }: Activity) => Math.max(0, Math.ceil((THIS_HOUR - at) / HOUR));
-/** When the period begins, and each of its moments ends. */
-export const beginOf = (history: History) => history.starts[history.from]!;
-export function momentAt({ starts }: History, at: number) {
-  return { from: starts[at]!, to: starts[at + 1] ?? Infinity };
-}
-
-/** Records that have something in common: how many, and how long they took, in each part of the period and before it. */
-interface Group {
-  readonly id: string;
-  readonly records: Activity[];
-  readonly counts: number[];
-  readonly times: number[][];
-  readonly timesBefore: number[];
-  before: number;
-}
-interface Known extends Group {
-  readonly all: Measure;
-  /** What half of them took no longer than, and 95 of a hundred. */
-  readonly usual: Measure;
-  readonly slow: Measure;
-}
-/** The value that this part of them does not go beyond. */
-function at(values: number[], part: number) {
-  if (!values.length) return undefined;
-  return values.sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(part * values.length))];
-}
-export interface Summary {
-  readonly history: History;
-  readonly every: Known;
-  readonly failed: Known;
-  readonly commands: readonly Known[];
-  readonly callers: readonly Known[];
-  /** The failed ones: of a command with one error, and of a caller. */
-  readonly errors: readonly Known[];
-  readonly failedCommands: readonly Known[];
-  readonly failedCallers: readonly Known[];
-}
-export const errorKey = (command: string, error: string) => `${command}|${error}`;
-
-/** Goes through the records once. */
-export function summaryOf(records: readonly Activity[], history: History): Summary {
-  const buckets = bucketsOf(history.period);
-  const { before } = spanOf(history.period);
-  const place = new Int16Array(HOURS).fill(-2);
-  buckets.forEach(([first, last], index) => place.fill(index, first, last + 1));
-  place.fill(-1, before[0], Math.min(HOURS, before[1]));
-  const sets = { every: new Map<string, Group>(), failed: new Map<string, Group>(), commands: new Map<string, Group>(), callers: new Map<string, Group>(), errors: new Map<string, Group>(), failedCommands: new Map<string, Group>(), failedCallers: new Map<string, Group>() };
-  const add = (set: Map<string, Group>, id: string, record: Activity, index: number) => {
-    let group = set.get(id);
-    if (!group) set.set(id, (group = { id, records: [], counts: buckets.map(() => 0), times: buckets.map(() => []), timesBefore: [], before: 0 }));
-    if (index < 0) {
-      group.before++;
-      if (record.duration !== undefined) group.timesBefore.push(record.duration);
-      return;
-    }
-    group.records.push(record);
-    group.counts[index]!++;
-    if (record.duration !== undefined) group.times[index]!.push(record.duration);
-  };
-  for (const record of records) {
-    const hour = hourOf(record);
-    const index = hour < HOURS ? place[hour]! : -2;
-    if (index === -2) continue;
-    add(sets.every, "every", record, index);
-    add(sets.commands, record.command, record, index);
-    add(sets.callers, callerOf(record), record, index);
-    if (record.status !== "failed") continue;
-    add(sets.failed, "failed", record, index);
-    add(sets.errors, errorKey(record.command, record.error ?? ""), record, index);
-    add(sets.failedCommands, record.command, record, index);
-    add(sets.failedCallers, callerOf(record), record, index);
-  }
-  const old = history.hours < HOURS;
-  const known = (group: Group): Known => {
-    const values = <T>(of: (index: number) => T) => buckets.map((_, index) => (index < history.from ? undefined : of(index)));
-    const all = group.times.flat();
-    const time = (part: number): Measure => ({ id: group.id, values: values((index) => at(group.times[index]!, part)), total: at(all, part), before: old ? undefined : at(group.timesBefore, part) });
-    return { ...group, all: { id: group.id, values: values((index) => group.counts[index]!), total: group.records.length, before: old ? undefined : group.before }, usual: time(0.5), slow: time(0.95) };
-  };
-  const list = (set: Map<string, Group>) => [...set.values()].map(known);
-  const none: Group = { id: "none", records: [], counts: buckets.map(() => 0), times: buckets.map(() => []), timesBefore: [], before: 0 };
-  return {
-    history,
-    every: known(sets.every.get("every") ?? none),
-    failed: known(sets.failed.get("failed") ?? none),
-    commands: list(sets.commands),
-    callers: list(sets.callers),
-    errors: list(sets.errors),
-    failedCommands: list(sets.failedCommands),
-    failedCallers: list(sets.failedCallers),
-  };
 }
 
 /** What a list can be narrowed to from up here. */
@@ -139,6 +42,7 @@ export interface Finding {
   readonly bad: boolean;
   readonly choice: Choice;
 }
+const HOUR = 3_600_000;
 /** So long without one of them, and they no longer belong together. */
 const APART = 6 * HOUR;
 const GOES_ON = 2 * HOUR;
@@ -146,7 +50,7 @@ const GOES_ON = 2 * HOUR;
 const SOME = 8;
 const MANY = 20;
 /** Failures of one kind that belong together: the most of them, from when until when. */
-function runOf(records: readonly Activity[]) {
+function runOf(records: readonly Told[]) {
   const times = records.map((record) => record.at).sort((a, b) => a - b);
   const runs: number[][] = [];
   for (const time of times) {
@@ -157,7 +61,7 @@ function runOf(records: readonly Activity[]) {
   return runs.sort((a, b) => b.length - a.length)[0] ?? [];
 }
 /** Who gave nearly all of them. */
-function giverOf(records: readonly Activity[]) {
+function giverOf(records: readonly Told[]) {
   const first = callerOf(records[0]!);
   return records.filter((record) => callerOf(record) === first).length >= records.length * 0.9 ? first : undefined;
 }
@@ -248,13 +152,7 @@ export function activityRows(summary: Summary, by: By, is: (choice: Choice) => b
     summary: `${plural(every.all.total ?? 0, "command")} in ${span}, without successful reads. Most: ${[...groups].sort((a, b) => b.all.total! - a.all.total!).slice(0, 3).map((group) => `${group.id} ${count(group.all.total!)}`).join(", ")}.`,
   });
 
-  const slow = groups.filter((group) => group.records.length >= 3 && group.slow.total !== undefined).sort((a, b) => (chosen === undefined ? 0 : (of(b.slow, chosen) ?? -1) - (of(a.slow, chosen) ?? -1)) || b.slow.total! - a.slow.total!);
-  const time = (value: number | undefined) => (value === undefined ? "–" : lasted(value));
-  /** A few percent are no news. */
-  const news = (now: number | undefined, then: number | undefined) => (then === 0 && now ? "new" : now !== undefined && then && Math.abs(now / then - 1) >= 0.1 ? changed(now, then) : undefined);
-  const worse = every.slow.before !== undefined && every.slow.total !== undefined && every.slow.total >= 2 * every.slow.before;
   const slowest: Choice = { slow: every.slow.total ?? 0, slowest: true };
-  const top = Math.max(1, ...every.slow.values.map((value) => value ?? 0));
 
   return [
     {
@@ -281,46 +179,23 @@ export function activityRows(summary: Summary, by: By, is: (choice: Choice) => b
           return { ...entry, ...pressed({ [by]: group.id }, `${plural(group.all.total!, "time")}${before(group.all.before)}`) };
         }),
     },
-    {
-      id: "duration",
-      label: "Duration",
+    durationRow({
       page: "Activity",
-      value: (at) => time(of(every.usual, at)),
-      whose: (at) => (of(every.usual, at) === undefined ? undefined : "usually"),
-      words: (at) => {
-        const [value, then] = [of(every.slow, at), every.slow.before];
-        if (value === undefined) return { text: "No commands" };
-        const text = `Slowest 5% over ${lasted(value)}`;
-        if (at !== undefined || then === undefined) return { text };
-        return { text, change: `was ${lasted(then)}`, ...(worse && { tone: "warning" as const }) };
-      },
-      ...(every.slow.total !== undefined && { press: { label: is(slowest) ? "Shows all again" : "Shows the slowest 5% in the list", run: () => choose(slowest), pressed: is(slowest) } }),
-      form: "range",
-      values: every.slow.values,
-      low: every.usual.values,
+      every,
+      groups,
+      keyOf: keyed,
+      say: lasted,
       scale: [
         { value: 10, words: "10ms" },
         { value: 1_000, words: "1s" },
         { value: 100_000, words: "2m" },
-      ].filter(({ value }) => value < top * 0.7),
-      parts: groups.map((group) => ({ key: keyed(group), name: group.id, values: group.slow.values, low: group.usual.values })),
-      peak: lasted,
-      entries: (at?: number, pointed?: Pointed) =>
-        listed(
-          slow.map((group) => ({ ...group.slow, group })),
-          MORE_LINES,
-          pointed,
-          ({ group }): Entry => ({
-            key: keyed(group),
-            name: group.id,
-            ...(of(group.usual, at) !== undefined && { note: `usually ${time(of(group.usual, at))}` }),
-            value: time(of(group.slow, at)),
-            ...pressed({ [by]: group.id, slowest: true }, `5% of them take longer than ${time(group.slow.total)}${by === "command" && JOB_COMMANDS.has(group.id) ? " to be accepted. The job itself is in Operations" : ""}`),
-          }),
-          (rest) => ({ value: `≤ ${time(rest.reduce<number | undefined>((most, { group }) => Math.max(most ?? 0, of(group.slow, at) ?? 0), undefined))}` }),
-          by === "command" ? "commands" : "callers",
-        ),
-      summary: `Half of the commands in ${span} took no longer than ${time(every.usual.total)}, and 95 of a hundred no longer than ${time(every.slow.total)}. The slowest: ${slow.slice(0, 3).map((group) => `${group.id} ${time(group.slow.total)}`).join(", ")}.`,
-    },
+      ],
+      press: { label: is(slowest) ? "Shows all again" : "Shows the slowest 5% in the list", run: () => choose(slowest), pressed: is(slowest) },
+      entry: (group) => pressed({ [by]: group.id, slowest: true }, `5% of them take longer than ${group.slow.total === undefined ? "–" : lasted(group.slow.total)}${by === "command" && JOB_COMMANDS.has(group.id) ? " to be accepted. The job itself is in Operations" : ""}`),
+      what: "commands",
+      many: by === "command" ? "commands" : "callers",
+      span,
+      chosen,
+    }),
   ];
 }

@@ -202,7 +202,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | Nodes | CPU, memory, disk | the same, and its vulnerabilities |
 | Projects | production deployments, project vulnerabilities | the same, then tasks finished or visitors: three at most |
 | Instances | visitors, production deployments | the same in production, in development CPU and memory |
-| Operations | operations, with the failed ones | – |
+| Operations | a job that runs far too long, in a sentence, only while there is one; operations, with the kinds that failed; how long they took | – |
 | Activity | what stands out, in a sentence; failed commands, commands, how long they took; by command or by caller | – |
 | AI router | tokens, the week ahead; a limit says how much is used, never what is left | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
@@ -215,13 +215,20 @@ them. A page for which nothing is measured has none. How they look and work is
 - **Rows of one page:** what only one page tells is in a file of its own beside the Dashboard's rows, `recording/routes.ts`.
   `countedRow` makes one that counts: what went wrong is named first, in red. Its line in the README's table says where
   the number would come from.
-- **Rows that narrow the list** (Activity): `choose` and `is` in `recording/activity.ts` are one choice and whether it is
-  made. A name has it as its `run` and `pressed`, a row's number as its `press`, and a moment as the recording's `chosen`
+- **Rows that narrow the list** (Activity, Operations): `choose` and `is` in `recording/activity.ts` and
+  `recording/operations.ts` are one choice and whether it is made. What such a list has, its count, the line under its
+  bar, its pages and its end, is in `recording/Narrowed.tsx`, and so is the sentence over the rows (`Findings`). A name has it as its `run` and `pressed`, a row's number as its `press`, and a moment as the recording's `chosen`
   and `onChoose`; it then stays, and its names are what was behind it. The list has to hold as many as the number says, so
   both are counted from the same records and the list ends with the period. Its bar says to what it is narrowed, and
   below 900px a line under it.
 - **A range** (`form: "range"`) is for how long something takes: a column from what is usual to the slowest 5%, on a scale
   on which every step is ten times the last. An average would say nothing: most take milliseconds, a few seconds.
+  `durationRow` in `recording/duration.ts` makes the whole row from the records that `summaryOf` has counted
+  (`recording/summary.ts`), so that it reads alike wherever it stands. On Operations its tooltip has the average, for who
+  looks for one.
+- **Operations** count each operation of sixty days once (`operations/past.ts`): the charts of all pages and the list are
+  made of the same ones. `state.mission-control.operationsState=takes longer` is a day on which checks take twice as long
+  and one does not end.
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period
   (`PeriodFilter`) is one choice for all pages. Projects count only what is vulnerable in projects, so the last line

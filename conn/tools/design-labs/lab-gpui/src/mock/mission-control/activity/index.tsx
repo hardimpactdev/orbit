@@ -3,7 +3,6 @@
 // a moment up there narrows the list to exactly those, and the list's bar says to which.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Button,
   DetailNotice,
   EmptyState,
   Failed,
@@ -19,19 +18,19 @@ import {
   Table,
   useLabChoice,
   PanelBarDivider,
-  StateIcon,
   type Column,
   type Order,
   type PageProps,
 } from "../shared";
 import { ActivityDetail } from "./ActivityDetail";
 import { Moment, orderBy, useNow } from "../processes/workload";
-import { activityRows, beginOf, callerOf, errorKey, findingsOf, lasted, momentAt, ORBIT, summaryOf, type By, type Choice, type Summary } from "../recording/activity";
+import { activityRows, findingsOf, lasted, type By, type Choice } from "../recording/activity";
 import { PERIODS } from "../recording/clock";
 import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
-import type { History } from "../recording/history";
+import { Findings, ListEnd, NarrowedCount, NarrowedTo, OnlyFilter, shortMoment, usePages } from "../recording/Narrowed";
 import { Recording } from "../recording/Recording";
-import { clock, count, moment, monthDay, weekday } from "../recording/words";
+import { beginOf, callerOf, errorKey, momentAt, ORBIT, summaryOf, type Summary } from "../recording/summary";
+import { count, moment } from "../recording/words";
 import { activitiesIn, arriving, NONE, type Activity, type ActivityStatus } from "./fixture";
 import "./activity.css";
 
@@ -91,14 +90,6 @@ interface Narrowed {
   readonly moment?: number | undefined;
 }
 const ALL: Narrowed = { status: "", command: "", caller: "", target: "", error: "" };
-
-/** A moment as short as it can be said beside other filters: "Sat 09:00–12:00", "Today 14:00–now", "26 Dec". */
-function shortMoment(history: History, at: number) {
-  const { from, to } = momentAt(history, at);
-  const today = at === history.starts.length - 1;
-  if (history.period === "30d") return today ? "Today" : monthDay(from);
-  return `${today || from >= Math.floor(history.starts.at(-1)! / 86_400_000) * 86_400_000 ? "Today" : weekday(from)} ${clock(from)}–${today ? "now" : clock(to)}`;
-}
 
 export default function ActivityPage({ item, open }: PageProps) {
   const state = useLabChoice("Mission Control", "activityState", "Activity", STATES);
@@ -210,8 +201,6 @@ export default function ActivityPage({ item, open }: PageProps) {
   const key = [state, history.period, order.key, ...Object.values(narrowed)].join("|");
   // Those that are chosen stay drawn in every row
   const chosen = [error && `error:${errorKey(command, error)}`, by === "command" ? command && `command:${command}` : caller && `caller:${caller}`].filter((part) => !!part) as string[];
-  /** A filter that is only there while it is used: it is set up in the rows. */
-  const only = (label: string, icon: string, value: string, clear: () => void) => <Filter label={label} icon={icon} value={value} options={[value]} all="Any" onChange={clear} />;
   return (
     <Page
       label="Activity"
@@ -228,7 +217,7 @@ export default function ActivityPage({ item, open }: PageProps) {
       }
       rows={
         <>
-          <Findings summary={summary} loading={loading} is={is} choose={choose} />
+          <StandsOut summary={summary} loading={loading} is={is} choose={choose} />
           <Recording
             history={history}
             tracks={tracks}
@@ -250,22 +239,16 @@ export default function ActivityPage({ item, open }: PageProps) {
         <>
           <Filter label="Status" icon="circle-dot" value={status} options={STATUSES.map(words)} onChange={(next) => narrow({ status: next, ...(next !== "Failed" && { error: "" }) })} />
           <Filter label="Command" icon="terminal" find="Find a command" value={command} options={commands} onChange={(next) => narrow({ command: next, error: "" })} />
-          {!!error && only("Error", "error-circle", error, () => narrow({ error: "" }))}
+          {!!error && <OnlyFilter label="Error" icon="error-circle" value={error} clear={() => narrow({ error: "" })} />}
           <Filter label="Caller" icon="server" value={caller} options={NAMES} onChange={(next) => narrow({ caller: next })} />
           <Filter label="Target" icon="target" value={target} options={NODES.map((node) => node.name)} onChange={(next) => narrow({ target: next })} />
-          {slow !== undefined && only("Duration", "clock", `Over ${lasted(slow)}`, () => (setOrder(NEWEST), narrow({ slow: undefined })))}
-          {at !== undefined && only("Time", "scheduled", shortMoment(history, at), () => narrow({ moment: undefined }))}
+          {slow !== undefined && <OnlyFilter label="Duration" icon="clock" value={`Over ${lasted(slow)}`} clear={() => (setOrder(NEWEST), narrow({ slow: undefined }))} />}
+          {at !== undefined && <OnlyFilter label="Time" icon="scheduled" value={shortMoment(history, at)} clear={() => narrow({ moment: undefined })} />}
         </>
       }
       actions={
         <>
-          {used && (
-            <PanelBarButton icon="close" className="mcx-activity-reset" label={`${count(filtered.length)} of ${count(within.length)} shown. Show all`} data-tip="Show all" onClick={reset}>
-              <span className="mcx-activity-count">
-                {count(filtered.length)} of {count(within.length)}
-              </span>
-            </PanelBarButton>
-          )}
+          {used && <NarrowedCount shown={filtered.length} of={within.length} reset={reset} />}
           {refresh}
         </>
       }
@@ -285,19 +268,7 @@ export default function ActivityPage({ item, open }: PageProps) {
           links={links.list}
           order={order}
           onOrder={(next) => setOrder(orderBy(next, order, ["time", "duration"]))}
-          said={
-            used && (
-              // Without the room for what each filter says, one line says it all
-              <p className="mcx-activity-said">
-                <span>
-                  {count(filtered.length)} of {count(within.length)}: {said}
-                </span>
-                <PropertyLink action onClick={reset}>
-                  Show all
-                </PropertyLink>
-              </p>
-            )
-          }
+          said={used && <NarrowedTo shown={filtered.length} of={within.length} reset={reset} said={said} />}
           end={beyond ? "End of the log." : `End of the last ${PERIODS[history.period].span}.`}
           {...(!beyond && within.length < all.length && at === undefined && { onBeyond: () => setBeyond(true) })}
         />
@@ -307,30 +278,23 @@ export default function ActivityPage({ item, open }: PageProps) {
 }
 
 /** In a sentence each what is not as it was in the period before. A press shows it in the list. */
-function Findings({ summary, loading, is, choose }: { summary: Summary; loading: boolean; is: (choice: Choice) => boolean; choose: (choice: Choice) => void }) {
+function StandsOut({ summary, loading, is, choose }: { summary: Summary; loading: boolean; is: (choice: Choice) => boolean; choose: (choice: Choice) => void }) {
   const found = useMemo(() => findingsOf(summary), [summary]);
   const { history, every } = summary;
   const [first] = found;
+  if (loading) return <Findings>{null}</Findings>;
+  if (!first) return <Findings>{every.all.before === undefined ? "There is nothing to compare with yet." : `Nothing stands out against the ${PERIODS[history.period].span} before.`}</Findings>;
   return (
-    <div className="mcx-activity-findings" role="status" aria-label="What stands out">
-      {loading ? null : first ? (
-        <>
-          <StateIcon state={first.bad ? "failed" : "attention"} />
-          <p>
-            {found.map((finding) => (
-              <span key={finding.name + finding.said}>
-                <button type="button" aria-pressed={is(finding.choice)} data-tip={is(finding.choice) ? "Shows all again" : "Shows them in the list"} onClick={() => choose(finding.choice)}>
-                  {finding.name}
-                </button>{" "}
-                {finding.said}.{" "}
-              </span>
-            ))}
-          </p>
-        </>
-      ) : (
-        <p>{every.all.before === undefined ? "There is nothing to compare with yet." : `Nothing stands out against the ${PERIODS[history.period].span} before.`}</p>
-      )}
-    </div>
+    <Findings state={first.bad ? "failed" : "attention"}>
+      {found.map((finding) => (
+        <span key={finding.name + finding.said}>
+          <button type="button" aria-pressed={is(finding.choice)} data-tip={is(finding.choice) ? "Shows all again" : "Shows them in the list"} onClick={() => choose(finding.choice)}>
+            {finding.name}
+          </button>{" "}
+          {finding.said}.{" "}
+        </span>
+      ))}
+    </Findings>
   );
 }
 
@@ -365,37 +329,24 @@ function Log({
   onBeyond?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const [pages, setPages] = useState(1);
-  const [older, setOlder] = useState<"idle" | "loading" | "failed">("idle");
+  const { loaded: pages, more, older, load } = usePages(box, rows.length - fresh, PAGE, state === "older failed");
   /** The newest record the reader has seen; what is above it is new. */
   const [seen, setSeen] = useState<number>();
-  const loaded = rows.slice(0, pages * PAGE + fresh);
-  const more = loaded.length < rows.length;
+  const loaded = rows.slice(0, pages + fresh);
   const shown = search ? loaded.filter((row) => matches(row, search)) : loaded;
   const newest = shown.reduce((most, row) => Math.max(most, row.id), 0);
   const now = useNow(true);
   const waiting = seen === undefined ? 0 : shown.filter((row) => row.id > seen).length;
-
-  useEffect(() => {
-    if (older !== "loading") return;
-    const timer = setTimeout(() => {
-      if (state === "older failed") return setOlder("failed");
-      setOlder("idle");
-      setPages((count) => count + 1);
-    }, 700);
-    return () => clearTimeout(timer);
-  }, [older, state]);
 
   // Follows the page's own scroller: what is new stays marked until the reader is back at the top
   useEffect(() => {
     const scroller = box.current!.closest(".mcx-body")!;
     const onScroll = () => {
       setSeen((at) => (scroller.scrollTop <= startOf(box.current!) + 2 ? undefined : (at ?? newest)));
-      if (more && older === "idle" && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120) setOlder("loading");
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
-  }, [more, older, newest]);
+  }, [newest]);
 
   return (
     <>
@@ -431,20 +382,9 @@ function Log({
         />
       </div>
       {(shown.length > 0 || onBeyond) && (
-        <div className="mcx-activity-end">
-          {older === "loading" ? (
-            <Status state="running">Loading older activity…</Status>
-          ) : older === "failed" ? (
-            <Status state="failed">Older activity did not load.</Status>
-          ) : (
-            <span>
-              {count(shown.length)} shown{!more && ` · ${String(end)}`} {MEANING}
-            </span>
-          )}
-          {older !== "loading" && (more || onBeyond) && (
-            <Button onClick={() => (more ? setOlder("loading") : onBeyond!())}>{older === "failed" ? "Try again" : order.key === "duration" && more ? "Load more" : "Load older activity"}</Button>
-          )}
-        </div>
+        <ListEnd older={older} what="activity" onMore={more ? load : onBeyond} {...(order.key === "duration" && more && { more: "Load more" })}>
+          {count(shown.length)} shown{!more && ` · ${String(end)}`} {MEANING}
+        </ListEnd>
       )}
     </>
   );

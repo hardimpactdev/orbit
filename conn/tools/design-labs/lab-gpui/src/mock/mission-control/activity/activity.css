@@ -14,104 +14,6 @@
   margin: 4px 0 0;
 }
 
-/* What stands out, over the rows. It has its room while nothing is known yet, and a line more where it is narrow. */
-.mcx-activity-findings {
-  display: flex;
-  gap: 6px;
-  min-height: 36px;
-  padding: 8px var(--recording-end) 7px var(--recording-start);
-  border-bottom: 1px solid var(--list-line);
-}
-.mcx-activity-findings > .state-icon {
-  flex: none;
-  margin-block-start: 4px;
-  margin-inline-start: -2px;
-}
-.panel .mcx-activity-findings > p {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mcx-activity-findings button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--ink);
-  font: inherit;
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--ink) 35%, transparent);
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-.mcx-activity-findings button:is(:hover, :focus-visible, [aria-pressed="true"]) {
-  text-decoration-color: var(--ink);
-}
-@container mc-page (max-width: 979.98px) {
-  .mcx-activity-findings {
-    min-height: 56px;
-  }
-  .panel .mcx-activity-findings > p {
-    white-space: normal;
-  }
-  .mcx-activity-findings > p > span {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-/* Beside its names a duration has a line for what it is now, not for what it was. */
-@container mc-page (max-width: 619.98px) {
-  .mcx[aria-label="Activity"] [data-track="duration"] .mcx-recording-words > small {
-    display: none;
-  }
-}
-/* One finding has two lines then. */
-@container mc-page (max-width: 559.98px) {
-  .mcx-activity-findings > p > span {
-    white-space: normal;
-  }
-  .mcx-activity-findings > p > span + span {
-    display: none;
-  }
-}
-/* A list that is narrowed says to what: the filters that are not used give their words to those that are. */
-.mcx[aria-label="Activity"] .mcx-list-bar:has([data-on="true"]) .panel-bar-filter[data-on="false"] > span:not(.icon) {
-  display: none;
-}
-.mcx-activity-count {
-  font-variant-numeric: tabular-nums;
-}
-.panel .mcx-activity-said {
-  display: none;
-  align-items: baseline;
-  gap: 12px;
-  margin: 0;
-  padding: 2px var(--recording-end) 2px var(--recording-start);
-}
-.mcx-activity-said > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-@container mc-page (max-width: 899.98px) {
-  .mcx[aria-label="Activity"] .mcx-list-bar:has([data-on="true"]) .panel-bar-filter > span:not(.icon),
-  .mcx .mcx-list-bar .mcx-activity-reset,
-  /* A filter that is only there while it is used, with the line before it. */
-  .mcx .mcx-list-bar :is(.panel-bar-filter[aria-label^="Error:"], .panel-bar-filter[aria-label^="Duration:"], .panel-bar-filter[aria-label^="Time:"]),
-  .mcx .mcx-list-bar .panel-bar-divider:has(+ * [aria-label^="Error:"], + [aria-label^="Error:"], + [aria-label^="Duration:"], + [aria-label^="Time:"]) {
-    display: none;
-  }
-  .panel .mcx-activity-said {
-    display: flex;
-  }
-}
-
 /* What came in while the reader was further down. It takes no room and stays under the list's bar and headings. */
 .mcx-body > .mcx-activity-new {
   position: sticky;
@@ -120,17 +22,6 @@
   display: flex;
   justify-content: center;
   height: 0;
-}
-
-/* How much is loaded, and what loads more. */
-.mcx-activity-end {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: var(--bar-control);
-  padding: 8px var(--control-inset) 0 var(--recording-start);
-  color: var(--muted);
 }
 
 /* What was stored with a record: a name and its value on a line, as much of it as there is. */

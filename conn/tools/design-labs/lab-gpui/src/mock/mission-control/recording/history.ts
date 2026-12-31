@@ -85,6 +85,7 @@ const MODELS: readonly (readonly [name: string, provider: string, weight: (back:
 /* Deployments: the instances' own, and older ones in the same rhythm than their pages list. */
 interface Deploy {
   readonly project: string;
+  readonly at: number;
   readonly back: number;
   readonly failed: boolean;
   readonly running: boolean;
@@ -100,7 +101,7 @@ export const DEPLOYS: readonly Deploy[] = RECORDS.filter((record) => record.kind
       const back = hoursBack(minutesAgo);
       // Waiting became shorter over the weeks; one project's queue is slower than the others'
       const usual = 9 + Math.min(back, 700) / 70 + (record.projectId === "harbor" ? 14 : 0);
-      return { project: record.projectId, back, failed, running, took, waited: usual * 60 * (0.55 + 0.9 * hash(site, index, 5)) };
+      return { project: record.projectId, at: THIS_HOUR + (MINUTES - minutesAgo) * 60_000, back, failed, running, took, waited: usual * 60 * (0.55 + 0.9 * hash(site, index, 5)) };
     };
     const known = listed.map((item, index) => deploy(index, item.minutesAgo, item.seconds ?? 45, item.status === "Failed", item.status === "Running"));
     const older: Deploy[] = [];
@@ -113,9 +114,13 @@ export const DEPLOYS: readonly Deploy[] = RECORDS.filter((record) => record.kind
 );
 
 /* Operations. */
-interface Order {
+export interface Order {
   readonly kind: string;
   readonly node: string;
+  /** What it was about, where that is a project. */
+  readonly project?: string;
+  /** When it was made, and in which hour back. */
+  readonly at: number;
   readonly back: number;
   readonly failed: boolean;
   readonly took: number;
@@ -128,6 +133,7 @@ function nodeOf({ target, caller }: Operation) {
 const listed: readonly Order[] = OPERATIONS.filter((operation) => !isTurn(operation)).map((operation) => ({
   kind: operation.kind,
   node: nodeOf(operation),
+  at: operation.created,
   back: Math.max(0, Math.ceil((THIS_HOUR - operation.created) / HOUR)),
   failed: isFailed(operation),
   took: operation.started === undefined ? 0 : ((operation.finished ?? THIS_HOUR + MINUTES * 60_000) - operation.started) / 1000,
@@ -147,6 +153,7 @@ function made(back: number, index: number, fails?: boolean): Order {
   return {
     kind,
     node: nodes[Math.floor(hash(back, index, 12) * nodes.length)]!,
+    at: startOf(back) + hash(back, index, 15) * HOUR,
     back,
     failed: fails ?? hash(back, index, 13) * 100 < chance,
     took: least + hash(back, index, 14) * (most - least),
@@ -157,7 +164,7 @@ export const ORDERS: readonly Order[] = [
   ...listed,
   // A deployment is an operation too. One that failed in the past days is on the Operations page already.
   ...DEPLOYS.filter((deploy) => !deploy.running && (deploy.back > KNOWN || !deploy.failed)).map(
-    ({ back, failed, took }): Order => ({ kind: "instance.deploy", node: "node-1", back, failed, took }),
+    ({ project, at, back, failed, took }): Order => ({ kind: "instance.deploy", node: "node-1", project, at, back, failed, took }),
   ),
   ...Array.from({ length: HOURS - DAY }, (_, index) => index + DAY).flatMap((back) => {
     const usual = Math.floor(0.45 + 1.1 * hash(back, 21) * (0.4 + 0.6 * wave(hourOfDay(back), 14)));

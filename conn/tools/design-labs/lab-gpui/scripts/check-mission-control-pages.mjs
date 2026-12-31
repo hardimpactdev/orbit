@@ -33,7 +33,7 @@ const PAGES = [
   ["processes", "processesState", ["item=node-1-caddy&section=overview", "item=harbor-production-queue", "item=ledger-dev-queue", "item=orbit-production-horizon&section=details"]],
   ["schedules", "schedulesState", ["item=node-1-dump-databases", "item=node-1-dump-databases&section=log"]],
   ["databases", "databasesState", ["item=ledger", "item=kite", "item=postgres-main&section=server", "item=postgres-dev&section=server"], [...LIST_STATES, "no servers"]],
-  ["operations", "operationsState", ["item=8838", "item=8838&section=log"]],
+  ["operations", "operationsState", ["item=8838", "item=8838&section=log", "item=8835&state.mission-control.operationsState=takes%20longer"], [...LIST_STATES, "takes longer"]],
   ["activity", "activityState", ["item=48231", "item=48222"], [...LIST_STATES, "many errors", "older failed"]],
   ["ai-router", "aiRouterState", ["item=claude", "item=kimi"]],
 ];
@@ -311,7 +311,8 @@ const OPENS = {
   nodes: { rows: ["cpu", "memory", "disk"], search: "node-3", state: "15 machines" },
   projects: { rows: ["deployments"], search: "harbor", state: "ready" },
   instances: { rows: ["visitors", "deployments"], search: "harbor-dev", state: "ready" },
-  operations: { rows: ["operations"], search: "8838", state: "ready" },
+  // Its names are the kinds that failed, for how long all took has a row of its own here
+  operations: { rows: ["operations"], names: false, own: ["operations", "duration"], search: "8838", state: "ready" },
   "ai-router": { rows: ["tokens"], search: "codex", state: "ready", least: 5 },
   routes: { own: ["requests", "failures"], search: "harbor", state: "ready" },
   firewall: { own: ["blocked", "rules"], search: "node-3", state: "ready" },
@@ -337,16 +338,16 @@ const opened = async (OPENS) => {
     for (let i = 0; i < 100 && !all(".mcx-recording-chart").length; i++) await settle();
     await settle();
   };
-  const row = (id) => all(`[data-track="${id}"] :is(strong, .mcx-recording-words, .mcx-recording-entry)`).map((part) => part.textContent).join(" ");
+  const row = (id, names) => all(`[data-track="${id}"] :is(strong, .mcx-recording-words, .mcx-recording-${names ? "entry" : "second"})`).map((part) => part.textContent).join(" ");
   const number = (id) => parseInt(document.querySelector(`.mc-page [data-track="${id}"] strong`).textContent.replace(",", ""));
   for (const [state, period] of [["ready", "24h"], ["ready", "7d"], ["ready", "30d"], ["all safe", "7d"], ["gap", "7d"], ["new", "24h"], ["15 machines", "7d"]]) {
     await show("view=dashboard", state, period);
-    const said = Object.fromEntries(Object.values(OPENS).flatMap(({ rows = [] }) => rows).map((id) => [id, row(id)]));
+    const said = Object.fromEntries(Object.values(OPENS).flatMap(({ rows = [], names = true }) => rows.map((id) => [id, row(id, names)])));
     const vulnerable = state === "new" ? undefined : number("vulnerabilities");
-    for (const [view, { rows }] of Object.entries(OPENS)) {
+    for (const [view, { rows, names = true }] of Object.entries(OPENS)) {
       if (!rows) continue;
       await show(`view=${view}`, state, period);
-      for (const id of rows) if (row(id) !== said[id]) fail("agree", `${id}: the Dashboard says "${said[id]}", this page "${row(id)}"`, `${view}, ${state}, ${period}`);
+      for (const id of rows) if (row(id, names) !== said[id]) fail("agree", `${id}: the Dashboard says "${said[id]}", this page "${row(id, names)}"`, `${view}, ${state}, ${period}`);
       if (view !== "projects" || vulnerable === undefined) continue;
       const elsewhere = parseInt(all('[data-track="vulnerabilities"] .mcx-recording-entry').at(-1)?.textContent.match(/^On machines([\d,]+)$/)?.[1] ?? "0");
       if (number("vulnerabilities") + elsewhere !== vulnerable) fail("agree", `${number("vulnerabilities")} vulnerabilities in projects and ${elsewhere} on machines, but ${vulnerable} on the Dashboard`, state);
@@ -631,7 +632,7 @@ const presses = async () => {
   };
   /** How many the list says it shows, of how many, and where it says so there is something to read. */
   const said = () => {
-    const words = all(".mcx-activity-count, .mcx-activity-said > span").find((part) => part.checkVisibility());
+    const words = all(".mcx-narrowed-count, .mcx-narrowed-to > span").find((part) => part.checkVisibility());
     const [, shown, of] = /^([\d,]+) of ([\d,]+)/.exec(text(words)) ?? [];
     return shown ? { shown: number(shown), of: number(of) } : undefined;
   };
@@ -715,7 +716,7 @@ const presses = async () => {
   await settle();
   if (said()) fail("press", "a second one still shows some", "a moment, by pointer");
   // What stands out, and that nothing does
-  const finding = () => one(".mcx-activity-findings button");
+  const finding = () => one(".mcx-findings button");
   if (!finding()) fail("stands out", "nothing, though much fails");
   else {
     await press(finding());
@@ -726,13 +727,143 @@ const presses = async () => {
   const own = ["failed", "commands"].map((id) => text(one(`${row(id)} strong`)));
   for (const [state, want] of [["&state.mission-control.dashboardState=all%20clear", /^Nothing stands out/], ["&state.mission-control.dashboardState=new", /^There is nothing to compare/], ["&state.mission-control.activityState=many%20errors", /fails since/]]) {
     await show(state);
-    if (!want.test(text(one(".mcx-activity-findings")))) fail("stands out", `"${text(one(".mcx-activity-findings"))}"`, state);
+    if (!want.test(text(one(".mcx-findings")))) fail("stands out", `"${text(one(".mcx-findings"))}"`, state);
   }
   await go("panel=mission-control&view=operations");
   for (let i = 0; i < 100 && !one(row("operations")); i++) await settle();
   await settle();
   const jobs = [text(one(`${row("operations")} strong`)), text(one(`${row("operations")} .mcx-recording-second b`))];
   if (jobs.some((job) => own.includes(job))) fail("apart", `Operations says ${jobs.join(" and ")}, Activity ${own.join(" and ")}`);
+  return problems;
+};
+
+/**
+ * Runs in the page. On Operations a name, a number and a moment narrow the list to as many operations as they say, in every
+ * period, and a second press shows all again. How long they took is said twice and is the same. What takes far longer than
+ * it usually does stands over the rows, in its row and in the list, and only then.
+ */
+const jobs = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 40)), 40));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const one = (selector) => all(selector)[0];
+  const text = (part) => part?.textContent.replace(/\s+/g, " ").trim() ?? "";
+  const number = (words) => Number(/[\d,]+/.exec(words)?.[0].replaceAll(",", "") ?? NaN);
+  const show = async (address = "") => {
+    await go(`panel=mission-control&view=operations${address}`);
+    for (let i = 0; i < 100 && !all(".mcx-table tbody tr").length; i++) await settle();
+    await settle();
+  };
+  const said = () => {
+    const [, shown, of] = /^([\d,]+) of ([\d,]+)/.exec(text(all(".mcx-narrowed-count, .mcx-narrowed-to > span").find((part) => part.checkVisibility()))) ?? [];
+    return shown ? { shown: number(shown), of: number(of) } : undefined;
+  };
+  const row = (id) => `.mcx-recording-track[data-track="${id}"]`;
+  const lines = () => all(".mcx-table tbody tr").map(text);
+  const column = (head) => {
+    const at = all(".mcx-table th").findIndex((cell) => text(cell) === head);
+    return at < 0 ? [] : all(`.mcx-table tbody td:nth-child(${at + 1})`).map(text);
+  };
+  const took = (words) => words.split(" ").reduce((sum, part) => sum + parseFloat(part) * (part.endsWith("h") ? 3600 : part.endsWith("m") ? 60 : 1), 0);
+  const press = async (part) => {
+    part.click();
+    await settle();
+  };
+  const letGo = async (part, where) => {
+    await press(part());
+    if (said()) fail("press", `a second one still shows ${said().shown}`, where);
+  };
+  /** The slowest first, as far as the list has that column. */
+  const slowestFirst = (where) => {
+    const times = column("Duration").map(took);
+    if (times.some((time, at) => at && time > times[at - 1])) fail("press", `not the slowest first: ${times.slice(0, 8).join(" ")}`, where);
+  };
+  for (const period of ["24h", "7d", "30d"]) {
+    await show(`&state.mission-control.dashboardPeriod=${period}`);
+    const whole = number(text(one(`${row("operations")} strong`)));
+    const ids = all(".mcx-table .mcx-open").map((id) => number(text(id)));
+    if (ids.some((id, at) => at && id >= ids[at - 1])) fail("list", "a newer operation has a lower number", period);
+    for (const id of ["operations", "duration"])
+      for (const index of [0, 1, 2]) {
+        const entry = () => all(`${row(id)} button.mcx-recording-entry`)[index];
+        const [name, value] = [".mcx-recording-name", ".mcx-recording-value"].map((part) => text(entry().querySelector(part)));
+        const where = `${period}, ${id}, ${name}`;
+        await press(entry());
+        const now = said();
+        if (entry().getAttribute("aria-pressed") !== "true") fail("press", "the name does not say that it is chosen", where);
+        if (!now) fail("press", "the list does not say that it is narrowed", where);
+        else if (id === "operations" && now.shown !== number(value)) fail("press", `${value} up there, ${now.shown} in the list`, where);
+        else if (now.of !== whole) fail("press", `of ${now.of}, but there are ${whole} operations`, where);
+        const others = lines().filter((line) => !line.includes(name) || (id === "operations" && /failed/.test(value) && !/Failed|Interrupted/.test(line)));
+        if (others.length || !lines().length) fail("press", `${others.length} of ${lines().length} lines are of something else: ${others[0]}`, where);
+        if (id === "duration") slowestFirst(where);
+        await letGo(entry, where);
+      }
+    // Its numbers: all that failed, and the slowest five of a hundred
+    const failed = () => one(`${row("operations")} button.mcx-recording-what`);
+    const wrong = number(text(one(`${row("operations")} .mcx-recording-second b`)));
+    await press(failed());
+    if (said()?.shown !== wrong) fail("press", `${wrong} failed, ${said()?.shown} in the list`, period);
+    await letGo(failed, `${period}, the number of failed ones`);
+    const slow = () => one(`${row("duration")} button.mcx-recording-what`);
+    await press(slow());
+    // Of a few one is much, and what still runs and has taken as long already is among them
+    if (!(said()?.shown >= 1 && said().shown <= 0.05 * said().of + 3)) fail("press", `the slowest 5% are ${said()?.shown} of ${said()?.of}`, period);
+    slowestFirst(`${period}, the number of the duration`);
+    await letGo(slow, `${period}, the number of the duration`);
+    // Who looks for an average finds it
+    if (!/The average is \d+[smh]/.test(slow().dataset.tip)) fail("average", `"${slow().dataset.tip}"`, period);
+    // A moment, by pointer
+    const chart = one('[data-time="duration"]');
+    const box = chart.getBoundingClientRect();
+    const click = () => chart.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: box.left + box.width - 8, clientY: box.top + 20 }));
+    click();
+    await settle();
+    const at = number(text(one(`${row("operations")} strong`)));
+    if (said()?.shown !== at || at >= whole) fail("press", `${at} operations at the moment, ${said()?.shown} in the list`, period);
+    click();
+    await settle();
+    if (said()) fail("press", "a second one still shows some", `${period}, a moment`);
+    if (one(".mcx-findings")) fail("stands out", `"${text(one(".mcx-findings"))}", though nothing runs too long`, period);
+    // Where none of the others ran they took no time at all, not at most none
+    for (let part = 0.05; part < 1; part += 0.07) {
+      chart.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.left + part * box.width, clientY: box.top + 20 }));
+      await settle();
+      const none = all(`${row("duration")} .mcx-recording-value`).map(text).find((value) => /^(≤ )?0/.test(value));
+      if (none) fail("nothing", `"${none}" where nothing ran`, period);
+    }
+  }
+  // From the Dashboard one comes to the failed ones, and all of them say so
+  await show("&section=failed&state.mission-control.dashboardPeriod=7d");
+  if (one(`${row("operations")} button.mcx-recording-what`).getAttribute("aria-pressed") !== "true" || said()?.shown !== number(text(one(`${row("operations")} .mcx-recording-second b`)))) fail("press", "the failed ones are listed, but the row does not say so");
+  // The next ones load near the end, and what was before the period after that
+  await show("&state.mission-control.dashboardPeriod=7d");
+  const body = one(".mcx-body");
+  const whole = number(text(one(`${row("operations")} strong`)));
+  for (let i = 0; i < 6 && lines().length < whole; i++) {
+    body.scrollTop = body.scrollHeight;
+    await new Promise((done) => setTimeout(done, 850));
+  }
+  if (lines().length !== whole || !/End of the last 7 days/.test(text(one(".mcx-list-end")))) fail("list", `${lines().length} of ${whole} load, then "${text(one(".mcx-list-end"))}"`);
+  await press(one(".mcx-list-end button"));
+  body.scrollTop = body.scrollHeight;
+  await new Promise((done) => setTimeout(done, 850));
+  if (/End of the last 7 days/.test(text(one(".mcx-list-end")))) fail("list", "nothing from before the period");
+
+  await show("&state.mission-control.operationsState=takes%20longer&state.mission-control.dashboardPeriod=7d");
+  const [, kind, target, ran, usual] = /^(\S+) on (.+?) still runs after (.+?), usually it takes (.+?)\.$/.exec(text(one(".mcx-findings"))) ?? [];
+  if (!kind) fail("stands out", `"${text(one(".mcx-findings"))}"`);
+  else {
+    if (took(ran) < 3 * took(usual)) fail("stands out", `${ran} is not far beyond ${usual}`);
+    const line = lines().find((words) => words.includes(kind) && words.includes(target) && words.includes("Running"));
+    if (!line) fail("agree", `the list has no ${kind} on ${target} that runs`);
+    if (!all(".mcx-table .mc-warn").length && column("Duration").length) fail("agree", "the list does not mark it");
+    const words = one(`${row("duration")} .mcx-recording-words`);
+    if (!text(words).startsWith(kind) || words.querySelector(".state-icon")?.dataset.stateTone !== "warning") fail("agree", `the row says "${text(one(`${row("duration")} .mcx-recording-words`))}"`);
+    await press(one(".mcx-findings button"));
+    if (!/item=\d+/.test(location.search) || !text(one(".mcx-facts")).includes(`Usually ${usual}`)) fail("stands out", `it leads to "${text(one(".mcx-facts"))}"`);
+  }
   return problems;
 };
 
@@ -1012,6 +1143,7 @@ export function pageJobs({ results, crashes }) {
             await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
         if (view === "activity") for (const width of [1500, 700]) await promised(page, "activity, a press narrows the list", presses, "", width);
+        if (view === "operations") for (const width of [1500, 700]) await promised(page, "operations, a press narrows the list", jobs, "", width);
         if (view === "ai-router") await promised(page, "ai-router, how much is used", limits);
         if (view === "processes") await promised(page, "processes, log first", processes);
         if (view === "runners") await promised(page, "runners, one story", runners);

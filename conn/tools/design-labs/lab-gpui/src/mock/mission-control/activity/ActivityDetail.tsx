@@ -17,7 +17,8 @@ import {
   type PageProps,
 } from "../shared";
 import { utc } from "../processes/workload";
-import { lasted, ORBIT } from "../recording/activity";
+import { lasted } from "../recording/activity";
+import { ORBIT } from "../recording/summary";
 import { flatten, NONE, type Activity } from "./fixture";
 import { ActivityState } from "./index";
 

@@ -393,7 +393,7 @@ const special: Readonly<Record<string, (fleet: FleetInstance) => Partial<Instanc
   "harbor-dev": () => ({
     status: "Failed",
     power: "Awake",
-    operation: { id: 8829, kind: "Operation", status: "Failed", error: "instance.setup_step_failed", by: "dev-two", caller: "node-3" },
+    operation: { id: 8825, kind: "Operation", status: "Failed", error: "instance.setup_step_failed", by: "dev-two", caller: "node-3" },
     log: [],
   }),
   "relay-dev": (fleet) => ({ ...asleep, log: log(fleet, 24, 4400) }),

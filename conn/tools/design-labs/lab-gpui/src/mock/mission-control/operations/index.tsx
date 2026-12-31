@@ -1,12 +1,15 @@
 // The Operations page: every order Hub gave a node, newest first, and one with its steps, output and result.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { shortName } from "../../generatedName";
 import { More } from "../../MissionControlProperties";
 import { ago, Copied, duration, matches, Moment, now, orderBy, RecordLog, Unread, useNow, useOutcome, utc } from "../processes/workload";
+import { PERIODS } from "../recording/clock";
 import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
-import { operationRow } from "../recording/operations";
+import { Findings, ListEnd, NarrowedCount, NarrowedTo, OnlyFilter, shortMoment, usePages } from "../recording/Narrowed";
+import { about, operationRows, operationSummary, overdueIn, tookOf, type Choice, type Overdue } from "../recording/operations";
 import { Recording } from "../recording/Recording";
-import { moment } from "../recording/words";
+import { beginOf, momentAt } from "../recording/summary";
+import { count, moment, seconds } from "../recording/words";
 import {
   Card,
   Cards,
@@ -46,8 +49,6 @@ import {
   isTurn,
   logOf,
   NEXT,
-  OPERATIONS,
-  operationsIn,
   targetName,
   targetView,
   titleOf,
@@ -55,6 +56,7 @@ import {
   type Step,
   type StepStatus,
 } from "./fixture";
+import { KEPT, operationsIn, slowed } from "./past";
 import "./operations.css";
 
 const capital = (word: string) => word[0]!.toUpperCase() + word.slice(1);
@@ -74,7 +76,7 @@ const OperationState = ({ operation }: { operation: Operation }) => (
     {operation.cancelRequested && isActive(operation) ? "Canceling" : capital(operation.status)}
   </Status>
 );
-const tookOf = (operation: Operation, at: number) => (operation.finished ?? at) - (operation.started ?? operation.created);
+const lasted = (operation: Operation, at: number) => duration(tookOf(operation, at) * 1000);
 const stepOf = (operation: Operation) =>
   isActive(operation)
     ? operation.currentStep
@@ -94,13 +96,38 @@ const stateNamed = (section: string) => Object.keys(STATES).find((name) => name.
 /** A target with the middle of a generated name left out. */
 const targetShort = (target: Operation["target"]) => targetName(target).split("/").map(shortName).join("/");
 const NEWEST: Order = { key: "started", descending: true };
+const PAGE = 50;
+/** What this page is of, and what the page beside it is of. */
+const MEANING = "The long jobs that Orbit carries out. The commands that start them are in Activity.";
 function OperationList({
   operations,
+  overdue,
+  search,
   open,
   cancel,
   links,
-}: Pick<PageProps, "open"> & { operations: readonly Operation[]; cancel: (id: number) => void; links: ReturnType<typeof useLinks<Operation>>["list"] }) {
-  const [order, setOrder] = useState<Order>(NEWEST);
+  order,
+  onOrder,
+  said,
+  end,
+  onBeyond,
+}: Pick<PageProps, "open"> & {
+  operations: readonly Operation[];
+  overdue: readonly Overdue[];
+  search: string;
+  cancel: (id: number) => void;
+  links: ReturnType<typeof useLinks<Operation>>["list"];
+  order: Order;
+  onOrder: (order: Order) => void;
+  /** What it is narrowed to. */
+  said: ReactNode;
+  /** What it says when there is nothing more, and what shows still older ones. */
+  end: string;
+  onBeyond?: (() => void) | undefined;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const { loaded, more, older, load } = usePages(box, operations.length, PAGE);
+  const shown = operations.slice(0, loaded).filter((operation) => finds(operation, search));
   const at = useNow(operations.some(isActive));
   const columns: readonly Column<Operation>[] = [
     { key: "id", label: "Operation", width: "112px", cell: ({ id }) => id, sort: ({ id }) => id },
@@ -127,7 +154,10 @@ function OperationList({
       width: "96px",
       from: 780,
       align: "end",
-      cell: (operation) => duration(tookOf(operation, at)),
+      cell: (operation) => {
+        const late = overdue.find((one) => one.operation.id === operation.id);
+        return late ? <span className="mc-warn" data-tip={`Usually ${about(late.usual)}`}>{lasted(operation, at)}</span> : lasted(operation, at);
+      },
       sort: (operation) => tookOf(operation, at),
     },
     {
@@ -141,23 +171,64 @@ function OperationList({
     },
   ];
   return (
-    <Table
-      label="Operations"
-      {...links}
-      rows={operations}
-      rowId={({ id }) => String(id)}
-      onOpen={({ id }) => open({ item: String(id) })}
-      columns={columns}
-      order={order}
-      onOrder={(next) => setOrder(orderBy(next, order, ["id", "duration", "started"]))}
-      detail={(operation) =>
-        // When it was comes first: a long line is cut at its end
-        [moment(operation.started ?? operation.created, at), operation.kind, targetShort(operation.target), stepOf(operation), duration(tookOf(operation, at))]
-          .filter(Boolean)
-          .join(" · ")
-      }
-      empty="No operation matches."
-    />
+    <>
+      {said}
+      <div ref={box} className="mcx-list">
+        <Table
+          label="Operations"
+          {...links}
+          rows={shown}
+          rowId={({ id }) => String(id)}
+          onOpen={({ id }) => open({ item: String(id) })}
+          columns={columns}
+          order={order}
+          onOrder={onOrder}
+          detail={(operation) =>
+            // When it was comes first: a long line is cut at its end
+            [moment(operation.started ?? operation.created, at), operation.kind, targetShort(operation.target), stepOf(operation), lasted(operation, at)]
+              .filter(Boolean)
+              .join(" · ")
+          }
+          empty="No operation matches."
+        />
+      </div>
+      {(shown.length > 0 || onBeyond) && (
+        <ListEnd older={older} what="operations" onMore={more ? load : onBeyond} {...(order.key === "duration" && more && { more: "Load more" })}>
+          {count(shown.length)} shown{!more && ` · ${end}`} {MEANING}
+        </ListEnd>
+      )}
+    </>
+  );
+}
+const finds = (operation: Operation, search: string) =>
+  matches(
+    search,
+    String(operation.id),
+    operation.kind,
+    operation.status,
+    operation.currentStep,
+    operation.failedStep,
+    targetName(operation.target),
+    operation.triggeredBy,
+    operation.caller,
+    operation.errorCode,
+    operation.error,
+  );
+
+/** What needs a look now: a job that should have ended long ago. Two at most, those that are furthest beyond. */
+function StillRuns({ overdue, open }: Pick<PageProps, "open"> & { overdue: readonly Overdue[] }) {
+  const at = useNow(true);
+  return (
+    <Findings state="attention">
+      {overdue.slice(0, 2).map(({ operation, usual }) => (
+        <span key={operation.id}>
+          <button type="button" data-tip={`Opens operation ${operation.id}`} onClick={() => open({ item: String(operation.id) })}>
+            {operation.kind} on {targetShort(operation.target)}
+          </button>{" "}
+          still runs after {seconds(Math.floor(tookOf(operation, at) / 60) * 60)}, usually it takes {about(usual)}.{" "}
+        </span>
+      ))}
+    </Findings>
   );
 }
 
@@ -211,12 +282,15 @@ const Data = ({ title, values, wide }: { title: string; values: Readonly<Record<
 
 function OperationPage({
   operation,
+  usual,
   partly,
   section,
   open,
   cancel,
 }: Pick<PageProps, "section" | "open"> & {
   operation: Operation;
+  /** What its kind usually takes, in seconds, while it runs far beyond that. */
+  usual: number | undefined;
   /** Only what the list knows could be read, not its steps and result. */
   partly: boolean;
   cancel: (id: number) => void;
@@ -269,8 +343,9 @@ function OperationPage({
             <OperationState operation={operation} />
             {operation.cancelRequested && active && <span className="mc-warn">Cancel requested</span>}
             <span className="mcx-processes-figure" data-tip={utc(operation.started ?? operation.created)}>
-              {duration(tookOf(operation, at))}, {operation.started ? "started" : "queued"} {ago(operation.started ?? operation.created, at)}
+              {lasted(operation, at)}, {operation.started ? "started" : "queued"} {ago(operation.started ?? operation.created, at)}
             </span>
+            {usual !== undefined && active && <span className="mc-warn">Usually {about(usual)}</span>}
           </>
         }
         notices={
@@ -390,6 +465,7 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
     "error",
     "empty",
     "partly unavailable",
+    "takes longer",
   ]);
   useLabRoute(
     "Mission Control",
@@ -399,18 +475,33 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
     Object.keys(EXAMPLES).find((name) => EXAMPLES[name] === item) ?? "",
     (name) => open({ item: EXAMPLES[name]! }),
   );
-  const [all, setOperations] = useState(OPERATIONS);
+  const [all, setOperations] = useState(KEPT);
   const fleet = useFleet();
-  const operations = operationsIn(all, fleet.scene);
+  const { history } = fleet;
+  const operations = useMemo(() => operationsIn(state === "takes longer" ? slowed(all) : all, fleet.scene), [all, state, fleet.scene]);
+  const summary = useMemo(() => operationSummary(operations, history), [operations, history]);
+  const overdue = useMemo(() => overdueIn(operations), [operations]);
   const opening = useRowState(fleet, "operations", "Operations");
   const links = useLinks((operation: Operation) => `kind:${operation.kind}`);
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
+  const [slow, setSlow] = useState<number>();
+  /** A moment of the rows, by its place in the period. */
+  const [chosen, setChosen] = useState<number>();
+  const [order, setOrder] = useState(NEWEST);
+  /** The list goes on into what was before the period. */
+  const [beyond, setBeyond] = useState(false);
   const [turns, setTurns] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(true);
   const timers = useRef<number[]>([]);
   useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  // Another period has other moments
+  useEffect(() => {
+    setChosen(undefined);
+    setSlow(undefined);
+    setBeyond(false);
+  }, [history.period]);
   const later = (ms: number, run: () => void) => timers.current.push(window.setTimeout(run, ms));
   const change = (id: number, to: (operation: Operation) => Operation) =>
     setOperations((before) => before.map((operation) => (operation.id === id ? to(operation) : operation)));
@@ -427,6 +518,7 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
       <OperationPage
         key={item}
         operation={operation}
+        usual={overdue.find((one) => one.operation.id === operation.id)?.usual}
         partly={state === "partly unavailable"}
         section={section}
         open={open}
@@ -441,30 +533,38 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
 
   // `sub` is a target, `instance:relay-production`: a record's page can link to its own operations
   const target = operations.find((operation) => `${operation.target.type}:${operation.target.id}` === sub)?.target;
-  const known = operations.filter(
-    (operation) => (turns || !isTurn(operation)) && (!sub || `${operation.target.type}:${operation.target.id}` === sub),
-  );
+  const kept = operations.filter((operation) => turns || !isTurn(operation));
+  const known = beyond ? kept : kept.filter(({ created }) => created >= beginOf(history));
   const status = stateNamed(section);
-  const count = (name: string) => known.filter(STATES[name]!).length;
-  const shown = known.filter(
+  const ofTarget = known.filter((operation) => !sub || `${operation.target.type}:${operation.target.id}` === sub);
+  const many = (name: string) => ofTarget.filter(STATES[name]!).length;
+  const time = chosen === undefined ? undefined : momentAt(history, chosen);
+  const narrowed = ofTarget.filter(
     (operation) =>
       (!status || STATES[status]!(operation)) &&
       (!kind || operation.kind === kind) &&
-      matches(
-        search,
-        String(operation.id),
-        operation.kind,
-        operation.status,
-        operation.currentStep,
-        operation.failedStep,
-        targetName(operation.target),
-        operation.triggeredBy,
-        operation.caller,
-        operation.errorCode,
-        operation.error,
-      ),
+      (slow === undefined || tookOf(operation, now()) >= slow) &&
+      (!time || (operation.created >= time.from && operation.created < time.to)),
   );
+  // The list loads a page at a time, so the slowest have to be found among all
+  const shown = order.key === "duration" ? [...narrowed].sort((a, b) => (tookOf(a, now()) - tookOf(b, now())) * (order.descending ? -1 : 1)) : narrowed;
   const go = (next: string, on = sub) => open({ section: next.toLowerCase(), sub: on });
+  const is = (choice: Choice) => !target && kind === (choice.kind ?? "") && status === (choice.failed ? "Failed" : "") && slow === choice.slow && (order.key === "duration") === !!choice.slowest;
+  /** What a name or a number up there stands for, and nothing else but the moment that was chosen. A second press lets go. */
+  const choose = (choice: Choice) => {
+    const { kind = "", failed, slow, slowest }: Choice = is(choice) ? {} : choice;
+    setKind(kind);
+    setSlow(slow);
+    setOrder(slowest ? { key: "duration", descending: true } : NEWEST);
+    if (sub || (status === "Failed") !== !!failed || (status && !failed)) go(failed ? "Failed" : "", "");
+  };
+  const reset = () => {
+    setKind("");
+    setSlow(undefined);
+    setChosen(undefined);
+    setOrder(NEWEST);
+    if (section || sub) go("", "");
+  };
   if (fleet.state === "error" || state === "empty")
     return (
       <Page label="Operations" title={<span aria-hidden="true">Operations</span>}>
@@ -478,20 +578,28 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
       </Page>
     );
   const loading = opening.waiting || state === "loading";
+  /** What the list is narrowed to, in words. */
+  const said = [status, kind, target && targetShort(target), slow !== undefined && `over ${seconds(slow)}`, chosen !== undefined && shortMoment(history, chosen)].filter(Boolean).join(" · ");
   return (
     <Page
       label="Operations"
       period={<PeriodFilter />}
       rows={
-        <Recording
-          history={fleet.history}
-          tracks={[operationRow(fleet, kind, setKind)]}
-          open={open}
-          waiting={loading}
-          notes={opening.notes}
-          {...links.rows}
-          {...(kind && !links.rows.marked && { marked: [`kind:${kind}`] })}
-        />
+        <>
+          {!loading && overdue.length > 0 && <StillRuns overdue={overdue} open={open} />}
+          <Recording
+            history={history}
+            tracks={operationRows(fleet, summary, is, choose, chosen)}
+            open={open}
+            waiting={loading}
+            notes={opening.notes}
+            {...links.rows}
+            {...(kind && !links.rows.marked && { marked: [`kind:${kind}`] })}
+            chosen={chosen}
+            onChoose={setChosen}
+            long
+          />
+        </>
       }
       line={false}
       search={search}
@@ -505,8 +613,8 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
             label="Status"
             icon="circle-dot"
             value={status}
-            options={Object.keys(STATES).filter((name) => name !== "Cancelled" || name === status || count(name) > 0)}
-            counts={Object.fromEntries(Object.keys(STATES).map((name) => [name, count(name)]))}
+            options={Object.keys(STATES).filter((name) => name !== "Cancelled" || name === status || many(name) > 0)}
+            counts={Object.fromEntries(Object.keys(STATES).map((name) => [name, many(name)]))}
             onChange={(next) => go(next)}
           />
           <Filter
@@ -518,10 +626,13 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
             options={[...new Set(known.map((operation) => operation.kind))].sort()}
             onChange={setKind}
           />
+          {slow !== undefined && <OnlyFilter label="Duration" icon="clock" value={`Over ${seconds(slow)}`} clear={() => (setOrder(NEWEST), setSlow(undefined))} />}
+          {chosen !== undefined && <OnlyFilter label="Time" icon="scheduled" value={shortMoment(history, chosen)} clear={() => setChosen(undefined)} />}
         </>
       }
       actions={
         <>
+          {said && <NarrowedCount shown={narrowed.length} of={known.length} reset={reset} />}
           <PanelBarButton icon="agent" label={turns ? "Hide task turns" : "Show task turns"} aria-pressed={turns} onClick={() => setTurns(!turns)} />
           <PanelBarButton
             icon={refreshing ? "spinner" : "refresh"}
@@ -541,7 +652,21 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
       ) : state === "error" && failed ? (
         <Failed title="Operations not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
       ) : (
-        <OperationList operations={shown} open={open} cancel={cancel} links={links.list} />
+        <OperationList
+          // What it is narrowed to begins at its first page
+          key={[history.period, order.key, said].join("|")}
+          operations={shown}
+          overdue={overdue}
+          search={search}
+          open={open}
+          cancel={cancel}
+          links={links.list}
+          order={order}
+          onOrder={(next) => setOrder(orderBy(next, order, ["id", "duration", "started"]))}
+          said={said && <NarrowedTo shown={narrowed.length} of={known.length} reset={reset} said={said} />}
+          end={beyond ? "End of the log." : `End of the last ${PERIODS[history.period].span}.`}
+          {...(!beyond && known.length < kept.length && chosen === undefined && { onBeyond: () => setBeyond(true) })}
+        />
       )}
     </Page>
   );
