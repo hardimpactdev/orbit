@@ -25,6 +25,7 @@
       "conn/apps/server/crates/conn-provider-claude/src/mapper/notices.rs": {"gateway-cooldown": 1},
       "conn/apps/server/crates/conn-provider-claude/src/replay_tests.rs": {"gateway": 4, "gateway-model": 4, "msg_gateway": 1},
       "conn/apps/server/crates/conn-provider-claude/src/status.rs": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": 1, "CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS": 1, "Gateway": 3, "claudeGatewayDiscoveryGraceMs": 1, "gateway": 1, "gateway-model": 3},
+      "conn/apps/server/crates/conn-provider-codex/src/mapper/voice.rs": {"gatewaySpendLimitExceeded": 1},
       "conn/apps/server/crates/conn-provider-support/src/stderr.rs": {"llm-gateway": 4},
       "conn/apps/server/helpers/sdk-host/PROTOCOL.md": {"gateway": 1},
       "conn/apps/server/helpers/sdk-host/drivers/claude.mjs": {"gateway": 2},
