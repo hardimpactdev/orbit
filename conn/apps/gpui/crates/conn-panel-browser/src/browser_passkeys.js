@@ -47,8 +47,11 @@
     const define = (target, key, value) =>
       Object.defineProperty(target, key, { value, configurable: true, writable: true });
 
-    // One ceremony at a time, as in the extension: Conn refuses a second one too.
+    // One explicit ceremony at a time, as in the extension: Conn refuses a second one too.
     const pending = new Map();
+    // The conditional request Conn may still answer, as `{id, entry}`. It is passive: an explicit
+    // ceremony or a newer conditional request takes its place.
+    let offer = null;
 
     const failure = (name) =>
       new DOMException(NOT_ALLOWED_MESSAGE, NAMES.has(name) ? name : "NotAllowedError");
@@ -134,18 +137,52 @@
       });
     };
 
+    const release = (entry) => {
+      clearTimeout(entry.timer);
+      if (entry.signal) entry.signal.removeEventListener("abort", entry.onAbort);
+      return entry;
+    };
     const settle = (id) => {
       const entry = pending.get(id);
       if (!entry) return null;
       pending.delete(id);
-      clearTimeout(entry.timer);
-      if (entry.signal) entry.signal.removeEventListener("abort", entry.onAbort);
-      return entry;
+      return release(entry);
+    };
+
+    // Takes the conditional request away from Conn. Its promise stays pending, as in Chrome, and
+    // only its own AbortSignal can still reject it: with `offer` cleared, no reply reaches it.
+    const withdrawOffer = () => {
+      if (!offer) return;
+      const { id } = offer;
+      offer = null;
+      emit({ op: "abort", id });
+    };
+
+    // Conn's answer to the conditional request. A page only hears about a credential or a request
+    // Vault can never serve: no match, a locked Vault or a dismissed panel stays silent.
+    const answerOffer = (ok, payload) => {
+      const { entry } = offer;
+      offer = null;
+      if (ok) {
+        let value;
+        try {
+          value = credential(JSON.parse(payload), false);
+        } catch (_) {
+          return;
+        }
+        release(entry).resolve(value);
+      } else if (payload === "SecurityError" || payload === "NotSupportedError") {
+        release(entry).reject(failure(payload));
+      }
     };
 
     // Conn's answer. Anything that does not match a pending request is dropped.
     Object.defineProperty(window, "__CONN_PASSKEY_REPLY__", {
       value: (id, ok, payload) => {
+        if (offer && offer.id === String(id)) {
+          answerOffer(ok, payload);
+          return;
+        }
         const entry = settle(String(id));
         if (!entry) return;
         if (ok) {
@@ -160,7 +197,7 @@
       },
     });
 
-    const run = (mode, options) => {
+    const run = (mode, options, conditional) => {
       const signal = options.signal;
       if (signal && signal.aborted) return Promise.reject(abortReason(signal));
       let json;
@@ -176,7 +213,10 @@
       if (new TextEncoder().encode(json).length > MAX_OPTIONS_BYTES) {
         return Promise.reject(new DOMException("Unsupported passkey request.", "NotSupportedError"));
       }
+      if (conditional) return runConditional(mode, json, signal);
       if (pending.size) return Promise.reject(failure("NotAllowedError"));
+      // An explicit ceremony never waits for a passive one.
+      withdrawOffer();
       const id = crypto.randomUUID();
       return new Promise((resolve, reject) => {
         const requested = options.publicKey.timeout;
@@ -200,22 +240,44 @@
       });
     };
 
-    // Conditional and silent requests stay with Chromium: Conn offers no passkey autofill.
-    const delegated = (options) =>
-      !options || !options.publicKey || options.mediation === "conditional" || options.mediation === "silent";
+    // Starts a passive request. It has no timer: a login page may stay open for hours. Conn alone
+    // decides whether it may run, so one that arrives during an explicit ceremony is declined there.
+    const runConditional = (mode, json, signal) => {
+      withdrawOffer();
+      const id = crypto.randomUUID();
+      return new Promise((resolve, reject) => {
+        const entry = { resolve, reject, signal, timer: 0, onAbort: null };
+        if (signal) {
+          entry.onAbort = () => {
+            if (offer && offer.entry === entry) withdrawOffer();
+            reject(abortReason(signal));
+          };
+          signal.addEventListener("abort", entry.onAbort, { once: true });
+        }
+        offer = { id, entry };
+        emit({ op: "start", id, mode, options: json, conditional: true });
+      });
+    };
+
+    // Silent requests and conditional creation stay with Chromium.
+    const delegated = (options) => !options || !options.publicKey || options.mediation === "silent";
 
     define(CredentialsContainer.prototype, "create", function create(options) {
-      return delegated(options) ? Reflect.apply(nativeCreate, this, arguments) : run("passkey-create", options);
+      return delegated(options) || options.mediation === "conditional"
+        ? Reflect.apply(nativeCreate, this, arguments)
+        : run("passkey-create", options, false);
     });
     define(CredentialsContainer.prototype, "get", function get(options) {
-      return delegated(options) ? Reflect.apply(nativeGet, this, arguments) : run("passkey-get", options);
+      return delegated(options)
+        ? Reflect.apply(nativeGet, this, arguments)
+        : run("passkey-get", options, options.mediation === "conditional");
     });
 
     define(PublicKeyCredential, "isUserVerifyingPlatformAuthenticatorAvailable", async function () {
       return true;
     });
     define(PublicKeyCredential, "isConditionalMediationAvailable", async function () {
-      return false;
+      return true;
     });
     const nativeCapabilities = PublicKeyCredential.getClientCapabilities;
     if (typeof nativeCapabilities === "function") {
@@ -223,7 +285,7 @@
         const native = await Reflect.apply(nativeCapabilities, PublicKeyCredential, []);
         return Object.assign({}, native, {
           conditionalCreate: false,
-          conditionalGet: false,
+          conditionalGet: true,
           passkeyPlatformAuthenticator: true,
           userVerifyingPlatformAuthenticator: true,
         });

@@ -197,6 +197,7 @@ async fn deadlines_are_fifteen_seconds_passive_and_125_interactive() {
             "https://example.com/",
             PASSKEY_OPTIONS,
             None,
+            false,
         )
         .await;
     assert_eq!(outcome, Err(PasskeyError::NotAllowed));
@@ -371,6 +372,7 @@ async fn transport_failures_map_to_the_error_kinds() {
             "https://example.com/",
             PASSKEY_OPTIONS,
             None,
+            false,
         )
         .await;
     assert_eq!(passkey, Err(PasskeyError::NotAllowed));
@@ -521,6 +523,12 @@ fn passkey_vault(reply: impl Fn(&Value) -> Value + Send + Sync + 'static) -> Fak
             .map(|map| map.keys().map(String::as_str).collect())
             .unwrap_or_default();
         keys.sort_unstable();
+        // Vault takes `conditional` on a `passkey-get` only.
+        let ok_conditional = match req.get("conditional") {
+            None => true,
+            Some(value) => value.is_boolean() && req["mode"] == "passkey-get",
+        };
+        keys.retain(|key| *key != "conditional");
         let base = ["id", "kind", "mode", "options", "url", "version"];
         let with_anchor = ["anchor", "id", "kind", "mode", "options", "url", "version"];
         let ok_anchor = match req.get("anchor") {
@@ -533,6 +541,7 @@ fn passkey_vault(reply: impl Fn(&Value) -> Value + Send + Sync + 'static) -> Fak
             Some(_) => false,
         };
         let ok_shape = ok_anchor
+            && ok_conditional
             && (keys == base || keys == with_anchor)
             && req["version"] == 1
             && req["kind"] == "passkey"
@@ -604,7 +613,7 @@ async fn passkey_request_has_exactly_the_contract_fields() -> TestResult {
     let url = "https://example.com/login?next=%2F";
     for mode in [PasskeyMode::Get, PasskeyMode::Create] {
         let credential = client
-            .passkey(mode, url, PASSKEY_OPTIONS, None)
+            .passkey(mode, url, PASSKEY_OPTIONS, None, false)
             .await
             .map_err(|err| err.name())?;
         let value: Value = serde_json::from_str(&credential)?;
@@ -642,8 +651,9 @@ fn anchor_needs_finite_sane_numbers_and_a_positive_size() {
 }
 
 #[test]
-fn request_serialises_the_anchor_only_when_there_is_one() -> Result<(), serde_json::Error> {
-    let build = |anchor| {
+fn passkey_request_serialises_the_anchor_and_conditional_only_when_set()
+-> Result<(), serde_json::Error> {
+    let build = |anchor, conditional| {
         serde_json::to_value(PasskeyBridgeRequest {
             version: 1,
             id: "11111111-1111-1111-1111-111111111111",
@@ -652,11 +662,20 @@ fn request_serialises_the_anchor_only_when_there_is_one() -> Result<(), serde_js
             url: "https://example.com/login",
             options: PASSKEY_OPTIONS,
             anchor,
+            conditional,
         })
     };
-    let plain = build(None)?;
+    let plain = build(None, false)?;
     assert!(plain.get("anchor").is_none(), "{plain}");
-    let anchored = build(PasskeyAnchor::new(100.0, 200.0, 900.5, 700.0))?;
+    assert!(plain.get("conditional").is_none(), "{plain}");
+    let mut conditional = build(None, true)?;
+    assert_eq!(conditional["conditional"], true);
+    // Nothing else tells the two apart.
+    conditional
+        .as_object_mut()
+        .map(|map| map.remove("conditional"));
+    assert_eq!(conditional, plain);
+    let anchored = build(PasskeyAnchor::new(100.0, 200.0, 900.5, 700.0), false)?;
     assert_eq!(
         anchored["anchor"],
         json!({"x": 100.0, "y": 200.0, "width": 900.5, "height": 700.0})
@@ -687,6 +706,7 @@ async fn passkey_request_carries_the_anchor_to_vault() -> TestResult {
             "https://example.com/",
             PASSKEY_OPTIONS,
             anchor,
+            false,
         )
         .await
         .map_err(|err| err.name())?;
@@ -708,6 +728,7 @@ async fn passkey_request_carries_the_anchor_to_vault() -> TestResult {
             "https://example.com/",
             PASSKEY_OPTIONS,
             Some(bad),
+            false,
         )
         .await
         .map_err(|err| err.name())?;
@@ -727,6 +748,7 @@ async fn passkey_refuses_a_reply_to_another_request() {
             "https://example.com/",
             PASSKEY_OPTIONS,
             None,
+            false,
         )
         .await;
     assert_eq!(outcome, Err(PasskeyError::NotAllowed));
@@ -748,10 +770,64 @@ async fn passkey_error_names_reach_the_caller() {
                 "https://example.com/",
                 PASSKEY_OPTIONS,
                 None,
+                false,
             )
             .await;
         assert_eq!(outcome, Err(expected), "{name}");
     }
+}
+
+#[tokio::test]
+async fn passkey_sends_conditional_only_for_a_conditional_get() -> TestResult {
+    let fake = passkey_vault(
+        |req| json!({"status": "ok", "passkey": json!({"sent": req.get("conditional")}).to_string()}),
+    );
+    let client = client(&fake);
+    let url = "https://example.com/";
+    for (mode, conditional, sent) in [
+        (PasskeyMode::Get, true, json!(true)),
+        (PasskeyMode::Get, false, Value::Null),
+        (PasskeyMode::Create, false, Value::Null),
+    ] {
+        let credential = client
+            .passkey(mode, url, PASSKEY_OPTIONS, None, conditional)
+            .await
+            .map_err(|err| err.name())?;
+        let value: Value = serde_json::from_str(&credential)?;
+        assert_eq!(value["sent"], sent, "{mode:?}");
+    }
+    assert_eq!(fake.started(), 3);
+    assert_eq!(
+        client
+            .passkey(PasskeyMode::Create, url, PASSKEY_OPTIONS, None, true)
+            .await,
+        Err(PasskeyError::NotSupported)
+    );
+    assert_eq!(
+        fake.started(),
+        3,
+        "a conditional create never reaches Vault"
+    );
+    Ok(())
+}
+
+/// A person may still use the passive panel, so the offer waits as long as a ceremony does.
+#[tokio::test(start_paused = true)]
+async fn a_conditional_passkey_has_the_whole_ceremony_window() {
+    let fake = FakeVault::always(FakeReply::Hang);
+    let started = tokio::time::Instant::now();
+    let outcome = client(&fake)
+        .passkey(
+            PasskeyMode::Get,
+            "https://example.com/",
+            PASSKEY_OPTIONS,
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(outcome, Err(PasskeyError::NotAllowed));
+    assert_eq!(started.elapsed(), INTERACTIVE_TIMEOUT);
+    assert_eq!(fake.in_flight(), 0);
 }
 
 /// An older Vault ends the exchange without a reply.
@@ -764,6 +840,7 @@ async fn passkey_without_a_reply_is_not_allowed() {
             "https://example.com/",
             PASSKEY_OPTIONS,
             None,
+            false,
         )
         .await;
     assert_eq!(outcome, Err(PasskeyError::NotAllowed));
@@ -780,6 +857,7 @@ async fn passkey_timeout_is_not_allowed() {
             "https://example.com/",
             PASSKEY_OPTIONS,
             None,
+            false,
         )
         .await;
     assert_eq!(outcome, Err(PasskeyError::NotAllowed));
@@ -806,7 +884,7 @@ async fn passkey_refuses_before_reaching_vault() {
     ] {
         assert_eq!(
             client
-                .passkey(PasskeyMode::Get, url, PASSKEY_OPTIONS, None)
+                .passkey(PasskeyMode::Get, url, PASSKEY_OPTIONS, None, false)
                 .await,
             Err(PasskeyError::Security),
             "{url}"
@@ -815,14 +893,20 @@ async fn passkey_refuses_before_reaching_vault() {
     let long_url = format!("https://example.com/{}", "a".repeat(PASSKEY_URL_MAX_BYTES));
     assert_eq!(
         client
-            .passkey(PasskeyMode::Get, &long_url, PASSKEY_OPTIONS, None)
+            .passkey(PasskeyMode::Get, &long_url, PASSKEY_OPTIONS, None, false)
             .await,
         Err(PasskeyError::Security)
     );
     for options in ["", &"x".repeat(PASSKEY_OPTIONS_MAX_BYTES + 1)] {
         assert_eq!(
             client
-                .passkey(PasskeyMode::Get, "https://example.com/", options, None)
+                .passkey(
+                    PasskeyMode::Get,
+                    "https://example.com/",
+                    options,
+                    None,
+                    false
+                )
                 .await,
             Err(PasskeyError::NotSupported)
         );
@@ -989,4 +1073,43 @@ fn an_interactive_request_counts_as_a_ceremony_until_it_ends() {
     let guard = super::InteractiveGuard::begin();
     assert!(super::interactive_in_flight() >= 1);
     drop(guard);
+}
+
+/// An offer a login page leaves open must not hold up Conn's idle work. Other tests count
+/// ceremonies in the same process, so this waits for a moment with none: with the offer counted
+/// there would never be one.
+#[tokio::test]
+async fn a_conditional_passkey_does_not_count_as_a_ceremony() -> TestResult {
+    let fake = FakeVault::always(FakeReply::Hang);
+    let client = client(&fake);
+    let run = |conditional| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .passkey(
+                    PasskeyMode::Get,
+                    "https://example.com/",
+                    PASSKEY_OPTIONS,
+                    None,
+                    conditional,
+                )
+                .await
+        })
+    };
+    let offer = run(true);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fake.in_flight() == 0 || super::interactive_in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    assert_eq!(fake.in_flight(), 1, "the offer is still open");
+    let explicit = run(false);
+    while fake.in_flight() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(super::interactive_in_flight() >= 1);
+    offer.abort();
+    explicit.abort();
+    Ok(())
 }
