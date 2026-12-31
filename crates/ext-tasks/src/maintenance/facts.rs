@@ -7,8 +7,8 @@
 //! from before the database was restored, or one with a gap that is not repaired by going on.
 //!
 //! The seed of a new copy has only the tasks that can matter ([`SEED`]). They are found by indexes on their state and times, so
-//! it takes as much as the report needs and not as much as there is. After the seed every changed task is sent, also one that
-//! went.
+//! it takes as much as the report needs and not as much as there is. After the seed the tasks that changed are sent ([`CHANGED`]),
+//! also one that went. One that cannot matter is not read then either, and nothing is said about it unless a copy can have it.
 //!
 //! [`tick`] does all of that, in the background only. A request for the report reads no facts and sends none.
 
@@ -173,15 +173,17 @@ async fn follow(
     Ok(cursor)
 }
 
-/// The tasks a new copy can need, with their revisions: those that have not ended, those that started, ended or merged, were
-/// flagged or had a run fail since the day `?3`, and those whose unmerged pull request is open. The time of day is left to
-/// [`Facts::matter`], as stored times differ in their form after the date.
+/// The tasks a new copy can need, with their revisions: those that are open and out of the backlog, those that started, ended or
+/// merged, were flagged or had a run fail since the day `?3`, those whose unmerged pull request is open, and those that have not
+/// ended and whose open pull request is red. The time of day is left to [`Facts::matter`], as stored times differ in their form
+/// after the date.
 ///
 /// Each part reads only its own range of an index. The indexes on tasks are named, as SQLite would rather go through every task
 /// without a parent, which is the whole history. The `+` leaves the number of a pull request without an affinity, which the
 /// index on the publications does not have either.
-const SEED: &str = "SELECT DISTINCT r.task_id, r.revision
-     FROM (SELECT id FROM tasks INDEXED BY tasks_group_ended WHERE parent_id IS NULL AND ended_at IS NULL
+const SEED: &str = "SELECT DISTINCT r.task_id, r.revision, 1, 0
+     FROM (SELECT id FROM tasks INDEXED BY tasks_group_ended
+           WHERE parent_id IS NULL AND ended_at IS NULL AND status <> 'backlog'
            UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_ended WHERE parent_id IS NULL AND ended_at >= ?3
            UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_merged WHERE parent_id IS NULL AND merged_at >= ?3
            UNION ALL SELECT id FROM tasks INDEXED BY tasks_group_started WHERE parent_id IS NULL AND started_at >= ?3
@@ -190,14 +192,48 @@ const SEED: &str = "SELECT DISTINCT r.task_id, r.revision
            UNION ALL SELECT p.task_id FROM pull_requests q
                      CROSS JOIN task_publications p ON json_extract(p.pull_request, '$.number') = +q.number
                      CROSS JOIN tasks t ON t.id = p.task_id AND t.project_id = q.project_id
-                     WHERE q.state = 'open' AND t.merged_at IS NULL) e
+                     WHERE q.state = 'open' AND t.merged_at IS NULL
+           UNION ALL SELECT p.task_id FROM task_pull_state s INDEXED BY task_pull_state_red
+                     CROSS JOIN task_publications p ON json_extract(p.pull_request, '$.number') = +s.pull_request
+                     CROSS JOIN tasks t ON t.id = p.task_id AND t.project_id = s.project_id
+                     WHERE s.open = 1 AND s.failed_at IS NOT NULL AND t.ended_at IS NULL) e
      CROSS JOIN task_fact_revisions r ON r.task_id = e.id
      WHERE r.revision > ?1 AND r.revision <= ?2
      ORDER BY r.revision LIMIT ?4";
 
-/// Every task that changed after a revision, also one that is gone.
-const CHANGED: &str = "SELECT task_id, revision FROM task_fact_revisions
-     WHERE revision > ?1 AND revision <= ?2 AND ?3 IS NOT NULL ORDER BY revision LIMIT ?4";
+/// The tasks that changed after a revision, with whether each can matter, by the same rule as in [`SEED`] but asked of the one
+/// task, and whether a copy can have it. One that is neither is left out: a task of the archive, or one that went before it was
+/// ever sent.
+const CHANGED: &str = "SELECT r.task_id, r.revision, EXISTS (
+         SELECT 1 FROM tasks t LEFT JOIN task_publications p ON p.task_id = t.id
+         WHERE t.id = r.task_id AND t.parent_id IS NULL
+           AND ((t.ended_at IS NULL AND t.status <> 'backlog')
+                OR t.ended_at >= ?3 OR t.merged_at >= ?3 OR t.started_at >= ?3
+                OR EXISTS (SELECT 1 FROM task_attention_events v WHERE v.task_id = t.id AND v.flagged_at >= ?3)
+                OR EXISTS (SELECT 1 FROM task_turn_failures f WHERE f.task_id = t.id AND f.failed_at >= ?3)
+                OR (t.merged_at IS NULL AND EXISTS (
+                    SELECT 1 FROM pr_sources s CROSS JOIN pull_requests q
+                    WHERE s.project_id = t.project_id AND q.project_id = s.project_id
+                      AND q.repository_id = s.repository_id AND q.number = json_extract(p.pull_request, '$.number')
+                      AND q.state = 'open'))
+                OR (t.ended_at IS NULL AND EXISTS (
+                    SELECT 1 FROM task_pull_state s
+                    WHERE s.project_id = t.project_id AND s.pull_request = json_extract(p.pull_request, '$.number')
+                      AND s.open = 1 AND s.failed_at IS NOT NULL)))) AS matters, r.sent
+     FROM task_fact_revisions r
+     WHERE r.revision > ?1 AND r.revision <= ?2 AND (matters OR r.sent)
+     ORDER BY r.revision LIMIT ?4";
+
+/// Records that a copy can have `tasks` from here on.
+async fn sending(db: &Connection, tasks: &[i64]) -> laravel::Result<()> {
+    if !tasks.is_empty() {
+        db.query("UPDATE task_fact_revisions SET sent = 1 WHERE sent = 0 AND task_id IN (SELECT value FROM json_each(?1))")
+            .bind(insights::json(&tasks)?)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
 
 /// The page after `cursor` at `now`, or the first one of a new copy. Any later change of a task in it has a later revision, so
 /// it comes again.
@@ -235,11 +271,26 @@ pub(super) async fn page(
         .select()
         .await?
         .iter()
-        .map(|row| Ok((row.try_get::<i64>(0)?, row.try_get::<u64>(1)?)))
+        .map(|row| {
+            Ok(Changed {
+                task: row.try_get(0)?,
+                revision: row.try_get(1)?,
+                matters: row.try_get(2)?,
+                sent: row.try_get(3)?,
+            })
+        })
         .collect::<laravel::Result<Vec<_>>>()?;
     let last = changed.len() < PAGE;
-    let ids: Vec<i64> = changed.iter().map(|(task, _)| *task).collect();
-    let mut facts = facts(db, &ids).await?;
+    let ids: Vec<i64> = changed
+        .iter()
+        .filter(|one| one.matters)
+        .map(|one| one.task)
+        .collect();
+    let mut facts = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        facts(db, &ids).await?
+    };
     let mut page = Changes {
         format: FORMAT,
         epoch: head.epoch,
@@ -251,14 +302,23 @@ pub(super) async fn page(
         tasks: Vec::new(),
     };
     let mut bytes = 0;
-    for (task, revision) in changed {
+    let mut whole = true;
+    for Changed {
+        task,
+        revision,
+        sent,
+        ..
+    } in changed
+    {
         let facts = facts.remove(&task).filter(|facts| facts.matter(since));
         bytes += insights::json(&facts)?.len();
         if bytes > BYTES && !page.tasks.is_empty() {
-            return Ok(page);
+            whole = false;
+            break;
         }
         page.upto = revision;
-        if facts.is_some() || !seeding {
+        // The seed never tells of one that it leaves out, as this copy is new.
+        if facts.is_some() || (sent && !seeding) {
             page.tasks.push(Change {
                 task,
                 revision,
@@ -266,10 +326,22 @@ pub(super) async fn page(
             });
         }
     }
-    if last {
+    if last && whole {
         page.upto = end;
     }
+    let sent = page.tasks.iter().filter(|change| change.facts.is_some());
+    sending(db, &sent.map(|change| change.task).collect::<Vec<_>>()).await?;
     Ok(page)
+}
+
+/// One row of [`SEED`] or [`CHANGED`].
+struct Changed {
+    task: i64,
+    revision: u64,
+    /// Whether its facts are worth a read.
+    matters: bool,
+    /// Whether a copy can have it.
+    sent: bool,
 }
 
 /// The Unix milliseconds of a stored time, as SQL.

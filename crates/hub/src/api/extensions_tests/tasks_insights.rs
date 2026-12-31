@@ -2799,6 +2799,18 @@ async fn tasks_insights_seed_reads_by_index_only(app: Application) {
             .push((query.sql.clone(), query.bindings.len()));
     });
     let _metrics = MetricsNode::start(&app, &s).await;
+    let alpha = project(&s, "alpha").await;
+    task(
+        alpha,
+        None,
+        "completed",
+        Some(Utc::now()),
+        Some(Utc::now()),
+        None,
+        None,
+    )
+    .await;
+    metrics_node::tick().await.unwrap();
     let read = std::mem::take(&mut *log.lock().unwrap());
     // How the statement with `part` finds its rows: every step that searches or goes through something.
     let plan = async |part: &str| -> Vec<String> {
@@ -2831,9 +2843,23 @@ async fn tasks_insights_seed_reads_by_index_only(app: Application) {
             "SEARCH q USING INDEX pull_requests_state_order (state=?)",
             "SEARCH p USING INDEX task_publications_number (<expr>=?)",
             "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            // This index has nothing but the open pull requests with a red check.
+            "SCAN s USING INDEX task_pull_state_red",
+            "SEARCH p USING INDEX task_publications_number (<expr>=?)",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
             "SCAN e",
             "SEARCH r USING INTEGER PRIMARY KEY (rowid=?)",
         ]
+    );
+    // The tasks that changed since: by their revision, and what decides whether each can matter by that one task.
+    let changed = plan("AS matters").await;
+    assert_eq!(
+        changed[0],
+        "SEARCH r USING INDEX sqlite_autoindex_task_fact_revisions_1 (revision>? AND revision<?)"
+    );
+    assert!(
+        changed.iter().all(|step| step.starts_with("SEARCH")),
+        "{changed:#?}"
     );
     // Their facts: by the task or by what it names. Gone through whole are only the lists of the statement and its own parts.
     let facts = plan("'changes_requested'").await;

@@ -775,8 +775,9 @@ async fn changes_during_a_seed_follow_it(_app: laravel::Application) {
         run(statement).await;
     }
     let sent = node.follow().await;
-    // The rest of the seed without the two that changed, and then the six changes.
-    assert_eq!(sent, [open.count() - PAGE - 2, 6]);
+    // The rest of the seed without the two that changed, and then the changes. Nothing is said of the two that went before the
+    // copy had them.
+    assert_eq!(sent, [open.count() - PAGE - 2, 4]);
     let report = node.report(None, Period::Month).await;
     assert_eq!((report.current.merged, report.open.total), (3, 248));
     let anew = Node::new(node.now);
@@ -784,4 +785,171 @@ async fn changes_during_a_seed_follow_it(_app: laravel::Application) {
     assert_eq!(report, anew.report(None, Period::Month).await);
     let whole = node.cursor();
     assert_eq!(node.store.sync(FactsCall::Apply(first)).unwrap(), whole);
+}
+
+/// Collects the tasks whose facts are read from here on.
+fn fact_reads() -> impl Fn() -> BTreeSet<i64> {
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let sink = std::sync::Arc::clone(&reads);
+    laravel::db::listen(move |query| {
+        if query.sql.contains("'changes_requested'") {
+            let ids = query.bindings[0].value.as_ref().unwrap();
+            let ids: String = serde_json::from_str(ids).unwrap();
+            let ids: Vec<i64> = serde_json::from_str(&ids).unwrap();
+            sink.lock().unwrap().extend(ids);
+        }
+    });
+    move || std::mem::take(&mut *reads.lock().unwrap())
+}
+
+/// The archive costs a copy nothing when it changes either: in the middle of the seed, and once the copy is complete. Nothing
+/// of it is read or sent. What the copy does have still goes when it is deleted or matters no more.
+#[laravel::test(app = crate::tests::app)]
+async fn a_changing_archive_costs_a_copy_nothing(_app: laravel::Application) {
+    run(
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity)
+         VALUES (1, 'alpha', 'alpha', 'alpha', 'github_app', 'github.com/acme/alpha')",
+    )
+    .await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 101, 'acme/alpha')").await;
+    let open = expired(10_000, 250).await;
+    run("UPDATE tasks SET status = 'running', ended_at = NULL, merged_at = NULL WHERE id >= 10000")
+        .await;
+    // Closed long ago and published, and old plans that nobody started.
+    expired(1, 450).await;
+    run("INSERT INTO task_publications (task_id, pull_request)
+         SELECT id, json_object('number', id, 'url', 'https://github.com/acme/alpha/pull/' || id) FROM tasks WHERE id <= 450").await;
+    expired(1_000, 50).await;
+    run("UPDATE tasks SET status = 'backlog', started_at = NULL, ended_at = NULL, merged_at = NULL WHERE id BETWEEN 1000 AND 1049").await;
+    let read = fact_reads();
+    let node = Node::new(at("2026-12-26T10:42:05Z"));
+    let mut had = BTreeSet::new();
+    // Each round changes all of the archive, in every way that it can change.
+    for round in 0..2 {
+        if round == 0 {
+            assert_eq!(node.step().await.tasks.len(), PAGE);
+        }
+        for statement in [
+            "UPDATE pr_sources SET repository = repository || '-renamed'",
+            "UPDATE projects SET repository_identity = repository_identity || '-renamed'",
+            "UPDATE tasks SET updated_at = updated_at || ' ' WHERE id < 10000",
+            "INSERT INTO activities (command, method, http_status, target_type, target_id, created_at)
+             SELECT 'task:archive', 'POST', 202, 'task', id, '2026-12-26 10:00:00+00:00' FROM tasks WHERE id <= 450",
+            "DELETE FROM tasks WHERE id IN (SELECT min(id) FROM tasks UNION SELECT 1000 + (SELECT count(*) % 2 FROM tasks))",
+        ] {
+            run(statement).await;
+        }
+        node.follow().await;
+        assert_eq!(
+            read(),
+            if round == 0 {
+                open.clone().collect()
+            } else {
+                BTreeSet::new()
+            },
+            "round {round}"
+        );
+        for change in node
+            .pages
+            .lock()
+            .unwrap()
+            .drain(..)
+            .flat_map(|page| page.tasks)
+        {
+            assert!(
+                open.contains(&change.task) && change.facts.is_some(),
+                "round {round}: {change:?}"
+            );
+            had.insert(change.task);
+        }
+    }
+    assert_eq!(had, open.clone().collect());
+
+    // One that the copy has is deleted, one turns out to have ended long ago, and one of the archive counts again.
+    for statement in [
+        "DELETE FROM tasks WHERE id = 10000",
+        "UPDATE tasks SET status = 'completed', ended_at = '2026-03-01 10:00:00+00:00' WHERE id = 10001",
+        "UPDATE tasks SET merged_at = '2026-12-26 10:00:00+00:00' WHERE id = 100",
+    ] {
+        run(statement).await;
+    }
+    node.follow().await;
+    assert_eq!(read(), [100].into());
+    let sent: Vec<_> = node
+        .pages
+        .lock()
+        .unwrap()
+        .drain(..)
+        .flat_map(|page| page.tasks)
+        .collect();
+    let sent: Vec<_> = sent
+        .iter()
+        .map(|change| (change.task, change.facts.is_some()))
+        .collect();
+    assert_eq!(sent, [(10_000, false), (10_001, false), (100, true)]);
+    let anew = Node::new(node.now);
+    anew.follow().await;
+    assert_eq!(
+        node.report(None, Period::Month).await,
+        anew.report(None, Period::Month).await
+    );
+}
+
+/// The seed looks for the tasks that can matter through indexes, and a change asks the same of its one task. Neither misses a
+/// task that a report counts, and both agree.
+#[laravel::test(app = crate::tests::app)]
+async fn the_seed_and_the_changes_choose_the_same_tasks(_app: laravel::Application) {
+    fixture::seed(7, 220).await;
+    // Older than any window, and by nothing but its red check or its open pull request still there.
+    expired(5_000, 40).await;
+    for statement in [
+        "UPDATE tasks SET status = 'backlog', started_at = NULL, ended_at = NULL, merged_at = NULL WHERE id IN (5000, 5001)",
+        "UPDATE tasks SET status = 'failed', merged_at = NULL WHERE id = 5002",
+        "INSERT INTO task_publications (task_id, pull_request)
+         SELECT id, json_object('number', id, 'url', 'https://github.com/acme/alpha/pull/' || id) FROM tasks WHERE id IN (5000, 5002)",
+        "INSERT INTO task_pull_state (project_id, pull_request, failed_at) VALUES (1, 5000, '2026-03-01 10:00:00+00:00')",
+        "INSERT INTO pull_requests (project_id, repository_id, number, url, state, created_at)
+         VALUES (1, 101, 5002, 'https://github.com/acme/alpha/pull/5002', 'open', '2026-03-01 10:00:00+00:00')",
+    ] {
+        run(statement).await;
+    }
+    let db = laravel::db::default_connection().unwrap();
+    let head = head(&db).await.unwrap();
+    let since = horizon(fixture::now());
+    let chosen = async |select: &'static str| -> BTreeSet<i64> {
+        let rows = db
+            .query(select)
+            .bind(0)
+            .bind(i64::try_from(head.revision).unwrap())
+            .bind(since.format("%Y-%m-%d").to_string())
+            .bind(10_000)
+            .select()
+            .await
+            .unwrap();
+        rows.iter().map(|row| row.try_get(0).unwrap()).collect()
+    };
+    let seed = chosen(SEED).await;
+    assert_eq!(seed, chosen(CHANGED).await);
+    let ids = db
+        .query("SELECT id FROM tasks WHERE parent_id IS NULL")
+        .select()
+        .await
+        .unwrap();
+    let ids: Vec<i64> = ids.iter().map(|row| row.try_get(0).unwrap()).collect();
+    let matter: BTreeSet<i64> = facts(&db, &ids)
+        .await
+        .unwrap()
+        .into_values()
+        .filter(|facts| facts.matter(since))
+        .map(|facts| facts.id)
+        .collect();
+    assert!(matter.is_subset(&seed), "{:?}", matter.difference(&seed));
+    assert!(matter.contains(&5000) && matter.contains(&5002));
+    // Beyond those are only the ones of the first day, as the date alone decides there.
+    assert!(
+        seed.len() - matter.len() <= 2,
+        "{:?}",
+        seed.difference(&matter)
+    );
+    assert!(ids.len() - seed.len() > 35);
 }

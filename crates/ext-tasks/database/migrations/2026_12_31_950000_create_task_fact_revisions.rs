@@ -5,7 +5,8 @@ use laravel::db::Transaction;
 /// `task_fact_revisions` holds one row for each top-level task: the revision of its latest change, which no other task has.
 /// Every change of what the report reads gives its task the next one, whichever statement makes it, in the same transaction.
 /// So the rows after a revision are the tasks that changed since, also when Tasks or Metrics was off then. The row of a
-/// deleted task stays and tells that it is gone. A task of today starts with a revision in the order of its ID.
+/// deleted task stays and tells that it is gone. A task of today starts with a revision in the order of its ID. `sent` is
+/// whether the facts of the task were ever sent to a node, so that nothing is said about one that no copy can have.
 ///
 /// `task_maintenance_round_tasks` has the tasks of each dependency round (`task_maintenance_rounds.task_ids`), so that a task
 /// finds its rounds by index. Triggers keep it. The other indexes are for finding the tasks that a new copy needs, by their
@@ -19,7 +20,8 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in [
         "CREATE TABLE task_fact_revisions (
             task_id INTEGER PRIMARY KEY,
-            revision INTEGER NOT NULL UNIQUE
+            revision INTEGER NOT NULL UNIQUE,
+            sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1))
         )",
         "INSERT INTO task_fact_revisions (task_id, revision)
          SELECT id, row_number() OVER (ORDER BY id) FROM tasks WHERE parent_id IS NULL",
@@ -28,6 +30,8 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE INDEX tasks_group_ended ON tasks (ended_at) WHERE parent_id IS NULL",
         "CREATE INDEX tasks_group_merged ON tasks (merged_at) WHERE parent_id IS NULL",
         "CREATE INDEX task_main_repairs_task ON task_main_repairs (task_id)",
+        "CREATE INDEX task_pull_state_red ON task_pull_state (project_id, pull_request)
+         WHERE open = 1 AND failed_at IS NOT NULL",
     ]
     .into_iter()
     .chain(ROUNDS)
@@ -79,7 +83,8 @@ const ROUNDS: [&str; 5] = [
 /// facts a `{row}` of it is in.
 type Watched = (&'static str, &'static str, &'static str);
 
-/// The row names its task. (A `+` before a number leaves it without an affinity, as the index on the publications needs it.)
+/// The row names its task. What changes for a whole Project names only the tasks whose facts it can change: those with an open
+/// pull request. (A `+` before a number leaves it without an affinity, as the index on the publications needs it.)
 const OWN: &str = "SELECT {row}.task_id AS task_id";
 
 const WATCHED: [Watched; 19] = [
@@ -149,13 +154,18 @@ const WATCHED: [Watched; 19] = [
     (
         "pr_sources",
         "project_id, repository_id, repository",
-        "SELECT p.task_id FROM task_publications p JOIN tasks t ON t.id = p.task_id
-         WHERE t.project_id = {row}.project_id",
+        "SELECT p.task_id FROM pull_requests q
+         JOIN task_publications p ON json_extract(p.pull_request, '$.number') = +q.number
+         JOIN tasks t ON t.id = p.task_id AND t.project_id = q.project_id
+         WHERE q.project_id = {row}.project_id AND q.state = 'open'",
     ),
     (
         "projects",
         "repository_identity",
-        "SELECT p.task_id FROM task_publications p JOIN tasks t ON t.id = p.task_id WHERE t.project_id = {row}.id",
+        "SELECT p.task_id FROM pull_requests q
+         JOIN task_publications p ON json_extract(p.pull_request, '$.number') = +q.number
+         JOIN tasks t ON t.id = p.task_id AND t.project_id = q.project_id
+         WHERE q.project_id = {row}.id AND q.state = 'open'",
     ),
 ];
 
