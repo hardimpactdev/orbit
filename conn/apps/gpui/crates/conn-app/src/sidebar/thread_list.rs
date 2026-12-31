@@ -24,9 +24,9 @@ use conn_state::sidebar_drag::{
 };
 use conn_state::thread_search::find_search_token_ranges;
 use conn_state::{
-    LayoutState, MoreState, OrbitTaskPill, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput,
-    ShelfView, ShellState, ThreadSelection, ThreadShell, TreeRow, has_orbit_tasks, jump_hint_label,
-    jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active, sort_pinned,
+    LayoutState, MoreState, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput, ShelfView, ShellState,
+    ThreadSelection, ThreadShell, TreeRow, has_orbit_tasks, jump_hint_label, jump_hint_number,
+    more_label, search_highlight_index, shelf_view, sort_active, sort_pinned,
 };
 use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::Focusable as _;
@@ -104,8 +104,6 @@ const BADGE_RADIUS_PX: f32 = 6.5;
 /// The side of a status badge's glyph.
 const BADGE_GLYPH_PX: f32 = 10.0;
 const BADGE_CORNER_INSET_PX: f32 = 1.0;
-/// The most of a row its Orbit task pill takes; a longer label is cut so the title stays readable.
-const TASK_PILL_MAX_SHARE: f32 = 0.5;
 /// From an agent's mark to its title.
 const AGENT_MARK_GAP_PX: f32 = 8.0;
 /// `text-sm` (`14px` / `20px`) for thread row titles.
@@ -873,7 +871,11 @@ pub(crate) fn render_thread_sidebar(
                 continue;
             };
             let focus = tree.row(TreeRow::child(thread.id.clone(), SETTLED_SHELF_ROW), cx);
-            let row = row_of(thread, 100_000 + idx, focus);
+            // A settled row draws no badge, as on the iPhone, whatever its thread or tasks say.
+            let row = RowCtx {
+                status: None,
+                ..row_of(thread, 100_000 + idx, focus)
+            };
             let card = render_settled_row(&row, cx);
             list_scroll = list_scroll.child(thread_group(thread, card, tree, cx));
         }
@@ -1468,48 +1470,6 @@ fn render_tasks_heading(
                 .child("Tasks"),
         )
         .child(div().h(px(1.0)).flex_1().bg(chrome::bar_line(tokens)))
-        .into_any_element()
-}
-
-/// The pill on the row of a thread that owns Orbit tasks: what the primary one is doing, in the
-/// warning colour while any of them waits on the user.
-fn render_orbit_task_pill(row: &RowCtx<'_>, pill: OrbitTaskPill) -> gpui_kit::AnyElement {
-    let tokens = row.tokens;
-    let (text, fill) = if pill.attention {
-        (
-            hsla(tokens.warning_foreground),
-            hsla_alpha(tokens.warning, 0.14),
-        )
-    } else {
-        (
-            hsla(tokens.sidebar_muted_foreground),
-            hsla_alpha(tokens.foreground, 0.07),
-        )
-    };
-    let ax_label = if pill.attention {
-        format!("Orbit task needs you: {}", pill.label)
-    } else {
-        format!("Orbit task: {}", pill.label)
-    };
-    div()
-        .id(("thread-orbit-task", row.row_key))
-        .test_support()
-        .a11y_group(
-            SharedString::from(format!("sidebar.thread.{}.orbit-task", row.thread.id)),
-            ax_label,
-        )
-        .flex_none()
-        .max_w(gpui_kit::relative(TASK_PILL_MAX_SHARE))
-        .h(px(18.0))
-        .px(px(6.0))
-        .rounded(px(9.0))
-        .bg(fill)
-        .text_size(px(10.0))
-        .line_height(px(18.0))
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .text_color(text)
-        .truncate()
-        .child(pill.label)
         .into_any_element()
 }
 
@@ -2692,10 +2652,6 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
             .children(row.unsent_draft.then(|| render_unsent_indicator(row))),
     };
     let controls: Vec<_> = [discard, settle, pin].into_iter().flatten().collect();
-    // The rename field needs the room.
-    let task_pill = OrbitTaskPill::for_thread(thread)
-        .filter(|_| !row.is_renaming)
-        .map(|pill| render_orbit_task_pill(row, pill));
 
     let body = body.ml(px(ROW_MARK_GAP_PX - ROW_END_GAP_PX));
     #[cfg(test)]
@@ -2728,7 +2684,6 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .cursor_pointer()
         .child(mark)
         .child(body)
-        .children(task_pill)
         .children((!controls.is_empty()).then(|| row_end_controls(controls)))
         .children(badge);
 
