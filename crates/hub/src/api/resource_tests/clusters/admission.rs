@@ -1213,21 +1213,18 @@ async fn a_private_route_waits_for_a_switch_without_the_cluster_that_a_move_need
 }
 
 /// The relocation of an app role moves Instances with their private Routes, and needs the Cluster while a switch to strict access waits for it.
-/// So no change of that Cluster, which would keep it and wait for the switch, starts beside it, whichever of the two members it is about.
+/// A node that joins that Cluster would keep it and wait for the switch. It owns only itself and the Router, so it is refused for the
+/// relocation of another member's apps, to it or from it.
 #[laravel::test(app = router_agent)]
-async fn no_cluster_change_starts_beside_the_relocation_of_its_members_apps(app: Application) {
+async fn no_node_joins_a_cluster_beside_the_relocation_of_a_members_apps(app: Application) {
     let _serial = LAN_TESTS.lock().await;
     let s = state(&app).await;
-    two_owner_cluster(&s).await;
-    db::set_role("joining", "ingress", "active", Utc::now())
-        .await
-        .unwrap();
+    live_cluster(&s).await;
     for (to, from) in [("existing", "fresh"), ("fresh", "existing")] {
         let input = json!({"role": "app-prod", "from": from});
         let kind = orbit_hub_core::operations::kinds::ROLE_RELOCATE;
         let relocation = crate::operations::record(to, kind, input).await.unwrap();
-        let path = "/api/v1/clusters/1/router/joining";
-        let (status, res) = call(&s, Method::PUT, path, None).await;
+        let (status, res) = call(&s, Method::PUT, JOINING_MEMBER, None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "cluster.router_busy", "{res}");
         let over =
@@ -1236,5 +1233,6 @@ async fn no_cluster_change_starts_beside_the_relocation_of_its_members_apps(app:
         query.statement().await.unwrap();
         s.locks.release(relocation.id);
     }
-    assert!(!clusters::routing_busy(1, None).await.unwrap());
+    let op = router_operation(&s, Method::PUT, JOINING_MEMBER, None, "cluster.node_add").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
 }
