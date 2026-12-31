@@ -21,7 +21,8 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · webhooks
   I-->>G: Passing Project and objective checks · candidate commit
   G->>D: Keep the candidate · stop on recorded merge
-  G->>GH: Restore draft before pushing a revision · tasks.sync · tasks.publish
+  G->>GH: Restore managed draft for autopilot revisions · tasks.sync · tasks.publish
+  %%> - Only autopilot manages drafts. A manual task recovers an approved head after a green rerun only while the pull request is Ready. A human redraft stays on hold.
   %%> - For a revision, verify ancestry and require the recorded publication SHA at the remote ref update. A reset or deletion blocks the push.
   %%> - Automated tasks export a checked bundle. Interactive tasks publish after approval.
   %%> - the task container holds no GitHub credential: the Hub pushes, never the agents
@@ -371,7 +372,7 @@ sequenceDiagram
     GH-)G: pull_request · check · dequeued · merge_group<br/>or the reconciliation tick lists open pull requests
     %%> Checks:
     %%> - only a same-repository pull request to the Project's default branch, open and ready, is read further; its live author decides, never a commit email, the webhook sender or a display name
-    %%> - opened by `nckrtl` (GitHub account 18613261, a `User`): it counts as reviewed, and no GitHub approval is posted
+    %%> - opened by the configured trusted user (GitHub account 18613261, a `User`): it counts as reviewed, and no GitHub approval is posted
     %%> - opened by the Project's GitHub App: a trusted reviewer (`ORBIT_TASKS_GITHUB_REVIEWERS`, or 18613261) must have approved exactly its head as their latest deciding review, and no trusted reviewer's latest review requests changes
     %%> - a red commit status names no pull request: it concerns every open pull request at its head
     %%> - any other author is ignored without reading CI; otherwise the same merge queue eviction, manual dequeue, `mergeable` and green CI checks as a task's apply, and a queued pull request is left alone
