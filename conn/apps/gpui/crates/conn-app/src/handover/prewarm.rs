@@ -31,7 +31,7 @@ pub(crate) enum RetireReason {
     RolledBack,
     /// The guest outlived [`PREWARM_TTL`].
     Expired,
-    /// The window cannot hand over (full screen, in the Dock, hidden).
+    /// A window of the app cannot hand over (full screen, in the Dock, hidden).
     Ineligible,
     /// This app quits.
     Shutdown,
@@ -76,7 +76,7 @@ pub(crate) struct Poll<'a> {
     pub(crate) exclusive: bool,
     /// The commit installed on disk when it differs from the running one.
     pub(crate) installed: Option<&'a str>,
-    /// The window can hand over now.
+    /// Every window of the app can hand over now.
     pub(crate) eligible: bool,
     /// A handover is under way: the warm guest is left alone.
     pub(crate) committing: bool,

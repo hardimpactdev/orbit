@@ -3,6 +3,10 @@
 //!
 //! The groups are in [`PanelGroups`], and `panel_windows.json` beside `session_state.json` keeps
 //! them on this Mac. A window the user closes is forgotten; quitting forgets none.
+//!
+//! An update hands the windows over with the main one ([`super::handover_flow`]): the outgoing app
+//! names them ([`ConnMacApp::group_windows`]), and the new copy opens a concealed one for each
+//! ([`ConnMacApp::match_group_windows`]) before it owns their file.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,14 +25,16 @@ use gpui_kit::{
 
 use super::ConnMacApp;
 use super::thread_panels::{next_write, write_layout_in_order};
+use crate::handover::cutover::{HandoverPageBinding, PageOwner};
+use crate::handover::{self, Foreground, Frame, GroupWindow, GroupWindows};
 use crate::panels::header::{
     AddMenuWindows, HeaderWindows, NEW_WINDOW_ICON, OPEN_IN_NEW_WINDOW, WINDOW_ICON, WindowTarget,
     open_in_window_label,
 };
 use crate::panels::tab_menu::{MenuPlace, TabMenuItem, render_tab_menu};
 use crate::panels::window::{
-    MIN_SIZE_PX, PanelGroups, PanelWindow, PanelWindowEvent, TRAFFIC_LIGHT_PX, WindowLinks,
-    offered_in_window, window_view,
+    MIN_SIZE_PX, PanelGroups, PanelWindow, PanelWindowEvent, TRAFFIC_LIGHT_PX, WindowBusy,
+    WindowLinks, offered_in_window, window_view,
 };
 use crate::session_state::{
     SavedWindowBounds, SavedWindowMode, capture_window_bounds, place_on_displays,
@@ -68,8 +74,46 @@ pub(super) struct PanelWindows {
     scheduled: Option<Task<()>>,
     /// The size of the window used last.
     last_size: (f32, f32),
-    /// Whether there was a group at the last look, which decides whether an update can hand over.
-    had_groups: bool,
+    /// In the new copy of an update: where the outgoing app's window of each group is.
+    counterparts: HashMap<WindowGroupId, (i64, Frame)>,
+    /// In the new copy of an update: the pages its windows take over.
+    carried: Option<CarriedPages>,
+    /// The carried pages whose panel no window has.
+    #[cfg(test)]
+    pub(super) released: Vec<u64>,
+}
+
+/// The outgoing app's pages, for the windows of the new copy.
+#[derive(Clone)]
+pub(super) struct CarriedPages {
+    /// The browser host they are in.
+    pub(super) host: Option<conn_web::ipc::ProcessIncarnation>,
+    /// The profile whose pages they are ([`GroupWindows::scope`]).
+    pub(super) scope: Option<i64>,
+    pub(super) bindings: Vec<HandoverPageBinding>,
+    /// GO named them, or the old process went: the state files are final.
+    pub(super) settled: bool,
+}
+
+impl CarriedPages {
+    fn hand_to(&self, view: &mut PanelWindow, cx: &mut Context<'_, PanelWindow>) {
+        view.carry(self.host, self.scope, &self.bindings, self.settled, cx);
+    }
+}
+
+/// A window of the app is in the Dock or full screen, so the app cannot hand over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WindowAway;
+
+/// How a group's window opens.
+#[derive(Clone, Copy, Debug)]
+enum Opening {
+    /// In front, with the keyboard.
+    Front,
+    /// Without the keyboard.
+    Behind,
+    /// Concealed at a frame, under the outgoing app's window of that number.
+    Under(i64, Frame),
 }
 
 impl PanelWindows {
@@ -89,14 +133,16 @@ impl PanelWindows {
             written: None,
             scheduled: None,
             last_size: FIRST_SIZE_PX,
-            had_groups: false,
+            counterparts: HashMap::new(),
+            carried: None,
+            #[cfg(test)]
+            released: Vec::new(),
         }
     }
 }
 
 impl ConnMacApp {
-    /// Whether a panel group is open in a window. An update cannot hand such a window over yet, so
-    /// it restarts Conn.
+    /// Whether a panel group is open in a window.
     pub(super) fn has_panel_windows(&self, cx: &App) -> bool {
         !self.panel_windows.groups.read(cx).get().groups().is_empty()
     }
@@ -104,7 +150,7 @@ impl ConnMacApp {
     /// Reads the saved groups, once this process owns the app's state. A file that is broken or of
     /// another version is set aside, and there are no groups then.
     fn load_panel_windows(&mut self, cx: &mut Context<'_, Self>) {
-        if self.panel_windows.loaded || !crate::handover::saves_allowed() {
+        if self.panel_windows.loaded || !handover::saves_allowed() {
             return;
         }
         self.panel_windows.loaded = true;
@@ -129,22 +175,34 @@ impl ConnMacApp {
     }
 
     /// Opens the windows of the saved groups, the last used one on top, behind the main window's
-    /// keyboard. Nothing happens in a copy that does not own the app yet.
+    /// keyboard. Nothing happens in a copy that does not own the app yet. The new copy of an update
+    /// has its windows already, keeps the keyboard where it is, and takes over the pages now.
     pub(super) fn restore_panel_windows(&mut self, cx: &mut Context<'_, Self>) {
-        if !crate::handover::exclusive() {
+        if !handover::exclusive() {
             return;
         }
         self.load_panel_windows(cx);
         let groups = self.panel_windows.groups.read(cx).get().groups();
-        let ids: Vec<WindowGroupId> = groups.iter().rev().map(|g| g.id().clone()).collect();
-        if ids.is_empty() {
+        let open = &self.panel_windows.open;
+        let ids: Vec<WindowGroupId> = groups
+            .iter()
+            .rev()
+            .map(|group| group.id().clone())
+            .filter(|id| !open.contains_key(id))
+            .collect();
+        let took_over = handover::is_incoming();
+        if ids.is_empty() && !took_over {
             return;
         }
         let app = cx.weak_entity();
         // The main window is still being made, and this app is borrowed.
         cx.defer(move |cx| {
             for id in &ids {
-                open_group_window(&app, id, false, cx);
+                open_group_window(&app, id, Opening::Behind, cx);
+            }
+            if took_over {
+                let _ = app.update(cx, |app, cx| app.mount_carried_pages(cx));
+                return;
             }
             let main = app
                 .read_with(cx, |app, _| app.preview_window)
@@ -167,7 +225,7 @@ impl ConnMacApp {
         self.right_panel_add_menu_open = false;
         self.panel_windows.tab_menu = None;
         cx.notify();
-        if !crate::handover::exclusive() || !offered_in_window(&kind, &self.panel_addons) {
+        if !handover::exclusive() || !offered_in_window(&kind, &self.panel_addons) {
             return;
         }
         self.load_panel_windows(cx);
@@ -192,7 +250,7 @@ impl ConnMacApp {
             })
         });
         if let Ok(id) = opened {
-            cx.defer(move |cx| open_group_window(&app, &id, true, cx));
+            cx.defer(move |cx| open_group_window(&app, &id, Opening::Front, cx));
         }
     }
 
@@ -253,19 +311,6 @@ impl ConnMacApp {
         {
             self.panel_windows.last_size = (last.width, last.height);
         }
-        let has_groups = !groups.groups().is_empty();
-        if std::mem::replace(&mut self.panel_windows.had_groups, has_groups) != has_groups {
-            // A warm copy of an update goes, or may start again.
-            let app = cx.weak_entity();
-            let main = self.preview_window;
-            cx.defer(move |cx| {
-                if let Some(main) = main {
-                    let _ = main.update(cx, |_, window, cx| {
-                        app.update(cx, |app, cx| app.reconcile_prewarm(window, cx))
-                    });
-                }
-            });
-        }
         self.save_panel_windows_after(SAVE_DELAY, cx);
         // The thread's menus name these windows.
         cx.notify();
@@ -277,7 +322,7 @@ impl ConnMacApp {
         if self.panel_windows.path.is_none()
             || !self.panel_windows.loaded
             || self.session_saves.quitting
-            || !crate::handover::saves_allowed()
+            || !handover::saves_allowed()
         {
             return;
         }
@@ -292,7 +337,7 @@ impl ConnMacApp {
         let Some(path) = self.panel_windows.path.clone() else {
             return;
         };
-        if self.session_saves.quitting || !crate::handover::saves_allowed() {
+        if self.session_saves.quitting || !handover::saves_allowed() {
             return;
         }
         let json = self.panel_windows.groups.read(cx).get().to_json();
@@ -322,16 +367,11 @@ impl ConnMacApp {
             .panel_windows
             .path
             .clone()
-            .filter(|_| self.panel_windows.loaded && crate::handover::saves_allowed())
+            .filter(|_| self.panel_windows.loaded && handover::saves_allowed())
         else {
             return true;
         };
-        for open in self.panel_windows.open.values() {
-            let view = open.view.clone();
-            let _ = open.handle.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| view.note_places(window, cx));
-            });
-        }
+        self.note_panel_places(cx);
         let json = self.panel_windows.groups.read(cx).get().to_json();
         if self.panel_windows.written.is_none()
             && self.panel_windows.groups.read(cx).get().groups().is_empty()
@@ -345,6 +385,335 @@ impl ConnMacApp {
             self.panel_windows.written = Some(json);
         }
         landed
+    }
+
+    fn note_panel_places(&self, cx: &mut App) {
+        for open in self.panel_windows.open.values() {
+            let view = open.view.clone();
+            let _ = open.handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.note_places(window, cx));
+            });
+        }
+    }
+
+    // An update, in the outgoing app.
+
+    /// The groups and where their windows are now, for the new copy; `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`WindowAway`] when one of the windows cannot hand over ([`handover::can_hand_over`]).
+    pub(super) fn group_windows(&self, cx: &mut App) -> Result<Option<GroupWindows>, WindowAway> {
+        let groups = self.panel_windows.groups.read(cx).get().clone();
+        if groups.groups().is_empty() {
+            return Ok(None);
+        }
+        let mut windows = Vec::new();
+        let mut key = None;
+        for group in groups.groups() {
+            let Some(open) = self.panel_windows.open.get(group.id()) else {
+                continue;
+            };
+            let seen = open.handle.update(cx, |_, window, _| {
+                (handover::outgoing_spot(window), window.is_window_active())
+            });
+            let Ok((Some((below, frame)), active)) = seen else {
+                return Err(WindowAway);
+            };
+            if active {
+                key = Some(group.id().clone());
+            }
+            windows.push(GroupWindow {
+                group: group.id().clone(),
+                below,
+                frame,
+            });
+        }
+        Ok(Some(GroupWindows {
+            groups,
+            windows,
+            scope: self.tab_sync.page_scope(),
+            key,
+        }))
+    }
+
+    /// Whether the main window and every panel window can hand over.
+    pub(super) fn windows_can_hand_over(&self, main: &Window, cx: &mut App) -> bool {
+        handover::outgoing_spot(main).is_some() && self.group_windows(cx).is_ok()
+    }
+
+    /// Every page of every panel window, by its panel, after noting where windows and pages are.
+    pub(super) fn window_pages(
+        &self,
+        cx: &mut App,
+    ) -> Vec<(
+        HandoverPageBinding,
+        conn_panel_browser::handover_observer::HandoverPage,
+    )> {
+        self.note_panel_places(cx);
+        let groups = self.panel_windows.groups.read(cx).get().groups();
+        let ids: Vec<WindowGroupId> = groups.iter().map(|group| group.id().clone()).collect();
+        let mut pages = Vec::new();
+        for open in ids.iter().filter_map(|id| self.panel_windows.open.get(id)) {
+            let view = open.view.clone();
+            let of_window = open
+                .handle
+                .update(cx, |_, window, cx| view.read(cx).handover_pages(window, cx));
+            pages.extend(of_window.unwrap_or_default());
+        }
+        pages
+    }
+
+    /// How many pages in the browser host the panel windows hold.
+    pub(super) fn window_page_count(&self, cx: &App) -> usize {
+        let open = self.panel_windows.open.values();
+        open.map(|open| open.view.read(cx).live_pages(cx)).sum()
+    }
+
+    /// What the panel windows hold that an update by itself would cut off.
+    pub(super) fn panel_windows_busy(&self, cx: &App) -> Vec<WindowBusy> {
+        let open = self.panel_windows.open.values();
+        open.map(|open| open.view.read(cx).busy(cx)).collect()
+    }
+
+    /// The group whose window has the keyboard now.
+    pub(super) fn key_group(&self, cx: &mut App) -> Option<WindowGroupId> {
+        self.panel_windows.open.iter().find_map(|(id, open)| {
+            let active = open
+                .handle
+                .update(cx, |_, window, _| window.is_window_active());
+            active.unwrap_or(false).then(|| id.clone())
+        })
+    }
+
+    fn window_of(&self, group: Option<&WindowGroupId>) -> Option<AnyWindowHandle> {
+        Some(self.panel_windows.open.get(group?)?.handle)
+    }
+
+    /// The front app and Space, as the window with the keyboard sees them: that of `group`, else
+    /// the main one.
+    pub(super) fn foreground_at(
+        &self,
+        group: Option<&WindowGroupId>,
+        main: &Window,
+        cx: &mut App,
+    ) -> Foreground {
+        self.window_of(group)
+            .and_then(|window| {
+                window
+                    .update(cx, |_, window, _| handover::foreground(window))
+                    .ok()
+            })
+            .unwrap_or_else(|| handover::foreground(main))
+    }
+
+    /// Asks for this app to be active with the window of `group` (else the main one) in front.
+    pub(super) fn activate_at(&self, group: Option<&WindowGroupId>, main: &Window, cx: &mut App) {
+        let asked = self.window_of(group).is_some_and(|window| {
+            window
+                .update(cx, |_, window, _| handover::activate(window))
+                .is_ok()
+        });
+        if !asked {
+            handover::activate(main);
+        }
+    }
+
+    // An update, in the new copy.
+
+    /// Shows exactly the groups the outgoing app has now, each in a window of its own: opens a
+    /// concealed one under every counterpart that has none yet, closes those whose group is gone,
+    /// and tells each which pages it takes over. Windows change after the current update.
+    pub(super) fn match_group_windows(
+        &mut self,
+        now: Option<&GroupWindows>,
+        pages: CarriedPages,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let groups = match now {
+            Some(now) => now.groups.clone(),
+            // None were open. This Mac keeps its seed.
+            None => WindowGroups::new(
+                self.saved_groups()
+                    .map_or_else(MacSeed::random, |saved| saved.seed().clone()),
+            ),
+        };
+        let windows = now.map(|now| now.windows.clone()).unwrap_or_default();
+        self.panel_windows.loaded = pages.settled;
+        self.panel_windows.carried = Some(pages);
+        self.panel_windows.counterparts = windows
+            .iter()
+            .map(|window| (window.group.clone(), (window.below, window.frame)))
+            .collect();
+        self.close_windows(|id| groups.group(id).is_none(), cx);
+        self.panel_windows.groups.update(cx, |store, cx| {
+            store.change(cx, |store| *store = groups);
+        });
+        let app = cx.weak_entity();
+        // The main window may be borrowed, and this app is.
+        cx.defer(move |cx| {
+            // From the back, so a window that opens has those under it.
+            for window in windows.iter().rev() {
+                let open = app
+                    .read_with(cx, |app, _| {
+                        app.panel_windows.open.contains_key(&window.group)
+                    })
+                    .unwrap_or(true);
+                if !open {
+                    let under = Opening::Under(window.below, window.frame);
+                    open_group_window(&app, &window.group, under, cx);
+                }
+            }
+            let _ = app.update(cx, |app, cx| app.hand_out_carried_pages(cx));
+        });
+    }
+
+    fn saved_groups(&self) -> Option<WindowGroups> {
+        let json = std::fs::read_to_string(self.panel_windows.path.as_ref()?).ok()?;
+        WindowGroups::from_json(&json)
+    }
+
+    /// Closes the windows of the groups `gone` names, without forgetting a group.
+    fn close_windows(&mut self, gone: impl Fn(&WindowGroupId) -> bool, cx: &mut Context<'_, Self>) {
+        let open = &mut self.panel_windows.open;
+        let closing: Vec<OpenWindow> = open.extract_if(|id, _| gone(id)).map(|(_, w)| w).collect();
+        cx.defer(move |cx| {
+            for window in closing {
+                let _ = window
+                    .handle
+                    .update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    }
+
+    fn hand_out_carried_pages(&self, cx: &mut Context<'_, Self>) {
+        let Some(pages) = &self.panel_windows.carried else {
+            return;
+        };
+        self.update_panel_windows(cx, |view, cx| {
+            pages.hand_to(view, cx);
+        });
+    }
+
+    /// Paints the Observer frame of `page` in the window that has `panel`.
+    pub(super) fn paint_in_window(
+        &self,
+        panel: &conn_state::WindowPanelId,
+        page: u64,
+        image: &std::sync::Arc<gpui_kit::RenderImage>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.update_panel_windows(cx, |view, cx| {
+            view.set_observer_frame(panel, page, std::sync::Arc::clone(image), cx);
+        });
+    }
+
+    /// Whether a window shows an Observer frame of `page` for `panel`.
+    pub(super) fn window_paints(
+        &self,
+        panel: &conn_state::WindowPanelId,
+        page: u64,
+        cx: &App,
+    ) -> bool {
+        let mut open = self.panel_windows.open.values();
+        open.any(|open| open.view.read(cx).paints(panel, page))
+    }
+
+    /// Calls `place` with each window, its counterpart's number and its frame.
+    fn place_group_windows(
+        &self,
+        cx: &mut App,
+        mut place: impl FnMut(&WindowGroupId, &Entity<PanelWindow>, i64, Frame, &mut Window, &mut App),
+    ) {
+        for (id, open) in &self.panel_windows.open {
+            if let Some((below, frame)) = self.panel_windows.counterparts.get(id).copied() {
+                let _ = open.handle.update(cx, |_, window, cx| {
+                    place(id, &open.view, below, frame, window, cx);
+                });
+            }
+        }
+    }
+
+    /// Shows each window under its counterpart, for READY.
+    pub(super) fn show_group_windows_under(&self, cx: &mut App) {
+        self.place_group_windows(cx, |_, _, below, _, window, _| {
+            handover::show_under(window, below);
+        });
+    }
+
+    /// Conceals each window at its counterpart's frame again, before this app shows in the Dock.
+    pub(super) fn conceal_group_windows(&self, cx: &mut App) {
+        self.place_group_windows(cx, |_, _, below, frame, window, _| {
+            handover::conceal(window, frame, below);
+        });
+    }
+
+    /// GO came: each window takes its counterpart's place, right under it so the order of all
+    /// windows stays, and its page has the window's keyboard as it had. Only the window of `key`
+    /// becomes active.
+    pub(super) fn reveal_group_windows(&self, key: Option<&WindowGroupId>, cx: &mut App) {
+        self.place_group_windows(cx, |id, view, below, frame, window, cx| {
+            handover::show_under(window, below);
+            handover::take_over(window, Some(frame), key == Some(id));
+            view.update(cx, |view, cx| {
+                view.follow_bar(window, cx);
+                view.focus_carried(window, cx);
+            });
+            // GPUI stopped drawing it while the old window covered it.
+            window.refresh();
+        });
+    }
+
+    /// The outgoing app died before GO: its file says which groups there are, and where. The
+    /// windows that stood under the old ones go; [`Self::restore_panel_windows`] opens the saved
+    /// ones, which still take over `pages`.
+    pub(super) fn leave_windows_to_the_file(
+        &mut self,
+        pages: CarriedPages,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_windows(|_| true, cx);
+        self.panel_windows.loaded = false;
+        self.panel_windows.written = None;
+        self.panel_windows.counterparts.clear();
+        self.panel_windows.carried = Some(pages);
+        self.panel_windows.groups.update(cx, |store, cx| {
+            store.change(cx, |store| *store = WindowGroups::new(MacSeed::random()));
+        });
+    }
+
+    /// The groups are this copy's to save now, as GO named them.
+    pub(super) fn save_handed_over_groups(&mut self, cx: &mut Context<'_, Self>) {
+        self.save_panel_windows_after(SAVE_DELAY, cx);
+    }
+
+    /// The old process is gone: every window takes over its pages. A page whose panel no window
+    /// has is let go: it shows nowhere else.
+    fn mount_carried_pages(&mut self, cx: &mut Context<'_, Self>) {
+        self.hand_out_carried_pages(cx);
+        let Some(pages) = self.panel_windows.carried.take() else {
+            return;
+        };
+        self.panel_windows.counterparts.clear();
+        let groups = self.panel_windows.groups.read(cx).get();
+        for binding in &pages.bindings {
+            if let PageOwner::WindowPanel { panel } = &binding.owner
+                && groups.group_of(panel).is_none()
+            {
+                handover::note(format_args!("page released page={}", binding.page));
+                conn_panel_browser::handover_observer::release_promoted_view(
+                    conn_panel_browser::handover_observer::PageId(binding.page),
+                );
+                #[cfg(test)]
+                self.panel_windows.released.push(binding.page);
+            }
+        }
+        for open in self.panel_windows.open.values() {
+            let view = open.view.clone();
+            let _ = open.handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.mount_carried(window, cx));
+            });
+        }
     }
 
     // What the thread offers.
@@ -491,7 +860,13 @@ impl ConnMacApp {
 
 /// Opens the window of group `id`: where it was, or over the last used one, else over the main
 /// window. A window that does not open leaves its group, and the others, as they are.
-fn open_group_window(app: &WeakEntity<ConnMacApp>, id: &WindowGroupId, focus: bool, cx: &mut App) {
+fn open_group_window(
+    app: &WeakEntity<ConnMacApp>,
+    id: &WindowGroupId,
+    opening: Opening,
+    cx: &mut App,
+) {
+    let focus = matches!(opening, Opening::Front);
     let read = app.update(cx, |app, cx| {
         let links = app.window_links();
         let groups = app.panel_windows.groups.read(cx).get();
@@ -509,9 +884,10 @@ fn open_group_window(app: &WeakEntity<ConnMacApp>, id: &WindowGroupId, focus: bo
             group.window().map(SavedWindowBounds::from_group),
             below,
             app.panel_windows.last_size,
+            app.panel_windows.carried.clone(),
         ))
     });
-    let Ok(Some((groups, links, Some(main), saved, below, last_size))) = read else {
+    let Ok(Some((groups, links, Some(main), saved, below, last_size, carried))) = read else {
         return;
     };
     let bounds = saved.or_else(|| {
@@ -546,10 +922,23 @@ fn open_group_window(app: &WeakEntity<ConnMacApp>, id: &WindowGroupId, focus: bo
             window_min_size: Some(size(px(MIN_SIZE_PX.0), px(MIN_SIZE_PX.1))),
             app_id: Some("conn".into()),
             focus,
+            show: !matches!(opening, Opening::Under(..)),
             ..WindowOptions::default()
         },
         cx,
-        |window, cx| cx.new(|cx| PanelWindow::new(id.clone(), groups, links, window, cx)),
+        |window, cx| {
+            if let Opening::Under(below, frame) = opening {
+                handover::conceal(window, frame, below);
+            }
+            cx.new(|cx| {
+                let mut view = PanelWindow::new(id.clone(), groups, links, window, cx);
+                // Before it draws, which makes the page of the panel it shows.
+                if let Some(pages) = carried {
+                    pages.hand_to(&mut view, cx);
+                }
+                view
+            })
+        },
     );
     let (handle, view) = match opened {
         Ok(opened) => opened,

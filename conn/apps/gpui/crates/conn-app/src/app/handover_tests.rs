@@ -472,7 +472,7 @@ impl conn_panel_browser::handover_observer::ObservedPage for FakePage {
     fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
         None
     }
-    fn promote(&self) -> Result<(), String> {
+    fn promote(&self) -> Result<(), conn_panel_browser::handover_observer::ObserveError> {
         Ok(())
     }
     fn replay(
@@ -703,6 +703,961 @@ fn the_final_agent_gate_drains_admitted_calls_and_gives_up_past_its_deadline(
     drop(busy);
 }
 
+// ---- Panel windows --------------------------------------------------------------------------
+
+/// Two copies of the app in one test, one after the other: the outgoing one with panel windows,
+/// and the new one that takes them over through the files of a real channel.
+mod windows {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use conn_panel_browser::handover_observer::{
+        ObserveError, ObservedPage, ObserverHost, ObserverSession, PageId, ReplayId,
+    };
+    use conn_panel_browser::handover_queue::{self, QueuedInput};
+    use conn_state::{RightPanelTab, WindowGroupId, WindowGroups, WindowPanelId};
+    use gpui_kit::test::TestEventExt as _;
+
+    use super::super::handover_flow::{GoSent, HOST_FOR_TEST};
+    use super::super::panel_windows::PANEL_WINDOWS_FILE_NAME;
+    use super::*;
+    use crate::handover::cutover::{
+        self, ClientPages, HandoverPageBinding, HostIncarnation, Offer, OutcomeKind, PageOwner,
+    };
+    use crate::handover::{
+        Foreground, Frame, ObserverReport, Placed, TEST_FOREGROUND, TEST_WINDOWS,
+    };
+    use crate::panels::header::WindowTarget;
+    use crate::panels::window::PanelWindow;
+
+    const HOST: conn_web::ipc::ProcessIncarnation = conn_web::ipc::ProcessIncarnation {
+        pid: 4,
+        start_time_us: 44,
+    };
+
+    /// The main window's number and frame.
+    const MAIN: (i64, Frame) = (
+        70,
+        Frame {
+            x: 0.0,
+            y: 30.0,
+            width: 1280.0,
+            height: 800.0,
+        },
+    );
+
+    fn frame(x: f64) -> Frame {
+        Frame::new(x, 40.0, 900.0, 600.0).expect("a frame")
+    }
+
+    /// The browser host both copies use.
+    #[derive(Default)]
+    struct Browser {
+        /// Every input a page took, in order.
+        applied: Mutex<Vec<(u64, u64)>>,
+        promoted: Mutex<Vec<u64>>,
+        /// The pages with a rendered frame.
+        painted: Mutex<Vec<u64>>,
+        refuses: Option<u64>,
+    }
+
+    struct BrowserHost(Arc<Browser>);
+    struct BrowserPage(u64, Arc<Browser>);
+
+    impl ObserverHost for BrowserHost {
+        fn connect_read_only(&self) -> Result<Option<conn_web::ipc::ProcessIncarnation>, String> {
+            Ok(Some(HOST))
+        }
+        fn observe(
+            &self,
+            _expected: conn_web::ipc::ProcessIncarnation,
+            page: PageId,
+        ) -> Result<Box<dyn ObservedPage>, ObserveError> {
+            Ok(Box::new(BrowserPage(page.0, Arc::clone(&self.0))))
+        }
+        fn end_read_only_for_commit(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl ObservedPage for BrowserPage {
+        fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
+            let painted = self.1.painted.lock().expect("painted");
+            painted.contains(&self.0).then(|| conn_web::FrameSnapshot {
+                generation: 2,
+                width: 2,
+                height: 2,
+                bgra: vec![255; 16],
+            })
+        }
+        fn promote(&self) -> Result<(), ObserveError> {
+            if self.1.refuses == Some(self.0) {
+                return Err(ObserveError::Failed("Timeout".into()));
+            }
+            self.1.promoted.lock().expect("promoted").push(self.0);
+            Ok(())
+        }
+        fn replay(&self, _input: &QueuedInput, replay: ReplayId) -> Result<(), String> {
+            let mut applied = self.1.applied.lock().expect("applied");
+            applied.push((self.0, replay.seq));
+            Ok(())
+        }
+        fn finalize(&self, _nonce: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn into_host_view(self: Box<Self>) -> Option<conn_web::host_runtime::HostView> {
+            None
+        }
+    }
+
+    /// One copy of the app.
+    struct Copy<'a> {
+        cx: &'a mut TestAppContext,
+        main: AnyWindowHandle,
+        app: Entity<ConnMacApp>,
+        _state: TestHandover,
+    }
+
+    type Window = (AnyWindowHandle, Entity<PanelWindow>);
+
+    impl<'a> Copy<'a> {
+        /// The outgoing app, saving in `dir`, with its main window on screen.
+        fn outgoing(cx: &'a mut TestAppContext, dir: &Path) -> Self {
+            let state = TestHandover::outgoing();
+            let (main, app) = mount(cx, Some(dir.join("session_state.json")));
+            let copy = Self {
+                cx,
+                main,
+                app,
+                _state: state,
+            };
+            copy.place(main, Some(MAIN));
+            copy
+        }
+
+        /// The new copy, which took the offer in `channel`.
+        fn incoming(cx: &'a mut TestAppContext, dir: &Path, channel: &Path) -> Self {
+            let state = TestHandover::incoming();
+            let (main, app) = mount(cx, Some(dir.join("session_state.json")));
+            let mut copy = Self {
+                cx,
+                main,
+                app,
+                _state: state,
+            };
+            let offer: Offer = handover::read_message(channel, cutover::OFFER).expect("offer");
+            copy.update(|app, _, cx| app.take_offer(offer, channel, cx));
+            copy.draw();
+            copy
+        }
+
+        fn update<R>(
+            &mut self,
+            change: impl FnOnce(
+                &mut ConnMacApp,
+                &mut gpui_kit::Window,
+                &mut gpui_kit::Context<'_, ConnMacApp>,
+            ) -> R,
+        ) -> R {
+            let app = self.app.clone();
+            let changed = self
+                .cx
+                .update_window(self.main, |_, window, cx| {
+                    app.update(cx, |app, cx| change(app, window, cx))
+                })
+                .expect("the main window");
+            self.cx.run_until_parked();
+            changed
+        }
+
+        fn read<R>(&mut self, read: impl FnOnce(&ConnMacApp, &gpui_kit::App) -> R) -> R {
+            let app = self.app.clone();
+            self.cx.read(|cx| read(app.read(cx), cx))
+        }
+
+        /// Draws every panel window, which makes the page of the panel it shows.
+        fn draw(&mut self) {
+            for (_, (window, _)) in self.windows() {
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .expect("a panel window");
+            }
+            self.cx.run_until_parked();
+        }
+
+        /// The groups with a window, the last used first.
+        fn windows(&mut self) -> Vec<(WindowGroupId, Window)> {
+            self.read(|app, cx| {
+                let groups = app.panel_groups_for_test();
+                let groups = groups.read(cx).get().groups();
+                groups
+                    .iter()
+                    .filter_map(|group| {
+                        Some((group.id().clone(), app.panel_window_for_test(group.id())?))
+                    })
+                    .collect()
+            })
+        }
+
+        fn window(&mut self, group: &WindowGroupId) -> Window {
+            self.read(|app, _| app.panel_window_for_test(group))
+                .expect("its window")
+        }
+
+        /// How many windows the app has, the main one included.
+        fn window_count(&mut self) -> usize {
+            self.cx.update(|cx| cx.windows().len())
+        }
+
+        fn place(&self, window: AnyWindowHandle, spot: Option<(i64, Frame)>) {
+            TEST_WINDOWS.with_borrow_mut(|windows| {
+                windows.spots.insert(window.window_id(), spot);
+            });
+        }
+
+        /// Opens a Browser in a window of its own at `spot`, whose page is `page`.
+        fn open(&mut self, page: u64, spot: (i64, Frame)) -> (WindowGroupId, WindowPanelId) {
+            self.update(|app, _, cx| {
+                app.open_in_window(RightPanelTab::Browser, &WindowTarget::New, cx);
+            });
+            let (group, (window, _)) = self.windows().remove(0);
+            self.place(window, Some(spot));
+            let panel = self.show_page(&group, page);
+            (group, panel)
+        }
+
+        /// Adds a Browser tab to `group`, whose page is `page`.
+        fn add(&mut self, group: &WindowGroupId, page: u64) -> WindowPanelId {
+            let target = WindowTarget::Group(group.clone());
+            self.update(|app, _, cx| app.open_in_window(RightPanelTab::Browser, &target, cx));
+            self.show_page(group, page)
+        }
+
+        /// The panel `group` shows now has `page` in the browser host.
+        fn show_page(&mut self, group: &WindowGroupId, page: u64) -> WindowPanelId {
+            self.draw();
+            let (_, view) = self.window(group);
+            let panel = self
+                .groups()
+                .group(group)
+                .expect("a group")
+                .active()
+                .id()
+                .clone();
+            let browser = self
+                .cx
+                .read(|cx| view.read(cx).browser_for_test(&panel))
+                .expect("its page");
+            self.cx.update(|cx| {
+                browser.update(cx, |browser, _| {
+                    browser.set_page_for_test(Some(PageId(page)))
+                });
+            });
+            panel
+        }
+
+        fn groups(&mut self) -> WindowGroups {
+            self.read(|app, cx| app.panel_groups_for_test().read(cx).get().clone())
+        }
+
+        /// The page of every panel, window by window.
+        fn pages(&mut self) -> Vec<(WindowPanelId, u64)> {
+            let windows = self.windows();
+            self.cx.read(|cx| {
+                let pages = windows
+                    .iter()
+                    .map(|(_, (_, view))| view.read(cx).page_ids_for_test(cx));
+                pages.flatten().collect()
+            })
+        }
+
+        /// How many addresses the Browsers of all windows loaded.
+        fn loads(&mut self) -> usize {
+            let panels: Vec<_> = self.pages();
+            let windows = self.windows();
+            self.cx.read(|cx| {
+                let mut loads = 0;
+                for (panel, _) in &panels {
+                    for (_, (_, view)) in &windows {
+                        let browser = view.read(cx).browser_for_test(panel);
+                        loads += browser.map_or(0, |browser| browser.read(cx).loads_for_test());
+                    }
+                }
+                loads
+            })
+        }
+
+        /// Writes the offer, as a click or a pre-warm does before the launch.
+        fn offer(&mut self, channel: &Path) {
+            let (offer, _) = self.update(|app, _, cx| app.current_offer(7, cx));
+            handover::write_message(channel, cutover::OFFER, &offer).expect("offer");
+        }
+
+        /// READY came: prepares and sends GO.
+        fn go(&mut self, channel: &Path) -> Go {
+            self.update(|app, window, cx| {
+                app.handover.handover_nonce = 7;
+                let (go, _) = app.prepare_go(channel, window, cx).expect("prepared");
+                let none = ClientPages(Vec::new());
+                let sent = app.send_go(std::process::id(), channel, go, &none, window, cx);
+                assert!(matches!(sent, GoSent::Sent(_)), "GO goes");
+            });
+            handover::read_message(channel, handover::GO).expect("GO")
+        }
+
+        /// Observes `browser`, as once this copy connected to it.
+        fn observe(&mut self, browser: &Arc<Browser>) {
+            let host = Arc::new(BrowserHost(Arc::clone(browser)));
+            let session = ObserverSession::open(host, HOST, &[]).expect("observed");
+            self.update(|app, _, _| app.set_handover_observer_for_test(session, None));
+        }
+
+        fn reveal(&mut self, go: &Go, channel: &Path) {
+            self.update(|app, window, cx| app.reveal_go(go, channel, window, cx));
+        }
+
+        /// Commits, with an outgoing app that is quiesced and exits.
+        fn commit(&mut self, go: &Go, channel: &Path) {
+            let quiesced = handover::Pid { pid: 1 };
+            handover::write_message(channel, cutover::OUTGOING_QUIESCED, &quiesced)
+                .expect("quiesced");
+            self.update(|app, _, cx| app.commit_go(go, channel, cx));
+            self.wait(Duration::from_millis(200));
+        }
+
+        fn wait(&mut self, time: Duration) {
+            self.cx.executor().advance_clock(time);
+            self.cx.run_until_parked();
+        }
+
+        /// What `window` was told, in order.
+        fn told(&self, window: AnyWindowHandle) -> Vec<Placed> {
+            TEST_WINDOWS.with_borrow(|windows| {
+                let told = windows.placed.iter();
+                told.filter(|(id, _)| *id == window.window_id())
+                    .map(|(_, placed)| *placed)
+                    .collect()
+            })
+        }
+    }
+
+    /// A folder for the state and a channel in it. Input capture is one for the whole process.
+    struct World {
+        temp: tempfile::TempDir,
+        channel: PathBuf,
+        _capture: MutexGuard<'static, ()>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let capture = handover_queue::CAPTURE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let temp = tempfile::tempdir().expect("tempdir");
+            let channel = handover::channel_dir(temp.path(), 5, "a1");
+            handover::create_channel(&channel).expect("a channel");
+            HOST_FOR_TEST.set(Some(HostIncarnation::from_web(HOST)));
+            Self {
+                temp,
+                channel,
+                _capture: capture,
+            }
+        }
+
+        fn dir(&self) -> &Path {
+            self.temp.path()
+        }
+
+        fn file(&self) -> PathBuf {
+            self.dir().join(PANEL_WINDOWS_FILE_NAME)
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            handover_queue::stop_capture();
+            handover_queue::release_held();
+            HOST_FOR_TEST.set(None);
+            TEST_FOREGROUND.set(None);
+        }
+    }
+
+    /// The app is the active one, or another app is in front.
+    fn in_front(active: bool) {
+        TEST_WINDOWS.with_borrow_mut(|windows| windows.active = active);
+        TEST_FOREGROUND.set(Some(Foreground {
+            frontmost_pid: Some(if active { std::process::id() } else { 999 }),
+            on_active_space: Some(true),
+        }));
+    }
+
+    fn placed(go: &Go) -> HashMap<WindowGroupId, (i64, Frame)> {
+        let windows = &go.group_windows.as_ref().expect("the windows").windows;
+        windows
+            .iter()
+            .map(|window| (window.group.clone(), (window.below, window.frame)))
+            .collect()
+    }
+
+    /// Two windows on two displays, one with two tabs: the new copy has the same groups, panels,
+    /// order, active tabs and frames, every panel has the page it had, and no page loads again.
+    #[gpui_kit::test]
+    fn panel_windows_hand_over_with_their_pages(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (first, _) = old.open(11, (81, frame(100.0)));
+        let (second, hidden) = old.open(21, (82, frame(-1500.0)));
+        let shown = old.add(&second, 22);
+        let (groups, pages) = (old.groups(), old.pages());
+        assert_eq!(pages.len(), 3);
+        old.offer(&world.channel);
+        let go = old.go(&world.channel);
+        assert_eq!(go.frame, Some(MAIN.1));
+        let of = |panel: &WindowPanelId| {
+            let owner = PageOwner::WindowPanel {
+                panel: panel.clone(),
+            };
+            let binding = go.pages.iter().find(|binding| binding.owner == owner);
+            binding.map(|binding| (binding.page, binding.visible))
+        };
+        assert_eq!(of(&hidden), Some((21, false)), "named by its panel");
+        assert_eq!(of(&shown), Some((22, true)));
+        drop(old);
+
+        let browser = Arc::new(Browser::default());
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        assert_eq!(new.window_count(), 3, "one window for each group");
+        assert_eq!(new.pages(), [], "a guest makes no page");
+        let (second_window, _) = new.window(&second);
+        assert_eq!(
+            new.told(second_window),
+            [Placed::Concealed(frame(-1500.0), 82)],
+            "concealed, under its counterpart, on its display"
+        );
+        new.observe(&browser);
+        new.reveal(&go, &world.channel);
+        new.commit(&go, &world.channel);
+        assert_eq!(
+            *browser.promoted.lock().expect("promoted"),
+            go.page_ids(),
+            "one commit for every window"
+        );
+        new.draw();
+        new.wait(Duration::from_millis(100));
+
+        assert_eq!(new.window_count(), 3, "no window opened twice");
+        let now = new.groups();
+        assert_eq!(now.seed(), groups.seed());
+        let shape = |groups: &WindowGroups| {
+            let shape = groups.groups().iter().map(|group| {
+                let panels: Vec<_> = group.panels().iter().map(|p| p.id().clone()).collect();
+                (group.id().clone(), panels, group.active().id().clone())
+            });
+            shape.collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&now), shape(&groups), "ids, order and active tabs");
+        for (group, below, at) in [(&first, 81, frame(100.0)), (&second, 82, frame(-1500.0))] {
+            let (window, _) = new.window(group);
+            assert_eq!(
+                new.told(window)[1..],
+                [Placed::Under(below), Placed::TookOver(Some(at), false)],
+                "it takes its counterpart's place in the order of windows"
+            );
+        }
+        assert_eq!(
+            new.pages(),
+            pages,
+            "each panel has its page, the hidden one too"
+        );
+        assert_eq!(new.loads(), 0, "no page navigates");
+        assert!(new.read(|app, _| app.panel_windows.released.is_empty()));
+        // The groups are this copy's to save now.
+        new.wait(Duration::from_secs(1));
+        let saved = std::fs::read_to_string(world.file()).expect("the groups");
+        let saved = WindowGroups::from_json(&saved).expect("readable");
+        assert_eq!(shape(&saved), shape(&groups));
+    }
+
+    /// Between READY and GO a window opens, one closes and one moves with another tab in front: the
+    /// new copy has what is there at GO. A page whose panel it does not know shows nowhere.
+    #[gpui_kit::test]
+    fn a_window_changed_after_ready_hands_over_as_it_is(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (closes, _) = old.open(11, (81, frame(100.0)));
+        let (moves, first_tab) = old.open(21, (82, frame(200.0)));
+        old.add(&moves, 22);
+        old.offer(&world.channel);
+        // Kept: READY was said on these.
+        let offer = std::fs::read(world.channel.join(cutover::OFFER)).expect("the offer");
+
+        let (window, view) = old.window(&closes);
+        old.cx
+            .update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.close_active(window, cx));
+            })
+            .expect("its window");
+        let (window, _) = old.window(&moves);
+        old.place(window, Some((82, frame(-900.0))));
+        let groups = old.read(|app, _| app.panel_groups_for_test());
+        old.cx.update(|cx| {
+            groups.update(cx, |groups, cx| {
+                groups.change(cx, |groups| assert!(groups.select(&first_tab)));
+            });
+        });
+        let (opened, _) = old.open(31, (83, frame(300.0)));
+        let (groups, pages) = (old.groups(), old.pages());
+        let mut go = old.go(&world.channel);
+        assert_eq!(
+            placed(&go),
+            HashMap::from([
+                (moves.clone(), (82, frame(-900.0))),
+                (opened.clone(), (83, frame(300.0))),
+            ])
+        );
+        drop(old);
+        std::fs::write(world.channel.join(cutover::OFFER), offer).expect("the offer");
+
+        go.pages.push(HandoverPageBinding {
+            owner: PageOwner::WindowPanel {
+                panel: WindowPanelId::random(),
+            },
+            page: 99,
+            focused: true,
+            visible: true,
+        });
+        handover::write_message(&world.channel, handover::GO, &go).expect("GO");
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        assert!(
+            new.read(|app, _| app.panel_window_for_test(&closes))
+                .is_some()
+        );
+        new.observe(&Arc::default());
+        new.reveal(&go, &world.channel);
+        assert_eq!(new.window_count(), 3, "one closed and one opened");
+        assert!(
+            new.read(|app, _| app.panel_window_for_test(&closes))
+                .is_none()
+        );
+        let (window, _) = new.window(&moves);
+        assert_eq!(
+            new.told(window).last(),
+            Some(&Placed::TookOver(Some(frame(-900.0)), false))
+        );
+        let (window, _) = new.window(&opened);
+        assert_eq!(
+            new.told(window),
+            [
+                Placed::Concealed(frame(300.0), 83),
+                Placed::Under(83),
+                Placed::TookOver(Some(frame(300.0)), false)
+            ],
+            "it opens under its counterpart too"
+        );
+        new.commit(&go, &world.channel);
+        new.draw();
+        new.wait(Duration::from_millis(100));
+        let active = |groups: &WindowGroups| {
+            let groups = groups.groups().iter();
+            let active = groups.map(|group| (group.id().clone(), group.active().id().clone()));
+            active.collect::<Vec<_>>()
+        };
+        assert_eq!(active(&new.groups()), active(&groups));
+        assert_eq!(
+            new.pages(),
+            pages,
+            "the page of another tab, and of no other window"
+        );
+        assert_eq!(new.loads(), 0);
+        assert_eq!(new.read(|app, _| app.panel_windows.released.clone()), [99]);
+        let elsewhere = new.read(|app, cx| app.right_panel.read(cx).handover_pages(cx).len());
+        assert_eq!(elsewhere, 0, "the right panel shows none of them");
+    }
+
+    /// An outgoing app from before this sends no groups: none were open, whatever a file says. This
+    /// Mac keeps its seed.
+    #[gpui_kit::test]
+    fn go_without_groups_from_an_older_copy_opens_no_window(cx: &mut TestAppContext) {
+        let world = World::new();
+        let mut saved = WindowGroups::new(conn_state::MacSeed::random());
+        saved
+            .open_group(RightPanelTab::Device, None)
+            .expect("a group");
+        std::fs::write(world.file(), saved.to_json()).expect("the file");
+        let offer = r#"{"outgoing":{"pid":5,"start_time":6},"handover_nonce":7,"pages":[]}"#;
+        std::fs::write(world.channel.join(cutover::OFFER), offer).expect("the offer");
+        let go: Go = serde_json::from_str(r#"{"active":false}"#).expect("GO");
+        handover::write_message(&world.channel, handover::GO, &go).expect("GO");
+        let mut new = Copy::incoming(cx, world.dir(), &world.channel);
+        new.reveal(&go, &world.channel);
+        new.commit(&go, &world.channel);
+        assert!(!handover::outgoing_alive(), "it took over");
+        assert_eq!(new.window_count(), 1);
+        let groups = new.groups();
+        assert!(groups.groups().is_empty());
+        assert_eq!(groups.seed(), saved.seed());
+    }
+
+    /// READY waits for a rendered frame of the visible page of every window and the right panel,
+    /// not for the first one. A page that no window shows is not waited for.
+    #[gpui_kit::test]
+    fn ready_waits_for_the_visible_page_of_every_window(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (first, first_panel) = old.open(11, (81, frame(100.0)));
+        let (second, _) = old.open(21, (82, frame(200.0)));
+        old.add(&second, 22);
+        old.offer(&world.channel);
+        drop(old);
+        let mut offer: Offer =
+            handover::read_message(&world.channel, cutover::OFFER).expect("the offer");
+        offer.pages.insert(
+            0,
+            HandoverPageBinding {
+                owner: PageOwner::BrowserTab { tab: 1 },
+                page: 5,
+                focused: false,
+                visible: true,
+            },
+        );
+        handover::write_message(&world.channel, cutover::OFFER, &offer).expect("the offer");
+
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        let browser = Arc::new(Browser::default());
+        let visible = cutover::visible_pages(&offer.pages);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|(_, page)| *page)
+                .collect::<Vec<_>>()
+                .len(),
+            3
+        );
+        new.update(|app, _, _| {
+            app.handover.observed = visible;
+            app.handover.observer_pending = true;
+        });
+        let settled = |new: &mut Copy<'_>| new.read(|app, cx| app.observer_settled(cx));
+        assert_eq!(settled(&mut new), None, "it still connects");
+        let host = Arc::new(BrowserHost(Arc::clone(&browser)));
+        let pages = [5, 11, 22].map(PageId);
+        let session = ObserverSession::open(host, HOST, &pages).expect("observed");
+        new.update(|app, _, cx| {
+            app.set_handover_observer_for_test(session, None);
+            app.paint_observed_for_test(cx);
+        });
+        for page in [5, 22, 11] {
+            assert_eq!(settled(&mut new), None, "waits for page {page}");
+            browser.painted.lock().expect("painted").push(page);
+            new.wait(Duration::from_millis(70));
+        }
+        assert_eq!(settled(&mut new), Some(ObserverReport::Painted));
+        let (_, view) = new.window(&first);
+        new.cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.paints(&first_panel, 11));
+            assert!(
+                !view.paints(&first_panel, 22),
+                "never another window's page"
+            );
+        });
+        // A frame that does not come within the limit is not waited for longer.
+        new.update(|app, _, cx| {
+            let place = cutover::PagePlace::Window(WindowPanelId::random());
+            app.handover.observed.push((place, 44));
+            assert_eq!(app.observer_settled(cx), None);
+            app.stop_waiting_for_frames(cx);
+            assert_eq!(app.handover.observed.len(), 3, "the others go on painting");
+        });
+    }
+
+    /// The panel window that had the keyboard has it afterwards, and its page every key typed
+    /// during the change, once and in order. The main window does not become the front one.
+    #[gpui_kit::test]
+    fn the_group_window_with_the_keyboard_keeps_it(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        for active in [true, false] {
+            let world = World::new();
+            let mut old = Copy::outgoing(old_cx, world.dir());
+            let (other, _) = old.open(11, (81, frame(100.0)));
+            let (typing, panel) = old.open(21, (82, frame(200.0)));
+            let (window, view) = old.window(&typing);
+            old.cx
+                .update_window(window, |_, window, cx| {
+                    window.activate_window();
+                    let page = view.read(cx).browser_for_test(&panel).expect("its page");
+                    page.update(cx, |page, cx| page.focus_page(window, cx));
+                })
+                .expect("its window");
+            old.cx.run_until_parked();
+            old.offer(&world.channel);
+            in_front(active);
+            let go = old.go(&world.channel);
+            assert_eq!(go.active, active, "never another app's foreground");
+            assert_eq!(go.key_group(), Some(&typing));
+            // Typed into the old window after its pages were sealed.
+            let key = gpui_kit::Keystroke::parse("a").expect("a key");
+            assert!(handover_queue::capture_keystroke(PageId(21), &key, false));
+            drop(old);
+
+            let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+            let browser = Arc::new(Browser::default());
+            new.observe(&browser);
+            in_front(active);
+            new.reveal(&go, &world.channel);
+            let (window, view) = new.window(&typing);
+            let (other, _) = new.window(&other);
+            let took_over = |new: &Copy<'_>, window| match new.told(window).last() {
+                Some(Placed::TookOver(_, activate)) => *activate,
+                told => panic!("{told:?}"),
+            };
+            assert_eq!(took_over(&new, window), active, "the one with the keyboard");
+            assert!(!took_over(&new, other) && !took_over(&new, new.main));
+            // Typed into the new window before it owns the page.
+            let press = |new: &mut Copy<'_>| {
+                new.cx
+                    .update_window(window, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        assert!(view.read(cx).stand_in_focused_for_test(window));
+                        window.key_up("b", cx);
+                    })
+                    .expect("its window");
+            };
+            press(&mut new);
+            assert_eq!(
+                *browser.applied.lock().expect("applied"),
+                [],
+                "not yet its own"
+            );
+            // The outgoing app is slow to exit: what is typed until then is kept, too.
+            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
+            new.commit(&go, &world.channel);
+            assert!(handover::outgoing_alive() && !handover::waiting());
+            assert_eq!(
+                *browser.applied.lock().expect("applied"),
+                [(21, 1), (21, 2)],
+                "both keys once, to the page of the window that had them"
+            );
+            press(&mut new);
+            drop(exiting);
+            new.wait(Duration::from_millis(100));
+            assert!(!handover::outgoing_alive());
+            assert_eq!(handover_queue::take_held(PageId(21)).len(), 1);
+            assert!(handover_queue::take_held(PageId(11)).is_empty());
+            let focused = new
+                .cx
+                .update_window(window, |_, window, cx| {
+                    let page = view.read(cx).browser_for_test(&panel).expect("its page");
+                    page.read(cx).page_has_keyboard(window)
+                })
+                .expect("its window");
+            assert!(focused, "the page has the window's keyboard");
+        }
+    }
+
+    /// The user went to another app after GO: no window of the new copy activates.
+    #[gpui_kit::test]
+    fn no_window_activates_over_another_app(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (group, _) = old.open(11, (81, frame(100.0)));
+        let (window, _) = old.window(&group);
+        old.cx
+            .update_window(window, |_, window, _| window.activate_window())
+            .expect("its window");
+        old.cx.run_until_parked();
+        old.offer(&world.channel);
+        in_front(true);
+        let go = old.go(&world.channel);
+        assert!(go.active);
+        drop(old);
+
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        new.observe(&Arc::default());
+        in_front(false);
+        new.reveal(&go, &world.channel);
+        new.commit(&go, &world.channel);
+        assert!(!handover::outgoing_alive(), "it took over all the same");
+        TEST_WINDOWS.with_borrow(|windows| {
+            for (window, placed) in &windows.placed {
+                assert!(
+                    !matches!(placed, Placed::Activated | Placed::TookOver(_, true)),
+                    "{window:?} {placed:?}"
+                );
+            }
+        });
+        let key = new.update(|app, _, cx| app.key_group(cx));
+        assert_eq!(key, None);
+    }
+
+    /// One page of a window cannot be promoted: the new copy writes nothing, hides its windows and
+    /// quits without the host. The old one has every window and page, takes clicks and saves.
+    #[gpui_kit::test]
+    fn a_cancelled_handover_keeps_every_window(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (first, _) = old.open(11, (81, frame(100.0)));
+        let (second, _) = old.open(21, (82, frame(200.0)));
+        old.offer(&world.channel);
+        let pages = old.pages();
+        let go = old.go(&world.channel);
+        assert_eq!(
+            TEST_WINDOWS.with_borrow(|windows| windows.clicks),
+            Some(false)
+        );
+        assert!(
+            !handover::saves_allowed(),
+            "the old copy writes nothing after GO"
+        );
+        let saved = std::fs::read_to_string(world.file()).expect("the groups");
+        let Copy {
+            cx,
+            main,
+            app,
+            _state,
+        } = old;
+        drop(_state);
+
+        let browser = Arc::new(Browser {
+            refuses: Some(21),
+            ..Browser::default()
+        });
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        new.observe(&browser);
+        new.reveal(&go, &world.channel);
+        new.commit(&go, &world.channel);
+        assert_eq!(
+            cutover::read_outcome(&world.channel).map(|outcome| outcome.kind),
+            Some(OutcomeKind::Cancel)
+        );
+        assert!(handover::read_file(&world.channel, handover::DONE).is_none());
+        assert!(handover::waiting() && !handover::saves_allowed());
+        assert!(
+            TEST_WINDOWS.with_borrow(|windows| windows.hidden),
+            "its windows are gone"
+        );
+        assert_eq!(
+            new.read(|app, _| app.host_quit_mode),
+            crate::runtime_warmup::HostQuitMode::Detach
+        );
+        assert_eq!(new.pages(), [], "it took no page");
+        new.update(|app, _, cx| assert!(app.flush_panel_windows_now(cx)));
+        new.wait(Duration::from_secs(1));
+        assert_eq!(
+            std::fs::read_to_string(world.file()).expect("the groups"),
+            saved,
+            "the new copy never writes the groups file"
+        );
+        drop(new);
+
+        // Back in the old copy, as GO left it.
+        let mut old = Copy {
+            cx,
+            main,
+            app,
+            _state: TestHandover::outgoing(),
+        };
+        handover::set_handed_over(true);
+        old.update(|app, _, cx| app.fail_handover(cx));
+        assert_eq!(
+            TEST_WINDOWS.with_borrow(|windows| windows.clicks),
+            Some(true)
+        );
+        assert!(!TEST_WINDOWS.with_borrow(|windows| windows.hidden));
+        assert_eq!(old.window_count(), 3);
+        assert_eq!(old.pages(), pages, "no page was closed");
+        assert!(!handover_queue::capturing(), "keys go to the pages again");
+        // It saves again.
+        let (window, view) = old.window(&first);
+        old.cx
+            .update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.close_active(window, cx));
+            })
+            .expect("its window");
+        old.wait(Duration::from_secs(1));
+        let saved = std::fs::read_to_string(world.file()).expect("the groups");
+        let saved = WindowGroups::from_json(&saved).expect("readable");
+        let ids: Vec<_> = saved
+            .groups()
+            .iter()
+            .map(|group| group.id().clone())
+            .collect();
+        assert_eq!(ids, [second]);
+    }
+
+    /// The outgoing app dies before GO: the new copy has the windows its file names, one that
+    /// opened after the offer too, each panel with the page of the refreshed offer.
+    #[gpui_kit::test]
+    fn a_dead_outgoing_app_leaves_its_windows_to_the_new_copy(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (gone, _) = old.open(11, (81, frame(100.0)));
+        let (kept, _) = old.open(21, (82, frame(200.0)));
+        old.offer(&world.channel);
+        let first_offer = std::fs::read(world.channel.join(cutover::OFFER)).expect("the offer");
+        let (window, view) = old.window(&gone);
+        old.cx
+            .update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.close_active(window, cx));
+            })
+            .expect("its window");
+        let (opened, _) = old.open(31, (83, frame(300.0)));
+        let pages = old.pages();
+        // It saves and refreshes the offer, and dies before it sends GO.
+        old.update(|app, window, cx| {
+            app.handover.handover_nonce = 7;
+            assert!(app.prepare_go(&world.channel, window, cx).is_some());
+        });
+        handover_queue::stop_capture();
+        let refreshed = std::fs::read(world.channel.join(cutover::OFFER)).expect("the offer");
+        drop(old);
+
+        std::fs::write(world.channel.join(cutover::OFFER), first_offer).expect("the offer");
+        let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+        assert!(
+            new.read(|app, _| app.panel_window_for_test(&gone))
+                .is_some()
+        );
+        std::fs::write(world.channel.join(cutover::OFFER), refreshed).expect("the offer");
+        let browser = Arc::new(Browser::default());
+        new.observe(&browser);
+        let left = new.update(|app, window, cx| app.guest_left_alone(&world.channel, window, cx));
+        assert!(left);
+        new.wait(Duration::from_millis(100));
+        new.draw();
+        assert!(!handover::outgoing_alive() && handover::saves_allowed());
+        let ids: Vec<_> = new.windows().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [opened, kept], "the groups of the file");
+        assert_eq!(new.window_count(), 3);
+        assert_eq!(new.pages(), pages);
+        assert_eq!(new.loads(), 0);
+        let mut promoted = browser.promoted.lock().expect("promoted").clone();
+        promoted.sort_unstable();
+        assert_eq!(promoted, [21, 31]);
+    }
+}
+
 // ---- Pre-warm -------------------------------------------------------------------------------
 
 mod prewarm {
@@ -869,10 +1824,21 @@ mod prewarm {
         cx.read(|cx| groups.read(cx).get().groups()[0].id().clone())
     }
 
-    /// An open panel window cannot be handed over: a click only asks, and nothing is lost before
-    /// the user agrees. A warm guest goes, and no reload starts by itself.
+    /// Puts `window` at a place of its own on screen, or (`None`) in the Dock or full screen.
+    fn place(window: AnyWindowHandle, spot: Option<(i64, handover::Frame)>) {
+        handover::TEST_WINDOWS.with_borrow_mut(|windows| {
+            windows.spots.insert(window.window_id(), spot);
+        });
+    }
+
+    fn frame(x: f64) -> handover::Frame {
+        handover::Frame::new(x, 40.0, 900.0, 600.0).expect("a frame")
+    }
+
+    /// A panel window in the Dock or full screen cannot be handed over: a click only asks, and
+    /// nothing is lost before the user agrees. A warm guest goes, and no reload starts by itself.
     #[gpui_kit::test]
-    fn an_open_panel_window_asks_before_the_update_restarts(cx: &mut TestAppContext) {
+    fn a_panel_window_in_the_dock_asks_before_the_update_restarts(cx: &mut TestAppContext) {
         use crate::app::panel_windows::PANEL_WINDOWS_FILE_NAME;
         use crate::app::session::RELAUNCH_SUCCEEDS;
         use crate::runtime_warmup::HostQuitMode;
@@ -897,13 +1863,26 @@ mod prewarm {
         reconcile(cx, window, &app, true, Instant::now());
         assert!(warm(cx, &app).is_some());
 
-        // The group opens: the guest retires, and there is nothing to reload to by itself.
+        // A group opens, and the guest stays. Its window goes to the Dock: the guest retires at
+        // the next look, and there is nothing to reload to by itself.
         let group = open_panel_window(cx, &app);
-        assert_eq!(retired(cx, &app), [RetireReason::Ineligible]);
-        assert_eq!(warm(cx, &app), None);
         let (panel_window, view) = cx
             .read(|cx| app.read(cx).panel_window_for_test(&group))
             .expect("its window");
+        let look = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.reconcile_prewarm(window, cx));
+            })
+            .expect("window");
+        };
+        place(window, Some((1, frame(0.0))));
+        place(panel_window, Some((2, frame(50.0))));
+        look(cx);
+        assert_eq!(retired(cx, &app), [], "an open window is no hindrance");
+        place(panel_window, None);
+        look(cx);
+        assert_eq!(retired(cx, &app), [RetireReason::Ineligible]);
+        assert_eq!(warm(cx, &app), None);
         let shown = |cx: &mut TestAppContext| {
             cx.update_window(panel_window, |_, window, cx| window.draw(cx).clear(cx))
                 .expect("its window");
@@ -992,6 +1971,15 @@ mod prewarm {
                 HostQuitMode::Detach,
                 "the restart for an update"
             );
+        });
+
+        // The Conn that starts next opens the window from the file.
+        let (_, next) = mount(cx, Some(state.join("session_state.json")));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let next = next.read(cx);
+            assert!(next.panel_window_for_test(&group).is_some());
+            assert_eq!(next.open_panel_windows_for_test(), 1);
         });
     }
 
@@ -1103,10 +2091,15 @@ mod prewarm {
     }
 
     /// A click hands over once the new version says READY, which takes a while. A panel window
-    /// opened meanwhile cannot come along, so the handover is called off and everything stays.
+    /// opened meanwhile comes along. When it went to the Dock it cannot, so the handover is called
+    /// off and everything stays.
     #[gpui_kit::test]
-    fn a_window_opened_before_ready_calls_a_manual_handover_off(cx: &mut TestAppContext) {
-        for opens in [true, false] {
+    fn a_window_in_the_dock_before_ready_calls_a_manual_handover_off(cx: &mut TestAppContext) {
+        use conn_panel_browser::handover_queue::CAPTURE_TEST_LOCK;
+        for (opens, docked) in [(true, true), (true, false), (false, false)] {
+            let _capture = CAPTURE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _state = TestHandover::outgoing();
             let temp = tempfile::tempdir().expect("tempdir");
             let (window, app) = mount(cx, None);
@@ -1123,6 +2116,15 @@ mod prewarm {
             });
             // The app stays interactive while the new version starts.
             let group = opens.then(|| open_panel_window(cx, &app));
+            place(window, Some((1, frame(0.0))));
+            let opened = group.as_ref().map(|group| {
+                cx.read(|cx| app.read(cx).panel_window_for_test(group))
+                    .expect("its window")
+                    .0
+            });
+            if let Some(opened) = opened {
+                place(opened, (!docked).then(|| (2, frame(50.0))));
+            }
             let ready = {
                 let (app, dir) = (app.downgrade(), dir.clone());
                 cx.update_window(window, |_, window, cx| {
@@ -1160,16 +2162,20 @@ mod prewarm {
             reaped.join().expect("the guest ended");
             assert_eq!(
                 told.exists(),
-                !opens,
-                "GO goes only without a panel window: {opens}"
+                !docked,
+                "GO goes unless a window is in the Dock: {opens}"
             );
             let Some(group) = group else { continue };
+            // The guest took nothing over, so this app goes on either way.
             assert!(!handover::handed_over(), "this app keeps its state");
             let (panel_window, _) = cx
                 .read(|cx| app.read(cx).panel_window_for_test(&group))
                 .expect("its window stays");
             assert!(cx.update(|cx| cx.windows().contains(&panel_window)));
-            // The next click asks, as with any open panel window.
+            if !docked {
+                continue;
+            }
+            // The next click asks, while the window is still there.
             click(cx, window, &app);
             assert!(cx.has_pending_prompt());
             cx.simulate_prompt_answer("Not now");
@@ -1177,34 +2183,126 @@ mod prewarm {
         }
     }
 
-    /// Once the last panel window closed, an update hands over live as before.
+    /// An update is warmed and handed over live beside an open panel window, and again once that
+    /// comes back from the Dock.
     #[gpui_kit::test]
-    fn after_the_last_panel_window_an_update_hands_over_again(cx: &mut TestAppContext) {
+    fn an_update_hands_over_live_beside_an_open_panel_window(cx: &mut TestAppContext) {
         let _spot = Spot::on(true);
         let _state = TestHandover::outgoing();
         let (window, app) = mount(cx, None);
         let group = open_panel_window(cx, &app);
         set_update(cx, &app, Some(B));
-        cx.update_window(window, |_, window, cx| {
-            app.update(cx, |app, cx| app.reconcile_prewarm(window, cx));
-        })
-        .expect("window");
-        assert_eq!(launches(cx, &app), 0, "nothing is warmed beside it");
-
-        let (panel_window, view) = cx
+        let (panel_window, _) = cx
             .read(|cx| app.read(cx).panel_window_for_test(&group))
             .expect("its window");
-        cx.update_window(panel_window, |_, window, cx| {
-            view.update(cx, |view, cx| view.close_active(window, cx));
-        })
-        .expect("its window");
-        cx.run_until_parked();
-        assert_eq!(launches(cx, &app), 1, "a guest is warmed again");
+        let look = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.reconcile_prewarm(window, cx));
+            })
+            .expect("window");
+        };
+        place(window, Some((1, frame(0.0))));
+        place(panel_window, None);
+        look(cx);
+        assert_eq!(
+            launches(cx, &app),
+            0,
+            "nothing is warmed for one in the Dock"
+        );
+
+        place(panel_window, Some((2, frame(50.0))));
+        look(cx);
+        assert_eq!(launches(cx, &app), 1, "a guest is warmed beside it");
+        let (_, dir) = warm(cx, &app).expect("warm");
+        let offer: cutover::Offer = handover::read_message(&dir, cutover::OFFER).expect("offer");
+        let windows = offer.group_windows.expect("the windows").windows;
+        assert_eq!(windows.len(), 1);
+        assert_eq!((&windows[0].group, windows[0].below), (&group, 2));
         click(cx, window, &app);
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt(), "nothing to ask");
         assert_eq!(ui_state(cx, &app).1, 1, "the click hands over");
         cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    /// With everything idle the reload hands over by itself with a panel window open. A page that is
+    /// only in that window counts as a browser host in use.
+    #[gpui_kit::test]
+    fn an_idle_reload_hands_over_with_a_panel_window_open(cx: &mut TestAppContext) {
+        use crate::handover::{
+            Foreground, NativeBusy, ObserverReport, TEST_FOREGROUND, TEST_NATIVE_BUSY,
+        };
+        use conn_panel_browser::handover_observer::PageId;
+
+        let _state = TestHandover::outgoing();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (running, plist) = bundle(temp.path(), A);
+        let (window, app) = mount(cx, None);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.set_running_bundle_for_test(Some(running));
+                app.reload_prefs.auto_reload_when_idle = true;
+            });
+        });
+        install(&plist, B);
+        set_update(cx, &app, Some(B));
+        let group = open_panel_window(cx, &app);
+        let (panel_window, view) = cx
+            .read(|cx| app.read(cx).panel_window_for_test(&group))
+            .expect("its window");
+        cx.update_window(panel_window, |_, window, cx| window.draw(cx).clear(cx))
+            .expect("its window");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| app.read(cx).cef_host_absent(cx)));
+        cx.update(|cx| {
+            let groups = app.read(cx).panel_groups_for_test();
+            let panel = groups.read(cx).get().groups()[0].active().id().clone();
+            let page = view.read(cx).browser_for_test(&panel).expect("its page");
+            page.update(cx, |page, _| page.set_page_for_test(Some(PageId(21))));
+        });
+        assert!(
+            !cx.read(|cx| app.read(cx).cef_host_absent(cx)),
+            "a page only in a panel window uses the host"
+        );
+
+        TEST_FOREGROUND.set(Some(Foreground {
+            frontmost_pid: Some(999),
+            on_active_space: Some(true),
+        }));
+        TEST_NATIVE_BUSY.set(Some(NativeBusy {
+            pointer_down: Some(false),
+            ime_composing: Some(false),
+            modal_open: Some(false),
+            file_picker_open: Some(false),
+        }));
+        super::super::auto_reload::IDLE_FOR_TEST.set(Some(Duration::from_secs(60)));
+        let (_dir, _guest) = live_warm(cx, &app, temp.path(), "e1", B, true);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                let warm = app.handover.prewarm.as_mut().expect("warm");
+                warm.observer = Some(ObserverReport::Painted);
+            });
+        });
+        let poll = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.poll_auto_reload(window, cx);
+                    // GO itself runs off this test.
+                    app.handover.task = None;
+                });
+            })
+            .expect("window");
+            consumed(cx, &app)
+        };
+        place(window, Some((1, frame(0.0))));
+        place(panel_window, None);
+        assert_eq!(poll(cx), 0, "its window is in the Dock");
+        place(panel_window, Some((2, frame(50.0))));
+        assert_eq!(poll(cx), 1, "the warm copy takes over");
+        assert!(!cx.has_pending_prompt(), "without a question");
+        super::super::auto_reload::IDLE_FOR_TEST.set(None);
+        TEST_FOREGROUND.set(None);
+        TEST_NATIVE_BUSY.set(None);
     }
 
     /// The new copy of an update finds a groups file: it opens no window, and writes nothing over

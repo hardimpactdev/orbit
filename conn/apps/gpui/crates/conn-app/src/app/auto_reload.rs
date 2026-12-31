@@ -36,6 +36,9 @@ pub(crate) const AUTO_RELOAD_POLL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 thread_local! {
+    /// How long this test's user gave no input: the real clock is one for all tests.
+    pub(crate) static IDLE_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     /// Stands in for [`ConnMacApp::cef_host_absent`] in a test (tests never start a host).
     pub(crate) static HOST_ABSENT_FOR_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -70,8 +73,8 @@ pub(crate) struct AutoReloadSignals {
     pub(crate) offered_cef_host: Option<bool>,
     /// Whether this app runs no CEF host now, by every measure ([`host_absent`]).
     pub(crate) host_absent: Option<bool>,
-    /// The window is a plain, shown one ([`crate::handover::can_hand_over`]) with a window
-    /// number.
+    /// Every window of the app is a plain, shown one ([`crate::handover::can_hand_over`]) with a
+    /// window number.
     pub(crate) can_hand_over: Option<bool>,
     /// Whether this window's Space and the frontmost app could be read now. When this app is
     /// not frontmost or its window is on another Space, the swap still happens, without
@@ -261,6 +264,15 @@ pub(crate) fn evaluate(signals: &AutoReloadSignals) -> Result<(), AutoReloadBloc
         return Err(B::AgentCallInFlight);
     }
     Ok(())
+}
+
+/// How long the user has given this app no input, in any window.
+fn idle_for() -> Option<Duration> {
+    #[cfg(test)]
+    if let Some(idle) = IDLE_FOR_TEST.get() {
+        return Some(idle);
+    }
+    conn_ui::activity::idle_for(Instant::now())
 }
 
 /// Whether this app runs no CEF host: no warm-up begun ([`crate::runtime_warmup::active`]), the
@@ -471,7 +483,7 @@ impl ConnMacApp {
         host_absent(
             crate::runtime_warmup::active(),
             conn_web::host_runtime::HostRuntime::global().is_idle(),
-            self.right_panel.read(cx).handover_pages(cx).len(),
+            self.right_panel.read(cx).handover_pages(cx).len() + self.window_page_count(cx),
         )
     }
 
@@ -494,11 +506,14 @@ impl ConnMacApp {
         &self,
         warm: Option<WarmReport>,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AutoReloadSignals {
         let native = handover::native_busy();
         let foreground = handover::foreground(window);
+        let can_hand_over = self.windows_can_hand_over(window, cx);
         let busy = self.right_panel.read(cx).busy_subsystems(cx);
+        // What a panel window holds counts as what the right panel holds.
+        let windows = self.panel_windows_busy(cx);
         let dictation_idle = self.chat.read(cx).dictation_idle(cx)
             && self
                 .task_agent
@@ -522,8 +537,11 @@ impl ConnMacApp {
             || self.sidebar_filter_menu_open
             || self.panel_route_menu_open
             || self.project_icon_editor.is_some()
-            || self.renaming_thread_id.is_some();
-        let app_drag = self.seam_drag.is_some()
+            || self.renaming_thread_id.is_some()
+            || windows.iter().any(|window| window.overlay);
+        // GPUI has one drag for all windows, such as that of a tab.
+        let app_drag = cx.has_active_drag()
+            || self.seam_drag.is_some()
             || self.pointer_captured()
             || self.chat.read(cx).selection_drag_active();
         AutoReloadSignals {
@@ -533,15 +551,13 @@ impl ConnMacApp {
             observer_no_host: warm.and_then(|warm| warm.observer_no_host),
             offered_cef_host: warm.map(|warm| warm.offered_cef_host),
             host_absent: Some(self.cef_host_absent(cx)),
-            can_hand_over: Some(
-                !self.has_panel_windows(cx) && handover::outgoing_spot(window).is_some(),
-            ),
+            can_hand_over: Some(can_hand_over),
             // Frontmost app and Space both readable; whether they make GO activating is
             // decided at GO ([`handover::may_activate`]).
             space_verified: Some(
                 foreground.frontmost_pid.is_some() && foreground.on_active_space.is_some(),
             ),
-            idle_for: conn_ui::activity::idle_for(Instant::now()),
+            idle_for: idle_for(),
             dictation_idle: Some(dictation_idle),
             typing: Some(window.has_pending_keystrokes()),
             ime_composing: native.ime_composing,
@@ -551,8 +567,10 @@ impl ConnMacApp {
             file_picker_open: native.file_picker_open,
             vault_ceremony: Some(conn_desktop::vault::interactive_in_flight() > 0),
             live_local_pty: Some(busy.live_local_pty),
-            database_busy: Some(busy.database_busy),
-            device_stream: Some(busy.device_stream),
+            database_busy: Some(busy.database_busy || windows.iter().any(|window| window.database)),
+            device_stream: Some(
+                busy.device_stream || windows.iter().any(|window| window.device_stream),
+            ),
             agent_calls: Some(handover::in_flight_agent_calls()),
         }
     }
@@ -563,7 +581,7 @@ impl ConnMacApp {
         &self,
         restore: &AutoRestore,
         window: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> AutoReloadSignals {
         let current = self
             .running_bundle
@@ -793,8 +811,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auto_reload_never_interrupts_busy_subsystems() {
+    #[gpui_kit::test]
+    fn auto_reload_never_interrupts_busy_subsystems(cx: &mut gpui_kit::TestAppContext) {
         use AutoReloadBlocker as B;
         assert_eq!(
             blocked(|s| s.live_local_pty = Some(true)),
@@ -816,6 +834,7 @@ mod tests {
             blocked(|s| s.agent_calls = Some(7)),
             Err(B::AgentCallInFlight)
         );
+        super::app_tests::a_panel_window_blocks_with_each_of_its_works(cx);
     }
 
     #[test]
@@ -937,6 +956,7 @@ mod tests {
             cef_host_incarnation: host,
             handover_nonce: 1,
             pages: Vec::new(),
+            group_windows: None,
         };
         assert!(observer_no_host(Some(&offer(None))));
         assert!(!observer_no_host(Some(&offer(Some(HostIncarnation {
@@ -1259,7 +1279,10 @@ mod tests {
     struct LaterGuest(Arc<Mutex<Vec<u64>>>);
 
     impl GuestPages for LaterGuest {
-        fn promote(&mut self, _pages: &[u64]) {}
+        fn promote(&mut self, _pages: &[u64]) -> bool {
+            true
+        }
+        fn give_back(&mut self) {}
         fn replay(&mut self, records: &[QueuedRecord]) {
             self.0
                 .lock()
@@ -1409,9 +1432,143 @@ mod app_tests {
         restore: &AutoRestore,
     ) -> AutoReloadSignals {
         cx.update_window(window, |_, window, cx| {
-            app.read(cx).pre_go_signals(restore, window, cx)
+            app.update(cx, |app, cx| app.pre_go_signals(restore, window, cx))
         })
         .expect("window")
+    }
+
+    /// A panel window with a Database and a Devices panel: each work it holds blocks the reload
+    /// alone, also in a tab that does not show, and nothing else does.
+    pub(super) fn a_panel_window_blocks_with_each_of_its_works(cx: &mut TestAppContext) {
+        use crate::handover::{Frame, TEST_WINDOWS};
+        use crate::panels::header::WindowTarget;
+        use conn_state::RightPanelTab;
+        use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (main, app) = mount(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.reload_prefs.auto_reload_when_idle = true;
+                app.open_in_window(RightPanelTab::Database, &WindowTarget::New, cx);
+            });
+        });
+        cx.run_until_parked();
+        let group = cx.read(|cx| {
+            let groups = app.read(cx).panel_groups_for_test();
+            groups.read(cx).get().groups()[0].id().clone()
+        });
+        let (window, view) = cx
+            .read(|cx| app.read(cx).panel_window_for_test(&group))
+            .expect("its window");
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .expect("its window");
+            cx.run_until_parked();
+        };
+        draw(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let target = WindowTarget::Group(group.clone());
+                app.open_in_window(RightPanelTab::Device, &target, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let panels = cx.read(|cx| {
+            let groups = app.read(cx).panel_groups_for_test();
+            let group = groups.read(cx).get().groups()[0].clone();
+            let ids: Vec<_> = group.panels().iter().map(|p| p.id().clone()).collect();
+            ids
+        });
+        let (database, device) = cx.read(|cx| {
+            let view = view.read(cx);
+            (
+                view.database_for_test(&panels[0]).expect("Database"),
+                view.device_for_test(&panels[1]).expect("Devices"),
+            )
+        });
+        TEST_WINDOWS.with_borrow_mut(|windows| {
+            for (number, window) in [(1, main), (2, window)] {
+                let frame = Frame::new(0.0, 0.0, 900.0, 600.0);
+                let spot = frame.map(|frame| (number, frame));
+                windows.spots.insert(window.window_id(), spot);
+            }
+        });
+        let temp = tempfile::tempdir().expect("tempdir");
+        let restore = restore(temp.path());
+        // All but what the windows say is as good as it gets.
+        let gate = |cx: &mut TestAppContext| {
+            let mut now = signals(cx, main, &app, &restore);
+            now.idle_for = Some(AUTO_RELOAD_IDLE);
+            now.warm_guest = Some(WarmGuestState::Ready);
+            evaluate(&now)
+        };
+        assert_eq!(gate(cx), Ok(()), "an open window alone is no hindrance");
+
+        // SQL whose write failed, in the tab that does not show.
+        cx.update(|cx| database.update(cx, |page, cx| page.note_persisted_for_test(false, cx)));
+        assert_eq!(gate(cx), Err(AutoReloadBlocker::DatabaseBusy));
+        cx.update(|cx| database.update(cx, |page, cx| page.note_persisted_for_test(true, cx)));
+        assert_eq!(gate(cx), Ok(()));
+        // A live screen.
+        cx.update(|cx| device.update(cx, |device, _| device.stream_for_test(true)));
+        assert_eq!(gate(cx), Err(AutoReloadBlocker::DeviceStream));
+        cx.update(|cx| device.update(cx, |device, _| device.stream_for_test(false)));
+        assert_eq!(gate(cx), Ok(()));
+        // The window's own menu.
+        let toggle_menu = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.focus(&view.read(cx).focus_for_test(), cx);
+                window.render_frame(cx);
+                window.key_down("cmd-t", false, cx);
+            })
+            .expect("its window");
+            cx.run_until_parked();
+        };
+        toggle_menu(cx);
+        assert_eq!(gate(cx), Err(AutoReloadBlocker::ModalOpen));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.key_down("escape", false, cx);
+        })
+        .expect("its window");
+        cx.run_until_parked();
+        assert_eq!(gate(cx), Ok(()));
+        // A tab on its way to another place.
+        let tab = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .elements()
+                    .iter()
+                    .find(|element| {
+                        let id = element.path().last().map(ToString::to_string);
+                        id.is_some_and(|id| id.starts_with("right-panel-tab-0-"))
+                    })
+                    .map(|element| element.bounds())
+            })
+            .expect("its window")
+            .expect("the first tab");
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_down(tab.center(), gpui_kit::MouseButton::Left, cx);
+            let away = tab.center() + gpui_kit::point(px(40.0), px(0.0));
+            window.pointer_move(away, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .expect("its window");
+        assert_eq!(gate(cx), Err(AutoReloadBlocker::Dragging));
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_up(tab.center(), gpui_kit::MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .expect("its window");
+        cx.run_until_parked();
+        assert_eq!(gate(cx), Ok(()));
+        // A query that runs: no answer comes in this test.
+        cx.update(|cx| database.update(cx, |page, _| page.hold_query_for_test()));
+        assert_eq!(gate(cx), Err(AutoReloadBlocker::DatabaseBusy));
     }
 
     fn restore(dir: &Path) -> AutoRestore {

@@ -52,6 +52,25 @@ impl From<ReattachError> for ObserveError {
     }
 }
 
+/// A page the outgoing app hands over.
+#[derive(Debug, Clone)]
+pub struct HandoverPage {
+    /// The page.
+    pub page: PageId,
+    /// A handle on its commands. Only a test's stand-in page has none.
+    pub client: Option<conn_web::proxy::PageClient>,
+}
+
+impl HandoverPage {
+    /// The page of `view`.
+    pub(crate) fn of(view: &HostView) -> Self {
+        Self {
+            page: view.page_id(),
+            client: Some(view.client()),
+        }
+    }
+}
+
 /// One observed page.
 pub trait ObservedPage: Send {
     /// The newest frame read from the page's ring, if any.
@@ -60,8 +79,8 @@ pub trait ObservedPage: Send {
     ///
     /// # Errors
     ///
-    /// The host's refusal.
-    fn promote(&self) -> Result<(), String>;
+    /// [`ObserveError::UnknownPage`] when the page closed meanwhile, else the host's refusal.
+    fn promote(&self) -> Result<(), ObserveError>;
     /// Replays one queued input under `replay`.
     ///
     /// # Errors
@@ -149,10 +168,9 @@ impl ObservedPage for HostView {
         HostView::latest_frame(self)
     }
 
-    fn promote(&self) -> Result<(), String> {
-        self.promote_to_controller()
-            .map(drop)
-            .map_err(|err| err.to_string())
+    fn promote(&self) -> Result<(), ObserveError> {
+        self.promote_to_controller().map(drop)?;
+        Ok(())
     }
 
     fn replay(&self, input: &QueuedInput, replay: ReplayId) -> Result<(), String> {
@@ -253,6 +271,12 @@ impl ObserverSession {
         Ok(session)
     }
 
+    /// Observes `page` as well, in this host only: a page that shows since the session opened.
+    /// Returns whether it is observed now.
+    pub fn watch(&mut self, page: PageId) -> bool {
+        self.observe(page).is_ok()
+    }
+
     fn observe(&mut self, page: PageId) -> Result<(), ObserveError> {
         if self.pages.contains_key(&page) {
             return Ok(());
@@ -347,14 +371,30 @@ impl ObserverSession {
                     self.promoted.insert(*page);
                     report.promoted.push(*page);
                 }
+                Some(Err(ObserveError::UnknownPage)) => {
+                    self.pages.remove(page);
+                    report.unknown.push(*page);
+                }
                 Some(Err(err)) => {
-                    log::warn!("handover: page {} could not be promoted: {err}", page.0);
+                    log::warn!("handover: page {} could not be promoted: {err:?}", page.0);
                     report.failed.push(*page);
                 }
                 None => report.failed.push(*page),
             }
         }
         report
+    }
+
+    /// Lets go of every page without closing one, promoted or not: the outgoing app takes them
+    /// back. Nothing is promoted or replayed after it.
+    pub fn give_back(&mut self) {
+        self.promoted.clear();
+        for (_, page) in self.pages.drain() {
+            // A promoted view would close its page when it is dropped.
+            if let Some(view) = page.into_host_view() {
+                view.detach();
+            }
+        }
     }
 
     /// Replays `records` on the promoted pages, each replay id once per session (the host
@@ -465,6 +505,17 @@ pub fn take_promoted_view(incarnation: ProcessIncarnation, page: PageId) -> Opti
     promoted.views.remove(&page)
 }
 
+/// Lets go of the promoted view of `page`, which no surface will take: the page stays in the
+/// host, which closes it once nobody holds it.
+pub fn release_promoted_view(page: PageId) {
+    let view = registry()
+        .as_mut()
+        .and_then(|promoted| promoted.views.remove(&page));
+    if let Some(view) = view {
+        view.detach();
+    }
+}
+
 /// Whether a promoted view for `page` waits for its surface.
 #[must_use]
 pub fn has_promoted_view(page: PageId) -> bool {
@@ -498,6 +549,8 @@ mod tests {
         seen: Mutex<HashSet<(u64, ReplayId)>>,
         finalized: Mutex<Vec<u64>>,
         read_only_ended: AtomicBool,
+        /// Pages that closed after they were observed.
+        closed: Mutex<HashSet<u64>>,
     }
 
     struct FakeHost {
@@ -520,9 +573,12 @@ mod tests {
                 .get(&self.page)
                 .cloned()
         }
-        fn promote(&self) -> Result<(), String> {
+        fn promote(&self) -> Result<(), ObserveError> {
+            if self.log.closed.lock().expect("closed").contains(&self.page) {
+                return Err(ObserveError::UnknownPage);
+            }
             if !self.log.read_only_ended.load(Ordering::Acquire) {
-                return Err("NotController".into());
+                return Err(ObserveError::Failed("NotController".into()));
             }
             self.log.promoted.lock().expect("promoted").push(self.page);
             Ok(())
@@ -814,6 +870,22 @@ mod tests {
             vec![1, 2, 3, 4],
             "every input applied exactly once"
         );
+    }
+
+    #[test]
+    fn a_page_that_closes_after_it_was_observed_is_unknown_not_failed() {
+        let (host, log) = host(&[1, 2]);
+        let mut session =
+            ObserverSession::open(host, HOST, &[PageId(1), PageId(2)]).expect("observed");
+        log.closed.lock().expect("closed").insert(1);
+        let report = session.promote(&[PageId(1), PageId(2)]);
+        assert_eq!(report.promoted, vec![PageId(2)]);
+        assert_eq!(report.unknown, vec![PageId(1)]);
+        assert!(report.failed.is_empty());
+        // Given back, the session holds and replays nothing.
+        session.give_back();
+        assert!(session.promoted_pages().is_empty() && session.observed_pages().is_empty());
+        assert_eq!(session.replay(&[record(2, 1)]), 0);
     }
 
     #[test]

@@ -17,9 +17,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use conn_panel_browser::handover_queue::{LockedQueue, QUEUE_LOCK_WAIT, QueuedRecord};
+use conn_state::WindowPanelId;
 use serde::{Deserialize, Serialize};
 
-use super::{DONE, GO, Go, Pid, Started, read_file, read_message, write_message};
+use super::{DONE, GO, Go, GroupWindows, Pid, Started, read_file, read_message, write_message};
 
 /// The outgoing app's offer, written before `open -n -g` and refreshed right before sealing.
 pub(crate) const OFFER: &str = "offer.json";
@@ -77,6 +78,24 @@ pub(crate) enum PageOwner {
     BrowserTab { tab: u64 },
     /// A web panel, by its ledger key.
     Panel { owner_panel_key: String },
+    /// A page of a panel window, by the id its panel has for good.
+    WindowPanel { panel: WindowPanelId },
+}
+
+/// Where the new copy shows a page.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PagePlace {
+    RightPanel,
+    Window(WindowPanelId),
+}
+
+impl PageOwner {
+    pub(crate) fn place(&self) -> PagePlace {
+        match self {
+            Self::BrowserTab { .. } | Self::Panel { .. } => PagePlace::RightPanel,
+            Self::WindowPanel { panel } => PagePlace::Window(panel.clone()),
+        }
+    }
 }
 
 /// One handed-over page.
@@ -87,13 +106,13 @@ pub(crate) struct HandoverPageBinding {
     /// The page has keyboard focus.
     #[serde(default)]
     pub(crate) focused: bool,
-    /// The page shows in the right panel (observed before READY).
+    /// The page shows in the right panel or in its window (observed before READY).
     #[serde(default)]
     pub(crate) visible: bool,
 }
 
 /// `offer.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Offer {
     /// The outgoing app, OS-verified.
@@ -101,9 +120,31 @@ pub(crate) struct Offer {
     pub(crate) cef_host_incarnation: Option<HostIncarnation>,
     pub(crate) handover_nonce: u64,
     pub(crate) pages: Vec<HandoverPageBinding>,
+    /// The panel windows as they were when this was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) group_windows: Option<GroupWindows>,
+}
+
+/// The pages that show, each with where: one in the right panel and one in each window.
+pub(crate) fn visible_pages(pages: &[HandoverPageBinding]) -> Vec<(PagePlace, u64)> {
+    let mut visible: Vec<(PagePlace, u64)> = Vec::new();
+    for binding in pages.iter().filter(|binding| binding.visible) {
+        let place = binding.owner.place();
+        if visible.iter().all(|(taken, _)| *taken != place) {
+            visible.push((place, binding.page));
+        }
+    }
+    visible
 }
 
 impl Offer {
+    /// How many panel windows are open (`handover.log`).
+    pub(crate) fn window_count(&self) -> usize {
+        self.group_windows
+            .as_ref()
+            .map_or(0, |now| now.windows.len())
+    }
+
     /// The pages, in order.
     pub(crate) fn page_ids(&self) -> Vec<u64> {
         self.pages.iter().map(|binding| binding.page).collect()
@@ -212,15 +253,19 @@ impl CommitLock {
 
 /// The pages the new copy observes and takes over.
 pub(crate) trait GuestPages {
-    /// Lifts read-only mode once and takes control of `pages` (a page the host no longer holds
-    /// is skipped).
-    fn promote(&mut self, pages: &[u64]);
+    /// Lifts read-only mode once and takes control of `pages`. Whether none failed: a page the
+    /// host no longer holds is skipped, and is no failure.
+    #[must_use]
+    fn promote(&mut self, pages: &[u64]) -> bool;
+    /// Lets go of the pages promoted so far without closing one: the outgoing app takes them
+    /// back.
+    fn give_back(&mut self);
     /// Replays queued input on the promoted pages.
     fn replay(&mut self, records: &[QueuedRecord]);
 }
 
 impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
-    fn promote(&mut self, pages: &[u64]) {
+    fn promote(&mut self, pages: &[u64]) -> bool {
         let ids: Vec<_> = pages
             .iter()
             .map(|page| conn_panel_browser::handover_observer::PageId(*page))
@@ -232,6 +277,12 @@ impl GuestPages for conn_panel_browser::handover_observer::ObserverSession {
             report.unknown.len(),
             report.failed.len()
         ));
+        report.failed.is_empty()
+    }
+
+    fn give_back(&mut self) {
+        Self::give_back(self);
+        super::note("gave_back pages=all");
     }
 
     fn replay(&mut self, records: &[QueuedRecord]) {
@@ -246,17 +297,29 @@ pub(crate) type SharedSession = std::sync::Arc<
     std::sync::Mutex<Option<conn_panel_browser::handover_observer::ObserverSession>>,
 >;
 
-/// The new copy's pages through its shared session; without one (no host, or none observed)
-/// there is nothing to promote or replay.
+/// The new copy's pages through its shared session. Without one the outgoing app's host is none
+/// this copy can use (no host, or one of another version): there is nothing to promote or replay,
+/// and every page loads again in this copy's own browser.
 pub(crate) struct SessionPages(pub(crate) Option<SharedSession>);
 
 impl GuestPages for SessionPages {
-    fn promote(&mut self, pages: &[u64]) {
+    fn promote(&mut self, pages: &[u64]) -> bool {
+        let Some(session) = &self.0 else {
+            return true;
+        };
+        let mut session = session.lock().ok();
+        match session.as_mut().and_then(|session| session.as_mut()) {
+            Some(session) => GuestPages::promote(session, pages),
+            None => pages.is_empty(),
+        }
+    }
+
+    fn give_back(&mut self) {
         if let Some(session) = &self.0
             && let Ok(mut session) = session.lock()
             && let Some(session) = session.as_mut()
         {
-            GuestPages::promote(session, pages);
+            GuestPages::give_back(session);
         }
     }
 
@@ -275,13 +338,15 @@ impl GuestPages for SessionPages {
 pub(crate) enum CommitStep {
     /// DONE is written; the cutover runs next.
     Done,
-    /// The outgoing app took GO back, an outcome exists, or the lock stayed held: quit.
+    /// The outgoing app took GO back, an outcome exists, the lock stayed held, or a page could not
+    /// be promoted (then every page went back and the cancel is published): quit.
     Refused,
 }
 
 /// The new copy commits: under [`COMMIT_LOCK`] it checks GO and that no outcome exists,
 /// promotes GO's pages, replays what the queue holds so far, writes DONE and lets go of the
-/// lock at once.
+/// lock at once. All pages change over or none: when one cannot be promoted, no input is replayed,
+/// the others go back and `cancel` is published, so the outgoing app takes over again at once.
 pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep {
     let Ok(lock) = CommitLock::take(dir, COMMIT_LOCK_WAIT) else {
         return CommitStep::Refused;
@@ -292,7 +357,17 @@ pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep
     let Some(go) = read_message::<Go>(dir, GO) else {
         return CommitStep::Refused;
     };
-    pages.promote(&go.page_ids());
+    let call_off = |pages: &mut dyn GuestPages, why: &str| {
+        super::note(format_args!("commit refused reason={why}"));
+        pages.give_back();
+        if let Err(err) = publish_outcome(dir, OutcomeKind::Cancel) {
+            log::warn!("handover: could not publish the refusal: {err}");
+        }
+        CommitStep::Refused
+    };
+    if !pages.promote(&go.page_ids()) {
+        return call_off(pages, "page_not_promoted");
+    }
     if let Ok(queue) = lock.lock_queue()
         && let Ok(records) = queue.records()
     {
@@ -302,7 +377,7 @@ pub(crate) fn guest_commit(dir: &Path, pages: &mut dyn GuestPages) -> CommitStep
         pid: std::process::id(),
     };
     if write_message(dir, DONE, &done).is_err() {
-        return CommitStep::Refused;
+        return call_off(pages, "done_not_written");
     }
     drop(lock);
     CommitStep::Done
@@ -330,7 +405,21 @@ fn close_and_replay(lock: &CommitLock, pages: &mut dyn GuestPages) {
 
 /// After DONE: waits (bounded) for the outgoing app to stop capturing (or exit), then under
 /// [`COMMIT_LOCK`] closes the queue, replays what is left, and races for `cutover_complete`.
+/// Losing gives every page back.
 pub(crate) fn guest_cutover(
+    dir: &Path,
+    pages: &mut dyn GuestPages,
+    outgoing_gone: &dyn Fn() -> bool,
+    poll: Duration,
+) -> CutoverResult {
+    let result = race_for_cutover(dir, pages, outgoing_gone, poll);
+    if result == CutoverResult::Lost {
+        pages.give_back();
+    }
+    result
+}
+
+fn race_for_cutover(
     dir: &Path,
     pages: &mut dyn GuestPages,
     outgoing_gone: &dyn Fn() -> bool,
@@ -381,7 +470,8 @@ pub(crate) fn guest_takeover(dir: &Path, pages: &mut dyn GuestPages) -> CutoverR
         .map(|go| go.page_ids())
         .or_else(|| read_message::<Offer>(dir, OFFER).map(|offer| offer.page_ids()))
         .unwrap_or_default();
-    pages.promote(&ids);
+    // Nobody is left to take a page back: one that fails loads again.
+    let _ = pages.promote(&ids);
     close_and_replay(&lock, pages);
     drop(lock);
     CutoverResult::Won
@@ -589,6 +679,17 @@ pub(crate) fn take_back_before_seal(
 pub(crate) struct ClientPages(pub(crate) Vec<(u64, conn_web::proxy::PageClient)>);
 
 impl ClientPages {
+    /// The pages that are not in `others`.
+    pub(crate) fn without(self, others: &Self) -> Self {
+        let known = |page: u64| others.0.iter().any(|(other, _)| *other == page);
+        Self(
+            self.0
+                .into_iter()
+                .filter(|(page, _)| !known(*page))
+                .collect(),
+        )
+    }
+
     /// Freezes and seals every page's input. Returns how many sealed.
     pub(crate) fn freeze_and_seal(&self) -> usize {
         self.0

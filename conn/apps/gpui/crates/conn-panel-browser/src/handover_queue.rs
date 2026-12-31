@@ -13,7 +13,7 @@
 //! refused. Lock order is fixed by the caller: `commit.lock` is always taken before
 //! [`INPUT_QUEUE_LOCK`], never the other way round.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -302,7 +302,9 @@ fn capture_slot() -> std::sync::MutexGuard<'static, Option<Capture>> {
 
 /// Starts queueing input for `pages` (replacing an earlier capture).
 pub fn start_capture(capture: Capture) {
-    *capture_slot() = Some(capture);
+    let mut slot = capture_slot();
+    late_slot().clear();
+    *slot = Some(capture);
 }
 
 /// Stops queueing input. An append under way finishes first (it holds the capture), so once
@@ -311,10 +313,85 @@ pub fn stop_capture() -> Option<Capture> {
     capture_slot().take()
 }
 
-/// Whether input is being captured now.
+/// Whether input is being captured (or held) now.
 #[must_use]
 pub fn capturing() -> bool {
-    capture_slot().is_some()
+    capture_slot().is_some() || held_slot().is_some()
+}
+
+/// Input for pages this process took over whose surface is not there yet, in order.
+static HELD: Mutex<Option<HashMap<u64, Vec<QueuedInput>>>> = Mutex::new(None);
+
+fn held_slot() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Vec<QueuedInput>>>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Input the closed queue refused. The new copy closes it off the main thread right before it wins,
+/// and keys can come until the main thread hears of it.
+static LATE: Mutex<Vec<(u64, QueuedInput)>> = Mutex::new(Vec::new());
+
+fn late_slot() -> std::sync::MutexGuard<'static, Vec<(u64, QueuedInput)>> {
+    LATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The new copy won `pages`, and the shared queue is closed: from now on their input is held here
+/// until the surface of each takes it ([`take_held`]), so no key falls between the two. What the
+/// queue refused since it closed comes first.
+pub fn hold(pages: impl IntoIterator<Item = u64>) {
+    let mut capture = capture_slot();
+    let mut held: HashMap<u64, Vec<QueuedInput>> =
+        pages.into_iter().map(|page| (page, Vec::new())).collect();
+    for (page, input) in late_slot().drain(..) {
+        if let Some(inputs) = held.get_mut(&page) {
+            inputs.push(input);
+        }
+    }
+    *held_slot() = Some(held);
+    *capture = None;
+}
+
+/// The surface of `page` is there: what was held for it, in order. Its input goes straight to the
+/// page from now on.
+#[must_use]
+pub fn take_held(page: PageId) -> Vec<QueuedInput> {
+    held_slot()
+        .as_mut()
+        .and_then(|held| held.remove(&page.0))
+        .unwrap_or_default()
+}
+
+/// Forgets the input no surface took.
+pub fn release_held() {
+    *held_slot() = None;
+}
+
+/// Sends what was held for `page` through its new view.
+pub(crate) fn deliver_held(view: &conn_web::host_runtime::HostView) {
+    send(&view.client(), take_held(view.page_id()));
+}
+
+/// Sends a GPUI keystroke straight to the page of `client`: its surface is there, and has not taken
+/// the keyboard from its stand-in yet.
+pub fn send_keystroke(
+    client: &conn_web::proxy::PageClient,
+    keystroke: &gpui_kit::Keystroke,
+    down: bool,
+) {
+    send(client, keystroke_inputs(keystroke, down));
+}
+
+fn send(client: &conn_web::proxy::PageClient, inputs: Vec<QueuedInput>) {
+    for input in inputs {
+        let sent = match input {
+            QueuedInput::Event { event } => client.input(event),
+            QueuedInput::Edit { command } => client.execute_edit_command(command),
+        };
+        if let Err(err) = sent {
+            log::warn!("handover: an input was not sent: {err}");
+        }
+    }
 }
 
 /// Queues `input` for `page` when a capture covers it: returns `true` when the input must not
@@ -327,16 +404,20 @@ pub fn capture(page: PageId, input: QueuedInput) -> bool {
 fn capture_inputs(page: PageId, inputs: impl IntoIterator<Item = QueuedInput>) -> bool {
     let slot = capture_slot();
     let Some(capture) = slot.as_ref() else {
-        return false;
+        let mut held = held_slot();
+        let Some(held) = held.as_mut().and_then(|held| held.get_mut(&page.0)) else {
+            return false;
+        };
+        held.extend(inputs);
+        return true;
     };
     if !capture.pages.contains(&page.0) {
         return false;
     }
     let result = LockedQueue::lock(&capture.dir, QUEUE_LOCK_WAIT).and_then(|queue| {
         for input in inputs {
-            if queue.append(capture.handover_nonce, page, input)? == Appended::Closed {
-                log::debug!("handover: the input queue closed; input dropped");
-                break;
+            if queue.append(capture.handover_nonce, page, input.clone())? == Appended::Closed {
+                late_slot().push((page.0, input));
             }
         }
         Ok(())
@@ -366,24 +447,25 @@ pub fn capture_keystroke(page: PageId, keystroke: &gpui_kit::Keystroke, down: bo
     if !capturing() {
         return false;
     }
-    if down && let Some(command) = crate::web_keyboard::standard_edit_command(keystroke) {
-        return capture(
-            page,
-            QueuedInput::Edit {
-                command: proto_edit_command(command),
-            },
-        );
-    }
+    capture_inputs(page, keystroke_inputs(keystroke, down))
+}
+
+/// What a page gets of a GPUI keystroke.
+fn keystroke_inputs(keystroke: &gpui_kit::Keystroke, down: bool) -> Vec<QueuedInput> {
     if !down {
         let up = crate::web_keyboard::fallback_key_up_event(keystroke);
-        return capture(
-            page,
-            QueuedInput::Event {
-                event: conn_web::host_runtime::key_input(&up),
-            },
-        );
+        return vec![QueuedInput::Event {
+            event: conn_web::host_runtime::key_input(&up),
+        }];
     }
-    capture_key_down(page, keystroke, false)
+    if let Some(command) = crate::web_keyboard::standard_edit_command(keystroke) {
+        return vec![QueuedInput::Edit {
+            command: proto_edit_command(command),
+        }];
+    }
+    crate::web_keyboard::key_down_events(keystroke, false)
+        .map(|event| QueuedInput::Event { event })
+        .collect()
 }
 
 pub(crate) fn capture_key_down(
@@ -490,6 +572,41 @@ mod tests {
         let mut file = open_private(&dir.join(QUEUE_FILE), true).expect("open");
         file.write_all(b"{\"page\":1,\"repl").expect("torn");
         drop(file);
+        let queue = LockedQueue::lock(&dir, QUEUE_LOCK_WAIT).expect("lock");
+        assert_eq!(queue.records().expect("records").len(), 1);
+    }
+
+    #[test]
+    fn input_after_the_win_is_held_until_its_surface_takes_it() {
+        let _serial = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_temp, dir) = channel();
+        start_capture(Capture {
+            dir: dir.clone(),
+            handover_nonce: 5,
+            pages: HashSet::from([7, 8]),
+        });
+        assert!(capture(PageId(7), key(65)), "queued for the winner");
+        // The queue closes before this copy knows that it won.
+        let queue = LockedQueue::lock(&dir, QUEUE_LOCK_WAIT).expect("lock");
+        assert_eq!(queue.close_and_drain().expect("drain").len(), 1);
+        drop(queue);
+        assert!(capture(PageId(7), key(64)));
+        hold([7, 8]);
+        assert!(capturing());
+        assert!(capture(PageId(7), key(66)) && capture(PageId(8), key(67)));
+        assert!(capture(PageId(7), key(68)));
+        assert!(!capture(PageId(9), key(69)), "a page of its own");
+        assert_eq!(
+            take_held(PageId(7)),
+            [key(64), key(66), key(68)],
+            "in order, once"
+        );
+        assert!(take_held(PageId(7)).is_empty());
+        assert!(!capture(PageId(7), key(70)), "now it goes to the page");
+        release_held();
+        assert!(!capturing() && !capture(PageId(8), key(71)));
         let queue = LockedQueue::lock(&dir, QUEUE_LOCK_WAIT).expect("lock");
         assert_eq!(queue.records().expect("records").len(), 1);
     }

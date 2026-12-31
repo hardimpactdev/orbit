@@ -2368,13 +2368,13 @@ impl HostView {
     ///
     /// # Errors
     ///
-    /// The host's refusal (a read-only session: `NotController`), or a transport error.
-    pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, WebError> {
-        let epoch = self
-            .sink
-            .client
-            .promote_to_controller()
-            .map_err(proxy_error)?;
+    /// [`ReattachError::UnknownPage`] when the host no longer holds the page, else the host's
+    /// refusal (a read-only session: `NotController`) or a transport error.
+    pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, ReattachError> {
+        if self.closed().is_some() {
+            return Err(ReattachError::UnknownPage);
+        }
+        let epoch = self.sink.client.promote_to_controller()?;
         // The view is the page's controller now: dropping it closes the page, as for any
         // controller's view, unless it is detached.
         self.detach.store(false, Ordering::Release);

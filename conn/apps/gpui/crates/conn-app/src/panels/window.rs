@@ -5,7 +5,12 @@
 //! panels. Nothing here knows which thread the main window shows, so no page can borrow it: a page
 //! has no thread, project, folder or environment, and gets the General scopes.
 //!
-//! What only the app can do for a page goes out as a [`PanelWindowEvent`].
+//! What only the app can do for a page goes out as a [`PanelWindowEvent`]. What an update carries
+//! over is in [`handover`].
+
+mod handover;
+
+pub(crate) use self::handover::WindowBusy;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -262,6 +267,8 @@ pub(crate) struct PanelWindow {
     menu_place: MenuPlace,
     focus: FocusHandle,
     retry_focus: FocusHandle,
+    /// In the new copy of an update: the pages of the outgoing app its panels take over.
+    carried: Option<handover::Carried>,
     _subscriptions: [gpui_kit::Subscription; 4],
 }
 
@@ -320,6 +327,7 @@ impl PanelWindow {
             menu_place: MenuPlace::default(),
             focus,
             retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            carried: None,
             _subscriptions: subscriptions,
         };
         if this.group(cx).is_some_and(WindowGroup::bar_hidden) {
@@ -628,7 +636,8 @@ impl PanelWindow {
         DatabasePanel::forget_general_panels(|key| is_page_key_of(key, id.as_str()), cx);
     }
 
-    /// Makes the page of `panel` when it shows for the first time.
+    /// Makes the page of `panel` when it shows for the first time, or takes over the one an update
+    /// carried here for it.
     fn ensure_page(
         &mut self,
         panel: &WindowPanel,
@@ -636,7 +645,7 @@ impl PanelWindow {
         cx: &mut Context<'_, Self>,
     ) {
         let id = panel.id();
-        if self.pages.contains_key(id) {
+        if self.pages.contains_key(id) || !self.may_make(panel.kind()) {
             return;
         }
         let page = match panel.kind() {
@@ -705,7 +714,9 @@ impl PanelWindow {
             )
             .detach();
         }
+        let left = self.left_page(&id);
         let first = match (self.opened.remove(&id), panel.destination()) {
+            _ if left.is_some() => None,
             (Some(url), _) => Some((url, Navigation::User)),
             (None, Some(Destination::Url { url })) => {
                 Some((url.as_str().to_owned(), Navigation::Restore))
@@ -717,6 +728,15 @@ impl PanelWindow {
             ..pages::BrowserStart::default()
         };
         pages::start_browser(&browser, start, cx);
+        if let Some(left) = left {
+            let url = match panel.destination() {
+                Some(Destination::Url { url }) => Some(url.as_str().to_owned()),
+                _ => None,
+            };
+            browser.update(cx, |browser, cx| {
+                browser.take_over(left.host, left.page, url, left.focused, cx);
+            });
+        }
         Page::Browser(browser)
     }
 
@@ -797,6 +817,9 @@ impl PanelWindow {
         .detach();
         if let Some(Destination::Route { route }) = panel.destination() {
             host.update(cx, |host, cx| host.follow_route(route.as_str(), cx));
+        }
+        if let Some(left) = self.left_page(panel.id()) {
+            host.update(cx, |host, cx| host.take_over(left.host, left.page, cx));
         }
         Some(Page::Web {
             host,
@@ -1205,6 +1228,19 @@ impl PanelWindow {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         self.ensure_page(panel, window, cx);
+        let page = self.render_page(panel, cx);
+        match self.stand_in(panel, cx) {
+            Some(stand_in) => div()
+                .relative()
+                .size_full()
+                .child(page)
+                .child(stand_in)
+                .into_any_element(),
+            None => page,
+        }
+    }
+
+    fn render_page(&self, panel: &WindowPanel, cx: &mut Context<'_, Self>) -> AnyElement {
         let id = panel.id();
         match self.pages.get(id) {
             Some(Page::Browser(page)) => page.clone().into_any_element(),
@@ -1218,6 +1254,8 @@ impl PanelWindow {
                 .children(self.render_failure(id, pull_request, cx))
                 .child(div().flex_1().min_h_0().w_full().child(host.clone()))
                 .into_any_element(),
+            // It waits for the outgoing app of an update.
+            None if !self.may_make(panel.kind()) => div().size_full().into_any_element(),
             None => self.render_missing(panel, cx),
         }
     }
