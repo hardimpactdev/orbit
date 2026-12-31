@@ -1199,7 +1199,14 @@ pub async fn finish_operation_run(op: &Operation) -> Result<()> {
     if run.schedule_id.is_some() {
         return finish_project_schedule(&run.project_schedule_id, status, at).await;
     }
-    finish_hub_run(&run.project_schedule_id, status, run.started_at, at).await
+    // On the heap: Operations end at the bottom of deep jobs too.
+    Box::pin(finish_hub_run(
+        &run.project_schedule_id,
+        status,
+        run.started_at,
+        at,
+    ))
+    .await
 }
 
 #[cfg(test)]

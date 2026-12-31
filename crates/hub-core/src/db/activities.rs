@@ -128,7 +128,8 @@ pub async fn read_sampled(
 /// Records `a` and counts its command ([`super::counters`]) in one transaction. Successful reads are sampled, so they do not
 /// count.
 pub async fn insert(a: &NewActivity) -> Result<i64> {
-    super::transaction(async |_| insert_in_tx(a).await).await
+    // On the heap: deep jobs record an activity too, and their stack has no room for a transaction more.
+    Box::pin(super::transaction(async |_| insert_in_tx(a).await)).await
 }
 
 async fn insert_in_tx(a: &NewActivity) -> Result<i64> {
