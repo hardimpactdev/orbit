@@ -944,15 +944,21 @@ fn refreshing_devices_asks_a_hub_that_refused_again(cx: &mut TestAppContext) {
     assert_eq!(away.hub.asked_for("/me"), 1, "access was asked for once");
 }
 
-/// The device relay of a Mac with one simulator.
-fn simulator_relay() -> (url::Url, tokio::task::JoinHandle<()>) {
+/// The device relay of a Mac with one simulator. While `drops`, it closes each connection instead of listing it.
+fn simulator_relay(
+    drops: Arc<std::sync::atomic::AtomicBool>,
+) -> (url::Url, tokio::task::JoinHandle<()>) {
     use futures::{SinkExt as _, StreamExt as _};
     let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = RT.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
+            let drops = drops.load(std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                if drops {
+                    return;
+                }
                 while let Some(Ok(message)) = socket.next().await {
                     if message.is_text() {
                         let list = json!({"type": "inventory", "devices": [{"id": "UDID-1",
@@ -968,12 +974,14 @@ fn simulator_relay() -> (url::Url, tokio::task::JoinHandle<()>) {
 }
 
 /// This device is granted one Mac and not the Hub, so its follower is refused each time, before the Mac is listed.
-/// Refresh in Devices lists that Mac's simulators all the same.
+/// Refresh in Devices lists that Mac's simulators all the same. A relay that drops the list costs one token for each
+/// Refresh, shown or hidden: Conn does not try again by itself.
 #[gpui_kit::test]
 fn refreshing_devices_lists_the_simulators_of_a_granted_mac(cx: &mut TestAppContext) {
     const TOKEN: &str = "/nodes/mini/devices/token";
     let away = Away::open(cx);
-    let (relay, relay_task) = simulator_relay();
+    let drops = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (relay, relay_task) = simulator_relay(drops.clone());
     cx.update(|cx| {
         let panel = away.app.read(cx).right_panel_for_test().clone();
         let device = panel.read(cx).device_for_test().expect("Devices").clone();
@@ -1009,10 +1017,30 @@ fn refreshing_devices_lists_the_simulators_of_a_granted_mac(cx: &mut TestAppCont
     });
     away.settle(cx);
     away.hub.opens.send_replace(true);
+    wait_until(cx, |_| away.hub.asked_for(TOKEN) == 1);
+    // Longer than all the waits between attempts, which are short in tests.
+    let every_delay = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            away.settle(cx);
+        }
+    };
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 1, "tried again by itself");
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    wait_until(cx, |_| away.hub.asked_for(TOKEN) == 2);
+    away.select(cx, RightPanelTab::Files);
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 2, "tried again while hidden");
+    away.select(cx, RightPanelTab::Device);
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 2);
+
+    drops.store(false, std::sync::atomic::Ordering::SeqCst);
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, away.window, "Open iPhone 16 on mini"));
     away.settle(cx);
     assert_eq!(away.says(cx), refused);
-    assert_eq!(away.hub.asked_for(TOKEN), 1);
+    assert_eq!(away.hub.asked_for(TOKEN), 3);
 
     let asked = away.hub.asked();
     quiet(cx);

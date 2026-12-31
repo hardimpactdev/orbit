@@ -97,8 +97,8 @@ use super::vm_session::{
     StreamTasks, TargetKey,
 };
 use super::vm_stream::{
-    KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, RESIZE_FAILED, ScreenTarget, VmEvent, VmFrame,
-    VmStatus, clipboard_payload, diagnostic, dynamic_configure, dynamic_size, input_epoch,
+    KeyRoute, ORBIT_REFUSED, PARK_TIMEOUT, RESIZE_DEBOUNCE, RESIZE_FAILED, ScreenTarget, VmEvent,
+    VmFrame, VmStatus, clipboard_payload, diagnostic, dynamic_configure, dynamic_size, input_epoch,
     is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
@@ -119,6 +119,8 @@ pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
     /// The user looked for VMs, so an empty result shows "No Mac VMs found on your nodes" instead of nothing.
     pub(super) searched: bool,
+    /// The user opened the shown target or pressed Reconnect just now.
+    asked: bool,
 
     /// The last generation handed out. It only grows, so none ever repeats.
     next_gen: u64,
@@ -222,6 +224,7 @@ impl VmState {
         Self {
             entries: Vec::new(),
             searched: false,
+            asked: false,
             next_gen: 0,
             sessions: HashMap::new(),
             shown: None,
@@ -452,16 +455,6 @@ impl DevicePanel {
             self.vm.searched = false;
         }
         self.screen_visible = shown;
-        if shown
-            && self.hub.fleet.refused
-            && let Some(key) = self.vm.selected_key().cloned()
-            && let Some(session) = self.vm.sessions.get_mut(&key)
-            && session.stream.is_none()
-            && !session.ended()
-        {
-            // Its park ended. Coming into view is no request of the user: Reconnect is.
-            session.end("Orbit refused this device".to_owned());
-        }
         self.vm_follow_selection(cx);
     }
 
@@ -561,6 +554,7 @@ impl DevicePanel {
         self.vm
             .selected_by_thread
             .insert(self.vm.owner.clone(), key);
+        self.vm.asked = true;
         self.vm_follow_selection(cx);
         cx.notify();
     }
@@ -613,6 +607,7 @@ impl DevicePanel {
                 stream.reconnect_now();
             }
         }
+        self.vm.asked = true;
         self.vm_sync_sessions(cx);
         cx.notify();
     }
@@ -620,6 +615,8 @@ impl DevicePanel {
     /// Puts the selected target's session on screen exactly while the panel shows, and parks the
     /// one that leaves it.
     fn vm_sync_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        let asked = std::mem::take(&mut self.vm.asked);
+        let waits = self.hub.fleet.refused && !asked;
         let next = self
             .screen_visible
             .then(|| self.vm.selected_key().cloned())
@@ -637,6 +634,9 @@ impl DevicePanel {
         {
             if session.away {
                 // Connects once the Mac is listed again.
+            } else if session.stream.is_none() && waits {
+                // Coming into view or back to the list is no request of the user: Reconnect is.
+                session.end(ORBIT_REFUSED.to_owned());
             } else if session.stream.is_none() {
                 self.vm_connect(cx);
             } else {
@@ -648,6 +648,13 @@ impl DevicePanel {
         self.vm_announce_focus();
     }
 
+    /// Tells every connection whether the Hub refuses this device now.
+    pub(super) fn vm_set_refused(&self) {
+        for stream in self.vm.sessions.values().filter_map(|s| s.stream.as_ref()) {
+            stream.set_refused(self.hub.fleet.refused);
+        }
+    }
+
     /// Connects the shown target.
     fn vm_connect(&mut self, cx: &mut Context<'_, Self>) {
         let generation = self.vm.next_generation();
@@ -657,6 +664,7 @@ impl DevicePanel {
         session.stream_gen = generation;
         let id = session.id();
         let (handle, receivers) = start_vm_stream(&session.target);
+        handle.set_refused(self.hub.fleet.refused);
         session.stream = Some(handle);
 
         let slot = receivers.surface_slot;

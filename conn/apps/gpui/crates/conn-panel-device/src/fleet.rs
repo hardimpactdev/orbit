@@ -10,10 +10,15 @@
 //! ([`FleetState::owed`]): the Hub may refuse a device its notices and still grant it a Mac. The other reads go on once
 //! the app says that access is back.
 //!
+//! Each such request is one attempt: nothing tries again by itself, and no list that comes in connects a device. A stream
+//! starts then only for the thread that shows it, by its own Open, Start or Reconnect ([`FleetState::connects`]).
+//!
 //! A Mac's devices come from its relay, once a platform there is ready. When the Mac goes away its list and stream go at
 //! once. The device a thread has open stays remembered, and streams again when the Mac is back and still runs it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use conn_client::device_hub::{
     DevicePlatform, HttpClient, RelayDevice, launch_app, list_devices, open_device,
@@ -37,6 +42,15 @@ pub(super) const REFUSED: &str = "The Orbit Hub refused this device. Refresh to 
 /// The same for the open device.
 pub(super) const REFUSED_STREAM: &str =
     "The Orbit Hub refused this device. Reconnect to ask again.";
+
+/// The first wait before a Mac's list is read again. It grows by as much each time.
+const LIST_RETRY: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(2)
+};
+/// How often it is read again.
+const LIST_RETRIES: u32 = 3;
 
 /// The page of the panel while no device or screen is open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +104,8 @@ type Owner = Option<PanelOwner>;
 
 pub(super) struct FleetState {
     pub(super) fleet: DeviceFleet,
+    /// [`DeviceFleet::refused`] as the connections under way read it.
+    refusal: Arc<AtomicBool>,
     /// The eligible Macs by name. `None` until the registry was read.
     pub(super) macs: Option<Vec<OrbitFleetNode>>,
     /// The newest [`DeviceFleet::read`] applied.
@@ -105,6 +121,8 @@ pub(super) struct FleetState {
     owed: HashSet<String>,
     /// The user refreshed, and the registry has not answered since.
     refreshes: bool,
+    /// The user asked for the shown thread's device, which connects as soon as it can. Unset once they look elsewhere.
+    pub(super) connects: bool,
     pub(super) tools: HashMap<String, Vec<OrbitNodeTool>>,
     polls_tools: bool,
     pub(super) page: Page,
@@ -129,6 +147,7 @@ impl Default for FleetState {
     fn default() -> Self {
         Self {
             fleet: DeviceFleet::default(),
+            refusal: Arc::default(),
             macs: None,
             applied: None,
             read: 0,
@@ -139,6 +158,7 @@ impl Default for FleetState {
             inventory_reads: 0,
             owed: HashSet::new(),
             refreshes: false,
+            connects: false,
             tools: HashMap::new(),
             polls_tools: false,
             page: Page::default(),
@@ -180,6 +200,8 @@ impl FleetState {
             node: node.to_owned(),
             hub: self.fleet.hub.clone()?,
             http: self.http.clone()?,
+            refused: Arc::clone(&self.refusal),
+            lost: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             relay: self.relay.clone(),
         })
@@ -246,7 +268,9 @@ impl DevicePanel {
         let nodes = fleet.nodes.take();
         let read = fleet.read;
         let resumes = self.hub.fleet.refused && !fleet.refused && self.visible;
+        self.hub.refusal.store(fleet.refused, Ordering::Release);
         self.hub.fleet = fleet;
+        self.vm_set_refused();
         if let Some(nodes) = nodes.filter(|_| self.hub.applied != Some(read)) {
             self.hub.applied = Some(read);
             // A read that started before this answer knows less.
@@ -474,8 +498,16 @@ impl DevicePanel {
                         inventory.devices = Some(devices);
                         panel.confirm_open_devices(&node, cx);
                     }
-                    Ok(Err(failure)) => inventory.error = Some(failure.into_text()),
-                    Err(_) => inventory.error = Some("The Mac's devices were not read.".to_owned()),
+                    failed => {
+                        inventory.error = Some(match failed {
+                            Ok(Err(failure)) => failure.into_text(),
+                            _ => "The Mac's devices were not read.".to_owned(),
+                        });
+                        // A Reconnect that waited for this list is over.
+                        if panel.open_device().is_some_and(|open| open.node == node) {
+                            panel.hub.connects = false;
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -700,6 +732,7 @@ impl DevicePanel {
         };
         if open.confirmed {
             self.hub.open.insert(owner, open);
+            self.hub.connects = true;
             self.sync_stream_session(cx);
             cx.notify();
             return;
@@ -728,6 +761,8 @@ impl DevicePanel {
                             ..open
                         };
                         let node = open.node.clone();
+                        // Another thread's device is not what was started.
+                        panel.hub.connects |= panel.visible && panel.owner() == owner;
                         panel.hub.open.insert(owner, open);
                         panel.reload_inventory(&node, cx);
                         panel.sync_stream_session(cx);
@@ -737,7 +772,6 @@ impl DevicePanel {
                         let name = &open.device.name;
                         let notice = format!("Could not start {name} on {}: {text}", open.node);
                         panel.hub.notices.insert(owner, notice);
-                        panel.reload_inventory(&open.node, cx);
                     }
                     Err(_) => {}
                 }
@@ -801,6 +835,7 @@ impl DevicePanel {
         let owner = self.owner();
         self.hub.open.remove(&owner);
         self.hub.starting.remove(&owner);
+        self.hub.connects = false;
         self.workspace_menu = None;
         self.tools_open = false;
         self.sync_stream_session(cx);
@@ -891,23 +926,30 @@ impl DevicePanel {
             self.hub.owed.extend(node);
             self.load_inventories(true, cx);
         }
+        self.hub.connects = true;
         self.stop_stream_session(cx);
         self.sync_stream_session(cx);
         cx.notify();
     }
 }
 
+/// Lists the Mac's devices. After a refusal this is one attempt, also when the refusal comes between two.
 async fn inventory_of(source: &DeviceSource) -> Result<Vec<RelayDevice>, Failure> {
     // The Mac refuses tokens in the first seconds after Simulators went on. Later attempts carry new ones.
     let mut attempts = 0;
     loop {
         let access = source.access(DeviceAccess::Read).await?;
-        match list_devices(access).await.map_err(Failure::from) {
-            Err(Failure::Retry(_)) if attempts < 3 => {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(2 * attempts)).await;
-            }
-            answer => return answer,
+        let answer = list_devices(access).await.map_err(Failure::from);
+        if !matches!(answer, Err(Failure::Retry(_)))
+            || attempts == LIST_RETRIES
+            || source.is_refused()
+        {
+            return answer;
+        }
+        attempts += 1;
+        tokio::time::sleep(LIST_RETRY * attempts).await;
+        if source.is_refused() {
+            return answer;
         }
     }
 }

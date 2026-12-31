@@ -45,6 +45,8 @@ struct State {
     engine_failures: usize,
     /// The device list never comes.
     inventory_hangs: bool,
+    /// The connection closes instead of the device list.
+    inventory_drops: bool,
     /// What the Mac lists: ID, name, platform and whether it runs.
     devices: Vec<(String, &'static str, &'static str, bool)>,
     /// Each admitted connection: its scope and its path with query.
@@ -114,6 +116,8 @@ impl Mac {
             node: "mini".to_owned(),
             hub: OrbitFleetClient::new(mac.clone()),
             http: relay_http_client().unwrap(),
+            refused: Arc::default(),
+            lost: Arc::default(),
             relay: Some(relay),
         };
         (mac, source)
@@ -245,6 +249,9 @@ impl Mac {
                 continue;
             };
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if request["op"] == "inventory" && self.state.lock().unwrap().inventory_drops {
+                return;
+            }
             if request["op"] == "inventory" && self.state.lock().unwrap().inventory_hangs {
                 std::future::pending::<()>().await;
             }
@@ -903,6 +910,156 @@ fn devices_a_refused_panel_shown_again_asks_for_nothing(cx: &mut TestAppContext)
     show(cx, &on.panel, true);
     settle(cx);
     assert!(on.asked().1 > asked.1, "the registry, as it appears");
+}
+
+/// A Mac whose relay drops the list is asked again by itself, but not after a refusal: then each Refresh is one attempt,
+/// shown or hidden, and a refusal ends the attempts under way.
+#[gpui_kit::test]
+fn devices_a_refused_panel_never_retries_a_list_by_itself(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.mac.state.lock().unwrap().inventory_drops = true;
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    let every_delay = |cx: &mut TestAppContext| {
+        settle(cx);
+        settle(cx);
+        settle(cx);
+    };
+    every_delay(cx);
+    assert_eq!(on.asked().0, 4, "with access it is tried again");
+
+    // Refused between two attempts.
+    on.click(cx, "device-refresh");
+    on.wait(cx, "an attempt", |_| on.asked().0 == 5);
+    on.hand_over(cx, true, true);
+    every_delay(cx);
+    let asked = on.asked().0;
+    assert!(asked <= 6, "at most the attempt under way: {asked}");
+
+    for hides in [false, true] {
+        let asked = on.asked().0;
+        on.click(cx, "device-refresh");
+        on.wait(cx, "an attempt", |_| on.asked().0 == asked + 1);
+        if hides {
+            show(cx, &on.panel, false);
+        }
+        every_delay(cx);
+        assert_eq!(on.asked().0, asked + 1, "hidden: {hides}");
+    }
+    show(cx, &on.panel, true);
+    every_delay(cx);
+    let asked = on.asked().0;
+    stays_quiet(cx, &on);
+
+    on.mac.state.lock().unwrap().inventory_drops = false;
+    on.click(cx, "device-refresh");
+    on.listed(cx);
+    assert_eq!(on.asked().0, asked + 1);
+    assert!(on.shows(cx, "Open iPhone 16 on mini"));
+}
+
+/// Two threads share the panel. The list that one thread's Power off is owed comes while the other is shown, and does not
+/// connect that one's simulator.
+#[gpui_kit::test]
+fn devices_one_threads_command_never_connects_anothers_simulator(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    let owner = |thread: &str| Some(conn_state::PanelOwner::new("env-a", thread));
+    on.registry(cx, true);
+    view(cx, &on.panel, owner("b"), true, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+    view(cx, &on.panel, owner("a"), true, true);
+    settle(cx);
+    on.hand_over(cx, true, true);
+    settle(cx);
+
+    on.click(cx, "device-power-off-mini-emulator-5554");
+    view(cx, &on.panel, owner("a"), false, false);
+    on.wait(cx, "powered off", |p| p.hub.stopping.is_empty());
+    settle(cx);
+    let asked = on.asked().0;
+    on.mac.state.lock().unwrap().served.clear();
+    view(cx, &on.panel, owner("b"), true, true);
+    settle(cx);
+    view(cx, &on.panel, owner("b"), true, true);
+    settle(cx);
+    assert_eq!(on.asked().0, asked + 1, "the owed list alone");
+    let connections = on.mac.state.lock().unwrap().served.clone();
+    assert!(
+        connections
+            .iter()
+            .all(|(scope, target)| scope == "read" && target.starts_with("/v1/devices")),
+        "{connections:?}"
+    );
+    let (connected, status) = cx.read(|cx| {
+        let panel = on.panel.read(cx);
+        (panel.input_connected, panel.stream_status.clone())
+    });
+    assert!(
+        !connected && matches!(status, StreamStatus::Error(_)),
+        "{status:?}"
+    );
+    assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"), "remembered");
+
+    view(cx, &on.panel, owner("a"), true, true);
+    settle(cx);
+    assert!(on.shows(cx, "Start Pixel_9 on mini"));
+    view(cx, &on.panel, owner("b"), true, true);
+    settle(cx);
+    assert_eq!(on.asked().0, asked + 1);
+
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.reconnect_device(cx)));
+    on.wait(cx, "input again", |p| p.input_connected);
+}
+
+/// Reconnect connects while the user waits for it. One who left finds the simulator as they left it.
+#[gpui_kit::test]
+fn devices_a_reconnect_the_user_left_connects_nothing_later(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+    on.registry(cx, false);
+    on.hand_over(cx, true, true);
+    settle(cx);
+    // Its list is on its way while the panel hides and shows.
+    cx.update(|cx| {
+        on.panel.update(cx, |p, cx| {
+            p.reconnect_device(cx);
+            p.set_visible(false, cx);
+            p.set_visible(true, cx);
+        });
+    });
+    settle(cx);
+    assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"), "found");
+    assert!(!cx.read(|cx| on.panel.read(cx).input_connected));
+    assert_eq!(on.mac.served("stream.avcc").len(), 1, "the first one's");
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.reconnect_device(cx)));
+    on.wait(cx, "input again", |p| p.input_connected);
+}
+
+/// A stream the user has open goes on after a refusal. Once lost it says why and asks for no token by itself.
+#[tokio::test]
+async fn devices_a_refused_stream_ends_when_it_is_lost() {
+    let (mac, source) = Mac::start().await;
+    mac.state.lock().unwrap().drops_video = true;
+    source
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_handle, mut receivers) = start_stream_session(source, key(DevicePlatform::Ios));
+    let reason = tokio::time::timeout(Duration::from_secs(10), final_error(&mut receivers))
+        .await
+        .expect("it ends");
+    assert!(reason.contains("Reconnect"), "{reason}");
+    mac.dropped.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let issued = mac.state.lock().unwrap().issued;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(mac.state.lock().unwrap().issued, issued, "asked again");
+    assert_eq!(mac.served("stream.avcc").len(), 1);
 }
 
 /// The thread follows its emulator to another port while the panel is hidden, and leaves once it cannot tell which is it.

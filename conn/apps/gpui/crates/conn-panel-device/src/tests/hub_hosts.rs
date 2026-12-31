@@ -281,3 +281,54 @@ async fn hub_host_reconnects_with_a_fresh_node_token_and_stops_on_denial() {
     .await
     .expect("two connections and a denied reconnect");
 }
+
+/// A screen that is lost after the Hub refused this device waits for the user: no wait ends in another grant.
+#[tokio::test]
+async fn a_refused_screen_asks_for_no_grant_by_itself() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use conn_orbit::hub::BoxFuture;
+    use conn_orbit::{HubError, HubRequest, HubResponse, HubTransport, OrbitFleetClient};
+
+    /// Grants a screen where nobody answers.
+    struct Hub(AtomicUsize, String);
+
+    impl HubTransport for Hub {
+        fn send(&self, _: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let body =
+                json!({"data": {"url": self.1, "token": "synthetic", "expires_at": 2_000_000_000}});
+            let body = body.to_string();
+            Box::pin(async move { Ok(HubResponse { status: 200, body }) })
+        }
+    }
+
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    for refused in [false, true] {
+        let hub = Arc::new(Hub(AtomicUsize::new(0), url.clone()));
+        let client = OrbitFleetClient::new(hub.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let target = ScreenTarget::hub_host(&ready_node(), None, &client, &runtime).unwrap();
+        let (handle, mut receivers) = crate::vm_stream::start_vm_stream(&target);
+        handle.set_refused(refused);
+        let last = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut last = None;
+            while let Some(event) = receivers.events_rx.recv().await {
+                last = Some(event);
+            }
+            last
+        })
+        .await;
+        let asked = hub.0.load(Ordering::SeqCst);
+        if refused {
+            let ended = matches!(last, Ok(Some(VmEvent::Status(VmStatus::Disconnected(_)))));
+            assert!(ended && asked == 1, "{last:?} after {asked}");
+        } else {
+            assert!(last.is_err() && asked >= 2, "tried again: {asked}");
+        }
+    }
+}
