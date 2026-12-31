@@ -32,8 +32,9 @@ use conn_video::fit::{self, FrameRect};
 pub(super) use conn_video::{DecodedFrame, DecodedFrameSlot};
 use conn_video::{VideoToolboxDecoder, rotate_bgra};
 
-/// The first and the longest wait between two attempts.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The first and the longest wait between two attempts. Short in tests, so a retry leaves most of their
+/// [`PICTURE_TIMEOUT`] to a slow machine.
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// How long the panel waits for a decoded picture, over every attempt made for it. A screen that stands still sends none

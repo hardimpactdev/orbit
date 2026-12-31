@@ -952,6 +952,8 @@ impl Session for FakeSession {
             Ok(StartedCall {
                 answer: Sdp::new(format!("v=0\r\ns=answer {native}\r\n")),
                 ended,
+                // Closed from the start, so nothing is left at the end.
+                tail: tokio::sync::watch::channel(conn_provider::realtime::CallTail::Closed).1,
             })
         })
     }

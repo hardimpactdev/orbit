@@ -72,6 +72,9 @@ pub struct CodexConfig {
     pub call_setup_timeout: std::time::Duration,
     /// How long ending a voice call waits for Codex to confirm it. Tests shorten it.
     pub call_stop_timeout: std::time::Duration,
+    /// How much longer text, or the session's close, waits for the last words of a call that
+    /// Codex is slow to end. Tests shorten it.
+    pub call_tail_timeout: std::time::Duration,
     /// Whether the status probe runs (`checkCodexProviderStatus`). Checks turn it off, so no
     /// check runs this machine's `codex`; the entry then stays upstream's pending one.
     pub status_probe: bool,
@@ -97,6 +100,7 @@ impl Default for CodexConfig {
             goal_continuation_grace: GOAL_CONTINUATION_GRACE,
             call_setup_timeout: crate::session::realtime::SETUP_TIMEOUT,
             call_stop_timeout: crate::session::realtime::STOP_TIMEOUT,
+            call_tail_timeout: crate::session::realtime::TAIL_TIMEOUT,
             status_probe: true,
             status_cwd: None,
             model_manifest: conn_provider::LiveManifest::default(),

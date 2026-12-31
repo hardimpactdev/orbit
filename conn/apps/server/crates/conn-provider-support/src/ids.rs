@@ -36,6 +36,29 @@ pub fn turn_item_from_item(driver: &str, native_item_id: &str) -> String {
     )
 }
 
+/// The id of a row (`kind`: `message` or `turn-item`) for what was said in a voice call. Codex
+/// names the thread, the realtime session and the item only together.
+pub fn speech(kind: &str, driver: &str, thread: &str, session: &str, item: &str) -> String {
+    join_id(
+        kind,
+        &[
+            "speech",
+            driver,
+            "native-thread",
+            thread,
+            "realtime-session",
+            session,
+            "native-item",
+            item,
+        ],
+    )
+}
+
+/// Whether a turn item id is one of [`speech`]'s.
+pub fn is_speech(turn_item_id: &str) -> bool {
+    turn_item_id.starts_with("turn-item:speech:")
+}
+
 pub fn approval_node(request_id: &str) -> String {
     join_id("node", &["runtime-request", request_id])
 }
@@ -134,6 +157,12 @@ mod tests {
             "node:provider:claudeAgent:native-item:msg_1%3Atext%3A0"
         );
         assert_eq!(encode_component("a b/c'(x)"), "a%20b%2Fc'(x)");
+        let said = speech("turn-item", "codex", "th:1", "rt", "i");
+        assert_eq!(
+            said,
+            "turn-item:speech:codex:native-thread:th%3A1:realtime-session:rt:native-item:i"
+        );
+        assert!(is_speech(&said) && !is_speech(&turn_item_from_item("codex", "speech")));
         assert_eq!(
             runtime_request_id("codex", "provider-turn:x", "exec-1", "u"),
             "runtime-request:provider:codex:provider-turn:provider-turn%3Ax:native-request:exec-1:u"

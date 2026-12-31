@@ -343,7 +343,7 @@ pub(crate) struct Inner {
     pub(crate) host: Option<Arc<dyn crate::EngineHost>>,
     pub(crate) idle_max_hold: Duration,
     /// [`EngineConfig::launch_grace`].
-    launch_grace: Duration,
+    pub(crate) launch_grace: Duration,
     /// Threads whose launch is making a worktree now; shutdown cancels their setup.
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.

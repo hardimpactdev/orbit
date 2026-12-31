@@ -23,8 +23,8 @@ use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 #[derive(Default)]
 struct Mac {
     state: Mutex<State>,
-    /// Ends the open input sockets.
-    dropped: tokio::sync::Notify,
+    /// Ends the input sockets served so far, also one that is still being accepted.
+    dropped: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -180,6 +180,8 @@ impl Mac {
         if length == 0 {
             return;
         }
+        // Before the connection counts as served, so a drop after that reaches it.
+        let dropped = self.dropped.subscribe();
         let target = match self.admit(&head) {
             Ok(target) => target,
             Err(status) => {
@@ -196,7 +198,7 @@ impl Mac {
             return if target.starts_with("/v1/devices") {
                 self.typed(socket).await;
             } else {
-                self.input(socket, &target).await;
+                self.input(socket, &target, dropped).await;
             };
         }
         let _ = tcp.read(&mut [0; 8192]).await;
@@ -291,7 +293,12 @@ impl Mac {
         }
     }
 
-    async fn input(&self, mut socket: tokio_tungstenite::WebSocketStream<TcpStream>, target: &str) {
+    async fn input(
+        &self,
+        mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+        target: &str,
+        mut dropped: tokio::sync::watch::Receiver<()>,
+    ) {
         if target.contains("serve-sim") {
             let _ = socket
                 .send(Message::Binary(
@@ -302,7 +309,7 @@ impl Mac {
         loop {
             let next = tokio::select! {
                 next = socket.next() => next,
-                () = self.dropped.notified() => return,
+                _ = dropped.changed() => return,
             };
             let Some(Ok(message)) = next else { return };
             if message.is_binary() || message.is_text() {
@@ -594,7 +601,7 @@ async fn devices_a_denied_android_stream_keeps_its_reason() {
         if connected_first {
             until("the socket", || !mac.served("/serve-emu/ws").is_empty()).await;
             mac.state.lock().unwrap().denies = denied;
-            mac.dropped.notify_waiters();
+            mac.dropped.send_replace(());
         }
         let reason = StreamStatus::Error("This device has no access to mini.".to_owned());
         assert_eq!(last_status(receivers).await, reason);

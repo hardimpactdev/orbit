@@ -25,6 +25,24 @@ for file in "$scratch/root" "$scratch/child"; do
 done
 printf 'PASS: timeout killed the process group; exit codes preserved\n'
 
+# The shared compiler cache starts outside the canary, whose folder it outlives, and before the check.
+cat >"$scratch/sccache" <<'STUB'
+#!/bin/sh
+echo "$1 HOME=$HOME TMPDIR=${TMPDIR:-}" >>"$CACHE_LOG"
+exit 2
+STUB
+chmod +x "$scratch/sccache"
+mkdir "$scratch/outer-tmp"
+CACHE_LOG="$scratch/cache.log" RUSTC_WRAPPER="$scratch/sccache" TMPDIR="$scratch/outer-tmp" bash -c '
+  group=lint
+  . tools/check-lib.sh
+  run lint 5 "a build" sh -c '\''echo "build TMPDIR=$TMPDIR" >>"$CACHE_LOG"'\''
+  [ "${#passed[@]}" -eq 1 ]
+' >/dev/null
+[ "$(sed -n 1p "$scratch/cache.log")" = "--start-server HOME=$HOME TMPDIR=$scratch/outer-tmp" ]
+grep -Eq '^build TMPDIR=/tmp/conn-canary\.' <<<"$(sed -n 2p "$scratch/cache.log")"
+printf 'PASS: the compiler cache starts in the caller environment\n'
+
 # Capture the real script's commands without starting any nested checks or builds.
 cp tools/check.sh "$scratch/"
 cat >"$scratch/check-lib.sh" <<'STUB'

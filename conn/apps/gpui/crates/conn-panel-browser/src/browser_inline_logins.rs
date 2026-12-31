@@ -1146,10 +1146,26 @@ impl InlineLogins {
 /// `hang.example` never answers, and `broken.example` answers with an error.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) async fn stub_lookup(url: String, allow_unlock: bool) -> VaultLoginsResponse {
-    if url.contains("hang.example") {
+    if stub_hangs(&url) {
         return std::future::pending().await;
     }
     stub_logins(&url, allow_unlock)
+}
+
+/// Whether the canned Vault never answers for `url`.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn stub_hangs(url: &str) -> bool {
+    url.contains("hang.example")
+}
+
+/// `task` once it has its canned answer. The panel's own task then finds it there. Asked too early, it
+/// would be woken from the runtime's thread, which the test scheduler refuses.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn answered<T>(task: tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
+    while !task.is_finished() {
+        std::thread::yield_now();
+    }
+    task
 }
 
 /// Canned Vault answers for tests, by host.
