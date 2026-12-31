@@ -599,6 +599,41 @@ async fn task_deliver_tells_a_refusal_for_good_from_one_to_try_again() {
 }
 
 #[tokio::test]
+async fn host_delivery_classifies_discovery_errors_without_exposing_session_output() {
+    use orbit_proto::rpc::TaskDeliverReply as Reply;
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    for error in [
+        "Operation not permitted (os error 1)",
+        "EACCES",
+        "EPERM",
+        "PermissionDenied",
+        "Permission denied (os error 13)",
+    ] {
+        let mut call = task_event();
+        call.instance_id = None;
+        let reply = relay
+            .task_deliver(call, move |_| {
+                Err(format!("conn.host_conn_server_missing: {TOKEN} {error}"))
+            })
+            .await;
+        let Reply::Retryable { code, message } = reply else {
+            panic!("permission errors must retry")
+        };
+        assert_eq!(code, "conn.unavailable");
+        assert!(message.contains("permission_denied") && message.contains("Full Disk Access"));
+        assert!(!message.contains(TOKEN));
+    }
+    let mut call = task_event();
+    call.instance_id = None;
+    let reply = relay
+        .task_deliver(call, |_| Err(format!("conn.environment_mismatch: {TOKEN}")))
+        .await;
+    assert!(
+        matches!(reply, Reply::Permanent { code, message } if code == "conn.environment_mismatch" && !message.contains(TOKEN))
+    );
+}
+
+#[tokio::test]
 async fn task_deliver_reaches_the_nodes_own_conn_server_and_no_other_environment() {
     use orbit_proto::rpc::TaskDeliverReply as Reply;
     let relay = Relay::new(Absent, "/srv/workspace").unwrap();

@@ -13,7 +13,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult};
 use orbit_proto::{
-    conn::TaskDelivery,
+    conn::{TaskDelivery, TaskEventKind},
     rpc::{self, TaskDeliverReply},
 };
 use tokio::sync::watch;
@@ -186,14 +186,17 @@ async fn send_all(owner: &Owner) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
-    while let Some((event, attempts)) = next(owner).await? {
-        let reply = host
-            .task_deliver(event.clone())
-            .await
-            .unwrap_or_else(|error| TaskDeliverReply::Retryable {
-                code: error.code.to_owned(),
-                message: error.message,
-            });
+    // Read the event and the facts that justify it together. Release the database before contacting Conn.
+    while let Some((event, attempts)) = tasks::transaction(next(owner)).await? {
+        let mut delivery = event.clone();
+        delivery.event_kind = event.event_kind.for_agent();
+        let reply =
+            host.task_deliver(delivery)
+                .await
+                .unwrap_or_else(|error| TaskDeliverReply::Retryable {
+                    code: error.code.to_owned(),
+                    message: error.message,
+                });
         if !settle(owner, &event, attempts, &reply).await? {
             break;
         }
@@ -203,8 +206,50 @@ async fn send_all(owner: &Owner) -> HostResult<()> {
 
 /// The owner's first pending row, as the event Conn Server takes, and how often it failed.
 async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
-    let Some(row) = sql("SELECT sequence, kind, task, attempts FROM task_deliveries
-         WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 ORDER BY sequence LIMIT 1")?
+    loop {
+        let Some((event, attempts, queued, superseded)) = first(owner).await? else {
+            return Ok(None);
+        };
+        // Settlement still belongs to the old owner, even after deletion or reassignment.
+        if matches!(
+            event.event_kind,
+            TaskEventKind::Merged | TaskEventKind::Cancelled | TaskEventKind::OwnerUnbound
+        ) {
+            return Ok(Some((event, attempts)));
+        }
+        let mut release_stall = false;
+        if !superseded
+            && let Some(row) = owned(owner, event.task.task_id).await?
+            && row.created_at <= queued
+            && !tasks::status_of(&row)?.ended()
+        {
+            if super::facts::live(&row, event.event_kind, &event.task, queued).await? {
+                return Ok(Some((event, attempts)));
+            }
+            release_stall = event.event_kind == TaskEventKind::TurnStalled;
+        }
+        sql("DELETE FROM task_deliveries WHERE sequence = ?1 AND state = 'pending'")?
+            .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
+        if release_stall {
+            super::release_obsolete_stall(event.task.task_id, queued).await?;
+        }
+    }
+}
+
+/// Older queues can repeat the same wake. Only the last stall can name the current run.
+/// A stale wake can follow the only ownership snapshot or a still-open gate. Only a
+/// settlement supersedes a different kind without checking that the successor is live.
+async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<Utc>, bool)>> {
+    let Some(row) = sql("SELECT sequence, kind, task, attempts, created_at,
+         EXISTS (SELECT 1 FROM task_deliveries n WHERE n.state = 'pending'
+             AND n.environment_id = d.environment_id AND n.thread_id = d.thread_id
+             AND n.task_id = d.task_id AND n.sequence > d.sequence
+             AND (n.kind = d.kind OR n.kind IN ('merged', 'cancelled', 'owner_unbound')))
+         FROM task_deliveries d WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
+         ORDER BY sequence LIMIT 1")?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .select_one()
@@ -242,7 +287,14 @@ async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
             u32::try_from(row.try_get::<i64>(3)?).unwrap_or(u32::MAX),
         ))
     };
-    read().map(Some).map_err(crate::database_error)
+    let (event, attempts) = read().map_err(crate::database_error)?;
+    let queued = store::parse_time(&row.try_get::<String>(4).map_err(store::Error::from)?)?;
+    Ok(Some((
+        event,
+        attempts,
+        queued,
+        row.try_get(5).map_err(store::Error::from)?,
+    )))
 }
 
 /// Records what became of `event`. Answers whether the owner's next row may go.
@@ -255,11 +307,21 @@ async fn settle(
     let now = Utc::now();
     let task = event.task.task_id;
     let (state, failures, next, error) = match reply {
-        TaskDeliverReply::Delivered { .. } => ("delivered", attempts, now, None),
+        TaskDeliverReply::Delivered { .. } => {
+            if attempts > 0 {
+                tracing::info!(task, environment_id = %owner.environment_id, thread_id = %owner.thread_id,
+                    attempts, "Task delivery recovered");
+            }
+            ("delivered", attempts, now, None)
+        }
         TaskDeliverReply::Permanent { code, .. } => ("failed", attempts + 1, now, Some(code)),
-        TaskDeliverReply::Retryable { code, .. } => {
+        TaskDeliverReply::Retryable { code, message } => {
             let failures = attempts.saturating_add(1);
-            ("pending", failures, now + backoff(failures), Some(code))
+            let next_attempt_at = now + backoff(failures);
+            tracing::warn!(task, environment_id = %owner.environment_id, thread_id = %owner.thread_id,
+                code, message = %orbit_redact::redact_credentials(message), attempts = failures,
+                %next_attempt_at, event = "task_delivery_retry");
+            ("pending", failures, next_attempt_at, Some(code))
         }
     };
     let gone = tasks::transaction(async {

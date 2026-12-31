@@ -1311,6 +1311,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             .list(self.applied(&stored)?)
             .map_err(|error| error.to_string())?;
         Ok(Report {
+            unconfirmed: stored.mode.and_then(|mode| self.standing(&stored, mode)),
             access: Some(stored.access()),
             pending: candidates.is_pending(),
             switch: candidates.switch,

@@ -1,0 +1,84 @@
+---
+title: "node:firewall-access:set"
+sidebarTitle: "node:firewall-access:set"
+openapi: "/openapi.json PUT /api/v1/nodes/{node}/firewall-access"
+description: "Switch one Linux node between legacy and strict firewall access."
+---
+
+Give one Linux node [strict access](/architecture/firewall-access), so it closes every port that nothing declares, or give it legacy access again. The Hub checks that the node can be switched and starts a `firewall.access` Operation. The node keeps the new table only when it reaches the Hub with it.
+
+```bash
+curl -s -X PUT -H 'Content-Type: application/json' \
+  -d '{"access":"strict"}' "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+The MCP tool is `node-firewall-access-set`. You need Hub authority: a grant to the node shows its [preview](/api/node/firewall-access-show), but doesn't let you switch it.
+
+<Warning>Legacy access lets anyone who reaches the node try SSH, and a failed switch can bring legacy access back. Before you switch in either direction, follow [Switch a node's firewall access](/guides/switch-firewall-access).</Warning>
+
+## Behavior
+
+- **Checked before anything changes.** A node that isn't ready is refused with the [code](#error-codes) that says what to settle. Nothing is recorded, numbered or sent then.
+- **Waits for its turn.** The Operation starts `queued`. A switch to strict access waits until every Operation that already uses a path to the node is done, such as a deploy. New ones wait for the switch. [`operation:cancel`](/api/operation/cancel) ends the wait, and nothing has changed by then.
+- **Checked again.** The node can have changed during the wait, so the Hub repeats the checks when the switch has its turn. The Operation then fails with the same codes.
+- **Confirmed by the node.** The node loads the new table and has 20 seconds to reach the Hub over a new connection. Otherwise it [loads the former table](/architecture/node-firewall#keep-a-changed-table-only-when-the-hub-confirms-it) and the Operation fails with `firewall.unconfirmed`. This proves the way to the Hub and no other service.
+- **Your rules stay.** The snapshot carries every firewall rule the node holds, denies included, in the same order.
+- **Legacy access is the way back.** It needs an online node whose agent can switch, and no other open firewall Operation. A failed rule, an unresolved listener or a table the node can't load doesn't stop it.
+- **One change per node.** While a rule change or another switch of the node is queued or running, the request answers `409 operation.target_busy`, and so does a rule change during a switch.
+
+## Result
+
+A successful Operation has this `result`:
+
+| Field | Meaning |
+| --- | --- |
+| `access` | The access the node has now. |
+| `revision` | The firewall revision the node confirmed. |
+| `changed` | False when the node had this access already. It got no order then. |
+
+When the switch began and the node put it back, `result` holds the `access` the node kept and the one `requested`.
+
+## Flow
+
+<div className="flow-at" data-chart="node/firewall-access-set"></div>
+
+## Error codes
+
+These refuse both directions:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no Hub authority. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `node.offline` | The node's agent is not connected. |
+| `409` | `operation.target_busy` | Another firewall Operation of the node is queued or running. |
+| `409` | `firewall.access_unsupported` | The node's agent can't switch. Update it. Strict access also needs `firewall.grants`. |
+| `409` | `operation.idempotency_conflict` | The `Idempotency-Key` belongs to another request. |
+| `422` | `validation.failed` | `access` is missing or isn't `strict` or `legacy`, or there is another field. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `node.agent_required` | The node runs no agent, so Orbit keeps no firewall there. |
+| `500` | `internal` | The Hub could not read its records. |
+
+These refuse strict access only. `details` names what each one is about.
+
+| Code (`409`) | What to settle |
+| --- | --- |
+| `firewall.access_unknown` | The node hasn't reported which access it confirmed. Update its agent, or wait for its next report. |
+| `firewall.ufw_active` | `ufw` decides on this shared host, so strict access would have no effect. |
+| `firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown` | The node may not load its table [before its network starts](/architecture/node-firewall#load-the-table-before-the-network-starts). |
+| `firewall.revision_mismatch` | The node has yet to apply the revision the Hub wants. |
+| `firewall.revision_conflict` | The node holds a firewall this Hub never sent it. Run [`node:converge`](/api/node/converge). |
+| `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch` | The table isn't the confirmed one, or the node can't tell. Run [`node:converge`](/api/node/converge). |
+| `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open` | A firewall change on the node isn't finished, or an [emergency opening](/architecture/node-firewall#open-ssh-and-wireguard-from-the-console) is still open. |
+| `firewall.rules_unfinished` | `details.firewall_rules` lists the rules that failed or are still changing. Create each one again, or [delete](/api/firewall-rule/destroy) it. |
+| `firewall.listener_unresolved` | `details.unresolved_listeners` lists each Instance with its `side` and `node`. [Deploy](/api/instance/deploy) the Instance or change its attachments. |
+
+A failed Operation has one of the codes above, or one of these. The node keeps the access it had.
+
+| Code | Meaning |
+| --- | --- |
+| `firewall.unconfirmed` | The node did not reach the Hub with the new table. |
+| `firewall.zone_unresolved` | No interface of the node is in a zone that strict access needs. |
+| `firewall.busy` | Another firewall change on the node is under way, or did not end within 60 seconds. |
+| `firewall.switch_unsettled` | The node has yet to say what became of an earlier switch. |
+| `operation.interrupted` | The order never reached the node. |

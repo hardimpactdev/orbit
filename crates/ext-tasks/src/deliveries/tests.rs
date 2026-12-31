@@ -1,5 +1,5 @@
 //! What the owner of a task is told, and when: the outbox in the change's transaction, its order and retries, an owner
-//! change, the end of a task, an owner thread that is gone, and the watchdog of long turns.
+//! change, the end of a task, an owner thread that is gone, and the watchdog for inactive turns.
 
 use std::sync::Arc;
 
@@ -252,8 +252,11 @@ async fn an_event_commits_with_its_change_and_goes_out_only_then(_app: Applicati
 async fn the_body_is_what_conn_server_reads(_app: Application) {
     let fake = hub().await;
     let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    settled().await;
     let next = create(json!({"owner": thread("a"), "blocked_by": [task]})).await;
+    settled().await;
     running(task, 91).await;
+    settled().await;
     at_gate(task, gate("implement_finished", "passed")).await;
     let events = sent(&fake).await;
     // Both tasks' state, the task's new place in a chain, its task instance, and its gate.
@@ -324,7 +327,9 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
     changed(workflow::changed(task)).await;
     quiet(&sent(&fake).await); // the same gate
     at_gate(task, gate("review_finished", "passed")).await;
+    settled().await;
     at_gate(task, gate("post_publish_attention", "passed")).await;
+    settled().await;
     at_gate(task, Value::Null).await;
     assert_eq!(
         told(&sent(&fake).await),
@@ -337,6 +342,7 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
 
     for (reason, kind) in [
         (AttentionReason::StartFailed, "start_failed"),
+        (AttentionReason::TurnFailed, "state_changed"),
         (AttentionReason::CheckFailed, "check_failed"),
         (AttentionReason::PublishFailed, "publish_failed"),
         (AttentionReason::AgentQuestion, "state_changed"),
@@ -345,6 +351,7 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
         flag(task, reason).await;
         let events = sent(&fake).await;
         assert_eq!(told(&events), [format!("a {kind} ACME-1042")]);
+        assert_eq!(events[0].wake, reason != AttentionReason::AgentQuestion);
         assert_eq!(
             events[0].task.attention_reason.as_deref(),
             Some(reason.as_str())
@@ -365,6 +372,7 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
             workflow::changed(task).await
         })
         .await;
+        settled().await;
     }
     let events = sent(&fake).await;
     assert_eq!(
@@ -375,12 +383,71 @@ async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
         json!(events[1].task.pull_request),
         json!({"number": 7, "url": "https://github.com/acme/app/pull/7", "head": "b".repeat(40)})
     );
+    replay(task, "pr_published").await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await); // the first head was replaced
 }
 
 #[laravel::test(app = app)]
-async fn a_gate_whose_task_instance_woke_is_ready_to_look_at(_app: Application) {
+async fn a_failed_turn_wakes_through_the_original_agent_wire_format(_app: Application) {
+    use orbit_proto::rpc::TaskDeliver;
+
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    flag(task, AttentionReason::TurnFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    let wire = json!(TaskDeliver {
+        instance_id: None,
+        event: events[0].clone()
+    });
+    // The deployed agent only accepts the original enum words. It forwards the explicit wake bit.
+    assert_eq!(wire["event"]["eventKind"], "state_changed");
+    let received = serde_json::from_value::<TaskDeliver>(wire).unwrap().event;
+    assert!(received.wake && received.task.needs_attention);
+    assert_eq!(
+        received.task.attention_reason.as_deref(),
+        Some("turn_failed")
+    );
+    assert!(received.task.summary.unwrap().contains("turn failed"));
+    assert!(received.event_key.ends_with(":turn_failed"));
+    assert_eq!(rows().await.last().unwrap().0, "turn_failed");
+}
+
+#[laravel::test(app = app)]
+async fn a_stale_instance_wake_keeps_the_offline_owners_gate_snapshot(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"mode": "manual"})).await;
+    running(task, 91).await;
+    at_gate(task, gate("implement_finished", "passed")).await;
+    answer(&fake, [unavailable()]);
+    update(task, json!({"owner": thread("a")})).await;
+    let binding = sent(&fake).await;
+    assert_eq!(told(&binding), ["a state_changed ACME-1042"]);
+
+    // Before coalescing, waking a paused task appended a readiness wake after the binding.
+    sql("INSERT INTO task_deliveries (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
+         SELECT task_id, environment_id, thread_id, 'instance_ready', task, next_attempt_at, created_at, updated_at
+         FROM task_deliveries WHERE task_id = ?1 AND state = 'pending'")
+        .unwrap().bind(task).statement().await.unwrap();
+    assert_eq!(rows().await.len(), 2);
+    returned(&["env-1".into()]).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events, binding);
+    assert!(!events[0].wake);
+    assert_eq!(events[0].task.gate.as_deref(), Some("implement_finished"));
+    assert_eq!(rows().await.len(), 1);
+    assert_eq!(rows().await[0].1, "delivered");
+}
+
+#[laravel::test(app = app)]
+async fn a_wake_at_a_gate_keeps_the_decision_instead_of_reporting_instance_ready(
+    _app: Application,
+) {
     let fake = hub().await;
     let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    settled().await;
     running(task, 91).await;
     workflow::gate::woken(task).await.unwrap();
     assert_eq!(
@@ -390,13 +457,7 @@ async fn a_gate_whose_task_instance_woke_is_ready_to_look_at(_app: Application) 
     );
     at_gate(task, gate("implement_finished", "passed")).await;
     workflow::gate::woken(task).await.unwrap();
-    assert_eq!(
-        told(&sent(&fake).await),
-        [
-            "a implement_finished ACME-1042",
-            "a instance_ready ACME-1042"
-        ]
-    );
+    assert_eq!(told(&sent(&fake).await), ["a implement_finished ACME-1042"]);
 }
 
 #[laravel::test(app = app)]
@@ -631,6 +692,139 @@ async fn an_admitted_start_leaves_the_queue_and_the_next_one_moves_up_at_once(_a
 }
 
 #[laravel::test(app = app)]
+async fn an_outage_keeps_one_wake_and_the_latest_silent_change_until_settlement(_app: Application) {
+    let fake = hub().await;
+    answer(&fake, (0..12).map(|_| unavailable()));
+    let task = create(json!({"owner": thread("a")})).await;
+    settled().await;
+    flag(task, AttentionReason::StartFailed).await;
+    settled().await;
+    flag(task, AttentionReason::TurnFailed).await;
+    settled().await;
+    for title in ["First change", "Latest change"] {
+        update(task, json!({"title": title})).await;
+        settled().await;
+    }
+    let pending = rows().await;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].0, "turn_failed");
+    assert_eq!(pending[1].0, "state_changed");
+    assert!(sent(&fake).await.last().unwrap().wake);
+    end(task, TaskStatus::Cancelled).await;
+    settled().await;
+    assert_eq!(rows().await.len(), 1);
+    assert_eq!(rows().await[0].0, "cancelled");
+    fake.delivery_replies.lock().unwrap().clear();
+    sent(&fake).await;
+    returned(&["env-1".into()]).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a cancelled ACME-1042"]);
+}
+
+/// Requeue a copy of an earlier event as if it were pending before the upgrade.
+async fn replay(task: i64, kind: &str) {
+    sql("INSERT INTO task_deliveries (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
+        SELECT task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at
+        FROM task_deliveries WHERE task_id = ?1 AND kind = ?2 ORDER BY sequence LIMIT 1")
+        .unwrap().bind(task).bind(kind).statement().await.unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn old_wakes_are_checked_against_the_current_instance_gate_run_and_attention(
+    _app: Application,
+) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    settled().await;
+    running(task, 91).await;
+    settled().await;
+    let stale = async |kind: &str| {
+        sent(&fake).await;
+        replay(task, kind).await;
+        assert_eq!(rows().await.last().unwrap().1, "pending");
+        returned(&["env-1".into()]).await.unwrap();
+        quiet(&sent(&fake).await);
+        assert!(rows().await.iter().all(|row| row.1 != "pending"));
+    };
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    stale("instance_ready").await;
+    run("UPDATE instances SET power = 'awake' WHERE id = ?1", 91).await;
+    run(
+        "UPDATE conn_environments SET environment_id = 'replacement' WHERE instance_id = ?1",
+        91,
+    )
+    .await;
+    stale("instance_ready").await;
+    run(
+        "UPDATE conn_environments SET environment_id = 'env-91' WHERE instance_id = ?1",
+        91,
+    )
+    .await;
+    at_gate(task, gate("implement_finished", "passed")).await;
+    stale("instance_ready").await;
+    replay(task, "implement_finished").await;
+    replay(task, "instance_ready").await;
+    returned(&["env-1".into()]).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a implement_finished ACME-1042"]);
+    at_gate(task, gate("implement_finished", "failed")).await;
+    stale("implement_finished").await;
+    at_gate(task, gate("review_finished", "passed")).await;
+    settled().await;
+    at_gate(task, Value::Null).await;
+    stale("review_finished").await;
+    let start = Utc::now();
+    at_turn(task, "first", start).await;
+    long_turns(start + chrono::TimeDelta::minutes(16), LONG_TURN)
+        .await
+        .unwrap();
+    settled().await;
+    at_turn(task, "second", start).await;
+    stale("turn_stalled").await;
+    flag(task, AttentionReason::TurnFailed).await;
+    settled().await;
+    flag(task, AttentionReason::AgentQuestion).await;
+    stale("turn_failed").await;
+    run(
+        "UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1",
+        task,
+    )
+    .await;
+    stale("instance_ready").await;
+}
+
+#[laravel::test(app = app)]
+async fn pruning_an_old_queue_continues_to_the_next_live_event_and_preserves_settlement(
+    _app: Application,
+) {
+    let fake = hub().await;
+    let ended = create(json!({"owner": thread("a")})).await;
+    let moved = create(json!({"owner": thread("a")})).await;
+    let removed = create(json!({"owner": thread("a")})).await;
+    let live = create(json!({"owner": thread("a")})).await;
+    settled().await;
+    end(ended, TaskStatus::Completed).await;
+    update(moved, json!({"owner": null})).await;
+    flag(live, AttentionReason::CheckFailed).await;
+    sent(&fake).await;
+    run("DELETE FROM tasks WHERE id = ?1", removed).await;
+    for task in [ended, moved, removed] {
+        replay(task, "state_changed").await;
+    }
+    replay(live, "check_failed").await;
+    replay(ended, "merged").await;
+    replay(moved, "owner_unbound").await;
+    returned(&["env-1".into()]).await.unwrap();
+    assert_eq!(
+        told(&sent(&fake).await),
+        [
+            "a check_failed ACME-1045",
+            "a merged ACME-1042",
+            "a owner_unbound ACME-1043"
+        ]
+    );
+    assert!(rows().await.iter().all(|row| row.1 != "pending"));
+}
+
+#[laravel::test(app = app)]
 async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_returns(
     _app: Application,
 ) {
@@ -639,7 +833,7 @@ async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_retu
     let task = create(json!({"owner": thread("a")})).await;
     assert_eq!(sent(&fake).await.len(), 1);
     // The next event tries again at once, in order: the first row still fails, so the second one waits.
-    flag(task, AttentionReason::StartFailed).await;
+    create(json!({"owner": thread("a")})).await;
     assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
     assert_eq!(
         rows().await,
@@ -650,7 +844,7 @@ async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_retu
                 2,
                 Some("conn.unavailable".into())
             ),
-            ("start_failed".into(), "pending".into(), 0, None),
+            ("state_changed".into(), "pending".into(), 0, None),
         ]
     );
 
@@ -675,7 +869,7 @@ async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_retu
     let events = sent(&fake).await;
     assert_eq!(
         told(&events),
-        ["a state_changed ACME-1042", "a start_failed ACME-1042"]
+        ["a state_changed ACME-1042", "a state_changed ACME-1043"]
     );
     assert_eq!(events[0], retried[0], "a retry is the same event");
     assert!(
@@ -690,7 +884,7 @@ async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_retu
         .await
         .unwrap();
     assert_eq!(rows().await.len(), 0);
-    crate::clear_attention(task).await.unwrap();
+    flag(task, AttentionReason::StartFailed).await;
     assert!(sent(&fake).await[0].sequence > events[1].sequence);
 }
 
@@ -851,7 +1045,7 @@ async fn a_late_refusal_says_nothing_about_a_task_its_owner_took_again(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn a_turn_of_more_than_fifteen_minutes_wakes_its_owner_once(_app: Application) {
+async fn inactivity_beyond_fifteen_minutes_wakes_the_owner_once_per_run(_app: Application) {
     let fake = hub().await;
     let task = create(json!({"owner": thread("a")})).await;
     let unowned = create(json!({})).await;
@@ -868,18 +1062,30 @@ async fn a_turn_of_more_than_fifteen_minutes_wakes_its_owner_once(_app: Applicat
         sent(&fake).await
     };
 
-    quiet(&look(15).await); // not longer than the limit yet
-    let events = look(16).await;
+    for minutes in [10, 20, 30] {
+        let mut workflow = state(task).await;
+        workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+            json!(start + chrono::TimeDelta::minutes(minutes));
+        put(task, workflow).await;
+        quiet(&look(minutes + 5).await);
+    }
+    quiet(&look(45).await); // exactly fifteen minutes since progress
+    let events = look(46).await;
     assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
     assert!(events[0].wake);
     assert_eq!(
         events[0].task.summary.as_deref(),
-        Some("ACME-1042: the implementer turn has run for 16 minutes (stage running).")
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 16 minutes (stage running)."
+        )
     );
-    quiet(&look(17).await);
+    quiet(&look(47).await);
     quiet(&look(60).await); // the same turn
 
     at_turn(task, "run-2", start + chrono::TimeDelta::minutes(60)).await;
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] = Value::Null;
+    put(task, workflow).await;
     quiet(&look(75).await);
     assert_eq!(told(&look(76).await), ["a turn_stalled ACME-1042"]);
     // A turn that ended runs no longer.
@@ -930,6 +1136,84 @@ async fn an_owner_bound_during_a_long_turn_is_not_told_about_it_again(_app: Appl
     at_turn(task, "run-2", start + chrono::TimeDelta::minutes(20)).await;
     sent(&fake).await;
     assert_eq!(look(36).await, ["b turn_stalled ACME-1042"]);
+}
+
+#[laravel::test(app = app)]
+async fn resumed_progress_discards_an_undelivered_stall_and_allows_a_later_one(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let start = Utc::now();
+    at_turn(task, "run-1", start).await;
+    sent(&fake).await;
+
+    // Delivery fails while the run appears stalled.
+    answer(&fake, [unavailable()]);
+    long_turns(start + chrono::TimeDelta::minutes(16), LONG_TURN)
+        .await
+        .unwrap();
+    sent(&fake).await;
+    assert!(rows().await.iter().any(|row| row.1 == "pending"));
+
+    // Progress resumes before retry: the pending wake is obsolete and discarded, not delivered.
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(18));
+    put(task, workflow).await;
+    returned(&["env-1".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    assert!(rows().await.iter().all(|row| row.1 != "pending"));
+
+    // Because the earlier wake was never delivered, a later genuine stall on the same run still wakes.
+    long_turns(start + chrono::TimeDelta::minutes(33), LONG_TURN)
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+    long_turns(start + chrono::TimeDelta::minutes(35), LONG_TURN)
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 17 minutes (stage running)."
+        )
+    );
+
+    // Once delivered, resumed progress followed by another stall on the same run does not wake again.
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(40));
+    put(task, workflow).await;
+    long_turns(start + chrono::TimeDelta::minutes(57), LONG_TURN)
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+
+    // Also cover a later genuine stall while an obsolete alert is still pending on backoff.
+    at_turn(task, "run-2", start + chrono::TimeDelta::minutes(60)).await;
+    sent(&fake).await;
+    answer(&fake, [unavailable()]);
+    long_turns(start + chrono::TimeDelta::minutes(76), LONG_TURN)
+        .await
+        .unwrap();
+    sent(&fake).await;
+    let mut workflow = state(task).await;
+    workflow["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] =
+        json!(start + chrono::TimeDelta::minutes(78));
+    put(task, workflow).await;
+    long_turns(start + chrono::TimeDelta::minutes(95), LONG_TURN)
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some(
+            "ACME-1042: the implementer turn has made no progress for 17 minutes (stage running)."
+        )
+    );
 }
 
 #[laravel::test(app = app)]

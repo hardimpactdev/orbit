@@ -18,11 +18,12 @@
 //! 3. `hub_switch.prepare` on every Linux agent, naming the new broker, then `hub_switch.execute` on each but a managed
 //!    source, which follows the moved broker on its own right after its fence.
 //!
-//! A failure up to here rolls back: every agent gets `hub_switch.rollback` (one already switched rolls back on its own
-//! at the switch deadline) and the destination's role goes. The cutover then moves the role's row to the destination and
-//! records a pending handoff ([`bdb::begin_handoff`]); the stored broker still names the old one, so a Hub that
-//! stops before the fence starts on the old broker again and fences it. From there everything goes forward only
-//! ([`Playbook::retire`]), and a failed step is continued by a new request ([`Playbook::continues`]):
+//! A failure up to here rolls back: every agent gets `hub_switch.rollback` (one that already switched and that only
+//! NATS reaches rolls back on its own at the switch deadline) and the destination's role goes. The cutover then moves
+//! the role's row to the destination and records a pending handoff ([`bdb::begin_handoff`]); the stored broker still
+//! names the old one, so a Hub that stops before the fence starts on the old broker again and fences it. From there
+//! everything goes forward only ([`Playbook::retire`]), and a failed step is continued by a new request
+//! ([`Playbook::continues`]):
 //!
 //! 4. Fence the source: `broker.source_fence` (masks, stops and exports; its answer may never arrive, because the
 //!    broker that would carry it stops), or the same primitives in-process on the local Hub.
@@ -448,8 +449,9 @@ async fn transfer(m: &Movement) -> JobResult {
     Ok(json!({"broker_url": url, "deadline": deadline, "agents": plan.agents}))
 }
 
-/// Before the cutover: every agent goes back to the old broker. One that already switched answers nothing (it left
-/// the old broker) and rolls back on its own at the deadline. A staged source was never fenced and keeps serving.
+/// Before the cutover: every agent goes back to the old broker. One that already switched and gets its orders over NATS
+/// answers nothing (it left the old broker) and rolls back on its own at the deadline; over the message bus it goes back
+/// at once. A staged source was never fenced and keeps serving.
 async fn rollback(m: &Movement) -> Result<(), JobError> {
     if load_step(PREPARED).await?.is_none() && load_step(WINDOW).await?.is_none() {
         return Ok(());
@@ -540,7 +542,7 @@ async fn retire(m: &Movement) -> JobResult {
         Ok(json!({"agents": plan.agents}))
     })
     .await?;
-    // The destination pulled the store, and every agent answered over its broker.
+    // The destination pulled the store, and every agent keeps its broker.
     paths::close(paths::HANDOFF).await?;
     once(FIREWALL, hub_firewall(m)).await?;
     once(RETIRED, async {

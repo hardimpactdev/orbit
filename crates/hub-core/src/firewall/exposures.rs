@@ -714,7 +714,7 @@ impl Records {
 
     /// Whether Reverb's listener may run on `node`: one is on record there, or the role in any state. When Instances do not come
     /// back from the target of a move that failed, it keeps a running Reverb in a role that never was active.
-    fn may_listen(&self, node: &Node) -> bool {
+    pub(super) fn may_listen(&self, node: &Node) -> bool {
         self.listeners.iter().any(|l| l.node == node.name)
             || node.roles.iter().any(|held| held.role == "websocket")
     }

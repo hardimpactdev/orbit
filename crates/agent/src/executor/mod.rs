@@ -75,8 +75,8 @@ pub struct Context {
     pub agent_unit: String,
     /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
     pub nats_credentials: std::path::PathBuf,
-    /// The NATS broker the agent connected to: the prior endpoint of a staged hub switch.
-    pub nats_url: String,
+    /// The NATS broker in effect, which a staged hub switch starts from, and the agent's connection there.
+    pub broker: hub_switch::Broker,
     /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
@@ -475,7 +475,7 @@ pub(crate) mod tests {
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
-            nats_url: "nats://127.0.0.1:4222".into(),
+            broker: hub_switch::Broker::new("nats://127.0.0.1:4222"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 firewall_ports: None,

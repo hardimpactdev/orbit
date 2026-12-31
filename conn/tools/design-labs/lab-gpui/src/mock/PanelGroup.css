@@ -1,0 +1,240 @@
+/* Panel groups (`PanelGroup.tsx`): a window with a bar of tabs over one panel's card. The tabs are those over a thread's
+   right panel (`PanelTabs.tsx`), in a lower bar. */
+.group-display {
+  position: relative;
+  background: linear-gradient(160deg, oklch(0.47 0.018 250), oklch(0.39 0.018 250));
+}
+.group-lab[data-theme="light"] .group-display {
+  background: linear-gradient(160deg, oklch(0.84 0.014 250), oklch(0.77 0.016 250));
+}
+.group-display > p {
+  margin: auto;
+  max-width: 380px;
+  padding: 24px;
+  color: rgb(255 255 255 / 0.8);
+  text-align: center;
+}
+.group-lab[data-theme="light"] .group-display > p {
+  color: rgb(0 0 0 / 0.65);
+}
+.lab-stage:has(> .group-windows) {
+  position: relative;
+}
+/* The display: a window that is pulled past its edge is cut off there. */
+.group-windows {
+  position: absolute;
+  z-index: 10;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.desktop.group-window {
+  /* The bar: the tabs, and as much over and under them as a container has around it. */
+  --bar: calc(var(--bar-control) + 2 * var(--control-inset));
+  /* The window's three buttons, as large and as far apart as in Conn's own window (`.traffic`). The first one is as far
+     from the left as from the top, and right over the first button in a panel's bar. It stays there whichever panel
+     shows. */
+  --light-size: 14px;
+  --light-gap: 9px;
+  --light-inset: calc((var(--bar) - var(--light-size)) / 2);
+  /* The half pixel that a card has at its edge would part a panel's dividers from the line along the window's. */
+  --shell-edge: 0 solid transparent;
+  --card-edge: 0px;
+  --window-shadow: 0 24px 68px rgb(0 0 0 / 0.45), 0 8px 24px rgb(0 0 0 / 0.25);
+  position: absolute;
+  display: block;
+  overflow: visible;
+  /* Its popovers find their buttons in their own window, not in another one. */
+  anchor-scope: all;
+  isolation: isolate;
+  background: none;
+  pointer-events: auto;
+}
+.desktop.group-window[data-theme="light"] {
+  --window-shadow: 0 24px 64px rgb(0 0 0 / 0.24), 0 8px 20px rgb(0 0 0 / 0.12);
+}
+.desktop.group-window[data-active="false"] {
+  --window-shadow: 0 8px 24px rgb(0 0 0 / 0.24), 0 2px 6px rgb(0 0 0 / 0.16);
+}
+.desktop.group-window[data-active="false"][data-theme="light"] {
+  --window-shadow: 0 8px 24px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.08);
+}
+
+/* The panel's card runs to the window's left, right and bottom edge, and its corners there are the window's. A line runs
+   along those three edges, in the colour of a panel's own dividers, which so run into it. It is the card's shape, and on
+   it the panel, 1px smaller at the three edges and not at the top: so the line gets thinner along the two top corners
+   until it is gone. Every curve is drawn once, with nothing under it that could show. The panel is cut and not moved: all
+   in it stays where it is. */
+.desktop.group-window > .panel {
+  position: absolute;
+  inset: 0;
+  width: auto;
+  padding: 0;
+  border-radius: var(--shell-radius);
+  background: none;
+  box-shadow: var(--window-shadow);
+  cursor: grab;
+}
+.group-window > .panel::before,
+.group-window > .panel::after {
+  position: absolute;
+  z-index: -1;
+  content: "";
+}
+/* The bar, as far down as the card's top corners show it. */
+.group-window > .panel::before {
+  inset: 0 0 auto;
+  height: calc(var(--bar) + var(--shell-radius));
+  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+  background: var(--chrome);
+}
+.group-window > .panel::after {
+  inset: var(--bar) 0 0;
+  border-radius: var(--shell-radius);
+  background: var(--list-line);
+}
+.group-window > .panel > .panel-body {
+  cursor: auto;
+  --inner: calc(var(--shell-radius) - 1px);
+  border-radius: 0;
+  clip-path: inset(0 1px 1px round var(--inner) / var(--shell-radius) var(--shell-radius) var(--inner) var(--inner));
+}
+.group-window[data-bare="true"] > .panel::before {
+  display: none;
+}
+.group-window[data-bare="true"] > .panel::after {
+  top: 0;
+}
+.group-window > .panel > header {
+  flex: none;
+  height: var(--bar);
+  min-height: 0;
+  /* After the last of the window's buttons as far as from one of them to the next. */
+  padding-left: calc(var(--light-inset) + 3 * (var(--light-size) + var(--light-gap)));
+}
+.group-window > .panel > :is(header, .panel-body)[hidden] {
+  display: none;
+}
+/* However many tabs there are, some of the bar stays bare, to hold the window. */
+.group-window > .panel > header > .spacer {
+  min-width: 13px;
+}
+/* What is bare over the panel's first container, while there is no bar. */
+.group-edge {
+  position: absolute;
+  z-index: 2;
+  inset: 0 0 auto;
+  height: var(--control-inset);
+  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+  cursor: grab;
+}
+
+/* Each reacts halfway to its neighbours. */
+.group-lights {
+  position: absolute;
+  top: 0;
+  left: calc(var(--light-inset) - var(--light-gap) / 2);
+  display: flex;
+  height: 100%;
+}
+.group-lights > button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--light-size) + var(--light-gap));
+  height: 100%;
+  padding: 0;
+}
+.group-lights > button:focus-visible {
+  outline: 0;
+}
+.group-lights > button:focus-visible > svg {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 2px;
+}
+.group-lights svg {
+  width: var(--light-size);
+  height: var(--light-size);
+  border-radius: 50%;
+  background: var(--light, color-mix(in srgb, var(--ink) 20%, var(--side)));
+  box-shadow: inset 0 0 0 1px #0002;
+  color: transparent;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 1.3;
+}
+.group-lights [data-solid] {
+  fill: currentColor;
+  stroke: none;
+}
+/* In colour while the window is active, or they are pointed at. */
+:is(.group-window[data-active="true"] .group-lights, .group-lights:hover) {
+  > [data-light="close"] {
+    --light: #ff6058;
+  }
+  > [data-light="minimize"] {
+    --light: #ffbd2e;
+  }
+  > [data-light="fill"] {
+    --light: #28c841;
+  }
+}
+.group-lights:is(:hover, :focus-within) svg {
+  color: rgb(0 0 0 / 0.6);
+}
+
+/* Outside the window's edge, so that nothing in it reacts to them, and over the line along the panel; at the corners up
+   to the panel's first container. */
+.group-resize {
+  --reach: 6px;
+  --size: calc(var(--reach) + var(--control-inset));
+  position: absolute;
+  z-index: 4;
+  touch-action: none;
+}
+.group-resize:is([data-edge="n"], [data-edge="s"]) {
+  right: 0;
+  left: 0;
+  height: calc(var(--reach) + 1px);
+  cursor: ns-resize;
+}
+.group-resize[data-edge="n"] {
+  height: var(--reach);
+}
+.group-resize:is([data-edge="e"], [data-edge="w"]) {
+  top: 0;
+  bottom: 0;
+  width: calc(var(--reach) + 1px);
+  cursor: ew-resize;
+}
+.group-resize:is([data-edge="ne"], [data-edge="nw"], [data-edge="se"], [data-edge="sw"]) {
+  width: var(--size);
+  height: var(--size);
+}
+.group-resize[data-edge^="n"] {
+  top: calc(-1 * var(--reach));
+}
+.group-resize[data-edge^="s"] {
+  bottom: calc(-1 * var(--reach));
+}
+.group-resize[data-edge$="e"] {
+  right: calc(-1 * var(--reach));
+}
+.group-resize[data-edge$="w"] {
+  left: calc(-1 * var(--reach));
+}
+.group-resize:is([data-edge="nw"], [data-edge="se"]) {
+  cursor: nwse-resize;
+}
+.group-resize:is([data-edge="ne"], [data-edge="sw"]) {
+  cursor: nesw-resize;
+}
+.group-window[data-dragging] {
+  user-select: none;
+}
+.group-window[data-dragging="move"],
+.group-window[data-dragging="move"] * {
+  cursor: grabbing;
+}

@@ -213,12 +213,15 @@ async fn write(
 
 /// The run's retry was claimed and its prompt saved, in the caller's transaction.
 pub(crate) async fn retried(task: i64, run: &str) -> HostResult<()> {
-    sql("UPDATE task_turn_failures SET outcome = 'retried' WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'")?
-        .bind(task)
-        .bind(run)
-        .statement()
-        .await
-        .map_err(crate::database_error)?;
+    sql(
+        "UPDATE task_turn_failures SET outcome = 'retried', retries = retries + 1
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome = 'waiting'",
+    )?
+    .bind(task)
+    .bind(run)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -318,8 +321,8 @@ pub(crate) async fn shown(ids: &str) -> store::Result<HashMap<i64, Shown>> {
                 reason: TurnFailureReason::parse(&row.try_get::<String>(2)?)
                     .as_str()
                     .to_owned(),
-                error_class: row.try_get(3)?,
-                error_code: row.try_get(4)?,
+                error_class: word(row.try_get::<Option<String>>(3)?.as_deref()),
+                error_code: word(row.try_get::<Option<String>>(4)?.as_deref()),
                 retries: row.try_get(5)?,
                 failed_at: store::parse_time(&row.try_get::<String>(6)?)?,
             },

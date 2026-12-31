@@ -1,7 +1,7 @@
 //! An attachment or a release and the switch of `data` to strict access, whichever is first.
 
 use orbit_hub_core::firewall::fake::{
-    Queued, ask_for_strict, make_switchable, queue_strict, until_waiting,
+    self, Queued, ask_for_strict, make_switchable, queue_strict, until_waiting,
 };
 use orbit_proto::firewall::exposure::Access;
 
@@ -161,7 +161,7 @@ async fn a_deploy_waits_for_the_switch_before_its_first_order(app: Application) 
         assert_eq!(switched.status, db::Status::Succeeded, "{switched:?}");
         let done = deployed.await.unwrap();
         assert_eq!(done["status"], "succeeded", "{done}");
-        let back = snapshot::switch::start(&s, "data", Access::Legacy).await;
+        let back = fake::switch(&s, "data", Access::Legacy).await;
         let back = back.unwrap().unwrap().id;
         finished(&s, &back.to_string()).await;
     }

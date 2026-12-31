@@ -36,9 +36,7 @@ pub(super) struct Facts {
 
 impl Facts {
     pub(super) async fn read(row: &Row) -> HostResult<Self> {
-        let project = store::project(row.project_id).await?.ok_or_else(|| {
-            crate::database_error(laravel::Error::msg("the task's Project is gone"))
-        })?;
+        let project = row.project().await?;
         let status = tasks::status_of(row)?;
         let place = match &row.owner {
             Some(owner) => Place::of(owner, row.id).await?,
@@ -50,7 +48,7 @@ impl Facts {
         let gate = standing.gate;
         let task = DeliveredTask {
             task_id: row.id,
-            task_key: key(&project.code, row.number),
+            task_key: store::task_key(&project.code, row.number),
             project_slug: project.slug,
             title: row.title.clone(),
             mode: row.mode.as_str().to_owned(),
@@ -104,49 +102,40 @@ impl Facts {
         &self.seen
     }
 
-    /// What happened since `before`, in the order an owner reads it. Each event carries the whole task, so
-    /// `state_changed` goes only when nothing else says it.
-    pub(super) fn events(&self, before: Option<&Seen>) -> Vec<TaskEventKind> {
+    /// One snapshot covers simultaneous changes. Prefer the decision the owner needs to make.
+    pub(super) fn event(&self, before: Option<&Seen>) -> Option<TaskEventKind> {
         if let Some(ended) = self.ended {
-            return vec![ended];
+            return Some(ended);
         }
         let now = &self.seen;
-        let mut events = Vec::new();
-        if now.instance.is_some() && before.is_none_or(|before| before.instance != now.instance) {
-            events.push(TaskEventKind::InstanceReady);
-        }
-        if let Some(gate) = &self.gate
-            && before.is_none_or(|before| before.gate_since != now.gate_since)
-        {
-            events.push(match gate.kind {
-                GateKind::ImplementFinished => TaskEventKind::ImplementFinished,
-                GateKind::ReviewFinished => TaskEventKind::ReviewFinished,
-                GateKind::PostPublishAttention => TaskEventKind::PostPublishAttention,
-            });
-        }
-        if now.task.pull_request.is_some()
-            && before.is_none_or(|before| before.task.pull_request != now.task.pull_request)
-        {
-            events.push(TaskEventKind::PrPublished);
-        }
-        let failed = match self.attention {
-            Some(AttentionReason::StartFailed) => Some(TaskEventKind::StartFailed),
-            Some(AttentionReason::CheckFailed) => Some(TaskEventKind::CheckFailed),
-            Some(AttentionReason::PublishFailed) => Some(TaskEventKind::PublishFailed),
-            _ => None,
-        };
-        if let Some(failed) = failed
+        if let Some(failed) = self.attention.and_then(failure_event)
             && before.is_none_or(|before| {
                 before.attention_since != now.attention_since
                     || before.task.attention_reason != now.task.attention_reason
             })
         {
-            events.push(failed);
+            return Some(failed);
         }
-        if events.is_empty() && before != Some(now) {
-            events.push(TaskEventKind::StateChanged);
+        if let Some(gate) = &self.gate
+            && before.is_none_or(|before| {
+                before.gate_since != now.gate_since || before.task.gate != now.task.gate
+            })
+        {
+            return Some(gate_event(gate.kind));
         }
-        events
+        if now.task.pull_request.is_some()
+            && before.is_none_or(|before| before.task.pull_request != now.task.pull_request)
+        {
+            return Some(TaskEventKind::PrPublished);
+        }
+        if now.instance.is_some()
+            && self.gate.is_none()
+            && now.task.status == "running"
+            && before.is_none_or(|before| before.instance != now.instance)
+        {
+            return Some(TaskEventKind::InstanceReady);
+        }
+        (before != Some(now)).then_some(TaskEventKind::StateChanged)
     }
 
     /// The task as event `kind` tells it.
@@ -195,8 +184,9 @@ impl Facts {
                 "has red CI, a merge conflict or requested changes on its pull request".into()
             }
             // The watchdog writes this one: only it knows the turn.
-            TaskEventKind::TurnStalled => "has a long-running agent turn".into(),
+            TaskEventKind::TurnStalled => "has an inactive agent turn".into(),
             TaskEventKind::PrPublished => "published its pull request".into(),
+            TaskEventKind::TurnFailed => "needs attention after an agent turn failed".into(),
             TaskEventKind::StartFailed => "could not start".into(),
             TaskEventKind::CheckFailed => {
                 "stopped at a failed check that the agents cannot repair".into()
@@ -215,9 +205,74 @@ impl Facts {
     }
 }
 
-fn key(code: &str, number: Option<i64>) -> String {
-    // Only a historical subtask has no number, and none has an owner.
-    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+fn gate_event(kind: GateKind) -> TaskEventKind {
+    match kind {
+        GateKind::ImplementFinished => TaskEventKind::ImplementFinished,
+        GateKind::ReviewFinished => TaskEventKind::ReviewFinished,
+        GateKind::PostPublishAttention => TaskEventKind::PostPublishAttention,
+    }
+}
+
+fn failure_event(reason: AttentionReason) -> Option<TaskEventKind> {
+    match reason {
+        AttentionReason::TurnFailed => Some(TaskEventKind::TurnFailed),
+        AttentionReason::StartFailed => Some(TaskEventKind::StartFailed),
+        AttentionReason::CheckFailed => Some(TaskEventKind::CheckFailed),
+        AttentionReason::PublishFailed => Some(TaskEventKind::PublishFailed),
+        _ => None,
+    }
+}
+
+/// Check the fact behind a queued event, including snapshots recorded before coalescing.
+pub(super) async fn live(
+    row: &Row,
+    kind: TaskEventKind,
+    task: &DeliveredTask,
+    queued: DateTime<Utc>,
+) -> HostResult<bool> {
+    use TaskEventKind as Kind;
+    Ok(match kind {
+        Kind::StateChanged | Kind::Merged | Kind::Cancelled | Kind::OwnerUnbound => true,
+        Kind::InstanceReady => {
+            row.status == "running"
+                && !gate::paused(row.id).await?
+                && row.started_at.is_none_or(|start| start <= queued)
+                && Instance::of(row.id).await?.is_some_and(|instance| {
+                    instance.awake
+                        && instance.environment == task.task_instance_environment_id
+                        && Some(instance.project()) == task.task_instance_project_id
+                        && instance.branch == task.branch
+                })
+        }
+        Kind::TurnStalled => {
+            let Some(turn) = gate::standing(row.id).await?.turn else {
+                return Ok(false);
+            };
+            let recorded = sql("SELECT run_id FROM task_stalled_runs WHERE task_id = ?1")?
+                .bind(row.id)
+                .scalar::<String>()
+                .await
+                .map_err(store::Error::from)?;
+            recorded.as_deref() == Some(turn.run_id.as_str())
+                && super::stall_still_live(queued, turn.last_progress_at, super::LONG_TURN)
+        }
+        Kind::ImplementFinished | Kind::ReviewFinished | Kind::PostPublishAttention => {
+            gate::standing(row.id)
+                .await?
+                .gate
+                .is_some_and(|gate| gate_event(gate.kind) == kind && gate.since <= queued)
+        }
+        Kind::TurnFailed | Kind::StartFailed | Kind::CheckFailed | Kind::PublishFailed => {
+            row.attention.as_ref().is_some_and(|attention| {
+                failure_event(attention.reason) == Some(kind) && attention.since <= queued
+            })
+        }
+        Kind::PrPublished => publish::pull_request(row.id).await?.is_some_and(|pull| {
+            task.pull_request.as_ref().is_some_and(|sent| {
+                sent.number == pull.number && sent.head.as_deref() == Some(pull.commit.as_str())
+            })
+        }),
+    })
 }
 
 /// The task's bound task instance.
@@ -226,12 +281,14 @@ struct Instance {
     environment: Option<String>,
     branch: Option<String>,
     mac: bool,
+    awake: bool,
 }
 
 impl Instance {
     async fn of(task: i64) -> store::Result<Option<Self>> {
         sql("SELECT b.instance_id, c.environment_id, i.branch,
-                 EXISTS (SELECT 1 FROM instance_vm_templates v WHERE v.instance_id = b.instance_id)
+                 EXISTS (SELECT 1 FROM instance_vm_templates v WHERE v.instance_id = b.instance_id),
+                 i.id IS NOT NULL AND i.power = 'awake' AND i.status = 'active'
              FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
              LEFT JOIN conn_environments c ON c.instance_id = b.instance_id
              WHERE b.task_id = ?1 AND b.instance_id IS NOT NULL")?
@@ -244,6 +301,7 @@ impl Instance {
                 environment: row.try_get(1)?,
                 branch: row.try_get(2)?,
                 mac: row.try_get(3)?,
+                awake: row.try_get(4)?,
             })
         })
         .transpose()
@@ -381,7 +439,7 @@ impl Place {
         .map(|row| {
             Ok(Link {
                 id: row.try_get(0)?,
-                key: key(&row.try_get::<String>(1)?, row.try_get(2)?),
+                key: store::task_key(&row.try_get::<String>(1)?, row.try_get(2)?),
                 ended: row.try_get(3)?,
                 blockers: serde_json::from_str(&row.try_get::<String>(4)?)
                     .map_err(|error| laravel::Error::msg(format!("task blockers: {error}")))?,

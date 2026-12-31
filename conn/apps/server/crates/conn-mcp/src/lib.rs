@@ -45,9 +45,9 @@ pub use filings::{
 };
 pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
-    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
-    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
-    SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, MacPanels, OpenPanels, PanelGroupReply,
+    PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
+    ScheduledTasksPort, SecretPermit, SecretsPort, SilentMac, TestLoginsPort,
 };
 pub use tools::devices::DeviceCommandError;
 pub use transport::Reply;

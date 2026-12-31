@@ -3,10 +3,13 @@
 //! A stream belongs to the session, not to a shell: it stays open while no shell is attached,
 //! and the shell's events reach it again after the next `AttachSession`, which also sends a
 //! recovery snapshot. Each stream starts with the session's `connection` and
-//! `orbit.tasks.status`, sends `: keepalive` every [`KEEPALIVE`], and ends when a write takes
-//! longer than [`WRITE_TIMEOUT`], the page leaves, or the session loses the page's admission.
+//! `orbit.tasks.status` as they are now, whether the shell last set them with a configuration or
+//! pushed them as an event ([`record`]). It sends `: keepalive` every [`KEEPALIVE`], and ends when
+//! a write takes longer than [`WRITE_TIMEOUT`], the page leaves, or the session loses the page's
+//! admission.
 
-use conn_panel_service_proto::{SseEvent, SseEventName};
+use conn_panel_service_proto::{OrbitTasksStatus, SessionConfig, SseEvent, SseEventName};
+use serde::Deserialize as _;
 use serde_json::json;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -96,18 +99,28 @@ pub(crate) fn connection_event(connected: bool) -> SseEvent {
 }
 
 /// `orbit.tasks.status` with `{"status": status}`.
-pub(crate) fn status_event(status: conn_panel_service_proto::OrbitTasksStatus) -> SseEvent {
+pub(crate) fn status_event(status: OrbitTasksStatus) -> SseEvent {
     SseEvent {
         name: SseEventName::OrbitTasksStatus,
         data: json!({ "status": status.as_str() }),
     }
 }
 
+/// Takes the session state `event` tells into `config`; whether that changed it. Every other
+/// event, and one whose data is not that state, changes nothing.
+pub(crate) fn record(event: &SseEvent, config: &mut SessionConfig) -> bool {
+    match event.name {
+        SseEventName::Connection => event.data["connected"]
+            .as_bool()
+            .is_some_and(|now| std::mem::replace(&mut config.upstream_connected, now) != now),
+        SseEventName::OrbitTasksStatus => OrbitTasksStatus::deserialize(&event.data["status"])
+            .is_ok_and(|now| std::mem::replace(&mut config.orbit_tasks_status, now) != now),
+        _ => false,
+    }
+}
+
 /// What a re-attached session's streams get: the state now, and "reload the lists".
-pub(crate) fn recovery_events(
-    connected: bool,
-    status: conn_panel_service_proto::OrbitTasksStatus,
-) -> [SseEvent; 4] {
+pub(crate) fn recovery_events(connected: bool, status: OrbitTasksStatus) -> [SseEvent; 4] {
     [
         connection_event(connected),
         status_event(status),

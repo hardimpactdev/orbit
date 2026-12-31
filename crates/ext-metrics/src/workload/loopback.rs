@@ -59,8 +59,13 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
     let minutes = range / 60_000.0;
     let has = |text: &str| query.contains(text);
     if has("orbit_counter_epoch_start") {
+        let epoch = has("by (epoch)");
         return vec![(
-            json!({}),
+            if epoch {
+                json!({"epoch": "e"})
+            } else {
+                json!({})
+            },
             match () {
                 () if has("timestamp(") => at(END) - 20.0,
                 () if has(":60s]") => minutes,

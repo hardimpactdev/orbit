@@ -17406,6 +17406,84 @@
             }
           }
         }
+      },
+      "put": {
+        "operationId": "node-firewall-access-set",
+        "summary": "Switch firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Switches one Linux node between `legacy` and `strict` firewall access. The request checks that the node can be switched and returns a queued `firewall.access` Operation, which waits for the node's turn, checks again and lets the node keep the new table only when it reaches the Hub with it. Strict access is refused before any change while something about the node is unsettled. Legacy access is available whenever the node is online with an agent that can switch and no other firewall Operation of it is open. Operator rules stay in force either way.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "access"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "legacy",
+                      "strict"
+                    ],
+                    "description": "`strict` closes everything that no exposure, operator rule or temporary grant opens. `legacy` opens the whole WireGuard interface, and SSH from anywhere but Docker and the Instance bridge."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the queued `firewall.access` Operation. Its `result` has `access`, `revision` and `changed`, which is false when the node had the access already. When it fails after the switch began, `result` has the `access` the node kept and the one `requested`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot be switched, and nothing was recorded. For both values of `access`: the node is offline (`node.offline`), another firewall Operation of the node is open (`operation.target_busy`), its agent cannot switch (`firewall.access_unsupported`), or `Idempotency-Key` belongs to another `firewall.access` request (`operation.idempotency_conflict`). For `strict` only: the node does not say which access it confirmed (`firewall.access_unknown`), `ufw` decides there (`firewall.ufw_active`), the unit that loads the table at boot is missing, off, failed or unknown (`firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown`), the firewall is not settled (`firewall.revision_mismatch`, `firewall.revision_conflict`, `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch`, `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open`, with every code in `details.drift`), operator rules failed or are not finished (`firewall.rules_unfinished`, with their ids in `details.firewall_rules`), or nobody can tell which websocket listener an Instance uses and it can be one of this node (`firewall.listener_unresolved`, with `instance_id`, `side` and `node` of each in `details.unresolved_listeners`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`access` is missing or neither `strict` nor `legacy`, or there is another field (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it has no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/firewall-rules": {
@@ -28840,7 +28918,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Edit title, brief, or objectives in backlog or unreserved todo. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
+        "description": "Edit title, brief, or objectives in backlog or unreserved todo. Started manual tasks also accept brief and objective edits under the rules below. The Hub validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28857,7 +28935,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8000,
-                    "description": "Editable in backlog and todo, and on a started manual task while no turn, check or publication is under way."
+                    "description": "Editable in backlog or unreserved todo. On a started manual task, omit `objectives` to edit before the first turn, during implementation, retries or checks, while waiting for task:finish or at a gate. Review and publication lock the brief."
                   },
                   "status": {
                     "type": "string",
@@ -28927,7 +29005,7 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. Also editable on a started manual task while no turn, check or publication is under way."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. On a started manual task, sending this field with or without a brief requires an idle workflow with no pending retry or delivery awaiting a check or task:finish."
                   }
                 },
                 "additionalProperties": false,
@@ -28962,7 +29040,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. A started manual task takes a new brief or objectives only while nothing of it is under way (`tasks.step_in_flight`) and no other command holds it (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
+            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. On a started manual task, review or publication locks the brief and objectives require an idle workflow with no pending retry (`tasks.step_in_flight`). Both edits require the task lock (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -34348,6 +34426,16 @@
             "type": "boolean",
             "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and until the node has its router key."
           },
+          "conn_server_problem": {
+            "type": "string",
+            "enum": [
+              "permission_denied",
+              "missing",
+              "unavailable",
+              "unknown"
+            ],
+            "description": "Latest host Conn Server registration problem. Check the agent's Full Disk Access on macOS for permission_denied. Omitted when clear or unreported."
+          },
           "reboot_required": {
             "type": [
               "boolean",
@@ -34652,7 +34740,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux copies of tasks and schedule runs count; defaults, feature Instances (also the restricted ones that a caller created), sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
+            "description": "Slots used by awake task instances and schedule runs in creating, active or destroying status. Linux counts 2 for a Project with a `nested_fleet` and 1 otherwise. Each macOS task VM counts as 1 against `max_concurrent_vms` regardless of the Project. Excludes feature instances (including caller-restricted VMs), default instances, production instances, pending wakes and incoming transfers."
           },
           "conn": {
             "oneOf": [
@@ -49790,7 +49878,7 @@
       },
       "InsightsChange": {
         "type": "object",
-        "description": "The current window compared with the previous one. Only between two complete windows.",
+        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or the counters were restored since the previous window began, and for quantiles unless both windows are complete.",
         "additionalProperties": false,
         "required": [
           "difference",

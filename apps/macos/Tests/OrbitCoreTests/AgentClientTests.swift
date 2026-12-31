@@ -201,7 +201,7 @@ func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throw
 
     let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) { client in
         try await blocking {
-            try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: "someone")
+            try client.enroll(enrolled, primaryUser: "someone")
         }
     }
     #expect(json["method"] as? String == "enroll")
@@ -211,6 +211,51 @@ func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throw
     ]
     expected["hub_public_key"] = key
     #expect(json["params"] as? [String: String] == expected)
+}
+
+/// The agent gets every field as the Hub wrote it, and none the Hub left out.
+@Test(arguments: [true, false])
+func enrollmentForwardsTheHubsAnswerVerbatim(nats: Bool) async throws {
+    var fields = [
+        "node": "mac", "subject_prefix": "orbit", "hub_url": "https://hub.example.com:8443",
+        "hub_public_key": String(repeating: "A", count: 43),
+    ]
+    var seeds = ["node_seed": "synthetic-seed"]
+    if nats {
+        fields["nats_url"] = "nats://10.6.0.1:4222"
+        seeds["nats_seed"] = "synthetic-seed"
+    }
+    let id = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11"
+    let answer = try JSONSerialization.data(withJSONObject: [
+        "data": fields.merging(["id": id, "ip": "10.6.0.7", "platform": "macos"]) { $1 }, "credentials": seeds,
+    ])
+    let hub = EnrollmentHub.client(answer: String(decoding: answer, as: UTF8.self))
+    let enrolled = try await hub.client.selfEnroll(primaryUser: "someone")
+    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) { client in
+        try await blocking { try client.enroll(enrolled, primaryUser: "someone") }
+    }
+    let expected = fields.merging(seeds) { $1 }.merging(["node_id": id, "primary_user": "someone"]) { $1 }
+    #expect(json["params"] as? [String: String] == expected)
+}
+
+/// The client asks once, says what is wrong and names nothing from the answer.
+@Test(arguments: [
+    (#""nats_url":"nats://10.6.0.1:4222""#, "{}", "The Hub's enrollment answer has no node key."),
+    (#""nats_url":"nats://10.6.0.1:4222""#, #"{"nats_seed":"synthetic-seed","node_seed":"synthetic-other"}"#,
+     "The Hub's enrollment answer has two different node keys."),
+    (#""hub_url":"https://synthetic-user@hub.orbit""#, #"{"node_seed":"synthetic-seed"}"#,
+     "The Hub's enrollment answer has an invalid Hub address."),
+    (#""nats_url":7"#, #"{"nats_seed":"synthetic-seed"}"#, "The Hub returned an unexpected response."),
+])
+func anUnusableEnrollmentFailsClearly(field: String, credentials: String, reason: String) async throws {
+    let hub = EnrollmentHub.client(
+        answer: #"{"data":{"node":"mac","ip":"10.6.0.7","subject_prefix":"orbit",\#(field)},"credentials":\#(credentials)}"#)
+    let error = await #expect(throws: AgentClientError.self) {
+        try await hub.client.selfEnroll(primaryUser: "someone")
+    }
+    #expect(error?.localizedDescription == reason)
+    #expect(!String(reflecting: error).contains("synthetic"))
+    #expect(hub.received().count == 1)
 }
 
 @Test(arguments: ["a", "_", "_svc-1", "a23456789012345678901234567890_-"])

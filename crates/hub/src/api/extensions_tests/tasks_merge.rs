@@ -492,9 +492,7 @@ async fn pull(
     Json(pr).into_response()
 }
 
-/// Every open pull request the fixture serves from [`GitHub::pulls`].
-/// `PATCH /pulls/{number}` with a `title` and `body` changes the text. With `{"state": "closed"}` it closes an open pull request; one that merged is refused with
-/// `422`, as GitHub refuses it.
+/// A patch changes only the supplied text fields. Closing a merged pull request returns `422`.
 async fn close_pull(
     State(github): State<MockGitHub>,
     Path(number): Path<u64>,
@@ -504,14 +502,17 @@ async fn close_pull(
     use axum::http::StatusCode as Status;
     use axum::response::IntoResponse as _;
     token_auth(&headers);
-    if body.get("title").is_some() {
+    if body.get("title").is_some() || body.get("body").is_some() {
         let mut github = github.lock().unwrap();
         if github.text_fails {
             return Status::INTERNAL_SERVER_ERROR.into_response();
         }
         let pull = github.pulls.get_mut(&number).unwrap();
-        pull["title"] = body["title"].clone();
-        pull["body"] = body["body"].clone();
+        for field in ["title", "body"] {
+            if let Some(value) = body.get(field) {
+                pull[field] = value.clone();
+            }
+        }
         return Json(pull.clone()).into_response();
     }
     assert_eq!(body, json!({"state": "closed"}));

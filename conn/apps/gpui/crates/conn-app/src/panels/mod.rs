@@ -3511,7 +3511,7 @@ impl RightPanel {
         let database_busy = self
             .database
             .as_ref()
-            .is_some_and(|database| database.read(cx).has_active_or_unsaved_query());
+            .is_some_and(|database| database.read(cx).has_active_or_unsaved_query(cx));
         #[cfg(not(feature = "panel-database"))]
         let database_busy = false;
         BusySubsystems {

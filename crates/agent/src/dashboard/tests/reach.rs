@@ -248,7 +248,7 @@ async fn dashboard_keeps_what_it_could_read_beside_what_it_could_not() {
         let labels = format!("epoch=\"e2\",kind=\"k{kind}\",node=\"*\",status=\"failed\"");
         world.series.push((
             format!("{OPERATIONS}{{job=\"event-counters\",instance=\"hub\",{labels}}}"),
-            Vec::new(),
+            vec![(at(NOW) - 60, 0.0)],
         ));
     }
     let source = Backend::StandIn.store(world).await;

@@ -567,3 +567,9 @@ export const panels = [
   "Mission Control",
 ] as const;
 export type Panel = (typeof panels)[number];
+/** The panels that can be in a window of their own. The others are only in a thread's right panel. */
+export const groupPanels = ["Mission Control", "Browser", "Database", "MCP", "API", "Devices"] as const satisfies readonly Panel[];
+export type GroupPanel = (typeof groupPanels)[number];
+export const canGroup = (panel: string): panel is GroupPanel => (groupPanels as readonly string[]).includes(panel);
+/** A panel's name in the URL. */
+export const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");

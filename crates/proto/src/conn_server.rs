@@ -234,6 +234,9 @@ impl ConnServerPin {
 /// session token or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnServerObservation {
+    /// Last host registration problem, independent of the installed release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<HostConnServerProblem>,
     /// Independent Linux service. Absent on older agents and nodes without the service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostConnServerObservation>,
@@ -250,6 +253,17 @@ pub struct ConnServerObservation {
     /// An Instance the Orbit Agent has not reconciled since it started, or that stopped, has no entry.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instances: BTreeMap<u64, InstanceConnServer>,
+}
+
+/// Safe to report to the Hub. Never include discovery output or session details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostConnServerProblem {
+    PermissionDenied,
+    Missing,
+    Unavailable,
+    #[serde(other)]
+    Unknown,
 }
 
 /// An unreadable service reports Unknown. A confirmed absence omits the host.

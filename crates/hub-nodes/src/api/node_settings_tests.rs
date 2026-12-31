@@ -1313,11 +1313,23 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
     for flag in [true, false] {
         let mut report = observed.clone();
         report.reboot_required = flag;
+        report.conn_server_observation = flag.then(|| {
+            serde_json::from_value(json!({
+                "install": "unknown", "problem": "permission_denied"
+            }))
+            .unwrap()
+        });
         app_state.node_states.record(report, Utc::now());
         for path in ["/api/v1/nodes/beast", "/api/v1/nodes/beast/doctor"] {
             let (status, reply) = call(&test, Method::GET, path, None).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
             assert_eq!(reply["data"]["reboot_required"], flag);
+            assert_eq!(
+                reply["data"]
+                    .get("conn_server_problem")
+                    .and_then(Value::as_str),
+                flag.then_some("permission_denied")
+            );
             assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
             // No live presence heartbeat: the fresh report's network health is unknown, not failing.
             for signal in ["wireguard", "broker"] {
@@ -2046,36 +2058,36 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
     assert_eq!(show_beast["data"]["task_slots_used"], 1);
 
     // A nested-fleet Project's task Instance takes two slots, a feature Instance of it none.
-    let used = async |wanted: usize| {
-        let (st, shown) = call(&s, Method::GET, "/api/v1/nodes/quad", None).await;
+    let used = async |node: &str, wanted: usize| {
+        let (st, shown) = call(&s, Method::GET, &format!("/api/v1/nodes/{node}"), None).await;
         assert_eq!(st, StatusCode::OK, "{shown}");
         assert_eq!(shown["data"]["task_slots_used"], wanted, "{shown}");
         let (st, listed) = call(&s, Method::GET, "/api/v1/nodes", None).await;
         assert_eq!(st, StatusCode::OK, "{listed}");
         let nodes = listed["data"].as_array().unwrap();
-        let quad = nodes.iter().find(|n| n["name"] == "quad").unwrap();
-        assert_eq!(quad["task_slots_used"], wanted, "{quad}");
+        let listed = nodes.iter().find(|n| n["name"] == node).unwrap();
+        assert_eq!(listed["task_slots_used"], wanted, "{listed}");
     };
     let power = async |id: i64, power: &str| {
         db::instances::set_power(id, power, now).await.unwrap();
     };
     let (asleep, awake) = (db::instances::power::ASLEEP, db::instances::power::AWAKE);
-    used(0).await;
+    used("quad", 0).await;
     add(orbit, "quad", "default", None, false).await;
     let first = add(orbit, "quad", "task-5", None, true).await;
-    used(2).await;
+    used("quad", 2).await;
     let second = add(orbit, "quad", "task-6", None, true).await;
-    used(4).await;
+    used("quad", 4).await;
     power(second, asleep).await;
     let plain = [
         add_instance("quad", "task-7", Some(def), true).await,
         add_instance("quad", "task-8", Some(def), true).await,
     ];
-    used(4).await;
+    used("quad", 4).await;
     for id in [first, plain[0], plain[1]] {
         power(id, asleep).await;
     }
-    used(0).await;
+    used("quad", 0).await;
     // A pending wake holds slots for admission only. Usage follows once the Instance is awake.
     let wake = crate::operations::record(
         "quad",
@@ -2084,7 +2096,7 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
     )
     .await
     .unwrap();
-    used(0).await;
+    used("quad", 0).await;
     assert_eq!(
         crate::extensions::taken_linux_task_slots("quad", None)
             .await
@@ -2093,7 +2105,45 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
         "{wake:?}"
     );
     power(first, awake).await;
-    used(2).await;
+    used("quad", 2).await;
+
+    // The same Project uses one slot per awake macOS task VM.
+    db::access::insert_operator_node("mac", "10.44.0.8", "macos", now)
+        .await
+        .unwrap();
+    let vm = async |name: &str, task: bool| {
+        let id = add(orbit, "mac", name, None, task).await;
+        db::instances::set_vm_template(id, "template")
+            .await
+            .unwrap();
+        id
+    };
+    vm("feature", false).await;
+    let caller = vm("restricted-feature", false).await;
+    db::instances::restrict_guest(caller, db::instances::RestrictedGuestOwner::Caller)
+        .await
+        .unwrap();
+    used("mac", 0).await;
+    let first_vm = vm("first-vm", true).await;
+    for status in [
+        db::instances::status::CREATING,
+        db::instances::status::ACTIVE,
+        db::instances::status::DESTROYING,
+    ] {
+        db::instances::set_status(first_vm, status, now)
+            .await
+            .unwrap();
+        used("mac", 1).await;
+    }
+    let second_vm = vm("second-vm", true).await;
+    used("mac", 2).await;
+    power(second_vm, asleep).await;
+    used("mac", 1).await;
+    db::instances::set_status(first_vm, db::instances::status::FAILED, now)
+        .await
+        .unwrap();
+    used("mac", 0).await;
+    used("quad", 2).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

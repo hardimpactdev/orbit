@@ -9,7 +9,10 @@ use conn_contract::{
     AgentPanelRequest, AgentPanelResponse, SaveTestLoginInput, ScheduledTask,
     ScheduledTaskListResult, TestLoginList, TestLoginSecrets, TestLoginSummary,
     TestLoginSummaryCreatedBy,
-    source::{DesktopPanelResponse, FilesAction},
+    source::{
+        DesktopPanelResponse, FilesAction, OpenPanel, OpenPanelGroup, PanelGroupAction,
+        PanelGroupAnswer,
+    },
 };
 use conn_engine::BoxFuture;
 use serde_json::Value;
@@ -193,6 +196,34 @@ pub struct PanelPortError {
     pub message: String,
 }
 
+/// The answer of the one Mac that carried a group action out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelGroupReply {
+    pub mac: String,
+    pub answer: PanelGroupAnswer,
+}
+
+/// What the connected Macs have open: the calling thread's tabs, and every group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenPanels {
+    pub macs: Vec<MacPanels>,
+    /// The Macs whose panels are missing here.
+    pub unanswered: Vec<SilentMac>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacPanels {
+    pub mac: String,
+    pub tabs: Vec<OpenPanel>,
+    pub groups: Vec<OpenPanelGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SilentMac {
+    pub mac: String,
+    pub reason: String,
+}
+
 /// Desktop panel broker operations used by `/mcp` tools (`panel_*`, `database_query`,
 /// `mcp_connect`, `mcp_call`, `files_*`, `preview_*`).
 pub trait PanelsPort: Send + Sync {
@@ -214,4 +245,29 @@ pub trait PanelsPort: Send + Sync {
         files_action: Option<FilesAction>,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<DesktopPanelResponse, PanelPortError>>;
+
+    // The operations below reach only the desktops that answer group actions, and fail with
+    // `no_desktop` without one.
+
+    /// Opens a new window on exactly one Mac: the one named `mac`, or the only one there is.
+    fn open_window(
+        &self,
+        request: AgentPanelRequest,
+        action: PanelGroupAction,
+        mac: Option<String>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<PanelGroupReply, PanelPortError>>;
+    /// Asks every Mac to act on the id in `action`. The one that has it acts and answers.
+    fn ask_owner(
+        &self,
+        request: AgentPanelRequest,
+        action: PanelGroupAction,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<PanelGroupReply, PanelPortError>>;
+    /// What every Mac has open. A Mac that does not answer is named in the result.
+    fn open_panels(
+        &self,
+        request: AgentPanelRequest,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenPanels, PanelPortError>>;
 }

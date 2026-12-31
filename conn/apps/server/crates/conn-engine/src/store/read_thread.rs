@@ -13,11 +13,13 @@ impl Store {
     pub(crate) fn thread_projection(&self, thread_id: &str) -> StoreResult<Option<Value>> {
         self.reader().thread_projection(thread_id)
     }
+}
 
+impl super::Tx<'_> {
     /// Runs that were live when the store was last written: `(thread_id, run)`.
     pub(crate) fn unfinished_runs(&self) -> StoreResult<Vec<(String, Value)>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT thread_id, body FROM entities WHERE kind = 'runs'
                  AND json_extract(body, '$.status') IN ('preparing','queued','starting','running','waiting')",
@@ -35,7 +37,7 @@ impl Store {
     /// process that ran them is gone.
     pub(crate) fn threads_with_background_rosters(&self) -> StoreResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT DISTINCT thread_id FROM entities WHERE kind = 'providerThreads'
                  AND json_array_length(body, '$.pendingBackgroundTasks') > 0",
@@ -50,7 +52,7 @@ impl Store {
     /// Threads with a provider-native subagent still open: no process is left to end it.
     pub(crate) fn threads_with_live_native_subagents(&self) -> StoreResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .sql()
             .prepare(
                 "SELECT DISTINCT thread_id FROM entities WHERE kind = 'subagents'
                  AND json_extract(body, '$.origin') = 'provider_native'

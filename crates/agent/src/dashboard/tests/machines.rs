@@ -2,7 +2,7 @@
 
 use orbit_proto::dashboard::{Disk, Forecast, MachineUse, NoForecast};
 
-use super::*;
+use super::{super::machines::MAX_VOLUMES, *};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const START: &str = "2026-12-22T00:00:00Z";
@@ -462,7 +462,10 @@ async fn uses(backend: Backend) {
     close(linux.cpu.current.value, 0.4);
     close(linux.cpu.previous.value, 0.2);
     assert_eq!(linux.cpu.previous.coverage, Coverage::Complete);
-    assert_eq!(linux.cpu.change, None);
+    // The hour of the reboot is left out, and the others compare.
+    assert_eq!(linux.cpu.current.coverage, Coverage::Incomplete);
+    let change = linux.cpu.change.unwrap();
+    close(Some(change.difference), 0.2);
     let missed = vec![Reason::MissedScrapes];
     let (value, coverage, reasons) = bucket(&linux.cpu, "2026-12-30T01:00:00Z");
     close(value, 0.4);
@@ -477,7 +480,7 @@ async fn uses(backend: Backend) {
     close(mac.memory.current.value, 0.5);
     close(mac.cpu.current.value, 0.1);
     let change = mac.memory.change;
-    assert_eq!(change, None, "the current window is not complete");
+    assert_eq!(change, None, "the current window misses three hours");
 
     // The hour the Mac was off is a gap, and those it was on for most and for less than half of are told apart.
     let gone = (None, Coverage::Gap, missed.clone());
@@ -541,6 +544,77 @@ async fn dashboard_shows_how_busy_each_machine_is_and_forecasts_only_steady_grow
 #[ignore = "runs a real Prometheus"]
 async fn dashboard_shows_the_same_of_machines_with_a_real_prometheus() {
     uses(Backend::Prometheus).await;
+}
+
+/// A machine whose exporter saw `old` mounts come and go before the last week and has `recent` ones in it, beside its root.
+fn mounts(old: usize, recent: usize) -> World {
+    let mut world = World::new("2026-10-31T00:00:00Z", |_| false).volume(
+        ("app-dev", 9),
+        ("vda1", "/", "ext4"),
+        false,
+        |_| 100.0,
+        |t| Some(80.0 - 0.5 * (t - at("2026-10-31T00:00:00Z")) as f64 / DAY as f64),
+    );
+    world = world.exports(
+        "node_exporter_build_info",
+        "node=\"app-dev\",instance=\"10.44.0.9:9100\",version=\"1\"",
+        |_| Some(1.0),
+    );
+    for i in 0..old + recent {
+        let labels = format!(
+            "node=\"app-dev\",instance=\"10.44.0.9:9100\",device=\"/dev/s{i}\",mountpoint=\"/mnt/{i}\",fstype=\"ext4\""
+        );
+        let seen = at(NOW)
+            - if i < old {
+                8 * DAY + i as i64 * 60
+            } else {
+                2 * DAY
+            };
+        world.series.push((
+            format!("node_filesystem_size_bytes{{job=\"node_exporter\",{labels}}}"),
+            vec![(seen, GIB)],
+        ));
+    }
+    world
+}
+
+/// The volumes are read as the period ends and a week before it, so the mounts of the two periods before that count for none of
+/// them, and every period has the same.
+async fn volumes(backend: Backend) {
+    let ask = async |source: &super::Source, period| {
+        let query = query(NODE, period);
+        let reply = source.ask(&query).await;
+        assert_eq!(reply.fault(&query), None);
+        reply.machines[0].disk.clone()
+    };
+    let periods = [Period::Day, Period::Week, Period::Month];
+    let (many, full, over) = futures::join!(
+        backend.store(mounts(MAX_VOLUMES + 1, 5)),
+        // With the root these are the most there may be.
+        backend.store(mounts(1, MAX_VOLUMES - 1)),
+        backend.store(mounts(1, MAX_VOLUMES)),
+    );
+    for period in periods {
+        let disk = ask(&many, period).await;
+        assert_eq!(disk, ask(&many, Period::Day).await, "{period:?}");
+        let volume = disk.fullest.unwrap();
+        assert_eq!(volume.mountpoint, "/");
+        assert!(matches!(volume.forecast, Forecast::Full { .. }));
+        assert!(ask(&full, period).await.fullest.is_some(), "{period:?}");
+        let refused = Disk::gap(Reason::TooLarge);
+        assert_eq!(ask(&over, period).await, refused, "{period:?}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_reads_the_same_disks_in_every_period() {
+    volumes(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_reads_the_same_disks_with_a_real_prometheus() {
+    volumes(Backend::Prometheus).await;
 }
 
 /// However many machines there are, the number of queries is the same.
@@ -616,7 +690,9 @@ async fn moves(backend: Backend) {
         // Four and a half hours at one share, and the rest of 23 hours and 42 minutes at the other.
         near(series.current.value, (4.5 * 0.2 + 19.2 * 0.8) / 23.7);
         assert_eq!(series.current.coverage, Coverage::Incomplete);
-        assert_eq!(series.change, None);
+        // Without the hour of the move.
+        let change = series.change.map(|change| change.difference);
+        near(change, (4.0 * 0.2 + 18.7 * 0.8) / 22.7 - 0.2);
     }
 }
 
@@ -850,7 +926,9 @@ async fn returns(backend: Backend) {
         assert_eq!(&reasons, &moved, "{name}: {value:?}");
         near(value, cpu, &format!("CPU of {name}"));
         assert_eq!(coverage, Coverage::Incomplete);
-        assert_eq!(machine.cpu.change, None);
+        // One hour of a day may be left out, and not two. Of the month before nothing is known.
+        let compared = !["back", "across"].contains(&name);
+        assert_eq!(machine.cpu.change.is_some(), compared, "{name}");
     }
     // One day of eight and a half has twice the share of the others.
     let back = &months.machines[0].cpu.current;

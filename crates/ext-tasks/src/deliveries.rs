@@ -27,7 +27,7 @@ use crate::{
     tasks, workflow,
 };
 
-/// How long one agent turn runs before its owner is told once.
+/// How long a turn can go without observable progress before its owner is told.
 pub(crate) const LONG_TURN: Duration = Duration::from_mins(15);
 
 /// Whom a task last told what.
@@ -122,13 +122,19 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     let same = told
         .as_ref()
         .is_some_and(|told| Some(&told.owner) == task.owner.as_ref());
-    let kinds = if same {
-        facts.events(told.as_ref().and_then(|told| told.seen.as_ref()))
+    let kind = if same {
+        facts.event(told.as_ref().and_then(|told| told.seen.as_ref()))
     } else {
         if let Some(told) = &told {
-            unbind(&told.owner, task, &facts).await?;
+            enqueue(
+                &told.owner,
+                task,
+                TaskEventKind::OwnerUnbound,
+                facts.unbound(),
+            )
+            .await?;
         }
-        vec![TaskEventKind::StateChanged]
+        Some(TaskEventKind::StateChanged)
     };
     let Some(owner) = &task.owner else {
         sql("DELETE FROM task_delivery_states WHERE task_id = ?1")?
@@ -138,12 +144,10 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
             .map_err(store::Error::from)?;
         return Ok(());
     };
-    if kinds.is_empty() {
+    let Some(kind) = kind else {
         return Ok(());
-    }
-    for kind in kinds {
-        enqueue(owner, kind, facts.told(kind)).await?;
-    }
+    };
+    enqueue(owner, task, kind, facts.told(kind)).await?;
     let seen = serde_json::to_string(facts.seen())
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
     sql(
@@ -162,36 +166,49 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     Ok(())
 }
 
-/// Tells `owner` that `task` left it, in the caller's transaction. That replaces what `owner` was not told yet: an event
-/// from before would wake it for a task it no longer steers. The rows of an earlier task with this one's ID stay.
-async fn unbind(owner: &Owner, task: &Row, facts: &Facts) -> HostResult<()> {
+/// Replace only pending snapshots of this task lifetime. A silent update must leave any wake or settlement intact.
+async fn enqueue(
+    owner: &Owner,
+    row: &Row,
+    kind: TaskEventKind,
+    task: DeliveredTask,
+) -> HostResult<()> {
+    enqueue_at(owner, row, kind, task, Utc::now()).await
+}
+
+async fn enqueue_at(
+    owner: &Owner,
+    row: &Row,
+    kind: TaskEventKind,
+    task: DeliveredTask,
+    created_at: DateTime<Utc>,
+) -> HostResult<()> {
     sql("DELETE FROM task_deliveries
-         WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 AND task_id = ?3 AND created_at >= ?4")?
+         WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2 AND task_id = ?3 AND created_at >= ?4
+           AND (?5 OR kind = 'state_changed')")?
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
-    .bind(task.id)
-    .bind(store::ts(task.created_at))
+    .bind(row.id)
+    .bind(store::ts(row.created_at))
+    .bind(kind.wakes() || kind == TaskEventKind::OwnerUnbound)
     .statement()
     .await
     .map_err(store::Error::from)?;
-    enqueue(owner, TaskEventKind::OwnerUnbound, facts.unbound()).await
-}
-
-/// Adds one event to the outbox, in the caller's transaction, and sends it once that commits.
-async fn enqueue(owner: &Owner, kind: TaskEventKind, task: DeliveredTask) -> HostResult<()> {
     let text = serde_json::to_string(&task)
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
+    let now = Utc::now();
     sql(
         "INSERT INTO task_deliveries
              (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)",
     )?
     .bind(task.task_id)
     .bind(&owner.environment_id)
     .bind(&owner.thread_id)
     .bind(kind.as_str())
     .bind(text)
-    .bind(store::ts(Utc::now()))
+    .bind(store::ts(now))
+    .bind(store::ts(created_at))
     .statement()
     .await
     .map_err(store::Error::from)?;
@@ -209,7 +226,7 @@ pub(crate) async fn deleting(task: &Row) -> HostResult<()> {
     let told = told(task.id).await?;
     if let Some(owner) = told.map(|told| told.owner).as_ref().or(task.owner.as_ref()) {
         let facts = Facts::read(task).await?;
-        unbind(owner, task, &facts).await?;
+        enqueue(owner, task, TaskEventKind::OwnerUnbound, facts.unbound()).await?;
     }
     Ok(())
 }
@@ -222,22 +239,8 @@ pub(crate) async fn deleted(task: &Row) -> HostResult<()> {
     }
 }
 
-/// Tells the owner of `task`, which waits at a gate, that its task instance woke, in the caller's transaction. Boxed: the
-/// end of every wake awaits it.
-pub(crate) fn woken(task: i64) -> BoxFuture<'static, HostResult<()>> {
-    Box::pin(async move {
-        observe(task).await?;
-        let row = tasks::find(task).await?;
-        let Some(owner) = row.owner.as_ref().filter(|_| row.ended_at.is_none()) else {
-            return Ok(());
-        };
-        let kind = TaskEventKind::InstanceReady;
-        enqueue(owner, kind, Facts::read(&row).await?.told(kind)).await
-    })
-}
-
-/// Tells the owner of each task once about an agent turn that has run for more than `limit` at `now`. A turn is one
-/// accepted run: the next one counts from its own start, and an owner bound during the same one is not told again.
+/// Tell the owner once per accepted run after more than `limit` without progress.
+/// A change of owner during the same run does not repeat the wake.
 pub(crate) async fn long_turns(now: DateTime<Utc>, limit: Duration) -> HostResult<()> {
     let owned: Vec<i64> = sql("SELECT id FROM tasks
          WHERE owner_thread_id IS NOT NULL AND parent_id IS NULL AND status IN ('running', 'reviewing', 'waiting_for_review')
@@ -254,6 +257,59 @@ pub(crate) async fn long_turns(now: DateTime<Utc>, limit: Duration) -> HostResul
     Ok(())
 }
 
+/// Whether a `turn_stalled` queued at `queued` still reflects an inactive run whose latest progress is `last_progress_at`.
+pub(super) fn stall_still_live(
+    queued: DateTime<Utc>,
+    last_progress_at: DateTime<Utc>,
+    limit: Duration,
+) -> bool {
+    (queued - last_progress_at)
+        .to_std()
+        .is_ok_and(|elapsed| elapsed > limit)
+}
+
+/// Clears the stall marker for a run whose undelivered `turn_stalled` wake became obsolete
+/// because the run resumed progress before delivery, so a later genuine stall still wakes.
+pub(super) async fn release_obsolete_stall(task: i64, queued: DateTime<Utc>) -> HostResult<()> {
+    let Some(turn) = workflow::gate::standing(task).await?.turn else {
+        return Ok(());
+    };
+    if stall_still_live(queued, turn.last_progress_at, LONG_TURN) {
+        return Ok(());
+    }
+    sql("DELETE FROM task_stalled_runs WHERE task_id = ?1 AND run_id = ?2")?
+        .bind(task)
+        .bind(&turn.run_id)
+        .statement()
+        .await
+        .map_err(store::Error::from)?;
+    Ok(())
+}
+
+async fn has_obsolete_pending_stall(
+    owner: &Owner,
+    row: &Row,
+    last_progress_at: DateTime<Utc>,
+    limit: Duration,
+) -> HostResult<bool> {
+    let Some(created_at) = sql("SELECT created_at FROM task_deliveries
+         WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
+           AND task_id = ?3 AND kind = 'turn_stalled' AND created_at >= ?4
+         ORDER BY sequence DESC LIMIT 1")?
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .bind(row.id)
+    .bind(store::ts(row.created_at))
+    .scalar::<String>()
+    .await
+    .map_err(store::Error::from)?
+    else {
+        return Ok(false);
+    };
+    let queued = store::parse_time(&created_at)?;
+    Ok(!stall_still_live(queued, last_progress_at, limit))
+}
+
 async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult<()> {
     let Some(row) = store::get(task).await? else {
         return Ok(());
@@ -261,7 +317,7 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
     let Some(turn) = workflow::gate::standing(task).await?.turn else {
         return Ok(());
     };
-    let Some(elapsed) = (now - turn.accepted_at)
+    let Some(elapsed) = (now - turn.last_progress_at)
         .to_std()
         .ok()
         .filter(|elapsed| *elapsed > limit)
@@ -285,18 +341,18 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
     .update()
     .await
     .map_err(store::Error::from)?;
-    if first == 0 {
+    if first == 0 && !has_obsolete_pending_stall(owner, &row, turn.last_progress_at, limit).await? {
         return Ok(());
     }
     let mut event = Facts::read(&row).await?.told(TaskEventKind::TurnStalled);
     event.summary = Some(format!(
-        "{}: the {} turn has run for {} minutes (stage {}).",
+        "{}: the {} turn has made no progress for {} minutes (stage {}).",
         event.task_key,
         turn.role.as_str(),
         elapsed.as_secs() / 60,
         event.stage
     ));
-    enqueue(owner, TaskEventKind::TurnStalled, event).await
+    enqueue_at(owner, &row, TaskEventKind::TurnStalled, event, now).await
 }
 
 #[cfg(test)]

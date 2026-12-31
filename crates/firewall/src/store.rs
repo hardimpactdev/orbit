@@ -278,6 +278,7 @@ impl<N: Netfilter> Firewall<N> {
             ssh_ports: Some(self.policy.ssh_ports.iter().copied().collect()),
             access: None,
             switch: None,
+            unconfirmed: None,
             pending: false,
             busy: false,
         })

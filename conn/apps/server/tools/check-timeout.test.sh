@@ -32,14 +32,16 @@ echo "$1 HOME=$HOME TMPDIR=${TMPDIR:-}" >>"$CACHE_LOG"
 exit 2
 STUB
 chmod +x "$scratch/sccache"
-mkdir "$scratch/outer-tmp"
-CACHE_LOG="$scratch/cache.log" RUSTC_WRAPPER="$scratch/sccache" TMPDIR="$scratch/outer-tmp" bash -c '
+mkdir "$scratch/outer-home" "$scratch/outer-tmp"
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  CACHE_LOG="$scratch/cache.log" RUSTC_WRAPPER="$scratch/sccache" \
+  HOME="$scratch/outer-home" TMPDIR="$scratch/outer-tmp" bash -c '
   group=lint
   . tools/check-lib.sh
   run lint 5 "a build" sh -c '\''echo "build TMPDIR=$TMPDIR" >>"$CACHE_LOG"'\''
   [ "${#passed[@]}" -eq 1 ]
 ' >/dev/null
-[ "$(sed -n 1p "$scratch/cache.log")" = "--start-server HOME=$HOME TMPDIR=$scratch/outer-tmp" ]
+[ "$(sed -n 1p "$scratch/cache.log")" = "--start-server HOME=$scratch/outer-home TMPDIR=$scratch/outer-tmp" ]
 grep -Eq '^build TMPDIR=/tmp/conn-canary\.' <<<"$(sed -n 2p "$scratch/cache.log")"
 printf 'PASS: the compiler cache starts in the caller environment\n'
 

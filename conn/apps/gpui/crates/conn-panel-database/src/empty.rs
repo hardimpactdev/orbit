@@ -12,7 +12,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Role, SharedString, Styled, Window, div, px,
+    AnyElement, App, Context, IntoElement, ParentElement, Role, SharedString, Styled, Window, div,
+    px,
 };
 
 use super::DatabasePanel;
@@ -30,12 +31,10 @@ const PICK_TOP_PAD_PX: f32 = 16.0;
 
 impl DatabasePanel {
     /// Connections the picker lists: the `.env` one, then the saved ones.
-    fn known_connections(&self) -> Vec<PanelConnection> {
+    fn known_connections(&self, cx: &App) -> Vec<PanelConnection> {
         let mut known = Vec::new();
         known.extend(self.env_connection.clone());
-        if let Some(key) = self.project_key.as_deref() {
-            known.extend_from_slice(self.store.saved_connections(key));
-        }
+        known.extend_from_slice(self.saved_connections(cx));
         known
     }
 
@@ -44,13 +43,13 @@ impl DatabasePanel {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let known = self.known_connections();
+        let known = self.known_connections(cx);
         // A locked Vault may hold databases, so it keeps the list (and its Unlock row) in play.
         let vault_waiting = matches!(
             self.vault_status,
             Some(VaultErrorKind::Locked | VaultErrorKind::Error)
         );
-        // The empty state is only for a project with no database at all.
+        // The empty state is only for a project, or General, with no database at all.
         if known.is_empty() && self.vault_connections.is_empty() && !vault_waiting {
             return self.render_no_database(window, cx);
         }
@@ -59,21 +58,27 @@ impl DatabasePanel {
 
     fn render_no_database(&self, window: &Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let entity = cx.entity();
-        let description = vec![
-            empty_state::word("This"),
-            empty_state::word("project's"),
-            empty_state::code(".env", ""),
-            empty_state::word("has"),
-            empty_state::word("no"),
-            empty_state::code("DB_CONNECTION", "."),
-        ]
-        .into_iter()
-        .chain(
-            "Connect a database to browse its tables and run read-only queries."
-                .split(' ')
-                .map(empty_state::word),
-        )
-        .collect();
+        // General has no `.env` to miss a database in.
+        let no_env = if self.is_general() {
+            Vec::new()
+        } else {
+            vec![
+                empty_state::word("This"),
+                empty_state::word("project's"),
+                empty_state::code(".env", ""),
+                empty_state::word("has"),
+                empty_state::word("no"),
+                empty_state::code("DB_CONNECTION", "."),
+            ]
+        };
+        let description = no_env
+            .into_iter()
+            .chain(
+                "Connect a database to browse its tables and run read-only queries."
+                    .split(' ')
+                    .map(empty_state::word),
+            )
+            .collect();
         empty_state::render_empty_state(
             window,
             &self.tokens,
@@ -139,7 +144,14 @@ impl DatabasePanel {
             let mut section = v_flex()
                 .id("db-pick-connections")
                 .test_support()
-                .a11y_group("panel.database.pick.connections", "Project connections")
+                .a11y_group(
+                    "panel.database.pick.connections",
+                    if self.is_general() {
+                        "Saved connections"
+                    } else {
+                        "Project connections"
+                    },
+                )
                 .w_full()
                 .max_w(px(LIST_MAX_WIDTH_PX))
                 .gap(px(2.0))

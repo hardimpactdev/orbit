@@ -688,6 +688,63 @@ async fn name_identity(state: &IpcState, req: &mut IpcRequest) -> Result<(), Str
     Ok(())
 }
 
+/// What an enrollment says about how the Mac reaches its Hub, and the node's one private key. It has no `Debug`.
+struct HubAccess<'a> {
+    nats_url: Option<&'a str>,
+    hub_url: Option<&'a str>,
+    hub_public_key: Option<String>,
+    seed: &'a str,
+}
+
+impl<'a> HubAccess<'a> {
+    /// Reads what the Hub answered. An answer with a NATS address and `nats_seed` needs nothing more, which is all that a
+    /// Hub from before `hub_url` and `node_seed` says. Any other needs `hub_url`, `hub_public_key` and `node_seed`. No
+    /// error repeats a value.
+    fn read(params: &'a Value) -> Result<Self, String> {
+        let text = |name: &str| match &params[name] {
+            Value::Null => Ok(None),
+            value => value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(Some)
+                .ok_or_else(|| format!("params.{name} must be a nonempty string")),
+        };
+        let (nats_url, nats_seed) = (text("nats_url")?, text("nats_seed")?);
+        let (hub_url, node_seed) = (text("hub_url")?, text("node_seed")?);
+        let hub_public_key = text("hub_public_key")?
+            .map(|key| {
+                orbit_proto::bulk::parse_hub_key(key)
+                    .map(|key| orbit_proto::bulk::encode_hub_key(&key))
+                    .ok_or("params.hub_public_key must be the Hub's public key")
+            })
+            .transpose()?;
+        if nats_seed.is_some() && node_seed.is_some() && nats_seed != node_seed {
+            return Err("params.node_seed and params.nats_seed must be the same key".into());
+        }
+        if nats_url.is_none() || nats_seed.is_none() {
+            for (name, named) in [
+                ("hub_url", hub_url.is_some()),
+                ("hub_public_key", hub_public_key.is_some()),
+                ("node_seed", node_seed.is_some()),
+            ] {
+                if !named {
+                    return Err(format!(
+                        "params.{name} is required without params.nats_url and params.nats_seed"
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            nats_url,
+            hub_url,
+            hub_public_key,
+            seed: node_seed
+                .or(nats_seed)
+                .ok_or("params.node_seed is required")?,
+        })
+    }
+}
+
 fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
     match req.method.as_str() {
         "status" => Ok(status_json(state)),
@@ -697,33 +754,15 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 .filter(|s| orbit_proto::is_subject_token(s))
                 .ok_or("params.node must be a valid node name")?
                 .to_owned();
-            let nats_url = req.params["nats_url"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("params.nats_url is required")?
-                .to_owned();
+            let access = HubAccess::read(&req.params)?;
             let subject_prefix = req.params["subject_prefix"]
                 .as_str()
                 .filter(|s| orbit_proto::is_subject_token(s))
                 .unwrap_or(orbit_proto::DEFAULT_SUBJECT_PREFIX)
                 .to_owned();
-            let nats_seed = req.params["nats_seed"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("params.nats_seed is required")?;
             let user = req.params["primary_user"]
                 .as_str()
                 .ok_or("params.primary_user is required")?;
-            // A Hub from before the key names none, and neither does an earlier Orbit.app: the next converge pins it.
-            let hub_public_key = match &req.params["hub_public_key"] {
-                Value::Null => None,
-                key => Some(
-                    key.as_str()
-                        .and_then(orbit_proto::bulk::parse_hub_key)
-                        .map(|key| orbit_proto::bulk::encode_hub_key(&key))
-                        .ok_or("params.hub_public_key must be the Hub's public key")?,
-                ),
-            };
             let node_id = match &req.params["node_id"] {
                 Value::Null => None,
                 id => Some(
@@ -742,15 +781,17 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 let updated = SavedConfig {
                     node: Some(node.clone()),
                     node_id,
-                    nats_url: Some(nats_url),
+                    nats_url: access.nats_url.map(str::to_owned),
+                    hub_url: access.hub_url.map(str::to_owned),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
-                    hub_public_key,
+                    // Without one, the next converge pins it.
+                    hub_public_key: access.hub_public_key,
                     auto_maintain: saved.auto_maintain,
                     ci_scaleset: saved.ci_scaleset.clone(),
                 };
                 let updated = config::save_settings(&state.state_dir, updated, || {
-                    config::write_nats_seed(&state.state_dir, nats_seed).map(drop)
+                    config::write_nats_seed(&state.state_dir, access.seed).map(drop)
                 })?;
                 *saved = updated.clone();
                 updated
@@ -766,9 +807,10 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
             let updated = SavedConfig {
                 auto_maintain: enabled,
-                // The config file has the last word on it.
+                // The config file has the last word on them.
                 hub_public_key: None,
                 node_id: None,
+                hub_url: None,
                 ..saved.clone()
             };
             *saved = config::save_settings(&state.state_dir, updated, || Ok(()))?;
@@ -1104,6 +1146,250 @@ mod tests {
             answer.unwrap();
             assert_eq!(after.node_id.as_deref(), expected);
             assert_eq!(after.node.as_deref(), Some("mac"));
+        }
+    }
+
+    const NODE_ID: &str = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11";
+
+    /// `base` with each member of `changes` set, or taken out where it is null.
+    fn with(base: &Value, changes: Value) -> Value {
+        let mut params = base.clone();
+        for (name, value) in changes.as_object().unwrap() {
+            if value.is_null() {
+                params.as_object_mut().unwrap().remove(name);
+            } else {
+                params[name] = value.clone();
+            }
+        }
+        params
+    }
+
+    /// An enrollment with a NATS address and a bus address, as the Hub answers it today.
+    fn mixed_enrollment(seed: &str) -> Value {
+        json!({"node": "mac", "node_id": NODE_ID, "subject_prefix": "orbit", "primary_user": "daemon",
+            "nats_url": "nats://10.6.0.1:4222", "nats_seed": seed,
+            "hub_url": "https://hub.example.com:8443", "hub_public_key": "A".repeat(43), "node_seed": seed})
+    }
+
+    fn enroll(state: &IpcState, params: Value) -> Result<Value, String> {
+        let method = "enroll".into();
+        handle_sync(state, &IpcRequest { method, params })
+    }
+
+    /// Every file directly in the state folder, with its mode and content.
+    fn files(state: &IpcState) -> Vec<(PathBuf, u32, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(&state.state_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
+                let content = std::fs::read(&path).unwrap();
+                (path, mode, content)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The NATS pair is enough, and so are the Hub's address, its key and the node's seed. Either way the Mac has one private
+    /// key file, and no answer, event or setting holds the key.
+    #[test]
+    fn an_enrollment_works_with_and_without_nats_fields() {
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let mixed = mixed_enrollment(&seed);
+        let (nats, hub) = (
+            Some("nats://10.6.0.1:4222"),
+            Some("https://hub.example.com:8443"),
+        );
+        for (changes, nats_url, hub_url) in [
+            (json!({}), nats, hub),
+            // A Hub without an origin of its own.
+            (json!({"hub_url": null}), nats, None),
+            // A Hub from before `hub_url` and `node_seed`.
+            (json!({"hub_url": null, "node_seed": null}), nats, None),
+            (json!({"nats_url": null, "nats_seed": null}), None, hub),
+            (json!({"nats_url": null}), None, hub),
+            (json!({"nats_seed": null}), nats, hub),
+            (
+                json!({"nats_url": null, "nats_seed": null, "hub_url": "https://Hub.Example.com:443/"}),
+                None,
+                Some("https://hub.example.com"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = state(dir.path());
+            let enrolled = state.enroll_tx.subscribe();
+            let answer = enroll(&state, with(&mixed, changes.clone())).unwrap();
+
+            let stored = config::load(&state.state_dir).unwrap();
+            assert_eq!(stored.nats_url.as_deref(), nats_url, "{changes}");
+            assert_eq!(stored.hub_url.as_deref(), hub_url, "{changes}");
+            assert_eq!(stored.node_id.as_deref(), Some(NODE_ID));
+            assert_eq!(stored.hub_public_key, Some("A".repeat(43)));
+            assert_eq!(state.saved_clone(), stored);
+            assert_eq!(*enrolled.borrow(), Some(stored));
+
+            let files = files(&state);
+            let [
+                (config_file, config_mode, config),
+                (key_file, key_mode, key),
+            ] = &files[..]
+            else {
+                panic!("the state folder holds {} files", files.len());
+            };
+            assert_eq!(*config_file, config::config_path(&state.state_dir));
+            assert_eq!(*key_file, config::nats_key_path(&state.state_dir));
+            assert_eq!((*config_mode, *key_mode), (0o600, 0o600));
+            assert!(*key == format!("{seed}\n").into_bytes());
+            let event = snapshot_event_json(&state);
+            assert_eq!(event["data"]["status"]["enrolled"], true);
+            for shown in [
+                answer.to_string(),
+                event.to_string(),
+                String::from_utf8(config.clone()).unwrap(),
+            ] {
+                assert!(!shown.contains(&seed), "{changes}");
+            }
+        }
+    }
+
+    /// A refused enrollment writes nothing, whether the Mac is new, has a pin and an identity, or is enrolled. No refusal
+    /// repeats a value.
+    #[test]
+    fn a_refused_enrollment_changes_nothing_and_repeats_no_value() {
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let other = nkeys::KeyPair::new_user().seed().unwrap();
+        let mixed = mixed_enrollment(&seed);
+        let bus = with(&mixed, json!({"nats_url": null, "nats_seed": null}));
+        let refusals = [
+            (&bus, json!({"hub_url": null}), "params.hub_url is required"),
+            (
+                &bus,
+                json!({"hub_public_key": null}),
+                "params.hub_public_key is required",
+            ),
+            (
+                &bus,
+                json!({"node_seed": null}),
+                "params.node_seed is required",
+            ),
+            (&bus, json!({"node_seed": ""}), "params.node_seed must be"),
+            (&bus, json!({"node_seed": 7}), "params.node_seed must be"),
+            (
+                &bus,
+                json!({"node_seed": "synthetic-secret"}),
+                "not a user nkey seed",
+            ),
+            (
+                &bus,
+                json!({"hub_public_key": "synthetic-secret"}),
+                "params.hub_public_key must be",
+            ),
+            (
+                &bus,
+                json!({"node_id": "synthetic-secret"}),
+                "params.node_id must be",
+            ),
+            // Half of the NATS pair is none.
+            (
+                &mixed,
+                json!({"nats_url": null, "hub_url": null}),
+                "params.hub_url is required",
+            ),
+            (
+                &mixed,
+                json!({"nats_url": null, "node_seed": null}),
+                "params.node_seed is required",
+            ),
+            (
+                &mixed,
+                json!({"nats_seed": null, "hub_url": null}),
+                "params.hub_url is required",
+            ),
+            (
+                &mixed,
+                json!({"nats_seed": null, "node_seed": null}),
+                "params.node_seed is required",
+            ),
+            (&mixed, json!({"node_seed": other}), "must be the same key"),
+            (
+                &mixed,
+                json!({"nats_url": null, "nats_seed": other}),
+                "must be the same key",
+            ),
+            // The Hub's address counts beside the NATS pair too.
+            (
+                &mixed,
+                json!({"hub_url": "https://user:synthetic-secret@hub.orbit"}),
+                "hub_url must be",
+            ),
+            (
+                &bus,
+                json!({"hub_url": "https://user:synthetic-secret@hub.orbit"}),
+                "hub_url must be",
+            ),
+            (
+                &bus,
+                json!({"hub_url": "https://hub.orbit/?token=synthetic-secret"}),
+                "hub_url must be",
+            ),
+            (
+                &bus,
+                json!({"hub_url": "nats://hub.orbit:4222"}),
+                "hub_url must be",
+            ),
+        ];
+
+        let new = tempfile::tempdir().unwrap();
+        let pinned = tempfile::tempdir().unwrap();
+        let known = tempfile::tempdir().unwrap();
+        let (new, pinned, known) = (state(new.path()), state(pinned.path()), state(known.path()));
+        config::save_hub_key(&pinned.state_dir, &"A".repeat(43)).unwrap();
+        config::save_node_id(&pinned.state_dir, NODE_ID).unwrap();
+        enroll(&known, bus.clone()).unwrap();
+        for (state, enrolled) in [(&new, false), (&pinned, false), (&known, true)] {
+            let (before, saved) = (files(state), state.saved_clone());
+            let told = state.enroll_tx.borrow().clone();
+            for (base, changes, reason) in &refusals {
+                let refused = enroll(state, with(base, changes.clone())).unwrap_err();
+                // An enrolled Mac may refuse for that alone.
+                assert!(
+                    refused.contains(reason) || (enrolled && refused.contains("already enrolled")),
+                    "{refused}, not {reason}"
+                );
+                for secret in [&seed, &other, "synthetic-secret"] {
+                    assert!(
+                        !refused.contains(secret),
+                        "a refusal for {reason} repeats a value"
+                    );
+                }
+                assert!(
+                    files(state) == before,
+                    "a refusal for {reason} wrote something"
+                );
+                assert_eq!(state.saved_clone(), saved);
+                assert_eq!(*state.enroll_tx.borrow(), told);
+            }
+        }
+        // Another Hub or node than the pinned one, and an enrolled Mac that is asked again with a valid key.
+        let before = files(&pinned);
+        let hub = json!({"hub_public_key": format!("B{}", "A".repeat(42))});
+        let node = json!({"node_id": "0a4c1b5e-93f0-4a07-8d43-5c4f7a1b2c3d"});
+        for changes in [hub, node] {
+            enroll(&pinned, with(&bus, changes)).unwrap_err();
+            assert!(files(&pinned) == before);
+        }
+        let before = files(&known);
+        assert_eq!(
+            enroll(&known, with(&bus, json!({"node_seed": other}))).unwrap_err(),
+            "daemon is already enrolled"
+        );
+        assert!(files(&known) == before);
+
+        // None of it stands in the way of a valid enrollment.
+        for state in [&new, &pinned] {
+            enroll(state, bus.clone()).unwrap();
         }
     }
 
