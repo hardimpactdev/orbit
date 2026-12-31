@@ -409,6 +409,8 @@ pub struct PeerWays<'a> {
     pub peers: &'a SplitPeers,
     /// The services of the worker's release, which the web side dials ([`merge_web_access`]).
     pub services: &'a [ExposedService],
+    /// The ports that they can be on when nobody tells those services ([`possible_ports`]).
+    pub untold: &'a [u16],
     /// Whether the worker gets to the Incus of the web node, where a deploy pushes the workspace.
     pub pushes: bool,
 }
@@ -417,12 +419,23 @@ impl PeerWays<'_> {
     /// The endpoints that the web side dials on the worker.
     #[must_use]
     pub fn to_worker(&self) -> Vec<EndpointNode> {
-        let endpoint = |svc: &ExposedService| EndpointNode {
+        let ports = self.services.iter().map(|svc| svc.host_port);
+        ports.map(|port| self.on_worker(port)).collect()
+    }
+
+    /// The endpoints of the worker that the web side may dial, for all that anybody knows.
+    #[must_use]
+    pub fn may_be_on_worker(&self) -> Vec<EndpointNode> {
+        let ports = self.untold.iter();
+        ports.map(|&port| self.on_worker(port)).collect()
+    }
+
+    fn on_worker(&self, port: u16) -> EndpointNode {
+        EndpointNode {
             node: self.worker_node.to_owned(),
             address: self.peers.worker_peer_v4.to_string(),
-            port: svc.host_port,
-        };
-        self.services.iter().map(endpoint).collect()
+            port,
+        }
     }
 
     /// The endpoint that the worker dials on the web node.
@@ -440,8 +453,16 @@ impl PeerWays<'_> {
 #[derive(Debug, Default)]
 pub struct WorkerServices {
     pub live: Vec<ExposedService>,
-    /// Those that a rollback brings back.
-    pub old: Vec<ExposedService>,
+    /// Those that a rollback brings back. None when the worker's agent does not tell, which is not the same as a release without any.
+    pub old: Option<Vec<ExposedService>>,
+}
+
+/// Every host port that a release of Instance `id` can expose a service on.
+#[must_use]
+pub fn possible_ports(id: i64) -> Vec<u16> {
+    let slots = [ServiceSlot::Primary, ServiceSlot::Secondary];
+    let ports = slots.map(|slot| [ssr_host_port(id, slot), nightwatch_host_port(id, slot)]);
+    ports.concat()
 }
 
 /// Reads the active `exposed_services` recorded on `worker_node` for split Instance `instance_id`
@@ -482,9 +503,9 @@ pub async fn read_worker_services(
     };
     let read = |field: &str| {
         let Some(raw) = out.get(field).filter(|v| !v.is_null()) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        serde_json::from_value(raw.clone()).map_err(|e| {
+        serde_json::from_value(raw.clone()).map(Some).map_err(|e| {
             JobError::coded(
                 "deployment.selection_invalid",
                 format_args!("invalid worker {field} readback: {e}"),
@@ -492,7 +513,7 @@ pub async fn read_worker_services(
         })
     };
     Ok(WorkerServices {
-        live: read("exposed_services")?,
+        live: read("exposed_services")?.unwrap_or_default(),
         old: read("old_exposed_services")?,
     })
 }

@@ -659,6 +659,7 @@ async fn create_phases(
                 node: &i.node,
                 access: &attachments.order["access"],
                 owners: attachments.nodes.clone(),
+                untold: Vec::new(),
             };
             // It publishes the ports of the Instance's Conn Server on its own node, too.
             let _admission = open_paths(state, &[side], &[&i.node]).await?;
@@ -1234,6 +1235,8 @@ pub(crate) struct Side<'a> {
     pub access: &'a Value,
     /// The nodes behind the endpoints of the databases and services in it.
     pub owners: Vec<EndpointNode>,
+    /// Where the container may get, too, though nobody tells ([`paths::Side`]).
+    pub untold: Vec<EndpointNode>,
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
@@ -1254,7 +1257,10 @@ pub(crate) async fn open_paths(
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
-    if !sides.iter().any(|side| reaches(side.access)) {
+    if !sides
+        .iter()
+        .any(|side| reaches(side.access) || !side.untold.is_empty())
+    {
         return match nodes {
             [] => Ok(None),
             _ => paths::admit_again(state, nodes).await.map(Some),
@@ -1268,6 +1274,7 @@ pub(crate) async fn open_paths(
             consumer: side.node,
             access: side.access,
             known: side.owners.iter().cloned().chain(listener).collect(),
+            untold: side.untold.clone(),
         });
     }
     let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened, nodes);
@@ -1494,6 +1501,7 @@ async fn deploy_default(
                 node: &i.node,
                 access: &access,
                 owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
+                untold: Vec::new(),
             };
             let _admission = open_paths(state, &[side], &[]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;

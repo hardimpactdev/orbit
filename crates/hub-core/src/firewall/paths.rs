@@ -434,15 +434,16 @@ where
     let (admission, records, ways) = Box::pin(admit(state, plan)).await?;
     let done = json!({"paths": what, "strict": admission.strict, "awaited": admission.awaited});
     // A recorded step stays as it is, so what a switch changed gets another one.
-    let again = format!("{step}.again");
-    for step in [step, &again] {
-        if operations::load_step(step).await?.as_ref() == Some(&done) {
-            return Ok(admission);
+    let mut free = step.to_owned();
+    for time in 2.. {
+        match operations::load_step(&free).await? {
+            Some(earlier) if earlier == done => return Ok(admission),
+            Some(_) => free = format!("{step}.{time}"),
+            None => break,
         }
     }
     Box::pin(check(state, &admission, records, ways)).await?;
-    let recorded = operations::load_step(step).await?.is_some();
-    operations::record_step(if recorded { &again } else { step }, &done).await?;
+    operations::record_step(&free, &done).await?;
     Ok(admission)
 }
 
@@ -621,6 +622,8 @@ pub struct Side<'a> {
     pub consumer: &'a str,
     pub access: &'a Value,
     pub known: Vec<EndpointNode>,
+    /// Where it may get, too, though nobody tells: no table can be judged for that, only that an operator's rules stop none of it.
+    pub untold: Vec<EndpointNode>,
 }
 
 /// Opens what the containers of `sides` need for their whole access, as `step` of the Operation: an order that may run already, before
@@ -643,12 +646,28 @@ pub async fn open_sides(
             .flat_map(|side| records.endpoints(side.consumer, side.access, &side.known));
         let ways = Ways {
             opened: openings.collect(),
+            unknown: sides
+                .iter()
+                .flat_map(|side| &side.untold)
+                .map(untold)
+                .collect(),
             nodes: nodes.iter().map(|&node| node.to_owned()).collect(),
             ..Ways::default()
         };
         Ok((records, ways))
     };
     open_once(state, step, json!(what), plan).await
+}
+
+fn untold(to: &EndpointNode) -> Unknown {
+    Unknown {
+        node: to.node.clone(),
+        why: format!(
+            "its agent does not say whether port {} is one of those that the other node is about to use; update the agent first",
+            to.port
+        ),
+        at: Some((to.port, to.address.parse().ok())),
+    }
 }
 
 /// The web side of an Instance that moves to another node.

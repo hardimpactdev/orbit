@@ -141,7 +141,8 @@ pub(crate) trait Playbook: Sync {
 
     /// Opens every way that the relocation leads over to the two nodes, or takes its turn there, before it changes anything on them. The
     /// engine keeps the admission until the Operation ended, also over a Hub restart: neither node gets strict access while the role is
-    /// between them. By default the steps of the playbook open what they use themselves.
+    /// between them. A resumed relocation without that admission does it again, so it answers none once it must not wait any more. By
+    /// default the steps of the playbook open what they use themselves.
     fn open<'a>(
         &'a self,
         _movement: &'a Movement,
@@ -394,11 +395,9 @@ impl Movement {
                 require_online(state, from).await?;
             }
             require_online(state, to).await?;
-            // Before the first step: a resumed job may reach neither node while the fleet is between the two.
-            if let Some(admission) = self.playbook.open(self).await? {
-                admission.lasts().await?;
-            }
         }
+        // Before the first step: a resumed job may reach neither node while the fleet is between the two.
+        self.take_turn().await?;
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
             self.playbook.install(self).await?
@@ -432,6 +431,17 @@ impl Movement {
             orbit_hub_core::extensions::reconcile_enabled_runtimes().await;
         }
         Ok(result)
+    }
+
+    /// Does [`Playbook::open`] unless the admission is on record, which alone says that the relocation has it: a Hub of an earlier release
+    /// left none for all that it did, and a relocation that another one continues gave its own back.
+    async fn take_turn(&self) -> Result<(), JobError> {
+        if load_step(db::firewall::ADMITTED).await?.is_none()
+            && let Some(admission) = self.playbook.open(self).await?
+        {
+            admission.lasts().await?;
+        }
+        Ok(())
     }
 
     /// [`Playbook::open`] of a role whose ports move with it, with what the move takes `beside` them.

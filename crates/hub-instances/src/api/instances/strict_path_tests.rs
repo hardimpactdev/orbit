@@ -1396,6 +1396,7 @@ async fn an_operation_that_goes_on_does_not_ask_for_its_open_paths_again(app: Ap
                 node: "web",
                 access: &access,
                 owners: Vec::new(),
+                untold: Vec::new(),
             };
             operations::instances::open_paths(&state, &[side], &[]).await
         };

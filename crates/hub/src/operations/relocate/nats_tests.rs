@@ -1114,3 +1114,161 @@ async fn a_continued_relocation_of_the_broker_waits_for_a_switch_before_the_fenc
     relocated("broker.fence_failed").await;
     assert_eq!(fences(), 2);
 }
+
+/// A relocation from `src` to `dst` as a Hub of an earlier release left it: it recorded how far it got, and no admission to either node.
+/// With `cut_over` the role has moved, and the source is yet to be fenced.
+async fn left_by_an_earlier_hub(cut_over: bool) -> db::Operation {
+    let input = json!({
+        "role": "nats", "from": "src", "local_source": false,
+        "source_address": "10.6.0.10", "destination_address": DESTINATION,
+        "broker_url": URL, "agents": ["dst", "hub", "src"],
+    });
+    let kind = orbit_hub_core::operations::kinds::ROLE_RELOCATE;
+    let op = crate::operations::record("dst", kind, input).await.unwrap();
+    let deadline = json!({"deadline": Utc::now() + super::SWITCH_WINDOW});
+    let (none, target) = (json!({}), json!({"changed": true, "running": false}));
+    let mut steps = vec![
+        ("target.preparing", none.clone()),
+        ("broker.installed", target),
+    ];
+    if cut_over {
+        steps.extend([
+            ("broker.window", deadline),
+            ("broker.source_staged", json!({"certificate_sha256": CERT})),
+            ("broker.destination_staged", none.clone()),
+            ("broker.switch_prepared", none.clone()),
+            ("broker.switch_executed", none),
+            (
+                "cutover",
+                json!({"role": "nats", "from": "src", "to": "dst"}),
+            ),
+        ]);
+        db::delete_role("src", "nats").await.unwrap();
+        db::set_role("dst", "nats", "active", Utc::now())
+            .await
+            .unwrap();
+        let broker = bdb::BrokerSettings::new(bdb::BrokerOwner::External, URL, URL).unwrap();
+        bdb::begin_handoff(op.id, &broker).await.unwrap();
+    }
+    for (step, result) in steps {
+        db::put_operation_step(op.id, step, &result, Utc::now())
+            .await
+            .unwrap();
+    }
+    op
+}
+
+const HANDOFF_ORDERS: [&str; 4] = [
+    action::BROKER_HANDOFF_STAGE,
+    action::HUB_SWITCH_PREPARE,
+    action::HUB_SWITCH_EXECUTE,
+    action::BROKER_SOURCE_FENCE,
+];
+
+/// This Hub goes on with a relocation of an earlier one while somebody asked for strict access to `node`. It does not count as admitted for
+/// what it did before: nothing is staged, switched or fenced until that is over, and nothing at all after the operator's deny there. The old
+/// broker serves.
+async fn an_earlier_relocation_waits_for_a_switch(app: Application, node: &str, cut_over: bool) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    set_test_host(&s, FakeHost::managed());
+    fleet(&agent, false).await;
+    switchable(&s, node).await;
+    let (port, source) = match node {
+        "src" => ("4290", DESTINATION),
+        _ => ("4222", "any"),
+    };
+    let rule = db::firewall::NewRule {
+        node,
+        action: "deny",
+        port,
+        protocol: "tcp",
+        source,
+        label: None,
+    };
+    let rule = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+    let query = db::sql(hold).unwrap().bind(rule);
+    query.statement().await.unwrap();
+    orbit_hub_core::firewall::snapshot::deliver(&s, node)
+        .await
+        .unwrap();
+    let op = left_by_an_earlier_hub(cut_over).await;
+    let switch = fake::queue_strict(&s, node).await;
+    crate::operations::resume(&s).await.unwrap();
+    fake::until_waiting(1).await;
+    let told = || HANDOFF_ORDERS.map(|kind| count(&agent, kind));
+    assert_eq!(told(), [0; 4], "{:?}", agent.runs());
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(told(), [0; 4], "{:?}", agent.runs());
+    assert!(bdb::get().await.unwrap().is_none(), "the old broker stays");
+    let holder = if cut_over { "dst" } else { "src" };
+    assert_eq!(
+        nats_holders().await,
+        [(holder.to_owned(), "active".to_owned())]
+    );
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn an_earlier_relocation_waits_for_the_switch_of_its_destination(app: Application) {
+    an_earlier_relocation_waits_for_a_switch(app, "dst", false).await;
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn an_earlier_relocation_waits_for_the_switch_of_its_source(app: Application) {
+    an_earlier_relocation_waits_for_a_switch(app, "src", false).await;
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn an_earlier_relocation_waits_for_a_switch_before_its_fence(app: Application) {
+    an_earlier_relocation_waits_for_a_switch(app, "dst", true).await;
+}
+
+/// The other way round: this Hub went on first. A switch of the destination that somebody asks for while the source stages, or while it is
+/// fenced, waits until the fleet is on the new broker and this Hub starts again, and the next one has the admission on record.
+async fn an_earlier_relocation_keeps_its_turn(app: Application, held: &str, cut_over: bool) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let host = FakeHost::managed();
+    set_test_host(&s, host.clone());
+    fleet(&agent, false).await;
+    switchable(&s, "dst").await;
+    let op = left_by_an_earlier_hub(cut_over).await;
+    agent.hold_kind(held);
+    crate::operations::resume(&s).await.unwrap();
+    agent.wait_for_held_receipt().await;
+    let switch = fake::ask_for_strict(&s, "dst").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!switch.began(), "the broker is about to move there");
+    agent.hold(false);
+    s.bus.release_held();
+    for _ in 0..500 {
+        if host.restarts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(host.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(count(&agent, action::BROKER_SOURCE_FENCE), 1);
+    assert_eq!(host.waits.load(Ordering::SeqCst), 1, "the new one serves");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    let admitted = db::firewall::admitted_paths(op.id).await.unwrap();
+    let mut nodes = Vec::new();
+    for node in ["src", "dst"] {
+        nodes.push(db::get_node(node).await.unwrap().unwrap().id);
+    }
+    assert!(nodes.iter().all(|node| admitted.contains(node)));
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn an_earlier_relocation_keeps_its_turn_from_the_staging_on(app: Application) {
+    an_earlier_relocation_keeps_its_turn(app, action::BROKER_HANDOFF_STAGE, false).await;
+}
+
+#[laravel::test(app = with_agent::<OK>)]
+async fn an_earlier_relocation_keeps_its_turn_from_the_fence_on(app: Application) {
+    an_earlier_relocation_keeps_its_turn(app, action::BROKER_SOURCE_FENCE, true).await;
+}

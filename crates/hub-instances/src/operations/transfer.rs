@@ -736,6 +736,7 @@ async fn open_paths(
             consumer: retained.node,
             access,
             known: vec![push],
+            untold: Vec::new(),
         })
         .into_iter()
         .collect();
@@ -758,6 +759,7 @@ async fn open_paths(
             consumer: &plan.destination,
             access,
             known,
+            untold: Vec::new(),
         },
         leftovers: &leftovers.openings,
         beside: &beside,
@@ -805,6 +807,7 @@ impl<'a> Retained<'a> {
             worker_node: self.node,
             peers: &self.peers,
             services: &self.services,
+            untold: &[],
             // The next deploy pushes there: the transfer already has the two trust each other.
             pushes: true,
         }

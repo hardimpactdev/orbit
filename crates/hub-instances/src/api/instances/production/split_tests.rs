@@ -54,6 +54,8 @@ struct SplitFakeConfig {
     failed_readbacks: usize,
     /// How many of the next changes of the worker's access get no answer.
     lost_worker_access: Option<&'static AtomicUsize>,
+    /// The agent of the worker does not say what its old release exposes.
+    earlier_worker: bool,
 }
 
 #[derive(Default)]
@@ -256,7 +258,7 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                         .as_ref()
                         .and_then(|sha| st.worker_exposed_by_commit.get(sha).cloned())
                         .unwrap_or_else(|| json!([]));
-                    Ok(json!({
+                    let mut read = json!({
                         "live": st.worker_live,
                         "old": st.worker_old,
                         "artifact": st.worker_live.as_ref().map(|c| format!("sha256:{}", &c[..12])),
@@ -266,7 +268,11 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                             .as_ref()
                             .and_then(|sha| st.worker_exposed_by_commit.get(sha).cloned())
                             .unwrap_or_else(|| json!([])),
-                    }))
+                    });
+                    if st.config.earlier_worker {
+                        read.as_object_mut().unwrap().remove("old_exposed_services");
+                    }
+                    Ok(read)
                 } else {
                     if st.config.lost_settlements == 0 && st.config.failed_readbacks > 0 {
                         st.config.failed_readbacks -= 1;
@@ -2289,4 +2295,242 @@ async fn the_switch_of_a_worker_waits_for_a_split_release_under_way(app: Applica
         .contains(&run.kind.as_str())
     });
     assert!(last.unwrap() < switched_at(&agent), "{runs:?}");
+}
+
+/// The split Instance serves [`COMMIT_2`] with an SSR and no Nightwatch Process, and both nodes can be switched. The operator of the worker
+/// denies the web node every port that Nightwatch can get there. Answers the Instance and the rule.
+async fn without_nightwatch(s: &orbit_hub_core::testing::TestState) -> (i64, i64) {
+    use crate::api::instances::strict_path_tests::deny_on;
+
+    setup_split_nodes(s.bus.agent().unwrap()).await;
+    let id = setup_split_instance().await;
+    let (.., nightwatch) = add_split_processes(id).await;
+    pdb::delete_process(nightwatch).await.unwrap();
+    for commit in [COMMIT_1, COMMIT_2] {
+        let done = release(s, id, Some(commit)).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    switchable_split(s).await;
+    let rule = deny_on(s, "worker", "24000:27999", &WEB_LAN.to_string()).await;
+    (id, rule)
+}
+
+/// Somebody gives the Project of `id` a production Process for Nightwatch. Answers its definition.
+async fn define_nightwatch(id: i64) -> String {
+    let definition = db::projects::ProjectProcess {
+        id: "synthetic-nightwatch".into(),
+        project_id: idb::get(id).await.unwrap().unwrap().project_id,
+        name: "nightwatch".into(),
+        environments: vec!["production".into()],
+        spec: json!({"runtime": "systemd", "command": ["php", "artisan", "nightwatch:agent"]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    db::projects::save_project_process(&definition, Utc::now())
+        .await
+        .unwrap();
+    definition.id
+}
+
+fn prepared(agent: &Agent) -> Vec<Value> {
+    let runs = agent.runs();
+    let prepared = find_runs(&runs, "worker", action::INSTANCE_SPLIT_WORKER_PREPARE);
+    prepared.iter().map(|run| run.params.clone()).collect()
+}
+
+/// `done` was refused for the ports of Nightwatch after `before` orders, and [`COMMIT_2`] goes on with everything it has.
+async fn refused_for_nightwatch(agent: &Agent, id: i64, done: &Value, before: usize) {
+    use orbit_hub_core::firewall::paths;
+
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    let port = crate::split_services::nightwatch_host_port(
+        id,
+        crate::split_services::ServiceSlot::Primary,
+    );
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains(&format!("{port}/tcp")), "{error}");
+    assert_eq!(prepared(agent).len(), 2, "no other worker is prepared");
+    let since = agent.runs().split_off(before);
+    let stops = find_runs(&since, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert!(stops.is_empty(), "the live worker goes on: {stops:?}");
+    let kept = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(kept.release_live.as_deref(), Some(COMMIT_2));
+    let kept = pdb::list_processes(&pdb::Owner::Instance(id), None, 100).await;
+    let kept = kept.unwrap();
+    assert!(kept.iter().all(|p| p.name != "nightwatch"), "{kept:?}");
+}
+
+/// A release waits for the switch of its worker, and the Project gets a Process meanwhile that the web node would dial there. What the
+/// release brings is checked as it is after the wait, and the operator's deny refuses it before either node changes. Once the way is open
+/// it brings both services. The other way round, a Process that is gone by then refuses nothing.
+#[laravel::test(app = split_app)]
+async fn a_process_defined_while_a_split_release_waits_is_checked(app: Application) {
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, rule) = without_nightwatch(&s).await;
+    let deploy = |commit: &'static str| {
+        let hub = s.clone();
+        laravel::task::spawn(async move { release(&hub, id, Some(commit)).await })
+    };
+
+    let (all, before) = (agent.runs().len(), changes(&agent).len());
+    let switch = queue_strict(&s, "worker").await;
+    let released = deploy(COMMIT_3);
+    until_waiting(1).await;
+    let definition = define_nightwatch(id).await;
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    refused_for_nightwatch(&agent, id, &released.await.unwrap(), all).await;
+    assert_eq!(changes(&agent).len(), before, "neither node changed");
+
+    back_to_legacy(&s, "worker").await;
+    let switch = queue_strict(&s, "worker").await;
+    let released = deploy(COMMIT_3);
+    until_waiting(1).await;
+    db::projects::delete_project_process(&definition)
+        .await
+        .unwrap();
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let done = released.await.unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let exposed = prepared(&agent).pop().unwrap()["exposed_services"].take();
+    assert_eq!(exposed.as_array().unwrap().len(), 1, "{exposed}");
+
+    define_nightwatch(id).await;
+    db::firewall::delete(rule).await.unwrap();
+    orbit_hub_core::firewall::snapshot::deliver(&s, "worker")
+        .await
+        .unwrap();
+    let done = release(&s, id, Some("4444444444444444444444444444444444444444")).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let exposed = prepared(&agent).pop().unwrap()["exposed_services"].take();
+    assert_eq!(exposed.as_array().unwrap().len(), 2, "{exposed}");
+}
+
+/// The Process comes after the first check, while the two nodes learn to trust each other. The plan that goes to the worker is the one that
+/// was checked last.
+#[laravel::test(app = split_app)]
+async fn a_process_defined_after_the_first_check_of_a_split_release_is_checked(app: Application) {
+    use orbit_hub_core::firewall::fake::queue_strict;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = without_nightwatch(&s).await;
+    let switch = queue_strict(&s, "worker").await;
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    let all = agent.runs().len();
+    agent.hold_kind(action::INCUS_PEER_TRUST_ENSURE);
+    let hub = s.clone();
+    let released = laravel::task::spawn(async move { release(&hub, id, Some(COMMIT_3)).await });
+    agent.wait_for_held_receipt().await;
+    define_nightwatch(id).await;
+    s.bus.release_held();
+    refused_for_nightwatch(&agent, id, &released.await.unwrap(), all).await;
+}
+
+fn split_with_earlier_worker() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = make_split_agent_with(SplitFakeConfig {
+            earlier_worker: true,
+            ..Default::default()
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The worker's agent is older than the Hub and does not say which ports its old release exposes. That is not the same as none. With strict
+/// access nobody can tell whether the web node gets in there, so the rollback is refused before the live worker stops anything. A switch that
+/// came to nothing leaves the operator's rules, which may deny none of the ports that it can be. Without any switch it goes on as before.
+#[laravel::test(app = split_with_earlier_worker)]
+async fn a_rollback_to_services_that_nobody_tells_is_refused_where_they_count(app: Application) {
+    use crate::api::instances::strict_path_tests::deny_on;
+    use orbit_hub_core::firewall::fake::{queue_strict, until_waiting};
+    use orbit_hub_core::firewall::{paths, snapshot};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    setup_split_nodes(&agent).await;
+    let id = setup_split_instance().await;
+    add_split_processes(id).await;
+    for commit in [COMMIT_1, COMMIT_2] {
+        let done = release(&s, id, Some(commit)).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    switchable_split(&s).await;
+    let refused = async |done: Value, before: usize| {
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(changes(&agent).len(), before, "the live worker goes on");
+        let kept = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(kept.release_live.as_deref(), Some(COMMIT_2));
+        done["error"].as_str().unwrap().to_owned()
+    };
+    let behind = async |reverts: bool| {
+        agent.firewall("worker", |f| {
+            f.reverts = reverts.then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let switch = queue_strict(&s, "worker").await;
+        let hub = s.clone();
+        let released = laravel::task::spawn(async move { release(&hub, id, None).await });
+        until_waiting(1).await;
+        switch.ends(&s).await;
+        released.await.unwrap()
+    };
+
+    let before = changes(&agent).len();
+    let error = refused(behind(false).await, before).await;
+    assert!(error.contains("update"), "{error}");
+    // It has strict access by now, and nothing to wait for.
+    refused(release(&s, id, None).await, before).await;
+    back_to_legacy(&s, "worker").await;
+
+    let rule = deny_on(&s, "worker", "20000:23999", &WEB_LAN.to_string()).await;
+    refused(behind(true).await, before).await;
+    db::firewall::delete(rule).await.unwrap();
+    snapshot::deliver(&s, "worker").await.unwrap();
+    let done = behind(true).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    let done = release(&s, id, Some(COMMIT_3)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let done = release(&s, id, None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// The Hub stopped after it told the worker what to expose, and may have had the live one stop for that. The Project defines Nightwatch by
+/// then, and the worker's strict table denies its port. The next Hub goes on with what the worker was told, and refuses nothing.
+#[laravel::test(app = split_app)]
+async fn a_split_release_restarted_with_its_worker_told_keeps_its_plan(app: Application) {
+    use crate::operations;
+    use orbit_hub_core::firewall::fake::queue_strict;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = without_nightwatch(&s).await;
+    let told = prepared(&agent).pop().unwrap()["exposed_services"].take();
+    let mut told = told;
+    told[0]["host_port"] = json!(crate::split_services::ssr_host_port(
+        id,
+        crate::split_services::ServiceSlot::Primary
+    ));
+    let switch = queue_strict(&s, "worker").await;
+    assert_eq!(switch.ends(&s).await.status, db::Status::Succeeded);
+    define_nightwatch(id).await;
+    let input = json!({"instance_id": id, "commit": COMMIT_3, "origin": "manual"});
+    let op = operations::record("web", operations::kinds::instances::DEPLOY, input).await;
+    let op = op.unwrap();
+    db::put_operation_step(op.id, "split.services", &told, Utc::now())
+        .await
+        .unwrap();
+    s.locks.release(op.id);
+    operations::resume(&s, |state, op| {
+        operations::resumable(state, op).map(Into::into)
+    })
+    .await
+    .unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    let ended = operations::wait_settled(&s, op.id, wait).await.unwrap();
+    assert_eq!(ended.status, db::Status::Succeeded, "{:?}", ended.error);
+    assert_eq!(prepared(&agent).pop().unwrap()["exposed_services"], told);
 }

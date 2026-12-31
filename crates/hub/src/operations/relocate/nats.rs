@@ -468,12 +468,9 @@ async fn retire(m: &Movement) -> JobResult {
     let restarted = m.state.broker.owner() == bdb::BrokerOwner::External
         && m.state.broker.hub_url() == settings.hub_url();
     if !restarted {
-        // The relocation that this one continues gave its ways back when it failed. The broker serves until the fence.
-        if load_step(super::CONTINUED).await?.is_some()
-            && load_step(FENCED).await?.is_none()
-            && let Some(admission) = open(m).await?
-        {
-            admission.lasts().await?;
+        // The broker serves until the fence, so whoever goes on without an admission waits for a switch here at the latest.
+        if load_step(FENCED).await?.is_none() {
+            m.take_turn().await?;
         }
         // This Hub still dials the old broker, which is not fenced yet (or a fence it refused).
         once(FENCED, fence(m)).await?;

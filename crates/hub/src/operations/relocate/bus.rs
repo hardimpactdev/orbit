@@ -85,7 +85,13 @@ impl Playbook for Bus {
         &'a self,
         m: &'a Movement,
     ) -> BoxFuture<'a, Result<Option<paths::Admission>, JobError>> {
-        Box::pin(m.open_role(&[]))
+        Box::pin(async move {
+            // The source's bus may be down by then, and a switch of either node could need it.
+            if load_step(STOPPING).await?.is_some() {
+                return Ok(None);
+            }
+            m.open_role(&[]).await
+        })
     }
 
     fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
