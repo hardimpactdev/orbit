@@ -24,6 +24,49 @@ impl Wake {
     }
 }
 
+/// Render the same section at observation time and after filtering obsolete changes.
+pub fn render(number: u64, header: &str, footer: &str, exhausted: bool, changes: &[Value]) -> Wake {
+    let mut text = header.to_owned();
+    let mut summary = Vec::new();
+    for change in changes {
+        text.push('\n');
+        text.push_str(change["text"].as_str().unwrap_or_default());
+        summary.push(change["summary"].as_str().unwrap_or_default());
+    }
+    text.push_str("\n\n");
+    text.push_str(footer);
+    if exhausted {
+        summary.push("stopped watching");
+    }
+    let outcome = if changes.iter().any(|c| c["outcome"] == "failed") {
+        "failed"
+    } else if changes.iter().all(|c| c["outcome"] == "completed") {
+        "completed"
+    } else {
+        "updated"
+    };
+    Wake {
+        text,
+        summary: format!("#{number}: {}", summary.join(", ")),
+        outcome,
+    }
+}
+
+/// The flat fields summarize the surviving items for readers of earlier stamps.
+pub fn set_changes(fields: &mut serde_json::Map<String, Value>, changes: Vec<Value>) {
+    fields.insert(
+        "changeKinds".into(),
+        Value::Array(changes.iter().map(|c| c["kind"].clone()).collect()),
+    );
+    for key in ["failedChecks", "mergeQueueRemovalId"] {
+        fields.remove(key);
+        if let Some(value) = changes.iter().find_map(|c| c.get(key)) {
+            fields.insert(key.into(), value.clone());
+        }
+    }
+    fields.insert("changes".into(), Value::Array(changes));
+}
+
 /// `combinePullRequestWatchWakes`: one wake for several pull requests, closing said once.
 pub fn combine(wakes: &[Wake]) -> Option<Wake> {
     match wakes {

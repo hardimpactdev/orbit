@@ -80,7 +80,8 @@ pub struct Switch {
     pub access: Access,
     /// Its snapshot. The node may ask to have it confirmed for as long as the switch is open ([`issued`]).
     pub candidate: Given,
-    /// What the node held, and confirmed, when this began. The row has the same for as long as this is open.
+    /// What the node held, and confirmed, when this began. The row has the same for as long as this is open, or a later number that
+    /// the node could not take ([`reserve_switch`]).
     pub former: Applied,
     pub former_access: Access,
     /// Whether the order may have gone out.
@@ -312,6 +313,9 @@ fn switch_json(switch: &Switch) -> Result<String> {
 /// asked of the node again. So the row always has what the node keeps when `switch` comes to nothing. Otherwise nobody confirms
 /// that snapshot any more.
 ///
+/// The way back from strict access can also begin from an earlier snapshot of this Hub: the node holds that one because it could not take
+/// the last. When `switch` comes to nothing, the row still wants the last one.
+///
 /// # Errors
 ///
 /// When another switch of the node is open, or `switch` begins from something else than the row has then.
@@ -321,8 +325,13 @@ pub async fn reserve_switch(node: &str, switch: &Switch, replaces: Option<&Switc
             hold_candidate(node, open).await?;
         }
         let row = super::get_node(node).await?.map(|row| row.firewall);
-        let begins = (Some(switch.former), switch.former_access);
-        if row.is_none_or(|row| (row.wanted, row.access) != begins) {
+        let goes_back = (switch.former_access, switch.access) == (Access::Strict, Access::Legacy);
+        let is_earlier = goes_back && issued(node, switch.former).await?;
+        let begins = row.is_some_and(|row| {
+            row.access == switch.former_access
+                && (row.wanted == Some(switch.former) || is_earlier && !row.conflict)
+        });
+        if !begins {
             return Err(laravel::Error::msg(
                 "the switch of the firewall's access begins from another snapshot than the node's row",
             ));
@@ -981,13 +990,20 @@ pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
         .collect()
 }
 
-/// Whether a firewall Operation (a rule change, or a switch of the access) still runs on `node`. Only one does at a time.
+/// Whether a firewall Operation of `node` (a rule change, or a switch of the access) is open: it runs, or a switch waits for its
+/// turn. Only one is at a time.
 pub async fn change_running(node: &str) -> Result<bool> {
+    change_beside(node, None).await
+}
+
+/// [`change_running`], leaving out `own`.
+pub async fn change_beside(node: &str, own: Option<Uuid>) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
-         AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove', 'firewall.access') LIMIT 1",
+        "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status IN ('queued', 'running')
+         AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove', 'firewall.access') AND id IS NOT ?2 LIMIT 1",
     )?
     .bind(node)
+    .bind(own.map(|id| id.to_string()))
     .scalar::<i64>()
     .await?
     .is_some())
@@ -1019,12 +1035,13 @@ pub async fn awaited_switches(operation: Uuid) -> Result<BTreeSet<NodeId>> {
     ids.collect()
 }
 
-/// Whether a switch of the access of `node` ended since `operation` began, or its Operation has yet to.
+/// Whether a switch of the access of `node` ended since `operation` began, or its Operation has yet to. One that is still queued
+/// comes after whoever has a path there ([`crate::locks::paths`]), so it says nothing yet.
 pub async fn switched_since(operation: Uuid, node: &str) -> Result<bool> {
     Ok(
         sql("SELECT 1 FROM operations s JOIN operations o ON o.id = ?1
          WHERE s.kind = 'firewall.access' AND s.node = (SELECT id FROM nodes WHERE name = ?2)
-         AND (s.finished_at IS NULL OR s.finished_at >= o.created_at) LIMIT 1")?
+         AND s.status <> 'queued' AND (s.finished_at IS NULL OR s.finished_at >= o.created_at) LIMIT 1")?
         .bind(operation.to_string())
         .bind(node)
         .scalar::<i64>()
@@ -1033,12 +1050,13 @@ pub async fn switched_since(operation: Uuid, node: &str) -> Result<bool> {
     )
 }
 
-/// The nodes whose switch to strict access ended after `began`, or has yet to, whatever came of it.
+/// The nodes whose switch to strict access ended after `began`, or has yet to, whatever came of it. As in [`switched_since`] one that
+/// is still queued does not count.
 pub async fn switches_since(began: DateTime<Utc>) -> Result<BTreeSet<NodeId>> {
     sql(
         "SELECT DISTINCT n.id FROM operations o JOIN nodes n ON n.id = o.node
          WHERE o.kind = 'firewall.access' AND json_extract(o.params, '$.access') = 'strict'
-         AND (o.finished_at IS NULL OR o.finished_at >= ?1)",
+         AND o.status <> 'queued' AND (o.finished_at IS NULL OR o.finished_at >= ?1)",
     )?
     .bind(ts(began))
     .select()

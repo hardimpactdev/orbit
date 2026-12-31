@@ -3,7 +3,7 @@
 use super::Deps;
 use crate::table::{Failure, MethodTable};
 use conn_contract::{
-    source::{DesktopPanelResponse, DesktopPanelSubscription},
+    source::{PanelResponseFrame, PanelSubscriptionFrame},
     to_json,
 };
 use tokio::sync::mpsc;
@@ -13,10 +13,10 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         return;
     };
     let broker = panels.clone();
-    table.stream("panels.requests", move |ctx, input: DesktopPanelSubscription| {
+    table.stream("panels.requests", move |ctx, input: PanelSubscriptionFrame| {
         let broker = broker.clone();
         async move {
-            let mut requests = broker.subscribe_with(ctx.connection_id, input.files_thread, input.files_only, input.hosts_agent_tabs).map_err(|e| Failure::die(e.message))?;
+            let mut requests = broker.subscribe_frame(ctx.connection_id, input).map_err(|e| Failure::die(e.message))?;
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
                 loop { tokio::select! {
@@ -30,7 +30,7 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             Ok(rx)
         }
     });
-    table.unary("panels.respond", move |ctx, input: DesktopPanelResponse| {
+    table.unary("panels.respond", move |ctx, input: PanelResponseFrame| {
         panels.respond_from(ctx.connection_id, input);
         std::future::ready(Ok(()))
     });
@@ -236,5 +236,70 @@ mod tests {
         });
         assert_eq!(shown.unwrap().device_name, Some("Mac".into()));
         drop(stream);
+    }
+
+    /// `hostsPanelGroups` and the device name of the subscription reach the broker, and the answer
+    /// counts for the Mac on whose connection it came.
+    #[tokio::test(flavor = "current_thread")]
+    async fn group_actions_reach_the_named_desktop_that_advertises_them() {
+        let broker = crate::services::panels::PanelBroker::default();
+        let mut table = MethodTable::new();
+        register(
+            &mut table,
+            &Deps {
+                features: crate::feature_ports::ServerFeatures {
+                    panels: Some(broker.clone()),
+                    ..Default::default()
+                },
+                ..Deps::default()
+            },
+        );
+        let Some(Handler::Stream(subscribe)) = table.get("panels.requests") else {
+            panic!("stream registered");
+        };
+        let Some(Handler::Unary(respond)) = table.get("panels.respond") else {
+            panic!("response registered");
+        };
+        let session = |id| CallContext {
+            connection_id: id,
+            ..Default::default()
+        };
+        let mut older = subscribe(
+            session(1),
+            json!({"deviceName":"mini","hostsAgentTabs":true}),
+        )
+        .await
+        .unwrap();
+        let mut mac = subscribe(
+            session(2),
+            json!({"deviceName":"studio","hostsPanelGroups":true}),
+        )
+        .await
+        .unwrap();
+        let request = conn_contract::from_json(
+            json!({"requestId":"pending","threadId":"t","panel":"addon","focusWindow":false}),
+        )
+        .unwrap();
+        let action = conn_contract::from_json(json!({"kind":"close","id":"panel-1"})).unwrap();
+        let (closed, ()) = tokio::join!(
+            broker.ask_owner(request, action, Duration::from_secs(15)),
+            async {
+                let asked = mac.recv().await.unwrap().unwrap();
+                assert_eq!(asked["groupAction"], json!({"kind":"close","id":"panel-1"}));
+                for (from, window_closed) in [(1, false), (2, true)] {
+                    let answer = json!({"kind":"closed","windowClosed":window_closed});
+                    let frame =
+                        json!({"requestId":asked["requestId"],"ok":true,"groupAnswer":answer});
+                    respond(session(from), frame).await.unwrap();
+                }
+            }
+        );
+        let closed = closed.unwrap();
+        assert_eq!(closed.mac, "studio");
+        assert_eq!(
+            to_json(&closed.answer),
+            json!({"kind":"closed","windowClosed":true})
+        );
+        assert!(older.try_recv().is_err());
     }
 }

@@ -370,6 +370,16 @@ pub(super) fn is_non_human(command: &Value) -> bool {
 }
 
 pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    dispatch(tx, command, false)
+}
+
+/// A steer left in the outbox cannot start a turn during startup, even if its
+/// target finished just before shutdown. Keep this policy internal to recovery.
+pub(crate) fn queue_recovered_steer(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    dispatch(tx, command, true)
+}
+
+fn dispatch(tx: &mut Tx<'_>, command: Value, recovering_steer: bool) -> Outcome {
     let thread = live_thread(tx, command["threadId"].as_str().unwrap_or_default())?;
     // Only a person's message starts work in a settled thread, and it stays settled. Checked
     // in the write that admits the message, so a settle after the caller read the thread counts.
@@ -447,23 +457,30 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     {
         return Err(CommandError::ThreadArchived(refusal));
     }
-    // Both a late decline and end-of-turn recovery dispatch the same message again.
-    if c.steer_follow_up_of_run_id.is_some()
-        && crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)?
-    {
-        return Ok(vec![]);
-    }
-    // A steer fallback cannot create a second live or completed follow-up for the same
-    // `(source run, message)` pair (e.g. if `end_run` and a late steer decline race). A
-    // cancelled follow-up stays out of the way so a re-promoted steer can still fall back.
-    if let Some(source) = c.steer_follow_up_of_run_id.as_deref()
-        && tx.entities(&c.thread_id, "runs")?.iter().any(|run| {
-            run["status"] != "cancelled"
-                && run["steerFollowUpOfRunId"].as_str() == Some(source)
-                && run["userMessageId"].as_str() == Some(c.message_id.as_str())
-        })
-    {
-        return Ok(vec![]);
+    // A late decline and turn completion may race for the same attempt. Recovery
+    // must also respect a delivery already rebound to another run.
+    if let Some(source) = c.steer_follow_up_of_run_id.as_deref() {
+        let delivered = tx
+            .entities_where(&c.thread_id, "runs", "userMessageId", &c.message_id)?
+            .iter()
+            .any(|run| {
+                run["status"] != "cancelled"
+                    && (recovering_steer || run["steerFollowUpOfRunId"].as_str() == Some(source))
+            });
+        if delivered || crate::orbit_tasks::stale_wake(tx, &c.thread_id, &c.message_id)? {
+            return Ok(vec![]);
+        }
+        if let Some(message) = tx
+            .entity(&c.thread_id, "messages", &c.message_id)?
+            .filter(crate::pull_requests::is_watch_wake)
+        {
+            let Some(current) = crate::pull_requests::for_delivery(tx, &c.thread_id, message)?
+            else {
+                return Ok(vec![]);
+            };
+            c.text = current["text"].as_str().unwrap_or_default().to_owned();
+            c.notification = Some(current["notification"].clone());
+        }
     }
     let fresh = c.fresh_context == Some(true);
     if fresh {
@@ -555,14 +572,20 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .to_owned();
     let goal = native_goal(tx, &c.text, !c.attachments.is_empty(), &instance)?;
     // A late rejection must respect a hold even if the queue was empty when the run ended.
-    let hold_follow_up = match c.steer_follow_up_of_run_id.as_deref() {
-        Some(source) => {
-            thread_stopped_after_run_start(tx, &c.thread_id, source)?
-                || (!buffered
-                    && super::run::failed_run_holds_follow_up(tx, &c.thread_id, source, &instance)?)
-        }
-        None => false,
-    };
+    let hold_follow_up = recovering_steer
+        || match c.steer_follow_up_of_run_id.as_deref() {
+            Some(source) => {
+                thread_stopped_after_run_start(tx, &c.thread_id, source)?
+                    || (!buffered
+                        && super::run::failed_run_holds_follow_up(
+                            tx,
+                            &c.thread_id,
+                            source,
+                            &instance,
+                        )?)
+            }
+            None => false,
+        };
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
     } else {

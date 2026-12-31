@@ -869,7 +869,7 @@ async fn a_restored_backup_reuses_no_number_that_a_node_put_back() {
         online.unwrap();
     };
     let ends = async |state: &crate::AppState| {
-        let begun = snapshot::switch::start(state, "data", Access::Strict).await;
+        let begun = fake::switch(state, "data", Access::Strict).await;
         let begun = begun.unwrap().unwrap();
         let limit = std::time::Duration::from_secs(10);
         let ended = crate::operations::wait_settled(state, begun.id, limit).await;

@@ -207,7 +207,7 @@ impl Workflow {
         group.mode.is_manual() && self.interactive.is_none() && group.merged_at.is_none()
     }
 
-    /// The agent turn, check or publication that is under way keeps the task's text as it was sent.
+    /// Whether the workflow can accept new objectives, subject to pending retries.
     fn quiet(&self) -> bool {
         self.publish_operation.is_none()
             && match &self.step {
@@ -613,13 +613,29 @@ impl Workflow {
 pub(crate) fn step_in_flight() -> Refusal {
     Refusal::conflict(
         "tasks.step_in_flight",
-        "The brief and objectives of a manual task change only while no turn, check or publication is under way. Repeat the update at the task's next gate.",
+        "Review and publication lock the brief. Objectives require an idle workflow with no pending retry. Retry at the next gate.",
     )
 }
 
-/// Refuses an edit of the brief or objectives of active task `task` unless it is manual and nothing of it is under way.
-/// Called with the task lock, so no step starts on the text before the edit.
-pub(crate) async fn check_edit(task: &Row) -> HostResult<()> {
+/// A gate releases the brief for editing unless a publication operation is still in flight.
+pub(crate) async fn check_brief_edit(task: &Row) -> HostResult<()> {
+    let Some(workflow) = store::workflow(task.id).await? else {
+        return Ok(());
+    };
+    let reviewing_or_publishing = match &workflow.step {
+        Step::Agent(active) => active.candidate.is_some(),
+        Step::Approved(_) => true,
+        Step::Checking { .. } | Step::InteractiveIdle { .. } => false,
+    };
+    if workflow.publish_operation.is_some() || (workflow.gate.is_none() && reviewing_or_publishing)
+    {
+        return Err(step_in_flight());
+    }
+    Ok(())
+}
+
+/// Sending objectives, even alongside a brief, requires a quiet workflow under the task lock.
+pub(crate) async fn check_objective_edit(task: &Row) -> HostResult<()> {
     let workflow = store::workflow(task.id).await?.ok_or_else(step_in_flight)?;
     // An automatic retry goes out with the text it was scheduled with.
     if !workflow.quiet()
@@ -646,28 +662,51 @@ fn checked_parts(items: Option<&[TaskObjective]>) -> Vec<(&str, Option<&str>, Op
         .collect()
 }
 
-/// Records an edit [`check_edit`] admitted, in its transaction, and writes the held turn's prompt again for the task as
-/// it is `now`.
+/// Record the edit in its transaction, even before the first turn has been queued.
 pub(crate) async fn edited(before: &Row, now: &Row) -> HostResult<()> {
-    let mut workflow = store::workflow(now.id).await?.ok_or_else(step_in_flight)?;
+    let brief_changed = before.brief != now.brief;
+    let objectives_changed = before.objectives != now.objectives;
+    if !brief_changed && !objectives_changed {
+        return Ok(());
+    }
+    let mut workflow = store::workflow(now.id).await?;
     let subject = Subject {
-        gate: workflow.gate.as_ref().map(|gate| gate.kind),
+        gate: workflow
+            .as_ref()
+            .and_then(|w| w.gate.as_ref())
+            .map(|gate| gate.kind),
         ..Subject::default()
     };
-    if before.brief != now.brief {
+    if brief_changed {
         interventions::record(now.id, Kind::BriefEdit, subject).await?;
     }
-    if before.objectives != now.objectives {
+    if objectives_changed {
         interventions::record(now.id, Kind::ObjectiveEdit, subject).await?;
     }
-    let Some(gate) = &mut workflow.gate else {
+    let Some(workflow) = &mut workflow else {
         return Ok(());
     };
-    gate.idle_since = Utc::now();
-    gate.check_outdated |=
-        checked_parts(before.objectives.as_deref()) != checked_parts(now.objectives.as_deref());
-    Box::pin(render(now, &mut workflow)).await?;
-    store::save(now.id, &workflow).await
+    if let Some(gate) = &mut workflow.gate {
+        gate.idle_since = Utc::now();
+        gate.check_outdated |=
+            checked_parts(before.objectives.as_deref()) != checked_parts(now.objectives.as_deref());
+    } else if !matches!(
+        &workflow.step,
+        Step::Agent(active) if active.candidate.is_none()
+            && !active.correcting
+            && matches!(
+                &active.turn,
+                Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                } if prompt != super::failed_turn::CONTINUE_PROMPT
+            )
+    ) {
+        // Sent turns keep their text. Corrections, failed-turn continuations and interactive follow-ups stay as queued.
+        return Ok(());
+    }
+    Box::pin(render(now, workflow)).await?;
+    store::save(now.id, workflow).await
 }
 
 /// Writes the prompt of the pending turn again from its instruction and the records of today.
@@ -676,7 +715,14 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         return Ok(());
     };
     let candidate = match &workflow.step {
-        Step::Agent(active) if matches!(active.turn, Turn::Pending { .. }) => {
+        Step::Agent(active)
+            if !active.correcting
+                && matches!(
+                    &active.turn,
+                    Turn::Pending { prompt, .. }
+                        if prompt.as_deref() != Some(super::failed_turn::CONTINUE_PROMPT)
+                ) =>
+        {
             active.candidate.clone()
         }
         _ => return Ok(()),
@@ -699,6 +745,12 @@ async fn render(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
         },
     ))
     .await?;
+    let role = if candidate.is_some() {
+        Role::Reviewer
+    } else {
+        Role::Implementer
+    };
+    let instruction = super::with_guidance(instruction, role, &workflow.review.guidance);
     let text = prompt(group, &instruction, &facts);
     if let Step::Agent(ActiveAgent {
         turn: Turn::Pending { prompt, .. },
@@ -1009,7 +1061,11 @@ async fn implement(
         workflow.review.guide(guidance);
     }
     if matches!(&workflow.step, Step::Agent(active) if active.candidate.is_none()) {
-        workflow.guide_pending();
+        if workflow.instruction.is_some() {
+            Box::pin(render(group, workflow)).await?;
+        } else if input.guidance.is_some() {
+            workflow.guide_pending();
+        }
         return tasks_progress(group.id, workflow, TaskStatus::Running).await;
     }
     let commit = gate.candidate.as_ref().ok_or_else(super::stale_check)?;

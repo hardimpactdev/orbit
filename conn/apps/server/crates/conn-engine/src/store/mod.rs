@@ -38,7 +38,7 @@ mod write;
 mod tests;
 
 pub(crate) use changes::SUPERSEDED_EVENTS_KEEP;
-pub(crate) use lease::{Lease, NOT_OWNER, lease_guard, owns};
+pub(crate) use lease::{Lease, NOT_OWNER, Owner, lease_guard, owns};
 pub use maintenance::MaintenanceReport;
 pub(crate) use maintenance::{
     CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, SupersededPass,
@@ -50,7 +50,10 @@ pub(crate) use read_pool::ReadPool;
 #[cfg(test)]
 pub(crate) use receipts::RECEIPT_SQL;
 pub(crate) use receipts::{Receipt, ReceiptKey, ReceiptOwner, StoredOwner};
+pub(crate) use schema::LEGACY_CLEANUP_SCHEMA;
+use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
 pub(crate) use search::readable_search_text;
+use starts::StartLedger;
 #[cfg(test)]
 pub(crate) use task_history::{TASK_CHILDREN_SQL, TASK_EXPORT_SQL};
 #[cfg(test)]
@@ -61,11 +64,6 @@ pub(crate) use wakes::ThreadWakes;
 pub(crate) use write::{
     Draft, Instance, cap_inline_tool_output, cap_inline_tool_output_without_cold,
 };
-
-use lease::Owner;
-pub(crate) use schema::LEGACY_CLEANUP_SCHEMA;
-use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
-use starts::StartLedger;
 
 pub(crate) type StoreResult<T> = Result<T, String>;
 

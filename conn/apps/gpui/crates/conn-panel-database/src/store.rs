@@ -4,7 +4,7 @@
 //! without a window server.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use conn_database::api::{
     ConnectionSource, DatabaseProjectState, DatabaseQueryResult, PanelConnection,
@@ -25,12 +25,74 @@ const CELL_PAD_X_PX: f32 = 24.0;
 /// Number of rows scanned when estimating column widths.
 const WIDTH_SAMPLE_ROWS: usize = 64;
 
-/// Persisted Database panel state across projects (`database.json`), keyed by project.
+/// Whose saved state a panel shows and changes. The panel is told; it never works it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PanelPlace {
+    /// A thread's project, by its key: connections, choice and SQL are the project's.
+    Project(String),
+    /// General: the connections are General's, the choice and the SQL belong to the panel with
+    /// this id.
+    General(String),
+}
+
+/// Persisted Database panel state (`database.json`): each project's, by its key, and General's.
+/// General has a field of its own, so no project key can be mistaken for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DatabaseStore {
     #[serde(default)]
     pub(crate) by_project_key: HashMap<String, DatabaseProjectState>,
+    #[serde(default, skip_serializing_if = "GeneralState::is_empty")]
+    pub(crate) general: GeneralState,
+}
+
+/// What General keeps: connections all its panels list, and each panel's own state by its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct GeneralState {
+    pub(crate) connections: Vec<PanelConnection>,
+    pub(crate) panels: HashMap<String, GeneralPanelState>,
+}
+
+/// One General panel's chosen connection and its SQL per connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct GeneralPanelState {
+    pub(crate) connection: Option<String>,
+    pub(crate) sql_by_connection: HashMap<String, String>,
+}
+
+impl GeneralState {
+    fn is_empty(&self) -> bool {
+        self.connections.is_empty() && self.panels.is_empty()
+    }
+
+    fn panel_mut(&mut self, panel_id: &str) -> &mut GeneralPanelState {
+        self.panels.entry(panel_id.to_owned()).or_default()
+    }
+
+    fn save_connection(&mut self, panel_id: &str, connection: PanelConnection) {
+        self.panel_mut(panel_id).connection = Some(connection.id.clone());
+        match self
+            .connections
+            .iter_mut()
+            .find(|saved| saved.id == connection.id)
+        {
+            Some(saved) => *saved = connection,
+            None => self.connections.push(connection),
+        }
+    }
+
+    /// Removes the connection, and what every panel kept for it.
+    fn remove_connection(&mut self, id: &str) {
+        self.connections.retain(|saved| saved.id != id);
+        for panel in self.panels.values_mut() {
+            panel.sql_by_connection.remove(id);
+            if panel.connection.as_deref() == Some(id) {
+                panel.connection = None;
+            }
+        }
+    }
 }
 
 impl DatabaseStore {
@@ -42,93 +104,80 @@ impl DatabaseStore {
         serde_json::to_string_pretty(self)
     }
 
-    pub(crate) fn project(&self, project_key: &str) -> Option<&DatabaseProjectState> {
-        self.by_project_key.get(project_key)
-    }
-
-    pub(crate) fn saved_connections(&self, project_key: &str) -> &[PanelConnection] {
-        self.project(project_key)
-            .map_or(&[], |state| state.connections.as_slice())
-    }
-
-    pub(crate) fn remembered_connection(&self, project_key: &str) -> Option<&str> {
-        self.project(project_key)
-            .and_then(|state| state.connection.as_deref())
-    }
-
-    pub(crate) fn sql(&self, project_key: &str, connection_id: &str) -> &str {
-        self.project(project_key)
-            .map_or("", |state| state.sql(connection_id))
-    }
-
-    pub(crate) fn set_connection(&mut self, project_key: &str, id: &str) {
+    fn project_mut(&mut self, project_key: &str) -> &mut DatabaseProjectState {
         self.by_project_key
             .entry(project_key.to_owned())
             .or_default()
-            .set_connection(id);
     }
 
-    pub(crate) fn save_connection(&mut self, project_key: &str, connection: PanelConnection) {
-        self.by_project_key
-            .entry(project_key.to_owned())
-            .or_default()
-            .save_connection(connection);
-    }
-
-    pub(crate) fn remove_connection(&mut self, project_key: &str, id: &str) {
-        if let Some(project) = self.by_project_key.get_mut(project_key) {
-            project.remove_connection(id);
+    pub(crate) fn saved_connections(&self, place: &PanelPlace) -> &[PanelConnection] {
+        match place {
+            PanelPlace::Project(key) => self
+                .by_project_key
+                .get(key)
+                .map_or(&[], |state| state.connections.as_slice()),
+            PanelPlace::General(_) => &self.general.connections,
         }
     }
 
-    pub(crate) fn set_sql(&mut self, project_key: &str, connection_id: &str, sql: String) {
-        self.by_project_key
-            .entry(project_key.to_owned())
-            .or_default()
-            .set_sql(connection_id, sql);
-    }
-}
-
-/// Path where saved connections and per-connection SQL live (`database.json`).
-pub(crate) fn store_path() -> Option<PathBuf> {
-    // Tests never read or write the user's saved connections.
-    if cfg!(test) || conn_ui::in_test() {
-        return None;
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/conn-gpui/database.json"))
-}
-
-/// Loads persisted Database panel state from disk, falling back to an empty store.
-pub(crate) fn load_store() -> DatabaseStore {
-    store_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|json| DatabaseStore::from_persisted_json(&json).ok())
-        .unwrap_or_default()
-}
-
-/// Writes `store` to disk, creating parent directories if needed. Returns whether the store is
-/// saved: `false` when it could not be serialized or written (there is then SQL on screen that
-/// only this process holds). Without a store path (tests) nothing is written and it is `true`.
-pub(crate) fn save_store(store: &DatabaseStore) -> bool {
-    let Some(path) = store_path() else {
-        return true;
-    };
-    let json = match store.to_persisted_json() {
-        Ok(json) => json,
-        Err(error) => {
-            eprintln!("database panel: could not serialize state: {error}");
-            return false;
+    pub(crate) fn remembered_connection(&self, place: &PanelPlace) -> Option<&str> {
+        match place {
+            PanelPlace::Project(key) => self.by_project_key.get(key)?.connection.as_deref(),
+            PanelPlace::General(id) => self.general.panels.get(id)?.connection.as_deref(),
         }
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
     }
-    match std::fs::write(&path, json) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("database panel: could not save state: {error}");
-            false
+
+    pub(crate) fn sql(&self, place: &PanelPlace, connection_id: &str) -> &str {
+        match place {
+            PanelPlace::Project(key) => self
+                .by_project_key
+                .get(key)
+                .map_or("", |state| state.sql(connection_id)),
+            PanelPlace::General(id) => self
+                .general
+                .panels
+                .get(id)
+                .and_then(|panel| panel.sql_by_connection.get(connection_id))
+                .map_or("", String::as_str),
+        }
+    }
+
+    pub(crate) fn set_connection(&mut self, place: &PanelPlace, id: &str) {
+        match place {
+            PanelPlace::Project(key) => self.project_mut(key).set_connection(id),
+            PanelPlace::General(panel) => {
+                self.general.panel_mut(panel).connection = Some(id.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn save_connection(&mut self, place: &PanelPlace, connection: PanelConnection) {
+        match place {
+            PanelPlace::Project(key) => self.project_mut(key).save_connection(connection),
+            PanelPlace::General(panel) => self.general.save_connection(panel, connection),
+        }
+    }
+
+    pub(crate) fn remove_connection(&mut self, place: &PanelPlace, id: &str) {
+        match place {
+            PanelPlace::Project(key) => {
+                if let Some(project) = self.by_project_key.get_mut(key) {
+                    project.remove_connection(id);
+                }
+            }
+            PanelPlace::General(_) => self.general.remove_connection(id),
+        }
+    }
+
+    pub(crate) fn set_sql(&mut self, place: &PanelPlace, connection_id: &str, sql: String) {
+        match place {
+            PanelPlace::Project(key) => self.project_mut(key).set_sql(connection_id, sql),
+            PanelPlace::General(panel) => {
+                self.general
+                    .panel_mut(panel)
+                    .sql_by_connection
+                    .insert(connection_id.to_owned(), sql);
+            }
         }
     }
 }
@@ -329,28 +378,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn store_persists_connections_and_sql_per_project() -> Result<(), serde_json::Error> {
         let mut store = DatabaseStore::default();
+        let place = PanelPlace::Project("proj-1".into());
         let mut conn = new_connection(None);
         conn.name = "Local MySQL".into();
         conn.connection.database = "shop".into();
         let id = conn.id.clone();
 
-        store.save_connection("proj-1", conn);
-        store.set_sql("proj-1", &id, "select 1".into());
+        store.save_connection(&place, conn);
+        store.set_sql(&place, &id, "select 1".into());
 
         let json = store.to_persisted_json()?;
         let reloaded = DatabaseStore::from_persisted_json(&json)?;
         assert_eq!(reloaded, store, "store round-trips through JSON");
         assert_eq!(
-            reloaded.sql("proj-1", &id),
+            reloaded.sql(&place, &id),
             "select 1",
             "SQL is restored per connection"
         );
         assert_eq!(
-            reloaded.remembered_connection("proj-1"),
+            reloaded.remembered_connection(&place),
             Some(id.as_str()),
             "saved connection becomes remembered"
         );

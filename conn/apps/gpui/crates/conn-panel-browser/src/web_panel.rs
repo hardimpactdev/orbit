@@ -3900,7 +3900,8 @@ fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
 }
 
 /// The service's saved-requests scope for the context's project: the environment and primary
-/// flag read back from the store key the scope was made with.
+/// flag read back from the store key the scope was made with. General's key has an empty
+/// environment, which is how `ApiProjectScope::from_parts` knows it in the service.
 #[cfg(feature = "panel-api")]
 fn requests_scope_config(
     scope: &conn_api_client::store::ApiProjectScope,
@@ -4050,6 +4051,26 @@ pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn a_requests_scope_reaches_the_service_as_the_one_the_panel_was_given() {
+        use conn_api_client::store::ApiProjectScope;
+        let scopes = [
+            Some(ApiProjectScope::general()),
+            ApiProjectScope::new("mini/a", "proj/b", true),
+            ApiProjectScope::new("mini", "general", false),
+        ];
+        for scope in scopes {
+            let scope = scope.expect("a scope");
+            let sent = requests_scope_config(&scope).expect("a scope for the service");
+            assert_eq!(
+                ApiProjectScope::from_parts(&sent.environment, &sent.project, sent.primary),
+                Some(scope),
+                "{sent:?}"
+            );
+        }
+    }
 
     /// Static panels its own bridge serves open in several threads at once, or stay parked, each
     /// in a memory-only profile of its own; a panel at a stable origin, or not mounted yet

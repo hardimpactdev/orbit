@@ -1,5 +1,5 @@
 import Foundation
-import OrbitCore
+@testable import OrbitCore
 import Testing
 
 @Test func decodesWhoAmIEnvelope() throws {
@@ -11,6 +11,93 @@ import Testing
     #expect(env.data.ip == "10.20.0.42")
     #expect(env.data.natsUrl == "nats://10.20.0.1:4222")
     #expect(env.data.subjectPrefix == "orbit")
+}
+
+private let nodeID = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11"
+private let hubKey = String(repeating: "A", count: 43)
+
+/// Decodes an enrollment that has `data` and `credentials` beside what every Hub answers.
+private func enrollment(_ data: [String: String], _ credentials: [String: String]?) throws -> SelfEnrollEnvelope {
+    var answer: [String: Any] = [
+        "data": ["node": "mac", "ip": "10.6.0.7", "subject_prefix": "orbit"].merging(data) { $1 },
+    ]
+    answer["credentials"] = credentials
+    return try JSONDecoder().decode(SelfEnrollEnvelope.self, from: JSONSerialization.data(withJSONObject: answer))
+}
+
+@Test func decodesEnrollmentsWithAndWithoutNATSFields() throws {
+    let nats = ["nats_url": "nats://10.6.0.1:4222"]
+    let hub = ["id": nodeID, "hub_url": "https://hub.example.com:8443", "hub_public_key": hubKey]
+
+    let former = try enrollment(nats, ["nats_seed": "synthetic-seed"])
+    #expect(former.data == WhoAmIData(
+        node: "mac", ip: "10.6.0.7", natsUrl: "nats://10.6.0.1:4222", subjectPrefix: "orbit"))
+    #expect(former.credentials == SelfEnrollCredentials(natsSeed: "synthetic-seed"))
+
+    // Today's answer, of a Hub with an origin and of one without.
+    let both = ["nats_seed": "synthetic-seed", "node_seed": "synthetic-seed"]
+    let mixed = try enrollment(nats.merging(hub) { $1 }, both)
+    #expect(mixed.data == WhoAmIData(
+        id: nodeID, node: "mac", ip: "10.6.0.7", natsUrl: "nats://10.6.0.1:4222", subjectPrefix: "orbit",
+        hubUrl: "https://hub.example.com:8443", hubPublicKey: hubKey))
+    #expect(mixed.credentials == SelfEnrollCredentials(natsSeed: "synthetic-seed", nodeSeed: "synthetic-seed"))
+    #expect(try enrollment(nats, both).data.hubUrl == nil)
+
+    let busOnly = try enrollment(hub, ["node_seed": "synthetic-seed"])
+    #expect(busOnly.data == WhoAmIData(
+        id: nodeID, node: "mac", ip: "10.6.0.7", subjectPrefix: "orbit",
+        hubUrl: "https://hub.example.com:8443", hubPublicKey: hubKey))
+    #expect(busOnly.credentials == SelfEnrollCredentials(nodeSeed: "synthetic-seed"))
+}
+
+@Test func refusesAnEnrollmentTheAgentCannotUse() {
+    let nats = ["nats_url": "nats://10.6.0.1:4222"]
+    let hub = ["hub_url": "https://hub.example.com", "hub_public_key": hubKey]
+    let node = ["node_seed": "synthetic-seed"]
+    let cases: [([String: String], [String: String]?, String)] = [
+        (nats, nil, "no node key"),
+        (nats, [:], "no node key"),
+        (hub, [:], "no node key"),
+        (hub, ["node_seed": ""], "no node key"),
+        (hub, ["nats_seed": "synthetic-seed"], "no node key"),
+        (nats, ["nats_seed": "synthetic-seed", "node_seed": "synthetic-other"], "two different node keys"),
+        (hub, ["nats_seed": "synthetic-other", "node_seed": "synthetic-seed"], "two different node keys"),
+        (["hub_public_key": hubKey], node, "no Hub address"),
+        (["hub_url": "https://hub.example.com"], node, "no Hub public key"),
+        (nats, node, "no Hub address"),
+        (hub.merging(["hub_url": "https://user:synthetic-secret@hub.orbit"]) { $1 }, node, "invalid Hub address"),
+        (nats.merging(["hub_url": "https://hub.orbit/synthetic-secret"]) { $1 }, ["nats_seed": "synthetic-seed"],
+         "invalid Hub address"),
+    ]
+    for (data, credentials, reason) in cases {
+        let error = #expect(throws: AgentClientError.self) { try enrollment(data, credentials) }
+        #expect(error?.localizedDescription.contains(reason) == true)
+        #expect(!String(reflecting: error).contains("synthetic"))
+    }
+}
+
+/// The cases of `hub_url::parse` in `crates/proto`.
+@Test func theHubAddressIsAnOrigin() {
+    for origin in [
+        "https://hub.orbit", "https://Hub.Orbit:443/", "https://hub.example.com:8443", "http://10.232.2.11:8080/",
+        "http://hub:80", "https://hub.3com", "https://hub:80", "http://[FD00::1]:8080",
+    ] {
+        #expect(HubOrigin.isValid(origin), "\(origin)")
+    }
+    for other in [
+        "", "hub.orbit", "https://", "https:///hub.orbit", "https:hub.orbit", "ftp://hub.orbit",
+        "nats://hub.orbit:4222", "https://synthetic-user:synthetic-secret@hub.orbit",
+        "https://synthetic-secret@hub.orbit", "https://@hub.orbit", "https://hub.orbit/api", "https://hub.orbit//",
+        "https://hub.orbit?token=synthetic-secret", "https://hub.orbit/#synthetic-secret", "https://hub.orbit:",
+        "https://hub.orbit:0", "https://hub.orbit:+80", "https://hub.orbit:65536", "https://hub.orbit:8443:1",
+        " https://hub.orbit", "https://hub.orbit\n", "https://hub.orbit\nORBIT_NODE=other", "https://hub\\orbit",
+        "https://hub'orbit", "https://-hub.orbit", "https://hub..orbit", "https://10.0.0.256", "https://10.0.0.0x1",
+        "https://[fd00::1", "https://[fd00::1]8443", "HTTPS://hub.orbit", "https://10.0.0.1\0", "https://[fe80::1%en0]",
+        "https://h\u{fc}b.orbit", "https://010.0.0.1", "https://[00001::1]",
+        "https://[::ffff:01.2.3.4]",
+    ] {
+        #expect(!HubOrigin.isValid(other), "\(other)")
+    }
 }
 
 @Test func decodesAgentStatusEnvelope() throws {

@@ -6468,7 +6468,7 @@ enum Upgraded {
 /// the next one makes its container again. It is neither replaced nor made before the switch is over, nor when an operator denies it the
 /// exporter then. Without that it is, and a switch that somebody asks for meanwhile waits until it runs.
 async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgraded, failed: bool) {
-    use orbit_hub_core::firewall::fake::{ask_for_strict, queue_strict, until_waiting};
+    use orbit_hub_core::firewall::fake::{self, ask_for_strict, queue_strict, until_waiting};
     use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
     use orbit_proto::firewall::exposure::Access;
 
@@ -6504,7 +6504,7 @@ async fn an_upgrade_of_prometheus_waits_for_a_switch(app: Application, by: Upgra
         false => [before[0] + 1, before[1]],
     };
     let back = async || {
-        let back = snapshot::switch::start(&state, EXPORTER, Access::Legacy).await;
+        let back = fake::switch(&state, EXPORTER, Access::Legacy).await;
         let back = back.unwrap().expect("it was strict");
         let wait = Duration::from_secs(5);
         let done = orbit_hub_core::operations::wait_settled(&state, back.id, wait).await;
