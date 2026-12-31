@@ -121,7 +121,7 @@ This answer is for a caller with a grant to one node. Only three of its counted 
             "reasons": [],
             "incomplete": []
           },
-          "change": null
+          "change": {"difference": 0.06, "ratio": 0.5}
         },
         "memory": {
           "metric": "memory",
@@ -258,11 +258,11 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 | Field | Meaning |
 | --- | --- |
-| `series`, `machines` | Estimates of the Metrics node with their fraction, as Prometheus extrapolates between scrapes. `value` is the whole window: a sum, for `cpu` and `memory` a mean, and for `operation_seconds` and `merge_to_production_seconds` a quantile. `change` is only there between two complete windows. |
+| `series`, `machines` | Estimates of the Metrics node with their fraction, as Prometheus extrapolates between scrapes. `value` is the whole window: a sum, for `cpu` and `memory` a mean, and for `operation_seconds` and `merge_to_production_seconds` a quantile. `change` compares the average per complete hour of the two windows, times their length, and is there when at least 95% of the hours of each are complete and no database was restored since the previous window began. `cpu` and `memory` compare the mean of their complete buckets by the same limit, and quantiles compare only between two complete windows. |
 | `delivered_merges`, `merge_to_production_seconds` | How many merges were matched to their first production deploy in the window (`matched`), and the estimated median (`p50`) and 95th percentile (`p95`) of the time from the merge to the finish of that deploy. They count when Orbit confirms the deploy. They are apart from `production_deploys`: one deploy can bring several merges or none. A merge whose first deploy or merge time is not known is in neither. Without a matched merge the time is `null` with `no_events`, never `0`. |
 | `sites` | Plausible's own counts. A visitor who comes back is in several buckets and once in `value`, so do not add buckets or sites up. `24h` has hours and `30d` has UTC days when those of the site's timezone begin at the same times. Otherwise, and always for `7d`, `values` is `null` with `unsupported_granularity`, and `value` stays. |
 | `items` | The first five that finished in the current window, the last one first. An Instance keeps its 50 newest deployments, so an old failure can be counted in `series` and not be listed. |
-| `now` | What is true at `end` and has no history here. `restarts` says which machines wait for a restart after updates. `blockers` are the tasks that need a person, the one that waits longest first. `disks` is the fullest volume of each machine. |
+| `now` | What is true at `end` and has no history here. `restarts` says which machines wait for a restart after updates. `blockers` are the tasks that need a person, the one that waits longest first. `disks` is the fullest volume of each machine, the same for every `period`. |
 
 ## Open an item
 
