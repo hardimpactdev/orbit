@@ -321,6 +321,8 @@ struct Session {
     source: DeviceSource,
     key: DeviceKey,
     cancel: Arc<AtomicBool>,
+    /// [`PICTURE_TIMEOUT`], except in tests of what else ends a stream.
+    picture_timeout: Duration,
     rotation_deg: Arc<AtomicI16>,
     /// Whether the video connection of now had a picture decoded.
     got_picture: Arc<AtomicBool>,
@@ -366,7 +368,12 @@ impl Session {
         }
     }
 
-    /// Resolves at `deadline`, whatever the attempt of now is doing, unless it had a picture decoded by then.
+    fn picture_deadline(&self) -> Instant {
+        Instant::now() + self.picture_timeout
+    }
+
+    /// Resolves at `deadline`, whatever the attempt of now is doing, unless it had a picture decoded by then. Poll the
+    /// attempt first (`biased`): on a busy Mac both can be ready at once, and an attempt that ended knows the reason.
     async fn no_picture_by(&self, deadline: Instant) {
         tokio::time::sleep_until(deadline).await;
         if self.got_picture.load(Ordering::Relaxed) {
@@ -378,20 +385,25 @@ impl Session {
     /// leaves `deadline` as it is, however often and quickly it fails.
     fn end_attempt(&self, deadline: &mut Instant, backoff: &mut Backoff) {
         if self.got_picture.swap(false, Ordering::Relaxed) {
-            *deadline = picture_deadline();
+            *deadline = self.picture_deadline();
             backoff.reset();
         }
     }
-}
-
-fn picture_deadline() -> Instant {
-    Instant::now() + PICTURE_TIMEOUT
 }
 
 /// Starts the live stream, input socket and foreground app of the running device `key`.
 pub(super) fn start_stream_session(
     source: DeviceSource,
     key: DeviceKey,
+) -> (StreamSessionHandle, StreamSessionReceivers) {
+    start_stream_session_within(source, key, PICTURE_TIMEOUT)
+}
+
+/// [`start_stream_session`] with its own wait for a picture.
+pub(super) fn start_stream_session_within(
+    source: DeviceSource,
+    key: DeviceKey,
+    picture_timeout: Duration,
 ) -> (StreamSessionHandle, StreamSessionReceivers) {
     let cancel = Arc::new(AtomicBool::new(false));
     let decoded_slot = Arc::new(DecodedFrameSlot::default());
@@ -402,6 +414,7 @@ pub(super) fn start_stream_session(
         source,
         key: key.clone(),
         cancel: Arc::clone(&cancel),
+        picture_timeout,
         rotation_deg: Arc::default(),
         got_picture: Arc::default(),
         decoded_slot: Arc::clone(&decoded_slot),
@@ -695,7 +708,7 @@ fn decode_avcc(
 /// sends no picture.
 async fn run_avcc_loop(session: &Session) -> bool {
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     loop {
         if Instant::now() >= deadline {
             return true;
@@ -891,7 +904,7 @@ async fn run_input_ws_loop(
 ) -> Option<StreamStatus> {
     let key = &session.key;
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     let gave_up = || StreamStatus::Error(NO_VIDEO.to_owned());
     loop {
         let connected = AtomicBool::new(false);
@@ -936,6 +949,7 @@ async fn run_input_ws_loop(
         };
         let attempt = async {
             tokio::select! {
+                biased;
                 ended = Box::pin(attempt) => ended,
                 () = session.no_picture_by(deadline), if video.is_some() => {
                     Err(Failure::Stop(NO_VIDEO.to_owned()))
@@ -952,6 +966,8 @@ async fn run_input_ws_loop(
             session.input(false, None).await;
             session.end_attempt(&mut deadline, &mut backoff);
             let ended = tokio::select! {
+                // What ends the stream for good is answered at once, also past the deadline.
+                biased;
                 ended = session.wait_out(failure, &mut backoff) => ended,
                 () = tokio::time::sleep_until(deadline) => Some(gave_up()),
             };
@@ -1070,7 +1086,7 @@ async fn run_jpeg_decoder_loop(session: &Session, raw_slot: &RawFrameSlot) {
 
 async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
     let mut backoff = Backoff::default();
-    let mut deadline = picture_deadline();
+    let mut deadline = session.picture_deadline();
     loop {
         if Instant::now() >= deadline {
             return session
@@ -1089,6 +1105,7 @@ async fn run_mjpeg_reader_loop(session: &Session, raw_slot: &RawFrameSlot) {
                     },
                 );
                 tokio::select! {
+                    biased;
                     ended = stream => ended.map_or_else(Failure::from, |()| {
                         Failure::Retry("Connecting video…".to_owned())
                     }),

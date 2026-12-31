@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::*;
 use crate::stream::{
     DeviceKey, DeviceSource, StreamStatus, StreamUiEvent, start_event_log_stream,
-    start_stream_session,
+    start_stream_session, start_stream_session_within,
 };
 use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 
@@ -23,8 +23,8 @@ use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 #[derive(Default)]
 struct Mac {
     state: Mutex<State>,
-    /// Ends the open input sockets.
-    dropped: tokio::sync::Notify,
+    /// Ends the input sockets admitted so far, also one that is still opening.
+    dropped: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -34,6 +34,8 @@ struct State {
     live: Vec<(String, String)>,
     /// The Hub's answer to a token request instead of a token.
     denies: Option<(u16, &'static str)>,
+    /// How long a token request keeps its thread, as on a busy machine.
+    stalls: Duration,
     /// The relay refuses input sockets whatever their token.
     refuses_input: bool,
     /// Video ends after its first picture.
@@ -60,6 +62,7 @@ impl HubTransport for Mac {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
         let mut state = self.state.lock().unwrap();
         let (status, body) = if request.path == "/nodes/mini/devices/token" {
+            std::thread::sleep(state.stalls);
             if let Some((status, code)) = state.denies {
                 (status, json!({"error": {"code": code, "message": ""}}))
             } else {
@@ -180,6 +183,8 @@ impl Mac {
         if length == 0 {
             return;
         }
+        // Before the socket counts as served, so a drop right after that is not missed.
+        let dropped = self.dropped.subscribe();
         let target = match self.admit(&head) {
             Ok(target) => target,
             Err(status) => {
@@ -196,7 +201,7 @@ impl Mac {
             return if target.starts_with("/v1/devices") {
                 self.typed(socket).await;
             } else {
-                self.input(socket, &target).await;
+                self.input(socket, &target, dropped).await;
             };
         }
         let _ = tcp.read(&mut [0; 8192]).await;
@@ -291,7 +296,12 @@ impl Mac {
         }
     }
 
-    async fn input(&self, mut socket: tokio_tungstenite::WebSocketStream<TcpStream>, target: &str) {
+    async fn input(
+        &self,
+        mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+        target: &str,
+        mut dropped: tokio::sync::watch::Receiver<()>,
+    ) {
         if target.contains("serve-sim") {
             let _ = socket
                 .send(Message::Binary(
@@ -302,7 +312,7 @@ impl Mac {
         loop {
             let next = tokio::select! {
                 next = socket.next() => next,
-                () = self.dropped.notified() => return,
+                _ = dropped.changed() => return,
             };
             let Some(Ok(message)) = next else { return };
             if message.is_binary() || message.is_text() {
@@ -590,15 +600,44 @@ async fn devices_a_denied_android_stream_keeps_its_reason() {
         if !connected_first {
             mac.state.lock().unwrap().denies = denied;
         }
-        let (_handle, receivers) = start_stream_session(source, key(DevicePlatform::Android));
+        // Reconnecting takes a second or more: the wait for a picture must not end the stream before the refusal.
+        let (_handle, receivers) = start_stream_session_within(
+            source,
+            key(DevicePlatform::Android),
+            Duration::from_secs(60),
+        );
         if connected_first {
             until("the socket", || !mac.served("/serve-emu/ws").is_empty()).await;
             mac.state.lock().unwrap().denies = denied;
-            mac.dropped.notify_waiters();
+            mac.dropped.send_replace(());
         }
         let reason = StreamStatus::Error("This device has no access to mini.".to_owned());
         assert_eq!(last_status(receivers).await, reason);
     }
+}
+
+/// A refusal that comes while its thread is held past the deadline is still the reason, every time.
+#[tokio::test]
+async fn devices_a_denied_android_stream_keeps_its_reason_past_the_deadline() {
+    // Keeps the runtime's timers going, so the deadline is known to be over when the refusal is handled.
+    let ticks = conn_ui::RT.spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    for _ in 0..32 {
+        let (mac, source) = Mac::start().await;
+        {
+            let mut state = mac.state.lock().unwrap();
+            state.denies = Some((403, "node_access.required"));
+            state.stalls = Duration::from_millis(10);
+        }
+        let android = key(DevicePlatform::Android);
+        let (_handle, receivers) = start_stream_session_within(source, android, Duration::ZERO);
+        let reason = StreamStatus::Error("This device has no access to mini.".to_owned());
+        assert_eq!(last_status(receivers).await, reason);
+    }
+    ticks.abort();
 }
 
 /// Another emulator took the port: its screen is not shown and it gets no input.
