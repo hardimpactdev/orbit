@@ -927,7 +927,8 @@ pub async fn close_run(
              finished_at = ?8,
              lifecycle_phase = CASE WHEN lifecycle_phase IS NULL THEN NULL ELSE 'terminal' END
          WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2 AND task_id IS ?9
-             AND (lifecycle_phase IS NULL OR lifecycle_phase IN ('queued', 'handed_off'))",
+             AND (lifecycle_phase IS NULL OR lifecycle_phase IN ('queued', 'handed_off'))
+         RETURNING started_at",
     )?
     .bind(&run.id)
     .bind(&run.operation_id)
@@ -938,12 +939,18 @@ pub async fn close_run(
     .bind(error)
     .bind(ts(now))
     .bind(run.task_id)
-    .update()
+    .select_one()
     .await?;
-    if closed > 0 && status == run_status::FAILED {
-        finish_project_schedule(&run.project_schedule_id, status, now).await?;
+    match closed {
+        Some(closed) if status == run_status::FAILED => {
+            let id = &run.project_schedule_id;
+            if run.schedule_id.is_some() {
+                return finish_project_schedule(id, status, now).await;
+            }
+            finish_hub_run(id, status, opt_time(&closed, 0)?, now).await
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Names the task that running Operation `operation` creates on the run it carries, in the transaction that creates the
@@ -992,7 +999,7 @@ pub async fn finish_task_run(task: i64, end: TaskEnd, now: DateTime<Utc>) -> Res
          SET status = ?2, error_code = ?3, summary = ?4, error = ?5, finished_at = ?6,
              lifecycle_phase = CASE WHEN lifecycle_phase IS NULL THEN NULL ELSE 'terminal' END
          WHERE task_id = ?1 AND status IN ('queued', 'running') AND operation_id IS NULL
-         RETURNING project_schedule_id")?
+         RETURNING project_schedule_id, started_at")?
     .bind(task)
     .bind(status)
     .bind(code)
@@ -1003,7 +1010,7 @@ pub async fn finish_task_run(task: i64, end: TaskEnd, now: DateTime<Utc>) -> Res
     .await?;
     for run in &ended {
         let id: String = run.try_get(0)?;
-        finish_project_schedule(&id, status, now).await?;
+        finish_hub_run(&id, status, opt_time(run, 1)?, now).await?;
     }
     Ok(())
 }
@@ -1048,6 +1055,18 @@ async fn run_text(schedule: Option<&Schedule>, text: &str) -> Result<String> {
         .chars()
         .take(RUN_TEXT_MAX)
         .collect())
+}
+
+/// Records and counts the end of a run that the Hub started for Project schedule `id`, in the caller's transaction. The run of
+/// a `command` is not one: it counts when its node reports it, whether or not the Hub knows that it started.
+async fn finish_hub_run(
+    id: &str,
+    status: &str,
+    started_at: Option<DateTime<Utc>>,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    finish_project_schedule(id, status, at).await?;
+    super::counters::count_schedule_run(id, status, started_at, at).await
 }
 
 /// Records how a run of Project schedule `id` ended at `at`, unless a later end is recorded.
@@ -1177,7 +1196,17 @@ pub async fn finish_operation_run(op: &Operation) -> Result<()> {
     .bind(ts(at))
     .update()
     .await?;
-    finish_project_schedule(&run.project_schedule_id, status, at).await
+    if run.schedule_id.is_some() {
+        return finish_project_schedule(&run.project_schedule_id, status, at).await;
+    }
+    // On the heap: Operations end at the bottom of deep jobs too.
+    Box::pin(finish_hub_run(
+        &run.project_schedule_id,
+        status,
+        run.started_at,
+        at,
+    ))
+    .await
 }
 
 #[cfg(test)]

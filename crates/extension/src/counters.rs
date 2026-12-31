@@ -1,5 +1,5 @@
 //! The Hub's durable event counters: what Tasks counts when a task merges, is reviewed, ends or goes live, and what Metrics
-//! reads to expose them.
+//! reads to expose them all.
 //!
 //! The Hub owns the counters, the caps on their labels and the epoch they belong to. It counts whether or not an
 //! extension is on; a switch only hides series.
@@ -199,19 +199,44 @@ pub struct Series<const LABELS: usize> {
 /// How many finite buckets a histogram has.
 pub const BOUNDS: usize = 12;
 
-/// The upper bounds of the buckets of [`EventCounters::durations`], in seconds.
-pub const OPERATION_BOUNDS: [u32; BOUNDS] =
-    [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
+/// The upper bounds of a histogram's buckets, in milliseconds.
+pub type Bounds = [u32; BOUNDS];
 
-/// The upper bounds of the buckets of [`EventCounters::cycles`], in seconds: 5 minutes to 7 days.
-pub const CYCLE_BOUNDS: [u32; BOUNDS] = [
+const fn seconds(mut bounds: Bounds) -> Bounds {
+    let mut i = 0;
+    while i < BOUNDS {
+        bounds[i] *= 1000;
+        i += 1;
+    }
+    bounds
+}
+
+/// The bounds of [`EventCounters::durations`]: a second to 2 hours.
+pub const OPERATION_BOUNDS: Bounds =
+    seconds([1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200]);
+
+/// The bounds of [`EventCounters::cycles`]: 5 minutes to 7 days.
+pub const CYCLE_BOUNDS: Bounds = seconds([
     300, 900, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400, 172_800, 345_600, 604_800,
-];
+]);
 
-/// The upper bounds of the buckets of [`EventCounters::deliveries`], in seconds: a minute to 30 days.
-pub const DELIVERY_BOUNDS: [u32; BOUNDS] = [
+/// The bounds of [`EventCounters::deliveries`]: a minute to 30 days.
+pub const DELIVERY_BOUNDS: Bounds = seconds([
     60, 180, 300, 600, 1200, 3600, 7200, 21_600, 86_400, 259_200, 604_800, 2_592_000,
-];
+]);
+
+/// The bounds of [`EventCounters::command_durations`]: a millisecond to a minute.
+pub const COMMAND_BOUNDS: Bounds = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 15_000, 60_000];
+
+/// The bounds of [`EventCounters::schedule_durations`]: a second to 6 hours.
+pub const SCHEDULE_BOUNDS: Bounds =
+    seconds([1, 5, 15, 30, 60, 300, 600, 1800, 3600, 7200, 14_400, 21_600]);
+
+/// The value of the `le` label of a bound: its seconds.
+#[must_use]
+pub fn bound_label(milliseconds: u32) -> String {
+    (f64::from(milliseconds) / 1000.0).to_string()
+}
 
 /// One histogram of durations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,4 +289,14 @@ pub struct EventCounters {
     pub tokens: Vec<Series<3>>,
     /// Final task tokens without a known model, by type.
     pub unattributed: Vec<Series<1>>,
+    /// Recorded commands by command, caller and status. The caller is a node, the Hub itself or unknown.
+    pub commands: Vec<Series<3>>,
+    /// Failed commands by command and error code.
+    pub command_errors: Vec<Series<2>>,
+    /// How long the same commands took, by command.
+    pub command_durations: Vec<Durations<1>>,
+    /// Ended runs by ID of the Schedule, or of the Project schedule whose run the Hub started, and status.
+    pub schedule_runs: Vec<Series<2>>,
+    /// The time from the start of such a run to its end, by the same ID. A run without a known start has none.
+    pub schedule_durations: Vec<Durations<1>>,
 }

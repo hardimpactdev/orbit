@@ -426,7 +426,7 @@ pub async fn finish(id: &str, now: DateTime<Utc>) -> Result<bool> {
          SET lifecycle_phase = 'terminal', finished_at = ?2,
              status = CASE WHEN error_code IS NULL THEN 'succeeded' ELSE 'failed' END
          WHERE id = ?1 AND lifecycle_phase = 'cleaning_up' AND task_id IS NULL
-         RETURNING project_schedule_id, status")?
+         RETURNING project_schedule_id, status, started_at")?
     .bind(id)
     .bind(ts(now))
     .select()
@@ -452,7 +452,7 @@ async fn expire(only: Option<&str>, now: DateTime<Utc>) -> Result<usize> {
              finished_at = ?1
          WHERE lifecycle_phase = 'queued' AND task_id IS NULL AND queue_expires_at <= ?1
              AND (?4 IS NULL OR id = ?4)
-         RETURNING project_schedule_id, status")?
+         RETURNING project_schedule_id, status, started_at")?
     .bind(ts(now))
     .bind(QUEUE_TIMEOUT)
     .bind("No workflow claimed the run in time.")
@@ -466,7 +466,7 @@ async fn expire(only: Option<&str>, now: DateTime<Utc>) -> Result<usize> {
 async fn record_ends(ended: &[Row], now: DateTime<Utc>) -> Result<()> {
     for run in ended {
         let (schedule, status): (String, String) = (run.try_get(0)?, run.try_get(1)?);
-        finish_project_schedule(&schedule, &status, now).await?;
+        finish_hub_run(&schedule, &status, opt_time(run, 2)?, now).await?;
     }
     Ok(())
 }

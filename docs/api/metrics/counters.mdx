@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/metrics/counters"
 description: "Scrape the Hub's durable event counters in Prometheus format."
 ---
 
-Scrape the totals of finished Operations, production deploys, task merges, reviews, flags and results, the time from merge to production, and final tokens in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
+Scrape the totals of finished Operations, production deploys, task merges, reviews, flags and results, the time from merge to production, final tokens, commands and schedule runs in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
 
 <div className="flow-at" data-chart="metrics/counters"></div>
 
@@ -17,6 +17,8 @@ curl -s "$HUB/api/v1/metrics/counters"
 orbit_counter_epoch_start_timestamp_seconds{epoch="5f0c…"} 1798640000.5
 orbit_operations_total{epoch="5f0c…",kind="node.converge",node="*",status="succeeded"} 4
 orbit_operations_baseline_timestamp_seconds{epoch="5f0c…",kind="node.converge",node="*",status="succeeded",baseline="zero"} 1798640000.5
+orbit_commands_total{epoch="5f0c…",command="node:update",caller="web-1",status="failed"} 2
+orbit_command_errors_total{epoch="5f0c…",command="node:update",code="node.unreachable"} 2
 ```
 
 ## Behavior

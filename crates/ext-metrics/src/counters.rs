@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use orbit_extension::{
     Host, HostResult,
     counters::{
-        BOUNDS, Baseline, CYCLE_BOUNDS, DELIVERY_BOUNDS, Durations, EventCounters,
-        OPERATION_BOUNDS, Series,
+        BOUNDS, Baseline, Bounds, COMMAND_BOUNDS, CYCLE_BOUNDS, DELIVERY_BOUNDS, Durations,
+        EventCounters, OPERATION_BOUNDS, SCHEDULE_BOUNDS, Series, bound_label,
     },
 };
 
@@ -60,6 +60,38 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
         "Finished deploys of production Instances by first result.",
         ["project_id", "result"],
         &counters.deploys,
+    );
+    text.counter(
+        "orbit_commands",
+        "Recorded commands by calling node, orbit for the Hub itself or unknown for a refused stranger, and result. Successful reads do not count.",
+        ["command", "caller", "status"],
+        &counters.commands,
+    );
+    text.counter(
+        "orbit_command_errors",
+        "Failed commands by error code.",
+        ["command", "code"],
+        &counters.command_errors,
+    );
+    text.durations(
+        "orbit_command_duration",
+        "How long the counted commands took.",
+        ["command"],
+        &COMMAND_BOUNDS,
+        &counters.command_durations,
+    );
+    text.counter(
+        "orbit_schedule_runs",
+        "Ended runs by ID of the Schedule, or of the Project schedule whose run the Hub started, and result.",
+        ["schedule", "status"],
+        &counters.schedule_runs,
+    );
+    text.durations(
+        "orbit_schedule_run_duration",
+        "Time from the start of a run to its end by the same ID. A run without a known start is not in it.",
+        ["schedule"],
+        &SCHEDULE_BOUNDS,
+        &counters.schedule_durations,
     );
     if tasks == Tasks::Shown {
         text.durations(
@@ -197,7 +229,7 @@ impl Text<'_> {
         name: &str,
         help: &str,
         names: [&str; LABELS],
-        bounds: &[u32; BOUNDS],
+        bounds: &Bounds,
         durations: &[Durations<LABELS>],
     ) {
         if durations.is_empty() {
@@ -208,7 +240,7 @@ impl Text<'_> {
         let bucket = format!("{metric}_bucket");
         for one in durations {
             let own = labelled(names, &one.labels);
-            let bounds = bounds.iter().map(u32::to_string);
+            let bounds = bounds.iter().map(|bound| bound_label(*bound));
             let bounds = bounds.chain(["+Inf".to_owned()]);
             for (bound, count) in bounds.zip(one.cumulative) {
                 let mut labels = own.clone();
@@ -237,8 +269,8 @@ fn labelled<'a, const LABELS: usize>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_series_names_its_epoch_and_the_tasks_switch_hides_only_its_own() {
+    /// What the counters from before those of commands and schedules hold.
+    fn counters() -> EventCounters {
         let at = DateTime::from_timestamp(1_800_000_000, 500_000_000).unwrap();
         let baseline = |zero| Baseline { at, zero };
         let one = |zero| Series {
@@ -248,7 +280,7 @@ mod tests {
         };
         let mut cumulative = [3; BOUNDS + 1];
         cumulative[0] = 1;
-        let counters = EventCounters {
+        EventCounters {
             epoch: "e1".into(),
             started_at: at,
             operations: vec![Series {
@@ -297,7 +329,51 @@ mod tests {
                 value: 9,
                 baseline: baseline(true),
             }],
+            commands: Vec::new(),
+            command_errors: Vec::new(),
+            command_durations: Vec::new(),
+            schedule_runs: Vec::new(),
+            schedule_durations: Vec::new(),
+        }
+    }
+
+    /// The same with a failed command of a node and a run of a schedule.
+    fn with_commands_and_schedules() -> EventCounters {
+        let at = DateTime::from_timestamp(1_800_000_000, 500_000_000).unwrap();
+        let baseline = |zero| Baseline { at, zero };
+        let mut cumulative = [2; BOUNDS + 1];
+        cumulative[0] = 1;
+        let durations = |label: &str, sum_ms| Durations {
+            labels: [label.into()],
+            cumulative,
+            sum_ms,
+            baseline: baseline(false),
         };
+        EventCounters {
+            commands: vec![Series {
+                labels: ["node:update".into(), "web-1".into(), "failed".into()],
+                value: 2,
+                baseline: baseline(false),
+            }],
+            command_errors: vec![Series {
+                labels: ["node:update".into(), "node.unreachable".into()],
+                value: 2,
+                baseline: baseline(false),
+            }],
+            command_durations: vec![durations("node:update", 3)],
+            schedule_runs: vec![Series {
+                labels: ["s1".into(), "succeeded".into()],
+                value: 2,
+                baseline: baseline(true),
+            }],
+            schedule_durations: vec![durations("s1", 6500)],
+            ..counters()
+        }
+    }
+
+    #[test]
+    fn every_series_names_its_epoch_and_the_tasks_switch_hides_only_its_own() {
+        let counters = counters();
         let shown = exposition(&counters, Tasks::Shown);
         for line in [
             r#"orbit_counter_epoch_start_timestamp_seconds{epoch="e1"} 1800000000.5"#,
@@ -348,5 +424,79 @@ mod tests {
         assert!(!hidden.contains("orbit_task_"), "{hidden}");
         assert!(!hidden.contains("orbit_merge_"), "{hidden}");
         assert!(shown.starts_with(&hidden));
+    }
+
+    /// `counters.prom` is the exposition of [`counters`] from before commands and schedules were counted.
+    #[test]
+    fn commands_and_schedules_change_no_line_of_the_other_counters() {
+        let before = include_str!("counters.prom");
+        assert_eq!(exposition(&counters(), Tasks::Shown), before);
+        let added = |line: &&str| {
+            let name = line
+                .trim_start_matches("# HELP ")
+                .trim_start_matches("# TYPE ");
+            name.starts_with("orbit_command") || name.starts_with("orbit_schedule_")
+        };
+        let shown = exposition(&with_commands_and_schedules(), Tasks::Shown);
+        let rest: Vec<_> = shown.lines().filter(|line| !added(line)).collect();
+        assert_eq!(rest, before.lines().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn commands_and_schedules_have_their_labels_steps_epoch_and_baselines() {
+        let counters = with_commands_and_schedules();
+        // They belong to the Hub, so the Tasks switch leaves them.
+        for tasks in [Tasks::Shown, Tasks::Hidden] {
+            let shown = exposition(&counters, tasks);
+            for line in [
+                "# TYPE orbit_commands_total counter",
+                r#"orbit_commands_total{epoch="e1",command="node:update",caller="web-1",status="failed"} 2"#,
+                r#"orbit_commands_baseline_timestamp_seconds{epoch="e1",command="node:update",caller="web-1",status="failed",baseline="missing"} 1800000000.5"#,
+                "# TYPE orbit_command_errors_total counter",
+                r#"orbit_command_errors_total{epoch="e1",command="node:update",code="node.unreachable"} 2"#,
+                r#"orbit_command_errors_baseline_timestamp_seconds{epoch="e1",command="node:update",code="node.unreachable",baseline="missing"} 1800000000.5"#,
+                "# TYPE orbit_command_duration_seconds histogram",
+                r#"orbit_command_duration_seconds_bucket{epoch="e1",command="node:update",le="0.001"} 1"#,
+                r#"orbit_command_duration_seconds_bucket{epoch="e1",command="node:update",le="0.005"} 2"#,
+                r#"orbit_command_duration_seconds_bucket{epoch="e1",command="node:update",le="60"} 2"#,
+                r#"orbit_command_duration_seconds_bucket{epoch="e1",command="node:update",le="+Inf"} 2"#,
+                r#"orbit_command_duration_seconds_sum{epoch="e1",command="node:update"} 0.003"#,
+                r#"orbit_command_duration_seconds_count{epoch="e1",command="node:update"} 2"#,
+                r#"orbit_command_duration_baseline_timestamp_seconds{epoch="e1",command="node:update",baseline="missing"} 1800000000.5"#,
+                "# TYPE orbit_schedule_runs_total counter",
+                r#"orbit_schedule_runs_total{epoch="e1",schedule="s1",status="succeeded"} 2"#,
+                r#"orbit_schedule_runs_baseline_timestamp_seconds{epoch="e1",schedule="s1",status="succeeded",baseline="zero"} 1800000000.5"#,
+                "# TYPE orbit_schedule_run_duration_seconds histogram",
+                r#"orbit_schedule_run_duration_seconds_bucket{epoch="e1",schedule="s1",le="1"} 1"#,
+                r#"orbit_schedule_run_duration_seconds_bucket{epoch="e1",schedule="s1",le="21600"} 2"#,
+                r#"orbit_schedule_run_duration_seconds_sum{epoch="e1",schedule="s1"} 6.5"#,
+                r#"orbit_schedule_run_duration_seconds_count{epoch="e1",schedule="s1"} 2"#,
+                r#"orbit_schedule_run_duration_baseline_timestamp_seconds{epoch="e1",schedule="s1",baseline="missing"} 1800000000.5"#,
+            ] {
+                assert!(shown.lines().any(|shown| shown == line), "{line}\n{shown}");
+            }
+        }
+    }
+
+    /// `ORBIT_TEST_PROMTOOL` names the promtool of a Prometheus release.
+    #[test]
+    #[ignore = "needs ORBIT_TEST_PROMTOOL"]
+    fn promtool_reads_the_exposition() {
+        use std::io::Write as _;
+        let promtool = std::env::var("ORBIT_TEST_PROMTOOL").expect("ORBIT_TEST_PROMTOOL");
+        let shown = exposition(&with_commands_and_schedules(), Tasks::Shown);
+        for (text, accepted) in [(shown.clone(), true), (shown.replacen('"', "", 1), false)] {
+            let mut check = std::process::Command::new(&promtool)
+                .args(["check", "metrics"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = check.stdin.take().unwrap();
+            stdin.write_all(text.as_bytes()).unwrap();
+            drop(stdin);
+            let check = check.wait_with_output().unwrap();
+            assert_eq!(check.status.success(), accepted, "{check:?}");
+        }
     }
 }
