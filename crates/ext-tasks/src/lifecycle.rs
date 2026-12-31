@@ -53,7 +53,7 @@ const GUIDANCE_MAX: usize = 2_000;
 pub(crate) struct Start {
     /// Steers one more repair round.
     #[serde(default, deserialize_with = "guidance_text")]
-    pub(crate) guidance: Option<String>,
+    guidance: Option<String>,
 }
 
 /// A present `guidance` must be a string: `null` is refused.
@@ -496,30 +496,52 @@ pub(crate) async fn start(
     if instance.is_none() {
         admit_start(&*host, &task, StartAdmission::Start).await?;
     }
+    // Keep any suppressed failure silent until this start hands off to a durable wait, wake, retry or stop.
+    let recovery = crate::deliveries::recovering(id).await;
+    // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows.
+    crate::retries::clear(id).await?;
     // Only a start request that ended is replaced: one that still waits keeps its failed node excluded.
     if instance.is_none() && binding.is_none_or(|binding| !binding.requested) {
         failover::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        PROVISION,
-        crate::operation_input(id),
-        lock,
-        Box::pin(async move {
-            OperationOutput::new(
-                attempt(
+    let result = host
+        .start_operation_with_input(
+            PROVISION,
+            crate::operation_input(id),
+            lock,
+            Box::pin(async move {
+                let outcome = attempt(
                     &worker,
                     id,
                     task.created_at,
-                    Some(start),
+                    start.guidance,
                     Trigger::Requested,
                     None,
                 )
-                .await?,
-            )
-        }),
-    )
-    .await
+                .await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after start"
+                    );
+                }
+                OperationOutput::new(outcome?)
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after start refusal"
+        );
+    }
+    result
 }
 
 pub(crate) async fn turn(
@@ -950,12 +972,12 @@ async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
     created_at: chrono::DateTime<Utc>,
-    request: Option<Start>,
+    guidance: Option<String>,
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let outcome = Box::pin(attempt_admission(
-        host, id, created_at, request, trigger, admitted,
+        host, id, created_at, guidance, trigger, admitted,
     ))
     .await;
     if !matches!(outcome, Ok(Outcome::Started { .. })) {
@@ -970,7 +992,7 @@ async fn attempt_admission(
     host: &Arc<dyn Host>,
     id: i64,
     created_at: chrono::DateTime<Utc>,
-    mut request: Option<Start>,
+    guidance: Option<String>,
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
@@ -1064,11 +1086,6 @@ async fn attempt_admission(
             } else {
                 crate::deliveries::observe(id).await?;
             }
-            // Keep the retry visible through the claim. A bound task still has to prepare its saved step.
-            if request.is_some() && binding.is_none_or(|binding| binding.instance_id.is_none()) {
-                crate::retries::clear(id).await?;
-                request = None;
-            }
             Ok((None, new_claim))
         })
         .await?;
@@ -1087,7 +1104,7 @@ async fn attempt_admission(
     match result {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id, &attempt, request.as_ref()).await {
+            if let Err(error) = workflow::start(host, id, &attempt, guidance.as_deref()).await {
                 if error.code == ATTEMPT_SUPERSEDED {
                     return Err(error);
                 }
@@ -2816,22 +2833,45 @@ pub(crate) async fn end(
     end.check(&task)?;
     if matches!(end, End::Complete) {
         crate::merged::confirm(&host, &task).await?;
+    }
+    let recovery = crate::deliveries::recovering(id).await;
+    if matches!(end, End::Complete) {
         crate::retries::clear(id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_input(
-        end.kind(),
-        input.operation_input(id),
-        lock,
-        Box::pin(async move {
-            run(&worker, id, end, input.check(), Asked::Request).await?;
-            if input.force {
-                tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
-            }
-            crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
-        }),
-    )
-    .await
+    let result = host
+        .start_operation_with_input(
+            end.kind(),
+            input.operation_input(id),
+            lock,
+            Box::pin(async move {
+                let ended = run(&worker, id, end, input.check(), Asked::Request).await;
+                drop(recovery);
+                if let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not observe task after end"
+                    );
+                }
+                ended?;
+                if input.force {
+                    tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
+                }
+                crate::recovery::output(id, input.force.then_some(teardown::FORCED)).await
+            }),
+        )
+        .await;
+    if result.is_err()
+        && let Err(error) = tasks::transaction(crate::deliveries::observe(id)).await
+    {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not observe task after end refusal"
+        );
+    }
+    result
 }
 
 /// The Operation of `task:cancel`, and of a cancel its safety wake resumes. Every end of a merged task runs as

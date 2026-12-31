@@ -39,6 +39,8 @@ fn backoff(attempts: u32) -> TimeDelta {
 pub(crate) struct Dispatcher {
     sending: Mutex<HashMap<Owner, bool>>,
     running: watch::Sender<usize>,
+    /// Tasks with an active in-process recovery (`task:start`, `task:wake`, `task:complete`, `task:cancel`).
+    recovering: Mutex<HashMap<i64, usize>>,
 }
 
 async fn dispatcher() -> Arc<Dispatcher> {
@@ -46,6 +48,51 @@ async fn dispatcher() -> Arc<Dispatcher> {
     laravel::resolve::<Dispatcher>()
         .await
         .map_or_else(|_| Arc::clone(&FALLBACK), Into::into)
+}
+
+/// Keeps a retried failure silent while an explicit recovery or wake handoff runs in this process.
+/// Dropping the guard ends suppression immediately, and a Hub restart starts empty so an interrupted
+/// operation cannot suppress future failure wakes.
+pub(crate) struct RecoveryGuard {
+    dispatcher: Arc<Dispatcher>,
+    task: i64,
+}
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        let mut recovering = self
+            .dispatcher
+            .recovering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = recovering.get_mut(&self.task) {
+            if *count <= 1 {
+                recovering.remove(&self.task);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+pub(crate) async fn recovering(task: i64) -> RecoveryGuard {
+    let dispatcher = dispatcher().await;
+    *dispatcher
+        .recovering
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(task)
+        .or_default() += 1;
+    RecoveryGuard { dispatcher, task }
+}
+
+pub(super) async fn is_recovering(task: i64) -> bool {
+    dispatcher()
+        .await
+        .recovering
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&task)
 }
 
 /// Waits until every send started so far has ended.

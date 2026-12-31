@@ -527,6 +527,28 @@ async fn a_merge_hold_wakes_during_a_retry_and_exhaustion_still_wakes(_app: Appl
 }
 
 #[laravel::test(app = app)]
+async fn a_stale_wake_operation_does_not_suppress_failure_wakes(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    // Simulate an interrupted wake operation left behind after a Hub restart.
+    store::set_wake_operation(task, Some(&uuid::Uuid::new_v4().to_string()))
+        .await
+        .unwrap();
+
+    flag(task, AttentionReason::PublishFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":publish_failed"));
+
+    flag(task, AttentionReason::TurnFailed).await;
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":turn_failed"));
+}
+
+#[laravel::test(app = app)]
 async fn only_an_immediate_merge_hold_on_the_published_head_wakes(_app: Application) {
     use crate::{model::HoldReason, problem};
     use orbit_extension::task_merge::TaskReviews as _;

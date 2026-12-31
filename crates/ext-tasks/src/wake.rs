@@ -1085,14 +1085,21 @@ async fn wake_and_resume(
         }
         _ => None,
     };
+    // Keep any suppressed failure silent from retiring the wake request until `workflow::resume` settles it.
+    let recovery = if woken.is_ok() {
+        Some(crate::deliveries::recovering(task).await)
+    } else {
+        None
+    };
     tasks::transaction(async {
         retire(host, task).await?;
+        clear_operation(host, task).await?;
         match &woken {
             Ok(()) => {
                 if flagged(&row) {
                     store::clear(task, Utc::now()).await?;
                 }
-                return crate::retries::done(task, crate::retries::RetryKind::Wake).await;
+                crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
             }
             Err(_) if offline_recovery => {}
             Err(error) => {
@@ -1116,7 +1123,6 @@ async fn wake_and_resume(
                 .await?;
             }
         }
-        clear_operation(host, task).await?;
         workflow::changed(task).await
     })
     .await?;
@@ -1126,13 +1132,15 @@ async fn wake_and_resume(
         return Err(error);
     }
     // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
-    // Keep the wake operation visible until the saved step has resolved its old failure.
     let resumed = workflow::resume(host, task).await;
-    tasks::transaction(async {
-        clear_operation(host, task).await?;
-        workflow::changed(task).await
-    })
-    .await?;
+    drop(recovery);
+    if let Err(error) = tasks::transaction(crate::deliveries::observe(task)).await {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not observe task after wake resumed"
+        );
+    }
     let status = tasks::status_of(&tasks::find(task).await?)?;
     // A resumed publication can still be Reviewing with no reviewer dispatched
     // and no CI event forthcoming. Refresh that draft after releasing the lock.

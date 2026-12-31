@@ -2127,7 +2127,7 @@ pub(crate) async fn start(
     host: &Arc<dyn Host>,
     task: i64,
     attempt: &crate::store::Attempt,
-    request: Option<&crate::lifecycle::Start>,
+    guidance: Option<&str>,
 ) -> HostResult<()> {
     // A person gives a red published head to the implementer: it leaves the merge queue first, as every red CI round's
     // does. A refusal of GitHub's changes nothing, so the question stays.
@@ -2140,13 +2140,8 @@ pub(crate) async fn start(
         if !crate::store::fence(task, attempt).await? {
             return Err(crate::lifecycle::superseded());
         }
-        let guidance = request.and_then(|start| start.guidance.as_deref());
         if Box::pin(prepare_start_with(task, guidance)).await? {
             changed(task).await?;
-        }
-        // A manual start takes over only after observers have seen the prepared step.
-        if request.is_some() {
-            crate::retries::clear(task).await?;
         }
         Ok(())
     })

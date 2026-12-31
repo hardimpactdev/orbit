@@ -272,16 +272,20 @@ fn hold_summary(key: &str, explanation: &str) -> String {
     format!("{key} is waiting to merge. {explanation}")
 }
 
-/// A wake can take over from an automatic retry until the saved step resumes.
+/// A failure stays silent while an automatic retry, a durable start or wake request, or an active
+/// in-process recovery covers it.
 async fn attention_retried(row: &Row) -> HostResult<bool> {
     if let Some(attention) = &row.attention {
+        let kinds = retries::retried_by(attention.reason);
+        if !kinds.is_empty() && super::is_recovering(row.id).await {
+            return Ok(true);
+        }
         if matches!(
             attention.reason,
             AttentionReason::WakeFailed
                 | AttentionReason::PublishFailed
                 | AttentionReason::TurnFailed
-        ) && (store::wake_requested(row.id).await?
-            || store::wake_operation(row.id).await?.is_some())
+        ) && store::wake_requested(row.id).await?
         {
             return Ok(true);
         }
@@ -292,7 +296,7 @@ async fn attention_retried(row: &Row) -> HostResult<bool> {
         {
             return Ok(true);
         }
-        return retries::active(row.id, retries::retried_by(attention.reason)).await;
+        return retries::active(row.id, kinds).await;
     }
     Ok(false)
 }

@@ -17,9 +17,10 @@ use futures::future::BoxFuture;
 use orbit_extension::HostResult;
 use orbit_proto::conn::{DeliveredTask, TaskEventKind};
 
+use self::dispatch::is_recovering;
 #[cfg(test)]
 pub(crate) use self::dispatch::settled;
-pub(crate) use self::dispatch::{Dispatcher, retry_due, returned};
+pub(crate) use self::dispatch::{Dispatcher, recovering, retry_due, returned};
 use self::facts::{Facts, Seen};
 use crate::{
     owner::Owner,
