@@ -2821,6 +2821,7 @@ fn dispatch_inner<'a>(
                                             .await?
                                             .and_then(|project| project.default_branch),
                                     },
+                                    evidence: store::review_evidence(task, commit).await?,
                                     supersedes: agent
                                         .unrestricted_review()
                                         .map(str::to_owned)

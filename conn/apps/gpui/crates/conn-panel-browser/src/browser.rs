@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use crate::runtime_warmup;
 use crate::screen_anchor;
-#[cfg(not(any(test, feature = "test-support")))]
-use conn_desktop::vault::VaultClient;
-use conn_desktop::vault::{PasskeyAnchor, PasskeyError};
+use conn_desktop::vault::{PasskeyAnchor, PasskeyError, VaultClient};
 use conn_desktop::vault::{
     VaultLoginField, VaultLoginFillLookup, VaultLoginItem, VaultLoginsResponse, VaultLoginsStatus,
     https_origin,
@@ -128,6 +126,9 @@ enum OverlayBridgeMessage {
         mode: String,
         #[serde(default)]
         options: String,
+        /// The page asked with `mediation: "conditional"`. Anything but a boolean drops the message.
+        #[serde(default)]
+        conditional: bool,
     },
 }
 
@@ -237,6 +238,7 @@ pub struct BrowserChromeSnapshot {
     #[cfg(any(test, feature = "test-support"))]
     pub annotations_revision: u64,
     pub vault_open: bool,
+    /// An explicit passkey ceremony waits for Vault. A conditional offer never shows here.
     pub passkey_active: bool,
     pub is_https: bool,
 }
@@ -298,7 +300,7 @@ pub struct BrowserPanel {
     vault_logins: VaultLoginUiState,
     /// The picker under a focused sign-in field of an HTTPS page.
     inline_logins: InlineLogins,
-    /// The tab's passkey ceremony, if Vault is being waited for.
+    /// The tab's passkey ceremony or conditional offer, if Vault holds one.
     passkeys: PasskeyGate,
     /// The token of the page the main frame shows, set by the browser as each document starts.
     passkey_token: passkeys::SharedToken,
@@ -315,6 +317,9 @@ pub struct BrowserPanel {
     /// Replies sent to the page's passkey shim, view or not, so tests can read them.
     #[cfg(any(test, feature = "test-support"))]
     passkey_replies: RefCell<Vec<String>>,
+    /// The Vault stand-in this panel's ceremonies reach in tests, so they can count its calls.
+    #[cfg(any(test, feature = "test-support"))]
+    passkey_vault: conn_desktop::vault::fake::FakeVault,
     /// The Laravel debug bar under the page (`x-toolbar` headers and `__LARAVEL_TOOLBAR_DATA__`).
     #[cfg(feature = "panel-web-toolbar")]
     laravel_toolbar: Entity<WebToolbar>,
@@ -554,6 +559,8 @@ impl BrowserPanel {
             devtools_window: None,
             #[cfg(any(test, feature = "test-support"))]
             passkey_replies: RefCell::new(Vec::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            passkey_vault: passkeys::stub_vault(),
             #[cfg(feature = "panel-web-toolbar")]
             laravel_toolbar,
             polling_runtime: false,
@@ -1039,7 +1046,7 @@ impl BrowserPanel {
             #[cfg(any(test, feature = "test-support"))]
             annotations_revision: self.annotations_revision,
             vault_open: self.vault_logins.open,
-            passkey_active: self.passkeys.is_active(),
+            passkey_active: self.passkeys.is_explicit_active(),
             is_https: https_origin(&self.current_url()).is_some(),
         }
     }
@@ -1301,9 +1308,9 @@ impl BrowserPanel {
         }
     }
 
-    /// Ends the ceremony without an answer: the page that asked is gone.
+    /// Ends the ceremony or the conditional offer without an answer: the page that asked is gone.
     fn cancel_passkey(&mut self, cx: &mut Context<'_, Self>) {
-        if self.passkeys.is_active() {
+        if self.passkeys.has_any_active() {
             self.passkeys.cancel();
             cx.notify();
         }
@@ -1315,20 +1322,28 @@ impl BrowserPanel {
         let page_token = self.page_passkey_token();
         match message.op {
             PasskeyOp::Abort { id } => {
+                let waited = self.passkeys.is_explicit_active();
                 self.passkeys
                     .abort(page_token.as_deref(), &message.token, &id);
-                cx.notify();
+                if waited {
+                    cx.notify();
+                }
             }
-            PasskeyOp::Start { id, mode, options } => {
+            PasskeyOp::Start {
+                id,
+                mode,
+                options,
+                conditional,
+            } => {
                 let page_url = self.current_url();
-                let admitted = self.passkeys.admit(
-                    page_token.as_deref(),
-                    &page_url,
-                    &message.token,
-                    &id,
-                    &mode,
-                    &options,
-                );
+                let page = passkeys::ShownPage {
+                    token: page_token.as_deref(),
+                    url: &page_url,
+                    visible: self.visible.get(),
+                };
+                let admitted =
+                    self.passkeys
+                        .admit(page, &message.token, &id, &mode, &options, conditional);
                 let admitted = match admitted {
                     Ok(admitted) => admitted,
                     Err(error) => {
@@ -1338,9 +1353,12 @@ impl BrowserPanel {
                 };
                 // Read when the page asks, not when it last drew: the window may have moved since.
                 let anchor = self.page_anchor_on_screen(cx);
-                let task = Self::run_vault_passkey(admitted, anchor);
+                let task = self.run_vault_passkey(admitted, anchor);
                 self.passkeys.attach(&id, task.abort_handle());
-                cx.notify();
+                // A conditional offer changes nothing the panel draws.
+                if !conditional {
+                    cx.notify();
+                }
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update(cx, |panel, cx| panel.on_passkey_done(&id, outcome, cx));
@@ -1356,13 +1374,16 @@ impl BrowserPanel {
         outcome: Result<Result<String, PasskeyError>, tokio::task::JoinError>,
         cx: &mut Context<'_, Self>,
     ) {
+        let waited = self.passkeys.is_explicit_active();
         // A ceremony that was cancelled (a new page, an abort or a closed tab) gets no answer.
         if !self.passkeys.finish(id) {
             return;
         }
         let result = outcome.unwrap_or(Err(PasskeyError::NotAllowed));
         self.reply_passkey(id, &result);
-        cx.notify();
+        if waited {
+            cx.notify();
+        }
     }
 
     /// Where the page area is on screen right now, in AppKit screen coordinates. `None` when this
@@ -1381,31 +1402,46 @@ impl BrowserPanel {
     /// Runs the ceremony in Vault off the UI thread. Aborting the task ends the exchange, which
     /// cancels the ceremony in Vault.
     fn run_vault_passkey(
+        &self,
         request: passkeys::Admitted,
         anchor: Option<PasskeyAnchor>,
     ) -> tokio::task::JoinHandle<Result<String, PasskeyError>> {
-        let client = passkeys::vault_client();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let client = VaultClient::new();
+        #[cfg(any(test, feature = "test-support"))]
+        let client = VaultClient::with_transport(self.passkey_vault.clone());
         conn_ui::RT.spawn(async move {
             client
-                .passkey(request.mode, &request.url, &request.options, anchor)
+                .passkey(
+                    request.mode,
+                    &request.url,
+                    &request.options,
+                    anchor,
+                    request.conditional,
+                )
                 .await
         })
     }
 
+    /// Takes one console message of the passkey shim, as the JSON it sends, the way the console
+    /// bridge does.
     #[cfg(any(test, feature = "test-support"))]
     pub fn passkey_message_for_test(
         &mut self,
-        (token, op, id): (&str, &str, &str),
-        (mode, options): (&str, &str),
+        message: &serde_json::Value,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(message) = passkeys::parse_message(
-            token.to_owned(),
+        if let Ok(OverlayBridgeMessage::Passkey {
+            token,
             op,
-            id.to_owned(),
-            mode.to_owned(),
-            options.to_owned(),
-        ) {
+            id,
+            mode,
+            options,
+            conditional,
+        }) = serde_json::from_str(&message.to_string())
+            && let Some(message) =
+                passkeys::parse_message(token, &op, id, mode, options, conditional)
+        {
             self.on_passkey(message, cx);
         }
     }
@@ -1426,9 +1462,28 @@ impl BrowserPanel {
         self.passkey_replies.borrow().clone()
     }
 
+    /// Whether the toolbar says that Vault is being waited for.
     #[cfg(any(test, feature = "test-support"))]
     pub fn passkey_waiting_for_test(&self) -> bool {
-        self.passkeys.is_active()
+        self.chrome_snapshot().passkey_active
+    }
+
+    /// Whether the tab holds a ceremony or a conditional offer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_held_for_test(&self) -> bool {
+        self.passkeys.has_any_active()
+    }
+
+    /// The panel's Vault stand-in, which outlives the panel.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_vault_for_test(&self) -> conn_desktop::vault::fake::FakeVault {
+        self.passkey_vault.clone()
+    }
+
+    /// The panel's Vault stand-in's calls: how many started, and how many are still running.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_vault_calls_for_test(&self) -> (usize, usize) {
+        (self.passkey_vault.started(), self.passkey_vault.in_flight())
     }
 
     fn inject_host_script(&mut self) {
@@ -2268,6 +2323,9 @@ impl BrowserPanel {
             } else {
                 self.context_menu = None;
                 self.inline_logins.reset();
+                // Vault offers nothing for a page that is off screen. A ceremony the person started
+                // goes on.
+                self.passkeys.cancel_conditional();
                 annotator_surfaces::remove(&self.annotator_id);
             }
             cx.notify();
@@ -2777,11 +2835,17 @@ impl BrowserPanel {
                                         id,
                                         mode,
                                         options,
+                                        conditional,
                                     } => {
                                         // A malformed request is dropped.
-                                        let Some(message) =
-                                            passkeys::parse_message(token, &op, id, mode, options)
-                                        else {
+                                        let Some(message) = passkeys::parse_message(
+                                            token,
+                                            &op,
+                                            id,
+                                            mode,
+                                            options,
+                                            conditional,
+                                        ) else {
                                             return true;
                                         };
                                         BrowserOverlayEvent::Passkey(message)
@@ -3719,7 +3783,7 @@ impl BrowserPanel {
 
     /// Renders the address-bar trailing Vault controls (passkey waiting status + HTTPS Vault button).
     pub fn render_vault_slot(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
-        let passkey_active = self.passkeys.is_active();
+        let passkey_active = self.passkeys.is_explicit_active();
         let is_https = https_origin(&self.current_url()).is_some();
         if !passkey_active && !is_https {
             return None;
@@ -3754,6 +3818,7 @@ impl BrowserPanel {
                 .children(passkey_active.then(|| {
                     div()
                         .id("browser-passkey-status")
+                        .test_support()
                         .a11y_group("browser.passkey-status", "Waiting for Vault")
                         .text_size(px(11.0))
                         .text_color(muted)

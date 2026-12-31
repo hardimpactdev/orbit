@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a task receipt and store it in the checkout's shared Git directory.
+"""Validate a task receipt and store it, with the files it attaches, in the checkout's shared Git directory.
 
 Usage: orbit-receipt <handoff-id> <<'EOF'
 { receipt JSON }
@@ -8,9 +8,12 @@ EOF
 Runs on Python 3.9 or later with the standard library only, on Linux and macOS task instances.
 """
 
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +52,12 @@ UNRELATED_DEFECT = (
     ("reproduction", 2000, False),
     ("impact", 500, False),
 )
+# A file for the reviewer: its folder is its kind.
+ATTACHMENT = re.compile(r"(logs|screenshots)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+MAX_ATTACHMENTS = 64
+MAX_ATTACHMENT_BYTES = {"logs": 1024 * 1024, "screenshots": 3 * 1024 * 1024}
+MAX_ATTACHED_BYTES = 32 * 1024 * 1024
+IMAGES = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
 
 
 class Invalid(Exception):
@@ -268,6 +277,81 @@ def validate_unrelated_defects(errors, receipt):
         seen.add(key)
 
 
+def validate_attachments(errors, receipt):
+    """The files for the reviewer as the agent names them. `attach` reads them."""
+    if "attachments" not in receipt:
+        return
+    items = list_of_objects(errors, receipt, "attachments")
+    if len(items) > MAX_ATTACHMENTS:
+        errors.append("attachments: must hold at most {} files".format(MAX_ATTACHMENTS))
+        return
+    seen = set()
+    for index, item in items:
+        where = "attachments[{}].".format(index)
+        unknown(errors, item, ("path", "source"), where)
+        nonblank(errors, item, "source", where)
+        path = item.get("path")
+        if not isinstance(path, str) or not ATTACHMENT.fullmatch(path):
+            errors.append(
+                where + "path: must be logs/<name> or screenshots/<name>, with a name of letters, digits, '.', '-' and '_'"
+            )
+            continue
+        if path.startswith("screenshots/") and os.path.splitext(path)[1].lower() not in IMAGES:
+            errors.append(where + "path: a screenshot must be a .png, .jpg or .jpeg file")
+        # A macOS disk may not tell two such names apart.
+        if path.lower() in seen:
+            errors.append(where + "path: repeats " + path)
+        seen.add(path.lower())
+
+
+def attach(receipt):
+    """Reads every named file and replaces its source by its size and digest. Returns the content by path."""
+    files = {}
+    errors = []
+    attached = []
+    total = 0
+    for index, item in enumerate(receipt.get("attachments", [])):
+        where = "attachments[{}].source: ".format(index)
+        path = item["path"]
+        kind = path.split("/")[0]
+        longest = MAX_ATTACHMENT_BYTES[kind]
+        try:
+            # Never follow a link or wait on a pipe: only a regular file is evidence.
+            descriptor = os.open(item["source"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(descriptor, "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    errors.append(where + "is not a regular file")
+                    continue
+                data = file.read(longest + 1)
+        except (OSError, ValueError):
+            errors.append(where + "cannot be read as a regular file; symbolic links are not followed")
+            continue
+        if not data:
+            errors.append(where + "is empty")
+        elif len(data) > longest:
+            errors.append(where + "is larger than {} MiB".format(longest // (1024 * 1024)))
+        elif kind == "screenshots" and not data.startswith(IMAGES[os.path.splitext(path)[1].lower()]):
+            errors.append(where + "is not the image its path names")
+        elif kind == "logs" and not is_text(data):
+            errors.append(where + "is not UTF-8 text")
+        total += len(data)
+        if total > MAX_ATTACHED_BYTES:
+            errors.append("attachments: hold more than {} MiB together".format(MAX_ATTACHED_BYTES // (1024 * 1024)))
+            break
+        files[path] = data
+        attached.append({"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    if attached and not errors:
+        receipt["attachments"] = attached
+    return files, errors
+
+
+def is_text(data):
+    try:
+        return "\0" not in data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+
 def validate(receipt):
     """Checks the receipt as Orbit reads it. Returns its commit field and the errors found."""
     if not isinstance(receipt, dict):
@@ -288,13 +372,14 @@ def validate(receipt):
                 seen.add(key)
     if "verdict" not in receipt:
         commit = "candidate_commit"
-        allowed = ("candidate_commit", "check_results", "verification_summary", "objective_evidence", "assumptions")
+        allowed = ("candidate_commit", "check_results", "verification_summary", "objective_evidence", "assumptions", "attachments")
         unknown(errors, receipt, allowed)
         # Every task has objectives, so Orbit never takes a delivery without evidence.
         if receipt.get("objective_evidence", []) == []:
             errors.append("objective_evidence: missing; give every objective ID from your prompt exactly once")
         if "assumptions" in receipt:
             list_of_texts(errors, receipt, "assumptions")
+        validate_attachments(errors, receipt)
         receipt.setdefault("check_results", [])
         for index, check in list_of_objects(errors, receipt, "check_results"):
             where = "check_results[{}].".format(index)
@@ -349,18 +434,22 @@ def git(*args):
     return result.stdout.rstrip("\n")
 
 
-def receipt_directory():
-    # The common Git directory every worktree of the checkout shares, where Orbit reads receipts.
+def common_directory():
+    # The common Git directory every worktree of the checkout shares, where Orbit reads receipts and evidence.
     common = git("rev-parse", "--git-common-dir")
-    directory = os.path.realpath(os.path.join(os.getcwd(), common))
-    for name in ("orbit", "receipts"):
+    return os.path.realpath(os.path.join(os.getcwd(), common))
+
+
+def shared_directory(folder):
+    directory = common_directory()
+    for name in ("orbit", folder):
         directory = os.path.join(directory, name)
         try:
             os.mkdir(directory, 0o700)
         except FileExistsError:
             pass
         if os.path.islink(directory) or not os.path.isdir(directory):
-            raise Invalid("the receipt directory is not a directory: " + directory)
+            raise Invalid("not a directory: " + directory)
     return directory
 
 
@@ -383,6 +472,31 @@ def write(directory, name, content):
     return target
 
 
+def store_evidence(name, files):
+    """Replaces what this handoff attached before. Nothing outside its own folder changes."""
+    if not files and not os.path.lexists(os.path.join(common_directory(), "orbit", "evidence", name)):
+        return
+    directory = shared_directory("evidence")
+    target = os.path.join(directory, name)
+    if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
+        raise Invalid("not a directory: " + target)
+    staged = tempfile.mkdtemp(prefix=".tmp-", dir=directory)
+    try:
+        for path, data in files.items():
+            file = os.path.join(staged, path)
+            os.makedirs(os.path.dirname(file), mode=0o700, exist_ok=True)
+            with open(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+        if os.path.isdir(target):
+            shutil.rmtree(target)
+        if files:
+            os.rename(staged, target)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
 def main():
     try:
         name = handoff_id(sys.argv)
@@ -399,10 +513,16 @@ def main():
             if not COMMIT.fullmatch(head):
                 raise Invalid("the checkout's HEAD is not a commit")
             receipt[field] = head.lower()
+        files, errors = attach(receipt)
+        if errors:
+            fail(errors[:20] + ["nothing was written; fix the receipt and run orbit-receipt again"])
         content = json.dumps(receipt, ensure_ascii=False) + "\n"
         if len(content.encode("utf-8")) > MAX_BYTES:
             raise Invalid("the receipt is larger than 128 KiB")
-        target = write(receipt_directory(), name, content)
+        # The files go first: a receipt never names one that is not there.
+        if field == "candidate_commit":
+            store_evidence(name, files)
+        target = write(shared_directory("receipts"), name, content)
     except Invalid as error:
         fail([str(error), "nothing was written"])
     except OSError as error:

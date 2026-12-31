@@ -103,7 +103,7 @@ impl Handler for Calls {
     ) -> Result<orbit_proto::dashboard::Reply, String> {
         let port = orbit_proto::metrics::PROMETHEUS_PORT;
         let url = format!("http://127.0.0.1:{port}");
-        Ok(super::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
+        Ok(orbit_agent::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
     }
 
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {

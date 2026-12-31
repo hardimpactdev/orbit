@@ -3,9 +3,11 @@ use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn::{LineDiff, Usage},
     instance_check::{Commit, MergeRound},
+    rpc::DeliveryEvidence,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{Agent, AgentState, Role, Step, Workflow};
 use crate::{
@@ -445,15 +447,51 @@ pub(super) async fn delivery(
     handoff: i64,
     commit: &Commit,
 ) -> HostResult<Option<Delivery>> {
-    Ok(sql("SELECT receipt FROM task_handoffs
+    Ok(named_delivery(task, handoff, commit)
+        .await?
+        .map(|(_, delivery)| delivery))
+}
+
+/// [`delivery`] with the handoff ID its receipt is named after.
+pub(super) async fn named_delivery(
+    task: i64,
+    handoff: i64,
+    commit: &Commit,
+) -> HostResult<Option<(String, Delivery)>> {
+    let row = sql("SELECT run_id, receipt FROM task_handoffs
          WHERE id = ?1 AND task_id = ?2 AND kind = 'delivery' AND commit_sha = ?3")?
     .bind(handoff)
     .bind(task)
     .bind(commit.as_str())
-    .scalar::<String>()
+    .select_one()
     .await
-    .map_err(crate::database_error)?
-    .and_then(|text| serde_json::from_str(&text).ok()))
+    .map_err(crate::database_error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: String = row.try_get(0).map_err(crate::database_error)?;
+    let text: String = row.try_get(1).map_err(crate::database_error)?;
+    Ok(serde_json::from_str(&text)
+        .ok()
+        .map(|delivery| (id, delivery)))
+}
+
+/// The files a review of `commit` may read: those of the delivery whose check the review follows. `None` when it has none.
+pub(super) async fn review_evidence(
+    task: i64,
+    commit: &Commit,
+) -> HostResult<Option<DeliveryEvidence>> {
+    let Some(check) = crate::task_checks::observation(task, task, commit).await? else {
+        return Ok(None);
+    };
+    Ok(named_delivery(task, check.handoff, commit)
+        .await?
+        .and_then(|(id, delivery)| {
+            Some(DeliveryEvidence {
+                delivery: Uuid::parse_str(&id).ok()?,
+                digest: delivery.attachments_digest()?,
+            })
+        }))
 }
 
 /// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.

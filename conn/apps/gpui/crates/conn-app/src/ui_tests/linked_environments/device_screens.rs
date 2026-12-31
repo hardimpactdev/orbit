@@ -124,6 +124,17 @@ fn wait_until(cx: &mut TestAppContext, mut ready: impl FnMut(&mut TestAppContext
     }
 }
 
+/// Lets everything on its way arrive and be answered, while the clock stands still. Every test shares the runtime's few
+/// threads, so each round waits until they came around, however busy they are, instead of for a time.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..20 {
+        cx.run_until_parked();
+        RT.block_on(RT.spawn(async {})).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
 fn mini_rows(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -405,6 +416,785 @@ fn devices_native_rows_follow_node_updates_without_a_server_or_vm(cx: &mut TestA
     }
 }
 
+/// How [`Outage`] answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Answers {
+    /// It lists one Mac of this name.
+    Lists(&'static str),
+    /// It lists one Mac that sets its simulators up, so Devices reads its Tools every 5 seconds.
+    SetsUp(&'static str),
+    /// It refuses this device its notices at once. The Mac of this name is granted to it, simulators included, and is
+    /// listed once [`Outage::opens`].
+    Grants(&'static str),
+    /// It cannot be reached.
+    Nothing,
+    /// It refuses this device with this code.
+    Refuses(&'static str),
+}
+
+/// A Hub that goes away, comes back and refuses, and keeps every path it was asked for. It offers no realtime.
+struct Outage {
+    answers: std::sync::Mutex<Answers>,
+    /// Lets the answers of [`Answers::Grants`] but the refusal go.
+    opens: tokio::sync::watch::Sender<bool>,
+    /// Whether `/realtime` is answered. Until then it is only asked for.
+    decides: tokio::sync::watch::Sender<bool>,
+    /// The panels of the profile this device is bound to, if it is.
+    panels: std::sync::Mutex<Option<serde_json::Value>>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl Outage {
+    fn answer(&self, answers: Answers) {
+        *self.answers.lock().unwrap() = answers;
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn asked_for(&self, path: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|asked| *asked == path).count()
+    }
+}
+
+impl HubTransport for Outage {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+        let project = request.query.get("project");
+        self.asked.lock().unwrap().push(match project {
+            Some(project) => format!("{}?project={project}", request.path),
+            None => request.path.clone(),
+        });
+        let answer = |status, body: serde_json::Value| {
+            Ok(HubResponse {
+                status,
+                body: body.to_string(),
+            })
+        };
+        let answers = *self.answers.lock().unwrap();
+        let waits = matches!(answers, Answers::Grants(_)) && request.path != "/realtime";
+        let mut opens = self.opens.subscribe();
+        let decides = (request.path == "/realtime").then(|| self.decides.subscribe());
+        let answer = match answers {
+            Answers::Grants(_) if request.path == "/realtime" => answer(
+                403,
+                json!({"error": {"code": "node_access.required", "message": "refused"}}),
+            ),
+            Answers::Grants(_) if request.path == "/nodes/mini/devices/token" => {
+                assert_eq!(request.query["scope"], "read");
+                answer(
+                    200,
+                    json!({"data": {"token": "synthetic", "url": "http://10.44.0.9:3790",
+                        "expires_at": 2_000_000_000}}),
+                )
+            }
+            Answers::Nothing => Err(HubError::Timeout),
+            Answers::Refuses(code) => {
+                answer(403, json!({"error": {"code": code, "message": "refused"}}))
+            }
+            listed @ (Answers::Lists(mac) | Answers::SetsUp(mac) | Answers::Grants(mac)) => {
+                match request.path.as_str() {
+                    "/nodes" => {
+                        let mut node = json!({"name": mac, "platform": "macos", "host": mac, "online": true,
+                        "settings": {"remote_control": true}, "remote_control": "ready"});
+                        if matches!(listed, Answers::SetsUp(_)) {
+                            node["settings"]["devices"] = json!(true);
+                            node["devices"] = json!({"ios": "starting", "android": "starting"});
+                        }
+                        if matches!(listed, Answers::Grants(_)) {
+                            node["settings"]["devices"] = json!(true);
+                            node["devices"] =
+                                json!({"ios": "ready", "android": "android_sdk_missing"});
+                        }
+                        answer(200, json!({"data": [node]}))
+                    }
+                    "/instances" if project.is_some() => answer(
+                        200,
+                        json!({"data": [{"id": 1, "name": mac, "project": project, "status": "active",
+                        "url": format!("https://{mac}.site.test")}]}),
+                    ),
+                    "/profiles/1/settings" => {
+                        let panels = json!({"schema": 2, "items": *self.panels.lock().unwrap()});
+                        answer(
+                            200,
+                            json!({"data": {"profile_id": 1, "version": 2, "updated_at": "now",
+                            "settings": {"workspaces": [], "panels": panels},
+                            "sections": {"panels": {"version": 2}}}}),
+                        )
+                    }
+                    "/me" => {
+                        let contract: serde_json::Value = serde_json::from_str(include_str!(
+                            "../../../../../../../../contracts/conn-me.json"
+                        ))
+                        .unwrap();
+                        let bound = self.panels.lock().unwrap().is_some();
+                        answer(
+                            200,
+                            contract[if bound { "bound" } else { "unbound" }].clone(),
+                        )
+                    }
+                    // It admits this device, and has nothing to follow it with.
+                    "/realtime" => answer(
+                        200,
+                        json!({"data": {"auth_endpoint": "/api/v1/realtime/auth", "url": null}}),
+                    ),
+                    _ => answer(200, json!({"data": []})),
+                }
+            }
+        };
+        Box::pin(async move {
+            if waits {
+                let _ = opens.wait_for(|open| *open).await;
+            }
+            if let Some(mut decides) = decides {
+                let _ = decides.wait_for(|decides| *decides).await;
+            }
+            answer
+        })
+    }
+}
+
+/// Conn with Devices open, and Mini in it from a first whole read.
+struct Away {
+    hub: Arc<Outage>,
+    events: tokio::sync::broadcast::Sender<conn_desktop::orbit::OrbitRealtimeEvent>,
+    window: AnyWindowHandle,
+    app: gpui_kit::Entity<crate::app::ConnMacApp>,
+}
+
+impl Away {
+    fn open(cx: &mut TestAppContext) -> Self {
+        cx.executor().allow_parking();
+        let (window, app) = mount_app(cx);
+        let hub = Arc::new(Outage {
+            answers: std::sync::Mutex::new(Answers::Lists("mini")),
+            opens: tokio::sync::watch::channel(false).0,
+            decides: tokio::sync::watch::channel(true).0,
+            panels: std::sync::Mutex::default(),
+            asked: std::sync::Mutex::default(),
+        });
+        let (events, rx) = tokio::sync::broadcast::channel(16);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.select_thread("thread-selected", cx);
+                app.follow_fleet_for_test(OrbitFleetClient::new(hub.clone()), rx, cx);
+                app.select_right_panel_tab(RightPanelTab::Device, cx);
+            })
+        });
+        let away = Self {
+            hub,
+            events,
+            window,
+            app,
+        };
+        away.reconnects();
+        wait_until(cx, |cx| {
+            labelled(cx, window, "Open mini screen") && away.reads() == 1
+        });
+        away.settle(cx);
+        away
+    }
+
+    /// The follower is on the bus again: after sleep, a bus move or a Hub restart it asks for all.
+    fn reconnects(&self) {
+        self.events
+            .send(conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged)
+            .unwrap();
+    }
+
+    /// Whole fleet reads so far: only those ask for the Projects.
+    fn reads(&self) -> usize {
+        self.hub.asked_for("/projects")
+    }
+
+    fn settle(&self, cx: &mut TestAppContext) {
+        settle(cx);
+    }
+
+    /// One read comes on top of `before`, however long it takes, and is answered.
+    fn reads_once(&self, cx: &mut TestAppContext, before: usize, when: &str) {
+        wait_until(cx, |_| self.reads() > before);
+        self.settle(cx);
+        assert_eq!(self.reads(), before + 1, "one read {when}");
+    }
+
+    /// [`Self::reconnects`], and the fleet is read at once.
+    fn reconnects_and_reads(&self, cx: &mut TestAppContext) {
+        let before = self.reads();
+        self.reconnects();
+        self.reads_once(cx, before, "at once");
+    }
+
+    /// The next read comes after exactly `pause`.
+    fn reads_after(&self, cx: &mut TestAppContext, pause: u64) {
+        let before = self.reads();
+        let almost = Duration::from_secs(pause) - Duration::from_millis(1);
+        cx.executor().advance_clock(almost);
+        self.settle(cx);
+        assert_eq!(self.reads(), before, "read before {pause} s");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        self.reads_once(cx, before, &format!("after {pause} s"));
+    }
+
+    /// Reads the profile from the Hub too. No follower runs, so only Conn itself asks.
+    fn reads_the_profile(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            self.app.update(cx, |app, cx| {
+                let tasks = conn_desktop::orbit::OrbitTasksClient::new(self.hub.clone());
+                let runtime = crate::orbit_tasks::OrbitTasksRuntime::for_test_client(tasks);
+                app.follow_orbit_for_test(self.hub.clone(), runtime, cx);
+            })
+        });
+    }
+
+    /// The Hub refuses this device, and Conn's next read finds out.
+    fn is_refused(&self, cx: &mut TestAppContext) {
+        use conn_desktop::orbit::TasksErrorReason::AccessRequired;
+        self.hub.answer(Answers::Refuses("node_access.required"));
+        self.reconnects();
+        wait_until(cx, |cx| {
+            self.says(cx) == crate::orbit_sync::OrbitSyncStatus::Refused(AccessRequired)
+        });
+        self.settle(cx);
+    }
+
+    /// The user has Conn ask again.
+    fn sync_now(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            self.app.update(cx, |app, cx| {
+                let trigger = crate::orbit_sync::ProfileTrigger::Settings;
+                app.sync_orbit_profile(false, trigger, cx);
+            })
+        });
+        self.settle(cx);
+    }
+
+    fn select(&self, cx: &mut TestAppContext, tab: RightPanelTab) {
+        cx.update(|cx| {
+            self.app
+                .update(cx, |app, cx| app.select_right_panel_tab(tab, cx))
+        });
+        render_frames(cx, self.window);
+        self.settle(cx);
+    }
+
+    /// Opens Settings over the panel, or closes it.
+    fn toggle_settings(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .expect("window");
+        render_frames(cx, self.window);
+        self.settle(cx);
+    }
+
+    /// Nothing is asked for in two minutes, eight times the longest pause.
+    fn is_quiet(&self, cx: &mut TestAppContext) {
+        let before = self.hub.asked();
+        for _ in 0..8 {
+            cx.executor().advance_clock(Duration::from_secs(15));
+            self.settle(cx);
+        }
+        assert_eq!(self.hub.asked(), before, "the Hub was asked again");
+    }
+
+    fn says(&self, cx: &TestAppContext) -> crate::orbit_sync::OrbitSyncStatus {
+        cx.read(|cx| self.app.read(cx).orbit_status_for_test().clone())
+    }
+}
+
+/// The Mac woke, or the Hub restarted: the one notice of it comes before the Hub answers.
+#[gpui_kit::test]
+fn a_reconnect_reads_the_fleet_until_the_hub_answers_and_then_stops(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+    let mut task_views = tasks.subscribe();
+    let runtime = crate::orbit_tasks::OrbitTasksRuntime::for_test_client(tasks);
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx)
+        })
+    });
+
+    away.hub.answer(Answers::Nothing);
+    away.reconnects_and_reads(cx);
+    for pause in [1, 2, 4, 8, 15, 15] {
+        away.reads_after(cx, pause);
+        assert!(
+            labelled(cx, away.window, "Open mini screen"),
+            "the last fleet stays"
+        );
+    }
+    assert_eq!(away.hub.asked_for("/me"), 0);
+    assert!(task_views.try_recv().is_err());
+
+    away.hub.answer(Answers::Lists("nick"));
+    away.reads_after(cx, 15);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    assert!(!labelled(cx, away.window, "Open mini screen"));
+    // The tasks and the profile were asked for while the Hub was away as well.
+    assert_eq!(
+        task_views.try_recv(),
+        Ok(conn_desktop::orbit::TasksInvalidation::List)
+    );
+    wait_until(cx, |_| away.hub.asked_for("/me") > 0);
+    away.settle(cx);
+    assert_eq!(away.hub.asked_for("/me"), 1);
+    away.is_quiet(cx);
+
+    // With the Hub there, a notice is one read and nothing else.
+    away.reconnects_and_reads(cx);
+    assert!(task_views.try_recv().is_err());
+    assert_eq!(away.hub.asked_for("/me"), 1);
+    away.is_quiet(cx);
+}
+
+/// A newer refresh takes over from the one that waits: there is one row of retries, from its start.
+#[gpui_kit::test]
+fn a_newer_fleet_read_replaces_the_one_that_waits(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.hub.answer(Answers::Nothing);
+    away.reconnects_and_reads(cx);
+    for pause in [1, 2] {
+        away.reads_after(cx, pause);
+    }
+    away.reconnects_and_reads(cx);
+    // The former one would have read 4 seconds after its last.
+    for pause in [1, 2, 4] {
+        away.reads_after(cx, pause);
+    }
+    away.hub.answer(Answers::Lists("mini"));
+    away.reads_after(cx, 8);
+    away.is_quiet(cx);
+}
+
+/// Closing Conn's window ends the retries.
+#[gpui_kit::test]
+fn a_closed_app_reads_no_fleet(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.hub.answer(Answers::Nothing);
+    away.reconnects_and_reads(cx);
+    away.reads_after(cx, 1);
+    let Away {
+        hub, window, app, ..
+    } = away;
+    let weak = app.downgrade();
+    drop(app);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .expect("window");
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the app is gone");
+    let before = hub.asked();
+    for _ in 0..60 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(hub.asked(), before);
+}
+
+/// The follower's refusal stops the fleet's retries and every notice's read. Sync now asks again, with the follower Conn
+/// has.
+#[gpui_kit::test]
+fn a_refused_device_says_so_and_asks_nothing_until_its_access_is_refreshed(
+    cx: &mut TestAppContext,
+) {
+    use crate::orbit_sync::OrbitSyncStatus;
+    use conn_desktop::orbit::{OrbitRealtimeEvent, TasksErrorReason};
+    let away = Away::open(cx);
+    away.hub.answer(Answers::Nothing);
+    away.reconnects_and_reads(cx);
+    away.reads_after(cx, 1);
+
+    // The next read waits. The follower hears the refusal first.
+    away.hub.answer(Answers::Refuses("node_access.required"));
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+        })
+    });
+    let refused = OrbitSyncStatus::Refused(TasksErrorReason::AccessRequired);
+    wait_until(cx, |cx| away.says(cx) == refused);
+    assert_eq!(away.hub.asked_for("/realtime"), 1);
+    let quiet = |cx: &mut TestAppContext| {
+        for event in [
+            OrbitRealtimeEvent::FleetChanged,
+            OrbitRealtimeEvent::ProfileChanged,
+        ] {
+            away.events.send(event).unwrap();
+        }
+        away.is_quiet(cx);
+        assert_eq!(away.says(cx), refused);
+        assert!(
+            labelled(cx, away.window, "Open mini screen"),
+            "the last fleet stays"
+        );
+    };
+    quiet(cx);
+
+    cx.update_window(away.window, |_, window, cx| {
+        away.app.update(cx, |app, cx| {
+            let page = crate::settings::SettingsPage::Connections;
+            app.open_settings_page(Some(page), window, cx);
+        });
+    })
+    .expect("window");
+    render_frames(cx, away.window);
+    assert!(labelled(cx, away.window, "Access refused"));
+    let sync_now = |cx: &mut TestAppContext| {
+        let button = "Sync Orbit profile and fleet now";
+        click_row(cx, away.window, button, MouseButton::Left);
+    };
+
+    // Still refused: the profile and the follower ask once each.
+    let before = away.hub.asked();
+    sync_now(cx);
+    wait_until(cx, |cx| {
+        away.hub.asked_for("/realtime") == 2 && away.says(cx) == refused
+    });
+    away.settle(cx);
+    assert_eq!(away.hub.asked(), before + 2);
+    quiet(cx);
+
+    // Refreshed: one follower asks, and the views follow.
+    away.hub.answer(Answers::Lists("nick"));
+    sync_now(cx);
+    wait_until(cx, |cx| {
+        matches!(away.says(cx), OrbitSyncStatus::Unbound { .. })
+    });
+    away.settle(cx);
+    assert_eq!(away.hub.asked_for("/realtime"), 3);
+    assert!(!labelled(cx, away.window, "Access refused"));
+    away.reconnects_and_reads(cx);
+}
+
+/// Conn's own reads may meet the refusal before the follower does.
+#[gpui_kit::test]
+fn a_refused_fleet_or_profile_read_stops_conn_as_well(cx: &mut TestAppContext) {
+    use crate::orbit_sync::OrbitSyncStatus;
+    use conn_desktop::orbit::{OrbitRealtimeEvent, TasksErrorReason};
+    for event in [
+        OrbitRealtimeEvent::FleetChanged,
+        OrbitRealtimeEvent::ProfileChanged,
+    ] {
+        let away = Away::open(cx);
+        cx.update(|cx| {
+            away.app.update(cx, |app, cx| {
+                let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+                let runtime = crate::orbit_tasks::OrbitTasksRuntime::for_test_client(tasks);
+                app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+            })
+        });
+        away.hub.answer(Answers::Refuses("peer.identity_unknown"));
+        away.events.send(event).unwrap();
+        let refused = OrbitSyncStatus::Refused(TasksErrorReason::NotANode);
+        wait_until(cx, |cx| away.says(cx) == refused);
+        away.settle(cx);
+        away.hub.answer(Answers::Lists("nick"));
+        away.reconnects();
+        away.is_quiet(cx);
+        assert_eq!(away.says(cx), refused);
+        assert!(labelled(cx, away.window, "Open mini screen"));
+    }
+}
+
+/// Devices reads the Hub by itself when it appears and while a Mac sets itself up. A refusal ends both until the user has
+/// Conn ask again.
+#[gpui_kit::test]
+fn a_refused_devices_panel_asks_nothing_when_it_shows_again(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    away.hub.answer(Answers::SetsUp("mini"));
+    away.reconnects();
+    away.settle(cx);
+    let polled = |cx: &mut TestAppContext| {
+        let before = away.hub.asked_for("/tools");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        away.settle(cx);
+        away.hub.asked_for("/tools") > before
+    };
+    assert!(polled(cx) && polled(cx), "the setup is followed");
+    let read = away.hub.asked_for("/nodes");
+    away.toggle_settings(cx);
+    away.toggle_settings(cx);
+    assert!(away.hub.asked_for("/nodes") > read, "read as it appears");
+
+    away.is_refused(cx);
+    let asked = away.hub.asked();
+    assert!(!polled(cx), "the setup poll ends");
+    for _ in 0..2 {
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        assert_eq!(away.hub.asked(), asked, "uncovered");
+        away.select(cx, RightPanelTab::Files);
+        away.select(cx, RightPanelTab::Device);
+        assert_eq!(away.hub.asked(), asked, "shown again");
+        away.is_quiet(cx);
+        assert!(
+            labelled(cx, away.window, "Open mini screen"),
+            "the last rows stay"
+        );
+    }
+
+    away.hub.answer(Answers::SetsUp("nick"));
+    away.sync_now(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    assert!(polled(cx), "the setup is followed again");
+    let read = away.hub.asked_for("/nodes");
+    away.toggle_settings(cx);
+    away.toggle_settings(cx);
+    assert!(away.hub.asked_for("/nodes") > read, "read as it appears");
+}
+
+/// Refresh in Devices is the user asking the Hub again.
+#[gpui_kit::test]
+fn refreshing_devices_asks_a_hub_that_refused_again(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    away.is_refused(cx);
+    away.hub.answer(Answers::Lists("nick"));
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    away.settle(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    assert_eq!(away.hub.asked_for("/me"), 1, "access was asked for once");
+}
+
+/// The device relay of a Mac with one simulator. While `drops`, it closes each connection instead of listing it.
+fn simulator_relay(
+    drops: Arc<std::sync::atomic::AtomicBool>,
+) -> (url::Url, tokio::task::JoinHandle<()>) {
+    use futures::{SinkExt as _, StreamExt as _};
+    let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = RT.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let drops = drops.load(std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                if drops {
+                    return;
+                }
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_text() {
+                        let list = json!({"type": "inventory", "devices": [{"id": "UDID-1",
+                            "name": "iPhone 16", "platform": "ios", "running": true}]});
+                        let list = tokio_tungstenite::tungstenite::Message::text(list.to_string());
+                        let _ = socket.send(list).await;
+                    }
+                }
+            });
+        }
+    });
+    (url::Url::parse(&url).unwrap(), task)
+}
+
+/// This device is granted one Mac and not the Hub, so its follower is refused each time, before the Mac is listed.
+/// Refresh in Devices lists that Mac's simulators all the same. A relay that drops the list costs one token for each
+/// Refresh, shown or hidden: Conn does not try again by itself.
+#[gpui_kit::test]
+fn refreshing_devices_lists_the_simulators_of_a_granted_mac(cx: &mut TestAppContext) {
+    const TOKEN: &str = "/nodes/mini/devices/token";
+    let away = Away::open(cx);
+    let drops = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (relay, relay_task) = simulator_relay(drops.clone());
+    cx.update(|cx| {
+        let panel = away.app.read(cx).right_panel_for_test().clone();
+        let device = panel.read(cx).device_for_test().expect("Devices").clone();
+        device.update(cx, |device, _| device.set_relay_for_test(relay));
+    });
+    away.hub.answer(Answers::Grants("mini"));
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+        })
+    });
+    let refused = crate::orbit_sync::OrbitSyncStatus::Refused(
+        conn_desktop::orbit::TasksErrorReason::AccessRequired,
+    );
+    wait_until(cx, |cx| away.says(cx) == refused);
+    let quiet = |cx: &mut TestAppContext| {
+        away.reconnects();
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        away.select(cx, RightPanelTab::Files);
+        away.select(cx, RightPanelTab::Device);
+        away.is_quiet(cx);
+    };
+    let asked = away.hub.asked();
+    quiet(cx);
+    assert_eq!((away.hub.asked(), away.hub.asked_for(TOKEN)), (asked, 0));
+
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    wait_until(cx, |cx| {
+        away.hub.asked_for("/realtime") == 2 && away.says(cx) == refused
+    });
+    away.settle(cx);
+    away.hub.opens.send_replace(true);
+    wait_until(cx, |_| away.hub.asked_for(TOKEN) == 1);
+    // Longer than all the waits between attempts, which are short in tests.
+    let every_delay = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            away.settle(cx);
+        }
+    };
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 1, "tried again by itself");
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    wait_until(cx, |_| away.hub.asked_for(TOKEN) == 2);
+    away.select(cx, RightPanelTab::Files);
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 2, "tried again while hidden");
+    away.select(cx, RightPanelTab::Device);
+    every_delay(cx);
+    assert_eq!(away.hub.asked_for(TOKEN), 2);
+
+    drops.store(false, std::sync::atomic::Ordering::SeqCst);
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    wait_until(cx, |cx| labelled(cx, away.window, "Open iPhone 16 on mini"));
+    away.settle(cx);
+    assert_eq!(away.says(cx), refused);
+    assert_eq!(away.hub.asked_for(TOKEN), 3);
+
+    let asked = away.hub.asked();
+    quiet(cx);
+    assert_eq!(away.hub.asked(), asked, "nobody asked");
+    assert!(labelled(cx, away.window, "Open iPhone 16 on mini"));
+    relay_task.abort();
+}
+
+/// Refresh asks for access again, and the profile and the fleet may come before the Hub decides. Until it has, the refusal
+/// stands: the one list of the Refresh is not read again, nor retried, and nothing else is asked.
+#[gpui_kit::test]
+fn a_refresh_leaves_the_refusal_until_the_hub_decides(cx: &mut TestAppContext) {
+    use crate::orbit_sync::OrbitSyncStatus;
+    const TOKEN: &str = "/nodes/mini/devices/token";
+    let away = Away::open(cx);
+    let drops = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (relay, relay_task) = simulator_relay(drops.clone());
+    cx.update(|cx| {
+        let panel = away.app.read(cx).right_panel_for_test().clone();
+        let device = panel.read(cx).device_for_test().expect("Devices").clone();
+        device.update(cx, |device, _| device.set_relay_for_test(relay));
+    });
+    away.hub.answer(Answers::Grants("mini"));
+    away.hub.opens.send_replace(true);
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+        })
+    });
+    let refused = OrbitSyncStatus::Refused(conn_desktop::orbit::TasksErrorReason::AccessRequired);
+    wait_until(cx, |cx| away.says(cx) == refused);
+    let refresh = |cx: &mut TestAppContext| {
+        away.hub.decides.send_replace(false);
+        let read = away.hub.asked_for("/me");
+        click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+        wait_until(cx, |cx| {
+            away.hub.asked_for("/me") > read
+                && matches!(away.says(cx), OrbitSyncStatus::Unbound { .. })
+        });
+        for _ in 0..3 {
+            away.settle(cx);
+        }
+    };
+    let look_around = |cx: &mut TestAppContext| {
+        away.reconnects();
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        away.is_quiet(cx);
+    };
+    for (round, relay_drops) in [false, true].into_iter().enumerate() {
+        drops.store(relay_drops, std::sync::atomic::Ordering::SeqCst);
+        refresh(cx);
+        assert_eq!(away.hub.asked_for(TOKEN), round + 1, "one list each");
+        let asked = away.hub.asked();
+        look_around(cx);
+        assert_eq!(away.hub.asked(), asked, "undecided");
+        away.hub.decides.send_replace(true);
+        wait_until(cx, |cx| away.says(cx) == refused);
+        away.settle(cx);
+        assert_eq!(away.hub.asked_for(TOKEN), round + 1, "refused again");
+    }
+
+    // The Hub admits it: everything goes on by itself.
+    away.hub.answer(Answers::Lists("nick"));
+    refresh(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    let asked = away.hub.asked();
+    look_around(cx);
+    assert_eq!(away.hub.asked(), asked, "undecided");
+    away.hub.decides.send_replace(true);
+    wait_until(cx, |_| away.hub.asked() > asked);
+    away.settle(cx);
+    away.reconnects_and_reads(cx);
+    relay_task.abort();
+}
+
+/// The route menu of a hosted panel lists the Instances of its Project, read at each opening. After a refusal it shows
+/// the ones it had.
+#[gpui_kit::test]
+fn a_refused_route_menu_keeps_its_choices_and_asks_nothing(cx: &mut TestAppContext) {
+    const LIST: &str = "/instances?project=site";
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    let id = crate::panels::addons::API_CLIENT_ADDON_ID;
+    let mut row = crate::panels::addons::hosted_panel_row_for_test(id);
+    row["orbitProject"] = json!("site");
+    *away.hub.panels.lock().unwrap() = Some(json!([row]));
+    away.sync_now(cx);
+    away.select(cx, RightPanelTab::Addon(id.to_owned()));
+    let menu_is_open = |cx: &mut TestAppContext| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("right-panel-route-menu").is_some()
+        })
+        .expect("window")
+    };
+    let lists = |cx: &mut TestAppContext| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("right-panel-route-inst-1").is_some()
+        })
+        .expect("window")
+    };
+    let toggle = |cx: &mut TestAppContext, opens: bool| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            let button = format!("right-panel-route-btn-{id}");
+            window.click(gpui_kit::SharedString::from(button), cx);
+        })
+        .expect("window");
+        away.settle(cx);
+        assert_eq!(menu_is_open(cx), opens);
+    };
+    toggle(cx, true);
+    assert_eq!(away.hub.asked_for(LIST), 1);
+    assert!(lists(cx));
+    toggle(cx, false);
+
+    away.is_refused(cx);
+    let asked = away.hub.asked();
+    for _ in 0..3 {
+        toggle(cx, true);
+        assert!(lists(cx), "the choices it had");
+        toggle(cx, false);
+    }
+    assert_eq!(away.hub.asked(), asked);
+
+    away.hub.answer(Answers::Lists("nick"));
+    away.sync_now(cx);
+    toggle(cx, true);
+    assert_eq!(away.hub.asked_for(LIST), 2, "read again");
+}
+
 /// The environment of Mini's Conn Server. Neither its name nor its label says which Mac it is on.
 const MINI_ENV: &str = "0b0f-environment";
 
@@ -679,6 +1469,60 @@ fn an_agent_on_mini_shows_minis_live_screen_on_studio(cx: &mut TestAppContext) {
     click_row(cx, studio.window, "Open mini screen", MouseButton::Left);
     wait_until(cx, |_| studio.viewers() == 2);
     assert_eq!(studio.asked(), ["mini", "mini"]);
+}
+
+/// The Hub refuses studio its notices and grants it Mini. An agent's request from a thread on another tab shows Mini's
+/// screen with one grant. Neither the screen the thread had before nor Mini connects by coming into view.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn an_agent_shows_a_granted_mac_after_a_refusal_from_another_tab(cx: &mut TestAppContext) {
+    use conn_contract::AgentPanelDevicesStatus::Live;
+    let studio = Studio::open(cx);
+    studio.nick.show_picture();
+    studio.screen.show_picture();
+    let before = studio.ask(cx, MINI_ENV, node("nick"));
+    assert_eq!(studio.answer(cx, before), Ok(Live));
+    studio.select_tab(cx, RightPanelTab::Files);
+    let expire = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_mins(6));
+        cx.run_until_parked();
+    };
+    expire(cx);
+
+    let refusing = Arc::new(Outage {
+        answers: std::sync::Mutex::new(Answers::Refuses("node_access.required")),
+        opens: tokio::sync::watch::channel(false).0,
+        decides: tokio::sync::watch::channel(true).0,
+        panels: std::sync::Mutex::default(),
+        asked: std::sync::Mutex::default(),
+    });
+    cx.update(|cx| {
+        studio.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(refusing.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(refusing.clone(), runtime, cx);
+        })
+    });
+    wait_until(cx, |cx| {
+        let status = cx.read(|cx| studio.app.read(cx).orbit_status_for_test().clone());
+        matches!(status, crate::orbit_sync::OrbitSyncStatus::Refused(_))
+    });
+    studio.select_tab(cx, RightPanelTab::Device);
+    studio.settle(cx);
+    assert_eq!(studio.asked(), ["nick"], "coming into view asks nothing");
+    studio.select_tab(cx, RightPanelTab::Files);
+
+    let screen = studio.ask(cx, MINI_ENV, node("mini"));
+    assert_eq!(studio.answer(cx, screen), Ok(Live));
+    assert!(studio.shows_devices(cx));
+    assert_eq!(studio.asked(), ["nick", "mini"], "one grant, for Mini");
+    assert_eq!(studio.viewers(), 1);
+
+    studio.select_tab(cx, RightPanelTab::Files);
+    expire(cx);
+    studio.select_tab(cx, RightPanelTab::Device);
+    studio.settle(cx);
+    assert_eq!(studio.asked(), ["nick", "mini"], "coming into view");
 }
 
 /// A stream slower than the wait answers `connecting`, and still arrives.

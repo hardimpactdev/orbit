@@ -181,6 +181,8 @@ pub struct TasksFollower {
     profile_id: watch::Sender<Option<i64>>,
     /// Counts the calls of [`Self::retry_after_access_refresh`].
     access: watch::Sender<u64>,
+    /// Counts how often the Hub admitted this device.
+    admitted: watch::Receiver<u64>,
     task: JoinHandle<()>,
 }
 
@@ -220,6 +222,12 @@ impl TasksFollower {
     #[must_use]
     pub fn current_profile_channel(&self) -> Option<String> {
         self.profile_channel.borrow().clone()
+    }
+
+    /// Changes each time the Hub admits this device: it answered all that the follower asked, and refused nothing. That
+    /// alone ends a refusal. The follower may still have nothing to follow with, and no connection.
+    pub fn admitted(&self) -> watch::Receiver<u64> {
+        self.admitted.clone()
     }
 
     /// Asks the Hub again after it refused this device. Call it once the device's access was
@@ -271,6 +279,7 @@ fn follow(
     let (profile_channel, _) = watch::channel(None);
     let (profile_id, profile) = watch::channel(None);
     let (access, access_rx) = watch::channel(0);
+    let (admits, admitted) = watch::channel(0);
     let outlet_events = events.clone();
     let task = runtime.spawn(async move {
         let follower = Follower {
@@ -279,6 +288,7 @@ fn follow(
             outlet: Outlet::new(client, outlet_events, timing.poll),
             profile,
             access: access_rx,
+            admits,
             on_refused,
             timing,
         };
@@ -290,6 +300,7 @@ fn follow(
         profile_channel,
         profile_id,
         access,
+        admitted,
         task,
     }
 }
@@ -367,6 +378,8 @@ enum GrantError {
     CursorUnavailable,
     /// It refuses this device until its access is refreshed.
     Refused(TasksErrorReason),
+    /// It admits this device, and what it offers cannot be used.
+    NothingUsable,
     Unavailable,
 }
 
@@ -409,16 +422,16 @@ enum Route {
 async fn discover(transport: &dyn HubTransport) -> Result<Route, GrantError> {
     let config = get_config(transport).await?;
     if config.get("auth_endpoint").and_then(Value::as_str) != Some("/api/v1/realtime/auth") {
-        return Err(GrantError::Unavailable);
+        return Err(GrantError::NothingUsable);
     }
     match config.get("bus") {
         None | Some(Value::Null) => match nats_endpoint(&config) {
             Ok(Some(_)) => Ok(Route::Nats(config)),
-            _ => Err(GrantError::Unavailable),
+            _ => Err(GrantError::NothingUsable),
         },
         Some(offered) => bus::Offer::read(offered).map(Route::Bus).map_err(|why| {
             log::warn!("The Orbit Hub offers a message bus this client cannot use: {why}");
-            GrantError::Unavailable
+            GrantError::NothingUsable
         }),
     }
 }
@@ -478,7 +491,7 @@ async fn open(
     config: &Map<String, Value>,
     cursor: &mut Cursor,
 ) -> Result<Live, GrantError> {
-    let (_, prefix, profile) = subjects(config).ok_or(GrantError::Unavailable)?;
+    let (_, prefix, profile) = subjects(config).ok_or(GrantError::NothingUsable)?;
     let scope = profile.map(|id| (prefix.to_owned(), id));
     if cursor.scope != scope {
         *cursor = Cursor { scope, after: None };
@@ -492,7 +505,7 @@ async fn open(
     };
     connect(config, grant, profile, cursor)
         .await
-        .ok_or(GrantError::Unavailable)
+        .ok_or(GrantError::NothingUsable)
 }
 
 /// The fleet's subject in `config`, its prefix, and the caller's bound profile.
@@ -839,7 +852,7 @@ async fn ask(
     };
     let Some(ticket) = grant.ticket() else {
         log::info!("The Orbit Hub offers a message bus, but gave no ticket for it");
-        return Err(GrantError::Unavailable);
+        return Err(GrantError::NothingUsable);
     };
     let renew_at = grant.renew_at(timing.renew_early);
     let Some((_, client)) = session.filter(|(own, _)| *own == offer) else {
@@ -894,6 +907,7 @@ struct Follower {
     outlet: Outlet,
     profile: watch::Receiver<Option<i64>>,
     access: watch::Receiver<u64>,
+    admits: watch::Sender<u64>,
     on_refused: OnRefused,
     timing: Timing,
 }
@@ -943,6 +957,13 @@ impl Follower {
                     }
                 } => {
                     asking = None;
+                    // Over NATS the grant decides, which comes later.
+                    if matches!(
+                        answer,
+                        Ok(Asked::Bus { .. } | Asked::Renewed { .. }) | Err(GrantError::NothingUsable)
+                    ) {
+                        self.is_admitted();
+                    }
                     match answer {
                         Ok(Asked::Nats(config)) => {
                             let since = *unoffered.get_or_insert_with(Instant::now);
@@ -975,7 +996,11 @@ impl Follower {
                             link = bus::Link::open(offer, ticket, self.timing.retry);
                             ask_at = backoff.again();
                         }
-                        Err(GrantError::CursorUnavailable | GrantError::Unavailable) => {
+                        Err(
+                            GrantError::CursorUnavailable
+                            | GrantError::Unavailable
+                            | GrantError::NothingUsable,
+                        ) => {
                             if !live {
                                 self.status.send_replace(TasksLiveStatus::Polling);
                             }
@@ -1049,10 +1074,15 @@ impl Follower {
             }
             Ok(()) = self.profile.changed() => return Next::Ask,
         };
+        if matches!(opened, Ok(_) | Err(GrantError::NothingUsable)) {
+            self.is_admitted();
+        }
         let mut live = match opened {
             Ok(live) => Some(live),
             Err(GrantError::Refused(reason)) => return Next::Refused(reason),
-            Err(GrantError::CursorUnavailable | GrantError::Unavailable) => None,
+            Err(
+                GrantError::CursorUnavailable | GrantError::Unavailable | GrantError::NothingUsable,
+            ) => None,
         };
         let polls = if live.is_some() {
             self.status.send_replace(TasksLiveStatus::Live);
@@ -1109,6 +1139,11 @@ impl Follower {
             }
         }
         Next::Ask
+    }
+
+    fn is_admitted(&self) {
+        self.admits
+            .send_modify(|admitted| *admitted = admitted.wrapping_add(1));
     }
 
     /// Reports the refusal and leaves the Hub alone until this device's access is refreshed: no

@@ -3487,9 +3487,9 @@ exit "$status"
         self.assertIn("contracts", document["on"]["workflow_call"]["inputs"])
         api = {step.get("name"): step for step in jobs["api"]["steps"]}
         checker = api["Hub API contract, served document to generated client"]
-        # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
+        # Plain cargo (CI=true), from the repository root.
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
-        self.assertIn("contracts/check-hub-api.sh --no-negative", checker["run"])
+        self.assertIn("contracts/check-hub-api.sh --keep-routes", checker["run"])
         self.assertIn("pipefail", checker["run"])
         # contracts/ too: step 0 builds the exporter there with that workspace's pin.
         self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])

@@ -1,6 +1,6 @@
-//! What one resource counted in a period, for the Dashboard.
+//! What one resource, or all that a caller has access to, counted in a period, for the Dashboard.
 //!
-//! The Hub decides who may ask and about what, and the node that Metrics is placed on answers: it owns the queries and all of
+//! The Hub decides who may ask and what that reaches, and the node that Metrics is placed on answers: it owns the queries and all of
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
 
 use chrono::{DateTime, Utc};
@@ -16,7 +16,7 @@ use crate::store;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ask {
-    /// The resource. A question without one is refused: there is no answer for the whole fleet.
+    /// The resource, or all that the caller has access to. A question without either is refused.
     pub scope: Option<Scope>,
     /// Where the period ends. Not in the future.
     pub end: DateTime<Utc>,
@@ -44,7 +44,7 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
     if !(DateTime::UNIX_EPOCH..=Utc::now()).contains(&ask.end) {
         return Err(invalid("The end is a time in the past."));
     }
-    let epoch = host.dashboard_access(caller, scope).await?.ok_or_else(|| {
+    let access = host.dashboard_access(caller, scope).await?.ok_or_else(|| {
         Refusal::new(
             403,
             "metrics.scope_required",
@@ -66,7 +66,8 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
     })?;
     let query = Query {
         scope,
-        epoch,
+        epoch: access.epoch,
+        reach: access.reach,
         end: ask.end,
         period,
     };

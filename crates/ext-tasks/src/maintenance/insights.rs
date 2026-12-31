@@ -1669,6 +1669,7 @@ mod tests {
             let query = dashboard::Query {
                 scope: dashboard::Scope::Project { id: 1 },
                 epoch: uuid::Uuid::from_u128(1),
+                reach: dashboard::Reach::default(),
                 end: at(now),
                 period,
             };

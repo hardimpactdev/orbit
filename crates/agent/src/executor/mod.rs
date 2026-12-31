@@ -11,7 +11,6 @@ mod cadvisor;
 pub mod calls;
 mod cancellation;
 mod converge;
-mod dashboard;
 mod database;
 pub mod firewall;
 pub(crate) mod hub_switch;

@@ -696,10 +696,19 @@ async fn prompt(
             round,
             repair,
             target_branch,
+            evidence,
             supersedes,
         } => (
             *target,
-            Some((commit, base, round, repair, target_branch, supersedes)),
+            Some((
+                commit,
+                base,
+                round,
+                repair,
+                target_branch,
+                evidence,
+                supersedes,
+            )),
         ),
         target => (target, None),
     };
@@ -762,25 +771,29 @@ async fn prompt(
         "mode": "queue",
         "clientRequestId": call.request_id
     });
-    let send = if let Some((commit, base, round, repair, target_branch, supersedes)) = review {
-        let ready: serde_json::Value = tool(
+    let send =
+        if let Some((commit, base, round, repair, target_branch, evidence, supersedes)) = review {
+            let ready: serde_json::Value = tool(
             mcp,
             "orbit_review_ready",
             json!({"threadId":thread_id,"supersedes":supersedes,"clientRequestId":call.request_id}),
         )
         .await?;
-        if ready["readOnly"] != true || ready["threadId"] != thread_id {
-            return Err(review_unavailable());
-        }
-        args["commit"] = json!(commit);
-        args["base"] = json!(base);
-        args["round"] = json!(round);
-        args["repair"] = json!(repair);
-        args["targetBranch"] = json!(target_branch);
-        "orbit_review_send"
-    } else {
-        "conn_thread_send"
-    };
+            if ready["readOnly"] != true || ready["threadId"] != thread_id {
+                return Err(review_unavailable());
+            }
+            args["commit"] = json!(commit);
+            args["base"] = json!(base);
+            args["round"] = json!(round);
+            args["repair"] = json!(repair);
+            args["targetBranch"] = json!(target_branch);
+            if let Some(evidence) = evidence {
+                args["evidence"] = json!(evidence);
+            }
+            "orbit_review_send"
+        } else {
+            "conn_thread_send"
+        };
     let sent: Sent = tool(mcp, send, args).await?;
     if sent.thread_id != thread_id || sent.run_id.is_empty() {
         return Err(MCP_INVALID.into());
@@ -1204,6 +1217,7 @@ mod tests {
             .build()
             .unwrap();
         let request_id = uuid::Uuid::new_v4();
+        let delivery = uuid::Uuid::new_v4();
         let turn = |target| TaskTurn {
             instance_id: 7,
             request_id,
@@ -1214,6 +1228,10 @@ mod tests {
                 round: Commit::parse(&"3".repeat(40)),
                 repair: Commit::parse(&"4".repeat(40)),
                 target_branch: Some("main".into()),
+                evidence: Some(orbit_proto::rpc::DeliveryEvidence {
+                    delivery,
+                    digest: "5".repeat(64),
+                }),
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
@@ -1286,6 +1304,10 @@ mod tests {
                     assert_eq!(args["round"], "3".repeat(40));
                     assert_eq!(args["repair"], "4".repeat(40));
                     assert_eq!(args["targetBranch"], "main");
+                    assert_eq!(
+                        args["evidence"],
+                        json!({"delivery": delivery, "digest": "5".repeat(64)})
+                    );
                     assert_eq!(args["clientRequestId"], request_id.to_string());
                 }
                 "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),

@@ -1536,6 +1536,7 @@ impl ConnMacApp {
                 .and_then(|target| target.node_name())
                 .map(str::to_owned),
             hub: hub.clone(),
+            refused: self.orbit.refused.is_some(),
         }
     }
 
