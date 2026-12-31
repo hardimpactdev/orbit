@@ -205,6 +205,7 @@ pub(crate) struct Fake {
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
     pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
+    pub(super) review_evidence: Mutex<Vec<Option<rpc::DeliveryEvidence>>>,
     /// The `wake:{task}` locks, held as the Hub holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -927,6 +928,7 @@ impl Host for Fake {
                     base,
                     round,
                     repair,
+                    evidence,
                     ..
                 } => {
                     self.review_scopes.lock().unwrap().push(ReviewScopes {
@@ -935,6 +937,7 @@ impl Host for Fake {
                         round,
                         repair,
                     });
+                    self.review_evidence.lock().unwrap().push(evidence);
                     *target
                 }
                 target => target,

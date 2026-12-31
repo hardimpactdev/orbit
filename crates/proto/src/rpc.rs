@@ -624,6 +624,9 @@ pub enum TaskTurnTarget {
         /// repair scope. An older Agent ignores it and shows them too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_branch: Option<String>,
+        /// The files of the accepted delivery that the reviewer may read. An older Agent ignores it and offers none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<DeliveryEvidence>,
         supersedes: Option<String>,
     },
     Existing {
@@ -638,6 +641,15 @@ pub enum TaskTurnTarget {
         thread_id: String,
         model: TaskTurnModel,
     },
+}
+
+/// Which files a review may read beside the commit: those the receipt of `delivery` declares, if they still have `digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryEvidence {
+    /// The handoff ID of the accepted delivery, never the reviewer's own.
+    pub delivery: uuid::Uuid,
+    /// SHA-256 over one `<sha256> <bytes> <path>` line per declared file, in the receipt's order.
+    pub digest: String,
 }
 
 /// The model a task turn asks for. The Orbit Agent maps `effort` to the option its Conn Server

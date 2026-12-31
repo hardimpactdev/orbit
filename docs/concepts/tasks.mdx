@@ -292,6 +292,28 @@ The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, sp
 
 When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. A delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 
+#### Logs and screenshots for the reviewer
+
+An implementer can attach sanitized logs and screenshots to a delivery without committing them. This works in every Project. The receipt names each file in `attachments`:
+
+```json
+{"attachments": [{"path": "logs/cart-tests.log", "source": "/tmp/cart-tests.log"}, {"path": "screenshots/empty-cart.png", "source": "/tmp/empty-cart.png"}]}
+```
+
+The helper copies each file to `<git-common-dir>/orbit/evidence/<handoff-id>/`, under `logs/` or `screenshots/`. The receipt keeps only the path, size and SHA-256 digest, so it stays small and the application diff stays clean.
+
+| Limit | Value |
+| --- | --- |
+| Logs | UTF-8 text, up to 1 MiB each |
+| Screenshots | PNG or JPEG, up to 3 MiB each |
+| One delivery | Up to 64 files and 32 MiB together |
+
+A symbolic link, an empty file or a file outside these limits refuses the whole receipt, and nothing is written.
+
+The review prompt lists the files of the delivery it checks with an ID such as `E1`, and the reviewer passes that ID to `orbit_review_read` to open one. A name that looks like a credential, such as a digest, is redacted in the list, but its ID still opens the file. The review is bound to that delivery's handoff ID, its commit and the digest of its files. A retry of the review reads the same files. A repair is a new delivery, so its reviewer sees only what the repair attached. A file that is missing or was changed after Orbit accepted the delivery is refused, and the review goes on without it.
+
+These files are the implementer's claims. Orbit redacts credentials from a log as the reviewer reads it, but it cannot redact a screenshot, so sanitize files before attaching them. They never count as a verified check. They stay in the task instance and are gone when it is removed.
+
 #### Acceptance proof in the Orbit project
 
 For tasks of the `orbit` Project, the brief's Proof section and each objective's `verify_note` define the proof, and both roles work from it:

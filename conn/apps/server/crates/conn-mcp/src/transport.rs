@@ -355,6 +355,14 @@ async fn call(
                 .unwrap_or(Value::Null);
             json!({"content":[{"type":"text","text":value.to_string()},{"type":"image","data":data,"mimeType":"image/png"}],"structuredContent":value,"isError":false})
         }
+        // No `structuredContent`: a client that prefers it would drop the image.
+        Ok(mut value) if name == "orbit_review_read" && value.get("image").is_some() => {
+            let image = value
+                .as_object_mut()
+                .and_then(|value| value.remove("image"))
+                .unwrap_or_default();
+            json!({"content":[{"type":"text","text":value.to_string()},{"type":"image","data":image["data"],"mimeType":image["mimeType"]}],"isError":false})
+        }
         Ok(mut value) if name == "html_preview" => {
             let data = value
                 .get_mut("screenshot")
