@@ -1168,3 +1168,98 @@ fn mission_control_pr_open_with_number_zero_stops_at_the_bridge(cx: &mut TestApp
         assert!(crate::panels::external_opens::take().is_empty());
     }
 }
+
+/// The first pull request in a thread asks for Mission Control's page before the panel service made
+/// its session, when there is only a placeholder. It waits for the session and the page, shown or in
+/// a thread that does not show, and is sent once. A later one asked for meanwhile replaces it.
+#[gpui_kit::test]
+fn mission_control_pr_open_waits_for_a_fresh_pages_session(cx: &mut TestAppContext) {
+    use conn_panel_browser::isolated_surface::TestViewOpener;
+
+    for (thread, replaced) in [
+        (THREAD, false),
+        (OTHER, false),
+        (THREAD, true),
+        (OTHER, true),
+    ] {
+        let case = format!("{thread}, replaced: {replaced}");
+        let service = AutoService::new();
+        cx.update(|cx| PanelSessions::install(service.clone(), None, cx));
+        let world = World::new(cx, false);
+        let views = std::rc::Rc::new(std::cell::Cell::new(0));
+        let made = views.clone();
+        cx.update(|cx| {
+            cx.set_global(TestViewOpener(std::rc::Rc::new(move |_, _| {
+                made.set(made.get() + 1);
+                Err(conn_web::WebError::Profile("no Chromium here".to_owned()))
+            })));
+        });
+        service.set_manual(true);
+        let mut first = world.agent_opens(cx, thread, "acme/app");
+        world.pass(cx, Duration::from_secs(1));
+        assert!(first.try_recv().is_err(), "{case}: no session yet");
+        let second = replaced.then(|| world.agent_opens(cx, thread, "acme/lib"));
+        world.pass(cx, Duration::from_secs(1));
+        assert_eq!(world.failure(cx), None, "{case}");
+        assert_eq!(views.get(), 0, "{case}: nothing to show yet");
+
+        service.set_manual(false);
+        service.release_held();
+        render_frames(cx, world.window);
+        assert_eq!(views.get(), 1, "{case}: its page is made, hidden or not");
+        assert!(first.try_recv().is_err(), "{case}: it still loads");
+        assert!(calls(thread).is_empty(), "{case}");
+        world.load(cx, thread);
+        let repository = if let Some(second) = second {
+            let error = answer(cx, first).expect_err("replaced");
+            assert!(error.starts_with("pull_request.superseded: "), "{error}");
+            answer(cx, second).expect("open");
+            "acme/lib"
+        } else {
+            answer(cx, first).expect("open");
+            "acme/app"
+        };
+        world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+        assert_eq!(calls(thread), [exact(repository)], "{case}: once");
+        assert_eq!(world.failure(cx), None, "{case}");
+        cx.update(|cx| cx.remove_global::<TestViewOpener>());
+    }
+}
+
+/// A session that never comes ends in a timeout, and one that cannot come in an error at once. The
+/// next try works once the service does.
+#[gpui_kit::test]
+fn mission_control_pr_open_without_a_session_is_bounded(cx: &mut TestAppContext) {
+    for refused in [false, true] {
+        let service = AutoService::new();
+        cx.update(|cx| PanelSessions::install(service.clone(), None, cx));
+        let world = World::new(cx, false);
+        service.set_connect_fails(refused);
+        service.set_manual(true);
+        let mut reply = world.agent_opens(cx, THREAD, "acme/app");
+        if refused {
+            // Another panel opened the connection already: this one ends.
+            service.inject(&RuntimeEvent::Lost);
+        } else {
+            world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+            assert!(reply.try_recv().is_err(), "still in time");
+            world.pass(cx, PAGE_LOAD_WAIT_TIMEOUT);
+        }
+        let error = answer(cx, reply).expect_err("no page");
+        let code = if refused { "failed" } else { "timeout" };
+        assert!(
+            error.starts_with(&format!("pull_request.{code}: ")),
+            "{error}"
+        );
+        assert!(world.failure(cx).is_some());
+
+        service.set_connect_fails(false);
+        service.set_manual(false);
+        service.release_held();
+        world.click(cx, RETRY);
+        world.load(cx, THREAD);
+        wait_until_it_shows(cx, THREAD, "\"acme/app\"#7");
+        assert_eq!(calls(THREAD), [exact("acme/app")]);
+        assert_eq!(world.failure(cx), None);
+    }
+}

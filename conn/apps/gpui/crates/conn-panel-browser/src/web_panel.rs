@@ -1039,6 +1039,26 @@ fn build_tool_call_js(
     ))
 }
 
+/// Whether text that may not be sent is in the document's fields: only yes or no leaves the page.
+/// A text area, an editable element and a text input count with anything in them: what a framework
+/// filled in cannot be told from what was typed. A search or a number is no text to lose.
+const HOLDS_TEXT_JS: &str = "(function connHoldsText(root) {\
+    const typed = (el) => {\
+        if (el.disabled || el.readOnly) return false;\
+        if (el.isContentEditable) return el.textContent.trim() !== '';\
+        if (el.tagName === 'TEXTAREA') return el.value.trim() !== '';\
+        const kinds = ['text', 'email', 'url', 'tel', 'password'];\
+        const search = el.getAttribute('role') === 'searchbox';\
+        return el.tagName === 'INPUT' && kinds.includes(el.type) && !search && el.value !== '';\
+    };\
+    for (const el of root.querySelectorAll('*')) {\
+        if (typed(el) || (el.shadowRoot && connHoldsText(el.shadowRoot))) return true;\
+    }\
+    return false;\
+})(document)";
+/// How long a page may take to say so. One that does not counts as holding text.
+const HOLDS_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Whether `error`, a failed tool call's, says that Conn gave up waiting: for the page to load, or
 /// for the tool.
 #[must_use]
@@ -1196,6 +1216,8 @@ fn address_at(target: &str, route: &str) -> Option<String> {
 #[derive(Debug)]
 pub enum WebPanelEvent {
     CallsFinished,
+    /// The page an earlier Conn left holds no text that is not sent, which nobody knew until now.
+    HoldsNoText,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
     /// The main frame's address changed, a same-document `pushState` included.
@@ -1421,6 +1443,8 @@ pub struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
+    /// The page was asked for while there was only a placeholder.
+    page_wanted: bool,
     /// Waiters for the page itself ([`Self::wait_for_load`]).
     pending_load_waiters: Vec<(u64, oneshot::Sender<()>)>,
     /// Live `Connection` handle the panel's forwarded Conn calls and streams use (for primary or
@@ -1723,6 +1747,7 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
+            page_wanted: false,
             pending_load_waiters: Vec::new(),
             connection_tx,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -1859,7 +1884,7 @@ impl WebPanelHost {
         match event {
             SurfaceEvent::UserInput { typed } => {
                 let first = if *typed {
-                    self.note_typed(true, cx);
+                    self.note_text(true, cx);
                     self.page_use.type_text()
                 } else {
                     self.page_use.touch()
@@ -1880,7 +1905,7 @@ impl WebPanelHost {
             SurfaceEvent::PageLoaded { url } => {
                 self.page_loaded = true;
                 self.load_failure = None;
-                self.note_typed(false, cx);
+                self.note_text(false, cx);
                 let by_itself = self.page_use.document_started();
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
@@ -1920,18 +1945,55 @@ impl WebPanelHost {
                 self.revoke_nodes("Panel navigated", cx);
                 self.live_tools = None;
                 self.record_page(cx);
+                self.make_awaited_page(cx);
             }
             SurfaceEvent::UserInput { .. } => {}
         }
     }
 
     /// Keeps the record of typed text for the Conn after this one up to date.
-    fn note_typed(&self, typed: bool, cx: &mut Context<'_, Self>) {
-        if typed != self.page_use.is_unsaved()
-            && let Some(session) = &self.session
-        {
-            crate::panel_session::PanelSessions::note_typed(session.session_id, typed, cx);
+    fn note_text(&self, holds: bool, cx: &mut Context<'_, Self>) {
+        if let Some(session) = &self.session {
+            crate::panel_session::PanelSessions::note_text(session.session_id, holds, cx);
         }
+    }
+
+    /// Asks the page an earlier Conn left whether it holds text, as that Conn did not say. The page
+    /// goes where its tab is once it says no.
+    fn ask_for_text(&mut self, cx: &mut Context<'_, Self>) {
+        let reply = self.tool_cdp(cx).map(|cdp| {
+            cdp.send(
+                "Runtime.evaluate",
+                json!({ "expression": HOLDS_TEXT_JS, "returnByValue": true }),
+            )
+        });
+        let timeout = cx.background_executor().timer(HOLDS_TEXT_TIMEOUT);
+        cx.spawn(async move |this, cx| {
+            // Only a clear no counts as no.
+            let holds = match reply {
+                Some(reply) => match futures::future::select(reply, timeout).await {
+                    futures::future::Either::Left((Ok(reply), _)) => {
+                        parse_cdp_eval_reply(&reply) != Ok(Value::Bool(false))
+                    }
+                    _ => true,
+                },
+                None => true,
+            };
+            let _ = this.update(cx, |host, cx| {
+                // Another document started meanwhile: that one is known.
+                if !host.page_use.is_unknown() {
+                    return;
+                }
+                host.page_use.settle(holds);
+                let holds = host.page_use.is_unsaved();
+                host.note_text(holds, cx);
+                host.show_route(cx);
+                if !holds {
+                    cx.emit(WebPanelEvent::HoldsNoText);
+                }
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2095,6 +2157,7 @@ impl WebPanelHost {
                         Ok((snapshot, recovered)) => host.session_ready(snapshot, recovered, cx),
                         Err(why) => {
                             log::warn!("the panel's bridge session could not open: {why}");
+                            host.end_vain_waits(cx);
                         }
                     }
                 });
@@ -2139,8 +2202,10 @@ impl WebPanelHost {
                 self.webmcp_invoke_key = key.0;
             }
             self.recovered = Some(snapshot.config.clone());
-            if crate::panel_session::PanelSessions::typed(snapshot.session_id, cx) {
-                self.page_use.typed_before();
+            match crate::panel_session::PanelSessions::text_of(snapshot.session_id, cx) {
+                Some(true) => self.page_use.typed_before(),
+                Some(false) => {}
+                None => self.page_use.typing_unknown(),
             }
         }
         self.session = Some(snapshot);
@@ -2214,7 +2279,41 @@ impl WebPanelHost {
         }
         self.show_route(cx);
         self.sync_preview_handles(cx);
+        self.make_awaited_page(cx);
+        self.end_vain_waits(cx);
         cx.notify();
+    }
+
+    /// Makes the page that was asked for while there was only a placeholder or a page that could not
+    /// be taken over: hidden or not laid out yet, nothing else would. A recorded page is reattached
+    /// first.
+    fn make_awaited_page(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recovered.is_none() && (self.page_wanted || self.is_awaited()) {
+            self.page_wanted = false;
+            self.surface.update(cx, |surface, cx| {
+                surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+            });
+        }
+    }
+
+    /// Whether a call or a caller waits for the page.
+    fn is_awaited(&self) -> bool {
+        !self.pending_tool_calls.is_empty()
+            || !self.pending_tools_waiters.is_empty()
+            || !self.pending_load_waiters.is_empty()
+    }
+
+    /// Tells everyone who waits for a page that there will be none, once that is so.
+    fn end_vain_waits(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(reason) = self.page_unavailable_reason(cx) else {
+            return;
+        };
+        for call in std::mem::take(&mut self.pending_tool_calls) {
+            let error = format!("Web panel surface is unavailable: {reason}");
+            let _ = call.reply.send(Err(error));
+        }
+        self.flush_tools_waiters();
+        self.flush_load_waiters();
     }
 
     /// The recovered page was taken over: grants continue only when it still shows the
@@ -2268,7 +2367,12 @@ impl WebPanelHost {
         self.flush_pending_notices(cx);
         self.schedule_tools_waiter_flush(cx);
         self.flush_load_waiters();
-        self.show_route(cx);
+        self.page_wanted = false;
+        if self.page_use.is_unknown() {
+            self.ask_for_text(cx);
+        } else {
+            self.show_route(cx);
+        }
         self.sync_preview_handles(cx);
         self.record_page(cx);
         cx.emit(WebPanelEvent::PageChanged);
@@ -3164,7 +3268,7 @@ impl WebPanelHost {
 
     fn show_route(&mut self, cx: &mut Context<'_, Self>) {
         // A panel without a page yet comes back here once its session or its old page is there.
-        if self.target_url.is_empty() || self.recovered.is_some() {
+        if self.target_url.is_empty() || self.recovered.is_some() || self.page_use.is_unknown() {
             return;
         }
         let Some(route) = self.route.take() else {
@@ -3204,6 +3308,13 @@ impl WebPanelHost {
     #[must_use]
     pub fn has_unsaved_work(&self) -> bool {
         self.page_use.is_unsaved() || self.busy()
+    }
+
+    /// Whether only [`Self::reload`] brings the page: it did not load, or its session did not open.
+    #[must_use]
+    pub fn page_needs_load(&self) -> bool {
+        self.load_failure.is_some()
+            || (self.wants_session && self.session.is_none() && !self.session_opening)
     }
 
     /// Whether a call made now would wait for the page to load.
@@ -3259,6 +3370,8 @@ impl WebPanelHost {
 
     /// Makes the panel's page even while it is hidden, for an agent's request.
     pub fn make_page_for_agent(&mut self, cx: &mut Context<'_, Self>) {
+        // The placeholder makes none. The page that takes its place is made then.
+        self.page_wanted = self.target_url.is_empty();
         self.surface.update(cx, |surface, cx| {
             surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
         });
@@ -3906,8 +4019,13 @@ impl WebPanelHost {
     }
 
     fn page_unavailable_reason(&self, cx: &gpui_kit::App) -> Option<String> {
+        if self.target_url.is_empty() && self.session_opening {
+            // Only a placeholder is there, until the service made the session.
+            return None;
+        }
         #[cfg(any(test, feature = "test-support"))]
-        if self.test_page.is_some() {
+        if self.test_page.is_some() && !self.target_url.is_empty() {
+            // The scripted page stands in for a real one, not for the placeholder before it.
             return None;
         }
         self.surface.read(cx).unavailable_reason()
@@ -4885,6 +5003,49 @@ mod tests {
                 .output()
                 .is_ok_and(|o| o.status.success())
         })
+    }
+
+    #[test]
+    fn a_page_says_whether_it_holds_text_and_nothing_else() {
+        let Some(node) = js_runtime() else {
+            return;
+        };
+        let script = format!(
+            r#"
+const assert = require("node:assert/strict");
+const el = (tagName, more = {{}}) => ({{
+  tagName, disabled: false, readOnly: false, isContentEditable: false, type: "text", value: "",
+  textContent: "", getAttribute: () => null, ...more,
+}});
+const page = (...elements) => ({{ querySelectorAll: () => elements }});
+const ask = (document) => {HOLDS_TEXT_JS};
+const secret = "synthetic-marker";
+for (const [holds, element] of [
+  [true, el("TEXTAREA", {{ value: secret }})],
+  [true, el("INPUT", {{ value: secret }})],
+  [true, el("DIV", {{ isContentEditable: true, textContent: secret }})],
+  [true, el("X-FORM", {{ shadowRoot: page(el("TEXTAREA", {{ value: secret }})) }})],
+  [false, el("TEXTAREA", {{ value: " \n" }})],
+  [false, el("TEXTAREA", {{ value: secret, readOnly: true }})],
+  [false, el("INPUT", {{ value: secret, disabled: true }})],
+  [false, el("INPUT", {{ value: secret, type: "search" }})],
+  [false, el("INPUT", {{ value: secret, getAttribute: () => "searchbox" }})],
+  [false, el("INPUT", {{ value: "on", type: "checkbox" }})],
+  [false, el("DIV", {{ isContentEditable: true }})],
+  [false, el("DIV", {{ textContent: secret }})],
+]) {{
+  assert.strictEqual(ask(page(el("DIV"), element)), holds, element.tagName);
+}}
+assert.strictEqual(ask(page()), false);
+"#
+        );
+        let output = std::process::Command::new(node)
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("runs");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{error}");
     }
 
     #[test]

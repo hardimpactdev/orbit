@@ -121,8 +121,8 @@ impl ConnMacApp {
         let waits = page.as_ref().map(|page| {
             page.update(cx, |page, cx| {
                 page.make_page_for_agent(cx);
-                if page.load_failure().is_some() {
-                    // Nothing else would load it again. There is no document that could hold text.
+                if page.page_needs_load() {
+                    // Nothing else would load it. There is no document that could hold text.
                     page.reload(cx);
                 }
                 (

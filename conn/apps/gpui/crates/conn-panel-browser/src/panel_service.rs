@@ -51,7 +51,7 @@ pub use conn_panel_service_proto::{
 use conn_web::AppChannel;
 use conn_web::ipc::{IpcError, ReadLimit};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -1435,10 +1435,11 @@ pub struct SessionLedger {
     pub service: Option<ServiceIdentity>,
     /// Session ids by owner panel key.
     pub sessions: BTreeMap<String, BridgeSessionId>,
-    /// The sessions whose page had text typed into its document, which may not be sent. The next
-    /// Conn did not see the keys.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub typed: BTreeSet<BridgeSessionId>,
+    /// Whether text that may not be sent went into the document of each session's page. The next Conn
+    /// did not see the keys. A session of a Conn from before this was recorded is missing: nobody
+    /// knows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text: BTreeMap<BridgeSessionId, bool>,
 }
 
 /// One run of the service process: its pid and start time.

@@ -88,6 +88,8 @@ fn fixture(cx: &mut TestAppContext) -> Fixture {
 
 /// [`fixture`] on `shell`.
 fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) -> Fixture {
+    // Before any page mounts: a page keeps the document it was made with.
+    script_pages(cx, true);
     let (window, app) = mount_app(cx);
     let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
     cx.update(|cx| {
@@ -238,7 +240,7 @@ fn mission_control_page(
     })
 }
 
-/// The calls that reached Mission Control's page since the last look, as they arrived there.
+/// The calls that reached Mission Control's mounted page, as they arrived there.
 fn asked(cx: &mut TestAppContext, f: &Fixture) -> Vec<(String, Value)> {
     // The page answers on another thread.
     for _ in 0..20 {
@@ -247,7 +249,19 @@ fn asked(cx: &mut TestAppContext, f: &Fixture) -> Vec<(String, Value)> {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let document = document("thread-selected");
-    std::mem::take(&mut locked(&document).calls)
+    let calls = locked(&document).calls.clone();
+    // The mounted page itself counted as many, so the recorder is this page's.
+    let invoked = mission_control_page(cx, f).map_or(0, |page| {
+        cx.read(|cx| page.read(cx).invoked_tools_for_test().len())
+    });
+    assert_eq!(calls.len(), invoked, "every call is seen");
+    calls
+}
+
+/// How often Mission Control's page was loaded again.
+fn reloads(cx: &mut TestAppContext, f: &Fixture) -> usize {
+    let page = mission_control_page(cx, f).expect("mounted");
+    cx.read(|cx| page.read(cx).reloads_for_test())
 }
 
 /// The call for the pull request of [`body`].
@@ -283,7 +297,6 @@ fn state(cx: &mut TestAppContext, f: &Fixture) -> impl PartialEq + std::fmt::Deb
 #[gpui_kit::test]
 fn open_pull_request_code_back_returns_to_the_same_pull_request(cx: &mut TestAppContext) {
     const PR: &str = "\"nckrtl/conn\"#715";
-    script_pages(cx, true);
     let f = fixture(cx);
     show_mission_control(cx, &f);
     let page = mission_control_page(cx, &f).expect("mounted");
@@ -322,7 +335,13 @@ fn open_pull_request_code_back_returns_to_the_same_pull_request(cx: &mut TestApp
             .update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
     });
     assert_eq!(tab(cx, &f), RightPanelTab::Diff);
-    locked(&document("thread-selected")).shows = None;
+    {
+        // The page that closed took its document with it.
+        let document = document("thread-selected");
+        let mut document = locked(&document);
+        document.shows = None;
+        document.calls.clear();
+    }
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
     assert_eq!(asked(cx, &f), [exact_call()], "a new page, asked once");
@@ -396,9 +415,11 @@ fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
     assert_eq!(asked(cx, &f), [], "the page was not asked for anything");
+    assert_eq!(reloads(cx, &f), 0);
     // Back with nothing open does nothing.
     back(cx, &f);
     assert_eq!(tab(cx, &f), mission_control());
+    assert_eq!((asked(cx, &f), reloads(cx, &f)), (Vec::new(), 0));
 }
 
 #[gpui_kit::test]
