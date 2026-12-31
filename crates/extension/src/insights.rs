@@ -113,6 +113,8 @@ pub enum Gap {
     reason = "each one is documented on the wire"
 )]
 pub enum Reference {
+    /// A Project, by its ID.
+    Project(i64),
     /// A task, by its ID.
     Task(i64),
     /// An Operation, by its ID.

@@ -10970,7 +10970,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
+        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, the Projects behind finished tasks and deploys, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
         "parameters": [
           {
             "name": "period",
@@ -49497,6 +49497,22 @@
             ],
             "properties": {
               "type": {
+                "const": "project"
+              },
+              "id": {
+                "type": "integer"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
                 "const": "task"
               },
               "id": {
@@ -50218,6 +50234,62 @@
           }
         }
       },
+      "InsightsCompared": {
+        "type": "object",
+        "description": "What was counted in both windows.",
+        "additionalProperties": false,
+        "required": [
+          "current",
+          "previous",
+          "change"
+        ],
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/InsightsCount"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightsChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InsightsProject": {
+        "type": "object",
+        "description": "What got done in one Project.",
+        "additionalProperties": false,
+        "required": [
+          "ref",
+          "name",
+          "completed_tasks",
+          "succeeded_deploys"
+        ],
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/InsightsReference"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name of the Project now."
+          },
+          "completed_tasks": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `task_results` in the group `completed`."
+          },
+          "succeeded_deploys": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `production_deploys` in the group `succeeded`."
+          }
+        }
+      },
       "InsightsDashboard": {
         "type": "object",
         "description": "The Dashboard in one read.",
@@ -50234,6 +50306,7 @@
           "sources",
           "series",
           "models",
+          "projects",
           "machines",
           "sites",
           "omitted",
@@ -50419,6 +50492,37 @@
                 "type": "null"
               }
             ]
+          },
+          "projects": {
+            "type": "object",
+            "description": "The Projects that the caller reaches in which a task was completed or a production deploy succeeded, in either window. A deleted Project is not here. The numbers are estimates and need not add up to those of `series`.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most completed tasks and succeeded deploys together in the current window first.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsProject"
+                },
+                "maxItems": 20
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether the caller reaches more such Projects."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the tasks, the deploys or both could not be read by Project. Empty when they were, also when there are none.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
           },
           "machines": {
             "type": "array",

@@ -63,6 +63,7 @@ const EARLIER: Uuid = Uuid::from_u128(0xe1);
 const LATER: Uuid = Uuid::from_u128(0xe2);
 
 mod machines;
+mod projects;
 mod reach;
 
 /// What Prometheus stored: the samples of each series, by time.
@@ -252,6 +253,33 @@ fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
 
 /// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
 fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64)> {
+    // Several queries in one: each says in a label which it is.
+    if let Some(parts) = expression.strip_prefix("label_replace(") {
+        let parts = parts.split(" or label_replace(");
+        let found = parts.flat_map(|part| {
+            let (own, label) = part.rsplit_once(", \"part\", \"").unwrap();
+            let label = label.strip_suffix("\", \"\", \"\")").unwrap();
+            // One that is read at a time of its own, and shown at a single step.
+            let found = match own.strip_prefix("last_over_time((") {
+                None => evaluate(world, own, t),
+                Some(alone) => {
+                    let (own, times) = alone.split_once(")[1ms:1ms] @ ").unwrap();
+                    let (at, step) = times.split_once(") and on() (vector(time()) == ").unwrap();
+                    let time = |text: &str| (text.parse::<f64>().unwrap() * 1000.0).round() as i64;
+                    if time(step.strip_suffix(')').unwrap()) == t {
+                        evaluate(world, own, time(at))
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            let found = found.into_iter();
+            found.map(move |(names, group, value)| {
+                (format!("{names}, part"), format!("{group}\n{label}"), value)
+            })
+        });
+        return found.collect();
+    }
     let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
     let label = |series: &str, name: &str| {

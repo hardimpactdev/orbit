@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/insights/dashboard"
 description: "Read everything the Dashboard shows about a period, limited to what the caller reaches."
 ---
 
-Reads the Dashboard in one request: what was counted in the period and in the one before it, the distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same time and the same scope.
+Reads the Dashboard in one request: what was counted in the period and in the one before it, the Projects behind the finished tasks and deploys, the distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same time and the same scope.
 
 ```bash
 curl -s "$HUB/api/v1/insights/dashboard?period=24h"
@@ -97,6 +97,40 @@ This answer is for a caller with a grant to one node. Only three of its counted 
       }
     ],
     "models": null,
+    "projects": {
+      "found": [
+        {
+          "ref": {"type": "project", "id": 7},
+          "name": "Shop",
+          "completed_tasks": {
+            "current": {"value": 6.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 4.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": 0.5}
+          },
+          "succeeded_deploys": {
+            "current": {"value": 2.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0, "ratio": null}
+          }
+        },
+        {
+          "ref": {"type": "project", "id": 12},
+          "name": "Newsletter",
+          "completed_tasks": {
+            "current": {"value": 1.0, "coverage": "incomplete", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "succeeded_deploys": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
     "machines": [
       {
         "ref": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
@@ -241,7 +275,7 @@ This answer is for a caller with a grant to one node. Only three of its counted 
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-dashboard`.
-- **Scope**: The Hub decides it, once for all sources, before anything is added up. With Hub access it is the `fleet`. For any other caller it is `granted`: its own node, the nodes it has a grant to and the Projects on them. Sites and failed deploys need what a read of their Instance needs: a grant to its node and to its worker's, which being that node is not. AI limits, cancelled tasks and the tasks that need a person need Hub access, and are `fleet_access_required` without it. `omitted` names what the counted series leave out.
+- **Scope**: The Hub decides it, once for all sources, before anything is added up. With Hub access it is the `fleet`. For any other caller it is `granted`: its own node, the nodes it has a grant to and the Projects on them. Sites and failed deploys need what a read of their Instance needs: a grant to its node and to its worker's, which being that node is not. AI limits, cancelled tasks and the tasks that need a person need Hub access, and are `fleet_access_required` without it. `omitted` names what the counted series leave out. `projects` has only Projects that the caller reaches, and `more` speaks of no other.
 - **Time**: `end` is the time of the request in whole seconds. The current window is `start` (included) to `end` (not included), in `buckets` of `step_seconds` that begin at multiples of it in UTC. The last bucket is the one in progress. The previous window is the same one a period earlier, as far into its last bucket. So the number at one place of `values` is about the same part of both windows, and no other request is needed to compare them.
 - **Execution**: Reads only. The Hub asks the Metrics node one question and Plausible up to four for each of at most 50 sites, and reads its own records by index. That does not grow with the number of tasks, Operations or deploys. Nothing is stored.
 
@@ -251,7 +285,8 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 
 - What is not known is `null`, never `0`. Counted numbers say how much of their window they cover (`coverage`), why (`reasons`) and in which buckets (`incomplete`).
 - A list in `items` that could not be read is `null`. An empty list with an `available` source means that there is none. Do not take a missing series of failures for success: read its `coverage`.
-- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. So a model that the fleet has just started to use makes `metrics` partial: it has no previous value, though the tokens by type are complete. Three things are no missing number: buckets with `unsupported_granularity`, which no read could have, a time with `no_events`, as nothing finished or no merge was matched, and a volume without a `forecast`, which says why itself.
+- `projects` has `reasons` when the tasks, the deploys or both could not be read by Project, such as `too_large` for `30d` when the caller reaches more than about 80 Projects. When only one of them could, the Projects that this one knows are there, with a gap for the other. The totals in `series` do not depend on it.
+- `status` is `partial` when any number that the source can have is missing in either window, and what is known stays. It is `unavailable` with a `reason` when all of it is missing. So a model that the fleet has just started to use makes `metrics` partial: it has no previous value, though the tokens by type are complete. The same goes for a Project in `projects` that is newer than the previous window. Three things are no missing number: buckets with `unsupported_granularity`, which no read could have, a time with `no_events`, as nothing finished or no merge was matched, and a volume without a `forecast`, which says why itself.
 - `observed_at` is how new the source is, also when it is `partial` or has no number: the newest scrape of the counters or of a machine, the collection of the AI limits, or `end`. It is `null` when that is not known, such as without a scrape in the five minutes before `end`.
 
 ## Numbers
@@ -260,6 +295,7 @@ Each entry of `sources` has the state of one source. A source that is off, not s
 | --- | --- |
 | `series`, `machines` | Estimates of the Metrics node with their fraction, as Prometheus extrapolates between scrapes. `value` is the whole window: a sum, for `cpu` and `memory` a mean, and for `operation_seconds` and `merge_to_production_seconds` a quantile. `change` compares the average per complete hour of the two windows, times their length, and is there when at least 95% of the hours of each are complete and no database was restored since the previous window began. `cpu` and `memory` compare the mean of their complete buckets by the same limit, and quantiles compare only between two complete windows. |
 | `delivered_merges`, `merge_to_production_seconds` | How many merges were matched to their first production deploy in the window (`matched`), and the estimated median (`p50`) and 95th percentile (`p95`) of the time from the merge to the finish of that deploy. They count when Orbit confirms the deploy. They are apart from `production_deploys`: one deploy can bring several merges or none. A merge whose first deploy or merge time is not known is in neither. Without a matched merge the time is `null` with `no_events`, never `0`. |
+| `projects` | The Projects in which a task was completed or a production deploy succeeded in either window: at most 20, those with most of both together in the current window first. `more` says that there are others. `completed_tasks` and `succeeded_deploys` count, compare and say what is missing as `series` does, for the whole windows only. A Project without either is not listed, and neither is a deleted one, whose counts stay in the totals of the `fleet`. So the Projects need not add up to a total. |
 | `sites` | Plausible's own counts. A visitor who comes back is in several buckets and once in `value`, so do not add buckets or sites up. `24h` has hours and `30d` has UTC days when those of the site's timezone begin at the same times. Otherwise, and always for `7d`, `values` is `null` with `unsupported_granularity`, and `value` stays. |
 | `items` | The first five that finished in the current window, the last one first. An Instance keeps its 50 newest deployments, so an old failure can be counted in `series` and not be listed. |
 | `now` | What is true at `end` and has no history here. `restarts` says which machines wait for a restart after updates. `blockers` are the tasks that need a person, the one that waits longest first. `disks` is the fullest volume of each machine, the same for every `period`. |

@@ -50,8 +50,26 @@ fn at(text: &str) -> f64 {
 /// What only the query about exporters that moved has.
 const AGAIN: &str = "sum_over_time(increase(";
 
+/// What only the query about the Projects has, which is several in one.
+const PROJECTS: &str = "label_replace(";
+
 /// The labels and value of each series that answers `query`, the same at any time.
 fn answer(query: &str) -> Vec<(Value, f64)> {
+    if let Some(parts) = query.strip_prefix(PROJECTS) {
+        let parts = parts.split(" or label_replace(");
+        // An END on the hour leaves no hour in progress, which would be read at a time of its own.
+        assert!(!query.contains('@'), "{query}");
+        let found = parts.flat_map(|part| {
+            let (own, label) = part.rsplit_once(", \"part\", \"").unwrap();
+            let label = label.strip_suffix("\", \"\", \"\")").unwrap();
+            let mut found = answer(own);
+            for (labels, _) in &mut found {
+                labels["part"] = json!(label);
+            }
+            found
+        });
+        return found.collect();
+    }
     // How many milliseconds the first range of the query has.
     let range = Regex::new(r"\[(\d+)ms").unwrap();
     let range = range.captures(query).map(|found| found[1].to_owned());
@@ -89,7 +107,21 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
     let own = has(&format!("node=\"{OWN}\"")) || has("project_id=\"7\"");
     // The rest of the fleet counts a hundred more of each.
     let others = if own { 0.0 } else { 100.0 };
-    let found = if has("orbit_operations_total") {
+    let found = if has("by (project_id)") {
+        // Project 7 counts as much as its totals, and Project 8 more. Another one is not asked about.
+        let [own, more] = if has("orbit_task_results_total{") && has("result=\"completed\"") {
+            [7.0, 9.0]
+        } else {
+            assert!(has("orbit_production_deploys_total{") && has("result=\"succeeded\""));
+            [5.0, 6.0]
+        };
+        let both = has("project_id=~\"7|8\"");
+        assert!(both || has("project_id=\"7\""), "{query}");
+        of(
+            "project_id",
+            &[("7", own), ("8", more)][..if both { 2 } else { 1 }],
+        )
+    } else if has("orbit_operations_total") {
         of(
             "status",
             &[
@@ -314,7 +346,7 @@ fn question(asks: Asks, machines: usize, period: Period) -> Query {
         epoch: Uuid::from_u128(0xe),
         reach: Reach {
             fleet,
-            projects: if fleet { Vec::new() } else { vec![7] },
+            projects: if fleet { vec![7, 8] } else { vec![7] },
             machines: machines
                 .map(|(name, host)| Machine {
                     id: Uuid::from_u128(host.into()),
@@ -405,6 +437,33 @@ pub(super) async fn assert_answers_the_dashboard() {
     };
     assert_eq!((&*model.provider, &*model.model), ("synthetic", "one"));
     assert!(near(model.current.value, 240.0));
+
+    // Each Project has the good results of the day, the one with most first. A part of the fleet has its own only.
+    for (reply, asked, expected) in [
+        (&fleet, &all, &[(8, 9.0, 6.0), (7, 7.0, 5.0)][..]),
+        (&own, &some, &[(7, 7.0, 5.0)]),
+    ] {
+        let projects = &reply.projects;
+        assert_eq!(
+            (projects.more, &projects.reasons),
+            (false, &BTreeSet::new())
+        );
+        assert_eq!(projects.found.len(), expected.len());
+        for (one, (id, tasks, deploys)) in projects.found.iter().zip(expected) {
+            assert_eq!(one.id, *id);
+            for (both, count) in [
+                (&one.completed_tasks, tasks),
+                (&one.succeeded_deploys, deploys),
+            ] {
+                assert!(near(both.current.value, 24.0 * count), "{both:?}");
+                assert!(near(both.previous.value, 24.0 * count), "{both:?}");
+                assert!(near(both.change.map(|change| change.difference), 0.0));
+            }
+        }
+        // One query for each of the two counters and windows.
+        let about = asked.iter().filter(|asked| asked.starts_with(PROJECTS));
+        assert_eq!(about.count(), 4);
+    }
 
     // A part of the fleet gets no total that others are in, and the node never asks for one.
     assert_eq!(fleet.omitted, []);

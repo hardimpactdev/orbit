@@ -22,6 +22,9 @@ pub const BUDGET: Duration = Duration::from_secs(10);
 /// The most models an answer has: every pair of provider and model with series of its own, and the one the others share.
 pub const MAX_MODELS: usize = 65;
 
+/// The most Projects an answer has: those with most first.
+pub const MAX_PROJECTS: usize = 20;
+
 /// The least share of a window that has to be complete for a comparison: all but one hour of a day.
 const COMPARABLE: f64 = 0.95;
 
@@ -54,8 +57,10 @@ pub struct Machine {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reach {
-    /// Whether it is the whole fleet, with what names no single Project or node. [`Self::projects`] limits nothing then.
+    /// Whether it is the whole fleet, with what names no single Project or node. [`Self::projects`] limits no total then.
     pub fleet: bool,
+    /// The Projects that the Hub has. No other one is in [`Projects`], also not for the whole fleet, whose totals keep what a
+    /// deleted one counted.
     pub projects: Vec<i64>,
     /// The nodes, whose Operations count and whose machines are shown.
     pub machines: Vec<Machine>,
@@ -623,6 +628,82 @@ impl Models {
     }
 }
 
+/// What was counted in both windows, and how they compare.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compared {
+    /// All of the current window.
+    pub current: Count,
+    /// All of the previous window.
+    pub previous: Count,
+    /// `None` when either window misses too much.
+    pub change: Option<Change>,
+}
+
+impl Compared {
+    fn sound(&self, metric: Metric) -> bool {
+        self.current.sound()
+            && self.previous.sound()
+            && compares_fairly(metric, self.change, &self.previous, &self.current)
+    }
+}
+
+/// What one Project got done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectResults {
+    /// Its number within [`Query::epoch`].
+    pub id: i64,
+    /// The `completed` ones of [`Metric::TaskResults`].
+    pub completed_tasks: Compared,
+    /// The `succeeded` ones of [`Metric::ProductionDeploys`].
+    pub succeeded_deploys: Compared,
+}
+
+impl ProjectResults {
+    fn counts(&self) -> impl Iterator<Item = &Count> {
+        let both = [&self.completed_tasks, &self.succeeded_deploys];
+        both.into_iter()
+            .flat_map(|one| [&one.current, &one.previous])
+    }
+}
+
+/// The Projects in which a task was completed or a production deploy succeeded, in either window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Projects {
+    /// At most [`MAX_PROJECTS`] of [`Reach::projects`], those with most in the current window first.
+    pub found: Vec<ProjectResults>,
+    /// Whether [`Reach::projects`] has more of them.
+    pub more: bool,
+    /// Why the tasks, the deploys or both could not be read. When only one could, [`Self::found`] has what that says, and a gap
+    /// with the reason for the other.
+    pub reasons: BTreeSet<Reason>,
+}
+
+impl Projects {
+    /// The Projects of `query` when they could not be read, because of `reason`. One that reaches none misses nothing.
+    #[must_use]
+    pub fn gap(query: &Query, reason: Reason) -> Self {
+        let missed = (!query.reach.projects.is_empty()).then_some(reason);
+        Self {
+            reasons: missed.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether these can be the ones that `query` reaches.
+    fn sound(&self, query: &Query) -> bool {
+        let reached: BTreeSet<_> = query.reach.projects.iter().collect();
+        let own: BTreeSet<_> = self.found.iter().map(|one| &one.id).collect();
+        own.len() == self.found.len()
+            && own.is_subset(&reached)
+            && (!self.more || self.found.len() == MAX_PROJECTS)
+            && (self.reasons.is_empty() || !reached.is_empty())
+            && self.found.iter().all(|one| {
+                one.completed_tasks.sound(Metric::TaskResults)
+                    && one.succeeded_deploys.sound(Metric::ProductionDeploys)
+            })
+    }
+}
+
 /// Why nothing is said about when a volume is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -725,6 +806,8 @@ pub struct Reply {
     pub series: Vec<Series>,
     /// What each model used. `None` exactly when [`Omission::Tokens`] says that it is left out.
     pub models: Option<Models>,
+    /// What got done in each Project.
+    pub projects: Projects,
     /// The machines, in the order of [`Reach::machines`].
     pub machines: Vec<MachineUse>,
     /// What is left out, as [`Query::omitted`] says.
@@ -732,7 +815,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// The answer to `query` whose spans `count` finds, by metric and group. Its models and machines are gaps.
+    /// The answer to `query` whose spans `count` finds, by metric and group. Its models, Projects and machines are gaps.
     #[must_use]
     pub fn assemble(
         query: &Query,
@@ -756,6 +839,7 @@ impl Reply {
             newest_scrape,
             series,
             models: query.reach.fleet.then(|| Models::gap(Reason::Unavailable)),
+            projects: Projects::gap(query, Reason::Unavailable),
             machines: machines.collect(),
             omitted: query.omitted().to_vec(),
         }
@@ -784,6 +868,7 @@ impl Reply {
         });
         let machines = query.reach.machines.iter();
         reply.models = query.reach.fleet.then(|| Models::gap(reason));
+        reply.projects = Projects::gap(query, reason);
         reply.machines = machines
             .map(|one| MachineUse::gap(query, one, reason))
             .collect();
@@ -797,12 +882,16 @@ impl Reply {
         self.series.iter().chain(machines)
     }
 
-    /// Every count of it, in both windows: those of all series, with the machines', and those of each model. Whoever says how
-    /// much of the answer is known looks at all of these, at [`Models::reasons`] and at each [`Disk`].
+    /// Every count of it, in both windows: those of all series, with the machines', and those of each model and Project. Whoever
+    /// says how much of the answer is known looks at all of these, at [`Models::reasons`], at [`Projects::reasons`] and at each
+    /// [`Disk`].
     pub fn counts(&self) -> impl Iterator<Item = &Count> {
         let models = self.models.iter().flat_map(|models| &models.found);
         let models = models.flat_map(|model| [&model.current, &model.previous]);
-        self.every_series().flat_map(Series::counts).chain(models)
+        let projects = self.projects.found.iter();
+        let projects = projects.flat_map(ProjectResults::counts);
+        let series = self.every_series().flat_map(Series::counts);
+        series.chain(models).chain(projects)
     }
 
     /// Why this is no answer to `query`, if so: it has more than one may have, is about something else, or contradicts itself.
@@ -817,7 +906,12 @@ impl Reply {
         };
         let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
         let models = self.models.as_ref().map_or(0, |models| models.found.len());
-        if series > most_series || buckets > most_buckets || models > MAX_MODELS {
+        let projects = self.projects.found.len();
+        if series > most_series
+            || buckets > most_buckets
+            || models > MAX_MODELS
+            || projects > MAX_PROJECTS
+        {
             return Some(Reason::TooLarge);
         }
         let same = (self.scope, self.period, self.current, self.previous)
@@ -841,7 +935,8 @@ impl Reply {
                 .eq(expected.every_series().map(Series::shape));
         let sound = self.series.iter().all(Series::sound)
             && self.machines.iter().all(MachineUse::sound)
-            && self.models.iter().all(Models::sound);
+            && self.models.iter().all(Models::sound)
+            && self.projects.sound(query);
         (!same || !sound).then_some(Reason::Unavailable)
     }
 }
@@ -959,6 +1054,76 @@ mod tests {
             ..limited
         };
         assert_eq!(nothing.metrics(), []);
+    }
+
+    /// An answer names only Projects that its question reaches, each once, and no more than fit.
+    #[test]
+    fn an_answer_names_no_project_that_its_question_does_not_reach() {
+        let mut asked = granted(false);
+        asked.reach.projects = (1..=21).collect();
+        let whole = |value| Count::new(Some(value), BTreeSet::new());
+        let both = |value| Compared {
+            current: whole(value),
+            previous: whole(1.0),
+            change: Change::between(&whole(1.0), &whole(value)),
+        };
+        let of = |ids: std::ops::RangeInclusive<i64>, more| Projects {
+            found: ids
+                .map(|id| ProjectResults {
+                    id,
+                    completed_tasks: both(3.0),
+                    succeeded_deploys: both(2.0),
+                })
+                .collect(),
+            more,
+            reasons: BTreeSet::new(),
+        };
+        let fault = |query: &Query, projects: Projects| {
+            let mut reply = Reply::build(query, None, |_, _, _| whole(1.0));
+            reply.projects = projects;
+            reply.fault(query)
+        };
+        let refused = Some(Reason::Unavailable);
+        for (name, projects, expected) in [
+            ("none", Projects::default(), None),
+            ("as many as fit", of(1..=20, true), None),
+            ("too many", of(1..=21, false), Some(Reason::TooLarge)),
+            ("one of others", of(21..=22, false), refused),
+            ("more without need", of(1..=19, true), refused),
+        ] {
+            assert_eq!(fault(&asked, projects), expected, "{name}");
+        }
+        let mut twice = of(1..=2, false);
+        twice.found[1].id = 1;
+        assert_eq!(fault(&asked, twice), refused);
+        let mut unequal = of(1..=1, false);
+        unequal.found[0].succeeded_deploys.change = None;
+        assert_eq!(fault(&asked, unequal), refused);
+        // One counter that could not be read is a gap with the reason beside the other.
+        let mut partly = of(1..=1, false);
+        let gap = Count::new(None, BTreeSet::from([Reason::TimedOut]));
+        partly.reasons = gap.reasons.clone();
+        partly.found[0].succeeded_deploys = Compared {
+            current: gap.clone(),
+            previous: gap,
+            change: None,
+        };
+        assert_eq!(fault(&asked, partly), None);
+
+        // Also the whole fleet has only those that the Hub has. A question that reaches none has none, and misses nothing.
+        let fleet = granted(true);
+        assert_eq!(fault(&fleet, of(7..=7, false)), None);
+        assert_eq!(fault(&fleet, of(8..=8, false)), refused);
+        asked.reach.projects.clear();
+        let gap = Reply::gap(&asked, Reason::TimedOut);
+        assert_eq!(
+            (&gap.projects, gap.fault(&asked)),
+            (&Projects::default(), None)
+        );
+        assert_eq!(
+            fault(&asked, Projects::gap(&fleet, Reason::TimedOut)),
+            refused
+        );
     }
 
     #[test]

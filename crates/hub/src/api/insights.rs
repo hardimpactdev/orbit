@@ -7,7 +7,11 @@
 //! are the first few of an index. How many requests are made depends on the sources and the tracked sites, never on how many
 //! tasks, Operations or deploys there are.
 
-use std::{collections::BTreeSet, ops::Range, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
@@ -19,8 +23,8 @@ use laravel::container::Inject;
 use orbit_extension::{
     Host,
     dashboard::{
-        Change, Count, Coverage, Disk, Models, Omission, Period, Query, Reason, Reply, Scope,
-        Series, Window,
+        Change, Compared, Count, Coverage, Disk, Models, Omission, Period, Projects, Query, Reason,
+        Reply, Scope, Series, Window,
     },
     insights::{
         AiLimits, AiLimitsSource, AiProviderLimits, Gap, Item, Items, MetricsSource, NAMED_ITEMS,
@@ -84,6 +88,7 @@ pub(crate) struct Dashboard {
     series: Vec<SeriesView>,
     /// `None` when they are left out, as [`Self::omitted`] then says.
     models: Option<Models>,
+    projects: ProjectsView,
     machines: Vec<MachineView>,
     sites: Option<SitesView>,
     omitted: Vec<Omission>,
@@ -241,6 +246,43 @@ impl From<Series> for SeriesView {
             current: Span::new(buckets, series.current),
             previous: Span::new(series.earlier.iter(), series.previous),
             change: series.change,
+        }
+    }
+}
+
+/// The Projects in which a task was completed or a production deploy succeeded, those with most first.
+#[derive(Debug, Serialize)]
+struct ProjectsView {
+    found: Vec<ProjectView>,
+    more: bool,
+    /// Why the tasks, the deploys or both could not be read.
+    reasons: BTreeSet<Reason>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectView {
+    #[serde(rename = "ref")]
+    reference: Reference,
+    name: String,
+    completed_tasks: Compared,
+    succeeded_deploys: Compared,
+}
+
+impl ProjectsView {
+    /// `projects` by their `names`. One without a name was deleted since the node was asked, and is left out.
+    fn new(projects: Projects, names: &HashMap<i64, String>) -> Self {
+        let found = projects.found.into_iter().filter_map(|one| {
+            Some(ProjectView {
+                reference: Reference::Project(one.id),
+                name: names.get(&one.id)?.clone(),
+                completed_tasks: one.completed_tasks,
+                succeeded_deploys: one.succeeded_deploys,
+            })
+        });
+        Self {
+            found: found.collect(),
+            more: projects.more,
+            reasons: projects.reasons,
         }
     }
 }
@@ -426,6 +468,13 @@ pub(crate) async fn read(
         in_time(restarts(state, query)),
     );
 
+    let (mut reply, mut names) = (reply, HashMap::new());
+    if let Ok(reply) = &mut reply {
+        match project_names(&reply.projects).await {
+            Ok(found) => names = found,
+            Err(_) => reply.projects = Projects::gap(query, Reason::Unavailable),
+        }
+    }
     let metrics = metrics_state(&reply);
     let reply = reply.unwrap_or_else(|gap| {
         let late = gap == Gap::TimedOut;
@@ -497,6 +546,7 @@ pub(crate) async fn read(
         sources,
         series: reply.series.into_iter().map(SeriesView::from).collect(),
         models: reply.models,
+        projects: ProjectsView::new(reply.projects, &names),
         machines,
         sites: sites.ok().map(|sites| SitesView {
             found: sites.found.into_iter().map(SiteView::from).collect(),
@@ -556,7 +606,10 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     });
     // Models that were read have their own counts, also when some have no past.
     let unread = reply.models.iter().filter(|all| !all.reasons.is_empty());
+    // So have the Projects.
+    let missed = !reply.projects.reasons.is_empty();
     let unread = unread.map(|_| (false, false));
+    let unread = unread.chain(missed.then_some((false, false)));
     let disks = reply.machines.iter().map(|one| one.disk.fullest.is_some());
     let disks = disks.map(|known| (known, known));
     // The counters are one target, and each machine is another.
@@ -623,6 +676,17 @@ fn limits_state(limits: &AiLimits) -> SourceState {
 fn unread(error: &laravel::Error) -> Gap {
     tracing::error!(%error, "Could not read the records of the Dashboard");
     Gap::Unavailable
+}
+
+/// What the Hub calls each of `projects` that it still has.
+async fn project_names(projects: &Projects) -> Result<HashMap<i64, String>, Gap> {
+    let ids: Vec<_> = projects.found.iter().map(|one| one.id).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let found = db::projects::get_projects_by_id(&ids).await;
+    let found = found.map_err(|error| unread(&error))?.into_iter();
+    Ok(found.map(|one| (one.id, one.name)).collect())
 }
 
 /// The first of `items`, which has one more than are shown when there are more.
@@ -715,12 +779,12 @@ fn finished_path(path: &str, span: &Range<DateTime<Utc>>) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use orbit_extension::insights::AiWindow;
+    use orbit_extension::{dashboard::ProjectResults, insights::AiWindow};
     use serde_json::Value;
 
     use super::{
-        AiLimits, AiProviderLimits, Availability, DateTime, NAMED_ITEMS, Reference, Utc,
-        limits_state,
+        AiLimits, AiProviderLimits, Availability, BTreeSet, Change, Compared, Count, DateTime,
+        HashMap, NAMED_ITEMS, Projects, ProjectsView, Reference, Utc, limits_state,
     };
 
     /// Fails unless `data` is what `docs/openapi.json` says that the Dashboard is: every field is documented and none is missing.
@@ -801,6 +865,36 @@ pub(crate) mod tests {
             }
         }
         Ok(())
+    }
+
+    /// A Project that was deleted while the node answered has no name, and is left out without a trace.
+    #[test]
+    fn a_project_without_a_name_is_left_out() {
+        let count = || Count::new(Some(3.0), BTreeSet::new());
+        let both = || Compared {
+            current: count(),
+            previous: count(),
+            change: Change::between(&count(), &count()),
+        };
+        let found = [7, 8].map(|id| ProjectResults {
+            id,
+            completed_tasks: both(),
+            succeeded_deploys: both(),
+        });
+        let projects = Projects {
+            found: found.into(),
+            ..Projects::default()
+        };
+        let shown = ProjectsView::new(projects, &HashMap::from([(8, "Shop".to_owned())]));
+        let shown = serde_json::to_value(shown).unwrap();
+        let [one] = &**shown["found"].as_array().unwrap() else {
+            panic!("{shown}")
+        };
+        assert_eq!(one["ref"], serde_json::json!({"type": "project", "id": 8}));
+        assert_eq!(
+            (&one["name"], &shown["more"]),
+            (&"Shop".into(), &false.into())
+        );
     }
 
     /// Limits that all started again since are not known now. When they were collected still is.

@@ -21,6 +21,7 @@ sequenceDiagram
   else Admitted
     H->>H: Resolve what the question reaches
     %%> - one resource reaches itself. All of a caller with Hub access is the whole fleet. All of any other caller is its own node, the nodes it has a grant to and the Projects on them
+    %%> - the whole fleet goes along with the Projects that the Hub has. They limit no total, and only they are named in the list of Projects
     %%> - a machine goes along with its ID, name, WireGuard address and the time it was added, because exporters label their series with the name and address
     H->>A: metrics.dashboard with the resource, its reach, the epoch of the counters, the end and the period
     %%> The question changes nothing on the node. While no agent takes calls it is sent again
@@ -30,6 +31,11 @@ sequenceDiagram
       %%> - succeeded, failed and cancelled are series of their own, and so are completed and cancelled tasks
       %%> - the merges that reached production are one histogram of the time they took. Its last bucket is how many there are. That is no number of deploys
       %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
+      opt The question reaches a Project
+        A->>P: Read completed tasks and succeeded deploys by Project
+        %%> - each takes one query for each window, which has all that is asked about its hours. It names the Projects that the question reaches, so no other one is read, ranked or counted
+        %%> - these are series that the totals read too, and their number is checked once for both. When this fails the totals stay
+      end
       opt The question reaches the whole fleet
         A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
         %%> Their series name no single node or Project. For any other question the answer leaves them out and lists them as omitted, and nothing is read
@@ -55,6 +61,10 @@ sequenceDiagram
     %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
     %%> - times are the median and the 95th percentile, estimated within the buckets of the histogram. Without a finished Operation or a matched merge there is none, and never a time of zero
     %%> - CPU and memory of a window are the mean of its buckets, by their length
+    A->>A: List the Projects with a completed task or a succeeded deploy in either window
+    %%> - at most 20, those with most of both together in the current window first. Then the previous window decides, and then the ID. `more` says that the question reaches others
+    %%> - each has both windows as a whole and their change, by the rules of the totals below. No buckets go along
+    %%> - when only the tasks or only the deploys could be read, the list has the Projects that these know, and says why the others are missing
     alt Every scrape is there and has the counter
       Note over A: complete
     else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch
@@ -82,7 +92,7 @@ sequenceDiagram
     end
     alt The node answers the question
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
-      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore. It calculates nothing
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore, and names only Projects that the question reaches. It calculates nothing
       H-->>C: The answer as it is
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
