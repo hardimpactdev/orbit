@@ -30,6 +30,9 @@
 }
 
 .desktop.group-window {
+  /* The corners that macOS gives a window. The panel's card follows them; Conn's own window and its cards have theirs
+     (`--shell-radius`). */
+  --group-window-radius: 16px;
   /* The bar: the tabs, and as much over and under them as a container has around it. */
   --bar: calc(var(--bar-control) + 2 * var(--control-inset));
   /* The window's three buttons, as large and as far apart as in Conn's own window (`.traffic`). The first one is as far
@@ -51,6 +54,10 @@
   background: none;
   pointer-events: auto;
 }
+/* Only to compare (`state.panel-group.corners`). */
+.desktop.group-window[data-corners="14"] {
+  --group-window-radius: 14px;
+}
 .desktop.group-window[data-theme="light"] {
   --window-shadow: 0 24px 64px rgb(0 0 0 / 0.24), 0 8px 20px rgb(0 0 0 / 0.12);
 }
@@ -71,7 +78,7 @@
   inset: 0;
   width: auto;
   padding: 0;
-  border-radius: var(--shell-radius);
+  border-radius: var(--group-window-radius);
   background: none;
   box-shadow: var(--window-shadow);
   cursor: grab;
@@ -85,20 +92,20 @@
 /* The bar, as far down as the card's top corners show it. */
 .group-window > .panel::before {
   inset: 0 0 auto;
-  height: calc(var(--bar) + var(--shell-radius));
-  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+  height: calc(var(--bar) + var(--group-window-radius));
+  border-radius: var(--group-window-radius) var(--group-window-radius) 0 0;
   background: var(--chrome);
 }
 .group-window > .panel::after {
   inset: var(--bar) 0 0;
-  border-radius: var(--shell-radius);
+  border-radius: var(--group-window-radius);
   background: var(--list-line);
 }
 .group-window > .panel > .panel-body {
   cursor: auto;
-  --inner: calc(var(--shell-radius) - 1px);
+  --inner: calc(var(--group-window-radius) - 1px);
   border-radius: 0;
-  clip-path: inset(0 1px 1px round var(--inner) / var(--shell-radius) var(--shell-radius) var(--inner) var(--inner));
+  clip-path: inset(0 1px 1px round var(--inner) / var(--group-window-radius) var(--group-window-radius) var(--inner) var(--inner));
 }
 .group-window[data-bare="true"] > .panel::before {
   display: none;
@@ -126,7 +133,7 @@
   z-index: 2;
   inset: 0 0 auto;
   height: var(--control-inset);
-  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+  border-radius: var(--group-window-radius) var(--group-window-radius) 0 0;
   cursor: grab;
 }
 

@@ -73,6 +73,8 @@ const choice = (key: string, label: string, options: readonly string[], fallback
 const barChoice = choice("bar", "Bar (⌘B)", ["shown", "hidden"]);
 const activeChoice = choice("window", "Window", ["active", "inactive"]);
 const sizeChoice = choice("size", "Size", SIZES, "normal");
+/** Only to compare: the design is 16, as macOS has it. */
+const cornersChoice = choice("corners", "Corners", ["16", "14"]);
 /** The value of a choice. An old link may have one that is no longer there. */
 function useChoice({ section, key, label, options, fallback }: LabChoice, visible = true) {
   const value = useLabChoice(section, key, label, options, fallback, visible);
@@ -234,6 +236,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
   const shown = groups.length > 0;
   const bar = useChoice(barChoice, shown);
   const size = useChoice(sizeChoice, shown) as Size;
+  const corners = useChoice(cornersChoice, shown);
   const active = useChoice(activeChoice, shown) === "active";
   const front = order.at(-1);
   // On the bare desktop the URL has the page of the first Mission Control that was opened.
@@ -321,6 +324,7 @@ export function PanelGroupWindows({ groups: all, over, appearance }: { groups: P
               groups={all}
               appearance={appearance}
               linked={linked}
+              corners={corners}
               bare={hides(group.id)}
               active={active && group.id === front}
               level={order.indexOf(group.id) + 1}
@@ -342,6 +346,7 @@ function PanelGroupWindow({
   groups,
   appearance,
   linked,
+  corners,
   bare,
   active,
   level,
@@ -356,6 +361,7 @@ function PanelGroupWindow({
   appearance: string;
   /** The Mission Control whose page is in the URL. */
   linked: number | undefined;
+  corners: string;
   /** Without its bar. */
   bare: boolean;
   active: boolean;
@@ -428,6 +434,7 @@ function PanelGroupWindow({
       data-id={group.id}
       data-panels="separate"
       data-theme={appearance}
+      data-corners={corners}
       data-bare={bare}
       data-active={active}
       data-dragging={dragging ?? undefined}

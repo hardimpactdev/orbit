@@ -556,8 +556,8 @@ From top to bottom: the bar, and right under it the panel's card, without a bord
 | Measure | Value | Token |
 | --- | --- | --- |
 | Bar | 36px: 4px, the tabs' 28px, 4px. From the window's top edge to the card | `--bar-control`, `--control-inset` |
-| Window's corners | 14px, all four | `--shell-radius` |
-| Card | to the window's left, right and bottom edge; 14px on all four corners. Behind the two at the top is the bar's colour; the two at the bottom are the window's own, one curve | `--shell-radius` |
+| Window's corners | 16px, all four: those that macOS (27.2) gives every normal window. The native window has the system's own shape | `--group-window-radius` |
+| Card | to the window's left, right and bottom edge; 16px on all four corners, as it follows the window's. Behind the two at the top is the bar's colour; the two at the bottom are the window's own, one curve | `--group-window-radius` |
 | Line along the card | 1px at the left, the right and the bottom, none at the top | `--list-line` |
 | Window buttons | the centre of the red one 18px from the left and from the top. In the mock dots of 14px, 9px apart, so the first starts 11px in, and the others have their centres at 41px and 64px | |
 | First tab | starts at 80px. Its icon has its centre at 98px, its name starts at 112px | |
@@ -579,7 +579,8 @@ From top to bottom: the bar, and right under it the panel's card, without a bord
 The bar is the outer shell, so in dark it is translucent over the window's material as in Conn's own window, see [Colours](#colours).
 
 - **The line** is that of a panel's own dividers, so that these run into it, without a gap and without a darker crossing. It takes no room: it lies on the card's outermost pixel, and the panel does not move for it.
-- **How the line ends:** it gets thinner along the card's two top corners until it is gone, with no end to see. That is what a border of 1px at three sides and 0 at the top does on a shape with 14px corners: its inner edge has corners of 13px at the bottom, and of 13 by 14px at the top. There is no line around the bar and none between the bar and the card.
+- **How the line ends:** it gets thinner along the card's two top corners until it is gone, with no end to see. That is what a border of 1px at three sides and 0 at the top does on a shape with 16px corners: its inner edge has corners of 15px at the bottom, and of 15 by 16px at the top. There is no line around the bar and none between the bar and the card.
+- **Only this window** has 16px: Conn's own window and its cards keep their corners (`--shell-radius`), and what stands in a panel keeps its own too, 10px for a container.
 - **The bottom corners** are cut once, card and line together. Two shapes with the same corners over each other would let the colour below shine through. What a panel draws up to its edge is cut there too.
 - **No half pixel:** a card in Conn's own window has an unseen edge of half a pixel (`--card-edge`). Here it has none, or the dividers would end before the line.
 - **Window buttons and the panel's first icon:** the red button stands right over the first button in a panel's bar, and does not move when another tab shows. Where a panel starts with a row or a field, its icon stands with those of every list and field, a little further in. That is meant to be so; do not move them.
@@ -665,8 +666,8 @@ The bar over a thread's right panel stays as it is, 44px high, also when the pan
 None of this is the design.
 
 - **The display** is the lab's stage, and a zoomed window fills all of it. Windows open in fixed places, 1000 by 720px, 420 by 640px as "small", two of them side by side or 28px apart. Over a thread they lie on Conn's window, in the same page.
-- **What macOS does** is drawn: the window buttons with their colours (`#ff6058`, `#ffbd2e`, `#28c841`, grey `#474a4d` and `#d1d1d1`) and signs, the shadow, and the 6px outside the window that resize it. The yellow button does nothing, and the green one zooms, as a double click does. In the app all of them are the system's and do what they do in Conn's own window.
-- **The State inspector** sets the bar, the size and active or not for all windows at once. Ctrl+B does what ⌘B does.
+- **What macOS does** is drawn: the window's shape with its 16px corners, the window buttons with their colours (`#ff6058`, `#ffbd2e`, `#28c841`, grey `#474a4d` and `#d1d1d1`) and signs, the shadow, and the 6px outside the window that resize it. The yellow button does nothing, and the green one zooms, as a double click does. In the app all of them are the system's and do what they do in Conn's own window.
+- **The State inspector** sets the bar, the size and active or not for all windows at once. Its corners of [14px](http://127.0.0.1:5800/?panel-group=mission-control.devices.browser&state.panel-group.corners=14) are there only to compare. Ctrl+B does what ⌘B does.
 - **Two panels of a kind** share what the inspector sets, so MCP's section and what is open in Devices too. In the app every panel has its own.
 - **All panels are named by their kind,** so two Browsers have the same name.
 - **The URL** has the groups in `panel-group`, over a thread in `state.panel-group.opened`: a dot between two panels, a comma between two windows, a star after the panel that shows when it is not the first.
