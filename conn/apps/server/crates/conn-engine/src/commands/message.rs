@@ -51,6 +51,9 @@ pub(super) struct MessageDispatch {
     pub(super) title_seed: Option<String>,
     /// A wake the server queued (`{ source, outcome, summary }`): shown as a notice.
     pub(super) notification: Option<Value>,
+    /// Internal only. An Orbit task or terminal PR wake survives an unread steer.
+    #[serde(default)]
+    pub(super) active_wake: bool,
     /// The scheduled task whose run sent this message.
     pub(super) scheduled_task_id: Option<String>,
     /// Start a new provider conversation without the thread's earlier context. Never steers.
@@ -85,7 +88,6 @@ fn delivery(
     tx: &Tx<'_>,
     c: &mut MessageDispatch,
     goal: Option<&GoalCommand>,
-    orbit_wake: bool,
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
     // The provider runs it already: it starts at once, or as soon as the run before it ended.
@@ -121,23 +123,22 @@ fn delivery(
             .entity(&c.thread_id, "providerThreads", provider_thread_id)?
             .is_some_and(|pt| pt["goal"]["status"] == "active"))
     };
-    // Deliver PR-watch wakes into a running goal under the thread lock so it can act on them
-    // before it ends. Never interrupt or restart a turn for one.
-    let goal_pr_watch_notice = c.fresh_context != Some(true)
+    // Orbit task and terminal PR wakes can join a turn only without interrupting tools
+    // or crossing a provider switch. Other PR updates still steer only into active goals.
+    if c.active_wake {
+        if c.fresh_context != Some(true) && super::can_steer_active_wake(tx, &c.thread_id, &active)?
+        {
+            return Ok((Delivery::Steer(active), None));
+        }
+    } else if c.fresh_context != Some(true)
         && c.dispatch_mode.kind == "queue_after_active"
         && c.creation_source == "server"
         && c.notification.as_ref().is_some_and(|n| {
             let source = &n["source"];
             source["kind"] == "monitor" && source.get("pullRequest").is_some_and(|pr| !pr.is_null())
-        });
-    if goal_pr_watch_notice && active_goal(&active)? && turn_running(&active)? {
-        return Ok((Delivery::Steer(active), None));
-    }
-    // Deliver Orbit task wakes into a running turn when the live session can accept a steer
-    // without restarting, interrupting a tool, or crossing a provider switch.
-    if orbit_wake
-        && c.fresh_context != Some(true)
-        && super::can_steer_active_wake(tx, &c.thread_id, &active)?
+        })
+        && active_goal(&active)?
+        && turn_running(&active)?
     {
         return Ok((Delivery::Steer(active), None));
     }
@@ -408,7 +409,9 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         }
     }
     let orbit_wake = crate::orbit_tasks::wake_event(&command);
+    let buffered = super::queue::is_buffered_provider_notification(&command);
     let mut c: MessageDispatch = decode(command)?;
+    c.active_wake |= orbit_wake.is_some();
     // `Orchestrator.ts:7283` and `:7300`: only the server queues a notice or a delegated result.
     let agent = c.created_by == "agent";
     if c.notification.is_some()
@@ -532,15 +535,19 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .unwrap_or_default()
         .to_owned();
     let goal = native_goal(tx, &c.text, !c.attachments.is_empty(), &instance)?;
-    // A native steer can resolve after Stop has finished its source run and held the queue.
+    // A late rejection must respect a hold even if the queue was empty when the run ended.
     let hold_follow_up = match c.steer_follow_up_of_run_id.as_deref() {
-        Some(source) => thread_stopped_after_run_start(tx, &c.thread_id, source)?,
+        Some(source) => {
+            thread_stopped_after_run_start(tx, &c.thread_id, source)?
+                || (!buffered
+                    && super::run::failed_run_holds_follow_up(tx, &c.thread_id, source, &instance)?)
+        }
         None => false,
     };
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
     } else {
-        delivery(tx, &mut c, goal.as_ref(), orbit_wake.is_some())?
+        delivery(tx, &mut c, goal.as_ref())?
     };
     if let Delivery::Steer(target) = delivery {
         return steer_into(tx, &c, &target, orbit_wake.as_deref());
@@ -876,9 +883,6 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if let Some(context) = &c.context {
         message["context"] = context.clone();
     }
-    if let Some(notification) = &c.notification {
-        message["notification"] = notification.clone();
-    }
     // A scheduled run's message names its task; the client's timeline marks it.
     if let Some(task) = &c.scheduled_task_id {
         message["scheduledTaskId"] = json!(task);
@@ -887,7 +891,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             message["followsThreadSelection"] = json!(true);
         }
     }
-    sender_fields(&mut message, &c);
+    message_metadata(&mut message, &c);
     if let Some(mode) = &c.idle_compaction {
         message["idleCompaction"] = json!(mode);
     }
@@ -1004,8 +1008,14 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     Ok(effects)
 }
 
-/// Who sent a message: a thread here, a linked environment's thread, a delegated result.
-fn sender_fields(message: &mut Value, c: &MessageDispatch) {
+/// Keep the same sender and notice when a declined steer becomes a queued message.
+fn message_metadata(message: &mut Value, c: &MessageDispatch) {
+    if c.active_wake {
+        message["activeWake"] = json!(true);
+    }
+    if let Some(notification) = &c.notification {
+        message["notification"] = notification.clone();
+    }
     if let Some(sender) = &c.sender_thread_id {
         message["senderThreadId"] = json!(sender);
     }
@@ -1074,11 +1084,14 @@ fn user_message_item(
 /// its source, outcome and summary instead of a user message (`notificationTurnItem`).
 pub(super) fn as_notice(mut item: Value, notification: &Value) -> Value {
     if let Value::Object(fields) = &mut item {
+        // The runner needs the message identity and intent to requeue an unread steer.
+        if fields.get("inputIntent").and_then(Value::as_str) != Some("steer") {
+            fields.remove("messageId");
+            fields.remove("inputIntent");
+        }
         for key in [
             "createdBy",
             "creationSource",
-            "messageId",
-            "inputIntent",
             "text",
             "attachments",
             "context",
@@ -1177,7 +1190,7 @@ pub(super) fn steer_into(
     if let Some(context) = &c.context {
         message["context"] = context.clone();
     }
-    sender_fields(&mut message, c);
+    message_metadata(&mut message, c);
     tx.append(draft("message.updated", message))?;
     let ordinal = target["ordinal"].as_u64().unwrap_or(1);
     tx.append(draft(

@@ -101,6 +101,35 @@ pub(crate) fn worktree_setup_pending(tx: &Tx<'_>, thread_id: &str) -> StoreResul
             .any(failed_worktree_setup))
 }
 
+/// Usage limits are checked at turn start, so they do not hold other providers.
+pub(crate) fn failure_holds_queue(failure: &Value) -> bool {
+    !matches!(
+        failure["class"].as_str(),
+        Some("validation_error" | "usage_limit")
+    )
+}
+
+/// A steer can be declined after the queue was held. Only the last executed run can
+/// still impose its failure hold, and only on work returning to its provider.
+pub(super) fn failed_run_holds_follow_up(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    source: &str,
+    instance: &str,
+) -> StoreResult<bool> {
+    if active_run(tx, thread_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(run) = latest_executed_run(tx, thread_id)? else {
+        return Ok(false);
+    };
+    Ok(run["id"] == source
+        && run["providerInstanceId"] == instance
+        && crate::shell::latest_root_failure(tx, thread_id, Some(&run))?
+            .as_ref()
+            .is_some_and(failure_holds_queue))
+}
+
 /// `usageLimitHoldsQueue`: the provider instance's last run failed on its usage limit, and
 /// that is still the thread's last run, or (with `now`) its reset is still ahead.
 pub(crate) fn usage_limit_holds(
