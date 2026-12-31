@@ -98,6 +98,7 @@ pub use exec::{encoded, plain_path, Executed, Inner, Session};
 pub use files::{FileInfo, FileKind, FileOwner, FilePath, FILE_NOT_REGULAR};
 pub use image::{AliasTarget, Builder, Power, RemoteImage};
 pub use instance::instance_ensure;
+pub use instance::STORAGE_POOLS;
 pub use instance::{
     Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,
     Unshift as UnshiftSource,
