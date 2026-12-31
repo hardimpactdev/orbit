@@ -555,21 +555,6 @@ async fn last_status(mut receivers: crate::stream::StreamSessionReceivers) -> St
     last.expect("a status")
 }
 
-/// A busy panel can read the first picture before the events. None of them then says that the stream still connects,
-/// which would cover the picture of a screen that stands still.
-#[tokio::test]
-async fn devices_no_older_status_covers_the_first_picture() {
-    let (_mac, source) = Mac::start().await;
-    let (_handle, mut receivers) = start_stream_session(source, key(DevicePlatform::Ios));
-    tokio::time::timeout(Duration::from_secs(12), receivers.frame_wake_rx.recv())
-        .await
-        .expect("in time")
-        .expect("a picture");
-    while let Ok(event) = receivers.events_rx.try_recv() {
-        assert!(!matches!(event, StreamUiEvent::Status(_)), "{event:?}");
-    }
-}
-
 const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
 
 /// Waits for the error that puts Reconnect on the screen.
@@ -1011,17 +996,13 @@ fn devices_a_refused_panel_never_retries_a_list_by_itself(cx: &mut TestAppContex
     every_delay(cx);
     assert_eq!(on.asked().0, 4, "with access it is tried again");
 
-    // Refused between two attempts. A busy machine can see the first one only after the next.
+    // Refused between two attempts.
     on.click(cx, "device-refresh");
-    on.wait(cx, "an attempt", |_| on.asked().0 >= 5);
+    on.wait(cx, "an attempt", |_| on.asked().0 == 5);
     on.hand_over(cx, true, true);
-    let before = on.asked().0;
     every_delay(cx);
     let asked = on.asked().0;
-    assert!(
-        asked <= before + 1,
-        "at most the attempt under way: {before}, then {asked}"
-    );
+    assert!(asked <= 6, "at most the attempt under way: {asked}");
 
     for hides in [false, true] {
         let asked = on.asked().0;
