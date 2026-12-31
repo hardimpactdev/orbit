@@ -20,7 +20,7 @@ use laravel::{
 };
 use orbit_extension::{
     Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
-    Refusal, Registry, task_insights::MetricsNode,
+    Refusal, Registry, insights::MetricsSource, task_insights::MetricsNode,
 };
 
 const SLUG: &str = "metrics";
@@ -54,6 +54,7 @@ impl Extension for Metrics {
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn MetricsNode>(Arc::new(dashboard::Placement));
+        services.instance_as::<dyn MetricsSource>(Arc::new(dashboard::Source));
     }
 
     fn routes(&self, route: &mut Api<'_>) {

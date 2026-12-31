@@ -1,4 +1,5 @@
 pub(super) mod stats;
+mod visitors;
 
 use std::time::Duration;
 

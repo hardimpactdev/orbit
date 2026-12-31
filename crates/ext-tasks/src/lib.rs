@@ -57,6 +57,7 @@ mod correction;
 #[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
 mod correction_approval_migration;
 mod counts;
+mod dashboard;
 mod defects;
 mod deliveries;
 /// The migration that creates the outbox, for the test of its backfill.
@@ -538,6 +539,9 @@ impl Extension for Tasks {
         // The only `TaskMergeQueue`: the Hub's webhook dispatch, publication, conflict rounds and wakes all reach it.
         services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
             std::sync::Arc::new(PullRequestReactions),
+        );
+        services.instance_as::<dyn orbit_extension::insights::TaskItemsSource>(
+            std::sync::Arc::new(dashboard::Source),
         );
         maintenance::services(services);
     }

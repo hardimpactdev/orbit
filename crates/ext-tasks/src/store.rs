@@ -4,6 +4,8 @@
 pub(crate) mod card;
 pub(crate) mod summary;
 
+use std::ops::Range;
+
 use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
@@ -291,6 +293,8 @@ pub(crate) struct Filter {
     pub lane: Option<String>,
     pub needs_attention: Option<bool>,
     pub mode: Option<TaskMode>,
+    /// Only tasks that ended in this half-open span, the last one first. [`Self::status`] is one that ends a task then.
+    pub ended: Option<Range<DateTime<Utc>>>,
 }
 
 // Keep the SQL mapping shared by page selection and counts. Reserved and settling are
@@ -349,6 +353,44 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
         .await?
         .iter()
         .map(row)
+        .collect()
+}
+
+/// The tasks that `filter` finds in `ended`, the last end first, after the place `after`. Ends that are the same are ordered by ID,
+/// so no page misses or repeats a task. Each comes with its end exactly as it is stored, which a place has to
+/// name: the same time can be written in more than one way. `tasks_ended` leads right to the first one, and only `limit` rows are read when no
+/// other filter leaves some out.
+pub(crate) async fn list_ended(
+    filter: &Filter,
+    ended: &Range<DateTime<Utc>>,
+    after: Option<&(String, i64)>,
+    limit: usize,
+) -> Result<Vec<(String, Row)>> {
+    // The end of the span is no end of a task in it, and no task has an ID below 1.
+    let (at, id) = after.cloned().unwrap_or_else(|| (ts(ended.end), 0));
+    let query = select!(
+        concat!(
+            "INDEXED BY tasks_ended ",
+            board_filter!(),
+            "AND status = ?4 AND ended_at >= ?5 AND ended_at <= ?6 AND (ended_at < ?6 OR id < ?7)
+             ORDER BY ended_at DESC, id DESC LIMIT ?8"
+        ),
+        "CASE WHEN ?9 THEN '' ELSE brief END",
+        "CASE WHEN ?9 THEN NULL ELSE deliverables END",
+        "CASE WHEN ?9 THEN NULL ELSE objectives END"
+    )?;
+    filter
+        .board(query)
+        .bind(filter.status.clone())
+        .bind(ts(ended.start))
+        .bind(at)
+        .bind(id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(filter.summary)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(14)?, row(r)?)))
         .collect()
 }
 

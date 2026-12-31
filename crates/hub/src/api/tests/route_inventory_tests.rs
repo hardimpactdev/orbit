@@ -69,6 +69,7 @@ fn access(operation: &Operation) -> &'static str {
         Scope::Instance(_) => "instance",
         Scope::Project(_) => "project",
         Scope::Operation(_) => "operation",
+        Scope::Deployment(_) => "deployment",
         Scope::Conn(_) => "conn",
     }
 }

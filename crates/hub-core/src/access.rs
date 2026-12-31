@@ -568,6 +568,8 @@ pub enum Scope<'a> {
     Project(String),
     /// A hold Operation can be read by the consumer that started it.
     Operation(uuid::Uuid),
+    /// One deployment: what its Instance needs.
+    Deployment(i64),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
     Conn(String),
 }
@@ -586,6 +588,8 @@ const COLLECTIONS: &[&str] = &[
     "firewall-rules",
     "database-servers",
     "database-connections",
+    // Its handler limits it to the Instances that the caller may read.
+    "deployments",
 ];
 
 /// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
@@ -634,6 +638,13 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
             .map_or(Scope::Hub, Scope::Operation),
+        "deployments/{deployment}" if matches!(*method, Method::GET | Method::HEAD) => {
+            param("deployment")
+                .and_then(|id| id.parse().ok())
+                .map_or(Scope::Hub, Scope::Deployment)
+        }
+        // The Dashboard holds only what the caller reaches: the handler resolves that once for all of its sources.
+        "insights/dashboard" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -831,15 +842,21 @@ pub async fn admit(
             }
             None
         }
+        Scope::Deployment(id) => {
+            if let Some(instance) = db::deployments::instance_of(*id).await?
+                && let Some(instance) = db::instances::get(instance).await?
+                && instance_grants(caller, &instance).await?.is_ok()
+            {
+                return Ok(Ok(()));
+            }
+            // Naming the Instance's node here would tell that there is such a deployment.
+            None
+        }
         Scope::Hub | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => {
             if let Some(i) = db::instances::get(*id).await? {
-                let mut nodes = vec![i.node.as_str()];
-                if let Some(worker) = i.worker_node.as_deref() {
-                    nodes.push(worker);
-                }
-                return require_grants(caller, &nodes).await;
+                return instance_grants(caller, &i).await;
             }
             None
         }
@@ -850,12 +867,47 @@ pub async fn admit(
     }
 }
 
+/// The nodes whose records `caller` finds in a list that is limited to what it reaches: `None` is every node, and what is on
+/// several of them.
+pub async fn reached_nodes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<Option<Vec<uuid::Uuid>>> {
+    if admit(state, caller, &Scope::Hub).await?.is_ok() {
+        return Ok(None);
+    }
+    let reach = adb::reach(caller.node_id, false).await?;
+    Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
+}
+
 /// Whether `caller` is the node `serving` or holds a grant to it.
 async fn reaches(caller: &Caller, serving: &str) -> db::Result<bool> {
     let Some(serving) = db::node_ids::find(serving).await? else {
         return Ok(false);
     };
     Ok(serving == caller.node_id || adb::holds_grant(caller.node_id, serving).await?)
+}
+
+/// An Instance needs a grant to each node it is on: its own and that of its worker. Being one of them is none.
+/// [`instance_nodes`] says the same of a list.
+async fn instance_grants(
+    caller: &Caller,
+    instance: &db::instances::Instance,
+) -> db::Result<Result<(), Refused>> {
+    let mut nodes = vec![instance.node.as_str()];
+    nodes.extend(instance.worker_node.as_deref());
+    require_grants(caller, &nodes).await
+}
+
+/// The nodes whose Instances `caller` may read: `None` is every node. An Instance counts when each node it is on does.
+pub async fn instance_nodes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<Option<Vec<uuid::Uuid>>> {
+    if admit(state, caller, &Scope::Hub).await?.is_ok() {
+        return Ok(None);
+    }
+    Ok(Some(adb::granted(caller.node_id).await?))
 }
 
 async fn require_grants(caller: &Caller, nodes: &[&str]) -> db::Result<Result<(), Refused>> {

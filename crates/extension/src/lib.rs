@@ -12,6 +12,7 @@
 pub mod ci;
 pub mod counters;
 mod host;
+pub mod insights;
 /// What the Hub tells a node about over the message bus ([`Host::notify`]).
 pub use orbit_bus_proto::fleet::Notice;
 pub use orbit_proto::dashboard;
