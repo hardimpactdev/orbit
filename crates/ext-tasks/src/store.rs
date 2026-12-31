@@ -1153,6 +1153,17 @@ pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// The persisted reason `task`'s requested wake waits, if any.
+pub(crate) async fn wake_waiting_code(task: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT wake_waiting_code FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    )
+}
+
 /// A requested wake of a Linux task instance.
 pub(crate) struct LinuxWake {
     pub task: i64,

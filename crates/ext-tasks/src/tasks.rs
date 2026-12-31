@@ -1457,7 +1457,7 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         task.owner.clone_from(owner);
         crate::owner::check_slot(&task).await?;
         store::save(&task, now).await?;
-        crate::owner::changed_after_commit().await?;
+        crate::owner::changed(&task, now).await?;
         if c.only_owner() {
             // A change of the owner alone needs no draft and reaches a task at any step.
             return Ok(task.id);

@@ -539,6 +539,11 @@ async fn claim_linux_slot(
         return Ok(SlotAdmission::Ready(unslotted()));
     }
     tasks::transaction(async {
+        if asker == Asker::Request
+            && let Some(holder) = owner_holder(task).await?
+        {
+            return Err(crate::owner::busy(holder));
+        }
         let Some(node) = host.node(&facts.node).await? else {
             return Ok(SlotAdmission::Ready(unslotted()));
         };
@@ -631,9 +636,13 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
     if let Some(holder) = owner_holder(task).await? {
         return defer_requested(host, task, &crate::owner::busy(holder)).await;
     }
-    let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await? {
-        SlotAdmission::Ready(hold) => hold,
-        SlotAdmission::Deferred(_) => return Ok(()),
+    let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await {
+        Ok(SlotAdmission::Ready(hold)) => hold,
+        Ok(SlotAdmission::Deferred(_)) => return Ok(()),
+        Err(error) if error.code == crate::owner::BUSY => {
+            return defer_requested(host, task, &error).await;
+        }
+        Err(error) => return Err(error),
     };
     match begin(host, task, lock, None, hold).await {
         // A rolled-back admission leaves the original wake request deferred.
@@ -647,17 +656,38 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
 
 /// Record a refusal outside the rolled-back admission. A wake waiting for its owner may have
 /// just given up its Linux reservation, so let other wakes and starts use the node immediately.
+/// Re-checks the owner inside the transaction so a concurrent unbind or slot release is never
+/// overwritten with a stale `tasks.owner_busy` wait.
 async fn defer_requested(host: &Arc<dyn Host>, task: i64, reason: &Refusal) -> HostResult<()> {
-    tasks::transaction(async {
+    let retry = tasks::transaction(async {
+        let reason = if reason.code == crate::owner::BUSY {
+            let Some(holder) = owner_holder(task).await? else {
+                return Ok(true);
+            };
+            crate::owner::busy(holder)
+        } else {
+            reason.clone()
+        };
         if store::defer_wake(task, reason.code, &reason.message, Utc::now()).await? {
             tasks::publish(tasks::UPDATED, task).await?;
             if reason.code == crate::owner::BUSY {
                 reopen(host).await?;
             }
         }
-        Ok(())
+        Ok(false)
     })
-    .await
+    .await?;
+    if retry {
+        if store::task_instance(task)
+            .await?
+            .is_some_and(|binding| binding.host.is_some())
+        {
+            start(task).await;
+        } else {
+            crate::queue::wake_linux(host).await;
+        }
+    }
+    Ok(())
 }
 
 /// The other task of `task`'s owner that keeps `task` from waking: an owner may hold one slot only. The safety wake of a
