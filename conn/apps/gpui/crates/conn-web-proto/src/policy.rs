@@ -226,7 +226,7 @@ pub enum ScriptOrigins {
 pub enum ScriptRunAt {
     /// Before any page script.
     DocumentStart,
-    /// After the document is parsed.
+    /// After the document is parsed. The host runs no such script yet.
     DocumentEnd,
 }
 

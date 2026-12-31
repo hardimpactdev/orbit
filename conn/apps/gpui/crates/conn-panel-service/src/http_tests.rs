@@ -866,6 +866,49 @@ async fn event_streams_start_with_a_snapshot_and_end_when_revoked() {
     );
 }
 
+/// Only the two events that tell the session's state change what the next stream starts with.
+#[test]
+fn a_pushed_event_records_only_the_state_it_tells() {
+    use crate::sse::record;
+    use conn_panel_service_proto::{OrbitTasksStatus, SseEvent, SseEventName};
+    let mut now = config(None);
+    now.orbit_tasks_status = OrbitTasksStatus::Connecting;
+    let event = |name, data| SseEvent { name, data };
+    let status = |status: &str| {
+        let data = serde_json::json!({ "status": status });
+        event(SseEventName::OrbitTasksStatus, data)
+    };
+    for (told, wanted) in [
+        ("live", OrbitTasksStatus::Live),
+        ("polling", OrbitTasksStatus::Polling),
+        ("connecting", OrbitTasksStatus::Connecting),
+    ] {
+        assert!(record(&status(told), &mut now), "{told} is new");
+        assert_eq!(now.orbit_tasks_status, wanted, "{told}");
+        assert!(!record(&status(told), &mut now), "{told} is known");
+    }
+    let connected = crate::sse::connection_event(true);
+    assert!(record(&connected, &mut now), "connected is new");
+    assert!(now.upstream_connected, "connected");
+
+    let before = now.clone();
+    for other in [
+        status("offline"),
+        event(SseEventName::OrbitTasksStatus, serde_json::Value::Null),
+        event(
+            SseEventName::Connection,
+            serde_json::json!({ "status": "live" }),
+        ),
+        event(
+            SseEventName::OrchestrationShell,
+            serde_json::json!({ "status": "live", "connected": false }),
+        ),
+    ] {
+        assert!(!record(&other, &mut now), "{other:?}");
+    }
+    assert_eq!(now, before, "nothing else is state");
+}
+
 #[tokio::test]
 async fn forwarded_requests_are_checked_then_answered_with_the_bridge_envelopes() {
     use conn_panel_service_proto::ForwardOutcome;

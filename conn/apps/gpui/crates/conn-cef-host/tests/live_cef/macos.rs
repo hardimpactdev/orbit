@@ -147,6 +147,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         history_goes_back_forward_and_reloads,
     ),
     (
+        "a_route_keeps_the_document_and_a_reload_starts_one_with_its_scripts",
+        a_route_keeps_the_document_and_a_reload_starts_one_with_its_scripts,
+    ),
+    (
         "a_bridged_page_from_history_reports_once_it_committed",
         a_bridged_page_from_history_reports_once_it_committed,
     ),
@@ -3261,6 +3265,54 @@ fn history_goes_back_forward_and_reloads(session: &mut Session) {
     page.reload().expect("reload");
     let after = session.committed(id, &second);
     assert_ne!(before, after, "a reload commits a new document");
+    page.close().expect("close");
+}
+
+/// (23a) Going to another `#` route of the shown page starts no document, so it is no way to load
+/// that page again. A reload is: the document is new, at the same route, and its document-start
+/// script (a web panel's bridge credentials) ran in it before the page's own.
+fn a_route_keeps_the_document_and_a_reload_starts_one_with_its_scripts(session: &mut Session) {
+    let origin = session.site_a.clone();
+    let at = |route: &str| format!("{origin}/plain?route#/{route}");
+    let policy = PagePolicy {
+        scripts: vec![conn_web_proto::UserScript {
+            id: "bridge".into(),
+            source: "window.__bridge = { afterPage: window.__pageScriptsRan === true };".into(),
+            run_at: conn_web_proto::ScriptRunAt::DocumentStart,
+            world: main_world(),
+            origins: vec![origin.clone()],
+            all_frames: false,
+        }],
+        ..PagePolicy::default()
+    };
+    let (page, first) = session.create_with(&at("tasks"), ProfileSelector::Shared, policy);
+    let id = page.id();
+    let state = |document| {
+        let source = "[window.__bridge, window.__old === true, location.hash]";
+        value(&page, document, &origin, &main_world(), source)
+    };
+    let given = json!({ "afterPage": false });
+    assert_eq!(state(first), json!([given, false, "#/tasks"]), "at first");
+    js(&page, first, &origin, &main_world(), "window.__old = true");
+
+    // However the address is written: Chromium compares what it parsed.
+    let written_otherwise = format!("{origin}/elsewhere/../plain?route#/other");
+    for (asked, shown) in [(written_otherwise, at("other")), (at("nodes"), at("nodes"))] {
+        page.navigate(&asked).expect("navigate");
+        wait_until(
+            "the route",
+            || page.snapshot().map_or(Value::Null, |s| json!(s.url)),
+            |url| *url == json!(shown),
+        );
+        let document = page.snapshot().and_then(|snapshot| snapshot.document);
+        assert_eq!(document, Some(first), "{asked}: the same document");
+    }
+    assert_eq!(state(first), json!([given, true, "#/nodes"]), "moved");
+
+    page.reload().expect("reload");
+    let second = session.committed(id, &at("nodes"));
+    assert_ne!(first, second, "a new document");
+    assert_eq!(state(second), json!([given, false, "#/nodes"]), "reloaded");
     page.close().expect("close");
 }
 
