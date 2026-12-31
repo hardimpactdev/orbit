@@ -5,7 +5,9 @@ openapi: "/openapi.json GET /api/v1/metrics/task-insights"
 description: "Scrape Prometheus-format task delivery metrics."
 ---
 
-Scrape task delivery metrics in Prometheus exposition format.
+Scrape rolling task delivery metrics of the last 30 days in Prometheus exposition format. The node that runs [Metrics](/concepts/metrics#rolling-task-metrics) computes them, and the Hub passes them on.
+
+<div className="flow-at" data-chart="metrics/task-insights"></div>
 
 ```bash
 curl -s "$HUB/api/v1/metrics/task-insights"
@@ -13,13 +15,18 @@ curl -s "$HUB/api/v1/metrics/task-insights"
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
+- **Authentication**: Authenticated by WireGuard peer identity. Peers with Hub access and the node that runs Metrics can read it (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). With the [`tasks`](/concepts/tasks) extension off, the scrape answers `200` with an empty body.
+- **Window**: Exactly the 30 days up to the scrape. Percentiles are nearest ranks of every task in it. A Project without a sample has no percentile.
+- **Complete**: Every change on record is in the answer. When the node is about to get one, the scrape waits up to 5 seconds for it.
+- **Gaps**: Without a current answer from the Metrics node the scrape fails with `503`. Prometheus then stores nothing, so the series have a gap and no false zero.
+- **Reads only**: The Hub reads no task history for a scrape, only which change is the newest.
 - **MCP**: Not available. The managed Prometheus reads it over HTTP.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `metrics.scraper_required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a peer that neither has Hub access nor runs Metrics. |
 | `409` | `extension.disabled` | The `metrics` extension switch is off. |
+| `503` | `task_insights.unavailable` | `details.reason` is `metrics_missing` when Metrics runs on no node, `node_unavailable` when its node is offline or its agent is too old, and `catching_up` when the node does not have every change and does not get it within 5 seconds. |

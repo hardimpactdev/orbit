@@ -706,7 +706,7 @@ mod tests {
     /// The counted merges of a Project: those that took five minutes at most, and all.
     async fn delivered(project: &str) -> (u64, u64) {
         let all = crate::db::counters::read().await.unwrap();
-        let own = all.deliveries.iter().find(|one| one.label == project);
+        let own = all.deliveries.iter().find(|one| one.labels[0] == project);
         own.map_or((0, 0), |own| (own.cumulative[2], own.cumulative[12]))
     }
 

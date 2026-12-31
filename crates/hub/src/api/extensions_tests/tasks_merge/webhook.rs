@@ -145,6 +145,20 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
             after["data"]["projects"][0]["cycle_time_seconds"],
             json!({"samples": 1, "p50": 42.0, "p90": 42.0, "p95": 42.0})
         );
+        // Delivered twice, it is one merge.
+        let counters = db::counters::read().await.unwrap();
+        let project = project.to_string();
+        let merges = counters
+            .merges
+            .iter()
+            .find(|one| one.labels == [project.as_str()]);
+        assert_eq!(merges.unwrap().value, 1);
+        let cycles = counters
+            .cycles
+            .iter()
+            .find(|one| one.labels == [project.as_str(), "merge"]);
+        let cycles = cycles.unwrap();
+        assert_eq!((cycles.cumulative, cycles.sum_ms), ([1; 13], 42_000));
     })
     .await;
 }

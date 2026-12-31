@@ -127,6 +127,13 @@ impl Handler for Calls {
         self.0.task_insights.answer(&query)
     }
 
+    fn metrics_task_rolling(
+        &self,
+        query: orbit_proto::task_insights::RollingQuery,
+    ) -> Result<orbit_proto::task_insights::RollingReply, String> {
+        self.0.task_insights.rolling(&query)
+    }
+
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
         self.1.outcome(&self.2, id)
     }

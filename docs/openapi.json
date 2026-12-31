@@ -18478,7 +18478,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, and final task tokens by provider, model and type. Counting started with the release that added them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, a histogram of the time from a merge to the first production deploy that has it by Project, top-level tasks by Project and result, task merges by Project, reviews by verdict, needs_attention flags by reason, histograms of the time from a task's start to its merge and to its completion, and final task tokens by provider, model and type. Counting started with the release that added each of them, and goes on while the Metrics and Tasks switches are off, except that no merge is matched to a deploy while Tasks is off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
             "description": "Prometheus text exposition. The task, token and merge series are left out while Tasks is disabled.",
@@ -18514,7 +18514,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over exactly the last 30 days. The node running Metrics computes them, and the Hub reads no task history. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
         "responses": {
           "200": {
             "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks is disabled or there are no outcomes.",
@@ -18539,6 +18539,9 @@
           },
           "409": {
             "description": "The Metrics switch is off (extension.disabled)."
+          },
+          "503": {
+            "description": "There is no current answer (task_insights.unavailable). details.reason is metrics_missing, node_unavailable or catching_up."
           }
         }
       }

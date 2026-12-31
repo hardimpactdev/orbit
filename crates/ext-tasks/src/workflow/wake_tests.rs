@@ -1645,6 +1645,14 @@ impl Host for Fake {
         unreachable!("metrics_task_report")
     }
 
+    fn metrics_task_rolling<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::task_insights::RollingQuery,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::task_insights::RollingReply>> {
+        unreachable!("metrics_task_rolling")
+    }
+
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         unreachable!("web_instances")
     }
@@ -1950,6 +1958,22 @@ impl Host for Fake {
         delay: Duration,
     ) -> BoxFuture<'_, HostResult<()>> {
         self.delivered.lock().unwrap().push((project, delay));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_merge(
+        &self,
+        project: i64,
+        cycle_ms: Option<u64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn count_task_review(
+        &self,
+        project: i64,
+        verdict: orbit_extension::counters::ReviewVerdict,
+    ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

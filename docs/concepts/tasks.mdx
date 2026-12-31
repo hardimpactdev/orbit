@@ -498,7 +498,7 @@ CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`
 
 ### Task delivery insights
 
-Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights), which the node that runs [Metrics](/concepts/metrics#tasks-report) computes, or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Hub also counts each task and its final tokens once, when it first ends, in the [event counters](/concepts/metrics#event-counters).
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights), which the node that runs [Metrics](/concepts/metrics#tasks-report) computes, or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights). The Metrics node computes those too. The Hub also counts each merge, review, flag, result and the final tokens once, as they happen, in the [event counters](/concepts/metrics#event-counters).
 
 ### Hub-internal Operations
 

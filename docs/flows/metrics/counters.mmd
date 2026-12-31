@@ -9,14 +9,18 @@ sequenceDiagram
   Note over W: Whether or not Metrics or Tasks is enabled
   W->>D: Record an Operation and its series at zero
   %%> The series of a Project start with the Project, and those of a model when a running task first reports it
-  alt An Operation, production deploy or top-level task ends, or a merge is matched to its first production release, for the first time
+  %%> Those of a reason for attention start with its first flag
+  alt An Operation, production deploy or top-level task ends for the first time, a task merges, is reviewed or needs attention, or a merge is matched to its first production release
     W->>D: Record the outcome, then count it last in the same transaction
     %%> - an Operation counts by its recorded kind, node and status, and its time from creation to finish by kind. The node is never looked up
     %%> - a deploy of a production Instance counts by Project and result when it ends, before its Operation settles
     %%> - a merge counts by Project with the time from it to the finish of the first production release that has it, when that release and GitHub's time of the merge are known (see `task/publish-and-merge`). It counts when that was found out, also later than the release. It is no deploy and changes no count of deploys. Tasks finds it out, so nothing counts here while Tasks is disabled
     %%> - a completed or cancelled task counts by Project, and then the final tokens of its complete conversations by provider and model
-    %%> - the first 128 kinds and 64 provider and model pairs keep their own series, and later ones share `other`
-  else It ended before
+    %%> - a merge counts by Project when it is recorded, which can be days before the task ends. The time from the start of the task counts up to the merge and again up to the completion, as two histograms
+    %%> - a review counts by Project and verdict with its handoff. Each run has one handoff at most, and a review that gave no verdict does not count
+    %%> - a flag counts by Project and reason when it is raised. The same reason again while it stands is the same flag. Its message is never a label
+    %%> - the first 128 kinds and 64 provider and model pairs keep their own series, and later ones share `other`. So do reasons after the first 64
+  else It ended, merged or handed in that review before
     Note over W: The first outcome stands and nothing counts
   else The transaction rolls back
     D-->>W: Neither the outcome nor the count stays
@@ -32,5 +36,5 @@ sequenceDiagram
     H-->>P: 403 metrics.scraper_required
   else Admitted
     H->>D: Read the epoch and every total
-    H-->>P: Counters with the epoch and baseline of each series, without tasks, tokens and merges while Tasks is disabled
+    H-->>P: Counters with the epoch and baseline of each series, without those of tasks and their merges while Tasks is disabled
   end

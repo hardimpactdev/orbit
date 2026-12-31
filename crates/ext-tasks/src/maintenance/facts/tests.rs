@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use chrono::TimeDelta;
 use orbit_agent::task_insights::Store;
-use orbit_extension::task_insights::{Period, Query, Reply, Report};
+use orbit_extension::task_insights::{Period, Query, Reply, Report, RollingReply};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -10,7 +10,7 @@ use super::*;
 use crate::maintenance::insights::fixture;
 
 /// What the Hub itself answered for the history of seed 1 at [`fixture::NOW`], before the Metrics node computed the report:
-/// the digest of each answer by period and Project, and one of them whole.
+/// the digest of each answer by period and Project, one of them whole, and the rolling summary that it scraped.
 const RECORDED: &str = include_str!("recorded.json");
 
 /// A copy of the facts as the Metrics node has it.
@@ -84,6 +84,21 @@ impl Node {
                 *report
             }
             Reply::Behind(cursor) => panic!("behind at {cursor:?}"),
+        }
+    }
+
+    /// The rolling summary at [`fixture::NOW`], as the Hub gets it for a scrape.
+    async fn rolling(&self) -> Value {
+        let db = laravel::db::default_connection().unwrap();
+        let head = head(&db).await.unwrap();
+        let query = RollingQuery {
+            until: self.now,
+            epoch: head.epoch,
+            revision: head.revision,
+        };
+        match self.store.rolling(&query).unwrap() {
+            RollingReply::Summary(summary) => serde_json::to_value(summary.projects).unwrap(),
+            RollingReply::Behind(cursor) => panic!("behind at {cursor:?}"),
         }
     }
 
@@ -179,6 +194,8 @@ async fn tasks_insights_from_the_metrics_node_equal_the_recorded_answers(
             .collect();
         assert_eq!(Value::Object(digests), recorded["digests"]);
     };
+    // The window of a scrape is no period of the report: the SQL that the Hub scraped before answered this for it.
+    let same_rolling = |answer: Value| assert_eq!(answer, recorded["rolling"]);
     // More than one page, and each task that matters once.
     let sent = node.follow().await;
     assert_eq!(sent.len(), 2);
@@ -196,6 +213,7 @@ async fn tasks_insights_from_the_metrics_node_equal_the_recorded_answers(
             .all(|one| one.facts.is_some())
     );
     same(node.answers().await);
+    same_rolling(node.rolling().await);
 
     // Every page again, the first one too, and others that begin anywhere: nothing counts twice.
     let whole = node.cursor();
@@ -216,6 +234,7 @@ async fn tasks_insights_from_the_metrics_node_equal_the_recorded_answers(
     node.restart();
     assert_eq!(node.follow().await, [0; 0]);
     same(node.answers().await);
+    same_rolling(node.rolling().await);
 
     // Nothing that says what a task is about leaves the Hub.
     let file = std::fs::read_to_string(node.folder.path().join("facts")).unwrap();

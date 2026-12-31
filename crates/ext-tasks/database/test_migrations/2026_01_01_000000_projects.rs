@@ -1,4 +1,4 @@
-//! The core `nodes`, `counter_epoch`, `projects`, `instances`, `instance_vm_templates`, `extension_switches` and pull request columns the
+//! The core `nodes`, `counter_epoch`, `counters`, `projects`, `instances`, `instance_vm_templates`, `extension_switches` and pull request columns the
 //! extension reads, and the AI Router's guard marker, for the crate's own tests. The Hub's baseline creates the real
 //! tables.
 
@@ -11,6 +11,11 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in [
         "CREATE TABLE counter_epoch (id INTEGER PRIMARY KEY, epoch TEXT NOT NULL)",
         "INSERT INTO counter_epoch (id, epoch) VALUES (1, '000000000000000000000000000000e1')",
+        "CREATE TABLE counters (
+            series TEXT NOT NULL, label_1 TEXT NOT NULL, label_2 TEXT NOT NULL, label_3 TEXT NOT NULL,
+            value INTEGER NOT NULL, baseline_at TEXT NOT NULL, from_zero INTEGER NOT NULL,
+            PRIMARY KEY (series, label_1, label_2, label_3)
+        )",
     ] {
         tx.query(statement).statement().await?;
     }

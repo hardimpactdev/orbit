@@ -48,13 +48,14 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult, OperationOutput, Refusal,
+    counters::CycleEnd,
     task_merge::{MergedPullRequest, PullRequestState},
     task_pull_requests::{PublishingTask, PullRequestRef, TaskPullRequests},
 };
 use orbit_proto::instance_check::Commit;
 
 use crate::{
-    SLUG,
+    SLUG, counts,
     lifecycle::{self, End},
     model::{AttentionReason, TaskStatus},
     store, tasks, workflow,
@@ -172,7 +173,16 @@ async fn merged(
         .map_err(crate::database_error)?;
     let mut commit_recorded = false;
     for &(task, published) in &open {
-        commit_recorded |= record(task, head.as_ref(), merge_commit.as_deref(), merged_at).await?;
+        let merge_commit = merge_commit.as_deref();
+        commit_recorded |= record(
+            &*host,
+            project,
+            task,
+            head.as_ref(),
+            merge_commit,
+            merged_at,
+        )
+        .await?;
         spawn(
             task,
             if into_default && published {
@@ -205,16 +215,24 @@ fn follow_deploy(host: &Arc<dyn Host>, project: i64) {
 /// Records the merge evidence on open task `task`, in one transaction with the return of its Project reservation:
 /// `merged_at`, the `merge_commit_sha` of a merge known to be into the default branch, and `external_commit` when the
 /// merged `head` is no commit Orbit published, an agent delivered or a conflict round published. Evidence already
-/// recorded stays; a repeat only fills in a missing merge commit or time. Without GitHub's time the task merged now, and
-/// `merge_time`, which only ever holds GitHub's, stays empty: nothing is measured from it then. Answers whether a merge
-/// commit was recorded now, or the time of one.
+/// recorded stays; a repeat only fills in a missing merge commit or time. The first record counts the merge in the event
+/// counters. Without GitHub's time the task merged now, and `merge_time`, which only ever holds GitHub's, stays empty:
+/// nothing is measured to production from it then. Answers whether a merge commit was recorded now, or the time of one.
 async fn record(
+    host: &dyn Host,
+    project: i64,
     task: i64,
     head: Option<&Commit>,
     merge_commit: Option<&str>,
     merged_at: Option<DateTime<Utc>>,
 ) -> HostResult<bool> {
     tasks::transaction(async {
+        let first = store::sql("SELECT merged_at IS NULL FROM tasks WHERE id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await
+            .map_err(crate::database_error)?
+            .unwrap_or(false);
         let recorded = store::sql(
             "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
                  merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3,
@@ -252,6 +270,10 @@ async fn record(
         // The merge is the task's durable end: its Project reservation goes with this record, before the end and
         // the removal of its Instance run, and only if this task owns it.
         crate::reservation::release(task).await?;
+        if first {
+            let cycle = counts::cycle_ms(task, CycleEnd::Merge).await?;
+            host.count_task_merge(project, cycle).await?;
+        }
         Ok((recorded > 0 && merge_commit.is_some()) || timed == Some(true))
     })
     .await
@@ -319,6 +341,8 @@ pub(crate) async fn record_live(
         .and_then(full_commit)
         .filter(|_| default.is_some());
     if record(
+        &**host,
+        project,
         task,
         merged.head.as_ref(),
         merge_commit.as_deref(),

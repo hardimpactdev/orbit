@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/metrics/counters"
 description: "Scrape the Hub's durable event counters in Prometheus format."
 ---
 
-Scrape the totals of finished Operations, production deploys, the time from merge to production, ended tasks and their final tokens in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
+Scrape the totals of finished Operations, production deploys, task merges, reviews, flags and results, the time from merge to production, and final tokens in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
 
 <div className="flow-at" data-chart="metrics/counters"></div>
 

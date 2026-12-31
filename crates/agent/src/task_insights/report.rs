@@ -36,8 +36,8 @@ use orbit_proto::{
     task_insights::{
         Agent, AttentionCauses, BreakdownRow, Breakdowns, Day, Facts, FailedRun, Hour, OldestRedPr,
         OpenSummary, Period, ProjectInterventions, ProjectTaskInsights, Query, Report,
-        STALE_REFUSAL, Summary, TaskCycleTime, TaskThroughput, TurnFailures, Usage, WEEKS, Week,
-        rfc3339, week_start,
+        RollingQuery, STALE_REFUSAL, Summary, TaskCycleTime, TaskThroughput, TurnFailures, Usage,
+        WEEKS, Week, rfc3339, week_start,
     },
 };
 
@@ -102,6 +102,14 @@ pub(super) fn report(tasks: &BTreeMap<i64, Facts>, query: &Query) -> Report {
         turn_failures: turn_failures(tasks(), &millis),
         interventions: interventions(tasks(), &millis),
     }
+}
+
+/// The summary of each Project that `query` asks for, over `tasks`: exact for its window, as every task is one sample.
+pub(super) fn rolling(
+    tasks: &BTreeMap<i64, Facts>,
+    query: &RollingQuery,
+) -> Vec<ProjectTaskInsights> {
+    projects(tasks.values(), &millis(&query.window()))
 }
 
 /// The trend of the window that starts at `from`, oldest first, with every empty bucket: by day, or intraday for a period of

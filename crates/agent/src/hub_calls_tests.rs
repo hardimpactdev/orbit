@@ -160,6 +160,18 @@ impl rpc::Handler for Desk {
             gap: query.deploying.contains(&3),
         }))
     }
+    fn metrics_task_rolling(
+        &self,
+        query: task_insights::RollingQuery,
+    ) -> Result<task_insights::RollingReply, String> {
+        self.note(&query);
+        Ok(task_insights::RollingReply::Summary(
+            task_insights::Rolling {
+                until: query.until,
+                projects: Vec::new(),
+            },
+        ))
+    }
     fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
         if id == "op.long" {
             self.looks.fetch_add(1, Ordering::SeqCst);
@@ -492,6 +504,19 @@ fn valid_calls() -> Vec<Case> {
                 revision: 9,
                 gap: true,
             })),
+        ),
+        valid(
+            &task_insights::RollingQuery {
+                until: counted.end,
+                epoch: handoff,
+                revision: 9,
+            },
+            Ok(task_insights::RollingReply::Summary(
+                task_insights::Rolling {
+                    until: counted.end,
+                    projects: Vec::new(),
+                },
+            )),
         ),
         valid(
             &rpc::WebsocketHealth(App {

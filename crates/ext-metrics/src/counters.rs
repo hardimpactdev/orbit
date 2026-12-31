@@ -8,7 +8,10 @@ use std::{
 use chrono::{DateTime, Utc};
 use orbit_extension::{
     Host, HostResult,
-    counters::{Baseline, Bounds, Durations, EventCounters, Series},
+    counters::{
+        BOUNDS, Baseline, CYCLE_BOUNDS, DELIVERY_BOUNDS, Durations, EventCounters,
+        OPERATION_BOUNDS, Series,
+    },
 };
 
 /// Whether the scrape shows what Tasks counted. Its switch hides that, and the counting goes on without it.
@@ -48,8 +51,8 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
     text.durations(
         "orbit_operation_duration",
         "Time from the creation of an Operation to its finish by recorded kind.",
-        "kind",
-        &Durations::OPERATIONS,
+        ["kind"],
+        &OPERATION_BOUNDS,
         &counters.durations,
     );
     text.counter(
@@ -62,8 +65,8 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
         text.durations(
             "orbit_merge_to_production",
             "Time from a merge to the finish of the first production release that has it.",
-            "project_id",
-            &Durations::DELIVERIES,
+            ["project_id"],
+            &DELIVERY_BOUNDS,
             &counters.deliveries,
         );
         text.counter(
@@ -71,6 +74,31 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
             "Top-level tasks by the result they first ended with.",
             ["project_id", "result"],
             &counters.tasks,
+        );
+        text.counter(
+            "orbit_task_merges",
+            "Top-level tasks whose pull request merged, counted at the merge and not at the end of the task.",
+            ["project_id"],
+            &counters.merges,
+        );
+        text.counter(
+            "orbit_task_reviews",
+            "Reviews of tasks that gave a verdict.",
+            ["project_id", "verdict"],
+            &counters.reviews,
+        );
+        text.counter(
+            "orbit_task_attention",
+            "Times that a top-level task needed attention by reason.",
+            ["project_id", "cause"],
+            &counters.attention,
+        );
+        text.durations(
+            "orbit_task_delivery_duration",
+            "Time from the start of a top-level task to its merge, and to its completion. A merged task is in both.",
+            ["project_id", "until"],
+            &CYCLE_BOUNDS,
+            &counters.cycles,
         );
         text.counter(
             "orbit_task_tokens",
@@ -131,22 +159,24 @@ impl Text<'_> {
         if series.is_empty() {
             return;
         }
-        let labels = |one: &Series<LABELS>| -> Vec<(String, String)> {
-            let names = names.iter().map(ToString::to_string);
-            names.zip(one.labels.iter().cloned()).collect()
-        };
         let metric = format!("{name}_total");
         self.head(&metric, "counter", help);
         for one in series {
-            self.sample(&metric, &borrowed(&labels(one)), one.value);
+            self.sample(&metric, &labelled(names, &one.labels), one.value);
         }
-        self.baselines(name, series.iter().map(|one| (labels(one), one.baseline)));
+        self.baselines(
+            name,
+            names,
+            series.iter().map(|one| (&one.labels, one.baseline)),
+        );
     }
 
-    fn baselines(
+    /// When each series of `name` started.
+    fn baselines<'s, const LABELS: usize>(
         &mut self,
         name: &str,
-        series: impl Iterator<Item = (Vec<(String, String)>, Baseline)>,
+        names: [&str; LABELS],
+        series: impl Iterator<Item = (&'s [String; LABELS], Baseline)>,
     ) {
         let metric = format!("{name}_baseline_timestamp_seconds");
         self.head(
@@ -154,21 +184,21 @@ impl Text<'_> {
             "gauge",
             "When the series was recorded: at zero, or with its first count when the baseline is missing.",
         );
-        for (labels, baseline) in series {
-            let mut labels = borrowed(&labels);
+        for (values, baseline) in series {
+            let mut labels = labelled(names, values);
             labels.push(("baseline", if baseline.zero { "zero" } else { "missing" }));
             self.sample(&metric, &labels, seconds(baseline.at));
         }
     }
 
-    /// The histogram `{name}_seconds` by `label`, and when each of its series started.
-    fn durations(
+    /// The histogram `{name}_seconds`, and when each of its series started.
+    fn durations<const LABELS: usize>(
         &mut self,
         name: &str,
         help: &str,
-        label: &str,
-        bounds: &Bounds,
-        durations: &[Durations],
+        names: [&str; LABELS],
+        bounds: &[u32; BOUNDS],
+        durations: &[Durations<LABELS>],
     ) {
         if durations.is_empty() {
             return;
@@ -177,29 +207,29 @@ impl Text<'_> {
         self.head(&metric, "histogram", help);
         let bucket = format!("{metric}_bucket");
         for one in durations {
-            let own = (label, one.label.as_str());
+            let own = labelled(names, &one.labels);
             let bounds = bounds.iter().map(u32::to_string);
             let bounds = bounds.chain(["+Inf".to_owned()]);
             for (bound, count) in bounds.zip(one.cumulative) {
-                self.sample(&bucket, &[own, ("le", &bound)], count);
+                let mut labels = own.clone();
+                labels.push(("le", &bound));
+                self.sample(&bucket, &labels, count);
             }
-            self.sample(&format!("{metric}_sum"), &[own], in_seconds(one.sum_ms));
-            let count = one.cumulative[one.cumulative.len() - 1];
-            self.sample(&format!("{metric}_count"), &[own], count);
+            self.sample(&format!("{metric}_sum"), &own, in_seconds(one.sum_ms));
+            self.sample(&format!("{metric}_count"), &own, one.cumulative[BOUNDS]);
         }
-        self.baselines(
-            name,
-            durations
-                .iter()
-                .map(|one| (vec![(label.to_owned(), one.label.clone())], one.baseline)),
-        );
+        let series = durations.iter().map(|one| (&one.labels, one.baseline));
+        self.baselines(name, names, series);
     }
 }
 
-fn borrowed(labels: &[(String, String)]) -> Vec<(&str, &str)> {
-    labels
-        .iter()
-        .map(|(name, label)| (name.as_str(), label.as_str()))
+fn labelled<'a, const LABELS: usize>(
+    names: [&'a str; LABELS],
+    values: &'a [String; LABELS],
+) -> Vec<(&'a str, &'a str)> {
+    names
+        .into_iter()
+        .zip(values.iter().map(String::as_str))
         .collect()
 }
 
@@ -216,7 +246,7 @@ mod tests {
             value: 2,
             baseline: baseline(zero),
         };
-        let mut cumulative = [3; Durations::OPERATIONS.len() + 1];
+        let mut cumulative = [3; BOUNDS + 1];
         cumulative[0] = 1;
         let counters = EventCounters {
             epoch: "e1".into(),
@@ -227,19 +257,40 @@ mod tests {
                 baseline: baseline(false),
             }],
             durations: vec![Durations {
-                label: "a\"b\\c".into(),
+                labels: ["a\"b\\c".into()],
                 cumulative,
                 sum_ms: 7250,
                 baseline: baseline(true),
             }],
             deploys: Vec::new(),
             deliveries: vec![Durations {
-                label: "7".into(),
+                labels: ["7".into()],
                 cumulative,
                 sum_ms: 90_000,
                 baseline: baseline(true),
             }],
             tasks: vec![one(true)],
+            merges: vec![Series {
+                labels: ["7".into()],
+                value: 4,
+                baseline: baseline(true),
+            }],
+            reviews: vec![Series {
+                labels: ["7".into(), "changes_requested".into()],
+                value: 5,
+                baseline: baseline(true),
+            }],
+            attention: vec![Series {
+                labels: ["7".into(), "turn_failed".into()],
+                value: 1,
+                baseline: baseline(false),
+            }],
+            cycles: vec![Durations {
+                labels: ["7".into(), "merge".into()],
+                cumulative,
+                sum_ms: 90_500,
+                baseline: baseline(true),
+            }],
             tokens: Vec::new(),
             unattributed: vec![Series {
                 labels: ["input".into()],
@@ -267,8 +318,31 @@ mod tests {
             r#"orbit_task_results_total{epoch="e1",project_id="7",result="completed"} 2"#,
             r#"orbit_task_results_baseline_timestamp_seconds{epoch="e1",project_id="7",result="completed",baseline="zero"} 1800000000.5"#,
             r#"orbit_task_unattributed_tokens_total{epoch="e1",type="input"} 9"#,
+            "# TYPE orbit_task_merges_total counter",
+            r#"orbit_task_merges_total{epoch="e1",project_id="7"} 4"#,
+            r#"orbit_task_reviews_total{epoch="e1",project_id="7",verdict="changes_requested"} 5"#,
+            r#"orbit_task_attention_total{epoch="e1",project_id="7",cause="turn_failed"} 1"#,
+            r#"orbit_task_attention_baseline_timestamp_seconds{epoch="e1",project_id="7",cause="turn_failed",baseline="missing"} 1800000000.5"#,
+            "# TYPE orbit_task_delivery_duration_seconds histogram",
+            r#"orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="300"} 1"#,
+            r#"orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="604800"} 3"#,
+            r#"orbit_task_delivery_duration_seconds_bucket{epoch="e1",project_id="7",until="merge",le="+Inf"} 3"#,
+            r#"orbit_task_delivery_duration_seconds_sum{epoch="e1",project_id="7",until="merge"} 90.5"#,
+            r#"orbit_task_delivery_duration_seconds_count{epoch="e1",project_id="7",until="merge"} 3"#,
+            r#"orbit_task_delivery_duration_baseline_timestamp_seconds{epoch="e1",project_id="7",until="merge",baseline="zero"} 1800000000.5"#,
         ] {
             assert!(shown.lines().any(|shown| shown == line), "{line}\n{shown}");
+        }
+        for rolling in [
+            "throughput",
+            "cycle_time",
+            "review_rounds",
+            "failures_by_cause",
+        ] {
+            assert!(
+                !shown.contains(&format!("orbit_task_{rolling}")),
+                "{rolling}"
+            );
         }
         let hidden = exposition(&counters, Tasks::Hidden);
         assert!(!hidden.contains("orbit_task_"), "{hidden}");

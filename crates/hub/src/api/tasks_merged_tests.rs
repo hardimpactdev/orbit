@@ -1415,7 +1415,7 @@ async fn a_held_merge_keeps_dependants_waiting_until_the_blocker_completes(app: 
 async fn counted(project: i64) -> (u64, [u64; 2]) {
     let all = db::counters::read().await.unwrap();
     let project = project.to_string();
-    let merges = all.deliveries.iter().find(|one| one.label == project);
+    let merges = all.deliveries.iter().find(|one| one.labels[0] == project);
     let merges = merges.map_or(0, |one| one.cumulative[one.cumulative.len() - 1]);
     let deploys = ["succeeded", "failed"].map(|result| {
         let mut deploys = all.deploys.iter();
