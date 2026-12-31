@@ -552,6 +552,15 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// The Conn Servers with these environment IDs may answer again: their node connected, or their Instance woke. Sent
+    /// once per such change, never on a timer, in a background task. What could not be delivered to them may go now.
+    fn conn_servers_returned<'a>(
+        &'a self,
+        _environments: &'a [String],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Receives a Conn observation from a node that serves the Instance.
     fn observe_conn<'a>(
         &'a self,

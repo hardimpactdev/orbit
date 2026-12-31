@@ -1,0 +1,399 @@
+//! The task as its owner is told it, read from the Hub's records in the transaction of the change.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use orbit_extension::HostResult;
+use orbit_proto::conn::{
+    DeliveredPullRequest, DeliveredTask, MAC_WORKSPACE_ROOT, TaskEventKind, workspace_project_id,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    model::{AttentionReason, GateKind, TaskStatus},
+    owner::Owner,
+    publish,
+    store::{self, Row, sql},
+    tasks,
+    workflow::gate::{self, Paused},
+};
+
+/// What an owner was last told: the task, and what tells a new gate, attention or task instance from the same one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    /// Without `summary` and `updated_at`, which belong to the event.
+    task: DeliveredTask,
+    instance: Option<i64>,
+    gate_since: Option<DateTime<Utc>>,
+    attention_since: Option<DateTime<Utc>>,
+}
+
+pub(super) struct Facts {
+    seen: Seen,
+    updated_at: String,
+    gate: Option<Paused>,
+    attention: Option<AttentionReason>,
+    ended: Option<TaskEventKind>,
+}
+
+impl Facts {
+    pub(super) async fn read(row: &Row) -> HostResult<Self> {
+        let project = store::project(row.project_id).await?.ok_or_else(|| {
+            crate::database_error(laravel::Error::msg("the task's Project is gone"))
+        })?;
+        let status = tasks::status_of(row)?;
+        let place = match &row.owner {
+            Some(owner) => Place::of(owner, row.id).await?,
+            None => Place::default(),
+        };
+        let instance = Instance::of(row.id).await?;
+        let standing = gate::standing(row.id).await?;
+        let pull = publish::pull_request(row.id).await?;
+        let gate = standing.gate;
+        let task = DeliveredTask {
+            task_id: row.id,
+            task_key: key(&project.code, row.number),
+            project_slug: project.slug,
+            title: row.title.clone(),
+            mode: row.mode.as_str().to_owned(),
+            status: row.status.clone(),
+            stage: row.status.clone(),
+            gate: gate.as_ref().map(|gate| gate.kind.as_str().to_owned()),
+            queue_position: place.queued,
+            chain_index: place.chain.index,
+            chain_total: place.chain.total,
+            chain_complete: place.chain.complete,
+            needs_attention: row.attention.is_some(),
+            attention_reason: row
+                .attention
+                .as_ref()
+                .map(|attention| attention.reason.as_str().to_owned()),
+            task_instance_project_id: instance.as_ref().map(Instance::project),
+            task_instance_environment_id: instance.as_ref().and_then(|i| i.environment.clone()),
+            branch: instance.as_ref().and_then(|i| i.branch.clone()),
+            commit: standing
+                .commit
+                .or_else(|| pull.as_ref().map(|pull| pull.commit.clone()))
+                .map(|commit| commit.as_str().to_owned()),
+            pull_request: pull.map(|pull| DeliveredPullRequest {
+                number: pull.number,
+                url: pull.url,
+                head: Some(pull.commit.as_str().to_owned()),
+            }),
+            next_task_key: place.chain.next,
+            summary: None,
+            updated_at: String::new(),
+        };
+        Ok(Self {
+            seen: Seen {
+                task,
+                instance: instance.map(|instance| instance.id),
+                gate_since: gate.as_ref().map(|gate| gate.since),
+                attention_since: row.attention.as_ref().map(|attention| attention.since),
+            },
+            updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
+            gate,
+            attention: row.attention.as_ref().map(|attention| attention.reason),
+            ended: match status {
+                TaskStatus::Completed => Some(TaskEventKind::Merged),
+                TaskStatus::Cancelled | TaskStatus::Failed => Some(TaskEventKind::Cancelled),
+                _ => None,
+            },
+        })
+    }
+
+    pub(super) fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
+    /// What happened since `before`, in the order an owner reads it. Each event carries the whole task, so
+    /// `state_changed` goes only when nothing else says it.
+    pub(super) fn events(&self, before: Option<&Seen>) -> Vec<TaskEventKind> {
+        if let Some(ended) = self.ended {
+            return vec![ended];
+        }
+        let now = &self.seen;
+        let mut events = Vec::new();
+        if now.instance.is_some() && before.is_none_or(|before| before.instance != now.instance) {
+            events.push(TaskEventKind::InstanceReady);
+        }
+        if let Some(gate) = &self.gate
+            && before.is_none_or(|before| before.gate_since != now.gate_since)
+        {
+            events.push(match gate.kind {
+                GateKind::ImplementFinished => TaskEventKind::ImplementFinished,
+                GateKind::ReviewFinished => TaskEventKind::ReviewFinished,
+                GateKind::PostPublishAttention => TaskEventKind::PostPublishAttention,
+            });
+        }
+        if now.task.pull_request.is_some()
+            && before.is_none_or(|before| before.task.pull_request != now.task.pull_request)
+        {
+            events.push(TaskEventKind::PrPublished);
+        }
+        let failed = match self.attention {
+            Some(AttentionReason::StartFailed) => Some(TaskEventKind::StartFailed),
+            Some(AttentionReason::CheckFailed) => Some(TaskEventKind::CheckFailed),
+            Some(AttentionReason::PublishFailed) => Some(TaskEventKind::PublishFailed),
+            _ => None,
+        };
+        if let Some(failed) = failed
+            && before.is_none_or(|before| {
+                before.attention_since != now.attention_since
+                    || before.task.attention_reason != now.task.attention_reason
+            })
+        {
+            events.push(failed);
+        }
+        if events.is_empty() && before != Some(now) {
+            events.push(TaskEventKind::StateChanged);
+        }
+        events
+    }
+
+    /// The task as event `kind` tells it.
+    pub(super) fn told(&self, kind: TaskEventKind) -> DeliveredTask {
+        DeliveredTask {
+            summary: Some(self.summary(kind)),
+            updated_at: self.updated_at.clone(),
+            ..self.seen.task.clone()
+        }
+    }
+
+    /// The task for an owner it left: without its place among the tasks of whoever owns it now.
+    pub(super) fn unbound(&self) -> DeliveredTask {
+        DeliveredTask {
+            queue_position: None,
+            chain_index: None,
+            chain_total: None,
+            chain_complete: false,
+            next_task_key: None,
+            ..self.told(TaskEventKind::OwnerUnbound)
+        }
+    }
+
+    /// One sentence for the thread. It names the task by its key only, and never repeats an attention's or check's own
+    /// message: those name tasks by record ID.
+    fn summary(&self, kind: TaskEventKind) -> String {
+        let task = &self.seen.task;
+        let gate = self.gate.as_ref();
+        let what = match kind {
+            TaskEventKind::StateChanged => format!("is now {}", task.stage.replace('_', " ")),
+            TaskEventKind::OwnerUnbound => "no longer belongs to this thread".into(),
+            TaskEventKind::InstanceReady => "has its task instance ready".into(),
+            TaskEventKind::ImplementFinished => match gate.and_then(|gate| gate.check_passed) {
+                Some(true) => "was implemented, and the Project check passed".into(),
+                Some(false) => "was implemented, but the Project check did not pass".into(),
+                None => "waits for its next implementer turn".into(),
+            },
+            TaskEventKind::ReviewFinished => {
+                if gate.and_then(|gate| gate.approved) == Some(true) {
+                    "was reviewed, and the commit is approved".into()
+                } else {
+                    "was reviewed, and the reviewer asks for changes".into()
+                }
+            }
+            TaskEventKind::PostPublishAttention => {
+                "has red CI, a merge conflict or requested changes on its pull request".into()
+            }
+            // The watchdog writes this one: only it knows the turn.
+            TaskEventKind::TurnStalled => "has a long-running agent turn".into(),
+            TaskEventKind::PrPublished => "published its pull request".into(),
+            TaskEventKind::StartFailed => "could not start".into(),
+            TaskEventKind::CheckFailed => {
+                "stopped at a failed check that the agents cannot repair".into()
+            }
+            TaskEventKind::PublishFailed => "could not publish its commit".into(),
+            TaskEventKind::Merged => match &task.next_task_key {
+                Some(next) => format!("merged. {next} is next in its chain"),
+                None if task.chain_total.is_some() && task.chain_complete => {
+                    "merged. It was the last open task of its chain".into()
+                }
+                None => "merged".into(),
+            },
+            TaskEventKind::Cancelled => "was cancelled".into(),
+        };
+        format!("{} {what}.", task.task_key)
+    }
+}
+
+fn key(code: &str, number: Option<i64>) -> String {
+    // Only a historical subtask has no number, and none has an owner.
+    number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+}
+
+/// The task's bound task instance.
+struct Instance {
+    id: i64,
+    environment: Option<String>,
+    branch: Option<String>,
+    mac: bool,
+}
+
+impl Instance {
+    async fn of(task: i64) -> store::Result<Option<Self>> {
+        sql("SELECT b.instance_id, c.environment_id, i.branch,
+                 EXISTS (SELECT 1 FROM instance_vm_templates v WHERE v.instance_id = b.instance_id)
+             FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
+             LEFT JOIN conn_environments c ON c.instance_id = b.instance_id
+             WHERE b.task_id = ?1 AND b.instance_id IS NOT NULL")?
+        .bind(task)
+        .select_one()
+        .await?
+        .map(|row| {
+            Ok(Self {
+                id: row.try_get(0)?,
+                environment: row.try_get(1)?,
+                branch: row.try_get(2)?,
+                mac: row.try_get(3)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// The project its Conn Server registers the checkout under.
+    fn project(&self) -> String {
+        workspace_project_id(if self.mac {
+            MAC_WORKSPACE_ROOT
+        } else {
+            orbit_proto::INSTANCE_WORKSPACE
+        })
+    }
+}
+
+/// Where a task stands among its owner's tasks.
+#[derive(Debug, Default)]
+struct Place {
+    queued: Option<u32>,
+    chain: Chain,
+}
+
+/// The tasks of one owner that wait for each other through `blocked_by`, directly or through others, in an order in which
+/// each comes after the ones it waits for. A task that waits for none and holds up none has no index.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Chain {
+    pub index: Option<u32>,
+    pub total: Option<u32>,
+    /// Every task of the chain has ended.
+    pub complete: bool,
+    /// The next open task of the chain.
+    pub next: Option<String>,
+}
+
+/// One task of an owner, for its [`Chain`].
+#[derive(Debug, Clone)]
+pub(super) struct Link {
+    pub id: i64,
+    pub key: String,
+    pub ended: bool,
+    pub blockers: Vec<i64>,
+}
+
+impl Chain {
+    /// The chain of `task` among `links`, which are ordered by ID.
+    pub(super) fn of(links: &[Link], task: i64) -> Self {
+        let mut members = vec![task];
+        let mut next = 0;
+        while let Some(&id) = members.get(next) {
+            next += 1;
+            for link in links {
+                let joined = if link.id == id {
+                    link.blockers.clone()
+                } else if link.blockers.contains(&id) {
+                    vec![link.id]
+                } else {
+                    continue;
+                };
+                for id in joined {
+                    if !members.contains(&id) && links.iter().any(|link| link.id == id) {
+                        members.push(id);
+                    }
+                }
+            }
+        }
+        let mut waiting: Vec<&Link> = links
+            .iter()
+            .filter(|link| members.contains(&link.id))
+            .collect();
+        let mut order: Vec<&Link> = Vec::with_capacity(waiting.len());
+        while !waiting.is_empty() {
+            // `blocked_by` has no cycle, so one is always free.
+            let free = waiting
+                .iter()
+                .position(|link| {
+                    !link
+                        .blockers
+                        .iter()
+                        .any(|id| waiting.iter().any(|other| other.id == *id))
+                })
+                .unwrap_or(0);
+            order.push(waiting.remove(free));
+        }
+        let Some(at) = order.iter().position(|link| link.id == task) else {
+            return Self::default();
+        };
+        let chained = order.len() > 1;
+        let (before, after) = order.split_at(at);
+        // An open task before this one is no next step, unless this one is over.
+        let ended = after.first().is_some_and(|link| link.ended);
+        Self {
+            index: chained.then(|| u32::try_from(at + 1).ok()).flatten(),
+            total: chained.then(|| u32::try_from(order.len()).ok()).flatten(),
+            complete: order.iter().all(|link| link.ended),
+            next: after
+                .iter()
+                .skip(1)
+                .chain(before.iter().filter(|_| ended))
+                .find(|link| !link.ended)
+                .map(|link| link.key.clone()),
+        }
+    }
+}
+
+impl Place {
+    async fn of(owner: &Owner, task: i64) -> store::Result<Self> {
+        // A start whose copy is being made holds the slot (`owner::holds_slot`); every other requested one waits for it.
+        let queue: Vec<i64> = sql(
+            "SELECT t.id FROM tasks t JOIN task_starts s ON s.task_id = t.id
+             LEFT JOIN task_instances b ON b.task_id = t.id
+             WHERE t.owner_environment_id = ?1 AND t.owner_thread_id = ?2 AND t.parent_id IS NULL AND t.status = 'todo'
+               AND s.start_requested_at IS NOT NULL AND s.instance_id IS NULL
+               AND NOT (b.active_owner IS NOT NULL AND (b.waiting_code IS NULL OR b.slot_taken_at IS NOT NULL))
+             ORDER BY t.ready_at, t.id",
+        )?
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get(0).map_err(store::Error::from))
+        .collect::<store::Result<_>>()?;
+        let links = sql(
+            "SELECT t.id, p.code, t.number, t.ended_at IS NOT NULL,
+                 (SELECT json_group_array(d.blocker_id) FROM task_dependencies d
+                  WHERE d.task_id = t.id AND d.blocker_deleted_at IS NULL)
+             FROM tasks t JOIN projects p ON p.id = t.project_id
+             WHERE t.owner_environment_id = ?1 AND t.owner_thread_id = ?2 AND t.parent_id IS NULL ORDER BY t.id",
+        )?
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .select()
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(Link {
+                id: row.try_get(0)?,
+                key: key(&row.try_get::<String>(1)?, row.try_get(2)?),
+                ended: row.try_get(3)?,
+                blockers: serde_json::from_str(&row.try_get::<String>(4)?)
+                    .map_err(|error| laravel::Error::msg(format!("task blockers: {error}")))?,
+            })
+        })
+        .collect::<store::Result<Vec<_>>>()?;
+        Ok(Self {
+            queued: queue
+                .iter()
+                .position(|id| *id == task)
+                .and_then(|at| u32::try_from(at + 1).ok()),
+            chain: Chain::of(&links, task),
+        })
+    }
+}

@@ -187,13 +187,17 @@ pub(crate) const fn retried_by(reason: AttentionReason) -> &'static [RetryKind] 
         | AttentionReason::UnsavedWork
         | AttentionReason::BlockerEnded
         | AttentionReason::MergeRefused
+        | AttentionReason::OwnerThreadMissing
+        | AttentionReason::OwnerThreadArchived
+        | AttentionReason::OwnerEnvironmentMissing
         | AttentionReason::Unknown => &[],
     }
 }
 
-/// Whether `reason` holds the task for a person or a judgment, so nothing retries it.
+/// Whether `reason` holds the task for a person or a judgment, so nothing retries it. An owner that cannot be told holds
+/// nothing.
 pub(crate) fn held(reason: AttentionReason) -> bool {
-    retried_by(reason).is_empty()
+    !reason.owner_unreachable() && retried_by(reason).is_empty()
 }
 
 /// Records a failure of `kind` on `task`, in the caller's transaction. A new row waits the kind's first backoff; a row
@@ -541,7 +545,7 @@ enum Verdict {
 
 async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
     let status = tasks::status_of(task)?;
-    let reason = task.attention.as_ref().map(|attention| attention.reason);
+    let reason = task.hold().map(|attention| attention.reason);
     if task.ended_at.is_some() || status.ended() {
         return Ok(Verdict::Drop);
     }
@@ -766,7 +770,7 @@ const CHECK_START_MESSAGE: &str =
 
 /// The automatic retries of `retry` are spent: the row goes and the flag stays for its manual verb, saying so.
 async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
-    let (reason, message) = match &task.attention {
+    let (reason, message) = match task.hold() {
         Some(attention) => (
             attention.reason,
             attention
@@ -822,7 +826,7 @@ pub(crate) async fn probe_unknown(
         return Ok(());
     };
     // A task that already needs attention, `node_offline` included, keeps its reason: nothing is counted.
-    if row.attention.is_some()
+    if row.hold().is_some()
         || row.ended_at.is_some()
         || !tasks::status_of(&row)?.active()
         || !workflow::same_active_turn(task, probed.agent, probed.run).await?
@@ -970,6 +974,10 @@ mod tests {
                     | AttentionReason::StartFailed
                     | AttentionReason::WakeFailed
                     | AttentionReason::CleanupFailed
+                    // Nobody hears of the task, but its work goes on.
+                    | AttentionReason::OwnerThreadMissing
+                    | AttentionReason::OwnerThreadArchived
+                    | AttentionReason::OwnerEnvironmentMissing
             );
             assert_eq!(held(*reason), expected, "{reason}");
         }

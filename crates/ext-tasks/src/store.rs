@@ -110,6 +110,21 @@ pub(crate) struct Row {
     pub deploy: Box<Deploy>,
 }
 
+impl Row {
+    /// The attention that holds the task's work: any but one that is only about its owner
+    /// ([`AttentionReason::owner_unreachable`]). Whatever decides if work goes on asks this, never `attention` itself.
+    pub(crate) fn hold(&self) -> Option<&Attention> {
+        self.attention
+            .as_deref()
+            .filter(|attention| !attention.reason.owner_unreachable())
+    }
+
+    /// Whether the task's attention is only about its owner, whom no event reaches.
+    pub(crate) fn owner_unreachable(&self) -> bool {
+        self.attention.is_some() && self.hold().is_none()
+    }
+}
+
 /// When and for which published commit the merge queue last refused the task's pull request, and what only a person can
 /// end (`crate::problem`).
 #[derive(Debug, Clone, Default)]
@@ -1407,12 +1422,15 @@ pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
 }
 
 /// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
-/// and no Instance. A flagged task waits for its operator's `task:start`, and a task with a blocker that has not
-/// completed waits for it ([`crate::dependencies::recover`] holds it).
+/// and no Instance. A flagged task waits for its operator's `task:start`, unless the flag is only about its owner
+/// ([`Row::hold`]), and a task with a blocker that has not completed waits for it ([`crate::dependencies::recover`] holds
+/// it).
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
     sql(
         "SELECT t.id FROM tasks t LEFT JOIN task_starts b ON b.task_id = t.id
-         WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
+         WHERE t.parent_id IS NULL AND t.status = 'todo'
+            AND (t.attention_reason IS NULL OR t.attention_reason IN
+                ('owner_thread_missing', 'owner_thread_archived', 'owner_environment_missing'))
             AND b.instance_id IS NULL AND b.start_requested_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
                 WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))

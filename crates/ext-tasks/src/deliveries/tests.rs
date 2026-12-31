@@ -1,0 +1,994 @@
+//! What the owner of a task is told, and when: the outbox in the change's transaction, its order and retries, an owner
+//! change, the end of a task, an owner thread that is gone, and the watchdog of long turns.
+
+use std::sync::Arc;
+
+use laravel::Application;
+use orbit_proto::{conn::TaskDelivery, rpc::TaskDeliverReply};
+use serde_json::{Value, json};
+
+use super::{facts::Chain, facts::Link, *};
+use crate::{
+    model::{AttentionReason, TaskStatus},
+    park,
+    workflow::wake_tests::{Fake, app, fake},
+};
+
+const READY: &str = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
+
+async fn run(statement: &'static str, id: i64) {
+    sql(statement).unwrap().bind(id).statement().await.unwrap();
+}
+
+fn thread(id: &str) -> Value {
+    json!({"environment_id": "env-1", "thread_id": id})
+}
+
+/// The Hub's fake Host, with a Project whose tasks are named `ACME-<number>`. Its numbers start far from the record IDs.
+async fn hub() -> Arc<Fake> {
+    let fake = fake("awake").await;
+    run("INSERT INTO projects (id, name, slug, code, source_access) VALUES (?1, 'Acme', 'acme', 'ACME', 'github_app')", 1).await;
+    run(
+        "INSERT INTO task_number_counters (project_id, last_number) VALUES (?1, 1041)",
+        1,
+    )
+    .await;
+    fake
+}
+
+async fn create(extra: Value) -> i64 {
+    let mut body = json!({"project_id": 1, "title": "Fix the menu", "brief": READY,
+        "objectives": [{"id": "tests", "position": 1, "title": "Tests pass.", "verify_command": "cargo test"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    tasks::create(None, &body).await.unwrap()["id"]
+        .as_i64()
+        .unwrap()
+}
+
+async fn update(task: i64, body: Value) {
+    tasks::update(task, &body).await.unwrap();
+}
+
+/// `task` runs on the awake Instance `instance` of its own.
+async fn running(task: i64, instance: i64) {
+    sql("INSERT INTO instances (id, project_id, name, branch) VALUES (?1, 1, 'copy', 'menu')")
+        .unwrap()
+        .bind(instance)
+        .statement()
+        .await
+        .unwrap();
+    sql("INSERT INTO conn_environments (instance_id, environment_id) VALUES (?1, 'env-' || ?1)")
+        .unwrap()
+        .bind(instance)
+        .statement()
+        .await
+        .unwrap();
+    changed(async {
+        store::end_request(task).await?;
+        store::reserve_instance(task, &format!("copy-{task}")).await?;
+        store::provisioned(task, instance, Utc::now()).await?;
+        tasks::publish(tasks::UPDATED, task).await
+    })
+    .await;
+}
+
+async fn changed(work: impl Future<Output = HostResult<()>> + Send) {
+    tasks::transaction(work).await.unwrap();
+}
+
+async fn flag(task: i64, reason: AttentionReason) {
+    crate::flag_attention(task, reason, Some("See task #1 on task-1-menu."))
+        .await
+        .unwrap();
+}
+
+async fn end(task: i64, status: TaskStatus) {
+    changed(async {
+        store::end(task, status, Utc::now()).await?;
+        workflow::stop(task).await?;
+        workflow::changed(task).await
+    })
+    .await;
+}
+
+/// The events sent since the last look, once every send has ended.
+async fn sent(fake: &Fake) -> Vec<TaskDelivery> {
+    settled().await;
+    std::mem::take(&mut *fake.deliveries.lock().unwrap())
+}
+
+/// `<thread> <kind> <task key>` of each event.
+fn told(events: &[TaskDelivery]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "{} {} {}",
+                event.thread_id,
+                event.event_kind.as_str(),
+                event.task.task_key
+            )
+        })
+        .collect()
+}
+
+#[track_caller]
+fn quiet(events: &[TaskDelivery]) {
+    assert_eq!(told(events), Vec::<String>::new());
+}
+
+fn answer(fake: &Fake, replies: impl IntoIterator<Item = TaskDeliverReply>) {
+    fake.delivery_replies.lock().unwrap().extend(replies);
+}
+
+fn unavailable() -> TaskDeliverReply {
+    TaskDeliverReply::Retryable {
+        code: "conn.unavailable".into(),
+        message: String::new(),
+    }
+}
+
+fn refused(code: &str) -> TaskDeliverReply {
+    TaskDeliverReply::Permanent {
+        code: code.into(),
+        message: String::new(),
+    }
+}
+
+/// `(kind, state, attempts, last_error)` of each row.
+async fn rows() -> Vec<(String, String, i64, Option<String>)> {
+    sql("SELECT kind, state, attempts, last_error FROM task_deliveries ORDER BY sequence")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get(0).unwrap(),
+                row.try_get(1).unwrap(),
+                row.try_get(2).unwrap(),
+                row.try_get(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn attention(task: i64) -> Option<AttentionReason> {
+    tasks::find(task)
+        .await
+        .unwrap()
+        .attention
+        .map(|attention| attention.reason)
+}
+
+/// A gate of `kind` that `task` reached just now, on its agent's finished turn.
+async fn at_gate(task: i64, gate: Value) {
+    let agent: i64 = sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'm', '', 'idle', '2026-01-01 00:00:00+00:00')
+         ON CONFLICT (task_id, scope_id, role) DO UPDATE SET state = 'idle' RETURNING id")
+        .unwrap()
+        .bind(task)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state = json!({"keeps_history": true, "gate": gate,
+        "step": {"Agent": {"id": agent, "candidate": null, "nudged": false, "handoffs": [],
+            "turn": {"Pending": {"request_id": uuid::Uuid::nil(), "prompt": "Next.", "event_id": null}}}}});
+    if gate.is_null() {
+        state["gate"].take();
+    }
+    put(task, state).await;
+}
+
+/// `task` is at the accepted implementer turn `run`, which started at `since`.
+async fn at_turn(task: i64, run: &str, since: DateTime<Utc>) {
+    at_gate(task, Value::Null).await;
+    let mut state = state(task).await;
+    state["step"]["Agent"]["turn"] = json!({"Accepted": {"run_id": run, "requests": [], "terminal": false,
+        "accepted_at": since, "last_progress_at": since}});
+    put(task, state).await;
+}
+
+async fn state(task: i64) -> Value {
+    let state = sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&state).unwrap()
+}
+
+async fn put(task: i64, state: Value) {
+    changed(async {
+        sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
+             ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
+        .bind(task)
+        .bind(state.to_string())
+        .statement()
+        .await
+        .map_err(store::Error::from)?;
+        workflow::changed(task).await
+    })
+    .await;
+}
+
+fn gate(kind: &str, check: &str) -> Value {
+    let now = Utc::now();
+    json!({"kind": kind, "since": now, "idle_since": now,
+        "check": {"status": check, "exit_code": 0, "summary": "task #1"}})
+}
+
+#[laravel::test(app = app)]
+async fn an_event_commits_with_its_change_and_goes_out_only_then(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
+
+    let rolled_back = tasks::transaction(async {
+        store::flag(task, AttentionReason::StartFailed, None, Utc::now()).await?;
+        tasks::publish(tasks::UPDATED, task).await?;
+        assert_eq!(rows().await.len(), 2, "the row is written with the change");
+        Err::<(), _>(orbit_extension::Refusal::conflict("test.stop", "Stop."))
+    })
+    .await;
+    assert_eq!(rolled_back.unwrap_err().code, "test.stop");
+    quiet(&sent(&fake).await);
+    assert_eq!(rows().await.len(), 1);
+
+    // A change its owner cannot see, and a task without an owner, tell nothing.
+    changed(tasks::publish(tasks::UPDATED, task)).await;
+    let other = create(json!({})).await;
+    flag(other, AttentionReason::StartFailed).await;
+    quiet(&sent(&fake).await);
+}
+
+#[laravel::test(app = app)]
+async fn the_body_is_what_conn_server_reads(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    let next = create(json!({"owner": thread("a"), "blocked_by": [task]})).await;
+    running(task, 91).await;
+    at_gate(task, gate("implement_finished", "passed")).await;
+    let events = sent(&fake).await;
+    // Both tasks' state, the task's new place in a chain, its task instance, and its gate.
+    assert_eq!(
+        told(&events),
+        [
+            "a state_changed ACME-1042",
+            "a state_changed ACME-1043",
+            "a state_changed ACME-1042",
+            "a instance_ready ACME-1042",
+            "a implement_finished ACME-1042",
+        ]
+    );
+    let row = tasks::find(task).await.unwrap();
+    let body = json!(events.last().unwrap());
+    let updated_at = body["task"]["updatedAt"].as_str().unwrap();
+    assert_eq!(updated_at.len(), "2026-01-01T00:00:00.000000000Z".len());
+    assert_eq!(updated_at.parse::<DateTime<Utc>>().unwrap(), row.updated_at);
+    assert_eq!(
+        body,
+        json!({
+            "environmentId": "env-1", "threadId": "a", "sequence": 5, "eventKind": "implement_finished",
+            "eventKey": format!("task:{task}:seq:5:implement_finished"), "wake": true,
+            "task": {"taskId": task, "taskKey": "ACME-1042", "projectSlug": "acme", "title": "Fix the menu",
+                "mode": "manual", "status": "running", "stage": "running", "gate": "implement_finished",
+                "queuePosition": null, "chainIndex": 1, "chainTotal": 2, "chainComplete": false,
+                "needsAttention": false, "attentionReason": null, "taskInstanceEnvironmentId": "env-91",
+                "taskInstanceProjectId": "project:697001a97dde0d09", "branch": "menu", "commit": null,
+                "pullRequest": null, "nextTaskKey": "ACME-1043",
+                "summary": "ACME-1042 was implemented, and the Project check passed.", "updatedAt": updated_at}
+        })
+    );
+    // Two tasks of one thread never share a key, and the numbers rise.
+    flag(next, AttentionReason::StartFailed).await;
+    let more = [events, sent(&fake).await].concat();
+    let keys: std::collections::HashSet<_> = more.iter().map(|event| &event.event_key).collect();
+    assert_eq!(keys.len(), more.len());
+    assert!(more[0].sequence >= 1);
+    assert!(
+        more.windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    for event in &more {
+        let summary = event.task.summary.as_deref().unwrap();
+        assert!(summary.starts_with(&event.task.task_key), "{summary}");
+        assert!(
+            !summary.contains('#') && !summary.contains("task-"),
+            "{summary}"
+        );
+        assert_eq!(event.wake, event.event_kind.wakes());
+    }
+}
+
+#[laravel::test(app = app)]
+async fn each_step_of_a_task_wakes_its_owner_once(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+
+    at_gate(task, gate("implement_finished", "failed")).await;
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a implement_finished ACME-1042"]);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some("ACME-1042 was implemented, but the Project check did not pass.")
+    );
+    changed(workflow::changed(task)).await;
+    quiet(&sent(&fake).await); // the same gate
+    at_gate(task, gate("review_finished", "passed")).await;
+    at_gate(task, gate("post_publish_attention", "passed")).await;
+    at_gate(task, Value::Null).await;
+    assert_eq!(
+        told(&sent(&fake).await),
+        [
+            "a review_finished ACME-1042",
+            "a post_publish_attention ACME-1042",
+            "a state_changed ACME-1042",
+        ]
+    );
+
+    for (reason, kind) in [
+        (AttentionReason::StartFailed, "start_failed"),
+        (AttentionReason::CheckFailed, "check_failed"),
+        (AttentionReason::PublishFailed, "publish_failed"),
+        (AttentionReason::AgentQuestion, "state_changed"),
+    ] {
+        flag(task, reason).await;
+        flag(task, reason).await;
+        let events = sent(&fake).await;
+        assert_eq!(told(&events), [format!("a {kind} ACME-1042")]);
+        assert_eq!(
+            events[0].task.attention_reason.as_deref(),
+            Some(reason.as_str())
+        );
+    }
+    crate::clear_attention(task).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
+
+    // Each published head is one event.
+    for head in ["a", "a", "b"] {
+        let pull = orbit_extension::TaskPullRequest {
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+            commit: orbit_proto::instance_check::Commit::parse(&head.repeat(40)).unwrap(),
+        };
+        changed(async {
+            crate::publish::moved(task, &pull).await?;
+            workflow::changed(task).await
+        })
+        .await;
+    }
+    let events = sent(&fake).await;
+    assert_eq!(
+        told(&events),
+        ["a pr_published ACME-1042", "a pr_published ACME-1042"]
+    );
+    assert_eq!(
+        json!(events[1].task.pull_request),
+        json!({"number": 7, "url": "https://github.com/acme/app/pull/7", "head": "b".repeat(40)})
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_gate_whose_task_instance_woke_is_ready_to_look_at(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    workflow::gate::woken(task).await.unwrap();
+    assert_eq!(
+        told(&sent(&fake).await),
+        ["a state_changed ACME-1042", "a instance_ready ACME-1042"],
+        "a wake for a step of its own tells nothing"
+    );
+    at_gate(task, gate("implement_finished", "passed")).await;
+    workflow::gate::woken(task).await.unwrap();
+    assert_eq!(
+        told(&sent(&fake).await),
+        [
+            "a implement_finished ACME-1042",
+            "a instance_ready ACME-1042"
+        ]
+    );
+}
+
+#[laravel::test(app = app)]
+async fn another_owner_takes_over_and_the_earlier_one_lets_go(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, 91).await;
+    at_gate(task, gate("implement_finished", "passed")).await;
+    sent(&fake).await;
+
+    // The gate is known to the caller who binds the task, so the new owner is not woken for it.
+    update(
+        task,
+        json!({"owner": {"environment_id": "env-2", "thread_id": "b"}}),
+    )
+    .await;
+    let mut events = sent(&fake).await;
+    // Two threads are sent to side by side.
+    events.sort_by_key(|event| event.sequence);
+    assert_eq!(
+        told(&events),
+        ["a owner_unbound ACME-1042", "b state_changed ACME-1042"]
+    );
+    assert_eq!(
+        (
+            events[0].environment_id.as_str(),
+            events[1].environment_id.as_str()
+        ),
+        ("env-1", "env-2")
+    );
+    assert!(events.iter().all(|event| !event.wake));
+    assert_eq!(events[1].task.gate.as_deref(), Some("implement_finished"));
+
+    update(task, json!({"owner": null})).await;
+    assert_eq!(told(&sent(&fake).await), ["b owner_unbound ACME-1042"]);
+    at_gate(task, gate("review_finished", "passed")).await;
+    quiet(&sent(&fake).await); // nobody owns it
+    update(task, json!({"owner": thread("a")})).await;
+    assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_that_was_away_hears_only_that_it_lost_the_task(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    let kept = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    sent(&fake).await;
+    // An earlier task had this one's ID, and its owner has not heard yet that it is gone.
+    sql("INSERT INTO task_deliveries (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
+         SELECT task_id, environment_id, thread_id, 'owner_unbound', json_set(task, '$.taskKey', 'ACME-7'), next_attempt_at,
+             '2020-01-01 00:00:00+00:00', updated_at FROM task_deliveries WHERE task_id = ?1 LIMIT 1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+
+    // The thread's Conn Server is away while the task pauses, and the other task needs a person.
+    answer(&fake, (0..3).map(|_| unavailable()));
+    at_gate(task, gate("implement_finished", "passed")).await;
+    sent(&fake).await;
+    flag(kept, AttentionReason::StartFailed).await;
+    sent(&fake).await;
+    update(
+        task,
+        json!({"owner": {"environment_id": "env-2", "thread_id": "b"}}),
+    )
+    .await;
+    end(task, TaskStatus::Completed).await;
+    let events = sent(&fake).await;
+    let theirs = |events: &[TaskDelivery], thread: &str| {
+        let events: Vec<_> = events
+            .iter()
+            .filter(|event| event.thread_id == thread)
+            .cloned()
+            .collect();
+        told(&events)
+    };
+    assert_eq!(
+        theirs(&events, "b"),
+        ["b state_changed ACME-1042", "b merged ACME-1042"]
+    );
+
+    fake.delivery_replies.lock().unwrap().clear();
+    returned(&["env-1".into()]).await.unwrap();
+    let mut back = events;
+    back.retain(|event| event.thread_id == "b");
+    back.extend(sent(&fake).await);
+    assert_eq!(
+        theirs(&back, "a"),
+        [
+            "a owner_unbound ACME-7",
+            "a start_failed ACME-1043",
+            "a owner_unbound ACME-1042",
+        ],
+        "never the gate of a task that moved on"
+    );
+    assert!(rows().await.iter().all(|row| row.1 == "delivered"));
+
+    // Unbinding without a new owner, and the deletion of a task, replace what waits as well.
+    answer(&fake, (0..2).map(|_| unavailable()));
+    flag(kept, AttentionReason::CheckFailed).await;
+    sent(&fake).await;
+    update(kept, json!({"owner": null})).await;
+    sent(&fake).await;
+    returned(&["env-1".into()]).await.unwrap();
+    assert_eq!(told(&sent(&fake).await), ["a owner_unbound ACME-1043"]);
+}
+
+#[laravel::test(app = app)]
+async fn nothing_follows_the_end_of_a_task(_app: Application) {
+    let fake = hub().await;
+    let merged = create(json!({"owner": thread("a")})).await;
+    let next = create(json!({"owner": thread("a"), "blocked_by": [merged]})).await;
+    let dropped = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+
+    end(merged, TaskStatus::Completed).await;
+    end(dropped, TaskStatus::Cancelled).await;
+    let events = sent(&fake).await;
+    assert_eq!(
+        told(&events),
+        ["a merged ACME-1042", "a cancelled ACME-1044",]
+    );
+    assert!(!events[0].task.chain_complete);
+    assert_eq!(events[0].task.next_task_key.as_deref(), Some("ACME-1043"));
+
+    // A late flag, a repeated end and the archive's update of an ended task.
+    for task in [merged, dropped] {
+        flag(task, AttentionReason::CleanupFailed).await;
+        changed(tasks::publish(tasks::UPDATED, task)).await;
+        end(task, TaskStatus::Completed).await;
+    }
+    quiet(&sent(&fake).await);
+
+    end(next, TaskStatus::Completed).await;
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a merged ACME-1043"]);
+    assert!(events[0].task.chain_complete);
+    assert_eq!(events[0].task.next_task_key, None);
+}
+
+#[laravel::test(app = app)]
+async fn a_deleted_task_lets_go_and_a_later_one_with_its_id_goes_on_counting(_app: Application) {
+    let fake = hub().await;
+    let first = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    let second = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    store::release_reservation(first).await.unwrap();
+    store::release_reservation(second).await.unwrap();
+    crate::lifecycle::starts_settled().await;
+    let before = sent(&fake).await;
+    run("DELETE FROM task_instances WHERE task_id = ?1", second).await;
+    tasks::destroy(second).await.unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(told(&events), ["a owner_unbound ACME-1043"]);
+
+    let reused = create(json!({"owner": thread("a")})).await;
+    assert_eq!(reused, second, "SQLite gives the ID again");
+    let again = sent(&fake).await;
+    assert!(before.last().unwrap().sequence < events[0].sequence);
+    assert!(events[0].sequence < again[0].sequence);
+}
+
+#[laravel::test(app = app)]
+async fn queued_tasks_of_one_owner_know_their_place(_app: Application) {
+    let fake = hub().await;
+    let first = create(json!({"owner": thread("a")})).await;
+    running(first, 91).await;
+    let queued = [
+        create(json!({"owner": thread("a"), "status": "todo"})).await,
+        create(json!({"owner": thread("a"), "status": "todo"})).await,
+    ];
+    crate::lifecycle::starts_settled().await;
+    let places = |events: &[TaskDelivery], task: i64| {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.task.task_id == task)
+            .and_then(|event| event.task.queue_position)
+    };
+    let events = sent(&fake).await;
+    assert_eq!(queued.map(|task| places(&events, task)), [Some(1), Some(2)]);
+    // The first one leaves the queue, and the other's owner hears that it moved up.
+    update(queued[0], json!({"status": "backlog"})).await;
+    let events = sent(&fake).await;
+    assert_eq!(
+        told(&events),
+        ["a state_changed ACME-1043", "a state_changed ACME-1044"]
+    );
+    assert_eq!(queued.map(|task| places(&events, task)), [None, Some(1)]);
+}
+
+/// A start that waited for its owner's slot leaves the queue in the transaction that reserves and claims it, so the owner
+/// knows both places before core even answers for the copy.
+#[laravel::test(app = app)]
+async fn an_admitted_start_leaves_the_queue_and_the_next_one_moves_up_at_once(_app: Application) {
+    let fake = hub().await;
+    let first = create(json!({"owner": thread("a")})).await;
+    running(first, 91).await;
+    let queued = [
+        create(json!({"owner": thread("a"), "status": "todo"})).await,
+        create(json!({"owner": thread("a"), "status": "todo"})).await,
+    ];
+    crate::lifecycle::starts_settled().await;
+    let places = |events: &[TaskDelivery]| {
+        queued.map(|task| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event.task.task_id == task)
+                .map(|event| event.task.queue_position)
+        })
+    };
+    assert_eq!(places(&sent(&fake).await), [Some(Some(1)), Some(Some(2))]);
+
+    let answer = Arc::new(tokio::sync::Notify::new());
+    *fake.clone_gate.lock().unwrap() = Some(Arc::clone(&answer));
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    crate::owner::resume_free(&fake.host()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fake.clone_entered.notified())
+        .await
+        .expect("the start asks core for its copy");
+    let events = sent(&fake).await;
+    assert_eq!(places(&events), [Some(None), Some(Some(1))]);
+    assert_eq!(
+        told(&events),
+        ["a state_changed ACME-1043", "a state_changed ACME-1044"]
+    );
+    answer.notify_one();
+    crate::lifecycle::starts_settled().await;
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_send_holds_the_order_and_goes_again_when_due_or_when_conn_returns(
+    _app: Application,
+) {
+    let fake = hub().await;
+    answer(&fake, [unavailable(), unavailable()]);
+    let task = create(json!({"owner": thread("a")})).await;
+    assert_eq!(sent(&fake).await.len(), 1);
+    // The next event tries again at once, in order: the first row still fails, so the second one waits.
+    flag(task, AttentionReason::StartFailed).await;
+    assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
+    assert_eq!(
+        rows().await,
+        [
+            (
+                "state_changed".into(),
+                "pending".into(),
+                2,
+                Some("conn.unavailable".into())
+            ),
+            ("start_failed".into(), "pending".into(), 0, None),
+        ]
+    );
+
+    // Two failures wait two minutes.
+    retry_due(Utc::now() + chrono::TimeDelta::seconds(90))
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+    answer(&fake, [unavailable()]);
+    retry_due(Utc::now() + chrono::TimeDelta::seconds(121))
+        .await
+        .unwrap();
+    let retried = sent(&fake).await;
+    assert_eq!(told(&retried), ["a state_changed ACME-1042"]);
+
+    // The return of another Conn Server sends nothing; its own sends everything, whatever the backoff says.
+    returned(&["env-9".into()]).await.unwrap();
+    quiet(&sent(&fake).await);
+    orbit_extension::Extension::conn_servers_returned(&crate::Tasks, &["env-1".into()])
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(
+        told(&events),
+        ["a state_changed ACME-1042", "a start_failed ACME-1042"]
+    );
+    assert_eq!(events[0], retried[0], "a retry is the same event");
+    assert!(
+        rows()
+            .await
+            .iter()
+            .all(|row| row.1 == "delivered" && row.3.is_none())
+    );
+
+    // Settled rows go after a week; the numbers go on.
+    retry_due(Utc::now() + chrono::TimeDelta::days(8))
+        .await
+        .unwrap();
+    assert_eq!(rows().await.len(), 0);
+    crate::clear_attention(task).await.unwrap();
+    assert!(sent(&fake).await[0].sequence > events[1].sequence);
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_thread_that_is_gone_flags_and_parks_the_task(_app: Application) {
+    for (code, reason) in [
+        ("conn.thread_missing", AttentionReason::OwnerThreadMissing),
+        ("conn.thread_archived", AttentionReason::OwnerThreadArchived),
+        (
+            "conn.environment_missing",
+            AttentionReason::OwnerEnvironmentMissing,
+        ),
+    ] {
+        run("DELETE FROM projects WHERE id = ?1", 1).await;
+        run("DELETE FROM instances WHERE id > ?1", 0).await;
+        run("DELETE FROM conn_environments WHERE instance_id > ?1", 0).await;
+        run("DELETE FROM task_deliveries WHERE task_id > ?1", 0).await;
+        let fake = hub().await;
+        *fake.power.lock().unwrap() = "awake";
+        let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+        running(task, crate::workflow::wake_tests::INSTANCE).await;
+        sent(&fake).await;
+
+        // A missing thread or environment takes nothing; an archived thread still takes the silent events.
+        let missing = reason != AttentionReason::OwnerThreadArchived;
+        answer(
+            &fake,
+            (0..if missing { 2 } else { 1 }).map(|_| refused(code)),
+        );
+        at_gate(task, gate("implement_finished", "passed")).await;
+        let events = sent(&fake).await;
+        // The flag is news of its own.
+        assert_eq!(
+            told(&events),
+            [
+                "a implement_finished ACME-1042",
+                "a state_changed ACME-1042"
+            ]
+        );
+        let ends: Vec<_> = rows().await.into_iter().rev().take(2).collect();
+        assert_eq!(ends[1].1, "failed");
+        assert_eq!(ends[1].3.as_deref(), Some(code));
+        assert_eq!(ends[0].1, if missing { "failed" } else { "delivered" });
+        assert_eq!(attention(task).await, Some(reason));
+        // No gate waits out its ten minutes for nobody.
+        park::settled().await;
+        for (id, _, _) in fake.operation_inputs() {
+            fake.settle(id).await;
+        }
+        for _ in 0..200 {
+            if *fake.power.lock().unwrap() == "asleep" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*fake.power.lock().unwrap(), "asleep");
+        sent(&fake).await;
+        returned(&["env-1".into()]).await.unwrap();
+        quiet(&sent(&fake).await); // a permanent failure is not sent again
+
+        // The thread is back, as its next event shows.
+        at_gate(task, gate("review_finished", "passed")).await;
+        assert_eq!(
+            told(&sent(&fake).await),
+            ["a review_finished ACME-1042", "a state_changed ACME-1042"]
+        );
+        assert_eq!(attention(task).await, None);
+
+        // Another owner ends the attention too.
+        answer(&fake, (0..2).map(|_| refused(code)));
+        at_gate(task, gate("implement_finished", "failed")).await;
+        sent(&fake).await;
+        assert_eq!(attention(task).await, Some(reason));
+        update(task, json!({"owner": thread("b")})).await;
+        assert_eq!(attention(task).await, None);
+        assert_eq!(sent(&fake).await.len(), 2);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn a_refusal_changes_no_other_attention_and_no_other_owner(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    sent(&fake).await;
+    // Its reason says how the task goes on, so it stays.
+    answer(&fake, [refused("conn.thread_missing")]);
+    flag(task, AttentionReason::StartFailed).await;
+    sent(&fake).await;
+    assert_eq!(attention(task).await, Some(AttentionReason::StartFailed));
+    crate::clear_attention(task).await.unwrap();
+    sent(&fake).await;
+
+    // The refused event was for the owner before.
+    answer(&fake, [unavailable()]);
+    flag(task, AttentionReason::CheckFailed).await;
+    crate::clear_attention(task).await.unwrap();
+    sent(&fake).await;
+    answer(&fake, (0..8).map(|_| refused("conn.thread_missing")));
+    changed(async {
+        sql("UPDATE tasks SET owner_thread_id = 'b' WHERE id = ?1")?
+            .bind(task)
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
+        Ok(())
+    })
+    .await;
+    returned(&["env-1".into()]).await.unwrap();
+    sent(&fake).await;
+    assert_eq!(attention(task).await, None);
+
+    // Any other refusal only ends its row.
+    fake.delivery_replies.lock().unwrap().clear();
+    changed(tasks::publish(tasks::UPDATED, task)).await;
+    sent(&fake).await;
+    answer(&fake, [refused("conn.invalid_event")]);
+    flag(task, AttentionReason::AgentQuestion).await;
+    sent(&fake).await;
+    crate::clear_attention(task).await.unwrap();
+    sent(&fake).await;
+    assert_eq!(attention(task).await, None);
+}
+
+#[laravel::test(app = app)]
+async fn a_late_refusal_says_nothing_about_a_task_its_owner_took_again(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a"), "mode": "manual"})).await;
+    running(task, crate::workflow::wake_tests::INSTANCE).await;
+    sent(&fake).await;
+
+    let gate_open = Arc::new(tokio::sync::Notify::new());
+    *fake.delivery_gate.lock().unwrap() = Some(Arc::clone(&gate_open));
+    answer(&fake, [refused("conn.thread_archived")]);
+    at_gate(task, gate("implement_finished", "passed")).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.deliveries.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the event is on its way");
+
+    update(task, json!({"owner": null})).await;
+    update(task, json!({"owner": thread("a")})).await;
+    gate_open.notify_one();
+    assert_eq!(
+        told(&sent(&fake).await),
+        [
+            "a implement_finished ACME-1042",
+            "a owner_unbound ACME-1042",
+            "a state_changed ACME-1042"
+        ]
+    );
+    assert_eq!(attention(task).await, None);
+    park::settled().await;
+    assert!(fake.operation_inputs().is_empty(), "the task is not parked");
+    assert_eq!(*fake.power.lock().unwrap(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn a_turn_of_more_than_fifteen_minutes_wakes_its_owner_once(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    let unowned = create(json!({})).await;
+    running(task, 91).await;
+    let start = Utc::now();
+    at_turn(task, "run-1", start).await;
+    run("UPDATE tasks SET status = 'running' WHERE id = ?1", unowned).await;
+    at_turn(unowned, "run-9", start).await;
+    sent(&fake).await;
+    let look = async |minutes: i64| {
+        long_turns(start + chrono::TimeDelta::minutes(minutes), LONG_TURN)
+            .await
+            .unwrap();
+        sent(&fake).await
+    };
+
+    quiet(&look(15).await); // not longer than the limit yet
+    let events = look(16).await;
+    assert_eq!(told(&events), ["a turn_stalled ACME-1042"]);
+    assert!(events[0].wake);
+    assert_eq!(
+        events[0].task.summary.as_deref(),
+        Some("ACME-1042: the implementer turn has run for 16 minutes (stage running).")
+    );
+    quiet(&look(17).await);
+    quiet(&look(60).await); // the same turn
+
+    at_turn(task, "run-2", start + chrono::TimeDelta::minutes(60)).await;
+    quiet(&look(75).await);
+    assert_eq!(told(&look(76).await), ["a turn_stalled ACME-1042"]);
+    // A turn that ended runs no longer.
+    at_gate(task, gate("implement_finished", "passed")).await;
+    sent(&fake).await;
+    quiet(&look(120).await);
+}
+
+#[laravel::test(app = app)]
+async fn a_run_that_ended_and_waits_for_its_thread_to_settle_is_no_long_turn(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let start = Utc::now();
+    at_turn(task, "run-1", start).await;
+    let mut ended = state(task).await;
+    ended["step"]["Agent"]["turn"]["Accepted"]["ended"] = json!(true);
+    put(task, ended).await;
+    sent(&fake).await;
+    long_turns(start + chrono::TimeDelta::minutes(20), LONG_TURN)
+        .await
+        .unwrap();
+    quiet(&sent(&fake).await);
+}
+
+#[laravel::test(app = app)]
+async fn an_owner_bound_during_a_long_turn_is_not_told_about_it_again(_app: Application) {
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let start = Utc::now();
+    at_turn(task, "run-1", start).await;
+    sent(&fake).await;
+    let look = async |minutes: i64| {
+        long_turns(start + chrono::TimeDelta::minutes(minutes), LONG_TURN)
+            .await
+            .unwrap();
+        told(&sent(&fake).await)
+    };
+    assert_eq!(look(16).await, ["a turn_stalled ACME-1042"]);
+
+    // The same thread again after nobody, and then another one, during the same turn.
+    for owner in [Value::Null, thread("a"), thread("b")] {
+        update(task, json!({"owner": owner})).await;
+        sent(&fake).await;
+        assert_eq!(look(17).await, Vec::<String>::new());
+    }
+    at_turn(task, "run-2", start + chrono::TimeDelta::minutes(20)).await;
+    sent(&fake).await;
+    assert_eq!(look(36).await, ["b turn_stalled ACME-1042"]);
+}
+
+#[laravel::test(app = app)]
+async fn the_upgrade_knows_the_owner_a_task_already_had(_app: Application) {
+    let fake = hub().await;
+    let open = create(json!({"owner": thread("a")})).await;
+    let ended = create(json!({"owner": thread("a")})).await;
+    let free = create(json!({})).await;
+    end(ended, TaskStatus::Cancelled).await;
+    sent(&fake).await;
+    run("DELETE FROM task_delivery_states WHERE task_id > ?1", 0).await;
+    sql(crate::deliveries_migration::STATEMENTS[4])
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    for task in [ended, free] {
+        flag(task, AttentionReason::CleanupFailed).await;
+    }
+    // The open task was never told about; the ended one stays over.
+    assert_eq!(told(&sent(&fake).await), ["a state_changed ACME-1042"]);
+    update(open, json!({"owner": null})).await;
+    assert_eq!(told(&sent(&fake).await), ["a owner_unbound ACME-1042"]);
+}
+
+#[test]
+fn a_chain_is_what_blocked_by_connects_among_the_owners_tasks() {
+    let link = |id: i64, ended: bool, blockers: &[i64]| Link {
+        id,
+        key: format!("T-{id}"),
+        ended,
+        blockers: blockers.to_vec(),
+    };
+    let chain = |index, total, complete, next: Option<&str>| Chain {
+        index: Some(index),
+        total: Some(total),
+        complete,
+        next: next.map(str::to_owned),
+    };
+    // 3 waits for 5, which waits for 1; 2 is alone; 4 waits for a task of another owner.
+    let links = [
+        link(1, true, &[]),
+        link(2, true, &[]),
+        link(3, false, &[5]),
+        link(4, false, &[99]),
+        link(5, true, &[1]),
+    ];
+    assert_eq!(Chain::of(&links, 1), chain(1, 3, false, Some("T-3")));
+    assert_eq!(Chain::of(&links, 5), chain(2, 3, false, Some("T-3")));
+    assert_eq!(Chain::of(&links, 3), chain(3, 3, false, None));
+    let alone = |complete| Chain {
+        complete,
+        ..Chain::default()
+    };
+    assert_eq!(Chain::of(&links, 2), alone(true));
+    assert_eq!(Chain::of(&links, 4), alone(false));
+    let done = links.map(|link| Link {
+        ended: true,
+        ..link
+    });
+    assert_eq!(Chain::of(&done, 3), chain(3, 3, true, None));
+}

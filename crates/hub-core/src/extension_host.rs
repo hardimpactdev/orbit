@@ -1118,6 +1118,18 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::task_deliver(&self.state, event)
+                .await
+                .map_err(db_error)
+        })
+    }
+
     fn instance_check(
         &self,
         id: i64,

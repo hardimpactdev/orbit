@@ -1017,6 +1017,7 @@ async fn attempt_admission(
                 return Err(superseded());
             }
             check_start(&task, binding.as_ref().and_then(|b| b.instance_id)).await?;
+            let mut waited = false;
             // Blocker changes and content edits can commit until this very transaction.
             if tasks::status_of(&task)? == TaskStatus::Todo {
                 match dependencies::gate(id, task.project_id).await? {
@@ -1040,15 +1041,14 @@ async fn attempt_admission(
                 // Also without an owner: one can be bound while core decides.
                 admitted.owner = Some(crate::owner::claim(id).await);
                 let binding = store::start_record(id).await?;
-                if binding
+                waited = binding
                     .as_ref()
                     .and_then(|b| b.waiting.as_ref())
                     .is_some_and(|w| {
                         matches!(w.code.as_str(), dependencies::BLOCKED | crate::owner::BUSY)
-                    })
-                {
+                    });
+                if waited {
                     store::clear_wait(id).await?;
-                    tasks::publish(tasks::UPDATED, id).await?;
                 }
                 if binding.is_none() {
                     store::reserve_instance(id, &instance_name(id)).await?;
@@ -1062,6 +1062,12 @@ async fn attempt_admission(
             } else {
                 None
             };
+            // Only the reservation and its claim take the start out of its owner's queue, so the owner is told after both.
+            if waited {
+                tasks::publish(tasks::UPDATED, id).await?;
+            } else {
+                crate::deliveries::observe(id).await?;
+            }
             Ok((None, new_claim))
         })
         .await?;
@@ -2440,7 +2446,7 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
 async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let _lock = host.lock(SLUG, &id.to_string()).await?;
     if !store::get(id).await?.is_some_and(|task| {
-        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.attention.is_none()
+        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.hold().is_none()
     }) {
         return Ok(());
     }
@@ -2451,7 +2457,7 @@ async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
         // A turn Conn or the credential check refused is flagged already, with its retry.
         let flagged = store::get(id)
             .await?
-            .is_none_or(|task| task.attention.is_some());
+            .is_none_or(|task| task.hold().is_some());
         if !flagged {
             crate::flag_turn_failed(id, &error.message, &TurnFailure::dispatch(error)).await?;
         }

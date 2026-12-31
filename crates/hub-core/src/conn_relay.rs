@@ -270,24 +270,80 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
     Ok(conn::Inventory { instances })
 }
 
+/// The refusal of a delivery whose environment no reachable node serves.
+const NODE_UNAVAILABLE: &str = "conn.node_unavailable";
+
+/// Who serves a Conn environment.
+enum Serving {
+    /// Its node and, unless the node's own Conn Server does, the Instance.
+    By(Callee, Option<u64>),
+    /// The Hub knows the environment, but its node takes no calls yet.
+    Unavailable,
+    /// The Hub has no record of it: its Instance or node was removed, or never had one.
+    Missing,
+}
+
+/// Who serves the Conn environment `environment`. Its record lasts as long as its Instance or node does, whether that is
+/// online or not.
+async fn serving(state: &AppState, environment: &str) -> db::Result<Serving> {
+    let Some(node) = db::conn::serving_node(environment).await? else {
+        return Ok(Serving::Missing);
+    };
+    let Some(callee) = Callee::find(state, &node).await? else {
+        return Ok(Serving::Unavailable);
+    };
+    let instance = db::conn::by_environment(environment)
+        .await?
+        .map(|env| u64::try_from(env.instance_id))
+        .transpose()
+        .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
+    Ok(Serving::By(callee, instance))
+}
+
 /// Route by the owner environment, independently of the capture's destination.
 pub(crate) async fn annotation_deliver(
     state: &AppState,
     call: &mut rpc::AnnotationDeliver,
 ) -> db::Result<Result<rpc::AnnotationDeliverReply, String>> {
-    let Some(node) = db::conn::serving_node(&call.environment_id).await? else {
-        return Ok(Err("conn.node_unavailable".into()));
+    let Serving::By(callee, instance) = serving(state, &call.environment_id).await? else {
+        return Ok(Err(NODE_UNAVAILABLE.into()));
     };
-    let Some(callee) = Callee::find(state, &node).await? else {
-        return Ok(Err("conn.node_unavailable".into()));
-    };
-    call.instance_id = db::conn::by_environment(&call.environment_id)
-        .await?
-        .map(|env| u64::try_from(env.instance_id))
-        .transpose()
-        .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
-    let retry = crate::operations::call_retry_window(state, &node).await?;
+    call.instance_id = instance;
+    let retry = crate::operations::call_retry_window(state, &callee.node).await?;
     Ok(callee.call(state, call, PROMPT_TIMEOUT, retry).await)
+}
+
+/// Routes a task event as [`annotation_deliver`] routes an annotation. A call the Agent did not answer, or does not know
+/// yet, can be sent again, and so can one for an environment that is only away. One the Hub has no record of never answers.
+/// Only a call's code is kept: an error's free text can hold private information.
+pub(crate) async fn task_deliver(
+    state: &AppState,
+    event: orbit_proto::conn::TaskDelivery,
+) -> db::Result<rpc::TaskDeliverReply> {
+    let retryable = |code: &str| rpc::TaskDeliverReply::Retryable {
+        code: code.to_owned(),
+        message: String::new(),
+    };
+    let (callee, instance_id) = match serving(state, &event.environment_id).await? {
+        Serving::By(callee, instance) => (callee, instance),
+        Serving::Unavailable => return Ok(retryable(NODE_UNAVAILABLE)),
+        Serving::Missing => {
+            return Ok(rpc::TaskDeliverReply::Permanent {
+                code: rpc::ENVIRONMENT_MISSING.to_owned(),
+                message: String::new(),
+            });
+        }
+    };
+    let retry = crate::operations::call_retry_window(state, &callee.node).await?;
+    let call = rpc::TaskDeliver { instance_id, event };
+    let answer = callee.call(state, &call, PROMPT_TIMEOUT, retry).await;
+    Ok(answer.unwrap_or_else(|error| {
+        let code = error.split(':').next().unwrap_or_default();
+        retryable(match code {
+            "rpc.unsupported" | "rpc.unknown" => code,
+            _ => "delivery_error",
+        })
+    }))
 }
 
 fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResult<()> {

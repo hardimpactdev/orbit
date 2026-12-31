@@ -209,6 +209,10 @@ impl rpc::Handler for MacRpcHandler {
             .await
     }
 
+    async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
+        Ok(self.relay.task_deliver(call, self.host_prompt()).await)
+    }
+
     async fn model_catalog_deliver(
         &self,
         call: orbit_proto::rpc::ModelCatalogDeliver,

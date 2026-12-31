@@ -1059,6 +1059,13 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Sends one task event to the Conn Server that serves its environment, on a node or in a running Instance. Never
+    /// starts an Instance. A node that is unknown, offline or too old answers
+    /// [`orbit_proto::rpc::TaskDeliverReply::Retryable`].
+    fn task_deliver(
+        &self,
+        event: orbit_proto::conn::TaskDelivery,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskDeliverReply>>;
     /// Runs a candidate check on the node owning an active restricted Instance. With `order_operation`, the order is the
     /// first `instance.check` that Operation sent, so a node still running it, or that already ran it, answers it from its
     /// journal instead of checking twice; without it, the current Operation's next order.

@@ -1412,7 +1412,8 @@ pub(crate) async fn changed(task: i64) -> HostResult<()> {
         audience: Audience::Fleet,
         data: tasks::show(task).await?,
     })
-    .await
+    .await?;
+    crate::deliveries::observe(task).await
 }
 
 pub(crate) async fn stop(task: i64) -> HostResult<()> {
@@ -2613,7 +2614,7 @@ pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<
         && workflow.feedback_base.is_some()
         && workflow.feedback_source.is_some()
         && workflow.merge_round.is_none()
-        && tasks::find(task).await?.attention.is_none()
+        && tasks::find(task).await?.hold().is_none()
     {
         dispatch(host, task).await?;
     }
@@ -3986,6 +3987,13 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "GitHub refused to merge or enqueue the pull request.",
         ),
+        // Flagged by a delivery to the task's owner, never by an agent's event.
+        AttentionReason::OwnerThreadMissing
+        | AttentionReason::OwnerThreadArchived
+        | AttentionReason::OwnerEnvironmentMissing => (
+            AgentState::Idle,
+            "The Conn thread that owns the task cannot be reached.",
+        ),
         // Only ever read from a row another version stored.
         AttentionReason::Unknown => (AgentState::Idle, "The task needs attention."),
     };
@@ -4497,8 +4505,7 @@ pub(crate) async fn publication(task: i64) -> HostResult<Option<ReviewedPullRequ
     if group.mode != crate::model::TaskMode::Autopilot
         || group.ended_at.is_some()
         || group
-            .attention
-            .as_ref()
+            .hold()
             .is_some_and(|a| a.reason != AttentionReason::PublishFailed)
         || !task_checks::observation(task, task, commit)
             .await?
@@ -5393,7 +5400,7 @@ enum Recovery {
 }
 
 async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Recovery> {
-    let attention = group.attention.as_ref().map(|attention| attention.reason);
+    let attention = group.hold().map(|attention| attention.reason);
     // A step whose task instance could not be woken waits for `task:start`, which wakes it again.
     if attention == Some(AttentionReason::WakeFailed) || workflow.gate.is_some() {
         return Ok(Recovery::None);
@@ -6689,7 +6696,8 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             let base = commit.clone();
             tasks::transaction(async {
                 Box::pin(queue_fixup(&group, base, pending, &mut workflow)).await?;
-                store::save(task, &workflow).await
+                store::save(task, &workflow).await?;
+                changed(task).await
             })
             .await?;
             if let Some(gate) = &workflow.gate {
@@ -6811,7 +6819,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 // start. Another hold on the task stays as it is: its own verb resumes the check.
                 let interrupted = reason == AttentionReason::CheckFailed
                     && op.as_ref().is_some_and(check::interrupted);
-                if interrupted && group.attention.is_some() {
+                if interrupted && group.hold().is_some() {
                     settled.push(task);
                     continue;
                 }
@@ -7115,7 +7123,7 @@ async fn setup_recovery_attempt(task: i64, handoff: i64) -> HostResult<Option<u8
         .filter(|_| checking && workflow.recovers_setup(handoff))
         .map(|recoveries| recoveries.count);
     match attempt {
-        Some(attempt) if tasks::find(task).await?.attention.is_none() => Ok(Some(attempt)),
+        Some(attempt) if tasks::find(task).await?.hold().is_none() => Ok(Some(attempt)),
         _ => Ok(None),
     }
 }
@@ -8444,7 +8452,7 @@ async fn plan_interactive_finish(
             agent_id,
             candidate: Some(candidate),
         } => {
-            if let Some(attention) = &task.attention {
+            if let Some(attention) = task.hold() {
                 return Err(match attention.reason {
                     AttentionReason::AgentQuestion | AttentionReason::Approval => {
                         Refusal::conflict(
@@ -8819,7 +8827,7 @@ pub(crate) async fn page_state(
         data.publication = FailedPublication::from(&workflow);
         data.work = workflow.work();
         if task.status == "waiting_for_review"
-            && task.attention.is_none()
+            && task.hold().is_none()
             && task.merged_at.is_none()
             && workflow.merge_round.is_none()
             && workflow.publish_operation.is_none()
@@ -8992,7 +9000,7 @@ fn interactive_state(
     let ready_to_finish = workflow.is_some_and(Workflow::is_interactive_editing)
         && phase == "idle"
         && candidate_commit.is_some()
-        && task.attention.is_none();
+        && task.hold().is_none();
     Ok(json!({
         "phase": phase,
         "turns": turns,

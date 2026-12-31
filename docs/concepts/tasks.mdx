@@ -56,6 +56,9 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `unsaved_work` | Work is at risk or could not be verified, so Orbit kept the Instance. If an open task's [handoff](#one-correction-per-handoff) left it, look at the work and use `task:start`. If teardown found it, preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
 | `pull_request_merged` | Orbit [held an early merge](#the-task-instance-lives-until-the-pull-request-merges). Wait for the round to finish or use `task:complete`. |
 | `blocker_ended` | A blocker ended without completing or was deleted. [Update the dependencies](#wait-for-other-tasks) or cancel the waiting task. |
+| `owner_thread_missing` | The Conn thread that [owns the task](#a-conn-thread-that-steers-the-task) no longer exists. Set another `owner`, or null, with [task:update](/api/task/update). |
+| `owner_thread_archived` | The owner thread is archived and cannot be woken. Unarchive it, which clears the flag with the task's next event, or set another `owner`. |
+| `owner_environment_missing` | The Instance or node the owner thread is on was removed. Set another `owner`, or null, with [task:update](/api/task/update). |
 
 ### When an agent run fails
 
@@ -391,7 +394,22 @@ At a gate you can also change the brief and objectives with [`task:update`](/api
 
 A manual task parks after its publication and after ten idle minutes at a gate. [`task:park`](/api/task/park) parks it at once.
 
+### A Conn thread that steers the task
+
 An `owner` names the Conn thread that steers a task. At most one task of an owner holds a task slot, so its other `todo` tasks wait with `tasks.owner_busy`, and a task that holds a slot moves only to an owner without one. When a task of the owner merges, its next task whose blockers all completed starts.
+
+Orbit sends the thread each event of the task. The thread shows the task's current state, and these events also wake it:
+
+- `implement_finished`, `review_finished` and `post_publish_attention`: the task waits at a gate.
+- `instance_ready`: the task instance is ready to look at.
+- `turn_stalled`: an agent turn has run for more than 15 minutes. The thread hears of it once per turn.
+- `pr_published`: a commit reached the pull request.
+- `start_failed`, `check_failed` and `publish_failed`: the task needs attention for that reason.
+- `merged` and `cancelled`: the task ended. The thread hears nothing more about it.
+
+Events wait while the thread's Conn Server is away and arrive in order once it returns. A thread that no longer owns a task is told only that. If the thread is missing or archived, or its Instance or node was removed, Orbit flags the task. The flag holds up no turn, check or retry. Once nothing of the task runs, Orbit parks it, so the owner's next task can start.
+
+<div className="flow-at" data-chart="task/owner-delivery"></div>
 
 ## Edit loop of annotation tasks
 

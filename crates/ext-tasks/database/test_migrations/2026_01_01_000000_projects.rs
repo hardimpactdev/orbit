@@ -66,6 +66,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
+    tx.query("CREATE TABLE conn_environments (instance_id INTEGER PRIMARY KEY, environment_id TEXT UNIQUE)")
+        .statement()
+        .await?;
     tx.query("CREATE TABLE project_teardown_steps (project_id INTEGER NOT NULL)")
         .statement()
         .await?;

@@ -222,6 +222,18 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
             "GitHub refused the merge",
             "GitHub refused to merge or enqueue the pull request. Read the task's attention message, fix the repository or app permission, then push a new commit, reopen the pull request or merge it by hand.",
         ),
+        AttentionReason::OwnerThreadMissing => text(
+            "Owner thread is gone",
+            "The conversation that steers this task no longer exists. Give the task another owner, or remove its owner.",
+        ),
+        AttentionReason::OwnerThreadArchived => text(
+            "Owner thread is archived",
+            "The conversation that steers this task is archived and cannot be woken. Unarchive it, or give the task another owner.",
+        ),
+        AttentionReason::OwnerEnvironmentMissing => text(
+            "Owner's Conn is gone",
+            "The machine whose conversation steers this task was removed. Give the task another owner, or remove its owner.",
+        ),
         AttentionReason::Unknown => text(
             "Needs a person",
             "Orbit has stopped working on this task and cannot continue by itself. Open the task to see what happened.",

@@ -336,7 +336,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         let held_by_attention = if released {
             route::blocked(&group)
         } else {
-            group.attention.is_some()
+            group.hold().is_some()
         };
         if held_by_attention
             || group.ended_at.is_some()

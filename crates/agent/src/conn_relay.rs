@@ -27,8 +27,8 @@ use orbit_proto::conn::{
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
-    TASK_RECEIPT_FILES_FAILED, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply,
-    TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
+    TASK_RECEIPT_FILES_FAILED, TaskDeliver, TaskDeliverReply, TaskHistory, TaskHistoryReply,
+    TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -65,6 +65,7 @@ pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
 /// Hub's call budget includes opening the prompt session.
 const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
 const DELIVERY_UNAVAILABLE: &str = "conn.unavailable: Conn could not deliver the annotation";
+const TASK_UNAVAILABLE: &str = "conn.unavailable: Conn could not take the task event";
 const CATALOG_UNAVAILABLE: &str = "conn.unavailable: Conn did not acknowledge the model catalog";
 const ENVIRONMENT_MISMATCH: &str = "conn.environment_mismatch: Conn serves another environment";
 
@@ -226,6 +227,51 @@ impl<I> Relay<I> {
         .map_err(|_| DELIVERY_UNAVAILABLE)?
         .map_err(str::to_owned)
     }
+
+    /// Forwards one task event to its owner thread's Conn Server, found as for [`Self::annotation_deliver`].
+    pub async fn task_deliver(
+        &self,
+        call: TaskDeliver,
+        host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
+    ) -> TaskDeliverReply
+    where
+        I: AnnotationSessions,
+    {
+        let sent = tokio::time::timeout(PROMPT_DEADLINE, async {
+            let session = self
+                .delivery_session(
+                    call.instance_id,
+                    &call.event.environment_id,
+                    host_prompt,
+                    TASK_UNAVAILABLE,
+                )
+                .await?;
+            Ok::<_, &'static str>(session.deliver_task(&self.http, &call.event).await)
+        })
+        .await;
+        match sent {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(ENVIRONMENT_MISMATCH)) => permanent(ENVIRONMENT_MISMATCH),
+            Ok(Err(error)) => retryable(error),
+            Err(_) => retryable(TASK_UNAVAILABLE),
+        }
+    }
+}
+
+/// A `code: message` text as the parts of a task delivery's failure.
+fn failure(text: &str) -> (String, String) {
+    let (code, message) = text.split_once(": ").unwrap_or((text, ""));
+    (code.to_owned(), message.to_owned())
+}
+
+fn permanent(text: &'static str) -> TaskDeliverReply {
+    let (code, message) = failure(text);
+    TaskDeliverReply::Permanent { code, message }
+}
+
+fn retryable(text: &'static str) -> TaskDeliverReply {
+    let (code, message) = failure(text);
+    TaskDeliverReply::Retryable { code, message }
 }
 
 impl<I: Instances> Relay<I> {

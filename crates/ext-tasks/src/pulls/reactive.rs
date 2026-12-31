@@ -860,7 +860,7 @@ async fn waits_for_settled_ci(
     pull: super::retry::Pull,
     head: &Commit,
 ) -> HostResult<bool> {
-    Ok(crate::tasks::find(task).await?.attention.is_some()
+    Ok(crate::tasks::find(task).await?.hold().is_some()
         || matches!(
             reviews.admission_refusal(task).await?.as_deref(),
             Some(
@@ -1117,7 +1117,7 @@ async fn candidate(
     if !crate::workflow::draft(task)
         .await?
         .is_some_and(|d| d.head == *head && !d.ready)
-        || crate::tasks::find(task).await?.attention.is_some()
+        || crate::tasks::find(task).await?.hold().is_some()
         || !reviews.approved(task, head).await?
     {
         return Ok(None);
