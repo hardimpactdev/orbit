@@ -611,6 +611,8 @@ The rows of the pages that are not approved yet:
 | Requests by domain | Prometheus: `caddy_http_requests_total`, which every machine that serves Routes counts by `host`. Known today |
 | Failed answers by domain | Prometheus: Caddy's `caddy_http_request_duration_seconds_count` with a `code` from 500, by `host`. Known today. A request that never reached Caddy is in neither |
 | How long a certificate lasts | the Hub knows the end of each machine's own certificate, which private domains hang on, but no route's answer has it. A public domain's is not known: Caddy keeps it and has no figure for it |
+| Blocked attempts by machine and port | not over time. A machine's own table counts the packets of each rule since it was last loaded, and only `firewall-audit` reads that; what no rule names is refused without being counted. It needs a counter there, and the agent to write it for the node exporter, as it does for `orbit_site_*` |
+| Rules not in place | the Hub's own `drift` of each rule, with when that was last read. How many there were earlier is not kept |
 
 Checked against `docs/openapi.json` and the exporters' code on 30 December 2026, the last table on the 31st.
 

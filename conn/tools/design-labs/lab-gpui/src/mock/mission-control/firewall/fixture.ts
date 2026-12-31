@@ -1,7 +1,8 @@
 // The Firewall page's invented rules. A node's own Firewall tab shows the same ones, so a rule that is added,
 // removed or switched on one page is so on the other, until the page is loaded again.
 import { useSyncExternalStore } from "react";
-import { NODES, nodeById, type StateName } from "../shared";
+import type { Scene } from "../recording/history";
+import { MORE_NODES, NODES, nodeById, type StateName } from "../shared";
 
 export type RuleAction = "allow" | "deny";
 export type Protocol = "tcp" | "udp" | "any";
@@ -72,6 +73,20 @@ export const RULES = store<readonly FirewallRule[]>([
 
 /** Only a node with a Linux firewall can have rules. */
 export const FIREWALL_NODES = NODES.filter((node) => node.platform === "linux");
+const MORE = MORE_NODES.filter((node) => node.platform === "linux");
+const MORE_RULES = MORE.flatMap(({ id, roles }): readonly FirewallRule[] => [
+  { id: `rule-${id}-ssh`, nodeId: id, label: "ssh-private", port: "22", protocol: "tcp", action: "allow", source: "192.0.2.0/24", interface: "wg0", ...active },
+  { id: `rule-${id}-metrics`, nodeId: id, label: "metrics", port: "9100", protocol: "tcp", action: "allow", source: "192.0.2.11", ...active },
+  ...(roles.includes("app-prod") ? [{ id: `rule-${id}-https`, nodeId: id, label: "https-public", port: "443", protocol: "tcp" as const, action: "allow" as const, source: "any", ...active }] : []),
+]);
+/** The nodes with a firewall, as the state of the fleet has them. */
+export const firewallsIn = ({ fresh = false, large = false }: Scene) => (fresh ? FIREWALL_NODES.slice(0, 1) : large ? [...FIREWALL_NODES, ...MORE] : FIREWALL_NODES);
+/** Their rules: all in place in a calm fleet. */
+export function rulesIn(rules: readonly FirewallRule[], scene: Scene): readonly FirewallRule[] {
+  const nodes = new Set(firewallsIn(scene).map(({ id }) => id));
+  const shown = [...rules, ...(scene.large ? MORE_RULES : [])].filter(({ nodeId }) => nodes.has(nodeId));
+  return scene.calm ? shown.map(({ failedStep: _, errorCode: __, ...rule }) => ({ ...rule, ...active })) : shown;
+}
 export const ruleNode = (rule: Pick<FirewallRule, "nodeId">) => nodeById(rule.nodeId)?.name ?? rule.nodeId;
 
 export const portOf = ({ port, protocol }: { port: string; protocol: string }) =>

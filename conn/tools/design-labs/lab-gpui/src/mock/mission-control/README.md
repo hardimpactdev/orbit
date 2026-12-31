@@ -202,6 +202,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | AI router | tokens, the week ahead | the same of its models and accounts |
 | Processes | – | CPU, memory |
 | Routes | requests, failed answers | – |
+| Firewall | blocked attempts, rules not in place | – |
 
 - **Rows of one page:** what only one page tells is in a file of its own beside the Dashboard's rows, `recording/routes.ts`.
   `countedRow` makes one that counts: what went wrong is named first, in red. Its line in the README's table says where

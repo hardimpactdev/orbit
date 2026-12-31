@@ -403,6 +403,9 @@ button.mcx-recording-entry {
 .mcx-recording-value[data-standing="urgent"] {
   color: var(--state-bad);
 }
+.mcx-recording-value[data-standing="look"] {
+  color: var(--state-warning);
+}
 .mcx-recording-value {
   flex: none;
   min-width: 48px;

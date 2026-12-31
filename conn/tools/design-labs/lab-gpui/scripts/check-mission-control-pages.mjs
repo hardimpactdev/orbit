@@ -272,6 +272,7 @@ const OPENS = {
   operations: { rows: ["operations"], search: "8838", state: "ready" },
   "ai-router": { rows: ["tokens"], search: "codex", state: "ready", least: 5 },
   routes: { own: ["requests", "failures"], search: "harbor", state: "ready" },
+  firewall: { own: ["blocked", "rules"], search: "node-3", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -403,6 +404,12 @@ const own = async (OPENS) => {
         if (track.dataset.form === "lines" && entries[0] && state !== "new") {
           const [whose, first, value] = [track.querySelector(".mcx-recording-whose"), entries[0].querySelector(".mcx-recording-name"), entries[0].querySelector(".mcx-recording-value")].map(text);
           if (!whose.startsWith(text(entries[0].querySelector(".mcx-recording-name"))) || text(track.querySelector("strong")) !== value) fail("one count", `${text(track.querySelector("strong"))} of ${whose}, but the first name is ${first} with ${value}`, `${where}, ${label}`);
+        }
+        // What the row counts is what the list under it says
+        if (track.dataset.track === "rules" && period === "7d") {
+          const listed = all(".mcx-table tbody tr td:last-child").map((cell) => text(cell).toLowerCase());
+          const off = listed.filter((state) => /^(failed|drift|missing)$/.test(state)).length;
+          if (off !== number) fail("agree", `${number} rules not in place, but the list has ${off}`, where);
         }
         // Whatever is named leads to its own page
         for (const entry of entries) if (!entry.matches("a, button") && !/others|not measured/.test(text(entry))) fail("own rows", `"${text(entry)}" leads nowhere`, `${where}, ${label}`);

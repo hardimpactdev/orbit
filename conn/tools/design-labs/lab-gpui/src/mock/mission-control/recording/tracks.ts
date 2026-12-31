@@ -24,8 +24,8 @@ export interface Entry {
   /** What the note says is wrong. */
   readonly tone?: "warning";
   readonly value: string;
-  /** The value is a state in words, that needs a person or not, or how long the note's is. */
-  readonly standing?: "urgent" | "quiet" | "age";
+  /** The value is a state in words, that needs a person, a look or neither, or how long the note's is. */
+  readonly standing?: "urgent" | "look" | "quiet" | "age";
   readonly to?: Place;
   /** What it does here, where it leads to no other place. */
   readonly run?: () => void;
