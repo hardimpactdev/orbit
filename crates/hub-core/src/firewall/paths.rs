@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use orbit_proto::cluster::UpstreamUrl;
 use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use orbit_proto::{BUS_ROLE, MailTarget, rpc};
@@ -51,8 +52,34 @@ pub const HANDOFF: &str = "broker-handoff";
 const BEHIND_SWITCH: &str = "firewall.path_behind_switch";
 
 tokio::task_local! {
-    /// The nodes whose switch comes first, for whoever must not wait for one here ([`without_waiting`]).
-    static BEHIND: Arc<Mutex<BTreeSet<NodeId>>>;
+    /// What is tried here, by whoever must not wait for a switch meanwhile ([`without_waiting`]).
+    static ATTEMPT: Arc<Attempt>;
+}
+
+#[derive(Default)]
+struct Attempt {
+    /// What the attempts before this one waited for.
+    awaited: Mutex<BTreeSet<NodeId>>,
+    /// The nodes whose switch comes first.
+    behind: Mutex<BTreeSet<NodeId>>,
+}
+
+/// The nodes whose switch to strict access somebody waited for, or that ended since what they do began. Their tables judge every path that
+/// is opened then, also with legacy access. An Operation has that on record. Whoever tries again without one has to pass this on.
+#[derive(Debug, Default)]
+pub struct Awaited(BTreeSet<NodeId>);
+
+impl Awaited {
+    /// Adds the nodes whose switch to strict access ended after `began`, or has yet to: whoever goes on with what began then may have waited
+    /// for them before the Hub restarted.
+    ///
+    /// # Errors
+    ///
+    /// When the records do not read.
+    pub async fn since(&mut self, began: DateTime<Utc>) -> db::Result<()> {
+        self.0.extend(fdb::switches_since(began).await?);
+        Ok(())
+    }
 }
 
 /// The nodes whose switch to strict access comes before what somebody tried.
@@ -75,14 +102,26 @@ impl Behind {
 }
 
 /// Runs `attempt`, which never waits for a switch to strict access: where one comes first it fails. Then what it did counts for nothing,
-/// whatever it answers. Inside of another one that is for the outer one to find.
-pub(crate) async fn without_waiting<T>(attempt: impl Future<Output = T>) -> (T, Behind) {
-    if BEHIND.try_with(|_| ()).is_ok() {
+/// whatever it answers, and the next one has to pass the tables of what is `awaited` by then. Inside of another one that is for the outer
+/// one to find.
+pub(crate) async fn without_waiting<T>(
+    awaited: &mut Awaited,
+    attempt: impl Future<Output = T>,
+) -> (T, Behind) {
+    let nested = ATTEMPT.try_with(|outer| {
+        let mut known = outer.awaited.lock().expect("awaited switches");
+        known.extend(awaited.0.iter().copied());
+    });
+    if nested.is_ok() {
         return (attempt.await, Behind(BTreeSet::new()));
     }
-    let behind = Arc::<Mutex<BTreeSet<NodeId>>>::default();
-    let out = BEHIND.scope(Arc::clone(&behind), attempt).await;
-    let nodes = std::mem::take(&mut *behind.lock().expect("switches that come first"));
+    let this = Arc::new(Attempt {
+        awaited: Mutex::new(awaited.0.clone()),
+        ..Attempt::default()
+    });
+    let out = ATTEMPT.scope(Arc::clone(&this), attempt).await;
+    let nodes = std::mem::take(&mut *this.behind.lock().expect("switches that come first"));
+    awaited.0.extend(nodes.iter().copied());
     (out, Behind(nodes))
 }
 
@@ -97,8 +136,24 @@ pub async fn unlocked<T, F>(state: &AppState, attempt: impl Fn() -> F) -> Result
 where
     F: Future<Output = Result<T, JobError>>,
 {
+    unlocked_since(state, &mut Awaited::default(), attempt).await
+}
+
+/// [`unlocked`] for whoever `awaited` switches before, and answers there what this waited for too.
+///
+/// # Errors
+///
+/// As [`unlocked`].
+pub async fn unlocked_since<T, F>(
+    state: &AppState,
+    awaited: &mut Awaited,
+    attempt: impl Fn() -> F,
+) -> Result<T, JobError>
+where
+    F: Future<Output = Result<T, JobError>>,
+{
     loop {
-        let (out, behind) = without_waiting(Box::pin(attempt())).await;
+        let (out, behind) = without_waiting(awaited, Box::pin(attempt())).await;
         if behind.is_empty() {
             return out;
         }
@@ -244,6 +299,10 @@ where
         Some(operation) => fdb::awaited_switches(operation).await.map_err(db_err)?,
         None => BTreeSet::new(),
     };
+    // Whoever tries again waited already, with or without an Operation that has it on record.
+    let _ = ATTEMPT.try_with(|this| {
+        awaited.extend(this.awaited.lock().expect("awaited switches").iter());
+    });
     loop {
         let seen = state.locks.strict_switches();
         let (records, ways) = plan().await?;
@@ -282,8 +341,8 @@ where
                 fdb::await_switch(operation, *node).await.map_err(db_err)?;
             }
         }
-        let elsewhere = BEHIND.try_with(|behind| {
-            let mut behind = behind.lock().expect("switches that come first");
+        let elsewhere = ATTEMPT.try_with(|this| {
+            let mut behind = this.behind.lock().expect("switches that come first");
             behind.extend(waits.iter().copied());
         });
         if elsewhere.is_ok() {

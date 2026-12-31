@@ -382,6 +382,18 @@ pub async fn router_pending(id: i64, node: &str, now: DateTime<Utc>) -> Result<(
     Ok(())
 }
 
+/// Since when `node` owes Cluster `id` something ([`router_pending`], [`rule_owed`]).
+pub async fn owes_since(id: i64, node: &str) -> Result<Option<DateTime<Utc>>> {
+    sql("SELECT created_at FROM cluster_departures
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id IN (?2, -?2) ORDER BY created_at LIMIT 1")?
+        .bind(node)
+        .bind(id)
+        .select_one()
+        .await?
+        .map(|row| super::time(&row, 0))
+        .transpose()
+}
+
 /// Ends [`router_pending`]: `node` confirmed the configuration that the records of Cluster `id` give it.
 pub async fn router_settled(id: i64, node: &str) -> Result<()> {
     sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?

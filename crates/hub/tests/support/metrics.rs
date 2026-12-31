@@ -5401,3 +5401,189 @@ async fn a_removed_native_cadvisor_that_nobody_heard_of_hides_no_other(app: Appl
     assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
     assert_eq!(open_cadvisor_ports(&app).await, [19102]);
 }
+
+/// Metrics on `NODE` with a Prometheus that somebody stopped, and Docker exporters on `EXPORTER`, which can be switched to strict access.
+async fn stopped_prometheus(app: &Application) -> Grafana {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let grafana = Grafana::start(app, false).await;
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, EXPORTER_IP).await;
+    let stack = tool(app, "metrics-enable", json!({"node": NODE})).await;
+    settled(app, &stack["operation"], "metrics.enable").await;
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    db::set_nats_key(EXPORTER, "synthetic-exporter")
+        .await
+        .unwrap();
+    db::record_seal_key(EXPORTER, &agent.seal_key(EXPORTER))
+        .await
+        .unwrap();
+    agent.keep_firewall(EXPORTER, fake::Node::default());
+    fake::make_switchable(&state, EXPORTER).await;
+    enrolled_exporter(app, json!({"mode": "docker"})).await;
+    db::sql("UPDATE processes SET desired_state = 'stopped', runtime_status = 'exited' WHERE name LIKE 'metrics-prometheus%'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh(&state).await;
+    grafana
+}
+
+/// Where the orders of `kind` for the Processes whose name begins with `name` stand among all that ran.
+fn process_orders(agent: &Agent, kind: &str, name: &str) -> Vec<usize> {
+    let runs = agent.runs().into_iter().enumerate();
+    let own = runs.filter(|(_, run)| {
+        run.kind == kind
+            && run.params["name"]
+                .as_str()
+                .is_some_and(|own| own.starts_with(name))
+    });
+    own.map(|(at, _)| at).collect()
+}
+
+fn switched_at(agent: &Agent) -> usize {
+    let runs = agent.runs();
+    let switch = runs
+        .iter()
+        .rposition(|run| run.params["switch"].is_string());
+    switch.expect("a switch")
+}
+
+async fn enable_again(app: &Application) -> Value {
+    tool(app, "metrics-enable", json!({"node": NODE})).await["operation"].clone()
+}
+
+const PROMETHEUS: &str = "metrics-prometheus";
+
+/// The former Prometheus is on its way out when somebody asks for strict access to the node of an exporter, whose operator denies the
+/// scraper. The replacement was first: the switch waits until it started, and has nothing to do with the Processes and the Route after it.
+#[laravel::test(app = working_node)]
+async fn a_switch_waits_until_the_replaced_prometheus_started(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let before = process_orders(agent, action::PROCESS_CREATE, PROMETHEUS).len();
+    deny_scraper("19100").await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    agent.hold_kind(action::PROCESS_DESTROY);
+    agent.hold_kind(action::PROCESS_CREATE);
+    let enable = enable_again(&app).await;
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "the replacement has its turn");
+    // The next one to hold is the start itself.
+    for (node, receipt) in agent.drain_pending() {
+        assert!(state.bus.deliver_receipt(&node, receipt));
+    }
+    agent.wait_for_held_receipt().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began(), "it has yet to start");
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enable, "metrics.enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let created = process_orders(agent, action::PROCESS_CREATE, PROMETHEUS);
+    assert_eq!(created.len(), before + 1);
+    assert!(created.last().unwrap() < &switched_at(agent));
+}
+
+/// The switch is first and has yet to be confirmed. Nothing of the former Prometheus goes and no other one starts before that. Then an
+/// operator's deny for the scraper refuses it, and without one it starts.
+#[laravel::test(app = working_node)]
+async fn a_replaced_prometheus_starts_only_where_the_switch_lets_it_in(app: Application) {
+    use orbit_hub_core::firewall::{fake::ask_for_strict, fake::until_waiting, paths};
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    deny_scraper("19100").await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let touched = || {
+        [action::PROCESS_DESTROY, action::PROCESS_CREATE]
+            .map(|kind| process_orders(agent, kind, PROMETHEUS).len())
+    };
+    let before = touched();
+    agent.hold_kind(action::FIREWALL_APPLY);
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    agent.wait_for_held_receipt().await;
+    let enable = enable_again(&app).await;
+    until_waiting(1).await;
+    assert_eq!(touched(), before, "nothing before the switch is over");
+    agent.hold(false);
+    state.bus.release_held();
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let failed = outcome(&app, &enable, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = enable["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(touched(), before);
+
+    let rules = db::sql("DELETE FROM firewall_rules").unwrap();
+    rules.statement().await.unwrap();
+    settled(&app, &enable_again(&app).await, "metrics.enable").await;
+    assert_eq!(touched(), before.map(|orders| orders + 1));
+}
+
+/// The first Prometheus on a node with enrolled exporters elsewhere, and its private Route after it. Somebody asks for the switch of an
+/// exporter's node while Prometheus starts. That waits for the start alone: the Operation goes on to the Route without a turn there.
+#[laravel::test(app = working_node)]
+async fn a_switch_during_the_first_start_holds_up_no_later_route(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let disable = tool(&app, "metrics-disable", json!({})).await;
+    settled(&app, &disable["operation"], "metrics.disable").await;
+    agent.hold_kind(action::PROCESS_CREATE);
+    let enable = enable_again(&app).await;
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enable, "metrics.enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let sites = orders(&app, action::ROUTE_CADDY_CONVERGE).await;
+    assert!(sites > 0, "the Route is published");
+}
+
+/// An exporter's own container starts while somebody asks for strict access to its node. It is ordered already, so the switch comes after it,
+/// and has its port.
+#[laravel::test(app = working_node)]
+async fn a_switch_waits_until_an_exporter_started(app: Application) {
+    use orbit_hub_core::firewall::fake::ask_for_strict;
+
+    let _grafana = stopped_prometheus(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    agent.hold_kind(action::PROCESS_CREATE);
+    let put = app.request(Method::PUT, EXPORTERS);
+    let enroll = accepted(&put.json(json!({"mode": "docker"})).await);
+    agent.wait_for_held_receipt().await;
+    let switch = ask_for_strict(&state, EXPORTER).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.began());
+    agent.hold(false);
+    state.bus.release_held();
+    settled(&app, &enroll, "metrics.exporter_enable").await;
+    assert_eq!(switch.ends(&state).await.status, db::Status::Succeeded);
+    let first = process_orders(agent, action::PROCESS_CREATE, "metrics-node-exporter");
+    assert!(first.last().unwrap() < &switched_at(agent));
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let names = metrics_exposures(agent).into_iter().map(|(name, _)| name);
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(names.collect::<Vec<_>>(), both);
+}

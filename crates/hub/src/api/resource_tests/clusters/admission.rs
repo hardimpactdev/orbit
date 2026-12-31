@@ -1236,3 +1236,98 @@ async fn no_node_joins_a_cluster_beside_the_relocation_of_a_members_apps(app: Ap
     let op = router_operation(&s, Method::PUT, JOINING_MEMBER, None, "cluster.node_add").await;
     assert_eq!(op["status"], "succeeded", "{op}");
 }
+
+/// When the member's switch comes to nothing.
+#[derive(Clone, Copy, PartialEq)]
+enum Reverted {
+    /// While the recovery of the Router waits for it.
+    Meanwhile,
+    /// Between the detach that the Router missed and its recovery: the Hub that waited was stopped.
+    Before,
+}
+
+/// A Router missed the end of a detach and keeps the proxy that its own site works by. The recovery at a Hub start runs outside of an
+/// Operation. The backend's switch to strict access comes to nothing, and its operator denies the address that the site would dial without
+/// that proxy. The Router keeps it, and what it owes. Once the way is open the recovery goes through. With `beside` another site of the
+/// Router leads to a strict node, so the recovery goes on as an Operation after the wait.
+async fn a_recovery_outlives_a_reverted_switch(app: Application, reverted: Reverted, beside: bool) {
+    use orbit_hub_core::firewall::fake::queue_strict;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let id = front(&s, "router", "live.example.test").await;
+    if beside {
+        public_site(&s, "router", "beside.example.test", "https://joining.prod").await;
+        make_strict(&s, "joining").await;
+    }
+    make_switchable(&s, "existing").await;
+    let agent = s.bus.agent().unwrap();
+    detached_behind_the_router(&s, &refuses, &[]).await;
+    agent.firewall("existing", |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    let sent = || configurations(&agent.runs(), "router").len();
+    let before = sent();
+    let recovers = async || {
+        let recovery = {
+            let s = s.clone();
+            async move { restart(&s).await }
+        };
+        let switch = queue_strict(&s, "existing").await;
+        let mut recovery = Some(recovery);
+        let mut running = None;
+        if reverted == Reverted::Meanwhile {
+            running = recovery.take().map(laravel::task::spawn);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(sent(), before, "it waits for the switch");
+        }
+        let done = switch.ends(&s).await;
+        assert_eq!(done.status, db::Status::Failed, "{done:?}");
+        match (running, recovery) {
+            (Some(running), _) => running.await.unwrap(),
+            (None, Some(recovery)) => recovery.await,
+            (None, None) => unreachable!(),
+        }
+        // One that had to become an Operation runs on its own.
+        for _ in 0..200 {
+            let open = "SELECT COUNT(*) FROM operations WHERE finished_at IS NULL";
+            let open = db::sql(open).unwrap().scalar::<i64>().await.unwrap();
+            if open == Some(0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the recovery is still open");
+    };
+    let rule = deny(&s, WIREGUARD).await;
+    recovers().await;
+    assert_eq!(sent(), before, "nothing replaces what the Router has");
+    assert_eq!(dialled(&caddies, "router", id), OVER_LAN);
+    assert_eq!(pending().await, ["router"]);
+
+    admit(&s, rule).await;
+    recovers().await;
+    assert!(sent() > before);
+    assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    assert!(pending().await.is_empty());
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_recovery_that_waited_is_judged_by_a_reverted_switch(app: Application) {
+    a_recovery_outlives_a_reverted_switch(app, Reverted::Meanwhile, false).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_recovery_that_goes_on_as_an_operation_is_judged_by_a_reverted_switch(app: Application) {
+    a_recovery_outlives_a_reverted_switch(app, Reverted::Meanwhile, true).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_recovery_is_judged_by_a_switch_that_was_reverted_before_the_hub_started(
+    app: Application,
+) {
+    a_recovery_outlives_a_reverted_switch(app, Reverted::Before, false).await;
+}

@@ -675,6 +675,28 @@ impl OperationOutput {
     }
 }
 
+/// The turn on some nodes, before their next switch to strict access, of whoever opened ports there ([`Host::open_node_exposures`]). It
+/// ends when this is dropped.
+#[must_use = "a node can get strict access before the ports are used as soon as this is dropped"]
+pub struct OpenPorts {
+    _guard: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl OpenPorts {
+    /// Wraps the Hub's admission and takes ownership of its lifetime.
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl std::fmt::Debug for OpenPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenPorts").finish_non_exhaustive()
+    }
+}
+
 /// Holds an extension-scoped claim until dropped.
 pub struct HostLock {
     guard: Box<dyn std::any::Any + Send + Sync>,
@@ -1250,10 +1272,13 @@ pub trait Host: Transactions {
     /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
     /// their consumers through. They stay open until the Operation ends, and longer when
     /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.
+    ///
+    /// No node of them gets strict access while the caller keeps the answer: until whatever uses the ports was started. It waits for no
+    /// [`Self::lock`] meanwhile, and opens nothing on another node: somebody else can hold that lock and wait for such a switch.
     fn open_node_exposures(
         &self,
         exposures: Vec<crate::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>>;
+    ) -> BoxFuture<'_, HostResult<OpenPorts>>;
     /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
     /// node.
     fn keep_node_exposures(

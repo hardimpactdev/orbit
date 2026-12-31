@@ -68,18 +68,22 @@ pub(super) async fn enable(
     for workload in Workload::ALL {
         // An exporter is recorded either before Prometheus asks for its way, or after its Process is on record: no one that
         // Prometheus finds keeps it out.
+        // The nodes of the exporters keep their access until Prometheus started, also while a former one goes.
         let publishing = if matches!(workload, Workload::Prometheus) {
             let publishing = exporters::publishing(host).await?;
-            if let Err(error) = exporters::open_to_scraper(host, db, &placement.node).await {
-                if first {
-                    store::remove_stack(db).await?;
+            let opened = match exporters::open_to_scraper(host, db, &placement.node).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if first {
+                        store::remove_stack(db).await?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
+            };
             if !first && placement.readiness == Readiness::Ready {
                 store::set_readiness(db, Readiness::Initializing).await?;
             }
-            Some(publishing)
+            Some((publishing, opened))
         } else {
             None
         };
@@ -96,8 +100,10 @@ pub(super) async fn enable(
         }
         let process = workload.spec(&placement, hub, host.name_prefix());
         let started = host.process_create(process).await?;
-        drop(publishing);
+        // On record it is what an exporter opens to from now on.
+        let opened = publishing.map(|(_, opened)| opened);
         settled(host, started).await?;
+        drop(opened);
         if matches!(workload, Workload::Grafana) && placement.readiness == Readiness::ReplaceGrafana
         {
             store::set_readiness(db, Readiness::Initializing).await?;

@@ -44,6 +44,8 @@ pub struct RouteChanges<'a> {
     routers: Vec<(i64, String)>,
     /// None only while [`Self::follow`] waits.
     claim: Mutex<Option<Claim>>,
+    /// The switches to strict access that it waited for so far.
+    awaited: Mutex<paths::Awaited>,
 }
 
 impl<'a> RouteChanges<'a> {
@@ -79,7 +81,8 @@ impl<'a> RouteChanges<'a> {
             }
         }
         let claimed = &members;
-        let (routers, claim) = paths::unlocked(state, move || async move {
+        let mut awaited = paths::Awaited::default();
+        let locked = paths::unlocked_since(state, &mut awaited, move || async move {
             let claim = claim(state, claimed).await?;
             // Read under the claim: a Router change can have ended while this waited.
             let mut routers = Vec::new();
@@ -92,13 +95,14 @@ impl<'a> RouteChanges<'a> {
                 follow(state, ClusterRoutesStep::Settle, claimed).await?;
             }
             Ok((routers, claim))
-        })
-        .await?;
+        });
+        let (routers, claim) = locked.await?;
         Ok(Self {
             state,
             members,
             routers,
             claim: Mutex::new(Some(claim)),
+            awaited: Mutex::new(awaited),
         })
     }
 
@@ -150,9 +154,11 @@ impl<'a> RouteChanges<'a> {
     where
         F: Future<Output = Result<T, JobError>>,
     {
+        let mut awaited = std::mem::take(&mut *self.awaited.lock().expect("awaited switches"));
         loop {
-            let (out, behind) = paths::without_waiting(Box::pin(work())).await;
+            let (out, behind) = paths::without_waiting(&mut awaited, Box::pin(work())).await;
             if behind.is_empty() {
+                *self.awaited.lock().expect("awaited switches") = awaited;
                 return out;
             }
             drop(self.claim.lock().expect("a Cluster claim").take());

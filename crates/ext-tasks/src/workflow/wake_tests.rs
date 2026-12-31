@@ -1518,7 +1518,7 @@ impl Host for Fake {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         unreachable!("open_node_exposures")
     }
 

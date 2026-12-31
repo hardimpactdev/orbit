@@ -2234,12 +2234,19 @@ pub async fn resume_departures(state: AppState) {
     }
 }
 
+/// Goes on with what `node` owes Cluster `id`. What replaces the configuration that `node` has must pass the tables of every node whose
+/// switch ended since it owes that: this waited for it, or the Hub before did, or the recovery that goes on as an Operation now.
 async fn resume_departure(state: &AppState, id: i64, node: &str) -> Result<(), JobError> {
     let Some(node_id) = db::node_ids::find(node).await.map_err(db_error)? else {
         // Its departure went with it.
         return Ok(());
     };
-    paths::unlocked(state, move || resume_departure_of(state, id, node, node_id)).await
+    let mut awaited = paths::Awaited::default();
+    if let Some(since) = clusters::owes_since(id, node).await.map_err(db_error)? {
+        awaited.since(since).await.map_err(db_error)?;
+    }
+    let attempt = move || resume_departure_of(state, id, node, node_id);
+    paths::unlocked_since(state, &mut awaited, attempt).await
 }
 
 /// [`resume_departure`] of the node with this identity, which can end where a switch to strict access comes first.

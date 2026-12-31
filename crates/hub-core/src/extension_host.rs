@@ -1553,13 +1553,12 @@ impl<S: Resources> Host for HubHost<S> {
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,
-    ) -> BoxFuture<'_, HostResult<()>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::OpenPorts>> {
         Box::pin(async move {
             outside_transaction()?;
-            // The order that uses them asks again ([`Self::metrics_exporter_converge`]).
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
-                .map(drop)
+                .map(orbit_extension::OpenPorts::new)
                 .map_err(path_refusal)
         })
     }

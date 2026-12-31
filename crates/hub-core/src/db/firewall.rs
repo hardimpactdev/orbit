@@ -1033,6 +1033,21 @@ pub async fn switched_since(operation: Uuid, node: &str) -> Result<bool> {
     )
 }
 
+/// The nodes whose switch to strict access ended after `began`, or has yet to, whatever came of it.
+pub async fn switches_since(began: DateTime<Utc>) -> Result<BTreeSet<NodeId>> {
+    sql(
+        "SELECT DISTINCT n.id FROM operations o JOIN nodes n ON n.id = o.node
+         WHERE o.kind = 'firewall.access' AND json_extract(o.params, '$.access') = 'strict'
+         AND (o.finished_at IS NULL OR o.finished_at >= ?1)",
+    )?
+    .bind(ts(began))
+    .select()
+    .await?
+    .iter()
+    .map(|row| NodeId::read(row, 0))
+    .collect()
+}
+
 /// The step of an Operation that uses paths to these nodes in more than one order, and the one of its end.
 pub const ADMITTED: &str = "firewall.admitted";
 pub const ADMITTED_ENDED: &str = "firewall.admitted.ended";
