@@ -36,7 +36,15 @@ sequenceDiagram
         %%> - each takes one query for each window, which has all that is asked about its hours. It names the Projects that the question reaches, so no other one is read, ranked or counted
         %%> - these are series that the totals read too, and their number is checked once for both. When this fails the totals stay
       end
+      opt The question reaches a node or the whole fleet
+        A->>P: Read finished Operations by kind and status
+        %%> - one query for each window has all that is asked about its hours. It has the nodes that the question reaches, so no kind that ran only elsewhere is read, ranked or counted
+        %%> - a whole hour in which nothing of a kind finished is left out of what Prometheus sends. The scrapes of the kind say that it was zero. The numbers of 60 kinds for each hour of a month would not fit otherwise
+        %%> - their series are checked with those of the totals, and the totals stay when this fails
+      end
       opt The question reaches the whole fleet
+        A->>P: Read the times of Operations by kind
+        %%> One query for each window reads the histogram of every kind over the whole window at once, with the sum and the count for the mean of all
         A->>P: Read Operations on several nodes, the times of Operations and tokens by type and by model too
         %%> Their series name no single node or Project. For any other question the answer leaves them out and lists them as omitted, and nothing is read
       end
@@ -66,6 +74,12 @@ sequenceDiagram
     %%> - at most 20, those with most of both together in the current window first. Then the previous window decides, and then the ID. `more` says that the question reaches others
     %%> - each has both windows as a whole and their change, by the rules of the totals below. No buckets go along
     %%> - when only the tasks or only the deploys could be read, the list has the Projects that these know, and says why the others are missing
+    A->>A: List the kinds of Operations that finished in either window
+    %%> - at most 20, those with most failures in the current window first, by whole failures. Then the highest 95th percentile decides, then the number that finished, and then the name. `other`, which has the kinds after the first 128, is last. `more` says that the question reaches others
+    %%> - each has the finished and the failed ones by the rules of the totals below, and the median and the 95th percentile of its time
+    %%> - a window that misses anything, that the kind is newer than, or whose last hour has only begun and has no scrape yet, has no median and no 95th percentile, and says why. The mean of all kinds has none either, but stays incomplete when it only misses what a new kind had finished before its first scrape
+    %%> - a question that does not reach the whole fleet gets `fleet_access_required` in place of each time, and no time is read
+    %%> - when only the numbers or only the times could be read, the list has the kinds that these know, and says why the others are missing
     alt Every scrape is there and has the counter
       Note over A: complete
     else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch
@@ -93,9 +107,9 @@ sequenceDiagram
     end
     alt The node answers the question
       A-->>H: Buckets and total of both windows, their coverage, the newest scrapes and what is omitted
-      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore, and names only Projects that the question reaches. It calculates nothing
+      %%> The Hub checks that the answer fits the question, compares complete windows and compares no incomplete times, nothing without a value and nothing in an hour with a restore, names only Projects that the question reaches, and gives times by kind to the whole fleet only. It calculates nothing
       H-->>C: The answer as it is
-      %%> The Hub is updated before the agents. An answer without the list of Projects comes from an older one: it stands, and only the list could not be read
+      %%> The Hub is updated before the agents. An answer without the list of Projects or of kinds comes from an older one: it stands, and only that list could not be read
     else Too late, too large or unreadable
       H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
     end

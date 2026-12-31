@@ -228,6 +228,10 @@ test(
         for (const { current } of [used.cpu, used.memory]) expect([current.values.length, current.values[0]]).toEqual([24, null]);
         // The Project got nothing done yet. That is no Project in the list, and no part of it that could not be read.
         expect(seen.projects).toEqual({ found: [], more: false, reasons: [] });
+        // The Operations that set this up are there by kind. Metrics has not run for a whole day, so no time of the day is known.
+        expect(seen.operation_kinds.reasons).toEqual([]);
+        for (const { kind, p50, p95 } of seen.operation_kinds.found) expect([kind, p50.current.value, p95.current.value]).toEqual([expect.any(String), null, null]);
+        expect(seen.operation_kinds.mean.current.value).toBeNull();
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
         // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
         const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);

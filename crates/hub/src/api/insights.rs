@@ -23,8 +23,8 @@ use laravel::container::Inject;
 use orbit_extension::{
     Host,
     dashboard::{
-        Change, Compared, Count, Coverage, Disk, Models, Omission, Period, Projects, Query, Reason,
-        Reply, Scope, Series, Window,
+        Change, Compared, Count, Coverage, Disk, Models, Omission, OperationKinds, Period,
+        Projects, Query, Reason, Reply, Scope, Series, Window,
     },
     insights::{
         AiLimits, AiLimitsSource, AiProviderLimits, Gap, Item, Items, MetricsSource, NAMED_ITEMS,
@@ -89,6 +89,7 @@ pub(crate) struct Dashboard {
     /// `None` when they are left out, as [`Self::omitted`] then says.
     models: Option<Models>,
     projects: ProjectsView,
+    operation_kinds: OperationKinds,
     machines: Vec<MachineView>,
     sites: Option<SitesView>,
     omitted: Vec<Omission>,
@@ -477,6 +478,8 @@ pub(crate) async fn read(
             Ok(found) => names = found,
             Err(_) => *projects = unread(),
         }
+        let unread = || OperationKinds::gap(query, Reason::Unavailable);
+        reply.operation_kinds.get_or_insert_with(unread);
     }
     let metrics = metrics_state(&reply);
     let reply = reply.unwrap_or_else(|gap| {
@@ -514,6 +517,8 @@ pub(crate) async fn read(
     let projects = reply.projects;
     let projects = projects.unwrap_or_else(|| Projects::gap(query, Reason::Unavailable));
     let projects = ProjectsView::new(projects, &names);
+    let kinds = reply.operation_kinds;
+    let kinds = kinds.unwrap_or_else(|| OperationKinds::gap(query, Reason::Unavailable));
     let named = query.reach.machines.iter().zip(reply.machines);
     let (mut machines, mut disks) = (Vec::new(), Vec::new());
     for (machine, used) in named {
@@ -553,6 +558,7 @@ pub(crate) async fn read(
         series: reply.series.into_iter().map(SeriesView::from).collect(),
         models: reply.models,
         projects,
+        operation_kinds: kinds,
         machines,
         sites: sites.ok().map(|sites| SitesView {
             found: sites.found.into_iter().map(SiteView::from).collect(),
@@ -612,11 +618,12 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     });
     // Models that were read have their own counts, also when some have no past.
     let unread = reply.models.iter().filter(|all| !all.reasons.is_empty());
-    // So have the Projects.
-    let mut projects = reply.projects.iter();
-    let missed = projects.any(|all| !all.reasons.is_empty());
+    // So have the Projects and the kinds of Operations.
+    let projects = reply.projects.iter().map(|all| &all.reasons);
+    let kinds = reply.operation_kinds.iter().map(|all| &all.reasons);
+    let missed = projects.chain(kinds).filter(|reasons| !reasons.is_empty());
     let unread = unread.map(|_| (false, false));
-    let unread = unread.chain(missed.then_some((false, false)));
+    let unread = unread.chain(missed.map(|_| (false, false)));
     let disks = reply.machines.iter().map(|one| one.disk.fullest.is_some());
     let disks = disks.map(|known| (known, known));
     // The counters are one target, and each machine is another.

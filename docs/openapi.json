@@ -10970,7 +10970,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, the Projects behind finished tasks and deploys, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
+        "description": "Returns everything the Dashboard shows about one period and the period before it, for what the caller reaches, in one read: counted series, the Projects behind finished tasks and deploys, the kinds of Operations that failed or took longest, distinct visitors of each tracked site, the first failures, and what is true now. All of it is about the same `end`. Each source has its own state, and one that is off, late or broken is a gap that takes nothing from the others. What is not known is null and never zero. The `path` of an item reads the record and checks access again.",
         "parameters": [
           {
             "name": "period",
@@ -11401,6 +11401,167 @@
                             }
                           ],
                           "more": false,
+                          "reasons": []
+                        },
+                        "operation_kinds": {
+                          "found": [
+                            {
+                              "kind": "tool.update",
+                              "finished": {
+                                "current": {
+                                  "value": 4.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": 1.0
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 2.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 0.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 2.0,
+                                  "ratio": null
+                                }
+                              },
+                              "p50": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "p95": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            },
+                            {
+                              "kind": "process.start",
+                              "finished": {
+                                "current": {
+                                  "value": 9.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 6.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 3.0,
+                                  "ratio": 0.5
+                                }
+                              },
+                              "failed": {
+                                "current": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "previous": {
+                                  "value": 1.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": 0.0,
+                                  "ratio": 0.0
+                                }
+                              },
+                              "p50": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              },
+                              "p95": {
+                                "current": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": null,
+                                  "coverage": "gap",
+                                  "reasons": [
+                                    "fleet_access_required"
+                                  ]
+                                },
+                                "change": null
+                              }
+                            }
+                          ],
+                          "more": false,
+                          "mean": {
+                            "current": {
+                              "value": null,
+                              "coverage": "gap",
+                              "reasons": [
+                                "fleet_access_required"
+                              ]
+                            },
+                            "previous": {
+                              "value": null,
+                              "coverage": "gap",
+                              "reasons": [
+                                "fleet_access_required"
+                              ]
+                            },
+                            "change": null
+                          },
                           "reasons": []
                         },
                         "machines": [
@@ -50258,7 +50419,7 @@
         "properties": {
           "status": {
             "type": "string",
-            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
+            "description": "`partial` when any number that the source can have is missing in either window. The gap says why itself, and what is known stays. For `metrics` that is each bucket and window of every series, model, listed Project, kind of Operation and machine, and each volume. Buckets with `unsupported_granularity`, times with `no_events` or `fleet_access_required` and a missing forecast are not missing numbers. `unavailable` when all of it is missing.",
             "enum": [
               "available",
               "partial",
@@ -50494,7 +50655,7 @@
       },
       "InsightsReason": {
         "type": "string",
-        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed.",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach.",
         "enum": [
           "missed_scrapes",
           "absent",
@@ -50506,7 +50667,8 @@
           "no_events",
           "timed_out",
           "too_large",
-          "unavailable"
+          "unavailable",
+          "fleet_access_required"
         ]
       },
       "InsightsCount": {
@@ -51089,6 +51251,40 @@
           }
         }
       },
+      "InsightsOperationKind": {
+        "type": "object",
+        "description": "How the finished Operations of one kind went where the caller reaches.",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "finished",
+          "failed",
+          "p50",
+          "p95"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The kind as the Operations have it, or `other` for all kinds that came after the first 128."
+          },
+          "finished": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `operations` with any status."
+          },
+          "failed": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "Its part of `operations` in the group `failed`."
+          },
+          "p50": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The median of its seconds from creation to end. Null for a window that is not `complete`, and without access to the whole fleet."
+          },
+          "p95": {
+            "$ref": "#/components/schemas/InsightsCompared",
+            "description": "The 95th percentile of its seconds, null as `p50` is."
+          }
+        }
+      },
       "InsightsDashboard": {
         "type": "object",
         "description": "The Dashboard in one read.",
@@ -51106,6 +51302,7 @@
           "series",
           "models",
           "projects",
+          "operation_kinds",
           "machines",
           "sites",
           "omitted",
@@ -51317,6 +51514,42 @@
               "reasons": {
                 "type": "array",
                 "description": "Why the tasks, the deploys or both could not be read by Project. Empty when they were, also when there are none.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsReason"
+                }
+              }
+            }
+          },
+          "operation_kinds": {
+            "type": "object",
+            "description": "The kinds of Operations that finished on the nodes that the caller reaches, in either window. Those on several nodes are only in the whole fleet's. The numbers are estimates.",
+            "additionalProperties": false,
+            "required": [
+              "found",
+              "more",
+              "mean",
+              "reasons"
+            ],
+            "properties": {
+              "found": {
+                "type": "array",
+                "description": "Those with most failures in the current window first, then the ones with the highest `p95`. `other` is last.",
+                "items": {
+                  "$ref": "#/components/schemas/InsightsOperationKind"
+                },
+                "maxItems": 20
+              },
+              "more": {
+                "type": "boolean",
+                "description": "Whether more kinds finished where the caller reaches."
+              },
+              "mean": {
+                "$ref": "#/components/schemas/InsightsCompared",
+                "description": "The average seconds of the finished Operations of all kinds, also of those that are not listed. Null without access to the whole fleet."
+              },
+              "reasons": {
+                "type": "array",
+                "description": "Why the numbers, the times or both could not be read by kind. Empty when they were, also when there are none.",
                 "items": {
                   "$ref": "#/components/schemas/InsightsReason"
                 }

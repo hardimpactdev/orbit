@@ -15,8 +15,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use orbit_extension::dashboard::{
-    Count, Coverage, Forecast, Machine, MachineUse, Metric, Models, NoForecast, Omission, Period,
-    Query, Reach, Reason, Reply, Scope,
+    Compared, Count, Coverage, Forecast, Machine, MachineUse, Metric, Models, NoForecast, Omission,
+    Period, Query, Reach, Reason, Reply, Scope,
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -50,12 +50,12 @@ fn at(text: &str) -> f64 {
 /// What only the query about exporters that moved has.
 const AGAIN: &str = "sum_over_time(increase(";
 
-/// What only the query about the Projects has, which is several in one.
-const PROJECTS: &str = "label_replace(";
+/// What only the queries about the lists of Projects and kinds have, each of which is several in one.
+const LISTS: &str = "label_replace(";
 
 /// The labels and value of each series that answers `query`, the same at any time.
 fn answer(query: &str) -> Vec<(Value, f64)> {
-    if let Some(parts) = query.strip_prefix(PROJECTS) {
+    if let Some(parts) = query.strip_prefix(LISTS) {
         let parts = parts.split(" or label_replace(");
         // An END on the hour leaves no hour in progress, which would be read at a time of its own.
         assert!(!query.contains('@'), "{query}");
@@ -88,6 +88,7 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
                 () if has("timestamp(") => at(END) - 20.0,
                 () if has(":60s]") => minutes,
                 () if has("+ sum(") => minutes + 1.0,
+                () if has("sum(count_over_time(") => minutes,
                 () => 1.0,
             },
         )];
@@ -121,6 +122,55 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
             "project_id",
             &[("7", own), ("8", more)][..if both { 2 } else { 1 }],
         )
+    } else if has("orbit_operations_total") && has("by (kind") {
+        // Of each kind on the first machine, and in the rest of the fleet a third one. An hour without any is left out.
+        let ran: &[_] = &[
+            ("process.start", "succeeded", 2.0),
+            ("process.start", "failed", 1.0),
+            ("tool.update", "succeeded", 1.0),
+            ("tool.update", "failed", 1.0),
+            ("instance.create", "failed", 4.0),
+        ];
+        let ran = &ran[..if own { 4 } else { 5 }];
+        if observed {
+            of(
+                "kind",
+                &ran.iter()
+                    .map(|one| (one.0, 1.0))
+                    .step_by(2)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            assert!(query.ends_with(" > 0"), "{query}");
+            let labels = |kind, status| json!({"kind": kind, "status": status});
+            let ran = ran.iter();
+            ran.map(|(kind, status, count)| (labels(kind, status), *count))
+                .collect()
+        }
+    } else if has("orbit_operation_duration_seconds") && has("by (kind") {
+        // Read once for the whole day: ten of each kind.
+        let kinds = [
+            ("process.start", "1.0", 5.0),
+            ("tool.update", "5.0", 30.0),
+            ("instance.create", "60.0", 450.0),
+        ];
+        if has("_bucket{") {
+            let bounds = ["1.0", "5.0", "15.0", "30.0", "60.0", "+Inf"];
+            let all = kinds.iter().flat_map(|(kind, bound, _)| {
+                let most = |bound: &str| bound.parse::<f64>().unwrap();
+                bounds.map(|le| {
+                    let count = if most(le) < most(bound) { 0.0 } else { 10.0 };
+                    (json!({"kind": kind, "le": le}), count)
+                })
+            });
+            all.collect()
+        } else {
+            let sum = has("_sum{");
+            of(
+                "kind",
+                &kinds.map(|(kind, _, all)| (kind, if sum { all } else { 10.0 })),
+            )
+        }
     } else if has("orbit_operations_total") {
         of(
             "status",
@@ -461,8 +511,60 @@ pub(super) async fn assert_answers_the_dashboard() {
             }
         }
         // One query for each of the two counters and windows.
-        let about = asked.iter().filter(|asked| asked.starts_with(PROJECTS));
+        let about = asked.iter().filter(|asked| asked.starts_with(LISTS));
+        let about = about.filter(|asked| asked.contains("by (project_id)"));
         assert_eq!(about.count(), 4);
+    }
+
+    // The kinds with most failures come first, of two with as many the slower one. A part of the fleet has those of its machine
+    // without a time.
+    for (reply, asked, queries, expected) in [
+        (
+            &fleet,
+            &all,
+            4,
+            &[
+                ("instance.create", 4.0, 4.0, 45.0),
+                ("tool.update", 2.0, 1.0, 3.0),
+                ("process.start", 3.0, 1.0, 0.5),
+            ][..],
+        ),
+        (
+            &own,
+            &some,
+            2,
+            &[
+                ("process.start", 3.0, 1.0, 0.0),
+                ("tool.update", 2.0, 1.0, 0.0),
+            ],
+        ),
+    ] {
+        let kinds = reply.operation_kinds.as_ref().unwrap();
+        assert_eq!((kinds.more, &kinds.reasons), (false, &BTreeSet::new()));
+        let names: Vec<_> = kinds.found.iter().map(|one| &*one.kind).collect();
+        assert_eq!(names, expected.iter().map(|one| one.0).collect::<Vec<_>>());
+        let whole = |both: &Compared, value| {
+            assert!(near(both.current.value, value), "{both:?}");
+            assert!(near(both.previous.value, value), "{both:?}");
+            assert!(near(both.change.map(|change| change.difference), 0.0));
+        };
+        let refused = Compared::gap(Reason::FleetAccessRequired);
+        for (one, (_, finished, failed, median)) in kinds.found.iter().zip(expected) {
+            whole(&one.finished, 24.0 * finished);
+            whole(&one.failed, 24.0 * failed);
+            if reply.models.is_some() {
+                whole(&one.p50, *median);
+            } else {
+                assert_eq!((&one.p50, &one.p95), (&refused, &refused));
+            }
+        }
+        if reply.models.is_some() {
+            whole(&kinds.mean, 485.0 / 30.0);
+        } else {
+            assert_eq!(kinds.mean, refused);
+        }
+        let about = asked.iter().filter(|asked| asked.contains("by (kind"));
+        assert_eq!(about.count(), queries);
     }
 
     // A part of the fleet gets no total that others are in, and the node never asks for one.
