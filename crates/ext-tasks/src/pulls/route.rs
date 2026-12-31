@@ -47,9 +47,9 @@ pub(crate) fn asked(group: &Row) -> bool {
     })
 }
 
-/// Whether other attention holds the task. This module's own never keeps CI from being read again.
+/// Whether other attention holds the task ([`Row::hold`]). This module's own never keeps CI from being read again.
 pub(crate) fn blocked(group: &Row) -> bool {
-    group.attention.is_some() && !asked(group)
+    group.hold().is_some() && !asked(group)
 }
 
 /// What GitHub shows of an open rerun that has no result yet.

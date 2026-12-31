@@ -71,6 +71,13 @@ impl rpc::Handler for Desk {
             posted: call.annotation_id == 5,
         })
     }
+    async fn task_deliver(&self, call: rpc::TaskDeliver) -> Result<rpc::TaskDeliverReply, String> {
+        self.note(&call);
+        Ok(rpc::TaskDeliverReply::Delivered {
+            posted: call.event.wake,
+            synced: call.event.sequence == 9,
+        })
+    }
     async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
         self.note(&call);
         let rpc::TaskTurnTarget::Existing { thread_id } = call.target else {
@@ -334,6 +341,22 @@ fn valid_calls() -> Vec<Case> {
                 revision: 1,
             },
             Ok(rpc::AnnotationDeliverReply { posted: true }),
+        ),
+        valid(
+            &rpc::TaskDeliver {
+                instance_id: Some(7),
+                event: serde_json::from_value(json!({
+                "environmentId": "env", "threadId": "thread", "eventKey": "task:5:seq:9:merged", "sequence": 9,
+                "eventKind": "merged", "wake": true,
+                "task": {"taskId": 5, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+                    "mode": "manual", "status": "completed", "stage": "completed", "chainComplete": true,
+                    "needsAttention": false, "updatedAt": "2026-01-01T00:00:00Z"},
+            })).unwrap(),
+            },
+            Ok(rpc::TaskDeliverReply::Delivered {
+                posted: true,
+                synced: true,
+            }),
         ),
         valid(&rpc::TaskReviewReady {}, Ok(true)),
         valid(

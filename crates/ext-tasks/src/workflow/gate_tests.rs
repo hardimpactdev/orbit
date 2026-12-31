@@ -988,6 +988,63 @@ async fn an_edit_loop_moves_to_the_gates_with_whatever_it_is_at(_app: Applicatio
     assert!(kept.is_interactive_editing() && kept.gate.is_none());
 }
 
+/// Binds `task` to a thread, which is told so.
+async fn owned_by_a_thread(task: i64) {
+    set(
+        "UPDATE tasks SET owner_environment_id = 'env-1', owner_thread_id = 'a' WHERE id = ?1",
+        task,
+    )
+    .await;
+    tasks::transaction(changed(task)).await.unwrap();
+}
+
+/// How often the owner was told of a gate after publication, once every send has ended.
+async fn attention_told(fake: &Fake) -> usize {
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    let gate = orbit_proto::conn::TaskEventKind::PostPublishAttention;
+    events
+        .iter()
+        .filter(|event| event.event_kind == gate && event.wake)
+        .count()
+}
+
+/// Feedback that waited for the publication opens the next gate while the task instance is awake, so no wake follows that
+/// could tell the owner later.
+#[laravel::test(app = app)]
+async fn waiting_feedback_tells_the_owner_of_an_awake_task_when_it_opens_the_gate(
+    _app: Application,
+) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    reviewed(&fake, task, 1, &approval_of(&sha(1))).await;
+    record_feedback(task, feedback()).await.unwrap();
+    assert_eq!(gate_of(task).await, "review_finished");
+    step(&fake, task, json!({"action": "publish"}))
+        .await
+        .unwrap();
+    published_now(&fake, task, &sha(1)).await;
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(attention_told(&fake).await, 1);
+}
+
+/// The Hub stopped between the publication and the gate: its start opens the gate and tells the owner.
+#[laravel::test(app = app)]
+async fn a_restart_that_opens_the_gate_for_waiting_feedback_tells_the_owner(_app: Application) {
+    let task = manual().await;
+    published(&tasks::find(task).await.unwrap()).await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    feedback::append(task, "review:5", "Handle an empty cart.")
+        .await
+        .unwrap();
+    reconcile(&fake.host()).await.unwrap();
+    assert_eq!(gate_of(task).await, "post_publish_attention");
+    assert_eq!(attention_told(&fake).await, 1);
+}
+
 fn red_ci(head: &Commit) -> GitHubFeedback {
     GitHubFeedback {
         source: FeedbackSource::Checks(head.clone()),

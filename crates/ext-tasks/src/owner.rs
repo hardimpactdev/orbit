@@ -34,7 +34,7 @@ pub(crate) const BUSY: &str = "tasks.owner_busy";
 /// The longest Conn environment or thread ID an owner takes.
 const ID_MAX: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct Owner {
     pub environment_id: String,
     pub thread_id: String,

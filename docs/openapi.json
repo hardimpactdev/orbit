@@ -44047,9 +44047,12 @@
               "unsaved_work",
               "blocker_ended",
               "merge_refused",
+              "owner_thread_missing",
+              "owner_thread_archived",
+              "owner_environment_missing",
               "unknown"
             ],
-            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `merge_refused`: GitHub permanently refused to merge or enqueue the pull request (for example missing `workflows` permission or a repository rule violation). `unknown`: another Hub version recorded a reason this one does not know."
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `merge_refused`: GitHub permanently refused to merge or enqueue the pull request (for example missing `workflows` permission or a repository rule violation). `owner_thread_missing`: the Conn thread that owns the task no longer exists. `owner_thread_archived`: that thread is archived and cannot be woken. `owner_environment_missing`: the Instance or node that thread is on was removed. `unknown`: another Hub version recorded a reason this one does not know."
           },
           "message": {
             "type": [

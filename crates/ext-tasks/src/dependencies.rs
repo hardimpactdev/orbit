@@ -434,8 +434,7 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
         }
         let requested = binding.as_ref().is_some_and(|b| b.requested);
         let flagged_otherwise = task
-            .attention
-            .as_ref()
+            .hold()
             .is_some_and(|a| a.reason != AttentionReason::BlockerEnded);
         if (!requested && flagged_otherwise) || !lifecycle::ready_to_queue(&task).await? {
             return Ok((false, None));

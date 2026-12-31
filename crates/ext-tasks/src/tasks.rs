@@ -55,7 +55,8 @@ struct TaskChanged {
     task_id: i64,
 }
 
-/// Invalidate the task list and detail.
+/// Invalidate the task list and detail, and tell the task's owner what changed ([`crate::deliveries`]). Called in the
+/// change's own transaction.
 pub(crate) async fn publish(kind: &'static str, task_id: i64) -> Result<(), Refusal> {
     live::publish(LiveEvent {
         kind,
@@ -63,7 +64,8 @@ pub(crate) async fn publish(kind: &'static str, task_id: i64) -> Result<(), Refu
         audience: Audience::Fleet,
         data: TaskChanged { task_id },
     })
-    .await
+    .await?;
+    crate::deliveries::observe(task_id).await
 }
 
 pub(crate) fn status_of(row: &Row) -> Result<TaskStatus, Refusal> {
@@ -1357,6 +1359,9 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
                 "A task's owner changes only until the task ends.",
             ));
         }
+        if task.owner != *owner && task.owner_unreachable() {
+            store::clear(task.id, now).await?;
+        }
         task.owner.clone_from(owner);
         crate::owner::check_slot(&task).await?;
         store::save(&task, now).await?;
@@ -1495,7 +1500,9 @@ pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
         }
         let gone = view(&task).await?;
         dependencies::task_deleting(id).await?;
+        crate::deliveries::deleting(&task).await?;
         store::delete(id).await?;
+        crate::deliveries::deleted(&task).await?;
         host.task_ended(id, TaskEnd::Deleted).await?;
         publish(DELETED, id).await?;
         Ok(gone)

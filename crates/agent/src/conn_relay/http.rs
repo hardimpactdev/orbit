@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::ActionError;
-use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, RunState, ThreadActivity, Usage, Work};
+use orbit_proto::conn::{
+    LineDiff, MAX_WORK_BYTES, RunState, TaskDelivery, ThreadActivity, Usage, Work,
+    workspace_project_id,
+};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
-    TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
+    TaskDeliverReply, TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -223,6 +226,52 @@ impl Session {
             }
             (StatusCode::CONFLICT, Some("environment_mismatch")) => Err(ENVIRONMENT_MISMATCH),
             _ => Err(DELIVERY_UNAVAILABLE),
+        }
+    }
+
+    /// Hands one task event to the owner thread's Conn Server. Only a refusal the same event meets again is permanent.
+    pub(super) async fn deliver_task(
+        &self,
+        http: &Client,
+        event: &TaskDelivery,
+    ) -> TaskDeliverReply {
+        use super::{ENVIRONMENT_MISMATCH, TASK_UNAVAILABLE, permanent, retryable};
+        const MAX_REPLY: usize = 64 * 1024;
+        let Ok(response) = http
+            .post(format!("{}/api/orbit/tasks/deliver", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(event)
+            .send()
+            .await
+        else {
+            return retryable(TASK_UNAVAILABLE);
+        };
+        let status = response.status();
+        // A body Conn Server cannot read has no reason: axum refuses it with one of these and its own text.
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return permanent("conn.invalid_event: Conn refused the task event as invalid");
+        }
+        let Ok(reply) =
+            orbit_http::read_bounded_json::<serde_json::Value>(response, MAX_REPLY).await
+        else {
+            return retryable(TASK_UNAVAILABLE);
+        };
+        match (status, reply["reason"].as_str()) {
+            (StatusCode::OK, _) => match (reply["posted"].as_bool(), reply["synced"].as_bool()) {
+                (Some(posted), Some(synced)) => TaskDeliverReply::Delivered { posted, synced },
+                _ => retryable(TASK_UNAVAILABLE),
+            },
+            (StatusCode::NOT_FOUND, Some("thread_not_found")) => {
+                permanent("conn.thread_missing: Conn could not find the thread")
+            }
+            (StatusCode::CONFLICT, Some("thread_archived")) => {
+                permanent("conn.thread_archived: The thread is archived")
+            }
+            (StatusCode::CONFLICT, Some("environment_mismatch")) => permanent(ENVIRONMENT_MISMATCH),
+            _ => retryable(TASK_UNAVAILABLE),
         }
     }
 
@@ -909,19 +958,6 @@ fn selection_applied(
     }
 }
 
-/// The project id of the task checkout at `workspace`, the path Conn Server sees: Conn Server's own id for a
-/// project root (`conn-engine` `project_id`, FNV-1a 64 of the root). It is the id the retired `project add` gave
-/// the checkout's row, so an Instance that still has that row keeps its threads under it, and an Instance without
-/// one names the same id on every launch, as a retried launch must.
-fn workspace_project_id(workspace: &str) -> String {
-    let hash = workspace
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    format!("project:{hash:016x}")
-}
-
 async fn mcp_send(request: RequestBuilder) -> Result<Response, String> {
     let response = request
         .send()
@@ -1317,18 +1353,5 @@ mod tests {
             }
         }
         assert_eq!(calls.last().unwrap().0, "orbit_review_ready");
-    }
-
-    /// The ids `conn-engine` `project_id` gives these roots, the ids `project add` gave their rows.
-    #[test]
-    fn the_workspace_project_id_is_conn_servers_id_for_the_root() {
-        assert_eq!(
-            workspace_project_id("/srv/workspace"),
-            "project:697001a97dde0d09"
-        );
-        assert_eq!(
-            workspace_project_id("/Users/Shared/srv/workspace"),
-            "project:50f7c518676ca542"
-        );
     }
 }

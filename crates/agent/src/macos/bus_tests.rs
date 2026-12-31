@@ -713,6 +713,16 @@ fn mac_calls() -> Vec<(&'static str, Value)> {
                 "instance_id": 7, "environment_id": "env", "thread_id": "thread", "annotation_id": 5, "revision": 1,
             }),
         ),
+        (
+            kind::TASK_DELIVER,
+            json!({"instance_id": 7, "event": {
+                "environmentId": "env", "threadId": "thread", "eventKey": "task:5:seq:9:merged", "sequence": 9,
+                "eventKind": "merged", "wake": true,
+                "task": {"taskId": 5, "taskKey": "ACME-3", "projectSlug": "acme", "title": "Fix the menu",
+                    "mode": "manual", "status": "completed", "stage": "completed", "chainComplete": true,
+                    "needsAttention": false, "updatedAt": "2026-01-01T00:00:00Z"},
+            }}),
+        ),
         (kind::TASK_REVIEW_READY, json!({})),
         (
             kind::PROCESS_LOGS,

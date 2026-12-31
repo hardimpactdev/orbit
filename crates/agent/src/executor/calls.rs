@@ -48,6 +48,13 @@ impl Handler for Calls {
         self.3.annotation_deliver(call, self.host_prompt()).await
     }
 
+    async fn task_deliver(
+        &self,
+        call: orbit_proto::rpc::TaskDeliver,
+    ) -> Result<orbit_proto::rpc::TaskDeliverReply, String> {
+        Ok(self.3.task_deliver(call, self.host_prompt()).await)
+    }
+
     async fn model_catalog_deliver(
         &self,
         call: orbit_proto::rpc::ModelCatalogDeliver,

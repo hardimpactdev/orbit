@@ -42,7 +42,7 @@ pub(super) async fn release(id: i64, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-/// A single pass over deliveries owned by the newly reachable environments.
+/// A single pass over deliveries owned by the newly reachable environments, those of enabled extensions included.
 pub(crate) enum Resend {
     Node(String),
     Instance(i64),
@@ -53,51 +53,71 @@ impl Resend {
         if let Err(error) = laravel::db::after_commit(move || async move {
             laravel::task::spawn(async move {
                 if let Err(error) = self.run().await {
-                    tracing::warn!(%error, "could not resend pending annotation deliveries");
+                    tracing::warn!(%error, "could not resend pending deliveries");
                 }
             });
             Ok(())
         })
         .await
         {
-            tracing::warn!(%error, "could not schedule annotation resend");
+            tracing::warn!(%error, "could not schedule a resend");
         }
     }
 
     async fn run(self) -> Result<()> {
-        // Snapshot once so transient failures stay ready for the next trigger. The send
-        // rechecks each revision in case an earlier call took time or the owner changed.
-        let rows = match self {
-            Self::Node(node) => {
-                sql("SELECT annotation_id, revision FROM annotation_deliveries
-                 WHERE state = 'ready' AND environment_id IN (
-                     SELECT environment_id FROM conn_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)
-                     UNION ALL
-                     SELECT environment_id FROM conn_node_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)
-                 ) ORDER BY created_at, annotation_id")?
-                .bind(node)
-                .select()
-                .await?
-            }
-            Self::Instance(id) => {
-                sql("SELECT annotation_id, revision FROM annotation_deliveries
-                 WHERE state = 'ready' AND environment_id IN (
-                     SELECT environment_id FROM conn_environments WHERE instance_id = ?1
-                 ) ORDER BY created_at, annotation_id")?
-                .bind(id)
-                .select()
-                .await?
-            }
-        };
-        for row in rows {
-            let id = row.try_get(0)?;
-            let revision = row.try_get(1)?;
-            if let Err(error) = send(id, revision).await {
-                tracing::warn!(id, revision, %error, "annotation delivery remains pending");
-            }
+        let environments = self.environments().await?;
+        if environments.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Side by side: an annotation that waits for its answer holds up no other delivery.
+        let (annotations, ()) = tokio::join!(
+            resend(&environments),
+            crate::extensions::tell_conn_servers_returned(&environments)
+        );
+        annotations
     }
+
+    /// The Conn environments that may answer again.
+    async fn environments(self) -> Result<Vec<String>> {
+        let query = match self {
+            Self::Node(node) => sql(
+                "SELECT environment_id FROM conn_environments
+                 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND environment_id IS NOT NULL
+                 UNION
+                 SELECT environment_id FROM conn_node_environments
+                 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND environment_id IS NOT NULL",
+            )?
+            .bind(node),
+            Self::Instance(id) => sql("SELECT environment_id FROM conn_environments
+                 WHERE instance_id = ?1 AND environment_id IS NOT NULL")?
+            .bind(id),
+        };
+        query
+            .select()
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect()
+    }
+}
+
+async fn resend(environments: &[String]) -> Result<()> {
+    // Snapshot once so transient failures stay ready for the next trigger. The send
+    // rechecks each revision in case an earlier call took time or the owner changed.
+    let rows = sql("SELECT annotation_id, revision FROM annotation_deliveries
+         WHERE state = 'ready' AND environment_id IN (SELECT value FROM json_each(?1))
+         ORDER BY created_at, annotation_id")?
+    .bind(crate::db::json_list(environments)?)
+    .select()
+    .await?;
+    for row in rows {
+        let id = row.try_get(0)?;
+        let revision = row.try_get(1)?;
+        if let Err(error) = send(id, revision).await {
+            tracing::warn!(id, revision, %error, "annotation delivery remains pending");
+        }
+    }
+    Ok(())
 }
 
 async fn queue(id: i64, revision: i64) -> Result<()> {

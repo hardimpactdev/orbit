@@ -570,7 +570,7 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
             }),
         )
         .await?;
-    } else if status.active() && (!held || row.attention.is_none()) {
+    } else if status.active() && (!held || row.hold().is_none()) {
         // Merged early: the running agents are not stopped silently; the operator decides.
         tasks::transaction(async {
             store::sql(
