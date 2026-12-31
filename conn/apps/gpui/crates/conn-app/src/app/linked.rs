@@ -1500,7 +1500,7 @@ impl ConnMacApp {
     }
 
     /// The Hub's nodes and ready VMs, as Devices shows them. Neither needs a connected server.
-    fn device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
+    pub(super) fn device_fleet(&mut self) -> conn_panel_device::DeviceFleet {
         let current = self
             .context_environment()
             .unwrap_or_else(|| self.primary_environment_id());
@@ -1574,7 +1574,8 @@ impl ConnMacApp {
     pub(super) fn sync_device_fleet(&mut self, cx: &mut Context<'_, Self>) {
         let fleet = self.device_fleet();
         self.right_panel
-            .update(cx, |panel, cx| panel.set_device_fleet(fleet, cx));
+            .update(cx, |panel, cx| panel.set_device_fleet(fleet.clone(), cx));
+        self.update_panel_windows(cx, |view, cx| view.set_fleet(&fleet, cx));
     }
 
     /// Points the chat and the right panel at the connection of what is open, when that moved to
@@ -1953,6 +1954,8 @@ impl ConnMacApp {
         let primary = self.save_primary_shell(true);
         let linked = self.linked_on_quit();
         let panels = self.thread_panels_on_quit(cx);
+        // Quitting keeps the panel windows: they come back with the next launch.
+        self.flush_panel_windows_now(cx);
         let session = self.session_state_on_quit(cx);
         async move {
             let primary = async move {

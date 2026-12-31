@@ -403,6 +403,11 @@ impl ConnMacApp {
             self.consume_keystroke(cx);
             return;
         }
+        // The menu of a panel's tab, wherever the keyboard is.
+        if keystroke.key == "escape" && self.dismiss_panel_tab_menu(cx) {
+            self.consume_keystroke(cx);
+            return;
+        }
         if self.thread_menu.is_some() && self.thread_menu_focus.is_focused(window) {
             if let Some(key) = menu_key(&keystroke.key, mods)
                 && self.thread_menu_key(key, keystroke.modifiers.shift, window, cx)

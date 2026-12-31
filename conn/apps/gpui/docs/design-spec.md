@@ -25,6 +25,25 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |
 
+### Panel windows
+
+A group of panels in a window of its own (`panels/window.rs`). The bar and the edge around the card are the outer shell, and the card is opaque.
+
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Window corners | the system's own | `16px` on macOS 27. Conn neither sets nor draws the window's shape |
+| Bar | `36px` | `4px`, the tabs' `28px`, `4px`. The card starts right under it |
+| Card | `2px` from the window's left, right and bottom edge, `14px` corners | `16px - 2px`, so the curves are parallel, and the containers in a panel have `14px - 4px`. No line around it. With the bar hidden the `2px` are at the top too. Pages are cut to it by `CardClip`, without the `0.5px` card edge |
+| Close button | centre `20px` from the left, `18px` from the top | `traffic_light_position` `(13, 11)`: right over Browser's Back |
+| First tab | `82px` | Tabs and "+" have `10px` corners, `4px` between them, and "+" is `28px`. One panel alone is the window's title: no shape, cross or menu |
+| Bare end of the bar | at least `28px` | It moves the window, as the title does; a double click zooms it |
+| Smallest window | `360px` by `280px` | The first opens at about `1000px` by `720px` |
+
+- **Material:** the main window's (`vibrancy.rs`), always in its active state, as such a window mostly stands on a second display. The main window's follows its window. In light the shell is opaque in both.
+- **Muted names and icons in the bar** are `#bcbec0` in dark (`chrome::muted_on_window_bar`), as the usual muted grey is too weak on glass over a bright desktop. The main window keeps its own.
+- **Shared with a thread's strip:** the tabs, how they are dragged and scroll, and the rows of the "+" menu (`header::render_tab_strip`, `header::render_add_menu`).
+- **Check on a live window:** `scripts/panel-window-live.py` asks a running automation build what AppKit has for its windows.
+
 ### Frosted macOS Surfaces
 - **Outer frame:** in dark, the macOS native vibrancy material tinted with `--shell-fill` (`sidebar 92% + fg` at `60%`). In light, opaque `sidebar 95% + fg` (`#eeeeee`), so the gaps between light cards show over any wallpaper; the shared `--shell-fill` token, which Conn for iPhone reads too, is unchanged. Muted text and icons in the headers are `8%` darker in light, for `4.5:1`. Reduce Transparency makes the dark fill opaque.
 - **Inner cards (`shell-inner-panel`):** the thread list, the thread, the right panel and the two cards of Settings have one fill (`chrome::card_fill`), a `76%` tint of `--shell-card` (`= --sidebar`) over the outer frame. In light it is opaque (`#fbfbfb`). Reduce Transparency falls back to opaque `--shell-card`.

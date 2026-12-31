@@ -483,6 +483,41 @@ pub(crate) async fn run(
                 .map_err(|e| e.to_string())?;
             }
         }
+        // The panel windows enter or leave full screen, or zoom and back.
+        "panel-windows" => {
+            let full_screen = text(cmd, "do") == "full-screen";
+            cx.update(|cx| {
+                for handle in cx.windows() {
+                    if crate::panels::window::window_view(handle, cx).is_some() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            if full_screen {
+                                window.toggle_fullscreen();
+                            } else {
+                                window.zoom_window();
+                            }
+                        });
+                    }
+                }
+            });
+            Ok(json!("ok"))
+        }
+        // What AppKit has for each window: only a live one can tell.
+        "windows" => {
+            let windows = cx.update(|cx| {
+                let mut windows = Vec::new();
+                for handle in cx.windows() {
+                    let panels = crate::panels::window::window_view(handle, cx).is_some();
+                    let facts =
+                        handle.update(cx, |_, window, _| crate::window_buttons::facts(window));
+                    if let Ok(Some(mut facts)) = facts {
+                        facts["panelWindow"] = json!(panels);
+                        windows.push(facts);
+                    }
+                }
+                windows
+            });
+            Ok(json!(windows))
+        }
         "theme" => {
             let id = text(cmd, "id").to_owned();
             let ok = app

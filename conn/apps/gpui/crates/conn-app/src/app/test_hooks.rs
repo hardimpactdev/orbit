@@ -33,9 +33,18 @@ impl ConnMacApp {
             std::sync::Arc::from(addons);
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel
-            .update(cx, |panel, _| panel.set_addons_for_test(shared));
+            .update(cx, |panel, _| panel.set_addons_for_test(shared.clone()));
+        self.update_panel_windows(cx, |view, cx| view.set_addons(shared.clone(), cx));
         self.schedule_recovered_panel_retry(cx);
         cx.notify();
+    }
+
+    /// The quit hook's saves, as `cx.quit()` runs them.
+    pub(crate) fn quit_saves_for_test(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        self.quit_saves(cx)
     }
 
     pub(crate) fn pending_recovered_panel_owners_for_test(

@@ -12,25 +12,15 @@
 use conn_state::thread_tabs::Destination;
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab, RightPanelTabs};
 use gpui_kit::{Context, Entity, Window};
-use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::ConnMacApp;
 use crate::panels::MISSION_CONTROL_MISSING;
 use crate::panels::addons::MISSION_CONTROL_ADDON_ID;
 use crate::panels::pull_request_open::{
-    PullRequestCall, PullRequestError, PullRequestFailure, PullRequestTarget,
+    AskedPage, Opened, PullRequestCall, PullRequestError, PullRequestFailure, PullRequestTarget,
 };
-use crate::panels::web_panel::{
-    HostActionAnswer, HostActionFailure, PAGE_LOAD_WAIT_TIMEOUT, TOOL_CALL_TIMEOUT,
-    ToolCallContextScope, WebPanelHost,
-};
-
-/// How long a page that is not there yet may take to load.
-const LOAD_WAIT: std::time::Duration = PAGE_LOAD_WAIT_TIMEOUT.saturating_mul(2);
-
-/// What Mission Control showed, or why the pull request is not there.
-type Opened = Result<Value, PullRequestFailure>;
+use crate::panels::web_panel::{HostActionAnswer, HostActionFailure, WebPanelHost};
 
 impl ConnMacApp {
     /// Opens a linked pull request in the thread that shows. A failure shows in its panel.
@@ -118,20 +108,10 @@ impl ConnMacApp {
             panel.begin_pull_request(owner.clone(), call.clone(), cx)
         });
         let page = self.mission_control_page(owner.as_ref(), shown, &call, window, cx);
-        let waits = page.as_ref().map(|page| {
-            page.update(cx, |page, cx| {
-                page.make_page_for_agent(cx);
-                if page.page_needs_load() {
-                    // Nothing else would load it. There is no document that could hold text.
-                    page.reload(cx);
-                }
-                (
-                    page.wait_for_tools(LOAD_WAIT, cx),
-                    page.wait_for_load(LOAD_WAIT, cx),
-                )
-            })
-        });
-        let waits = waits.map_err(Clone::clone);
+        let asked = page
+            .as_ref()
+            .map(|page| AskedPage::new(page, cx))
+            .map_err(Clone::clone);
         let page = page.map(|page| page.downgrade());
         let profile = self.tab_sync.profile;
         cx.spawn(async move |this, cx| {
@@ -141,40 +121,10 @@ impl ConnMacApp {
                 })
                 .unwrap_or_default()
             };
-            let outcome: Opened = async {
-                // A page that reports no tools in time still gets the call: it answers for itself.
-                let (tools, loaded) = waits?;
-                let offered = tools.await.ok().flatten();
-                let _ = loaded.await;
-                let page = page.as_ref().map_err(Clone::clone)?;
-                if !latest(cx) {
-                    return Err(call.failed(PullRequestError::Superseded));
-                }
-                if offered.is_some_and(|tools| !call.offered_by(&tools)) {
-                    return Err(call.failed(PullRequestError::Failed).because(
-                        "This Mission Control cannot open pull requests yet. Update the Orbit panel.",
-                    ));
-                }
-                let args = call.args.clone();
-                let answer = page.update(cx, |page, cx| {
-                    let any = ToolCallContextScope::Any;
-                    (!page.is_loading(cx))
-                        .then(|| page.invoke_tool_with(call.tool, args, TOOL_CALL_TIMEOUT, any, cx))
-                });
-                let gone = || call.failed(PullRequestError::Superseded);
-                let answer = answer
-                    .map_err(|_| gone())?
-                    .ok_or_else(|| call.failed(PullRequestError::Timeout))?;
-                let answer = answer.await.map_err(|_| gone())?;
-                if !latest(cx) {
-                    return Err(gone());
-                }
-                match answer {
-                    Ok(answer) => call.proven_by(&answer),
-                    Err(error) => Err(call.failed(PullRequestError::of_call(&error))),
-                }
-            }
-            .await;
+            let outcome: Opened = match asked {
+                Ok(asked) => asked.open(&call, latest, cx).await,
+                Err(failure) => Err(failure),
+            };
             let outcome = this
                 .update(cx, |app, cx| {
                     let outcome = outcome.and_then(|answer| {

@@ -337,6 +337,17 @@ pub fn is_http_or_https_url(raw: &str) -> bool {
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
+/// Why a page in a window of its own gets no answer to [`HostPanelAction::needs_thread`].
+pub const NO_THREAD: &str = "This panel is in a window of its own and belongs to no thread.";
+
+impl HostPanelAction {
+    /// Whether the action reaches the composer or the Diff of the thread its panel belongs to.
+    #[must_use]
+    pub fn needs_thread(&self) -> bool {
+        matches!(self, Self::SendPrompt { .. } | Self::OpenPullRequestCode(_))
+    }
+}
+
 /// Validates the bridge switch and payload invariants for a [`HostPanelAction`]. Any bridged
 /// panel may call any host action; URLs, prompts and ids keep their checks.
 pub fn validate_host_action(

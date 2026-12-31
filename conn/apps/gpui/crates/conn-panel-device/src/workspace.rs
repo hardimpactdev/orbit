@@ -510,11 +510,13 @@ fn render_controls_bar(
         .child(buttons)
         .child(actions)
         .child(div().flex_1())
-        .child(
-            chrome::bar_group(tokens)
-                .child(annotate.test_support())
-                .child(render_queue_button(panel, cx)),
-        );
+        .when(panel.annotates, |bar| {
+            bar.child(
+                chrome::bar_group(tokens)
+                    .child(annotate.test_support())
+                    .child(render_queue_button(panel, cx)),
+            )
+        });
     bar.test_support()
 }
 

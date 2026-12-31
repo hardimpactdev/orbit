@@ -59,6 +59,44 @@ pub(crate) struct SavedWindowBounds {
     pub(crate) display_uuid: Option<String>,
 }
 
+impl SavedWindowBounds {
+    /// The same place, as a panel group keeps it.
+    #[must_use]
+    pub(crate) fn into_group(self) -> conn_state::GroupWindowBounds {
+        use conn_state::GroupWindowMode;
+        conn_state::GroupWindowBounds {
+            mode: match self.mode {
+                SavedWindowMode::Windowed => GroupWindowMode::Windowed,
+                SavedWindowMode::Maximized => GroupWindowMode::Maximized,
+                SavedWindowMode::Fullscreen => GroupWindowMode::Fullscreen,
+            },
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            display_uuid: self.display_uuid,
+        }
+    }
+
+    /// Where a panel group's window was.
+    #[must_use]
+    pub(crate) fn from_group(bounds: &conn_state::GroupWindowBounds) -> Self {
+        use conn_state::GroupWindowMode;
+        Self {
+            mode: match bounds.mode {
+                GroupWindowMode::Windowed => SavedWindowMode::Windowed,
+                GroupWindowMode::Maximized => SavedWindowMode::Maximized,
+                GroupWindowMode::Fullscreen => SavedWindowMode::Fullscreen,
+            },
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            display_uuid: bounds.display_uuid.clone(),
+        }
+    }
+}
+
 /// Where the reader was in one thread's timeline: the top visible entry and how far into it the
 /// viewport starts (`ReadingPosition`). A thread scrolled to the bottom has none.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -512,31 +550,43 @@ pub(crate) fn resolve_startup_window_bounds(
         );
     }
 
-    if let Some(saved) = saved {
-        let displays = cx.displays();
-        let primary_id = cx.primary_display().map(|d| d.id());
-        let rects: Vec<DisplayRect> = displays
-            .iter()
-            .map(|display| {
-                let visible = display.visible_bounds();
-                DisplayRect {
-                    uuid: display.uuid().ok().map(|u| u.to_string()),
-                    x: f32::from(visible.origin.x),
-                    y: f32::from(visible.origin.y),
-                    width: f32::from(visible.size.width),
-                    height: f32::from(visible.size.height),
-                    is_primary: Some(display.id()) == primary_id,
-                }
-            })
-            .collect();
-        if let Some(restored) = clamp_window_bounds(saved, &rects, min_width, min_height) {
-            let display_id = displays.get(restored.display_index).map(|d| d.id());
-            return (restored.to_gpui_window_bounds(), display_id);
-        }
+    if let Some(placed) =
+        saved.and_then(|saved| place_on_displays(saved, min_width, min_height, cx))
+    {
+        return placed;
     }
 
     let centered = Bounds::centered(None, size(px(default_width), px(default_height)), cx);
     (WindowBounds::Windowed(centered), None)
+}
+
+/// `saved` on the displays attached now ([`clamp_window_bounds`]), ready for `WindowOptions`.
+#[must_use]
+pub(crate) fn place_on_displays(
+    saved: &SavedWindowBounds,
+    min_width: f32,
+    min_height: f32,
+    cx: &App,
+) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let displays = cx.displays();
+    let primary_id = cx.primary_display().map(|d| d.id());
+    let rects: Vec<DisplayRect> = displays
+        .iter()
+        .map(|display| {
+            let visible = display.visible_bounds();
+            DisplayRect {
+                uuid: display.uuid().ok().map(|u| u.to_string()),
+                x: f32::from(visible.origin.x),
+                y: f32::from(visible.origin.y),
+                width: f32::from(visible.size.width),
+                height: f32::from(visible.size.height),
+                is_primary: Some(display.id()) == primary_id,
+            }
+        })
+        .collect();
+    let restored = clamp_window_bounds(saved, &rects, min_width, min_height)?;
+    let display_id = displays.get(restored.display_index).map(|d| d.id());
+    Some((restored.to_gpui_window_bounds(), display_id))
 }
 
 /// Captures the live window's current bounds, mode, and display UUID for persistence.

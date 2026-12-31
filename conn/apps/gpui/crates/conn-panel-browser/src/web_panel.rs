@@ -1386,6 +1386,8 @@ pub struct WebPanelHost {
     retry_focus: gpui_kit::FocusHandle,
     calls: usize,
     pub last_used: std::time::Instant,
+    /// The panel is in a window of its own ([`Self::belong_to_no_thread`]).
+    without_thread: bool,
     /// Whether the panel has a tab open in its thread, so its page stays alive while hidden.
     /// A host without one was mounted only for an agent and may be released when idle.
     tab_open: bool,
@@ -1709,6 +1711,7 @@ impl WebPanelHost {
             next_tool_call_id: 1,
             calls: 0,
             last_used: std::time::Instant::now(),
+            without_thread: false,
             tab_open: false,
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
@@ -2184,6 +2187,9 @@ impl WebPanelHost {
         );
         let visible = self.surface.read(cx).is_visible();
         surface.update(cx, |surface, cx| {
+            if self.without_thread {
+                surface.withhold_from_annotator();
+            }
             surface.set_visible(visible, cx);
             if let Some(recorded) = &self.recovered
                 && let (Some(incarnation), Some(page)) =
@@ -2704,6 +2710,11 @@ impl WebPanelHost {
                     return;
                 }
                 let outcome = match checked {
+                    Ok(()) if self.without_thread && action.needs_thread() => {
+                        ForwardOutcome::Forbidden {
+                            message: super::web_host_bridge::NO_THREAD.to_owned(),
+                        }
+                    }
                     Ok(()) => {
                         cx.emit(WebPanelEvent::HostAction(action));
                         ForwardOutcome::Ok {
@@ -3429,6 +3440,21 @@ impl WebPanelHost {
         if self.page_loaded {
             self.push_theme(cx);
         }
+    }
+
+    /// The panel is in a window of its own: its page hears that an action on a thread cannot be
+    /// done, and the Annotator is not offered the page, as there is no thread for a pin.
+    pub fn belong_to_no_thread(&mut self, cx: &mut Context<'_, Self>) {
+        self.without_thread = true;
+        self.surface
+            .update(cx, |surface, _| surface.withhold_from_annotator());
+    }
+
+    /// Whether the Annotator is offered the page.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offers_annotator_for_test(&self, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).offers_annotator()
     }
 
     /// Syncs the active Orbit environment id to the docked debug toolbar (when present).

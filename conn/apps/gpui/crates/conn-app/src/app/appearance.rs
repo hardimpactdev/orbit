@@ -182,6 +182,7 @@ impl ConnMacApp {
             .update(cx, |chat, cx| chat.set_tokens(tokens.clone(), cx));
         self.right_panel
             .update(cx, |panel, cx| panel.set_tokens(tokens.clone(), cx));
+        self.update_panel_windows(cx, |view, cx| view.set_tokens(&tokens, cx));
         if let Some(modal) = &self.settings_modal {
             let theme_id = self.theme_id.clone();
             modal.update(cx, |m, cx| m.set_tokens(theme_id, tokens.clone(), cx));

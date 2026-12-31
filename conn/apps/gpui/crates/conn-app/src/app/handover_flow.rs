@@ -54,6 +54,8 @@ pub(super) struct HandoverSlot {
     pub(super) state: HandoverUiState,
     /// The agent wait, the outgoing handover, or the guest's readiness and commit.
     pub(super) task: Option<Task<()>>,
+    /// The question whether to restart, while it is open ([`ConnMacApp::ask_before_restart`]).
+    asking: Option<Task<()>>,
     /// The new copy's wait for the old process to exit, then its placeholder's.
     exclusive_task: Option<Task<()>>,
     /// The new copy's control socket, started once the old process has exited.
@@ -259,7 +261,7 @@ impl ConnMacApp {
     /// click would, once it revalidates. Without a usable warm guest nothing happens (an
     /// automatic reload never restarts cold).
     pub(super) fn start_auto_handover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.session_saves.quitting || !handover::exclusive() {
+        if self.session_saves.quitting || !handover::exclusive() || self.has_panel_windows(cx) {
             return;
         }
         let started = Instant::now();
@@ -273,9 +275,43 @@ impl ConnMacApp {
         }
     }
 
+    /// A panel window is open, which no handover carries over yet: the update restarts Conn, and
+    /// the pages of all windows and threads load again. So nothing happens before the user agrees.
+    fn ask_before_restart(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.handover.state = HandoverUiState::Idle;
+        cx.notify();
+        if self.handover.asking.is_some() {
+            return;
+        }
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Info,
+            "Restart Conn for the update?",
+            Some(
+                "Panels are open in windows of their own, so this update restarts Conn. The pages \
+                 of all windows and threads load again: text typed in them is lost, and what runs \
+                 in them stops.",
+            ),
+            &["Restart now", "Not now"],
+            cx,
+        );
+        self.handover.asking = Some(cx.spawn_in(window, async move |this, cx| {
+            let restart = answer.await == Ok(0);
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.handover.asking = None;
+                if restart {
+                    app.restart_for_update(window, cx);
+                }
+            });
+        }));
+    }
+
     /// Hands over to the new version when this window can, else restarts as before.
     fn start_handover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.session_saves.quitting || !handover::exclusive() {
+            return;
+        }
+        if self.has_panel_windows(cx) {
+            self.ask_before_restart(window, cx);
             return;
         }
         let clicked = Instant::now();
@@ -299,7 +335,7 @@ impl ConnMacApp {
                 return;
             }
         }
-        let Some((bundle, below, frame, nonce)) = self.handover_spot(window) else {
+        let Some((bundle, below, frame, nonce)) = self.handover_spot(window, cx) else {
             self.handover.task = None;
             cx.notify();
             self.restart_for_update(window, cx);
@@ -443,8 +479,16 @@ impl ConnMacApp {
     }
 
     /// The running bundle, this window's number and frame and a nonce, when the window can hand
-    /// over: a visible, plain window of a bundle still at its launch path, outside automation.
-    fn handover_spot(&self, window: &Window) -> Option<(PathBuf, i64, handover::Frame, String)> {
+    /// over: a visible, plain window of a bundle still at its launch path, outside automation, and
+    /// no panel window beside it.
+    fn handover_spot(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> Option<(PathBuf, i64, handover::Frame, String)> {
+        if self.has_panel_windows(cx) {
+            return None;
+        }
         if cfg!(test) || std::env::var_os("CONN_GPUI_AUTOMATION").is_some() {
             return None;
         }
@@ -456,16 +500,22 @@ impl ConnMacApp {
         Some((bundle, below, frame, handover::new_nonce()?))
     }
 
-    /// Writes session state (with the live focus), drafts, sidebar and panels now.
+    /// Writes session state (with the live focus), drafts, sidebar, panels and panel windows now.
+    /// Whether all of it is on disk.
     pub(super) fn flush_all_state_now(
         &mut self,
         window: Option<&Window>,
         cx: &mut Context<'_, Self>,
-    ) {
-        self.flush_session_state_now(window, cx);
-        self.flush_drafts_sync(cx);
-        self.sidebar.save();
-        self.flush_thread_panels_sync(cx);
+    ) -> bool {
+        [
+            self.flush_session_state_now(window, cx),
+            self.flush_drafts_sync(cx),
+            self.sidebar.save(),
+            self.flush_thread_panels_sync(cx),
+            self.flush_panel_windows_now(cx),
+        ]
+        .into_iter()
+        .all(|saved| saved)
     }
 
     /// READY came and the new copy verified: writes the last state and stops writing, refreshes
@@ -795,20 +845,24 @@ impl ConnMacApp {
     }
 
     /// The window's spot for a pre-warm (as a click's).
-    fn prewarm_spot(&self, window: &Window) -> Option<(PathBuf, i64, handover::Frame, String)> {
+    fn prewarm_spot(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> Option<(PathBuf, i64, handover::Frame, String)> {
         #[cfg(test)]
-        if PREWARM_SPOT_FOR_TEST.with(std::cell::Cell::get) {
+        if PREWARM_SPOT_FOR_TEST.with(std::cell::Cell::get) && !self.has_panel_windows(cx) {
             let frame = handover::Frame::new(0.0, 0.0, 1280.0, 800.0)?;
             let bundle = PathBuf::from("/nonexistent/Conn.app");
             return Some((bundle, 1, frame, handover::new_nonce()?));
         }
-        self.handover_spot(window)
+        self.handover_spot(window, cx)
     }
 
     /// After an update poll: pre-warms the installed update, keeps the warm guest, or retires
     /// it ([`prewarm::Planner::decide`]).
     pub(super) fn reconcile_prewarm(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let eligible = self.prewarm_spot(window).is_some();
+        let eligible = self.prewarm_spot(window, cx).is_some();
         self.reconcile_prewarm_at(eligible, Instant::now(), window, cx);
     }
 
@@ -868,7 +922,7 @@ impl ConnMacApp {
         if self.handover.prewarm.is_some() || !handover::exclusive() {
             return;
         }
-        let Some((bundle, below, frame, nonce)) = self.prewarm_spot(window) else {
+        let Some((bundle, below, frame, nonce)) = self.prewarm_spot(window, cx) else {
             return;
         };
         let pid = std::process::id();
@@ -2077,6 +2131,7 @@ impl ConnMacApp {
             }
         }
         self.sync_preview_host(cx);
+        self.restore_panel_windows(cx);
         // Deep links that came while this copy was a guest: this copy owns the app now.
         let links = std::mem::take(&mut self.handover.deferred_deep_links);
         for url in &links {

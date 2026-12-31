@@ -241,8 +241,8 @@ impl ConnMacApp {
     }
 
     /// Writes `thread-panels.json` synchronously on the calling thread when dirty (used right
-    /// before relaunching for an update).
-    pub(super) fn flush_thread_panels_sync(&mut self, cx: &mut Context<'_, Self>) {
+    /// before relaunching for an update). Whether the panels are on disk.
+    pub(super) fn flush_thread_panels_sync(&mut self, cx: &mut Context<'_, Self>) -> bool {
         self.panel_saves.scheduled = None;
         let Some(path) = self
             .panel_saves
@@ -250,7 +250,7 @@ impl ConnMacApp {
             .clone()
             .filter(|_| crate::handover::saves_allowed())
         else {
-            return;
+            return true;
         };
         self.note_pages(cx);
         let layout = self.current_thread_panels(cx);
@@ -258,12 +258,15 @@ impl ConnMacApp {
         if self.panel_saves.in_flight.is_none()
             && self.panel_saves.written.as_ref() == Some(&layout)
         {
-            return;
+            return true;
         }
-        if write_layout_in_order(&path, &layout.to_json(), next_write()) == Some(true) {
+        let landed = write_layout_in_order(&path, &layout.to_json(), next_write());
+        if landed == Some(true) {
             self.panel_saves.written = Some(layout);
             self.panel_saves.dirty = false;
         }
+        // One that a newer write overtook is on disk in that.
+        landed.unwrap_or(true)
     }
 
     fn schedule_thread_panel_save(&mut self, delay: Duration, cx: &mut Context<'_, Self>) {
@@ -511,14 +514,14 @@ impl ConnMacApp {
 static NEWEST_WRITE: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 static WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn next_write() -> u64 {
+pub(super) fn next_write() -> u64 {
     WRITE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Writes `json` unless a newer write of `path` landed already (a background write that runs
 /// after a synchronous flush): `None` then, else whether it landed. Writes run one at a time,
 /// so a flush returns after any write in flight.
-fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
+pub(super) fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
     let mut newest = NEWEST_WRITE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -534,7 +537,7 @@ fn write_layout(path: &Path, json: &str) -> bool {
     match conn_ui::prefs::write_private_file(path, json) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("could not save thread panels: {error}");
+            eprintln!("could not save {}: {error}", path.display());
             false
         }
     }

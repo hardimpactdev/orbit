@@ -572,7 +572,7 @@ fn forward_number(
 }
 
 /// What that page hears back: the status and the body.
-fn forward_reply(service: &AutoService, id: u64) -> Option<(u16, Value)> {
+pub(super) fn forward_reply(service: &AutoService, id: u64) -> Option<(u16, Value)> {
     use conn_panel_browser::panel_service::ShellToService;
     service
         .sent()

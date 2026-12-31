@@ -108,6 +108,8 @@ pub struct DevicePanel {
 
     // Shared project annotations queue & click-to-annotate state.
     pub(crate) annotations: AnnotationUiState,
+    /// Whether the screen of a device can be annotated: not where no thread could have the pin.
+    annotates: bool,
 
     // Virtual Machines list and the open Mac VM screen (`vm_screen.rs`).
     vm: vm_screen::VmState,
@@ -230,8 +232,22 @@ impl DevicePanel {
             screenshot_error: None,
             screenshot_notice: None,
             annotations,
+            annotates: true,
             vm,
         }
+    }
+
+    /// The panel is in a window of its own: it offers no annotations, as there is no thread for
+    /// a pin.
+    pub fn withhold_annotations(&mut self) {
+        self.annotates = false;
+    }
+
+    /// Whether the panel offers annotations.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn annotates_for_test(&self) -> bool {
+        self.annotates
     }
 
     pub fn sync_annotations(

@@ -131,7 +131,7 @@ pub struct WindowPanel {
 
 impl WindowPanel {
     fn new(kind: RightPanelTab, destination: Option<Destination>) -> Result<Self, PanelRefused> {
-        if !allows(&kind) {
+        if !opens_in_window(&kind) {
             return Err(PanelRefused::Kind);
         }
         if !leads_to(&kind, destination.as_ref()) {
@@ -162,8 +162,9 @@ impl WindowPanel {
     }
 }
 
-/// Whether a panel of `kind` works without a thread.
-fn allows(kind: &RightPanelTab) -> bool {
+/// Whether a panel of `kind` works without a thread, so a [`WindowGroup`] can hold it.
+#[must_use]
+pub fn opens_in_window(kind: &RightPanelTab) -> bool {
     match kind {
         RightPanelTab::Browser | RightPanelTab::Database | RightPanelTab::Device => true,
         RightPanelTab::Addon(id) => {
@@ -536,7 +537,7 @@ fn read_panel(saved: &Value) -> Option<WindowPanel> {
     if RightPanelTab::names_retired_pull_requests(saved.get("kind")?.as_str()?) {
         return None;
     }
-    let kind = field(saved, "kind").filter(allows)?;
+    let kind = field(saved, "kind").filter(opens_in_window)?;
     let destination = field(saved, "destination").filter(|place| leads_to(&kind, Some(place)));
     Some(WindowPanel {
         id: field(saved, "id")?,

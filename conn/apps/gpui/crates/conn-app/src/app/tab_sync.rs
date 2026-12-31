@@ -624,6 +624,7 @@ impl ConnMacApp {
         let known = self
             .right_panel
             .update(cx, |panel, cx| panel.show_profile(old, profile, scope, cx));
+        self.update_panel_windows(cx, |view, cx| view.show_profile(scope, cx));
         if !known {
             // This profile's tabs come from the saved file, or are none.
             self.follow_restored_tabs(cx);

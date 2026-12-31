@@ -510,6 +510,19 @@ impl DatabasePanel {
         }
     }
 
+    /// Test helper: a query runs, and no answer comes.
+    #[doc(hidden)]
+    pub fn hold_query_for_test(&mut self) {
+        self.run_id = self.run_id.wrapping_add(1);
+        self.runs.push(QueryRun {
+            id: self.run_id,
+            place: self.place.clone(),
+            key: "synthetic".to_owned(),
+            statement: "select 1".to_owned(),
+            superseded: false,
+        });
+    }
+
     /// The editor's SQL for the chosen connection, if one is chosen.
     #[doc(hidden)]
     pub fn sql_for_test(&self, cx: &App) -> Option<String> {

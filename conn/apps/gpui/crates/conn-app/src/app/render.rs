@@ -34,6 +34,38 @@ const GAP_KEY_STEP_PX: f32 = 8.0;
 /// The line in a gap that has the keyboard focus.
 const GAP_FOCUS_LINE_PX: f32 = 2.0;
 
+/// Notes every pointer press, release, move and scroll in the window it is in, for the idle
+/// auto-reload clock.
+pub(crate) fn input_activity_probe() -> impl gpui_kit::IntoElement {
+    gpui_kit::canvas(
+        |_, _, _| {},
+        |_, (), window, _| {
+            window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::MouseUpEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::MouseMoveEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+            window.on_mouse_event(|_: &gpui_kit::ScrollEvent, phase, _, _| {
+                if phase == gpui_kit::DispatchPhase::Capture {
+                    conn_ui::activity::note_user_input();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 impl ConnMacApp {
     /// The resize handle over the gap beside the sidebar or the right panel: it takes the gap and
     /// [`GAP_GRAB_PX`] of the card on either side, below the header. Only the pointer's shape
@@ -338,7 +370,7 @@ impl ConnMacApp {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         use crate::panels::header::{
-            PanelHeaderCallbacks, PanelHeaderProps, PanelRouteSwitcher, render_panel_header,
+            PanelHeaderCallbacks, PanelHeaderProps, PanelRouteSwitcher, render_panel_header_with,
         };
         use std::rc::Rc;
         let app = cx.entity();
@@ -409,7 +441,8 @@ impl ConnMacApp {
             }
         });
         let owns_window_leading_edge = self.right_panel_maximized && !self.layout.sidebar_open;
-        let header = render_panel_header(
+        let windows = self.header_windows(cx);
+        let header = render_panel_header_with(
             PanelHeaderProps {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
@@ -502,6 +535,7 @@ impl ConnMacApp {
                     })
                 },
             },
+            Some(windows),
         );
 
         let narrow = is_narrow(viewport_w);
@@ -998,35 +1032,7 @@ impl Render for ConnMacApp {
 
         // Every pointer press, release, move and scroll anywhere in the window is user activity
         // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
-        root = root.child(
-            gpui_kit::canvas(
-                |_, _, _| {},
-                |_, (), window, _| {
-                    window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::MouseUpEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::MouseMoveEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                    window.on_mouse_event(|_: &gpui_kit::ScrollEvent, phase, _, _| {
-                        if phase == gpui_kit::DispatchPhase::Capture {
-                            conn_ui::activity::note_user_input();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
+        root = root.child(input_activity_probe());
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.
@@ -1145,6 +1151,7 @@ impl Render for ConnMacApp {
                 .into_any_element(),
             );
         }
+        overlays.extend(self.render_panel_tab_menu(cx));
         if let Some(viewer) = &self.image_viewer {
             overlays.push(crate::chat::image_viewer::render_overlay(viewer).into_any_element());
         }

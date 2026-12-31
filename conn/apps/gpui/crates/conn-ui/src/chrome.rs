@@ -1511,6 +1511,16 @@ pub fn muted_on_outer_shell(tokens: &Tokens, muted: conn_theme::Rgba) -> conn_th
     }
 }
 
+/// Muted names and icons in the bar of a panel group's window. In dark they are lighter than
+/// elsewhere: the bar is glass, often over a bright desktop, where the usual grey is too weak.
+#[must_use]
+pub fn muted_on_window_bar(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Light => muted_on_outer_shell(tokens, tokens.muted_foreground),
+        Appearance::Dark => conn_theme::Rgba::hex(0x00bc_bec0),
+    }
+}
+
 /// The neutral grey the design lab puts behind the dark shell, in place of the window's material.
 const SHELL_BACKDROP: conn_theme::Rgba =
     conn_theme::Rgba::new(41.0 / 255.0, 41.0 / 255.0, 41.0 / 255.0, 1.0);

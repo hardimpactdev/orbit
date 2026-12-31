@@ -177,5 +177,5 @@ pub use crate::timeline::{
 pub use crate::turn_window::{Earlier, Seek, TURN_PAGE, TurnWindow};
 pub use crate::window_groups::{
     ClosedPanel, GroupWindowBounds, GroupWindowMode, MacSeed, PanelRefused, PublicTabId,
-    WindowGroup, WindowGroupId, WindowGroups, WindowPanel, WindowPanelId,
+    WindowGroup, WindowGroupId, WindowGroups, WindowPanel, WindowPanelId, opens_in_window,
 };

@@ -270,6 +270,8 @@ pub struct BrowserPanel {
     /// Stable surface id published to Annotator while this tab's CEF page is visible.
     annotator_id: String,
     annotator_state: annotator_surfaces::SurfaceState,
+    /// The page has no thread a pin could belong to ([`Self::withhold_from_annotator`]).
+    annotator_withheld: bool,
     /// Cached CDP hit-tester for the live `BrowserView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
@@ -529,6 +531,7 @@ impl BrowserPanel {
             focus_handle,
             view,
             annotator_state: annotator_surfaces::SurfaceState::browser(),
+            annotator_withheld: false,
             annotator_id: format!(
                 "browser.tab.{}",
                 NEXT_ANNOTATOR_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
@@ -1099,6 +1102,20 @@ impl BrowserPanel {
             .update(cx, |bar, cx| bar.set_environment(environment_id, cx));
         #[cfg(not(feature = "panel-web-toolbar"))]
         let _ = (environment_id, cx);
+    }
+
+    /// The tab is in a window of its own: the Annotator is not offered its page, as there is no
+    /// thread for a pin.
+    pub fn withhold_from_annotator(&mut self) {
+        self.annotator_withheld = true;
+        annotator_surfaces::remove(&self.annotator_id);
+    }
+
+    /// Whether the Annotator is offered the page.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offers_annotator_for_test(&self) -> bool {
+        !self.annotator_withheld
     }
 
     /// Bind the visible tab to its owning environment, including linked threads.
@@ -3995,6 +4012,7 @@ impl Render for BrowserPanel {
             let hit_tester_for_prepaint = self.hit_tester.clone();
             let annotator_id = self.annotator_id.clone();
             let annotator = self.annotator_state.clone();
+            let annotator_withheld = self.annotator_withheld;
             let show_cef_surface = !self.recent_page_visible() && self.page_load_error().is_none();
             let last_bounds = self.last_bounds.clone();
             let last_scale = self.last_scale.clone();
@@ -4052,7 +4070,7 @@ impl Render for BrowserPanel {
                         panel.update(cx, |panel, cx| panel.maybe_create_view_deferred(cx));
                     }
 
-                    if usable && visible.get() && show_cef_surface {
+                    if usable && visible.get() && show_cef_surface && !annotator_withheld {
                         if let Some(tester) = hit_tester_for_prepaint.borrow().as_ref() {
                             annotator_surfaces::register(
                                 &annotator_id,
