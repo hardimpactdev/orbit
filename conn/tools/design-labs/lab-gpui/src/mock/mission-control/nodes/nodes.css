@@ -3,49 +3,6 @@
   color: var(--muted);
 }
 
-/* A try, on these pages only: smaller, wider set headings on the page's own ground, with a line under them and none
-   over them. */
-.mcx-nodes {
-  display: contents;
-}
-.mcx-nodes .mcx .mcx-table th {
-  border-top: 0;
-  background: var(--side);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-}
-/* A pixel more under the words than their line box has, so that letters stand in the middle: as much over a capital as
-   under the baseline. Under a second line it is two. */
-.mcx-nodes .mcx {
-  --mcx-head: calc(2 * var(--mcx-space) + 11px);
-}
-.mcx-nodes .mcx .mcx-table :is(th, td) {
-  padding-bottom: 1px;
-}
-.mcx-nodes .mcx .mcx-table td:has(> .mcx-row-detail),
-.mcx-nodes .mcx .mcx-table[data-across] tr:has(.mcx-row-detail) > td {
-  padding-bottom: calc(var(--mcx-space) - 4px);
-}
-/* Right under the list's bar the headings start as far under the search as the words of a row of the recording under
-   its line. */
-.mcx-nodes .mcx .mcx-body-rows > .mcx-table th {
-  height: calc(var(--mcx-head) - 1px);
-  padding-bottom: 2px;
-}
-/* What a cell says has the text's colour, so that only headings, a dash and what stands beside a value are grey. So has a meter
-   that is in good shape, with its track. */
-.mcx-nodes .mcx-table :is(td[data-muted]:not([data-none]), .mcx-status, .mcx-recording-asks),
-.mcx-nodes .mcx-meter:not([data-tone]) {
-  color: var(--ink);
-}
-.mcx-nodes .mcx-meter:not([data-tone]) b {
-  background: var(--ink);
-}
-.mcx-nodes .mcx-table td[data-none],
-.mcx-nodes .mcx-meter > span:first-child:not(:last-child) {
-  color: var(--muted);
-}
-
 /* Tables that stand over each other line up: what is not as wide as its column says shares the rest evenly. */
 .mcx .mcx-nodes-even .mcx-table table {
   table-layout: fixed;

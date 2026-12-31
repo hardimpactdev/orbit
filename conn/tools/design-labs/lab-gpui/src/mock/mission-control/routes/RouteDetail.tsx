@@ -116,7 +116,7 @@ export function RouteDetail({ route, open }: { route: Route; open: PageProps["op
                   key: "node",
                   label: "Node",
                   cell: (target) => nodeById(instanceById(target.instanceId)!.nodeId)?.name,
-                  muted: true,
+                  
                   from: 440,
                 },
                 { key: "status", label: "Status", cell: () => <Status>Active</Status> },

@@ -95,7 +95,7 @@ export default function FirewallPage({ item, open }: PageProps) {
               { key: "node", label: "Node", cell: ruleNode, sort: ruleNode, flex: true },
               { key: "port", label: "Port", cell: portOf, sort: (rule) => Number.parseInt(rule.port) || 0, flex: true },
               { key: "action", label: "Action", cell: (rule) => ACTION[rule.action], sort: (rule) => rule.action, from: 560, flex: true },
-              { key: "source", label: "Source", cell: (rule) => rule.source, sort: (rule) => rule.source, from: 560, muted: true, flex: true },
+              { key: "source", label: "Source", cell: (rule) => rule.source, sort: (rule) => rule.source, from: 560, flex: true },
               {
                 key: "status",
                 label: "Status",

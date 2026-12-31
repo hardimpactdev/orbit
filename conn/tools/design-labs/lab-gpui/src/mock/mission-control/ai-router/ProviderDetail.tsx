@@ -136,7 +136,7 @@ export function ProviderDetail({
             )}
             columns={[
               { key: "account", label: "Account", flex: true, cell: (account) => account.id },
-              { key: "label", label: "Label", flex: true, cell: (account) => account.label, muted: true, from: 880 },
+              { key: "label", label: "Label", flex: true, cell: (account) => account.label, from: 880 },
               { key: "state", label: "State", cell: (account) => <AccountState account={account} />, from: 400 },
               {
                 key: "quota",
@@ -148,10 +148,10 @@ export function ProviderDetail({
                 key: "resets",
                 label: "Resets in",
                 cell: (account) => <QuotaResets windows={account.windows} />,
-                muted: true,
+                
                 from: 640,
               },
-              { key: "collection", label: "Collection", cell: collected, muted: true, from: 880 },
+              { key: "collection", label: "Collection", cell: collected, from: 880 },
               {
                 key: "control",
                 label: "Enabled",

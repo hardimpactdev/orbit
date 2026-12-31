@@ -488,7 +488,6 @@ button.mcx-recording-entry {
   display: flex;
   gap: 8px;
   min-width: 0;
-  color: var(--muted);
 }
 .mcx-recording-asks > :last-child {
   min-width: 0;

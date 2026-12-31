@@ -146,7 +146,6 @@ export function Table<Row>({
                     data-align={column.align}
                     data-flex={column.flex || undefined}
                     data-mono={column.mono || undefined}
-                    data-muted={column.muted || undefined}
                     data-none={column.cell(row) === "—" || undefined}
                   >
                     {index === 0 && onOpen ? (

@@ -9,11 +9,11 @@ export function QueueCards({ queue }: { queue: Queue }) {
   const failed = state === "failed";
   const columns: Column<Job>[] = [
     { key: "job", label: "Job", flex: true, cell: (job) => job.name, sort: (job) => job.name },
-    { key: "queue", label: "Queue", cell: (job) => job.queue, sort: (job) => job.queue, muted: true },
+    { key: "queue", label: "Queue", cell: (job) => job.queue, sort: (job) => job.queue },
     ...(failed
-      ? [{ key: "exception", label: "Exception", flex: true, cell: (job: Job) => job.exception ?? "—", sort: (job: Job) => job.exception ?? "", from: 640, muted: true }]
+      ? [{ key: "exception", label: "Exception", flex: true, cell: (job: Job) => job.exception ?? "—", sort: (job: Job) => job.exception ?? "", from: 640 }]
       : []),
-    { key: "at", label: failed ? "Failed" : "Pushed", cell: (job) => job.at, sort: (job) => job.at, align: "end", muted: true },
+    { key: "at", label: failed ? "Failed" : "Pushed", cell: (job) => job.at, sort: (job) => job.at, align: "end" },
   ];
   return (
     <>

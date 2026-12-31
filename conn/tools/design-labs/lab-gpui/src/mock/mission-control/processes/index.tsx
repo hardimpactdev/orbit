@@ -71,7 +71,7 @@ const COLUMNS: readonly Column<Process>[] = [
     cell: (process) => ownerName(process.owner),
     sort: (process) => ownerName(process.owner),
   },
-  { key: "runtime", label: "Runtime", width: "14%", from: 840, muted: true, cell: (process) => process.runtime, sort: (process) => process.runtime },
+  { key: "runtime", label: "Runtime", width: "14%", from: 840, cell: (process) => process.runtime, sort: (process) => process.runtime },
   { key: "status", label: "Status", width: "208px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
   { key: "cpu", label: "CPU", width: "72px", align: "end", from: 600, cell: cpuOf, sort: (process) => process.cpu ?? -1 },
   { key: "memory", label: "Mem", width: "72px", align: "end", from: 600, cell: memoryOf, sort: (process) => process.memory ?? -1 },

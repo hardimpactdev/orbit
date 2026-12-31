@@ -154,8 +154,8 @@ export function DatabaseDetail({
               detail={(user) => user.createdBy && `Created by ${user.createdBy}`}
               columns={[
                 { key: "username", label: "Username", flex: true, cell: (user) => user.username },
-                { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf, muted: true },
-                { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", muted: true, from: 480 },
+                { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf },
+                { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", from: 480 },
               ]}
             />
           )}

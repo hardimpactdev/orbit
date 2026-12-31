@@ -16,7 +16,7 @@ function Last({ deployment }: { deployment: ReturnType<typeof lastOf> }) {
   if (!deployment) return <span className="mcx-recording-none">—</span>;
   const ago = formatAge(deployment.minutesAgo);
   if (deployment.status === "Failed") return <Status state="failed">Failed {ago}</Status>;
-  return deployment.status === "Running" ? <Status state="running">Running</Status> : <span className="mc-quiet">{ago}</span>;
+  return deployment.status === "Running" ? <Status state="running">Running</Status> : ago;
 }
 const lastOf = (instances: ReturnType<typeof instancesOf>) => instances.find(({ kind }) => kind === "production")?.deployments[0];
 
@@ -104,8 +104,8 @@ export default function ProjectsPage(props: PageProps) {
           }}
           columns={[
             { key: "name", label: "Name", cell: (p) => p.name, sort: (p) => p.name, flex: true },
-            { key: "slug", label: "Slug", cell: (p) => p.slug, sort: (p) => p.slug, flex: true, from: 900, muted: true },
-            { key: "branch", label: "Default branch", cell: (p) => p.branch, sort: (p) => p.branch, from: 700, width: "144px", muted: true },
+            { key: "slug", label: "Slug", cell: (p) => p.slug, sort: (p) => p.slug, flex: true, from: 900 },
+            { key: "branch", label: "Default branch", cell: (p) => p.branch, sort: (p) => p.branch, from: 700, width: "144px" },
             {
               key: "last",
               label: "Last deployment",
@@ -121,7 +121,7 @@ export default function ProjectsPage(props: PageProps) {
               sort: (p) => instancesOf(p.id, scene).length,
               align: "end",
               width: "108px",
-              muted: true,
+              
             },
           ]}
         />

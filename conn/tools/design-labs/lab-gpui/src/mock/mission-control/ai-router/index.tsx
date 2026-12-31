@@ -220,14 +220,14 @@ export default function AiRouterPage({ item, open }: PageProps) {
                 align: "end",
                 cell: (provider) => provider.accounts.length,
                 sort: (provider) => provider.accounts.length,
-                muted: true,
+                
                 from: 560,
               },
               {
                 key: "resets",
                 label: "Resets in",
                 cell: (provider) => <QuotaResets windows={pooled(provider.accounts)} />,
-                muted: true,
+                
               },
             ]}
           />

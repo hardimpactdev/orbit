@@ -30,13 +30,13 @@ export const ActivityState = ({ status }: { status: ActivityStatus }) => (
 );
 
 const columns: readonly Column<Activity>[] = [
-  { key: "time", label: "Time", from: 620, muted: true, sort: (row) => row.at, cell: (row) => <span className="mcx-activity-figures">{utc(row.at)}</span> },
+  { key: "time", label: "Time", from: 620, sort: (row) => row.at, cell: (row) => <span className="mcx-activity-figures">{utc(row.at)}</span> },
   { key: "command", label: "Command", flex: true, sort: (row) => row.command, cell: (row) => row.command },
   { key: "status", label: "Status", sort: (row) => row.status, cell: (row) => <ActivityState status={row.status} /> },
-  { key: "caller", label: "Caller", from: 620, muted: true, sort: (row) => row.caller ?? "", cell: (row) => row.caller ?? NONE },
-  { key: "target", label: "Target", from: 620, muted: true, sort: (row) => row.target ?? "", cell: (row) => row.target ?? NONE },
-  { key: "duration", label: "Duration", from: 620, align: "end", muted: true, sort: (row) => row.duration ?? -1, cell: (row) => duration(row.duration) },
-  { key: "error", label: "Error", from: 760, flex: true, muted: true, sort: (row) => row.error ?? "", cell: (row) => row.error },
+  { key: "caller", label: "Caller", from: 620, sort: (row) => row.caller ?? "", cell: (row) => row.caller ?? NONE },
+  { key: "target", label: "Target", from: 620, sort: (row) => row.target ?? "", cell: (row) => row.target ?? NONE },
+  { key: "duration", label: "Duration", from: 620, align: "end", sort: (row) => row.duration ?? -1, cell: (row) => duration(row.duration) },
+  { key: "error", label: "Error", from: 760, flex: true, sort: (row) => row.error ?? "", cell: (row) => row.error },
 ];
 /** A narrow row's second line. What went wrong comes before what can be left out. */
 const detail = (row: Activity) =>

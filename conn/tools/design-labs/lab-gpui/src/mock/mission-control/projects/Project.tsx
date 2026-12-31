@@ -167,9 +167,9 @@ function Overview({
           detail={(instance) => `${instance.kind} · ${instance.domain}`}
           columns={[
             { key: "name", label: "Name", cell: (i) => <span data-tip={i.name}>{i.name}</span>, sort: (i) => i.name, flex: true },
-            { key: "node", label: "Node", cell: (i) => nodeById(i.nodeId)?.name ?? "—", sort: (i) => i.nodeId, width: "12%", muted: true },
-            { key: "placement", label: "Placement", cell: (i) => i.kind, sort: (i) => i.kind, from: 640, width: "14%", muted: true },
-            { key: "domain", label: "Domain", cell: (i) => i.domain, sort: (i) => i.domain, from: 640, flex: true, muted: true },
+            { key: "node", label: "Node", cell: (i) => nodeById(i.nodeId)?.name ?? "—", sort: (i) => i.nodeId, width: "12%" },
+            { key: "placement", label: "Placement", cell: (i) => i.kind, sort: (i) => i.kind, from: 640, width: "14%" },
+            { key: "domain", label: "Domain", cell: (i) => i.domain, sort: (i) => i.domain, from: 640, flex: true },
             {
               key: "status",
               label: "Status",
@@ -210,8 +210,8 @@ function Overview({
                 </>
               ),
             },
-            { key: "instance", label: "Instance", cell: (s) => s.instance, sort: (s) => s.instance, width: "26%", muted: true },
-            { key: "calendar", label: "Calendar", cell: (s) => s.calendar, sort: (s) => s.calendar, from: 640, flex: true, muted: true },
+            { key: "instance", label: "Instance", cell: (s) => s.instance, sort: (s) => s.instance, width: "26%" },
+            { key: "calendar", label: "Calendar", cell: (s) => s.calendar, sort: (s) => s.calendar, from: 640, flex: true },
             {
               key: "last",
               label: "Last run",

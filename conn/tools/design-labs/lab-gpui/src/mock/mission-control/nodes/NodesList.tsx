@@ -140,8 +140,8 @@ const COLUMNS: readonly Column<NodeRow>[] = [
     cell: ({ vulnerabilities: known }) => <KnownCell known={known} />,
     sort: ({ vulnerabilities: known }) => knownOrder(known),
   },
-  { key: "wireguard", label: "WireGuard IP", from: 1200, width: "116px", muted: true, cell: (node) => node.wireguard, sort: (node) => node.wireguard },
-  { key: "uptime", label: "Uptime", from: 1200, width: "84px", align: "end", muted: true, cell: (node) => node.metrics?.uptime ?? "—" },
+  { key: "wireguard", label: "WireGuard IP", from: 1200, width: "116px", cell: (node) => node.wireguard, sort: (node) => node.wireguard },
+  { key: "uptime", label: "Uptime", from: 1200, width: "84px", align: "end", cell: (node) => node.metrics?.uptime ?? "—" },
 ];
 /** The rows of the recording that name nodes. What is behind and what is vulnerable are columns here: per node they are
  *  a fact, not a trend. */

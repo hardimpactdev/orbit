@@ -120,14 +120,14 @@ export function CiNodeCard({
               <Status state={runner.state === "Stopped" ? healthState("broken") : stateOf(runner.state)}>{runner.state}</Status>
             ),
           },
-          { key: "version", label: "Version", cell: (runner) => runner.version, muted: true, from: 320 },
-          { key: "job", label: "Current job", flex: true, cell: currentJob, muted: true, from: 640 },
+          { key: "version", label: "Version", cell: (runner) => runner.version, from: 320 },
+          { key: "job", label: "Current job", flex: true, cell: currentJob, from: 640 },
           {
             key: "since",
             label: "Since",
             align: "end",
             cell: (runner) => (jobOf(runner) ? duration(jobOf(runner)!.since) : ""),
-            muted: true,
+            
             from: 640,
           },
         ]}

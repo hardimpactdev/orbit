@@ -151,8 +151,8 @@ export function NodeOverview({
               columns={[
                 { key: "code", label: "Code", flex: true, cell: (issue) => <Status state="attention">{issue.code}</Status> },
                 { key: "findings", label: "Findings", width: "88px", align: "end", cell: (issue) => issue.findings, sort: (issue) => issue.findings },
-                { key: "resource", label: "Resource", from: 480, flex: true, muted: true, cell: (issue) => issue.resource },
-                { key: "since", label: "Since", from: 560, width: "96px", align: "end", muted: true, cell: (issue) => issue.since },
+                { key: "resource", label: "Resource", from: 480, flex: true, cell: (issue) => issue.resource },
+                { key: "since", label: "Since", from: 560, width: "96px", align: "end", cell: (issue) => issue.since },
               ]}
             />
           </Card>
@@ -264,8 +264,8 @@ export function NodeOverview({
             columns={[
               { key: "project", label: "Project", flex: true, cell: (instance) => projectById(instance.projectId)!.slug, sort: (instance) => instance.projectId },
               { key: "name", label: "Name", flex: true, cell: (instance) => instance.name, sort: (instance) => instance.name },
-              { key: "placement", label: "Placement", from: 480, width: "112px", muted: true, cell: (instance) => instance.kind, sort: (instance) => instance.kind },
-              { key: "domain", label: "Domain", from: 620, flex: true, muted: true, cell: (instance) => instance.domain, sort: (instance) => instance.domain },
+              { key: "placement", label: "Placement", from: 480, width: "112px", cell: (instance) => instance.kind, sort: (instance) => instance.kind },
+              { key: "domain", label: "Domain", from: 620, flex: true, cell: (instance) => instance.domain, sort: (instance) => instance.domain },
               {
                 key: "status",
                 label: "Status",
@@ -308,7 +308,7 @@ export function NodeOverview({
               onOpen={(schedule) => open({ view: "schedules", item: schedule.id })}
               columns={[
                 { key: "name", label: "Name", flex: true, cell: (schedule) => schedule.name, sort: (schedule) => schedule.name },
-                { key: "calendar", label: "Calendar", flex: true, muted: true, cell: (schedule) => schedule.calendar },
+                { key: "calendar", label: "Calendar", flex: true, cell: (schedule) => schedule.calendar },
                 {
                   key: "last",
                   label: "Last run",
@@ -337,8 +337,8 @@ export function NodeOverview({
                   cell: ({ status }) => <Status {...(["Failed", "Interrupted"].includes(status) ? { state: "failed" } : status === "Running" && { state: "running" })}>{status}</Status>,
                   sort: (operation) => operation.status,
                 },
-                { key: "step", label: "Step", from: 520, flex: true, muted: true, cell: (operation) => operation.step ?? "—" },
-                { key: "started", label: "Started", width: "88px", align: "end", muted: true, cell: (operation) => operation.started },
+                { key: "step", label: "Step", from: 520, flex: true, cell: (operation) => operation.step ?? "—" },
+                { key: "started", label: "Started", width: "88px", align: "end", cell: (operation) => operation.started },
               ]}
             />
           </Card>
@@ -356,7 +356,7 @@ const Checks = ({ label, rows }: { label: string; rows: readonly Check[] }) => (
     detail={(check) => <span data-tip={check.message}>{[check.family, check.message].filter(Boolean).join(" · ")}</span>}
     columns={[
       { key: "check", label: "Check", flex: true, cell: (check) => check.name, sort: (check) => check.name },
-      { key: "family", label: "Family", from: 600, width: "88px", muted: true, cell: (check) => check.family, sort: (check) => check.family },
+      { key: "family", label: "Family", from: 600, width: "88px", cell: (check) => check.family, sort: (check) => check.family },
       {
         key: "status",
         label: "Status",
@@ -367,7 +367,7 @@ const Checks = ({ label, rows }: { label: string; rows: readonly Check[] }) => (
         },
         sort: (check) => check.status,
       },
-      { key: "detail", label: "Detail", from: 600, flex: true, muted: true, cell: (check) => (check.message ? <span data-tip={check.message}>{check.message}</span> : "—") },
+      { key: "detail", label: "Detail", from: 600, flex: true, cell: (check) => (check.message ? <span data-tip={check.message}>{check.message}</span> : "—") },
     ]}
   />
 );

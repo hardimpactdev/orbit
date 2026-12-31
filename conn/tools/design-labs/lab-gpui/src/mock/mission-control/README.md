@@ -77,7 +77,7 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
 `selected` marks a row, `align: "end"` is for figures. Every table has one style and touches both sides of its page or column: a row has
-9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with a line over and under it. The rows have the page's ground. On a page its words start under the
+9px (`--mcx-space`) over and under its letters, 29px in all, and small headings in capitals with a line under them, on the page's ground. Values have the text's colour. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
 In a group under a list's bar they start on the same line, on an item's page on that of the title and the
 tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
@@ -260,12 +260,12 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Tables:** rows 28px, from edge to edge of the page or column, with a 1px line between
-  the rows and on both sides of the headings, none under the last. Hover, focus and selection tint the whole row. A side list with a
+- **Tables:** rows 29px, from edge to edge of the page or column, with a 1px line under the
+  headings and between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
 - **Groups:** no container: the page's ground, a title, 12px between them, and a 1px line between two columns.
 - **Buttons:** never fully rounded. Only switches are.
-- **Colour:** a normal state is grey words; only a problem has a colour.
+- **Colour:** a normal state is plain words; only a problem has a colour.
 - **Narrow:** the page is as narrow as 360px. Drop columns, stack groups, never scroll sideways.
   `@container mc-page (min-width: …)` asks for the page's width.
 

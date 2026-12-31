@@ -47,7 +47,7 @@ export const remainingText = ({ label, remaining }: QuotaWindow) => `${label} ${
 
 /** One line per window: its name, what is left as a bar, and the figure. */
 export function QuotaBars({ windows }: { windows: readonly PacedWindow[] }) {
-  if (!windows.length) return <span className="mcx-ai-router-none">No quota reported</span>;
+  if (!windows.length) return <span>No quota reported</span>;
   return (
     <span className="mcx-ai-router-lines">
       {windows.map((window) => {

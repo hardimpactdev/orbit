@@ -2,10 +2,10 @@
    stand `--control-inset` from the page's edges, and words start 12px from them. */
 .mcx {
   --mcx-text: calc(12px - var(--control-inset));
-  /* A table's space over and under its words, and with it the height of a row, its headings' too, line included:
-     28px, an input's. */
+  /* A table's space over and under its words, and with it the height of a row, its headings' too, line included: 29px,
+     an input's and one more under the words, so that letters stand in the middle. */
   --mcx-space: 9px;
-  --mcx-head: calc(2 * var(--mcx-space) + 10px);
+  --mcx-head: calc(2 * var(--mcx-space) + 11px);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -91,11 +91,11 @@
   border-radius: var(--control-inner-corner);
 }
 
-/* The table: from edge to edge of its page or column, a line between the rows and on both sides of the headings. Its rows
-   have the page's ground, its headings a slightly lighter one; in light, where nothing is lighter, a slightly darker. */
+/* The table: from edge to edge of its page or column, a line under the headings and between the rows, all
+   on the page's ground. What a cell says has the text's colour; only headings, a dash, a row's second line and what
+   stands beside a value are grey. */
 .mcx-table {
   --row-line: var(--list-line);
-  --mcx-head-fill: color-mix(in oklab, var(--side) 96%, var(--ink));
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -107,7 +107,7 @@
 }
 .mcx .mcx-table :is(th, td) {
   max-width: 320px;
-  padding: 0 8px;
+  padding: 0 8px 1px;
   overflow: hidden;
   border: 0;
   border-bottom: 1px solid var(--row-line);
@@ -133,14 +133,14 @@
 }
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table td:has(> .mcx-row-detail) {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 6px);
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
 }
 /* That line runs on under all of the columns, whose own words stand beside the first line. */
 .mcx .mcx-table[data-across] {
   container-type: inline-size;
 }
 .mcx .mcx-table[data-across] tr:has(.mcx-row-detail) > td {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 6px);
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
   vertical-align: top;
 }
 .mcx .mcx-table[data-across] td:has(> .mcx-row-detail) {
@@ -214,17 +214,21 @@
 }
 .mcx .mcx-table th {
   height: var(--mcx-head);
-  border-top: 1px solid var(--row-line);
-  background: var(--mcx-head-fill);
-  /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
+  background: var(--side);
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 .mcx .mcx-table td {
   height: var(--mcx-head);
+}
+/* Right under a bar the headings start as far under the search as the words of a row of the recording under its line. */
+.mcx .mcx-body > .mcx-table th,
+.mcx .mcx-body > .mcx-list > .mcx-table th {
+  height: calc(var(--mcx-head) - 1px);
+  padding-bottom: 2px;
 }
 .mcx .mcx-table [data-align="end"] {
   text-align: right;
@@ -232,7 +236,7 @@
 .mcx-table td[data-mono] {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
 }
-.mcx-table td[data-muted] {
+.mcx-table td[data-none] {
   color: var(--muted);
 }
 .mcx .mcx-table th button {
@@ -290,7 +294,6 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  color: var(--muted);
   font-size: 12px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
@@ -306,7 +309,11 @@
 .mcx-meter b {
   display: block;
   height: 100%;
-  background: var(--muted);
+  background: var(--ink);
+}
+/* The name before it. */
+.mcx-meter > span:first-child:not(:last-child) {
+  color: var(--muted);
 }
 .mcx-meter[data-tone="warning"] {
   color: var(--state-warning);
@@ -450,6 +457,7 @@
 /* Status: grey words; a problem's in its colour. */
 .mcx-table .mcx-status {
   max-width: 100%;
+  color: inherit;
   vertical-align: top;
 }
 /* The drawn icon starts where the words of the column do. */

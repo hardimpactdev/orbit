@@ -78,7 +78,7 @@ const Processes = ({ rows, onOpen, ...links }: { rows: readonly Process[]; onOpe
         key: "cpu",
         label: "CPU",
         align: "end",
-        muted: true,
+        
         cell: (row) => (row.cpu === undefined ? "—" : `${Math.round(row.cpu * 100)}%`),
         sort: (row) => row.cpu ?? -1,
       },
@@ -86,7 +86,7 @@ const Processes = ({ rows, onOpen, ...links }: { rows: readonly Process[]; onOpe
         key: "memory",
         label: "Mem",
         align: "end",
-        muted: true,
+        
         cell: (row) => (row.memory === undefined ? "—" : `${(row.memory / 1024 ** 3).toFixed(1)}G`),
         sort: (row) => row.memory ?? -1,
       },
@@ -103,7 +103,7 @@ const Schedules = ({ rows, onOpen }: { rows: readonly InstanceSchedule[]; onOpen
     empty="None."
     columns={[
       { key: "name", label: "Name", cell: (row) => row.name, sort: (row) => row.name },
-      { key: "calendar", label: "Calendar", muted: true, cell: (row) => row.calendar, sort: (row) => row.calendar },
+      { key: "calendar", label: "Calendar", cell: (row) => row.calendar, sort: (row) => row.calendar },
       {
         key: "last",
         label: "Last run",
@@ -125,14 +125,14 @@ const Deployments = ({ rows, onOpen }: { rows: readonly Deployment[]; onOpen: (r
     columns={[
       { key: "started", label: "Started", flex: true, cell: (row) => <span data-tip={stamp(row.minutesAgo)}>{formatAge(row.minutesAgo)}</span>, sort: (row) => -row.minutesAgo },
       { key: "release", label: "Release", mono: true, cell: releaseOf, sort: releaseOf },
-      { key: "branch", label: "Branch", from: 640, muted: true, cell: (row) => row.branch, sort: (row) => row.branch },
-      { key: "commit", label: "Commit", from: 640, muted: true, mono: true, cell: (row) => row.commit.slice(0, 7), sort: (row) => row.commit },
-      { key: "by", label: "By", from: 640, muted: true, cell: (row) => row.by, sort: (row) => row.by },
+      { key: "branch", label: "Branch", from: 640, cell: (row) => row.branch, sort: (row) => row.branch },
+      { key: "commit", label: "Commit", from: 640, mono: true, cell: (row) => row.commit.slice(0, 7), sort: (row) => row.commit },
+      { key: "by", label: "By", from: 640, cell: (row) => row.by, sort: (row) => row.by },
       {
         key: "duration",
         label: "Duration",
         from: 640,
-        muted: true,
+        
         align: "end",
         cell: (row) => (row.seconds === undefined ? "—" : `${row.seconds}s`),
         sort: (row) => row.seconds ?? -1,
@@ -160,7 +160,7 @@ function OperationCard({ operation, onOpen }: { operation: Operation; onOpen: ()
               return <Status {...(state && { state })}>{row.status}</Status>;
             },
           },
-          { key: "error", label: "Error", muted: true, cell: (row) => row.error ?? "—" },
+          { key: "error", label: "Error", cell: (row) => row.error ?? "—" },
         ]}
       />
     </Card>

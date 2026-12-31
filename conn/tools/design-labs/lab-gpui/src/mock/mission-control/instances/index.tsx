@@ -172,9 +172,9 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
                 cell: (record) => <span data-tip={shortName(record.name) === record.name ? undefined : record.name}>{shortName(record.name)}</span>,
                 sort: (record) => record.name,
               },
-              { key: "node", label: "Node", from: WIDE, width: "96px", muted: true, cell: (record) => record.nodeId, sort: (record) => record.nodeId },
-              { key: "placement", label: "Placement", from: 900, width: "128px", muted: true, cell: placementOf, sort: placementOf },
-              { key: "domain", label: "Domain", from: WIDE, flex: true, muted: true, cell: (record) => record.domain, sort: (record) => record.domain },
+              { key: "node", label: "Node", from: WIDE, width: "96px", cell: (record) => record.nodeId, sort: (record) => record.nodeId },
+              { key: "placement", label: "Placement", from: 900, width: "128px", cell: placementOf, sort: placementOf },
+              { key: "domain", label: "Domain", from: WIDE, flex: true, cell: (record) => record.domain, sort: (record) => record.domain },
               {
                 key: "status",
                 label: "Status",

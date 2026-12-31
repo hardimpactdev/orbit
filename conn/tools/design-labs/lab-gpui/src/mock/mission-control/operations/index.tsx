@@ -124,7 +124,7 @@ function OperationList({
         </span>
       ),
     },
-    { key: "step", label: "Step / Error", from: 780, muted: true, cell: (operation) => stepOf(operation) || "—" },
+    { key: "step", label: "Step / Error", from: 780, cell: (operation) => stepOf(operation) || "—" },
     {
       key: "duration",
       label: "Duration",
@@ -140,7 +140,7 @@ function OperationList({
       width: "104px",
       from: 780,
       align: "end",
-      muted: true,
+      
       cell: ({ started, created }) => ago(started ?? created, at),
       sort: ({ started, created }) => started ?? created,
     },

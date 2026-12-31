@@ -74,7 +74,7 @@ const COLUMNS: readonly Column<Schedule>[] = [
     cell: (schedule) => ownerName(schedule.owner),
     sort: (schedule) => ownerName(schedule.owner),
   },
-  { key: "calendar", label: "Calendar", width: "28%", from: 600, muted: true, cell: (schedule) => schedule.calendar, sort: (schedule) => schedule.calendar },
+  { key: "calendar", label: "Calendar", width: "28%", from: 600, cell: (schedule) => schedule.calendar, sort: (schedule) => schedule.calendar },
   { key: "result", label: "Last run", width: "136px", cell: (schedule) => <LastRun schedule={schedule} />, sort: resultOf },
 ];
 

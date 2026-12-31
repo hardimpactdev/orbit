@@ -206,10 +206,10 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
 const say = ({ words, state }: State) => <Status {...(state && { state })}>{words}</Status>;
 const issueColumns: readonly Column<Issue>[] = [
   { key: "name", label: "Name", cell: (row) => row.name },
-  { key: "kind", label: "Kind", width: "12%", from: 560, muted: true, cell: (row) => row.kind },
+  { key: "kind", label: "Kind", width: "12%", from: 560, cell: (row) => row.kind },
   { key: "state", label: "State", cell: (row) => say(row.state) },
-  { key: "where", label: "Where", width: "24%", from: 560, muted: true, cell: (row) => row.where },
-  { key: "since", label: "Since", width: "11%", from: 560, align: "end", muted: true, cell: (row) => row.since },
+  { key: "where", label: "Where", width: "24%", from: 560, cell: (row) => row.where },
+  { key: "since", label: "Since", width: "11%", from: 560, align: "end", cell: (row) => row.since },
 ];
 const issueDetail = ({ kind, where, since }: Issue) => [kind, where !== "—" && where, since].filter(Boolean).join(" · ");
 

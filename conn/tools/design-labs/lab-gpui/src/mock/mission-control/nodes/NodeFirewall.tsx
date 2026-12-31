@@ -99,7 +99,7 @@ export function NodeFirewall({ node, say, open }: { node: NodeRecord; say: (resu
         { key: "name", label: "Name", flex: true, cell: (line) => line.name, sort: (line) => line.name },
         { key: "port", label: "Port", from: 400, width: "116px", cell: (line) => line.port, sort: (line) => Number.parseInt(line.port) || 0 },
         { key: "action", label: "Action", from: 480, width: "80px", cell: (line) => (line.action === "allow" ? "Allow" : "Deny"), sort: (line) => line.action },
-        { key: "source", label: "Source", from: 560, flex: true, muted: true, cell: (line) => line.source, sort: (line) => line.source },
+        { key: "source", label: "Source", from: 560, flex: true, cell: (line) => line.source, sort: (line) => line.source },
         {
           key: "status",
           label: "Status",

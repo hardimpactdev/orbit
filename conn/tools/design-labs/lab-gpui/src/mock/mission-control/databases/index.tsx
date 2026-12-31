@@ -101,7 +101,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
                     flex: true,
                     cell: (server) => `${server.driver}:${server.tag}`,
                     sort: (server) => server.driver,
-                    muted: true,
+                    
                     from: 640,
                   },
                   {
@@ -110,10 +110,10 @@ export default function DatabasesPage({ item, open }: PageProps) {
                     flex: true,
                     cell: (server) => nodeName(server.nodeId),
                     sort: (server) => server.nodeId,
-                    muted: true,
+                    
                     from: 640,
                   },
-                  { key: "endpoint", label: "Endpoint", flex: true, cell: (server) => server.endpoint, muted: true, from: 640 },
+                  { key: "endpoint", label: "Endpoint", flex: true, cell: (server) => server.endpoint, from: 640 },
                   {
                     key: "status",
                     label: "Status",
@@ -142,7 +142,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
                   label: "Driver",
                   cell: (database) => database.driver,
                   sort: (database) => database.driver,
-                  muted: true,
+                  
                   from: 400,
                 },
                 {
@@ -150,10 +150,10 @@ export default function DatabasesPage({ item, open }: PageProps) {
                   label: "Node",
                   cell: (database) => nodeName(database.nodeId),
                   sort: (database) => database.nodeId,
-                  muted: true,
+                  
                 },
-                { key: "host", label: "Host", flex: true, cell: endpointOf, muted: true, from: 640 },
-                { key: "database", label: "Database", flex: true, cell: (database) => database.database ?? "—", muted: true, from: 640 },
+                { key: "host", label: "Host", flex: true, cell: endpointOf, from: 640 },
+                { key: "database", label: "Database", flex: true, cell: (database) => database.database ?? "—", from: 640 },
               ]}
             />
           </Card>

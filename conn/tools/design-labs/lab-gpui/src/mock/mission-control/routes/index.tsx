@@ -149,14 +149,14 @@ export default function RoutesPage({ item, open }: PageProps) {
             empty="No matching routes."
             columns={[
               { key: "domain", label: "Domain", flex: true, cell: (route) => route.domain, sort: (route) => route.domain },
-              { key: "target", label: "Target", flex: true, cell: targetOf, sort: targetOf, muted: true, from: 640 },
-              { key: "kind", label: "Kind", cell: (route) => route.kind, sort: (route) => route.kind, muted: true, from: 640 },
+              { key: "target", label: "Target", flex: true, cell: targetOf, sort: targetOf, from: 640 },
+              { key: "kind", label: "Kind", cell: (route) => route.kind, sort: (route) => route.kind, from: 640 },
               {
                 key: "publication",
                 label: "Publication",
                 cell: (route) => route.publication,
                 sort: (route) => route.publication,
-                muted: true,
+                
                 from: 640,
               },
               { key: "status", label: "Status", cell: (route) => <RouteStatus route={route} />, sort: (route) => route.status },
