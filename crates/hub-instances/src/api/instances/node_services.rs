@@ -10,6 +10,7 @@ use axum::{
     response::Response,
 };
 use laravel::container::Inject;
+use orbit_hub_core::firewall::paths;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -311,12 +312,12 @@ async fn add(
             })
             .await?;
         } else {
-            let mut admission = attach::open_added(&state, &change).await?;
+            attach::open_added(&state, &change).await?;
             loop {
-                admission.renew(&state).await?;
+                paths::look_again(&state).await?;
                 // Another switch can have been recorded, or even ended, since. The look and the write are one transaction.
                 let recorded = db::transaction(async |_| {
-                    if admission.is_overtaken().await? {
+                    if paths::is_overtaken().await? {
                         return Ok(None);
                     }
                     targets::insert(&selected).await.map(Some)

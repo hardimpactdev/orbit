@@ -714,7 +714,11 @@ async fn create_phases(
                 .as_str()
                 .map(str::to_owned);
             let prep = timings::entry(PhaseState::Done, work.since.elapsed());
-            let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
+            let made = Box::pin(async {
+                paths::begin_write(state).await?;
+                send_action(state, &i.node, action::INSTANCE_CREATE, params).await
+            });
+            let made = match made.await {
                 Ok(made) => made,
                 Err(e) => {
                     if let Some(generation) = generation
@@ -1232,8 +1236,8 @@ pub(crate) struct Side<'a> {
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
-/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
-/// anything: an order that may run already waits for nobody.
+/// refusal sends none. The paths stay open until it ends. That order goes out right after [`paths::begin_write`]. One that goes on
+/// after a Hub restart and had begun with it asks nobody: an order that may run already waits for nobody.
 ///
 /// # Errors
 ///
@@ -1248,7 +1252,8 @@ pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(
     }
     let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
     let opened = json!(opened);
-    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
+    let is_open = load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened);
+    if is_open && (!super::resumed() || paths::has_begun_write().await?) {
         return Ok(());
     }
     for side in sides {
@@ -1559,6 +1564,10 @@ async fn deploy_default(
                     "attachments": attachments,
                     "nested": nested_fleet(&i, &p).await?,
                 });
+                if let Err(refused) = paths::begin_write(state).await {
+                    jobs::abandon_instance_plan(&plan).await?;
+                    return Err(refused);
+                }
                 // The container takes the attachments before the steps, which may fail.
                 let web = crate::db::websockets::Side::Web;
                 if !access.is_null() {

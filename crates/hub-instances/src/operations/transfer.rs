@@ -472,6 +472,7 @@ async fn before_cutover<'a>(
                 }
                 Carrier::Bulk => asked.name_lane(&mut export),
             }
+            paths::begin_first_write(state).await?;
             let out = send_step(
                 state,
                 &plan.source,
@@ -593,10 +594,13 @@ async fn before_cutover<'a>(
         }
     };
     let (container, address) = imported_container(&imported)?;
+    // The copy took its time. Until the records move, the source comes back as it was.
+    paths::look_again(state).await?;
     if plan.production.is_some() {
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
         let cluster = plan.lock_routes(state).await?;
+        paths::begin_write(state).await?;
         let given = (&dest_env, &dest_access, &leftovers);
         move_records(plan, &container, &address, given).await?;
         return Ok(cluster);
@@ -649,6 +653,7 @@ async fn before_cutover<'a>(
         super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
     let cluster = plan.lock_routes(state).await?;
+    paths::begin_write(state).await?;
     let given = (&dest_env, &dest_access, &leftovers);
     move_records(plan, &container, &address, given).await?;
     Ok(cluster)
@@ -689,7 +694,11 @@ async fn open_paths(
     let served = routes.iter().any(|route| {
         route.publication == "public" && route.status == "active" && route.node == plan.source
     });
-    if served && load_step(STEP_WEB_OPEN).await?.is_none() {
+    let asks = async |step: &str| {
+        let is_open = load_step(step).await?.is_some();
+        Ok::<_, JobError>(!is_open || super::resumed() && !paths::has_begun_write().await?)
+    };
+    if served && asks(STEP_WEB_OPEN).await? {
         paths::open_moving_web(state, &plan.source, &plan.destination).await?;
         record_step(STEP_WEB_OPEN, &json!({})).await?;
     }
@@ -702,8 +711,9 @@ async fn open_leftovers(
     access: &Value,
     leftovers: &attach::Leftovers,
 ) -> Result<(), JobError> {
-    let opened = load_step(STEP_LEFTOVERS_OPEN).await?;
-    if leftovers.openings.is_empty() || opened.as_ref() == Some(access) {
+    let is_open = load_step(STEP_LEFTOVERS_OPEN).await?.as_ref() == Some(access);
+    let asks = !is_open || super::resumed() && !paths::has_begun_write().await?;
+    if leftovers.openings.is_empty() || !asks {
         return Ok(());
     }
     paths::open(state, leftovers.openings.clone()).await?;
@@ -792,6 +802,7 @@ async fn quiesce_worker(
         ("peer-identity", "peer-trust"),
     )
     .await?;
+    paths::begin_first_write(state).await?;
     record_step(STEP_WORKER_QUIESCE_STARTED, &json!({})).await?;
     send_step(
         state,

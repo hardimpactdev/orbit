@@ -240,8 +240,19 @@ pub(super) enum Dial {
     /// A port that the record of the Route does not open, so something else has to. Without a consumer nobody knows from which
     /// address the node sees the proxy come.
     Existing(Opening),
-    /// One of `nodes`, and `why` no record says which, or how.
-    Unknown { nodes: Vec<String>, why: String },
+    Unknown(UnknownDial),
+}
+
+/// A place of which no record says where it is, or how the proxy gets there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnknownDial {
+    /// It is one of these.
+    pub nodes: Vec<String>,
+    /// The address and port that are dialed there. Without a port it is that of the node's own HTTPS.
+    pub at: Option<IpAddr>,
+    pub port: Option<u16>,
+    /// What no record says.
+    pub why: String,
 }
 
 /// A database server and where it answers.
@@ -981,9 +992,13 @@ impl Records {
             let hosts = self.at_private_host(from, address, &nodes);
             if !nodes.is_empty() || !hosts.is_empty() {
                 let hosts = hosts.into_iter().filter(|node| node.name != from);
-                let unplaced = hosts.map(|node| Dial::Unknown {
-                    nodes: vec![node.name.clone()],
-                    why: format!("no record says in which zone it has the address {at}"),
+                let unplaced = hosts.map(|node| {
+                    Dial::Unknown(UnknownDial {
+                        nodes: vec![node.name.clone()],
+                        at: Some(address),
+                        port: Some(*port),
+                        why: format!("no record says in which zone it has the address {at}"),
+                    })
                 });
                 let placed = nodes.into_iter().map(|node| {
                     let recorded = recorded.filter(|opening| opening.node == node.name);
@@ -1009,9 +1024,13 @@ impl Records {
         }
         let owner = self.owner(host).filter(|owner| *owner != from);
         let owner = owner.filter(|_| literal(host).is_none());
-        let lost = owner.map(|owner| Dial::Unknown {
-            nodes: vec![owner.to_owned()],
-            why: format!("the private DNS leads {host} to none of its addresses"),
+        let lost = owner.map(|owner| {
+            Dial::Unknown(UnknownDial {
+                nodes: vec![owner.to_owned()],
+                at: None,
+                port: Some(*port),
+                why: format!("the private DNS leads {host} to none of its addresses"),
+            })
         });
         lost.into_iter().collect()
     }
@@ -1021,7 +1040,12 @@ impl Records {
     fn routed(&self, from: &str, name: &str) -> Option<Dial> {
         let unknown = |nodes: &mut dyn Iterator<Item = &String>, why: String| {
             let nodes = nodes.filter(|node| *node != from).cloned().collect();
-            Some(Dial::Unknown { nodes, why })
+            Some(Dial::Unknown(UnknownDial {
+                nodes,
+                at: None,
+                port: None,
+                why,
+            }))
         };
         if self.former_config.contains(from) {
             // It names a member of that time, wherever that is now.
@@ -1068,10 +1092,12 @@ impl Records {
         });
         Some(match way {
             Some(way) => Dial::Existing(way),
-            None => Dial::Unknown {
+            None => Dial::Unknown(UnknownDial {
                 nodes: vec![member.to_owned()],
+                at: None,
+                port: None,
                 why: format!("it has no address that node {router} could dial"),
-            },
+            }),
         })
     }
 
@@ -1478,6 +1504,16 @@ impl Records {
         address(self.node(&opening.node)?, opening.zone)
     }
 
+    /// The connection of `dial` to `node`, as one that comes from anyone, on whatever network.
+    pub(super) fn anyones(&self, node: &Node, dial: &UnknownDial) -> Opening {
+        let https = node.settings.caddy_https_port;
+        let port = dial.port.or(https).unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
+        Opening {
+            at: dial.at,
+            ..everyone(&node.name, PROCESS, Zone::Wan, port, Protocol::Tcp)
+        }
+    }
+
     /// The ports that the agent of a legacy `node` opens to everyone for its roles, on every interface (the agent's `role_ports`): those of
     /// its Caddy, when it has a role whose sites that serves or `serves_soon`, and those of the broker. `mail-dev` brings none.
     fn legacy_role_ports(&self, node: &Node, serves_soon: bool) -> BTreeSet<(u16, Protocol)> {
@@ -1612,10 +1648,12 @@ fn listens(spec: &str) -> Option<(Ipv4Addr, u16)> {
 /// The way of `router` to any other member while `cluster` changes `what`: no record tells it.
 fn changing(cluster: &Cluster, router: &str, what: &str) -> Dial {
     let others = cluster.nodes.iter().filter(|node| *node != router);
-    Dial::Unknown {
+    Dial::Unknown(UnknownDial {
         nodes: others.cloned().collect(),
+        at: None,
+        port: None,
         why: format!("the Cluster {} is changing {what}", cluster.name),
-    }
+    })
 }
 
 /// The address that `host` is, an IPv6 one with or without brackets. An IPv4 address in IPv6 form is dialled as the one it is.

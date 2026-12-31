@@ -301,7 +301,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
         under_way,
     )
     .await?;
-    if load_step(STEP_PATHS_OPEN).await?.is_none() {
+    let is_open = load_step(STEP_PATHS_OPEN).await?.is_some();
+    if !is_open || operations::resumed() && !under_way && !paths::has_begun_write().await? {
         let (server, to) = (plan.server_id, &plan.destination);
         Box::pin(paths::open_moving_server(state, server, to, &plan.address)).await?;
         record_step(STEP_PATHS_OPEN, &json!({})).await?;
@@ -324,6 +325,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
                 }
                 Carrier::Bulk => asked.name_lane(&mut params),
             }
+            paths::begin_first_write(state).await?;
             record_step(STEP_EXPORT_STARTED, &json!({})).await?;
             let out = send_step(
                 state,
@@ -412,6 +414,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             out
         }
     };
+    // The archive took its time. Until the switch the source comes back as it was.
+    paths::begin_write(state).await?;
     switch(plan, &imported).await
 }
 

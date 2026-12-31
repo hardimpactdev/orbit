@@ -948,6 +948,72 @@ async fn a_strict_destination_that_admits_no_consumer_stops_nothing(app: Applica
     assert_eq!(admitted(&s, "db2"), BTreeSet::new());
 }
 
+/// The destination is switched to strict access while the source exports, and its operator denies a consumer. The server has not moved by
+/// then, so it stays where it was.
+#[laravel::test(app = moving_app)]
+async fn a_destination_that_is_switched_during_the_export_is_judged_before_the_move(
+    app: Application,
+) {
+    use orbit_proto::firewall::exposure::Access;
+
+    let s = state(&app).await;
+    let [local, _] = consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let settled = async || {
+        snapshot::deliver(&s, "db2").await.unwrap();
+        let report = fake::report(&s, "db2");
+        let reported = crate::presence::test_report(&s, report, Utc::now()).await;
+        reported.unwrap();
+    };
+    db::set_nats_key("db2", "synthetic-db2").await.unwrap();
+    db::record_seal_key("db2", &agent.seal_key("db2"))
+        .await
+        .unwrap();
+    agent.firewall("db2", |f| f.tells_access = true);
+    fake::announce_access(&s, "db2");
+    let switched = async |access: Access| {
+        settled().await;
+        let switch = snapshot::switch::request(&s, "db2", access).await;
+        let limit = std::time::Duration::from_secs(10);
+        let ended = operations::wait_settled(&s, switch.unwrap().unwrap().id, limit).await;
+        assert!(ended.is_ok_and(|ended| ended.status == db::Status::Succeeded));
+    };
+    switched(Access::Legacy).await;
+    let deny = db::firewall::NewRule {
+        node: "db2",
+        action: "deny",
+        port: "5432",
+        protocol: "tcp",
+        source: WORKER,
+        label: None,
+    };
+    db::firewall::insert(&deny, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    settled().await;
+    let host = async || idb::get(local).await.unwrap().unwrap().environment["DB_HOST"].clone();
+    let before = host().await;
+
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_EXPORT);
+    let (status, res) = start(&s, "db2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    switched(Access::Strict).await;
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    let server = server().await;
+    assert_eq!(
+        (server.node.as_str(), server.status.as_str()),
+        ("db", "active")
+    );
+    assert_eq!(host().await, before);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+}
+
 /// Every node with an attached Instance, a worker's too, gets in at the destination before the source stops, and at the source until
 /// the move ended. A node without one never does. What another server on the source gives stays.
 #[laravel::test(app = moving_app)]

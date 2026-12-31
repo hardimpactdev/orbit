@@ -70,6 +70,7 @@ impl Playbook for Ingress {
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
             // A previously computed full projection must reach Caddy before we stage new sites.
             let _send = route_api::claim_send(&m.state, &m.to).await?;
+            paths::begin_write(&m.state).await?;
             record_step(PUBLISHING, &json!({})).await?;
             send_step(
                 &m.state,

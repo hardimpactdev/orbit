@@ -1260,15 +1260,15 @@ impl Change {
 
     /// Opens the way from the node of each of `orders` to every endpoint that this change writes or adds, or that is new to the
     /// Instance, also when another Instance has it on record. What the Instance had already is in use and needs nothing, so a
-    /// change that only takes something out opens nothing. Answers what let the paths through.
+    /// change that only takes something out opens nothing. Answers the paths that it uses.
     async fn open_paths(
         &self,
         state: &AppState,
         i: &Instance,
         orders: &[Order],
-    ) -> Result<paths::Admission, super::JobError> {
+    ) -> Result<Vec<Opening>, super::JobError> {
         if self.set.is_empty() && self.adds.is_empty() {
-            return Ok(paths::Admission::default());
+            return Ok(Vec::new());
         }
         let records = Records::load(state, None).await?;
         let mut openings = Vec::new();
@@ -1311,7 +1311,9 @@ impl Change {
                 openings.extend(records.endpoints(consumer, &access, &known));
             }
         }
-        paths::open_by(state, records, openings, Vec::new()).await
+        let used = paths::used(&records, &openings);
+        paths::open_by(state, records, openings, Vec::new()).await?;
+        Ok(used)
     }
 
     /// Records, as `step`, what `orders` may leave in the environment before the first of them is sent, with the `openings` it
@@ -1554,6 +1556,8 @@ pub async fn rebind_websocket(
         orders[0].access =
             web_access_with_split_services(state, i, worker_node, access, &read_step).await?;
     }
+    // Its ways were opened with those of every other Instance that moves.
+    paths::look_again(state).await?;
     let mut answers = Vec::new();
     for order in &orders {
         let params = change.access_params(&order.access, order.role);
@@ -1644,20 +1648,19 @@ pub async fn serving_nodes(
 }
 
 /// Opens the ways that `change` adds to an Instance of which nothing runs yet, before they are recorded: the record alone declares
-/// them to the nodes. Sends the Instance's nodes nothing. The transaction that records them looks at what it answers again.
+/// them to the nodes. Sends the Instance's nodes nothing. The transaction that records them has to look again ([`paths::is_overtaken`]).
 ///
 /// # Errors
 ///
 /// As [`paths::open`].
-pub async fn open_added(
-    state: &AppState,
-    change: &Change,
-) -> Result<paths::Admission, super::JobError> {
+pub async fn open_added(state: &AppState, change: &Change) -> Result<(), super::JobError> {
     let id = change.instance_id;
     let instance = idb::get(id).await.map_err(db_err)?;
     let instance = instance.ok_or_else(|| format!("instance {id} was removed"))?;
     let orders = change.orders(state, &instance, "").await?;
-    Box::pin(change.open_paths(state, &instance, &orders)).await
+    Box::pin(change.open_paths(state, &instance, &orders))
+        .await
+        .map(drop)
 }
 
 /// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
@@ -1748,8 +1751,8 @@ where
     // An Operation that goes on after a Hub restart had its paths open before it sent anything.
     let began = format!("{step}-unfinished");
     let begun = super::load_step(&began).await?.and_then(|id| id.as_i64());
-    let mut admission = match begun {
-        Some(_) => paths::Admission::default(),
+    let openings = match begun {
+        Some(_) => Vec::new(),
         None => Box::pin(change.open_paths(&state, &current, &orders)).await?,
     };
     // What an unfinished change left has its paths open already, so it is none of those above.
@@ -1769,10 +1772,12 @@ where
                 .await?;
     }
     // The worker can have taken longer to answer than a node takes for a whole switch. From the first order on the change has begun.
-    admission.renew(&state).await?;
+    if begun.is_none() {
+        paths::begin_write(&state).await?;
+    }
     let unfinished = match begun {
         Some(_) => begun,
-        None => change.begin(&orders, &admission.used, &began).await?,
+        None => change.begin(&orders, &openings, &began).await?,
     };
     let lines: Vec<_> = left
         .iter()

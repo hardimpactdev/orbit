@@ -313,6 +313,7 @@ mod tests {
                     operation: Uuid::new_v4(),
                     sent: Mutex::default(),
                     run,
+                    admissions: Default::default(),
                 },
                 work,
             )

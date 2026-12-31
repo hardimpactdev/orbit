@@ -3,6 +3,7 @@
 //! source's Reverb goes.
 
 use futures::future::BoxFuture;
+use orbit_hub_core::firewall::paths;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
@@ -111,6 +112,7 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         moving.push(instance);
     }
     if rollback {
+        paths::forget();
         let mut failure = None;
         for instance in &moving {
             let restored = async {
@@ -129,6 +131,7 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         for instance in &moving {
             attach::open_rebind(&m.state, instance, listeners).await?;
         }
+        paths::look_again(&m.state).await?;
         record_step(OPENED, &json!({})).await?;
     }
     for instance in &moving {
@@ -136,6 +139,7 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         let step = format!("switch-{}", instance.id);
         attach::rebind_websocket(&m.state, instance, listeners, &step).await?;
     }
+    paths::forget();
     Ok(())
 }
 

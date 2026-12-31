@@ -644,9 +644,10 @@ async fn an_admission_is_judged_again_after_a_switch_that_ended_since(app: Appli
             f.reverts = (!confirms).then_some(("firewall.unconfirmed", "no answer"));
         });
         let op = run(&state, move |state| async move {
-            let records = Records::load(&state, None).await?;
-            let openings = vec![way("legacy", "dev", 3000), way("strict", "dev", 3000)];
-            let mut admission = open_by(&state, records, openings, Vec::new()).await?;
+            let openings = [way("legacy", "dev", 3000), way("strict", "dev", 3000)];
+            for opening in openings {
+                open(&state, vec![opening]).await?;
+            }
             if denied {
                 rule("legacy", "deny", "3000", "10.44.0.12").await;
             }
@@ -655,15 +656,20 @@ async fn an_admission_is_judged_again_after_a_switch_that_ended_since(app: Appli
             let report = fake::report(&state, "legacy");
             let reported = crate::presence::test_report(&state, report, chrono::Utc::now());
             reported.await.unwrap();
-            assert!(!admission.is_overtaken().await.unwrap());
+            assert!(!is_overtaken().await.unwrap());
 
             let switch = over(&state, &asks(&state, Access::Strict).await).await;
             assert_eq!(switch.status == Status::Succeeded, confirms, "{switch:?}");
             assert!(!db::firewall::becomes_strict("legacy").await.unwrap());
-            let overtaken = db::transaction(async |_| admission.is_overtaken().await);
+            let overtaken = db::transaction(async |_| is_overtaken().await);
             assert!(overtaken.await.unwrap());
-            admission.renew(&state).await?;
-            assert!(!admission.is_overtaken().await.unwrap());
+            assert!(!has_begun_write().await?);
+            begin_first_write(&state).await?;
+            assert!(has_begun_write().await?);
+            assert!(!is_overtaken().await.unwrap());
+            // From its last write on, nobody asks the job about them again.
+            begin_write(&state).await?;
+            assert_eq!(operations::admissions(|kept| kept.len()), Some(0));
             Ok(json!({}))
         })
         .await;

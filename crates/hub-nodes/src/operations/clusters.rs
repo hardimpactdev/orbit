@@ -1644,6 +1644,7 @@ async fn admit_cutover(
     // The candidate can be a former Router that clients still reach by an earlier answer.
     if is_pending(id, &router.name).await? {
         settle_dns(state).await?;
+        paths::look_again(state).await?;
     }
     Ok(())
 }
@@ -2371,6 +2372,8 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
     if has_routes {
         apply_pki(&state, &member, action::PKI_RENEW).await?;
     }
+    // Those take minutes when names have to expire.
+    paths::look_again(&state).await?;
     let holds_mailpit = candidate.mailpit_holder() == Some(&member);
     let staged = async {
         // The Router's own sites dial the member as soon as it has the proxies, and its clients come with the DNS answer. An

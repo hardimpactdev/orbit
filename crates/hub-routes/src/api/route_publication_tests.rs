@@ -2760,3 +2760,82 @@ fn a_proxy_to_a_mail_node_goes_by_the_table_that_a_failed_switch_leaves() {
         succeeded(&done);
     });
 }
+
+/// The backend has its private address as the host it was enrolled with, another one on WireGuard, and no `lan_ip`. No record says how a
+/// proxy reaches it there, so nobody knows as whom. A deny for everyone meets the proxy all the same, once a switch comes to nothing.
+#[test]
+fn a_proxy_to_an_enrollment_host_goes_by_the_denies_that_a_failed_switch_leaves() {
+    use crate::locks::{Key, ResourceKind};
+    use orbit_hub_core::firewall::{fake, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    with_hub(async |s, agent| {
+        enrolled(&agent, "edge", Some("10.44.0.11")).await;
+        db::set_role("edge", "ingress", "active", Utc::now())
+            .await
+            .unwrap();
+        enrolled(&agent, "backend", Some("10.44.0.10")).await;
+        db::sql("UPDATE nodes SET host = '192.168.6.10' WHERE name = 'backend'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let node = fake::Node {
+            tells_access: true,
+            reverts: Some(("firewall.unconfirmed", "no answer")),
+            ..fake::Node::default()
+        };
+        agent.keep_firewall("backend", node);
+        fake::announce_access(&s, "backend");
+        crate::presence::test_come_online(&s, "backend", Utc::now())
+            .await
+            .unwrap();
+        let publishes = async |domain: &str, upstream: &str| {
+            snapshot::deliver(&s, "backend").await.unwrap();
+            let report = fake::report(&s, "backend");
+            crate::presence::test_report(&s, report, Utc::now())
+                .await
+                .unwrap();
+            let key = Key::new(ResourceKind::FirewallSend, "backend");
+            let busy = s.locks.claim([key], None).await.unwrap();
+            let switch = snapshot::switch::request(&s, "backend", Access::Strict).await;
+            let switch = switch.unwrap().unwrap();
+            let before = caddy_orders(&agent);
+            let body = json!({"domain": domain, "node": "edge", "upstream": upstream});
+            let (status, res) = call(&s, Method::POST, "/api/v1/routes", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(caddy_orders(&agent), before, "the switch is still queued");
+            drop(busy);
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            let switch = db::get_operation(switch.id).await.unwrap().unwrap();
+            assert_eq!(switch.error_code.as_deref(), Some("firewall.unconfirmed"));
+            (done, caddy_orders(&agent) - before)
+        };
+        snapshot::deliver(&s, "backend").await.unwrap();
+        let host = "http://192.168.6.10:9000";
+        let everyone = rule("backend", "deny", "9000", "any").await;
+        let (done, sites) = publishes("denied.orbit", host).await;
+        refused(&done, "denies 9000/tcp");
+        assert_eq!(sites, 0, "Caddy got the site");
+        db::firewall::delete(everyone).await.unwrap();
+        // One for some of them can be about the proxy too.
+        let some = rule("backend", "deny", "9000", "192.168.6.0/24").await;
+        let (done, sites) = publishes("some.orbit", host).await;
+        refused(&done, "denies 9000/tcp");
+        assert_eq!(sites, 0);
+        // The way over WireGuard is known, and the deny is not about it.
+        let (done, sites) = publishes("tunnel.orbit", "http://10.44.0.10:9000").await;
+        succeeded(&done);
+        assert!(sites > 0);
+        db::firewall::delete(some).await.unwrap();
+
+        // Without a rule the table keeps the port closed there as well. An allow for everyone opens it.
+        let (done, sites) = publishes("closed.orbit", host).await;
+        refused(&done, "nothing opens 9000/tcp");
+        assert_eq!(sites, 0);
+        rule("backend", "allow", "9000", "any").await;
+        let (done, _) = publishes("allowed.orbit", host).await;
+        succeeded(&done);
+    });
+}

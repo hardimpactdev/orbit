@@ -806,6 +806,175 @@ async fn a_first_production_deploy_stops_at_a_denied_service_on_record(app: Appl
     refused(&s, &done, before).await;
 }
 
+/// What becomes of `data` while a job of another node takes its time after the job was let through on legacy access.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    /// A strict switch is confirmed.
+    Strict,
+    /// A strict switch is put back.
+    PutBack,
+    /// A strict switch waits behind another sender when the job goes on, and is confirmed then.
+    Queued,
+}
+use Meanwhile::{PutBack, Queued, Strict};
+
+/// Runs `job`, holds its first receipt of `slow`, has `data` switched `meanwhile`, and lets the job go on. It must send nothing of
+/// `writes` before the switch is over. Answers the job's Operation.
+async fn overtaken(
+    s: &TestState,
+    (slow, writes): (&str, &str),
+    meanwhile: Meanwhile,
+    job: impl Future<Output = Value>,
+) -> Value {
+    let agent = s.bus.agent().unwrap().clone();
+    settled(s).await;
+    agent.firewall("data", |f| {
+        f.reverts = (meanwhile == PutBack).then_some(("firewall.unconfirmed", "no answer"));
+    });
+    let sent = || positions(s, writes).len();
+    let before = sent();
+    agent.hold_kind(slow);
+    let watches = async {
+        agent.wait_for_held_receipt().await;
+        assert!(!db::firewall::becomes_strict("data").await.unwrap());
+        assert_eq!(sent(), before, "{slow} comes first");
+        if meanwhile == Queued {
+            let turn = Key::new(ResourceKind::FirewallSend, "data");
+            let busy = s.locks.claim([turn], None).await.unwrap();
+            let switch = snapshot::switch::request(s, "data", Access::Strict).await;
+            let switch = switch.unwrap().unwrap();
+            agent.hold(false);
+            release_but(s, "none");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                sent(),
+                before,
+                "{writes} went out while the switch was queued"
+            );
+            drop(busy);
+            let limit = Duration::from_secs(10);
+            let ended = operations::wait_settled(s, switch.id, limit).await;
+            assert!(ended.is_ok_and(|ended| ended.status == db::Status::Succeeded));
+        } else {
+            let ended = switch_ends(s, Access::Strict).await;
+            let confirmed = ended.status == db::Status::Succeeded;
+            assert_eq!(confirmed, meanwhile == Strict, "{ended:?}");
+            assert_eq!(sent(), before);
+            agent.hold(false);
+            release_but(s, "none");
+        }
+    };
+    tokio::join!(job, watches).0
+}
+
+/// `data` is legacy again, without the rule.
+async fn back_to_legacy(s: &TestState, rule: Option<i64>) {
+    if let Some(rule) = rule {
+        allow(s, rule).await;
+    }
+    settled(s).await;
+    let back = switch_ends(s, Access::Legacy).await;
+    assert_eq!(back.status, db::Status::Succeeded, "{back:?}");
+    settled(s).await;
+}
+
+/// The capacity of the release's node is read after its paths were open. A release that has yet to go out waits for a switch that is
+/// recorded by then, and goes by the table that one which ended left.
+#[laravel::test(app = app)]
+async fn a_first_production_deploy_goes_by_a_switch_during_its_capacity_read(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = production("shop", None).await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    let writes = (action::INSTANCE_CAPACITY_READ, action::INSTANCE_DEPLOY);
+    for meanwhile in [Strict, PutBack, Queued] {
+        let rule = deny(&s, "8080", "10.44.0.11").await;
+        let done = overtaken(&s, writes, meanwhile, deploy(&s, id, COMMIT)).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{meanwhile:?}: {done}");
+        assert_eq!(
+            positions(&s, action::INSTANCE_DEPLOY).len(),
+            0,
+            "{meanwhile:?}"
+        );
+        assert_eq!(held_paths::list().await.unwrap(), []);
+        back_to_legacy(&s, Some(rule)).await;
+    }
+    for (commit, meanwhile) in [(COMMIT, Strict), (NEXT, Queued)] {
+        let done = overtaken(&s, writes, meanwhile, deploy(&s, id, commit)).await;
+        assert_eq!(done["status"], "succeeded", "{meanwhile:?}: {done}");
+        assert_eq!(admitted(&s), ["10.44.0.11"]);
+        back_to_legacy(&s, None).await;
+    }
+    assert_eq!(positions(&s, action::INSTANCE_DEPLOY).len(), 2);
+}
+
+/// The worker builds the release for minutes before the web node gets it. Neither side gets the release by a table that is gone.
+#[laravel::test(app = app)]
+async fn a_split_release_goes_by_a_switch_before_each_of_its_sides(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = production("shop", Some("worker")).await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    let (prepare, web) = (
+        action::INSTANCE_SPLIT_WORKER_PREPARE,
+        action::INSTANCE_SPLIT_WEB_DEPLOY,
+    );
+    let rule = deny(&s, "8080", "10.44.0.12").await;
+    let read = (action::INSTANCE_CAPACITY_READ, prepare);
+    let done = overtaken(&s, read, Strict, deploy(&s, id, COMMIT)).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(
+        (positions(&s, prepare), positions(&s, web)),
+        (vec![], vec![])
+    );
+    back_to_legacy(&s, Some(rule)).await;
+
+    let rule = deny(&s, "8080", "10.44.0.11").await;
+    let done = overtaken(&s, (prepare, web), Strict, deploy(&s, id, COMMIT)).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(
+        (positions(&s, prepare).len(), positions(&s, web)),
+        (1, vec![])
+    );
+    // The worker gives its candidate up.
+    let aborts = runs(&s)
+        .into_iter()
+        .filter(|run| run.node == "worker" && run.params["phase"] == json!("abort_candidate"));
+    assert_eq!(aborts.count(), 1);
+    back_to_legacy(&s, Some(rule)).await;
+
+    let done = overtaken(&s, (prepare, web), Queued, deploy(&s, id, COMMIT)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(admitted(&s), BOTH);
+}
+
+/// A default that sleeps wakes first, which takes its time as well.
+#[laravel::test(app = app)]
+async fn a_development_deploy_goes_by_a_switch_while_it_wakes(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    attach_service(id, "10.44.0.10", 8080).await;
+    let asleep = async || {
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+    };
+    let writes = (action::INSTANCE_WAKE, action::INSTANCE_DEPLOY);
+    let rule = deny(&s, "8080", "10.44.0.11").await;
+    asleep().await;
+    let done = overtaken(&s, writes, Strict, deploy(&s, id, COMMIT)).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(positions(&s, action::INSTANCE_DEPLOY).len(), 0);
+    // The release that serves is as it was, so nobody wonders which listener it has.
+    let doubts = db::websockets::unresolved_listeners().await.unwrap();
+    assert_eq!(doubts, []);
+    back_to_legacy(&s, Some(rule)).await;
+    asleep().await;
+    let done = overtaken(&s, writes, Queued, deploy(&s, id, COMMIT)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
 #[laravel::test(app = app)]
 async fn a_split_release_opens_the_paths_of_both_nodes_before_either_gets_an_order(
     app: Application,

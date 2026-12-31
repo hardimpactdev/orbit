@@ -1897,6 +1897,9 @@ async fn admit(state: &AppState, node: &str, candidates: &[Route]) -> Result<(),
         // Callers nest this deep: its state stays off their stack.
         Box::pin(paths::open_route(state, route)).await?;
     }
+    // One of them can have waited for a while, and the send for its turn since the Routers were checked.
+    paths::look_again(state).await?;
+    paths::forget();
     Ok(())
 }
 

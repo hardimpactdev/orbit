@@ -2385,7 +2385,9 @@ fn dialled(records: &Records, from: &str, upstream: &str, restricted: bool) -> V
             format!("{} public:{}", way.node, way.port)
         }
         Dial::Existing(way) => format!("{} {}:{}", way.node, way.at.unwrap(), way.port),
-        Dial::Unknown { nodes, why } => format!("unknown {}: {why}", nodes.join(",")),
+        Dial::Unknown(UnknownDial { nodes, why, .. }) => {
+            format!("unknown {}: {why}", nodes.join(","))
+        }
     });
     dials.collect()
 }

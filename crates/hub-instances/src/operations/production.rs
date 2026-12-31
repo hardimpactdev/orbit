@@ -23,6 +23,7 @@ use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orbit_hub_core::firewall::paths;
 use orbit_proto::action;
 use orbit_proto::production::{
     Capacity, ExposedService, HEALTH_PATH, Memory, SettleGrants, SplitCutoverPhase,
@@ -1031,6 +1032,11 @@ async fn release_split(
         peers.worker_peer_v4,
         &exposed_services,
     );
+    // The web side gets the release only once the worker has built it, and can still go without.
+    if let Err(refused) = paths::begin_first_write(state).await {
+        jobs::abandon_instance_plan(&prepared).await?;
+        return Err(refused);
+    }
     given.doubt(i).await.map_err(db_err)?;
 
     let worker_prepare_params = json!({
@@ -1149,13 +1155,17 @@ async fn release_split(
         "access": given.web,
         "runtime": spec.runtime,
     });
-    let web_res = send_step(
-        state,
-        &i.node,
-        action::INSTANCE_SPLIT_WEB_DEPLOY,
-        "web-deploy",
-        web_params,
-    )
+    let web_res = Box::pin(async {
+        paths::begin_write(state).await?;
+        send_step(
+            state,
+            &i.node,
+            action::INSTANCE_SPLIT_WEB_DEPLOY,
+            "web-deploy",
+            web_params,
+        )
+        .await
+    })
     .await;
 
     // Stage 4: settle worker cutover (activate if web committed, abort only if web did not switch).
@@ -1228,6 +1238,11 @@ async fn release(
         }
     };
     params["source_token"] = json!(source_token);
+    // The capacity of the node was read since the paths were open.
+    if let Err(refused) = paths::begin_write(state).await {
+        jobs::abandon_instance_plan(&prepared).await?;
+        return Err(refused);
+    }
     given.doubt(i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
     Ok((prepared, res, given))
@@ -1322,6 +1337,10 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
+    if let Err(refused) = paths::begin_write(state).await {
+        jobs::abandon_instance_plan(&prepared).await?;
+        return Err(refused);
+    }
     given.doubt(&i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
     finish(
@@ -1376,6 +1395,10 @@ async fn roll_back_split(
         worker: None,
         ..given
     };
+    if let Err(refused) = paths::begin_first_write(state).await {
+        jobs::abandon_instance_plan(&prepared).await?;
+        return Err(refused);
+    }
     given.doubt(i).await.map_err(db_err)?;
     if attached {
         wdb::doubt(i.id, wdb::Side::Worker, &wdb::Binding::Unresolved)
@@ -1489,13 +1512,17 @@ async fn roll_back_split(
         "access": web_access,
         "runtime": spec.runtime,
     });
-    let web_res = send_step(
-        state,
-        &i.node,
-        action::INSTANCE_SPLIT_WEB_DEPLOY,
-        "web-rollback",
-        web_params,
-    )
+    let web_res = Box::pin(async {
+        paths::begin_write(state).await?;
+        send_step(
+            state,
+            &i.node,
+            action::INSTANCE_SPLIT_WEB_DEPLOY,
+            "web-rollback",
+            web_params,
+        )
+        .await
+    })
     .await;
 
     // Stage 3: settle worker rollback cutover (activate if web committed, abort only if web did not switch).
