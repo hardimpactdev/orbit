@@ -2718,7 +2718,22 @@ fn a_background_result_during_publication_cannot_settle_the_registered_prompt() 
         !out.iter()
             .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
     );
-    m.submitting_prompt();
+    let task_out = m.handle(Inbound::from_value(json!({
+        "type": "result",
+        "subtype": "success",
+        "num_turns": 1,
+        "result": "Stopped",
+        "origin": {"kind": "task-notification"},
+    })));
+    assert!(m.turn_active());
+    assert!(
+        !task_out
+            .iter()
+            .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+    );
+    m.submitting_prompt("other-prompt");
+    assert!(m.start_pending());
+    m.submitting_prompt("next-prompt");
     assert!(!m.start_pending());
     let out = m.handle(Inbound::from_value(final_result("real reply")));
     assert!(

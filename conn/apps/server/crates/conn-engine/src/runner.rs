@@ -281,6 +281,21 @@ impl LiveThread {
     }
 }
 
+/// Whether a `LiveReplay` continuation carries durable completion evidence (visible output,
+/// command completions, or a provider notification) that warrants sending a prompt if its
+/// originating live process exits before replay. Permission-only ACP wakes carry none.
+pub(crate) fn continuation_has_evidence(message: &Value) -> bool {
+    let origin = &message["providerContinuation"];
+    if !origin["generation"].is_string() {
+        return true;
+    }
+    origin["hasEvidence"].as_bool().unwrap_or(true)
+        || origin["output"].as_str().is_some_and(|o| !o.is_empty())
+        || origin["completions"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+}
+
 /// A stored user message as every provider reads it: chips expanded into a context envelope,
 /// citations expanded (`ProviderTurnStartService`, `ProviderTurnControlService.steer`), and
 /// which parts of it the user did not type.
@@ -1675,6 +1690,24 @@ impl Inner {
                 self.close_session(thread_id).await;
             }
         }
+        let origin = &context.message["providerContinuation"];
+        let replay_only = context.run["replayOnly"] == true;
+        let matching_live = self.live_thread(thread_id).is_some_and(|live| {
+            origin["generation"].is_string()
+                && origin["providerInstanceId"] == live.instance
+                && origin["providerSessionId"] == live.provider_session_id
+        });
+        if origin["generation"].is_string() && !matching_live {
+            if !continuation_has_evidence(&context.message) {
+                self.end_run(thread_id, run_id, "cancelled", None, None, RunEnd::Settled)
+                    .await;
+                return Err(StartError::Abandoned);
+            }
+            if replay_only {
+                self.hold_replay_only(thread_id, run_id).await?;
+                return Err(StartError::Abandoned);
+            }
+        }
         let mut live = match self.live_thread(thread_id) {
             Some(live) => live,
             // The run stays `starting`; the next server start picks it up (`restart.rs`).
@@ -1752,6 +1785,14 @@ impl Inner {
                         live.session
                             .resume_restart_thread(resume_input, run_id.into())
                             .await
+                    } else if replay_only {
+                        match live.session.resume_thread(resume_input).await {
+                            Ok(resumed) => Ok(resumed),
+                            Err(_) => {
+                                self.hold_replay_only(thread_id, run_id).await?;
+                                return Err(StartError::Abandoned);
+                            }
+                        }
                     } else {
                         // This RPC loads the conversation only. No turn has been submitted.
                         match live.session.resume_thread(resume_input.clone()).await {
@@ -2384,24 +2425,9 @@ impl Inner {
                 None => Ok(false),
             };
             let result = match replayed {
-                Ok(false) if context.run["replayOnly"] == true => {
+                Ok(false) if replay_only => {
                     live.take_active();
-                    let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
-                    self.write(move |tx| {
-                        if let Some(run) = tx.active_run(&tid)?.filter(|r| r["id"] == rid) {
-                            crate::commands::settle_provider_thread(
-                                tx,
-                                &tid,
-                                &run,
-                                "idle",
-                                crate::commands::IdleWrite::WhileActive,
-                            )?;
-                            crate::restart::hold(tx, &tid, &run)?;
-                            tx.cancel_replay_start(&rid)?;
-                        }
-                        Ok(())
-                    })
-                    .await?;
+                    self.hold_replay_only(thread_id, run_id).await?;
                     return Err(StartError::Abandoned);
                 }
                 Ok(false) => {
@@ -2414,6 +2440,19 @@ impl Inner {
                             .db(move |store| store.tx()?.entity(&tid, "messages", &mid))
                             .await?
                             .ok_or(StartError::Abandoned)?;
+                        if !continuation_has_evidence(&latest) {
+                            live.take_active();
+                            self.end_run(
+                                thread_id,
+                                run_id,
+                                "cancelled",
+                                None,
+                                None,
+                                RunEnd::Settled,
+                            )
+                            .await;
+                            return Err(StartError::Abandoned);
+                        }
                         let (text, _) = provider_text(&latest);
                         input.message.text = crate::handoff::with_inline_context(&intro, &text);
                         self.check_unsent_start(thread_id, run_id, None).await?;
@@ -2501,6 +2540,26 @@ impl Inner {
             }
         }
         started
+    }
+
+    async fn hold_replay_only(&self, thread_id: &str, run_id: &str) -> Result<(), StartError> {
+        let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
+        self.write(move |tx| {
+            if let Some(run) = tx.active_run(&tid)?.filter(|r| r["id"] == rid) {
+                crate::commands::settle_provider_thread(
+                    tx,
+                    &tid,
+                    &run,
+                    "idle",
+                    crate::commands::IdleWrite::WhileActive,
+                )?;
+                crate::restart::hold(tx, &tid, &run)?;
+                tx.cancel_replay_start(&rid)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Replace the session, never the native conversation. Check Stop both before
@@ -4011,6 +4070,9 @@ impl Inner {
                 if origin["generation"] != generation || origin["providerSessionId"] != session {
                     return Ok(());
                 }
+                if !output.is_empty() || !completions.is_empty() {
+                    origin["hasEvidence"] = json!(true);
+                }
                 if !output.is_empty() {
                     origin["output"] = json!(output);
                 }
@@ -4082,7 +4144,12 @@ impl Inner {
                 output,
                 completions,
             }) => {
+                let has_evidence = !text.is_empty()
+                    || output.as_deref().is_some_and(|o| !o.is_empty())
+                    || !completions.is_empty()
+                    || notification.is_some();
                 origin["generation"] = json!(generation);
+                origin["hasEvidence"] = json!(has_evidence);
                 if let Some(output) = output {
                     origin["output"] = json!(output);
                 }

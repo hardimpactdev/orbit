@@ -611,7 +611,10 @@ fn unaccepted(
         return Ok(Unaccepted::Cancel);
     }
     // A saved completion can be reviewed and released just like a queued prompt.
-    if message["providerContinuation"].is_object() && !stop_requested(tx, thread_id, run)? {
+    if message["providerContinuation"].is_object()
+        && crate::runner::continuation_has_evidence(&message)
+        && !stop_requested(tx, thread_id, run)?
+    {
         return Ok(Unaccepted::Hold);
     }
     if message["createdBy"] == "user" && !scheduled && !delivered_elsewhere {

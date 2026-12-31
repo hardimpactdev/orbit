@@ -79,6 +79,95 @@ async fn a_failed_provider_allows_replay_but_holds_a_lost_buffers_prompt() {
 }
 
 #[tokio::test]
+async fn a_failed_provider_hold_does_not_open_a_replacement_session_for_replay_only() {
+    let db = TempDb::new("failed-replay-closed-session");
+    let (engine, fake) = open(&db);
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "start", "first")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    dispatch(&engine, message("t1", "fail", "fail")).await;
+    run_to_end(&engine, "t1", "run:t1:2").await;
+    // Close the originating live session and arm a resume failure before a late
+    // replay-only wake arrives: the held wake must stay queued without opening a new session.
+    let before_sessions = fake.sessions.load(std::sync::atomic::Ordering::SeqCst);
+    engine.inner().close_session("t1").await;
+    fake.fail_resume_session_load_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    saved_wake(&engine, "held").await;
+    settled_statuses(&db, "provider-turn.start").await;
+    let p = projection(&engine, "t1").await;
+    let wake = run_for(&p, "saved");
+    assert_eq!(wake["status"], "queued");
+    assert_eq!(wake["queueHeld"], true);
+    assert_eq!(
+        fake.sessions.load(std::sync::atomic::Ordering::SeqCst),
+        before_sessions
+    );
+    assert!(crate::lock(&fake.resumes).is_empty());
+    assert_eq!(*crate::lock(&fake.prompts), ["first", "fail"]);
+}
+
+#[tokio::test]
+async fn a_permission_only_wake_cancels_when_its_session_exits_without_evidence() {
+    for evict in [false, true] {
+        let db = TempDb::new("permission-only-wake");
+        let (engine, fake) = open(&db);
+        dispatch(&engine, create("t1", "create")).await;
+        let mut stream = engine
+            .subscribe_thread(from_json(json!({"threadId":"t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut stream).await;
+        dispatch(&engine, message("t1", "first", "hang-complete")).await;
+        until_provider_turn(&mut stream).await;
+        let held = gate(&engine).await;
+        let tx = crate::lock(&fake.last_events)
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let thread = provider_thread_of_t1(&engine).await;
+        tx.send(
+            from_json(json!({
+                "type": "continuation.requested",
+                "threadId": "t1",
+                "providerThreadId": thread,
+                "detail": null,
+                "notification": null,
+                "delivery": {"live_replay": {"generation": "held", "completions": []}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        engine.inner().events_stored("t1").await;
+        fake.finish_turn.notify_one();
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        let before_sessions = fake.sessions.load(std::sync::atomic::Ordering::SeqCst);
+        if evict {
+            engine.inner().close_session("t1").await;
+        }
+        drop(held);
+        let done = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(
+            done["runs"][1]["status"],
+            if evict { "cancelled" } else { "completed" }
+        );
+        assert_eq!(*crate::lock(&fake.prompts), ["hang-complete"]);
+        assert_eq!(
+            fake.sessions.load(std::sync::atomic::Ordering::SeqCst),
+            before_sessions
+        );
+        assert_eq!(
+            crate::lock(&fake.calls)
+                .iter()
+                .any(|c| c.starts_with("replay ")),
+            !evict
+        );
+    }
+}
+
+#[tokio::test]
 async fn shutdown_during_unsent_wake_resume_preserves_the_original_held_message() {
     let db = TempDb::new("shutdown-unsent-wake");
     {

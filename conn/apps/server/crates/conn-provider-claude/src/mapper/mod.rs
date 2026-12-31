@@ -1732,8 +1732,10 @@ impl<E: Env> Mapper<E> {
         out
     }
 
-    pub(super) fn submitting_prompt(&mut self) {
-        if let Some(turn) = &mut self.turn {
+    pub(super) fn submitting_prompt(&mut self, uuid: &str) {
+        if let Some(turn) = &mut self.turn
+            && turn.prompt_uuid.as_deref() == Some(uuid)
+        {
             turn.publishing_prompt = false;
         }
     }
