@@ -126,15 +126,13 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
             deliver(&s, "pull_request", &event, false).await.0,
             StatusCode::UNAUTHORIZED
         );
-        metrics_node_tests::tick().await.unwrap();
-        let (_, before) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (_, before) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(before["data"]["projects"], json!([]));
         assert_eq!(before["data"]["current"]["merged"], 0);
 
         accepted(&s, "pull_request", &event, "ignored").await;
         accepted(&s, "pull_request", &event, "ignored").await;
-        metrics_node_tests::tick().await.unwrap();
-        let (status, after) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        let (status, after) = metrics_node_tests::read(&s, "/api/v1/task-insights").await;
         assert_eq!(status, StatusCode::OK, "{after}");
         // The merged task is still open, so it counts at its merge.
         assert_eq!(after["data"]["current"]["merged"], 1);

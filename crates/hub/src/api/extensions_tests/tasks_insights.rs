@@ -223,8 +223,7 @@ async fn operator(task: i64, command: &str, at: DateTime<Utc>) {
 
 /// The report after the background told the node what changed.
 async fn report(s: &TestState, query: &str) -> Value {
-    metrics_node::tick().await.unwrap();
-    let (status, body) = call(s, Method::GET, &format!("{PATH}?{query}"), None).await;
+    let (status, body) = metrics_node::read(s, &format!("{PATH}?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"].clone()
 }

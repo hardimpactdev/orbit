@@ -194,3 +194,17 @@ pub(crate) async fn tick() -> orbit_extension::HostResult<()> {
     let work = registry.find("tasks").unwrap().scheduled_work();
     (work.last().unwrap().tick)().await
 }
+
+/// The answer to `uri`, a read of the Tasks report, once the node has every change. Work that goes on in the background, such as
+/// the end of a merged task, can change a task again right after a run of [`tick`]. The refusal then says to try again.
+pub(crate) async fn read(s: &TestState, uri: &str) -> (StatusCode, Value) {
+    let mut answer = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    for _ in 0..50 {
+        tick().await.unwrap();
+        answer = call(s, Method::GET, uri, None).await;
+        if answer.1["error"]["details"]["reason"] != "catching_up" {
+            break;
+        }
+    }
+    answer
+}

@@ -1249,8 +1249,7 @@ async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_f
 
 /// The oldest red task pull request in the open snapshot of `task:insights`, by task.
 async fn oldest_red(s: &TestState) -> Value {
-    metrics_node_tests::tick().await.unwrap();
-    let (status, body) = call(s, Method::GET, "/api/v1/task-insights?period=24h", None).await;
+    let (status, body) = metrics_node_tests::read(s, "/api/v1/task-insights?period=24h").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["open"]["oldest_red_pr"]["task_id"].clone()
 }
