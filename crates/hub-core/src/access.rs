@@ -593,7 +593,7 @@ const COLLECTIONS: &[&str] = &[
 ];
 
 /// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
-/// through their own route, assigning or removing roles,
+/// through their own route, switching its firewall access, assigning or removing roles,
 /// removing a node and moving resources across nodes require Hub authority: a grant to one node does not decide
 /// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
 /// `Scope::Nodes` before using those targets.
@@ -635,6 +635,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "nodes/{node}/credentials"
         | "nodes/{node}/settings"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Hub,
+        // Its preview needs the node alone. The switch decides who in the fleet still reaches it.
+        "nodes/{node}/firewall-access" if *method == Method::PUT => Scope::Hub,
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
             .map_or(Scope::Hub, Scope::Operation),

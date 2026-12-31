@@ -1021,7 +1021,7 @@ mod tests {
                         .unwrap();
                 };
                 let begins = async || {
-                    let begun = snapshot::switch::start(&state, "data", Access::Strict).await;
+                    let begun = fake::switch(&state, "data", Access::Strict).await;
                     begun.unwrap().unwrap()
                 };
                 let switch = if switched == Switched::During {

@@ -1,0 +1,64 @@
+sequenceDiagram
+  %% command: node:firewall-access:set
+  %% kind: firewall.access
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: node:firewall-access:set<br/>PUT /api/v1/nodes/{node}/firewall-access · access
+  Note over GW: Check identity, Hub authority,<br/>the node and the input
+  %%> Requirements:
+  %%> - WireGuard peer identity and Hub authority: a grant to the node alone is not enough
+  %%> - the node exists, runs Linux and has an agent; `access` is `strict` or `legacy`, and there is no other field
+  GW->>D: Read the node, its rules<br/>and what strict access would open
+  Note over GW: Check that the node can be switched
+  %%> For both ways:
+  %%> - the node is online, and its agent announces `firewall.snapshot`, `firewall.strict` and `firewall.access`
+  %%> - no rule change and no other switch of the node is queued or running
+  %%> For strict access also, by the node's last report:
+  %%> - the agent announces `firewall.grants` and says which access it confirmed
+  %%> - Orbit's table decides on the node, not an active `ufw`
+  %%> - the node starts the unit that loads its table at boot, and that unit did not fail at the last boot
+  %%> - `node:show` has no drift for the node's firewall: the table is the confirmed one, and it holds the revision the Hub wants
+  %%> - every operator rule is active and on the node, and no rule change waits for its answer
+  %%> - no websocket listener that may be on this node is unresolved
+  %%> For legacy access none of these: it is the way back when one of them is wrong
+  alt refused
+    %% path: refused
+    GW--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required<br/>404 not_found<br/>409 node.offline · operation.target_busy · firewall.access_unsupported<br/>firewall.access_unknown · firewall.ufw_active · firewall.boot_unit_missing<br/>firewall.revision_mismatch · firewall.rules_unfinished · firewall.listener_unresolved<br/>422 validation.failed · firewall_rule.platform_unsupported · node.agent_required
+    %%> Failure:
+    %%> - nothing was recorded, numbered or sent
+    %%> - a drift has the code that `node:show` gives it, such as `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.table_drifted`, `firewall.unconfirmed` or `firewall.revision_conflict`
+    %%> - `firewall.listener_unresolved` names each Instance with its side and node, `firewall.rules_unfinished` each rule, also in `details`
+  else admitted
+    GW->>D: Record the queued Operation<br/>firewall.access
+    GW-->>C: 202 Operation
+    Note over GW: Wait for the node's turn
+    %%> What it does:
+    %%> - a switch to strict access waits for the Operations that use a path to the node already, and no other one gets a path there from then on
+    %%> - then it waits for the node's firewall queue. A cancel ends the wait, and nothing changed
+    %%> - a Hub restart meanwhile starts the wait again
+    GW->>N: Switch the node<br/>see firewall/access-switch
+    %%> What it does:
+    %%> - makes the same checks once more. A node that cannot be switched by now fails the Operation with the same code, and keeps its access
+    %%> - the listeners are looked at in the write that gives the strict snapshot its number
+    %%> - the operator rules go along as they are, denies too
+    alt the node confirms
+      N-->>GW: It has the access
+      Note over GW: Succeed<br/>access · revision · changed
+      %%> Result:
+      %%> - `changed` is false when the node had the access already. Nothing was sent then
+    else it does not
+      %% path: failed
+      %% outcome: listener-unresolved | GW | failed | firewall.listener_unresolved | A websocket listener that may be on the Node became unresolved while the switch waited.
+      %% outcome: unconfirmed | N | failed | firewall.unconfirmed | The Node did not reach the Hub over a new connection with the changed table, and keeps the access it had.
+      N--xGW: It keeps the access it had
+      Note over GW: Fail with the reason
+    end
+  end

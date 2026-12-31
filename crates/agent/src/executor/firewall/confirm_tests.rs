@@ -54,8 +54,10 @@ fn ssh_ports(host: &HostFirewall<'_, &TestKernel>) -> Vec<u16> {
     state.ssh_ports.unwrap().into_iter().collect()
 }
 
+/// Where the node says it stands, in its state report and in its answer alike.
 fn standing(host: &HostFirewall<'_, &TestKernel>) -> Option<Unconfirmed> {
     let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+    assert_eq!(host.list().unwrap().unconfirmed, state.unconfirmed);
     state.unconfirmed
 }
 
