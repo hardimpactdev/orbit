@@ -727,11 +727,11 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     // endpoint first (`fake::claim`). It carries `SO_REUSEADDR` again, as a fresh socket would, so the probe passes it by.
     #[cfg(test)]
     let claimed = fake::take_claim(at);
-    // An endpoint a test has the route close and bind again (`fake::rebinds`).
+    // An endpoint of the tests' own that the route had before (`fake::rebound`).
     #[cfg(test)]
     let rebound = fake::rebound(at);
     #[cfg(test)]
-    let unclaimed_wildcard = if claimed.is_some() || rebound {
+    let unclaimed_wildcard = if claimed.is_some() || fake::owned(at.port()) {
         fake::settled_wildcard
     } else {
         unclaimed_wildcard
@@ -741,12 +741,13 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     if let Some(socket) = claimed {
         #[cfg(target_os = "linux")]
         socket.set_reuseaddr(false).map_err(refuse)?;
+        fake::bound(at);
         return Ok(socket);
     }
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
     #[cfg(test)]
-    let at = fake::placed(at);
+    let (named, at) = (at, fake::placed(at));
     let bind = || socket.bind(at.into());
     #[cfg(test)]
     let bind = || {
@@ -757,6 +758,8 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
         }
     };
     bind().map_err(refuse)?;
+    #[cfg(test)]
+    fake::bound(named);
     // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
     #[cfg(all(test, target_os = "linux"))]
     socket.set_reuseaddr(false).map_err(refuse)?;
@@ -962,38 +965,66 @@ pub(crate) mod fake {
 
     use super::*;
 
-    /// The ports [`own_port`] gives out, below every ephemeral range (macOS starts at 49152, Linux at 32768), in blocks.
-    const OWN_PORTS: std::ops::Range<u16> = 10_240..32_256;
-    const OWN_BLOCK: u16 = 256;
+    /// The ports [`own_port`] gives out, in blocks: above every port Orbit gives a service of its own (Nightwatch's end at
+    /// 27999), and below the ephemeral range, which starts at 49152 on macOS and at 32768 on Linux.
+    const OWN_PORTS: std::ops::Range<u16> = if cfg!(target_os = "linux") {
+        28_160..32_640
+    } else {
+        28_160..48_000
+    };
+    const OWN_BLOCK: u16 = 64;
+
+    /// A block of ports this process keeps for good, with a UDP socket on its first port.
+    struct Block {
+        _held: std::net::UdpSocket,
+        ports: std::ops::Range<u16>,
+        /// How many of the ports are given out.
+        given: u16,
+    }
+
+    static BLOCKS: Mutex<Vec<Block>> = Mutex::new(Vec::new());
 
     /// A TCP port no other test has, in this process or in another that runs these tests beside it. The kernel gives it
     /// to no socket that asks for any port, so it stays free while nothing is bound there.
-    ///
-    /// A process takes a block of ports at a time and keeps it for good, with a UDP socket on the block's first port.
     pub(crate) fn own_port() -> u16 {
-        type Blocks = (Vec<std::net::UdpSocket>, std::ops::Range<u16>);
-        static BLOCKS: Mutex<Blocks> = Mutex::new((Vec::new(), 0..0));
         let mut blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (held, ports) = &mut *blocks;
         loop {
-            // A server of this host may listen on a port of the block.
-            if let Some(port) = ports.find(|port| refuses((Ipv4Addr::LOCALHOST, *port).into())) {
-                return port;
+            while let Some(block) = blocks.last_mut().filter(|block| block.given < OWN_BLOCK) {
+                let port = block.ports.start + block.given;
+                block.given += 1;
+                // A server of this host may have it, on loopback or on a wildcard address of either family.
+                if refuses((Ipv4Addr::LOCALHOST, port).into())
+                    && (cfg!(target_os = "linux") || unclaimed_wildcard(port).is_ok())
+                {
+                    return port;
+                }
             }
             let count = OWN_PORTS.len() / usize::from(OWN_BLOCK);
-            let (socket, first) = OWN_PORTS
+            let block = OWN_PORTS
                 .step_by(usize::from(OWN_BLOCK))
                 .cycle()
                 .skip(std::process::id() as usize % count)
                 .take(count)
                 .find_map(|first| {
-                    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, first)).ok()?;
-                    Some((socket, first))
+                    Some(Block {
+                        _held: std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, first)).ok()?,
+                        ports: first..first + OWN_BLOCK,
+                        given: 0,
+                    })
                 })
                 .expect("a block of ports no other test process holds");
-            held.push(socket);
-            *ports = first..first + OWN_BLOCK;
+            blocks.push(block);
         }
+    }
+
+    /// Whether `port` is this process's own ([`own_port`]). No test puts a wildcard socket on such a port, so one that is
+    /// there is a wildcard probe of this process: closed, and still held by a child that another test forked meanwhile.
+    pub(super) fn owned(port: u16) -> bool {
+        BLOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|block| block.ports.contains(&port))
     }
 
     /// The endpoints [`on_host`] leaves on the host's own address.
@@ -1239,10 +1270,12 @@ pub(crate) mod fake {
     /// that claim itself (`AddrInUse`). There the claim also holds the port without reuse until the route takes it, so
     /// probing it now would meet the test's own socket.
     fn wildcard_free(at: SocketAddrV4) -> Result<(), String> {
-        if cfg!(target_os = "macos") {
-            unclaimed_wildcard(at.port())
-        } else {
+        if cfg!(target_os = "linux") {
             Ok(())
+        } else if owned(at.port()) {
+            settled_wildcard(at.port())
+        } else {
+            unclaimed_wildcard(at.port())
         }
     }
 
@@ -1686,9 +1719,9 @@ pub(crate) mod fake {
     const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(10);
     const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
 
-    /// The route's wildcard check for a port the test claimed. [`claimed`] probed the same wildcards just before, and a
-    /// child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check would
-    /// take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
+    /// The route's wildcard check for a port the test claimed or [`owned`]. This process probed the same wildcards before,
+    /// and a child that another test thread starts meanwhile inherits that closed probe until its `execve()`. The check
+    /// would take it for another holder, so it runs again until the probe is gone. A holder that stays is still refused.
     pub(super) fn settled_wildcard(port: u16) -> Result<(), String> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
@@ -1716,33 +1749,24 @@ pub(crate) mod fake {
         released(|| claim(at)).unwrap_or_else(|e| panic!("{at} is not released: {e}"))
     }
 
-    /// Endpoints a test has the route under test close and bind again at once ([`rebinds`]).
-    static REBOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+    /// The [`owned`] endpoints a route has bound.
+    static BOUND: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
 
-    /// While it lives, the route's own bind of the endpoint `at` waits for a concurrent `fork()` child to let go of the
-    /// socket the route closed there just before. It waits on `AddrInUse` alone and for [`SOCKET_RELEASE_WAIT`] at most:
-    /// every other refusal, and every step before the bind, fails as it would in the agent.
-    pub(crate) fn rebinds(at: SocketAddrV4) -> Rebinds {
-        REBOUND
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(at);
-        Rebinds(at)
-    }
-
-    pub(crate) struct Rebinds(SocketAddrV4);
-
-    impl Drop for Rebinds {
-        fn drop(&mut self) {
-            REBOUND
+    /// Records that a route bound `at`.
+    pub(super) fn bound(at: SocketAddrV4) {
+        if owned(at.port()) {
+            BOUND
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .retain(|at| *at != self.0);
+                .push(at);
         }
     }
 
+    /// Whether a route had the [`owned`] endpoint `at` before. Its next bind there waits for a concurrent `fork()` child to
+    /// let go of the socket that route closed. It waits on `AddrInUse` alone and for [`SOCKET_RELEASE_WAIT`] at most:
+    /// every other refusal, and the first bind of an endpoint, fails as it would in the agent.
     pub(super) fn rebound(at: SocketAddrV4) -> bool {
-        REBOUND
+        BOUND
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&at)
@@ -3109,6 +3133,38 @@ mod tests {
         child.join().unwrap();
     }
 
+    /// The same for a route that closed and opens again, as a sleep and a wake do: a child can hold the wildcard probe or
+    /// the listener of the route before.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_closed_route_opens_again_after_an_inherited_probe_or_listener_is_gone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listen = Ipv4Addr::new(10, 99, 0, 1);
+        let routes = routes_for(listen);
+        let (_guest, at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, at.port());
+        for inherited in [wildcard, placed(at)] {
+            routes.close(7);
+            assert!(refused(at));
+            let copy = TcpSocket::new_v4().unwrap();
+            copy.set_reuseaddr(true).unwrap();
+            released(|| copy.bind(inherited.into())).unwrap();
+            let let_go = Arc::new(AtomicBool::new(false));
+            let letting_go = Arc::clone(&let_go);
+            let child = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                letting_go.store(true, Ordering::SeqCst);
+                drop(copy);
+            });
+            routes.open(7, at).unwrap();
+            assert!(let_go.load(Ordering::SeqCst), "never beside {inherited}");
+            child.join().unwrap();
+            assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+        }
+        routes.close(7);
+    }
+
     #[test]
     fn disconnect_before_activation_rechecks_and_releases_held_endpoint() {
         use std::sync::Arc;
@@ -3353,26 +3409,29 @@ mod tests {
             let Some((_, listen)) = stand_in() else {
                 return Ok(());
             };
-            let guest = FakeGuest::start("env-7", &[TOKEN]);
-            let at = on_host(SocketAddrV4::new(listen, guest.forward.port()));
-            assert_eq!(placed(at), at);
-            let taken = || StdListener::bind(at).unwrap_err().kind();
-
-            let holder = StdListener::bind(at)?;
+            let endpoint = || {
+                let guest = FakeGuest::start("env-7", &[TOKEN]);
+                let at = on_host(SocketAddrV4::new(listen, guest.forward.port()));
+                assert_eq!(placed(at), at);
+                (guest, at)
+            };
+            let taken = |at| StdListener::bind(at).unwrap_err().kind();
             let routes = routes_for(listen);
-            let error = routes.open(7, at).unwrap_err();
+
+            let (_guest, held) = endpoint();
+            let _holder = StdListener::bind(held)?;
+            let error = routes.open(7, held).unwrap_err();
             assert!(
                 error.starts_with("conn.listen_conflict: cannot listen on "),
                 "{error}"
             );
             assert_eq!(routes.at(7), None);
-            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the holder stays");
-            drop(holder);
+            assert_eq!(taken(held), std::io::ErrorKind::AddrInUse, "it stays");
 
-            let _rebinds = rebinds(at);
+            let (guest, at) = endpoint();
             routes.open(7, at).unwrap();
             assert!(routes.active(7));
-            assert_eq!(taken(), std::io::ErrorKind::AddrInUse, "the route has it");
+            assert_eq!(taken(at), std::io::ErrorKind::AddrInUse, "the route's");
             assert_eq!(environment(guest.forward).unwrap().id, "env-7");
             routes.close(7);
             bind_released(at).map(drop)
