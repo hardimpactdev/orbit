@@ -196,7 +196,6 @@ GATE_CRATES = ("crates/hub", "crates/hub-core", "contracts/hub-shared-operations
 # selects that check by its path alone.
 GATE_TEST_FILES = (
     "conn/apps/ios/scripts/thread-inventory-hub.test.mjs",
-    "conn/apps/server/crates/conn-hub-api/src/held_session.rs",
     "conn/apps/server/crates/conn-hub-api/tests/contract.rs",
     "conn/apps/server/crates/conn-hub-api/tests/held_session.rs",
     "conn/apps/server/crates/conn-hub-api/tests/pin.rs",
