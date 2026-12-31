@@ -1,6 +1,8 @@
 // How the Dashboard writes its numbers, times and changes.
 
 const number = new Intl.NumberFormat("en-US");
+/** When something comes, in a list: "In 13m" within the hour, then "Today 16:00", "Tonight 02:15", "Fri 16:00". */
+export const coming = (time: number, now: number) => (time - now < 3_600_000 ? `In ${Math.max(1, Math.ceil((time - now) / 60_000))}m` : start(ahead(time, now)));
 /** Three digits, as the Tasks page's statistics have them: "536K", "6.77M", "198M". */
 export function tokens(value: number) {
   if (value < 1000) return String(Math.round(value));

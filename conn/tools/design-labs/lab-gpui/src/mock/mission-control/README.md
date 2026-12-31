@@ -201,6 +201,7 @@ them. A page for which nothing is measured has none. How they look and work is
 | Operations | operations, with the failed ones | – |
 | AI router | tokens, the week ahead | the same of its models and accounts |
 | Processes | restarts, busiest process, most memory | CPU, memory |
+| Schedules | runs, with the failed ones; longest run | – |
 | Routes | requests, failed answers | – |
 | Firewall | blocked attempts, rules not in place | – |
 

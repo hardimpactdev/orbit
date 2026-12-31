@@ -274,6 +274,7 @@ const OPENS = {
   routes: { own: ["requests", "failures"], search: "harbor", state: "ready" },
   firewall: { own: ["blocked", "rules"], search: "node-3", state: "ready" },
   processes: { own: ["restarts", "cpu", "memory"], search: "horizon", state: "ready" },
+  schedules: { own: ["runs", "longest"], search: "backup", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -390,7 +391,7 @@ const own = async (OPENS) => {
         const entries = [...track.querySelectorAll(".mcx-recording-entry")];
         if ((track.querySelector(".mcx-recording-chart")?.getAttribute("aria-label") ?? "").length < 30) fail("own rows", "a chart without a summary in words", `${where}, ${label}`);
         const wrong = (words) => Number(/([\d,]+) (?:failed|crashed|after a crash)/.exec(words)?.[1]?.replaceAll(",", "") ?? 0);
-        if (track.dataset.form === "columns" && number !== undefined && !track.hasAttribute("data-highest")) {
+        if (track.dataset.form === "columns" && number !== undefined) {
           const values = moments.map((words) => exact(words.split(",")[0]) ?? parseInt(words.replaceAll(",", "")));
           const counted = sum(moments.map((words) => Number(/^[\d,]+/.exec(words.replace(/(\d),(\d{3})/g, "$1$2"))?.[0].replaceAll(",", "") ?? 0)));
           if (counted !== number) fail("one count", `${number}, but its ${values.length} moments come to ${counted}`, `${where}, ${label}`);
@@ -416,6 +417,12 @@ const own = async (OPENS) => {
           const listed = all(".mcx-table tbody tr").filter((line) => /failed|wanted running/i.test(text(line))).length;
           const down = parseInt(text(track.querySelector(".mcx-recording-words"))) || 0;
           if (down !== listed) fail("agree", `${down} are down, but the list has ${listed}`, where);
+        }
+        // The list opens in the order in which its lines run next
+        if (track.dataset.track === "runs" && state === "ready" && period === "7d") {
+          const next = all(".mcx-table tbody tr td:last-child").map(text);
+          const rank = next.map((words) => ["Not scheduled", "In", "Today", "Tonight"].findIndex((start) => words.startsWith(start))).map((at) => (at < 0 ? 4 : at));
+          if (!next.length || rank.some((at, index) => index && at < rank[index - 1])) fail("agree", `the list runs next: ${next.join(", ")}`, where);
         }
         // Whatever is named leads to its own page
         for (const entry of entries) if (!entry.matches("a, button") && !/others|not measured/.test(text(entry))) fail("own rows", `"${text(entry)}" leads nowhere`, `${where}, ${label}`);

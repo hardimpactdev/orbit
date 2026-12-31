@@ -1,17 +1,24 @@
-// The Schedules page: every timed command in the fleet, and one with the output of its runs.
+// The Schedules page: what ran, what failed and what took longest, then every timed command in the order in which they run
+// next; and one with the output of its runs.
 import { useMemo, useState } from "react";
 import { More } from "../../MissionControlProperties";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { NOW } from "../recording/outlook";
+import { ownerShort } from "../recording/processes";
+import { Recording } from "../recording/Recording";
+import { runsOf, scheduleRows } from "../recording/schedules";
+import { coming, moment, seconds } from "../recording/words";
 import {
   Copied,
   matches,
-  NODE_NAMES,
+  namesOf,
   NodeLink,
   now,
+  orderBy,
   OwnerLink,
   ownerName,
   ownerNode,
   ownerProject,
-  perNode,
   PROJECT_NAMES,
   RecordLog,
   Unread,
@@ -19,7 +26,6 @@ import {
   utc,
 } from "../processes/workload";
 import {
-  Card,
   Cards,
   Detail,
   DetailNotice,
@@ -28,7 +34,6 @@ import {
   Filter,
   Loading,
   Missing,
-  Nothing,
   Page,
   PanelBarPlay,
   Properties,
@@ -43,7 +48,7 @@ import {
   type PageProps,
 } from "../shared";
 import "./schedules.css";
-import { isFailing, logOf, runLines, SCHEDULES, type Schedule } from "./fixture";
+import { isFailing, logOf, runLines, SCHEDULES, schedulesIn, type Schedule } from "./fixture";
 
 const RESULTS = { succeeded: "Succeeded", failed: "Failed" } as const;
 const resultOf = ({ lastResult }: Schedule) => (lastResult ? RESULTS[lastResult] : "Never");
@@ -53,30 +58,33 @@ const LastRun = ({ schedule }: { schedule: Schedule }) => (
   </span>
 );
 
+/** When it ran last, and that it failed. */
+function Last({ lastRun, lastResult }: Schedule) {
+  if (lastRun === undefined) return "Never";
+  const time = moment(lastRun, NOW);
+  return lastResult === "failed" ? <Status state="failed">Failed {time[0]!.toLowerCase() + time.slice(1)}</Status> : time;
+}
+/** When it runs next, or why it does not. */
+const Next = ({ next, enabled, status }: Schedule) => (status === "failed" ? <Status state="failed">Not scheduled</Status> : enabled && next ? coming(next, NOW) : "Off");
+const tookOf = (schedule: Schedule) => (schedule.enabled ? runsOf(schedule)[0]?.took : undefined);
+/** What it runs in. A node's own runs in none. */
+const instanceOf = (schedule: Schedule) => (schedule.owner.type === "node" ? "—" : ownerShort(schedule));
+
 const COLUMNS: readonly Column<Schedule>[] = [
-  {
-    key: "name",
-    label: "Name",
-    cell: (schedule) => (
-      <>
-        {schedule.name}
-        {!schedule.enabled && <span className="mc-quiet"> · disabled</span>}
-        {schedule.status === "failed" && <span className="mcx-schedules-failed"> · failed</span>}
-      </>
-    ),
-    sort: (schedule) => schedule.name,
-  },
-  {
-    key: "instance",
-    label: "Instance",
-    width: "26%",
-    from: 600,
-    cell: (schedule) => ownerName(schedule.owner),
-    sort: (schedule) => ownerName(schedule.owner),
-  },
-  { key: "calendar", label: "Calendar", width: "28%", from: 600, cell: (schedule) => schedule.calendar, sort: (schedule) => schedule.calendar },
-  { key: "result", label: "Last run", width: "136px", cell: (schedule) => <LastRun schedule={schedule} />, sort: resultOf },
+  { key: "name", label: "Name", flex: true, cell: (schedule) => schedule.name, sort: (schedule) => schedule.name },
+  { key: "instance", label: "Instance", flex: true, from: 680, cell: instanceOf, sort: (schedule) => (schedule.owner.type === "node" ? "" : ownerName(schedule.owner)) },
+  { key: "node", label: "Node", width: "96px", from: 680, cell: (schedule) => ownerNode(schedule.owner).name, sort: (schedule) => ownerNode(schedule.owner).name },
+  { key: "calendar", label: "Calendar", width: "200px", from: 1000, cell: (schedule) => schedule.calendar, sort: (schedule) => schedule.calendar },
+  { key: "took", label: "Took", width: "88px", align: "end", from: 860, cell: (schedule) => (tookOf(schedule) === undefined ? "—" : seconds(tookOf(schedule)!)), sort: (schedule) => tookOf(schedule) ?? -1 },
+  { key: "last", label: "Last run", width: "160px", cell: (schedule) => <Last {...schedule} />, sort: (schedule) => schedule.lastRun ?? 0 },
+  // One that should run and cannot comes first, one that is off after all that do
+  { key: "next", label: "Next run", width: "136px", from: 440, cell: (schedule) => <Next {...schedule} />, sort: (schedule) => (schedule.status === "failed" ? 0 : (schedule.enabled && schedule.next) || 1e15) },
 ];
+/** A narrow row's second line: where it runs, and when. */
+const detail = (schedule: Schedule, out: readonly string[]) =>
+  [out.includes("node") && ownerNode(schedule.owner).name, out.includes("instance") && instanceOf(schedule), out.includes("next") ? <Next {...schedule} /> : out.includes("instance") && schedule.calendar]
+    .filter((part) => part && part !== "—")
+    .flatMap((part, index) => (index ? [" · ", <span key={index}>{part}</span>] : [<span key={index}>{part}</span>]));
 
 /** What a link to the page can ask for: `section` of the list. */
 const STATES: Readonly<Record<string, (schedule: Schedule) => boolean>> = {
@@ -222,14 +230,20 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
   const [search, setSearch] = useState("");
   const [node, setNode] = useState("");
   const [project, setProject] = useState("");
-  const [order, setOrder] = useState<Order>();
+  // The list says what runs next
+  const [order, setOrder] = useState<Order>({ key: "next" });
   const [failed, setFailed] = useState(true);
   const status = stateNamed(section);
+  const fleet = useFleet();
+  const all = useMemo(() => schedulesIn(schedules, fleet.scene), [schedules, fleet.scene]);
+  const tracks = useMemo(() => scheduleRows(fleet, all), [fleet.history, all]);
+  const opening = useRowState(fleet, "runs", "Runs");
+  const links = useLinks((schedule: Schedule) => `schedule:${schedule.id}`);
 
   if (item && (state === "loading" || (state === "error" && failed)))
     return <Unread list="Schedules" what="Schedule" loading={state === "loading"} retry={() => setFailed(false)} onBack={() => open({})} />;
   if (item) {
-    const schedule = schedules.find((other) => other.id === item);
+    const schedule = all.find((other) => other.id === item);
     return schedule ? (
       <SchedulePage
         key={item}
@@ -245,7 +259,20 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
     );
   }
 
-  const shown = schedules.filter(
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="Schedules" title={<span aria-hidden="true">Schedules</span>}>
+        {state === "empty" ? (
+          <EmptyState icon="scheduled" title="No schedules">
+            Nothing in this fleet runs at set times.
+          </EmptyState>
+        ) : (
+          <Failed title="Schedules not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
+  const shown = all.filter(
     (schedule) =>
       (!node || ownerNode(schedule.owner).name === node) &&
       (!project || ownerProject(schedule.owner) === project) &&
@@ -265,48 +292,43 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
   return (
     <Page
       label="Schedules"
+      period={<PeriodFilter />}
+      rows={<Recording history={fleet.history} tracks={tracks} open={open} waiting={loading} notes={opening.notes} {...links.rows} long />}
       line={false}
       search={search}
       onSearch={setSearch}
       filters={
         <>
-          {status && (
-            <Filter label="Status" icon="circle-dot" value={status} options={[status]} onChange={() => open({})} />
-          )}
-          <Filter label="Node" icon="server" value={node} options={NODE_NAMES} onChange={setNode} />
+          <Filter
+            label="Status"
+            icon="circle-dot"
+            value={status}
+            options={Object.keys(STATES)}
+            counts={Object.fromEntries(Object.entries(STATES).map(([name, has]) => [name, all.filter(has).length]))}
+            onChange={(next) => open({ section: next.toLowerCase() })}
+          />
+          <Filter label="Node" icon="server" value={node} options={namesOf(all)} onChange={setNode} />
           <Filter label="Project" icon="folder-git" value={project} options={PROJECT_NAMES} onChange={setProject} />
         </>
       }
     >
-      {state === "loading" ? (
+      {loading ? (
         <Loading label="Connecting to the Orbit Hub…" />
       ) : state === "error" && failed ? (
         <Failed title="Schedules not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
-      ) : state === "empty" ? (
-        <EmptyState icon="scheduled" title="No schedules">
-          Nothing in this fleet runs at set times.
-        </EmptyState>
-      ) : shown.length === 0 ? (
-        <Nothing>No schedule matches.</Nothing>
       ) : (
-        <div className="mcx-processes-list">
-          <Cards>
-            {perNode(shown).map(({ node, rows }) => (
-              <Card key={node.id} title={node.name} count={rows.length}>
-                <Table
-                  label={`Schedules on ${node.name}`}
-                  rows={rows}
-                  rowId={(schedule) => schedule.id}
-                  onOpen={(schedule) => open({ item: schedule.id })}
-                  columns={COLUMNS}
-                  order={order}
-                  onOrder={setOrder}
-                  detail={(schedule) => `${ownerName(schedule.owner)} · ${schedule.calendar}`}
-                />
-              </Card>
-            ))}
-          </Cards>
-        </div>
+        <Table
+          label="Schedules"
+          {...links.list}
+          rows={shown}
+          rowId={(schedule) => schedule.id}
+          onOpen={(schedule) => open({ item: schedule.id })}
+          columns={COLUMNS}
+          order={order}
+          onOrder={(next) => setOrder(orderBy(next, order, ["last", "took"]))}
+          detail={detail}
+          empty="No schedule matches."
+        />
       )}
     </Page>
   );
