@@ -768,9 +768,12 @@ impl Panel {
     }
 }
 
+/// Lets everything on its way arrive and be answered. Every test shares the runtime's few threads, so each round waits
+/// until they came around, however busy they are.
 fn settle(cx: &mut TestAppContext) {
     for _ in 0..30 {
         cx.run_until_parked();
+        conn_ui::RT.block_on(conn_ui::RT.spawn(async {})).unwrap();
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -906,12 +909,6 @@ fn devices_a_refused_panel_shown_again_asks_for_nothing(cx: &mut TestAppContext)
     on.listed(cx);
     on.click(cx, "device-open-mini-UDID-1");
     on.wait(cx, "input", |p| p.input_connected);
-    let settle = |cx: &mut TestAppContext| {
-        for _ in 0..30 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
     settle(cx);
 
     on.hand_over(cx, true, true);

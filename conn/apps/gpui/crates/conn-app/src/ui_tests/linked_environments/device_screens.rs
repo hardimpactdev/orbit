@@ -124,6 +124,17 @@ fn wait_until(cx: &mut TestAppContext, mut ready: impl FnMut(&mut TestAppContext
     }
 }
 
+/// Lets everything on its way arrive and be answered, while the clock stands still. Every test shares the runtime's few
+/// threads, so each round waits until they came around, however busy they are, instead of for a time.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..20 {
+        cx.run_until_parked();
+        RT.block_on(RT.spawn(async {})).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
 fn mini_rows(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -568,7 +579,9 @@ impl Away {
             app,
         };
         away.reconnects();
-        wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+        wait_until(cx, |cx| {
+            labelled(cx, window, "Open mini screen") && away.reads() == 1
+        });
         away.settle(cx);
         away
     }
@@ -585,13 +598,22 @@ impl Away {
         self.hub.asked_for("/projects")
     }
 
-    /// Time for what was asked to be answered, applied and waited after. The clock stands still.
     fn settle(&self, cx: &mut TestAppContext) {
-        for _ in 0..20 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        cx.run_until_parked();
+        settle(cx);
+    }
+
+    /// One read comes on top of `before`, however long it takes, and is answered.
+    fn reads_once(&self, cx: &mut TestAppContext, before: usize, when: &str) {
+        wait_until(cx, |_| self.reads() > before);
+        self.settle(cx);
+        assert_eq!(self.reads(), before + 1, "one read {when}");
+    }
+
+    /// [`Self::reconnects`], and the fleet is read at once.
+    fn reconnects_and_reads(&self, cx: &mut TestAppContext) {
+        let before = self.reads();
+        self.reconnects();
+        self.reads_once(cx, before, "at once");
     }
 
     /// The next read comes after exactly `pause`.
@@ -602,8 +624,7 @@ impl Away {
         self.settle(cx);
         assert_eq!(self.reads(), before, "read before {pause} s");
         cx.executor().advance_clock(Duration::from_millis(1));
-        self.settle(cx);
-        assert_eq!(self.reads(), before + 1, "one read after {pause} s");
+        self.reads_once(cx, before, &format!("after {pause} s"));
     }
 
     /// Reads the profile from the Hub too. No follower runs, so only Conn itself asks.
@@ -687,10 +708,7 @@ fn a_reconnect_reads_the_fleet_until_the_hub_answers_and_then_stops(cx: &mut Tes
     });
 
     away.hub.answer(Answers::Nothing);
-    let before = away.reads();
-    away.reconnects();
-    away.settle(cx);
-    assert_eq!(away.reads(), before + 1, "at once");
+    away.reconnects_and_reads(cx);
     for pause in [1, 2, 4, 8, 15, 15] {
         away.reads_after(cx, pause);
         assert!(
@@ -710,14 +728,13 @@ fn a_reconnect_reads_the_fleet_until_the_hub_answers_and_then_stops(cx: &mut Tes
         task_views.try_recv(),
         Ok(conn_desktop::orbit::TasksInvalidation::List)
     );
+    wait_until(cx, |_| away.hub.asked_for("/me") > 0);
+    away.settle(cx);
     assert_eq!(away.hub.asked_for("/me"), 1);
     away.is_quiet(cx);
 
     // With the Hub there, a notice is one read and nothing else.
-    let before = away.reads();
-    away.reconnects();
-    away.settle(cx);
-    assert_eq!(away.reads(), before + 1);
+    away.reconnects_and_reads(cx);
     assert!(task_views.try_recv().is_err());
     assert_eq!(away.hub.asked_for("/me"), 1);
     away.is_quiet(cx);
@@ -728,15 +745,11 @@ fn a_reconnect_reads_the_fleet_until_the_hub_answers_and_then_stops(cx: &mut Tes
 fn a_newer_fleet_read_replaces_the_one_that_waits(cx: &mut TestAppContext) {
     let away = Away::open(cx);
     away.hub.answer(Answers::Nothing);
-    away.reconnects();
-    away.settle(cx);
+    away.reconnects_and_reads(cx);
     for pause in [1, 2] {
         away.reads_after(cx, pause);
     }
-    let before = away.reads();
-    away.reconnects();
-    away.settle(cx);
-    assert_eq!(away.reads(), before + 1, "at once");
+    away.reconnects_and_reads(cx);
     // The former one would have read 4 seconds after its last.
     for pause in [1, 2, 4] {
         away.reads_after(cx, pause);
@@ -751,8 +764,7 @@ fn a_newer_fleet_read_replaces_the_one_that_waits(cx: &mut TestAppContext) {
 fn a_closed_app_reads_no_fleet(cx: &mut TestAppContext) {
     let away = Away::open(cx);
     away.hub.answer(Answers::Nothing);
-    away.reconnects();
-    away.settle(cx);
+    away.reconnects_and_reads(cx);
     away.reads_after(cx, 1);
     let Away {
         hub, window, app, ..
@@ -782,8 +794,7 @@ fn a_refused_device_says_so_and_asks_nothing_until_its_access_is_refreshed(
     use conn_desktop::orbit::{OrbitRealtimeEvent, TasksErrorReason};
     let away = Away::open(cx);
     away.hub.answer(Answers::Nothing);
-    away.reconnects();
-    away.settle(cx);
+    away.reconnects_and_reads(cx);
     away.reads_after(cx, 1);
 
     // The next read waits. The follower hears the refusal first.
@@ -847,10 +858,7 @@ fn a_refused_device_says_so_and_asks_nothing_until_its_access_is_refreshed(
     away.settle(cx);
     assert_eq!(away.hub.asked_for("/realtime"), 3);
     assert!(!labelled(cx, away.window, "Access refused"));
-    let before = away.reads();
-    away.reconnects();
-    away.settle(cx);
-    assert_eq!(away.reads(), before + 1, "a notice is read again");
+    away.reconnects_and_reads(cx);
 }
 
 /// Conn's own reads may meet the refusal before the follower does.
