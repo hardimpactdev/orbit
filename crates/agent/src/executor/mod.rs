@@ -303,6 +303,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             instance::sync_environment(ctx, &req.params).map_err(ActionError::from)
         }
         action::FIREWALL_APPLY => firewall::apply(ctx, &req.params),
+        action::FIREWALL_UFW_RETIRE => firewall::retire(ctx, &req.params),
         kind
         @ ("firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.cluster_lan") => {
             Err(firewall::retired(kind))

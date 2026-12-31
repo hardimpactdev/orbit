@@ -740,6 +740,7 @@ mod tests {
                     boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                     access: None,
                     switch: None,
+                    retirement: None,
                     wireguard_listen_port: None,
                     applied: None,
                 }),

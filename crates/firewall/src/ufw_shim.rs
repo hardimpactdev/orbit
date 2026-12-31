@@ -1,26 +1,29 @@
 //! The only UFW integration. Manages Orbit's coexistence rules (static Instance bridge rules and Cluster LAN allow
 //! rules) on shared hosts where an external active `ufw` owns host policy, and lists every rule for the audit. Never
 //! touches rules Orbit did not create.
+//!
+//! [`Ufw`] is the whole of it, for the one order that retires it: which rules are not Orbit's, and `ufw` off and on again.
 
 use std::{
     collections::BTreeSet,
-    io,
+    fmt, fs, io,
     net::Ipv4Addr,
     num::NonZeroU16,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use orbit_command::{BoundedCommand, Error};
 use orbit_proto::firewall::{
-    ClusterLanAllow, ClusterLanProtocol,
+    ClusterLanAllow, ClusterLanProtocol, Digest,
     audit::{Section, Status},
 };
 
-use crate::policy;
+use crate::{Failure, policy};
 
 const UFW: &str = "ufw";
 /// One `ufw` call's bound. It edits a few rules; a call that takes longer is stuck, and its process group is killed.
-const UFW_LIMIT: Duration = Duration::from_secs(60);
+pub const UFW_LIMIT: Duration = Duration::from_secs(60);
 /// The most output kept from one `ufw` call; `show added` lists a host's rules.
 const UFW_OUTPUT: usize = 1024 * 1024;
 
@@ -29,6 +32,12 @@ fn run(ufw: &str, args: &[&str]) -> io::Result<Option<String>> {
 }
 
 fn run_within(ufw: &str, args: &[&str], limit: Duration) -> io::Result<Option<String>> {
+    let printed = output_within(ufw, args, limit)?;
+    Ok(printed.map(|printed| String::from_utf8_lossy(&printed).into_owned()))
+}
+
+/// What one `ufw` call printed, whole. None without `ufw`.
+fn output_within(ufw: &str, args: &[&str], limit: Duration) -> io::Result<Option<Vec<u8>>> {
     let mut command = BoundedCommand::new(ufw, limit);
     command
         .env("LC_ALL", "C")
@@ -51,7 +60,7 @@ fn run_within(ufw: &str, args: &[&str], limit: Duration) -> io::Result<Option<St
     if !status.success() {
         return Err(io::Error::other(format!("ufw exited with {status}")));
     }
-    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    Ok(Some(output.stdout))
 }
 
 /// Reports whether external UFW owns the host firewall.
@@ -162,6 +171,10 @@ fn parse_cluster_lan_comment(prefix: &str, line: &str) -> Option<ClusterLanAllow
         return None;
     }
     let comment = trimmed.rsplit_once(" comment '")?.1.strip_suffix('\'')?;
+    parse_cluster_lan_tag(prefix, comment)
+}
+
+fn parse_cluster_lan_tag(prefix: &str, comment: &str) -> Option<ClusterLanAllow> {
     let rest = comment.strip_prefix(&format!("{prefix}-cluster-lan:"))?;
     let mut parts = rest.split(':');
     let source: Ipv4Addr = parts.next()?.parse().ok()?;
@@ -409,6 +422,11 @@ fn edit(
     Ok(())
 }
 
+/// The comments of the rules that [`ensure_bridge`] adds.
+fn bridge_tags(bridge: &str) -> [String; 3] {
+    ["in", "docker", "wireguard"].map(|suffix| format!("{bridge}-{suffix}"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
     Ensure,
@@ -434,12 +452,12 @@ fn bridge_rules(ufw: &str, bridge: &str, wireguard: &str, change: Change) -> io:
     let delete = if remove { &["delete"][..] } else { &[][..] };
     let input = ["allow", "in", "on", bridge];
     let mut changed = false;
-    for (route, tail, suffix) in [
-        (&[][..], &[][..], "in"),
-        (&["route"][..], &["out", "on", "docker0"][..], "docker"),
-        (&["route"][..], &["out", "on", wireguard][..], "wireguard"),
+    let [into, docker, to_wireguard] = bridge_tags(bridge);
+    for (route, tail, comment) in [
+        (&[][..], &[][..], into),
+        (&["route"][..], &["out", "on", "docker0"][..], docker),
+        (&["route"][..], &["out", "on", wireguard][..], to_wireguard),
     ] {
-        let comment = format!("{bridge}-{suffix}");
         let ending = format!(" comment '{comment}'");
         if added.lines().any(|line| line.trim_end().ends_with(&ending)) == remove {
             let args = [force, route, delete, &input, tail, &["comment", &comment]].concat();
@@ -448,6 +466,253 @@ fn bridge_rules(ufw: &str, bridge: &str, wireguard: &str, change: Change) -> io:
         }
     }
     Ok(changed)
+}
+
+/// The host's `ufw`, for the order that retires it.
+pub trait Ufw {
+    /// The rules that are not Orbit's. The one way to read them, whether somebody is to accept them or did.
+    ///
+    /// Orbit's own carry a comment of this installation: one that starts with `<prefix>:`, a Cluster LAN rule's as
+    /// [`sync_cluster_lan`] writes it, or one of the three that [`ensure_bridge`] gives the rules of `bridge`. Every other
+    /// rule is somebody else's, also with a comment that only looks like these.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.ufw_inactive` when `ufw` is off or not installed. `firewall.ufw_unreadable` for output that is cut or is
+    /// not what `ufw` prints. `firewall.ufw_manages_builtins` when switching `ufw` would flush the chains of others.
+    fn unowned(&self, prefix: &str, bridge: &str) -> Result<Unowned, Failure>;
+    /// Whether `ufw`'s chains are in the kernel.
+    ///
+    /// # Errors
+    ///
+    /// As [`is_active`].
+    fn is_active(&self) -> io::Result<bool>;
+    /// Switches `ufw` off, now and for the next boot. Its rules stay in its own files.
+    ///
+    /// # Errors
+    ///
+    /// When the command fails, or `ufw` is still active after it.
+    fn disable(&self) -> io::Result<()>;
+    /// Switches `ufw` on with all of its rules, whatever a call that was cut off left. Something else has to protect the
+    /// host meanwhile, because `ufw` stops first.
+    ///
+    /// # Errors
+    ///
+    /// When a command fails, or `ufw` is not active after them.
+    fn restore(&self) -> io::Result<()>;
+}
+
+/// How many `ufw` calls the longest [`Ufw`] step makes: [`Ufw::restore`].
+pub const LONGEST_STEP: u32 = 4;
+
+/// The rules in `ufw` that are not Orbit's.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Unowned {
+    /// Their lines in `ufw status numbered`, without the number and the space around. People wrote what is in the comments,
+    /// so they are never logged, and are redacted before anyone sees them.
+    pub rules: Vec<String>,
+    /// The digest of these lines, joined by a line feed.
+    pub digest: Digest,
+}
+
+impl fmt::Debug for Unowned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unowned")
+            .field("rules", &self.rules.len())
+            .field("digest", &self.digest)
+            .finish()
+    }
+}
+
+/// The program `ufw` with the files that configure it.
+#[derive(Debug, Clone)]
+pub struct Program {
+    /// The command, by name or path.
+    pub ufw: String,
+    /// The files that `ufw` reads its settings from, the last one first.
+    pub settings: [PathBuf; 2],
+}
+
+impl Program {
+    /// The one of this host.
+    #[must_use]
+    pub fn host() -> Self {
+        Self {
+            ufw: UFW.to_owned(),
+            settings: ["/etc/ufw/ufw.conf", "/etc/default/ufw"].map(PathBuf::from),
+        }
+    }
+
+    /// Whether `ufw` flushes the built-in chains, and so what Docker has in them, each time it starts or stops.
+    fn manages_builtins(&self) -> io::Result<bool> {
+        for file in &self.settings {
+            let text = fs::read_to_string(file)?;
+            let mut set = text
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("MANAGE_BUILTINS="));
+            if let Some(value) = set.next_back() {
+                let value = value.split('#').next().unwrap_or_default().trim();
+                return Ok(value.trim_matches(['"', '\'']).eq_ignore_ascii_case("yes"));
+            }
+        }
+        Ok(false)
+    }
+
+    fn call(&self, args: &[&str]) -> io::Result<()> {
+        run(&self.ufw, args)?.ok_or(io::ErrorKind::NotFound)?;
+        Ok(())
+    }
+}
+
+impl Ufw for Program {
+    fn unowned(&self, prefix: &str, bridge: &str) -> Result<Unowned, Failure> {
+        let unreadable =
+            |why: &dyn fmt::Display| Failure::new("firewall.ufw_unreadable", why.to_string());
+        let inactive = |why| Failure::new("firewall.ufw_inactive", why);
+        let printed = output_within(&self.ufw, &["status", "numbered"], UFW_LIMIT)
+            .map_err(|error| unreadable(&error))?
+            .ok_or_else(|| inactive("ufw is not installed on this node"))?;
+        // Not one byte may be replaced: the digest is over what `ufw` printed.
+        let printed = std::str::from_utf8(&printed)
+            .map_err(|_| unreadable(&"ufw printed a rule that is no UTF-8"))?;
+        let rules = unowned_rules(printed, prefix, bridge)
+            .map_err(|why| unreadable(&why))?
+            .ok_or_else(|| inactive("ufw does not decide on this node"))?;
+        if self
+            .manages_builtins()
+            .map_err(|error| unreadable(&error))?
+        {
+            return Err(Failure::new(
+                "firewall.ufw_manages_builtins",
+                "MANAGE_BUILTINS=yes has ufw flush the built-in chains, and what Docker has in them, whenever it starts or stops",
+            ));
+        }
+        let digest = Digest::of(rules.join("\n").as_bytes());
+        Ok(Unowned { rules, digest })
+    }
+
+    fn is_active(&self) -> io::Result<bool> {
+        status(&self.ufw)
+    }
+
+    fn disable(&self) -> io::Result<()> {
+        self.call(&["disable"])?;
+        if self.is_active()? {
+            return Err(io::Error::other("ufw is still active after its disable"));
+        }
+        Ok(())
+    }
+
+    /// A `disable` that was cut off leaves chains without their rules, and `enable` takes them for a firewall that runs. It
+    /// also reports no failure of a `ufw` that was enabled before. So `ufw` is always switched off first.
+    fn restore(&self) -> io::Result<()> {
+        let stopped = self.call(&["disable"]);
+        if self.is_active()? {
+            stopped?;
+            return Err(io::Error::other(
+                "ufw did not stop, so it cannot start anew",
+            ));
+        }
+        self.call(&["--force", "enable"])?;
+        if self.is_active()? {
+            Ok(())
+        } else {
+            Err(io::Error::other("ufw is not active after its enable"))
+        }
+    }
+}
+
+/// The rules of `ufw status numbered` that are not Orbit's, in order. None when `ufw` is off. No error repeats a line.
+fn unowned_rules(
+    printed: &str,
+    prefix: &str,
+    bridge: &str,
+) -> Result<Option<Vec<String>>, &'static str> {
+    let whole = printed.strip_suffix('\n').ok_or("ufw's output is cut")?;
+    let mut lines = whole.split('\n');
+    match lines.next().map(str::trim) {
+        Some("Status: active") => {}
+        Some("Status: inactive") => return Ok(None),
+        _ => return Err("ufw printed no known status"),
+    }
+    let words = |line: &str, expected: [&str; 3]| line.split_whitespace().eq(expected);
+    let mut lines = lines.skip_while(|line| line.trim().is_empty());
+    let Some(head) = lines.next() else {
+        return Ok(Some(Vec::new()));
+    };
+    // The heading comes only with a rule.
+    if !words(head, ["To", "Action", "From"])
+        || !lines
+            .next()
+            .is_some_and(|line| words(line, ["--", "------", "----"]))
+    {
+        return Err("ufw printed no known heading");
+    }
+    let (mut rules, mut count, mut ended) = (Vec::new(), 0_usize, false);
+    for line in lines {
+        if line.trim().is_empty() {
+            ended = true;
+            continue;
+        }
+        let numbered = line
+            .strip_prefix('[')
+            .and_then(|line| line.split_once("] "))
+            .filter(|(number, _)| number.trim_start().parse() == Ok(count + 1));
+        let (_, rule) = numbered
+            .filter(|(_, rule)| !ended && is_rule(rule))
+            .ok_or("ufw printed a line that is no rule")?;
+        count += 1;
+        if !is_own(rule, prefix, bridge) {
+            rules.push(rule.trim().to_owned());
+        }
+    }
+    if count == 0 {
+        return Err("ufw printed a heading and no rule");
+    }
+    Ok(Some(rules))
+}
+
+/// Between a rule and its comment.
+const COMMENT: &str = " # ";
+
+/// Whether `rule` says what it does and in which direction, before any comment.
+fn is_rule(rule: &str) -> bool {
+    let rule = rule.split(COMMENT).next().unwrap_or_default();
+    let words: Vec<_> = rule.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        matches!(pair[0], "ALLOW" | "DENY" | "REJECT" | "LIMIT")
+            && matches!(pair[1], "IN" | "OUT" | "FWD")
+    })
+}
+
+/// Whether `rule`, as `ufw` printed it, has a comment that only this installation writes. With more than one mark of a
+/// comment nobody can tell where it starts.
+fn is_own(rule: &str, prefix: &str, bridge: &str) -> bool {
+    let Some((_, comment)) = rule.split_once(COMMENT) else {
+        return false;
+    };
+    if comment.contains(COMMENT) {
+        return false;
+    }
+    let is_named = comment
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|name| !name.trim().is_empty());
+    let is_cluster_lan = || {
+        parse_cluster_lan_tag(prefix, comment).is_some_and(|allow| {
+            allow.source.is_private() && cluster_lan_comment(prefix, allow) == comment
+        })
+    };
+    is_named || is_cluster_lan() || bridge_tags(bridge).iter().any(|tag| tag == comment)
+}
+
+/// `rule` with its comment changed by `redact`. What `ufw` itself says of the rule stays.
+#[must_use]
+pub fn with_comment(rule: &str, redact: impl FnOnce(&str) -> String) -> String {
+    match rule.split_once(COMMENT) {
+        Some((rule, comment)) => format!("{rule}{COMMENT}{}", redact(comment)),
+        None => rule.to_owned(),
+    }
 }
 
 #[cfg(test)]

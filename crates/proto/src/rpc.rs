@@ -475,6 +475,16 @@ impl Call for FirewallAudit {
     type Reply = crate::firewall::audit::Audit;
 }
 
+/// `firewall.ufw.preflight`: reads the rules in `ufw` that are not Orbit's, changing nothing
+/// ([`crate::firewall::ufw`]). It answers all of them or an error, never a part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallUfwPreflight {}
+
+impl Call for FirewallUfwPreflight {
+    const KIND: &'static str = kind::FIREWALL_UFW_PREFLIGHT;
+    type Reply = crate::firewall::ufw::Preflight;
+}
+
 /// Checks whether the local Reverb accepts a signed read with the current app credentials.
 #[derive(Serialize, Deserialize)]
 pub struct WebsocketHealth(pub crate::websocket_apps::App);
@@ -942,6 +952,7 @@ pub mod kind {
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
+    pub const FIREWALL_UFW_PREFLIGHT: &str = "firewall.ufw.preflight";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const NODE_DOCTOR: &str = "node.doctor";
@@ -972,6 +983,7 @@ pub mod kind {
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
+        FIREWALL_UFW_PREFLIGHT,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
         NODE_DOCTOR,
@@ -1103,6 +1115,13 @@ pub trait Handler: Send + Sync + 'static {
 
     fn firewall_audit(&self, _: FirewallAudit) -> Result<crate::firewall::audit::Audit, String> {
         Err("rpc.unknown: no firewall.audit handler".into())
+    }
+
+    fn firewall_ufw_preflight(
+        &self,
+        _: FirewallUfwPreflight,
+    ) -> Result<crate::firewall::ufw::Preflight, String> {
+        Err("rpc.unknown: no firewall.ufw.preflight handler".into())
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
@@ -1309,6 +1328,7 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::FIREWALL_AUDIT => run!(FirewallAudit, firewall_audit),
+        kind::FIREWALL_UFW_PREFLIGHT => run!(FirewallUfwPreflight, firewall_ufw_preflight),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::NODE_DOCTOR => run!(NodeDoctor, node_doctor),

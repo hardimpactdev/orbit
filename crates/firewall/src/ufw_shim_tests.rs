@@ -546,3 +546,381 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
     sync(&left, ClusterLanStep::Delete);
     assert_eq!(rules(), foreign);
 }
+
+/// What `ufw status numbered` prints for rules with these comments, in its own columns.
+fn printed(rules: &[(&str, &str, &str, &str)]) -> String {
+    const HEADING: &str = "
+     To                         Action      From
+     --                         ------      ----
+";
+    if rules.is_empty() {
+        return "Status: active\n".into();
+    }
+    let lines = rules.iter().enumerate();
+    let lines = lines.map(|(at, (to, action, from, comment))| {
+        let comment = match *comment {
+            "" => String::new(),
+            comment => format!(" # {comment}"),
+        };
+        format!("[{:2}] {to:<26} {action:<12}{from:<26}{comment}\n", at + 1)
+    });
+    format!("Status: active\n{HEADING}{}\n", lines.collect::<String>())
+}
+
+fn commented(comments: &[&str]) -> String {
+    let rules: Vec<_> = comments
+        .iter()
+        .map(|comment| ("22/tcp", "ALLOW IN", "Anywhere", *comment))
+        .collect();
+    printed(&rules)
+}
+
+/// The comments that are left of `comments` once Orbit's own rules are gone.
+fn left<'a>(comments: &[&'a str], prefix: &str, bridge: &str) -> Vec<&'a str> {
+    let rules = unowned_rules(&commented(comments), prefix, bridge)
+        .unwrap()
+        .unwrap();
+    let of = |rule: &String| {
+        let mut all = comments.iter();
+        *all.find(|comment| rule.ends_with(&format!(" # {}", comment.trim_end())))
+            .unwrap()
+    };
+    rules.iter().map(of).collect()
+}
+
+#[test]
+fn unowned_rules_keep_their_text_order_and_duplicates_whatever_their_numbers() {
+    let ssh = ("22/tcp", "ALLOW IN", "Anywhere", "ops  ssh");
+    let v6 = ("22/tcp (v6)", "ALLOW IN", "Anywhere (v6)", "ops  ssh");
+    let deny = ("5432/tcp on wg0", "DENY IN", "192.0.2.7", "");
+    let route = ("Anywhere on eth1", "ALLOW FWD", "Anywhere on eth0", "");
+    let own = (
+        "Anywhere on orbitinst0",
+        "ALLOW IN",
+        "Anywhere",
+        "orbitinst0-in",
+    );
+    let read = |rules: &[_]| {
+        unowned_rules(&printed(rules), "orbit", "orbitinst0")
+            .unwrap()
+            .unwrap()
+    };
+    let alone = read(&[ssh, deny, ssh, route, v6]);
+    assert_eq!(
+        alone,
+        [
+            "22/tcp                     ALLOW IN    Anywhere                   # ops  ssh",
+            "5432/tcp on wg0            DENY IN     192.0.2.7",
+            "22/tcp                     ALLOW IN    Anywhere                   # ops  ssh",
+            "Anywhere on eth1           ALLOW FWD   Anywhere on eth0",
+            "22/tcp (v6)                ALLOW IN    Anywhere (v6)              # ops  ssh",
+        ]
+    );
+    // Orbit's own rules change the numbers of the others, up to ones of two digits, and nothing else.
+    let mut mixed = vec![own; 9];
+    mixed.extend([ssh, own, deny, ssh, own, route, v6, own]);
+    assert_eq!(read(&mixed), alone);
+    let digest = |rules: &[String]| Digest::of(rules.join("\n").as_bytes());
+    assert_ne!(digest(&read(&[deny, ssh, ssh, route, v6])), digest(&alone));
+    assert_ne!(digest(&read(&[ssh, deny, route, v6])), digest(&alone));
+    // An active `ufw` without any rule prints no heading, and one with Orbit's alone has none of others either.
+    for none in [&[][..], &[own][..]] {
+        assert_eq!(read(none), Vec::<String>::new());
+    }
+    assert_eq!(
+        digest(&[]).to_string(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    // The audit cuts a line at 256 bytes. This one counts whole.
+    let long = "é".repeat(4096);
+    let rules = read(&[("22/tcp", "ALLOW IN", "Anywhere", &long)]);
+    assert!(rules[0].ends_with(&long));
+}
+
+#[test]
+fn only_the_exact_tags_of_this_installation_are_its_own() {
+    let own = [
+        "orbit:rule-1",
+        "orbit:legacy cluster",
+        "orbit-cluster-lan:192.168.6.40:udp:51820",
+        "orbit-cluster-lan:10.0.0.7:tcp:8443",
+        "orbitinst0-in",
+        "orbitinst0-docker",
+        "orbitinst0-wireguard",
+    ];
+    assert_eq!(left(&own, "orbit", "orbitinst0"), Vec::<&str>::new());
+    let foreign = [
+        // Another program, another installation, or a person.
+        "orbit",
+        "orbit-proxy",
+        "orbital-media",
+        "orbital:media",
+        "orbit-alt:rule-1",
+        "orbit-alt-cluster-lan:192.168.6.40:udp:51820",
+        "orbitaltinst0-in",
+        "ORBIT:rule-1",
+        "my orbit:rule-1",
+        // Lookalikes of the bridge's.
+        "orbitinst0",
+        "orbitinst0-input",
+        "orbitinst01-in",
+        "orbitinst0-in ",
+        " orbitinst0-in",
+        "xorbitinst0-in",
+        "orbitinst0-wireguard-2",
+        "orbit-in",
+        // No such peer, or not as Orbit writes it.
+        "orbit-cluster-lan",
+        "orbit-cluster-lan:",
+        "orbit-cluster-lan:192.168.6.40:udp",
+        "orbit-cluster-lan:192.168.6.40:udp:0",
+        "orbit-cluster-lan:192.168.6.40:udp:051820",
+        "orbit-cluster-lan:192.168.6.40:sctp:51820",
+        "orbit-cluster-lan:192.168.6.40:udp:51820:x",
+        "orbit-cluster-lan:203.0.113.5:udp:51820",
+        "orbit-cluster-lan:192.168.6.0/24:udp:51820",
+        // Nobody can tell where these comments start.
+        "ops # orbit:rule-1",
+        "orbit:rule-1 # ops",
+        "orbit:",
+    ];
+    assert_eq!(left(&foreign, "orbit", "orbitinst0"), foreign);
+    assert_eq!(left(&["orbit:  "], "orbit", "orbitinst0"), ["orbit:  "]);
+
+    // Under the other installation it is the other way round.
+    let both = [
+        "orbit:rule-1",
+        "orbit-alt:rule-1",
+        "orbit-cluster-lan:10.0.0.7:tcp:8443",
+        "orbit-alt-cluster-lan:10.0.0.7:tcp:8443",
+        "orbitinst0-in",
+        "orbitaltinst0-in",
+        "orbitaltinst0-docker",
+        "orbitaltinst0-wireguard",
+    ];
+    assert_eq!(
+        left(&both, "orbit-alt", "orbitaltinst0"),
+        [both[0], both[2], both[4]]
+    );
+    assert_eq!(
+        left(&both, "orbit", "orbitinst0"),
+        [both[1], both[3], both[5], both[6], both[7]]
+    );
+}
+
+#[test]
+fn rules_that_ufw_did_not_print_whole_are_an_error_that_repeats_none() {
+    let whole = commented(&["ops", "synthetic-word-1", "last"]);
+    let read = |text: &str| unowned_rules(text, "orbit", "orbitinst0");
+    assert!(read(&whole).is_ok());
+    assert_eq!(read("Status: inactive\n"), Ok(None));
+    let heading = whole.split("[ 1]").next().unwrap();
+    let rule = "22/tcp                     ALLOW IN    Anywhere";
+    for wrong in [
+        String::new(),
+        "Status: active".into(),
+        "Status: later\n".into(),
+        "Firewall not loaded\n".into(),
+        // Cut within the last rule, and after the heading.
+        whole.trim_end().into(),
+        heading.into(),
+        // The heading is another one, or not there.
+        format!("Status: active\n\n[ 1] {rule}\n"),
+        whole.replace("Action", "Aktion"),
+        // A number is left out, comes twice or is none.
+        whole.replace("[ 2]", "[ 3]"),
+        whole.replace("[ 2]", "[ 1]"),
+        whole.replace("[ 2]", "[xx]"),
+        whole.replace("[ 2]", "2"),
+        // A comment of more than one line.
+        whole.replace("synthetic-word-1", "synthetic\n-word-1"),
+        whole.replace("synthetic-word-1", "synthetic\n\n[ 3] word"),
+        // No action, or no direction.
+        whole.replace("ALLOW IN", "ALLOW"),
+        whole.replace("ALLOW IN", "PASS IN"),
+        format!("{whole}[ 4] {rule}\n"),
+    ] {
+        let error = read(&wrong).expect_err(&wrong);
+        assert!(!error.contains("synthetic"), "{error}");
+    }
+}
+
+/// `ufw` as version 0.36 switches: its setting and its chains each in a file of their own. A `disable` that was cut off
+/// leaves chains that are flushed, and `enable` takes any for a firewall that runs. It says that it failed only when `ufw`
+/// was disabled before.
+fn switched_ufw(dir: &Path) -> Program {
+    let ufw = dir.join("ufw");
+    let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$*" >> calls
+case "$*" in
+status) [ ! -e status-error ] || exit 4
+    if [ -s chains ]; then echo "Status: active"; else echo "Status: inactive"; fi ;;
+"status numbered") cat numbered ;;
+disable) echo no > enabled
+    [ ! -e stuck ] || exit 1
+    : > chains ;;
+"--force enable") was=$(cat enabled); echo yes > enabled
+    [ ! -s chains ] || exit 0
+    if [ -e refuse ]; then
+        [ "$was" = yes ] || { echo no > enabled; echo "ERROR: synthetic" >&2; exit 1; }
+        exit 0
+    fi
+    echo rules > chains ;;
+*) exit 2 ;;
+esac
+"#;
+    fs::write(&ufw, script).unwrap();
+    fs::set_permissions(&ufw, fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = ["ufw.conf", "default"].map(|name| dir.join(name));
+    fs::write(&settings[0], "# /etc/ufw/ufw.conf\nENABLED=yes\n").unwrap();
+    fs::write(&settings[1], "#MANAGE_BUILTINS=yes\nMANAGE_BUILTINS=no\n").unwrap();
+    fs::write(dir.join("enabled"), "yes\n").unwrap();
+    fs::write(dir.join("chains"), "rules\n").unwrap();
+    fs::write(dir.join("numbered"), commented(&["ops"])).unwrap();
+    Program {
+        ufw: ufw.display().to_string(),
+        settings,
+    }
+}
+
+#[test]
+fn fake_ufw_comes_back_whole_after_a_disable_that_was_cut_off_or_fails_and_says_so() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("switched");
+    let ufw = switched_ufw(&dir);
+    let set = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+    let is = |enabled: &str, chains: &str| {
+        let text = |name| fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(
+            (text("enabled").trim(), text("chains").trim()),
+            (enabled, chains)
+        );
+    };
+    ufw.disable().unwrap();
+    assert!(!ufw.is_active().unwrap());
+    is("no", "");
+    ufw.disable().unwrap();
+    ufw.restore().unwrap();
+    is("yes", "rules");
+
+    // Whatever a killed command left, all rules are back afterwards.
+    for (enabled, chains) in [
+        ("no", "flushed"),
+        ("yes", "flushed"),
+        ("yes", ""),
+        ("no", "rules"),
+    ] {
+        set("enabled", enabled);
+        set("chains", chains);
+        ufw.restore().unwrap();
+        is("yes", "rules");
+    }
+
+    set("stuck", "");
+    ufw.disable().unwrap_err();
+    ufw.restore().unwrap_err();
+    is("no", "rules");
+    fs::remove_file(dir.join("stuck")).unwrap();
+    set("refuse", "");
+    set("enabled", "yes");
+    ufw.restore().unwrap_err();
+    is("no", "");
+    fs::remove_file(dir.join("refuse")).unwrap();
+    set("status-error", "");
+    ufw.restore().unwrap_err();
+    ufw.disable().unwrap_err();
+    // No way back takes more calls than its time limit counts.
+    fs::remove_file(dir.join("status-error")).unwrap();
+    fs::remove_file(dir.join("calls")).unwrap();
+    ufw.restore().unwrap();
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(
+        u32::try_from(calls.lines().count()),
+        Ok(LONGEST_STEP),
+        "{calls}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fake_ufw_rules_are_read_whole_or_refused() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("switched");
+    let ufw = switched_ufw(&dir);
+    let read = || ufw.unowned("orbit", "orbitinst0");
+    let set = |name: &str, bytes: &[u8]| fs::write(dir.join(name), bytes).unwrap();
+    let held = read().unwrap();
+    assert_eq!(held.rules.len(), 1);
+    assert_eq!(held.digest, Digest::of(held.rules[0].as_bytes()));
+    assert!(!format!("{held:?}").contains("ops"), "{held:?}");
+
+    for (output, code) in [
+        (&b"Status: inactive\n"[..], "firewall.ufw_inactive"),
+        (b"Status: active\n\n     To", "firewall.ufw_unreadable"),
+        (
+            &[
+                b"Status: active\n\n[ 1] 22/tcp ALLOW IN Anywhere # ",
+                &[0xff, b'\n'][..],
+            ]
+            .concat(),
+            "firewall.ufw_unreadable",
+        ),
+        // More than one call may print.
+        (
+            commented(&["x".repeat(UFW_OUTPUT).as_str()]).as_bytes(),
+            "firewall.ufw_unreadable",
+        ),
+    ] {
+        set("numbered", output);
+        assert_eq!(read().unwrap_err().code, code);
+    }
+    set("numbered", commented(&[]).as_bytes());
+    assert_eq!(read().unwrap().digest, Digest::of(b""));
+    let none = Program {
+        ufw: "/nonexistent/ufw".into(),
+        ..ufw.clone()
+    };
+    let error = none.unowned("orbit", "orbitinst0").unwrap_err();
+    assert_eq!(error.code, "firewall.ufw_inactive");
+
+    // `ufw.conf` is read after the defaults, and the last line of a file counts.
+    for (conf, defaults, flushes) in [
+        ("ENABLED=yes\n", "MANAGE_BUILTINS=yes\n", true),
+        (
+            "ENABLED=yes\n",
+            "MANAGE_BUILTINS=no\nMANAGE_BUILTINS=\"yes\" # all\n",
+            true,
+        ),
+        ("MANAGE_BUILTINS=no\n", "MANAGE_BUILTINS=yes\n", false),
+        ("MANAGE_BUILTINS='yes'\n", "MANAGE_BUILTINS=no\n", true),
+        ("ENABLED=yes\n", "IPV6=yes\n", false),
+    ] {
+        set("ufw.conf", conf.as_bytes());
+        set("default", defaults.as_bytes());
+        let code = read().err().map(|error| error.code);
+        let expected = flushes.then_some("firewall.ufw_manages_builtins");
+        assert_eq!(code, expected, "{conf}{defaults}");
+    }
+    fs::remove_file(dir.join("default")).unwrap();
+    set("ufw.conf", b"ENABLED=yes\n");
+    assert_eq!(read().unwrap_err().code, "firewall.ufw_unreadable");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_shown_rule_has_only_its_comment_changed() {
+    let hide = |_: &str| "hidden".to_owned();
+    assert_eq!(
+        with_comment("22/tcp ALLOW IN Any # a # b", hide),
+        "22/tcp ALLOW IN Any # hidden"
+    );
+    assert_eq!(
+        with_comment("22/tcp ALLOW IN Any", hide),
+        "22/tcp ALLOW IN Any"
+    );
+}

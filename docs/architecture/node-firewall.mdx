@@ -33,7 +33,7 @@ A second table, `inet orbit_firewall_observe`, records which peer reached which 
 
 ## Load the table before the network starts
 
-The agent starts after the network. So on a node in `Enforce` mode, with legacy and strict access alike, a small systemd unit, `orbit-agent-firewall.service`, runs `orbit-agent firewall restore` before `network-pre.target`. The command loads the last confirmed table from `/var/lib/orbit/agent/firewall`, the same one the agent loads when it starts, and needs no Hub, network or Docker. It never loads a changed table that still waits for the Hub's confirmation, and makes nothing up: when no confirmed table can be read, it fails with the reason and leaves the kernel as it is.
+The agent starts after the network. So on a node in `Enforce` mode, with legacy and strict access alike, a small systemd unit, `orbit-agent-firewall.service`, runs `orbit-agent firewall restore` before `network-pre.target`. The command loads the last confirmed table from `/var/lib/orbit/agent/firewall`, the same one the agent loads when it starts, and needs no Hub, network or Docker. It never loads a changed table that still waits for the Hub's confirmation, except while the node [retires `ufw`](#retire-ufw-on-a-shared-host), and makes nothing up: when no confirmed table can be read, it fails with the reason and leaves the kernel as it is.
 
 - **Who installs it.** The agent does, when it starts and whenever a converge, a role change or its own repair settles the firewall. It also finishes an install that was cut off, and never starts the unit itself. On a shared host with an active `ufw` there is no unit, because `ufw` decides there, and the command changes nothing. [`node:remove`](/api/node/remove) deletes the unit, also when the firewall tables stay.
 - **When it fails.** Nothing depends on the unit. The boot goes on, the network starts after at most 30 seconds, and the agent loads the table when it starts. Until then the node's listeners are open. The node reports the failure until it boots again.
@@ -104,6 +104,21 @@ The check proves that the node reaches the Hub, not that each of its services ca
 
 <div className="flow-at" data-chart="firewall/access-switch"></div>
 
+## Retire UFW on a shared host
+
+The agent can make Orbit's own table decide on a shared host in place of an active `ufw`. An agent that announces `firewall.ufw_retire` does this for the order `firewall.ufw.retire`. The Hub doesn't send that order yet, and no node retires `ufw` by itself.
+
+`ufw` or the enforced table protects the node at every step. `ufw` is switched off only after the Hub confirmed the enforced table beside it, and the Hub then has to confirm the node once more.
+
+- **Somebody accepts what is lost.** `firewall.ufw.preflight` returns every rule in `ufw` that isn't Orbit's, with a digest. The order carries the accepted digest, and the agent compares it before it changes anything and again right before it switches `ufw` off. A comment counts as Orbit's own only when it matches this installation exactly, so `orbit-proxy` or a rule of another installation on the same host stays in the list.
+- **A mark on disk.** `candidates.json` keeps the attempt with the policy from before. While it is there, the node reports its former mode and snapshot and a `pending` retirement. Neither the mode nor the boot unit follows `ufw` meanwhile. Removing the mark is the last step and records the outcome in the same write.
+- **The way back.** After any failure, and after a restart at any point before the mark is gone, the agent starts `ufw` anew, checks that it is active, and only then removes the enforced table and the boot unit it added. After a reboot, the boot unit loads the enforced table first.
+- **When `ufw` doesn't start.** The enforced table stays, with SSH open, and so does the boot unit. The node reports `firewall.ufw_restore_failed`, and every other firewall change fails with it until a later try succeeds. The agent tries again with each change, repair and start.
+- **What stays as it is.** Docker's chains, running containers and every rule in `ufw`'s own files. A host with `MANAGE_BUILTINS=yes` is refused, because `ufw` flushes Docker's rules there whenever it starts or stops. Once the retirement is kept, [connections that lost their access](#end-connections-that-lost-their-access) end as after any change.
+- **One answer for one order.** The node keeps what became of the last order. The same order again gets the same answer, and an order with a revision that isn't higher than the last one is refused, so `ufw` is never switched off twice for one order.
+
+<div className="flow-at" data-chart="firewall/ufw-retire"></div>
+
 ## Open SSH and WireGuard from the console
 
 When the Hub cannot be reached, an operator with root on the node's console can let themselves in:
@@ -124,7 +139,9 @@ Run `orbit-agent firewall render` on a node to preview the `inet orbit_firewall`
 | Action | Params | Result |
 | --- | --- | --- |
 | `firewall.apply` | `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`, `access`, `lan_address`, `source_sets`, `exposures`, `peer_addresses`), `adds` (the id of a rule an operator adds, checked against the node's own policy), `switch` (the id of an order that switches the access) | `table`, `changed` (false when the table already matched), `rules`, `revision`, `protected` when the node's floor already opens what `adds` asks for |
-| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table), `applied` (`revision` and `digest`), `access` (the confirmed one), `switch` (the last switch: `order`, `candidate`, `access`, `phase`, `failure`), `unconfirmed` (a changed table that the Hub has yet to confirm, or that was put back: `untried`, `waiting` or `reverted`), `pending` (a changed table waits for its end), `busy` (another change had its turn, so the answer may be out of date) |
+| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table), `applied` (`revision` and `digest`), `mode` and `access` (the confirmed ones), `switch` (the last switch: `order`, `candidate`, `access`, `phase`, `failure`), `retirement` (the last [retirement of `ufw`](#retire-ufw-on-a-shared-host): `order`, `candidate`, `phase`, `failure`), `unconfirmed` (a changed table that the Hub has yet to confirm, or that was put back: `untried`, `waiting` or `reverted`), `pending` (a changed table waits for its end), `busy` (another change had its turn, so the answer may be out of date) |
+| `firewall.ufw.preflight` | none | `rules` (every rule in `ufw` that isn't Orbit's, in order), `ufw_rules_sha256` |
+| `firewall.ufw.retire` | `order`, `snapshot`, `allows` (the ids of the operator allows that waited), `ufw_rules_sha256` | `order`, `candidate`, `phase`; a failure carries the same as `retirement` in its details |
 | `firewall.audit` | none | `mode`, `rules`, `flows`, `listeners`, `docker_ports`, `ufw_rules`, each section with its own status |
 
 | Error code | Meaning |
@@ -148,6 +165,16 @@ Run `orbit-agent firewall render` on a node to preview the `inet orbit_firewall`
 | `firewall.rules_unfinished` | The Hub refuses strict access: an operator rule failed or is not finished. |
 | `firewall.ufw_active` | The Hub refuses strict access: an active `ufw` decides on this shared host. |
 | `firewall.unconfirmed` | The Hub did not confirm the changed table over a new connection, so the last confirmed one is loaded again. |
+| `firewall.coexist_required` | `ufw` doesn't decide on this node, so there is nothing to retire. |
+| `firewall.ufw_inactive` | `ufw` is switched off or not installed. |
+| `firewall.ufw_unreadable` | `ufw` or its settings could not be read, or its list is cut or not in the form `ufw` prints. |
+| `firewall.ufw_rules_too_large` | The rules in `ufw` that aren't Orbit's don't fit in one answer of 512 KiB. |
+| `firewall.ufw_rules_changed` | The rules in `ufw` that aren't Orbit's aren't the accepted ones. |
+| `firewall.ufw_manages_builtins` | `MANAGE_BUILTINS=yes` has `ufw` flush Docker's rules whenever it starts or stops. |
+| `firewall.boot_unit_failed` | The unit that loads the table before the network could not be installed or enabled, so `ufw` was not retired. |
+| `firewall.ufw_disable_failed` | `ufw` did not stop, so the retirement was undone. |
+| `firewall.ufw_retire_interrupted` | The agent stopped before the retirement ended, so it was undone. |
+| `firewall.ufw_restore_failed` | `ufw` doesn't start again. Orbit's table stays in its place, and no other firewall change is made until `ufw` is back. |
 | `firewall.busy` | Another firewall change on the node did not end within 60 seconds. |
 | `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall.read_failed`, `firewall.store_failed` | The table or the stored snapshot could not be read or written. |

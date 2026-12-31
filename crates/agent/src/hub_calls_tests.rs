@@ -199,6 +199,13 @@ impl rpc::Handler for Desk {
         self.note(&call);
         Err("desk.audit: refused".into())
     }
+    fn firewall_ufw_preflight(
+        &self,
+        call: rpc::FirewallUfwPreflight,
+    ) -> Result<orbit_proto::firewall::ufw::Preflight, String> {
+        self.note(&call);
+        Ok(ufw_rules())
+    }
     fn process_logs(&self, call: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
         self.note(&call);
         assert_ne!(call.name, "panics", "synthetic");
@@ -284,6 +291,13 @@ fn firewall() -> Report {
     let report =
         json!({"table": "orbit", "present": true, "in_sync": true, "rules": [], "live": []});
     serde_json::from_value(report).unwrap()
+}
+
+fn ufw_rules() -> orbit_proto::firewall::ufw::Preflight {
+    orbit_proto::firewall::ufw::Preflight {
+        rules: vec!["22/tcp ALLOW IN Anywhere # ssh".into()],
+        ufw_rules_sha256: orbit_proto::firewall::Digest::of(b"22/tcp ALLOW IN Anywhere # ssh"),
+    }
 }
 
 fn inventory(instance: u64) -> Inventory {
@@ -529,6 +543,7 @@ fn valid_calls() -> Vec<Case> {
         ),
         valid(&rpc::FirewallList {}, Ok(firewall())),
         valid(&rpc::FirewallAudit {}, Err("desk.audit: refused".into())),
+        valid(&rpc::FirewallUfwPreflight {}, Ok(ufw_rules())),
         valid(
             &process_logs("worker"),
             Ok(rpc::ProcessLogsReply {
