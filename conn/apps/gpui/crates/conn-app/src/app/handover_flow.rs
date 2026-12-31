@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use conn_panel_browser::handover_observer::{
-    self as observer, OBSERVER_FRAME_WAIT, ObserverSession, PageId, RuntimeHost,
+    self as observer, OBSERVER_FRAME_WAIT, ObserverFallback, ObserverSession, PageId, RuntimeHost,
 };
 use conn_panel_browser::handover_queue;
 use conn_state::WindowGroupId;
@@ -19,10 +19,10 @@ use super::auto_reload::{self, AutoRestore, PreGo};
 use super::panel_windows::CarriedPages;
 use crate::handover::cutover::{
     self, ClientPages, CommitStep, CutoverResult, HandoverPageBinding, HostIncarnation, Offer,
-    OutgoingEnd, OutgoingPages as _, PagePlace, SharedSession,
+    OutgoingEnd, PagePlace, SharedSession,
 };
 use crate::handover::prewarm::{self, RetireReason};
-use crate::handover::{self, Go, Pid, Started};
+use crate::handover::{self, Blocking as _, Go, LeftBehind, Ready, Started};
 use crate::session_state::SessionState;
 use crate::update_check::WarmCheck;
 
@@ -31,6 +31,12 @@ const PREWARM_POLL: Duration = Duration::from_millis(100);
 
 /// How often the new copy reads the visible pages' Observer frames.
 const OBSERVER_PAINT_POLL: Duration = Duration::from_millis(33);
+
+/// How long the new copy tries to deliver the last keys before it goes on without them.
+const LAST_KEYS_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long the new copy waits before it asks a browser host again that did not answer.
+const OBSERVER_RETRY: Duration = Duration::from_millis(250);
 
 /// How long the new copy's commit waits for its connection to the browser host, when GO comes
 /// before it: well within the outgoing app's wait for DONE.
@@ -94,6 +100,11 @@ pub(super) struct HandoverSlot {
     /// The new copy's valid offer named no CEF host: its READY says so
     /// ([`handover::Ready::observer_no_host`]).
     observer_no_host: bool,
+    /// The running browser host is of another version ([`handover::Ready::observer_other_build`]).
+    observer_other_build: bool,
+    /// The pages this copy won, and the channel their input comes through until the old process is
+    /// gone.
+    taking: Option<Taking>,
     /// The new copy won `outcome.json`.
     won: bool,
     /// The outgoing app's panel window that had the keyboard at GO.
@@ -124,6 +135,13 @@ pub(super) struct HandoverSlot {
     pub(super) starts: usize,
 }
 
+/// What the new copy takes over once the old process is gone.
+#[derive(Clone)]
+struct Taking {
+    dir: PathBuf,
+    pages: Vec<u64>,
+}
+
 /// A pre-warmed guest of the installed update, as the outgoing app tracks it.
 pub(super) struct WarmGuest {
     /// Its channel.
@@ -141,6 +159,9 @@ pub(super) struct WarmGuest {
     /// Whether its READY said the offer named no CEF host ([`handover::Ready::observer_no_host`];
     /// `None` from a guest too old to say, or before READY).
     pub(super) observer_no_host: Option<bool>,
+    /// Whether its READY said the running host is of another version
+    /// ([`handover::Ready::observer_other_build`]).
+    pub(super) observer_other_build: Option<bool>,
     /// Whether a CEF host was present when its offer was written: anything but
     /// [`super::auto_reload::host_absent`]. A guest offered none can only take over while none runs.
     pub(super) offered_cef_host: bool,
@@ -182,8 +203,37 @@ pub(super) enum GoSent {
     Sent(bool),
     /// These pages opened since the seal: they are captured from here, and are sealed next.
     Unsealed(ClientPages),
+    /// Something of this app could not be saved: the new copy would never see it.
+    NotSaved,
     /// It could not be sent, or a window went to the Dock or full screen: the handover is off.
     Failed,
+}
+
+/// Why nothing was prepared. The handover is off, and nothing was captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotPrepared {
+    /// A window is in the Dock or full screen.
+    WindowAway,
+    /// Something of this app could not be saved.
+    NotSaved,
+}
+
+/// What the user hears of a handover that is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Say {
+    /// Something could not be saved, so this app goes on.
+    NotSaved,
+    /// The update's browser cannot hold the pages: whether to restart.
+    OtherBrowser,
+}
+
+/// Why the update can only restart Conn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartReason {
+    /// A window is in the Dock or full screen, with panels open in windows.
+    WindowAway,
+    /// It brings another browser version, and pages are open.
+    OtherBrowser,
 }
 
 /// The READY report of a guest whose Observer `painted` a rendered frame of every visible page, or
@@ -210,6 +260,10 @@ pub(crate) fn observer_no_host(offer: Option<&Offer>) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// The browser host this test's new copy asks, in place of the real one.
+    pub(crate) static OBSERVER_HOST_FOR_TEST: std::cell::RefCell<
+        Option<Arc<dyn observer::ObserverHost>>,
+    > = const { std::cell::RefCell::new(None) };
     /// The window can hand over in this test, at a stand-in spot (tests have no bundle).
     pub(crate) static PREWARM_SPOT_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
@@ -292,23 +346,35 @@ impl ConnMacApp {
         }
     }
 
-    /// Panel windows are open, and one of them or the main window is in the Dock or full screen, so
-    /// no handover can carry them over: the update restarts Conn, and the pages of all windows and
-    /// threads load again. So nothing happens before the user agrees.
-    fn ask_before_restart(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    /// The update can only restart Conn, and the pages of all windows and threads load again. So
+    /// nothing happens before the user agrees.
+    fn ask_before_restart(
+        &mut self,
+        why: RestartReason,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.handover.state = HandoverUiState::Idle;
         cx.notify();
         if self.handover.asking.is_some() {
             return;
         }
+        let detail = match why {
+            RestartReason::WindowAway => {
+                "A Conn window is in the Dock or full screen, so this update restarts Conn. The \
+                 pages of all windows and threads load again: text typed in them is lost, and what \
+                 runs in them stops. To keep them, bring that window back first."
+            }
+            RestartReason::OtherBrowser => {
+                "This update brings another version of the built-in browser, so it restarts Conn. \
+                 The pages of all windows and threads load again: text typed in them is lost, and \
+                 what runs in them stops."
+            }
+        };
         let answer = window.prompt(
             gpui_kit::PromptLevel::Info,
             "Restart Conn for the update?",
-            Some(
-                "A Conn window is in the Dock or full screen, so this update restarts Conn. The \
-                 pages of all windows and threads load again: text typed in them is lost, and what \
-                 runs in them stops. To keep them, bring that window back first.",
-            ),
+            Some(detail),
             &["Restart now", "Not now"],
             cx,
         );
@@ -329,7 +395,7 @@ impl ConnMacApp {
             return;
         }
         if self.has_panel_windows(cx) && !self.windows_can_hand_over(window, cx) {
-            self.ask_before_restart(window, cx);
+            self.ask_before_restart(RestartReason::WindowAway, window, cx);
             return;
         }
         let clicked = Instant::now();
@@ -378,6 +444,7 @@ impl ConnMacApp {
         self.handover.state = HandoverUiState::Preparing;
         cx.notify();
         let flush_started = Instant::now();
+        // The new copy loads what is on disk now. Only the save right before GO counts.
         self.flush_all_state_now(Some(window), cx);
         handover::note(format_args!(
             "flush ms={}",
@@ -426,39 +493,41 @@ impl ConnMacApp {
                 }
             }
             let mut started: Option<Started> = None;
-            let ready = launched.is_ok()
-                && loop {
-                    executor.timer(handover::POLL).await;
-                    if started.is_none() {
-                        started = handover::read_message(&dir, handover::STARTED);
-                        if let Some(started) = started {
-                            handover::note(format_args!(
-                                "started pid={} ms={}",
-                                started.pid,
-                                launched_at.elapsed().as_millis()
-                            ));
-                        }
-                    }
+            let ready = loop {
+                if launched.is_err() {
+                    break None;
+                }
+                executor.timer(handover::POLL).await;
+                if started.is_none() {
+                    started = handover::read_message(&dir, handover::STARTED);
                     if let Some(started) = started {
-                        let ready = handover::read_message::<Pid>(&dir, handover::READY);
-                        if ready.is_some_and(|ready| ready.pid == started.pid) {
-                            handover::note(format_args!(
-                                "ready pid={} ms={}",
-                                started.pid,
-                                launched_at.elapsed().as_millis()
-                            ));
-                            break true;
-                        }
-                        if handover::lock_free(&dir, handover::INCOMING_LOCK) {
-                            handover::note("not_ready reason=guest_exited");
-                            break false;
-                        }
+                        handover::note(format_args!(
+                            "started pid={} ms={}",
+                            started.pid,
+                            launched_at.elapsed().as_millis()
+                        ));
                     }
-                    if launched_at.elapsed() >= handover::READY_TIMEOUT {
-                        handover::note("timeout waiting=ready");
-                        break false;
+                }
+                if let Some(started) = started {
+                    let ready = handover::read_message::<Ready>(&dir, handover::READY);
+                    if let Some(ready) = ready.filter(|ready| ready.pid == started.pid) {
+                        handover::note(format_args!(
+                            "ready pid={} ms={}",
+                            started.pid,
+                            launched_at.elapsed().as_millis()
+                        ));
+                        break Some(ready);
                     }
-                };
+                    if handover::lock_free(&dir, handover::INCOMING_LOCK) {
+                        handover::note("not_ready reason=guest_exited");
+                        break None;
+                    }
+                }
+                if launched_at.elapsed() >= handover::READY_TIMEOUT {
+                    handover::note("timeout waiting=ready");
+                    break None;
+                }
+            };
             hand_over_ready(
                 this,
                 cx,
@@ -491,6 +560,7 @@ impl ConnMacApp {
             pages: live.iter().map(|(binding, _)| binding.clone()).collect(),
             // A window that cannot hand over stops the handover where that is decided.
             group_windows: self.group_windows(cx).ok().flatten(),
+            profile: self.bound_profile(),
         };
         let clients = ClientPages(
             live.into_iter()
@@ -541,23 +611,36 @@ impl ConnMacApp {
         .all(|saved| saved)
     }
 
-    /// READY came and the new copy verified: writes the last state and stops writing, refreshes
-    /// `offer.json` with the pages now (so a new copy whose outgoing app dies before GO finds
-    /// them), starts queueing their keys, and builds GO. Agent calls drain and the pages are
-    /// sealed next, off the main thread; [`Self::send_go`] adds windows and pages as they are then.
+    /// READY came and the new copy verified: saves, refreshes `offer.json` with the pages now (so a
+    /// new copy whose outgoing app dies before GO finds them) and starts queueing their keys.
+    /// Returns the pages, which every way out needs to give the keys back. Agent calls drain and
+    /// the pages are sealed next, off the main thread; [`Self::send_go`] says everything as it is
+    /// then.
     pub(super) fn prepare_go(
         &mut self,
         dir: &Path,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<(Go, ClientPages)> {
+    ) -> Result<ClientPages, NotPrepared> {
         if self.has_panel_windows(cx) && !self.windows_can_hand_over(window, cx) {
             handover::note("abort reason=window_away sealed=false");
-            return None;
+            return Err(NotPrepared::WindowAway);
         }
-        self.flush_all_state_now(Some(window), cx);
-        handover::set_handed_over(true);
-        let active = handover::app_active();
+        if !self.flush_all_state_now(Some(window), cx) {
+            handover::note("abort reason=not_saved sealed=false");
+            return Err(NotPrepared::NotSaved);
+        }
+        let handover_nonce = self.handover.handover_nonce;
+        let (offer, pages) = self.current_offer(handover_nonce, cx);
+        if let Err(err) = handover::write_message(dir, cutover::OFFER, &offer) {
+            log::warn!("handover: could not refresh the offer: {err}");
+        }
+        capture_input(dir, handover_nonce, &offer.pages);
+        Ok(pages)
+    }
+
+    /// GO for `offer`: this app as it is now, with what it saved last.
+    fn go(&self, offer: Offer, window: &Window, cx: &mut Context<'_, Self>) -> Go {
         let state = self.current_session_state(cx);
         let session = state.clone();
         let open_draft_id = self
@@ -570,68 +653,64 @@ impl ConnMacApp {
             .selected_thread_id
             .as_deref()
             .map(|id| self.thread_env(id).unwrap_or_default().to_owned());
-        let handover_nonce = self.handover.handover_nonce;
-        let (offer, pages) = self.current_offer(handover_nonce, cx);
-        if let Err(err) = handover::write_message(dir, cutover::OFFER, &offer) {
-            log::warn!("handover: could not refresh the offer: {err}");
-        }
-        capture_input(dir, handover_nonce, &offer.pages);
-        let go = Go {
-            active,
-            frame: None,
+        Go {
+            active: handover::app_active(),
+            frame: handover::outgoing_spot(window).map(|(_, frame)| frame),
             selected_thread_id: state.selected_thread_id,
             selected_environment,
             reading_positions: state.reading_positions,
             sidebar_scroll_y: state.sidebar_scroll_y,
             composer_selection: state.composer_selection,
             focused_surface: state.focused_surface,
-            handover_nonce,
-            // The rest is filled in by [`Self::send_go`], as it is then.
-            pages: Vec::new(),
+            handover_nonce: offer.handover_nonce,
+            pages: offer.pages,
+            // Filled in once the tabs are detached.
             preview_tabs: Vec::new(),
             session: Some(session),
             open_draft_id,
-            group_windows: None,
-        };
-        Some((go, pages))
+            group_windows: offer.group_windows,
+            profile: offer.profile,
+        }
     }
 
-    /// The pages are sealed and every agent call answered: detaches the preview tabs without
-    /// closing a record (GO hands each exact record over), hands activation over and sends GO,
-    /// with every window and page as it is now. Nothing goes while a page is not in `sealed`.
+    /// The pages are sealed and every agent call answered: saves for the last time and stops
+    /// writing, detaches the preview tabs without closing a record (GO hands each exact record
+    /// over), hands activation over and sends GO, with every window and page as it is now. Nothing
+    /// goes while a page is not in `sealed`, or when this last save fails.
     pub(super) fn send_go(
         &mut self,
         incoming: u32,
         dir: &Path,
-        mut go: Go,
         sealed: &ClientPages,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> GoSent {
-        let (offer, live) = self.current_offer(go.handover_nonce, cx);
+        let (offer, live) = self.current_offer(self.handover.handover_nonce, cx);
         let unsealed = live.without(sealed);
         if !unsealed.0.is_empty() {
-            capture_input(dir, go.handover_nonce, &offer.pages);
+            capture_input(dir, offer.handover_nonce, &offer.pages);
             return GoSent::Unsealed(unsealed);
         }
         if self.has_panel_windows(cx) && !self.windows_can_hand_over(window, cx) {
             handover::note("abort reason=window_away sealed=true");
             return GoSent::Failed;
         }
-        go.frame = handover::outgoing_spot(window).map(|(_, frame)| frame);
-        go.pages = offer.pages;
-        go.group_windows = offer.group_windows;
+        if !self.flush_all_state_now(Some(window), cx) {
+            handover::note("abort reason=not_saved sealed=true");
+            return GoSent::NotSaved;
+        }
+        handover::set_handed_over(true);
+        let mut go = self.go(offer, window, cx);
         // Revalidated now: GO's `active` holds only while this app still is the active one, it
         // is frontmost and its window with the keyboard is on the active Space
         // ([`handover::may_activate`], the rule the new copy applies too); otherwise the windows
         // swap in place, unactivated.
-        let live_active = handover::app_active();
+        let live_active = go.active;
         let pair = handover::HandoverPair {
             outgoing: std::process::id(),
             incoming,
         };
         let active = go.active
-            && live_active
             && handover::may_activate(
                 go.active,
                 pair,
@@ -680,10 +759,9 @@ impl ConnMacApp {
         self.preview_host.detach_all()
     }
 
-    /// The handover was called off: this app takes clicks and writes again (what changed while
-    /// it had handed over, too), and stays.
+    /// The handover was called off, and its pages and keys are back ([`cutover::give_back`]): this
+    /// app takes clicks and writes again (what changed while it had handed over, too), and stays.
     pub(crate) fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
-        handover_queue::stop_capture();
         handover::take_clicks_again();
         handover::set_handed_over(false);
         // Agents may call again, and the tabs register again under the records they had.
@@ -723,6 +801,7 @@ impl ConnMacApp {
             ready,
             observer: None,
             observer_no_host: None,
+            observer_other_build: None,
             offered_cef_host: true,
             handover_nonce: 7,
             outgoing_lock: None,
@@ -749,6 +828,7 @@ impl ConnMacApp {
             ready: true,
             observer,
             observer_no_host,
+            observer_other_build: None,
             offered_cef_host,
             handover_nonce: 7,
             outgoing_lock: None,
@@ -767,7 +847,8 @@ impl ConnMacApp {
         let Some(dir) = self.handover.channel.take() else {
             return;
         };
-        handover_queue::stop_capture();
+        // This app and its pages end.
+        handover_queue::give_up();
         let started = handover::read_message(&dir, handover::STARTED);
         if cutover::resolve_cancel(&dir, started, &cutover::verified_alive)
             == OutgoingEnd::QuitDetach
@@ -852,6 +933,7 @@ impl ConnMacApp {
             started,
             observer,
             observer_no_host,
+            observer_other_build,
             offered_cef_host,
             handover_nonce,
             outgoing_lock,
@@ -873,8 +955,15 @@ impl ConnMacApp {
             started,
             observer,
             observer_no_host,
+            observer_other_build,
             offered_cef_host,
         });
+        let ready = Ready {
+            pid: started.map_or(0, |started| started.pid),
+            observer,
+            observer_no_host,
+            observer_other_build,
+        };
         self.handover.outgoing_lock = outgoing_lock;
         self.handover.channel = Some(dir.clone());
         self.handover.handover_nonce = handover_nonce;
@@ -886,7 +975,7 @@ impl ConnMacApp {
                 cx,
                 dir,
                 started,
-                true,
+                Some(ready),
                 handover_nonce,
                 clicked,
                 true,
@@ -1072,6 +1161,7 @@ impl ConnMacApp {
             ready: false,
             observer: None,
             observer_no_host: None,
+            observer_other_build: None,
             offered_cef_host,
             handover_nonce,
             outgoing_lock: Some(lock),
@@ -1105,6 +1195,7 @@ impl ConnMacApp {
             warm.ready = true;
             warm.observer = observer;
             warm.observer_no_host = observer_no_host;
+            warm.observer_other_build = report.and_then(|report| report.observer_other_build);
             self.handover.planner.note_ready();
             handover::note(format_args!(
                 "prewarm_ready pid={} ms={} observer={observer:?} observer_no_host={observer_no_host:?}",
@@ -1276,13 +1367,18 @@ impl ConnMacApp {
             if shown.is_err() {
                 return;
             }
-            let Ok(no_host) = this.read_with(cx, |app, _| app.handover.observer_no_host) else {
+            let said = this.read_with(cx, |app, _| {
+                let slot = &app.handover;
+                (slot.observer_no_host, slot.observer_other_build)
+            });
+            let Ok((no_host, other_build)) = said else {
                 return;
             };
             let ready = handover::Ready {
                 pid: std::process::id(),
                 observer: Some(report),
                 observer_no_host: Some(no_host),
+                observer_other_build: Some(other_build),
             };
             match handover::write_message(dir, handover::READY, &ready) {
                 Ok(()) => {
@@ -1369,6 +1465,7 @@ impl ConnMacApp {
     pub(super) fn take_offer(&mut self, offer: Offer, dir: &Path, cx: &mut Context<'_, Self>) {
         self.handover.handover_nonce = offer.handover_nonce;
         self.start_observer(&offer, dir, cx);
+        self.adopt_bound_profile(offer.profile, cx);
         if let Some(now) = &offer.group_windows {
             let pages = carried_pages(Some(&offer), Some(now), &offer.pages, false);
             self.match_group_windows(Some(now), pages, cx);
@@ -1377,11 +1474,16 @@ impl ConnMacApp {
     }
 
     /// Connects read-only to the outgoing app's CEF host, when it is the one `offer` names, and
-    /// observes the visible pages; keys typed into them are queued until this copy wins. On any
-    /// failure (another host, or a CEF version that does not match) this copy starts its own
-    /// browser once the old process exits, and the surfaces stay empty until then.
+    /// observes the visible pages; keys typed into them are queued. A host that could not be asked
+    /// is asked again, for as long as this copy waits: it has its pages all the same. Without one
+    /// (none runs, or one of another version) this copy can take over no page.
     fn start_observer(&mut self, offer: &Offer, dir: &Path, cx: &mut Context<'_, Self>) {
-        if crate::runtime_warmup::disabled() {
+        let browser = observer_host();
+        #[cfg(test)]
+        let scripted = OBSERVER_HOST_FOR_TEST.with_borrow(Option::is_some);
+        #[cfg(not(test))]
+        let scripted = false;
+        if crate::runtime_warmup::disabled() && !scripted {
             handover::note("observer skipped reason=no_cef");
             return;
         }
@@ -1393,23 +1495,41 @@ impl ConnMacApp {
         capture_input(dir, offer.handover_nonce, &offer.pages);
         self.handover.observer_pending = true;
         self.handover.observed.clone_from(&visible);
-        let opening = cx.background_executor().spawn(async move {
-            let pages: Vec<PageId> = visible.iter().map(|(_, page)| PageId(*page)).collect();
-            ObserverSession::open(Arc::new(RuntimeHost), host.to_web(), &pages)
-        });
-        self.handover.observer_task = Some(cx.spawn(async move |this, cx| match opening.await {
-            Ok(session) => {
-                let shared = this.update(cx, |app, _| app.observer_connected(session));
-                if let Ok(shared) = shared {
-                    paint_observed(this, shared, cx).await;
+        let pages: Vec<PageId> = visible.iter().map(|(_, page)| PageId(*page)).collect();
+        self.handover.observer_task = Some(cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut asked = 0;
+            let opened = loop {
+                let (browser, pages) = (Arc::clone(&browser), pages.clone());
+                let opened = executor
+                    .run_blocking(move || ObserverSession::open(browser, host.to_web(), &pages))
+                    .await;
+                match opened {
+                    Err(why) if why.may_answer_later() && handover::waiting() => {
+                        if asked == 0 {
+                            handover::note(format_args!("observer waits reason={why:?}"));
+                        }
+                        asked += 1;
+                        executor.timer(OBSERVER_RETRY).await;
+                    }
+                    opened => break opened,
                 }
-            }
-            Err(why) => {
-                handover::note(format_args!("observer fallback=none reason={why:?}"));
-                let _ = this.update(cx, |app, _| {
-                    app.handover.observer_pending = false;
-                    app.handover.observed.clear();
-                });
+            };
+            match opened {
+                Ok(session) => {
+                    let shared = this.update(cx, |app, _| app.observer_connected(session));
+                    if let Ok(shared) = shared {
+                        paint_observed(this, shared, cx).await;
+                    }
+                }
+                Err(why) => {
+                    handover::note(format_args!("observer fallback=none reason={why:?}"));
+                    let _ = this.update(cx, |app, _| {
+                        app.handover.observer_pending = false;
+                        app.handover.observer_other_build = why == ObserverFallback::OtherBuild;
+                        app.handover.observed.clear();
+                    });
+                }
             }
         }));
     }
@@ -1441,7 +1561,7 @@ impl ConnMacApp {
             PagePlace::RightPanel => self.right_panel.update(cx, |panel, cx| {
                 panel.set_observer_frame(page, image, cx);
             }),
-            PagePlace::Window(panel) => self.paint_in_window(panel, page, &image, cx),
+            PagePlace::Window(_) => self.paint_in_window(page, &image, cx),
         }
     }
 
@@ -1671,8 +1791,8 @@ impl ConnMacApp {
     /// A cancelled (or refused) new copy quits, detaching from the browser host it only
     /// observed; it never deletes the channel (the outgoing app does, once it is gone). Its windows
     /// go at once, and the outgoing app may be the active one again.
+    /// Keys that still come here are queued for that app until this one has exited.
     fn quit_cancelled_guest(&mut self, cx: &mut Context<'_, Self>) {
-        handover_queue::stop_capture();
         self.handover.observed.clear();
         if let Some(pair) = handover::incoming_pair() {
             handover::yield_to(pair.outgoing);
@@ -1702,12 +1822,13 @@ impl ConnMacApp {
         // Refreshed right before the old process sealed its pages, and read before the channel goes.
         let offer = handover::read_message::<Offer>(dir, cutover::OFFER);
         let takeover_dir = dir.to_owned();
-        let taking = cx.background_executor().spawn(async move {
+        let dir = dir.to_owned();
+        let browser = observer_host();
+        let taking = cx.background_executor().run_blocking(move || {
             // Not observing yet: connect now, to the same host only.
             let session = session.or_else(|| {
                 let host = host?;
-                let opened =
-                    ObserverSession::open(Arc::new(RuntimeHost), host.to_web(), &[]).ok()?;
+                let opened = ObserverSession::open(browser, host.to_web(), &[]).ok()?;
                 Some(Arc::new(Mutex::new(Some(opened))))
             });
             let mut pages = cutover::SessionPages(session.clone());
@@ -1728,7 +1849,10 @@ impl ConnMacApp {
                     }
                     let pages = go.as_ref().map(Go::page_ids);
                     let pages = pages.or_else(|| offer.as_ref().map(Offer::page_ids));
-                    handover_queue::hold(pages.unwrap_or_default());
+                    app.handover.taking = Some(Taking {
+                        dir: dir.clone(),
+                        pages: pages.unwrap_or_default(),
+                    });
                     app.take_over(go.as_ref(), window, cx);
                     app.start_exclusive(cx);
                 }
@@ -1826,15 +1950,15 @@ impl ConnMacApp {
                     break session;
                 }
                 if since.elapsed() >= OBSERVER_CONNECT_WAIT {
-                    // An empty session refuses the commit when GO has pages.
-                    break Some(Arc::new(Mutex::new(None)));
+                    // Without one the commit is refused, unless GO has no page.
+                    break None;
                 }
                 cx.background_executor().timer(handover::POLL).await;
             };
             let commit_dir = dir.clone();
             let committing = session.clone();
             let step = executor
-                .spawn(async move {
+                .run_blocking(move || {
                     cutover::guest_commit(&commit_dir, &mut cutover::SessionPages(committing))
                 })
                 .await;
@@ -1845,12 +1969,13 @@ impl ConnMacApp {
             }
             handover::note("done");
             let cutover_dir = dir.clone();
+            let cutting = session.clone();
             let result = executor
-                .spawn(async move {
+                .run_blocking(move || {
                     let gone_dir = cutover_dir.clone();
                     cutover::guest_cutover(
                         &cutover_dir,
-                        &mut cutover::SessionPages(session),
+                        &mut cutover::SessionPages(cutting),
                         &|| handover::lock_free(&gone_dir, handover::OUTGOING_LOCK),
                         handover::POLL,
                     )
@@ -1864,8 +1989,10 @@ impl ConnMacApp {
             handover::note("cutover outcome=cutover_complete");
             let enabled = this.update(cx, |app, cx| {
                 app.handover.won = true;
-                // The queue is closed: keys wait here until their page's surface is there.
-                handover_queue::hold(pages);
+                app.handover.taking = Some(Taking {
+                    dir: dir.clone(),
+                    pages,
+                });
                 handover::mark_taken_over();
                 handover::take_clicks_again();
                 app.save_handed_over_groups(cx);
@@ -1886,6 +2013,13 @@ impl ConnMacApp {
                     });
                     return;
                 }
+                // Keys typed into either window until then reach their page as they come.
+                let (dir, session) = (dir.clone(), session.clone());
+                executor
+                    .run_blocking(move || {
+                        cutover::follow_queue(&dir, &mut cutover::SessionPages(session));
+                    })
+                    .await;
                 cx.background_executor().timer(handover::POLL).await;
             }
         }));
@@ -2061,6 +2195,8 @@ impl ConnMacApp {
         self.reload_layout_files(cx);
         #[cfg(feature = "panel-database")]
         conn_panel_database::DatabasePanel::reload_saved(cx);
+        // Before anything derives a page's key: this copy may have started under another profile.
+        self.adopt_bound_profile(go.profile, cx);
         let windows = go.group_windows.as_ref();
         let pages = carried_pages(self.handover.offer.as_ref(), windows, &go.pages, true);
         self.match_group_windows(windows, pages, cx);
@@ -2191,8 +2327,9 @@ impl ConnMacApp {
         &self.handover.deferred_deep_links
     }
 
-    /// The old process has exited (its [`handover::OUTGOING_LOCK`] is held here): finalizes
-    /// the handover's replay ids on the promoted pages and hands those views to the surfaces
+    /// The old process has exited (its [`handover::OUTGOING_LOCK`] is held here): delivers the last
+    /// queued keys and holds what comes now for the surfaces ([`deliver_last_keys`]), finalizes the
+    /// handover's replay ids on the promoted pages and hands those views to the surfaces
     /// (so none attaches twice), then starts what one process at a time may hold, and deletes
     /// the channel last.
     pub(super) fn start_exclusive(&mut self, cx: &mut Context<'_, Self>) {
@@ -2204,34 +2341,43 @@ impl ConnMacApp {
             } else {
                 "no_outgoing_lock"
             });
-        handover::mark_outgoing_gone();
         self.handover.observer_task = None;
         self.handover.observed.clear();
+        let taking = self.handover.taking.take();
         let Some(session) = self.handover.observer.take() else {
-            self.finish_exclusive(cx);
+            // Without a session this copy won no page, so nothing was captured for one.
+            handover_queue::give_up();
+            self.finish_exclusive(true, cx);
             return;
         };
         let nonce = self.handover.handover_nonce;
-        let finalizing = cx.background_executor().spawn(async move {
+        let finalizing = cx.background_executor().run_blocking(move || {
             let taken = session.lock().ok().and_then(|mut session| session.take());
-            if let Some(mut session) = taken {
-                session.finalize(nonce);
-                session.publish_promoted_views();
-            }
+            let Some(mut session) = taken else {
+                return true;
+            };
+            let delivered = taking.is_none_or(|taking| deliver_last_keys(&taking, &mut session));
+            session.finalize(nonce);
+            session.publish_promoted_views();
+            delivered
         });
         self.handover.exclusive_task = Some(cx.spawn(async move |this, cx| {
-            finalizing.await;
+            let delivered = finalizing.await;
             let _ = this.update(cx, |app, cx| {
                 #[cfg(test)]
                 app.handover.exclusive_steps.push("finalize");
-                app.finish_exclusive(cx);
+                app.finish_exclusive(delivered, cx);
             });
         }));
     }
 
     /// The exclusive start's rest: the control socket, the outbox, agent panels on every
-    /// connection, preview hosting, the browser host and panel service holds, and the channel.
-    fn finish_exclusive(&mut self, cx: &mut Context<'_, Self>) {
+    /// connection, preview hosting, the browser host and panel service holds, and the channel, once
+    /// all that was queued in it is `delivered`.
+    fn finish_exclusive(&mut self, delivered: bool, cx: &mut Context<'_, Self>) {
+        // Not before: a surface takes its page once the old process counts as gone, and one that did
+        // so while the last keys were on their way would take the page from under them.
+        handover::mark_outgoing_gone();
         handover::note("exclusive_started");
         // Before any panel asks for its session: what the old process recorded last.
         conn_panel_browser::panel_session::PanelSessions::reload_ledger(cx);
@@ -2279,7 +2425,7 @@ impl ConnMacApp {
         crate::runtime_warmup::start_exclusive(cx, handover::exclusive);
         #[cfg(test)]
         self.handover.exclusive_steps.push("release_hold");
-        if let Some(incoming) = handover::incoming() {
+        if let Some(incoming) = handover::incoming().filter(|_| delivered) {
             let _ = std::fs::remove_dir_all(&incoming.dir);
         }
         #[cfg(test)]
@@ -2297,9 +2443,36 @@ impl ConnMacApp {
     }
 }
 
-/// The outgoing app once the new copy `started` said READY (or did not, `ready` false): seals,
-/// drains, sends GO and cuts over, or calls the handover off. `clicked` is when the user
-/// clicked; `prewarm_used` says a pre-warmed guest took the click (`handover.log`).
+/// How a try to hand over went on past READY.
+struct Attempt {
+    /// This app's pages: all that were captured, sealed yet or not. Every way out gives their keys
+    /// back through these.
+    pages: ClientPages,
+    /// GO is out.
+    go_sent: Option<Instant>,
+    go_active: bool,
+    /// The new copy may be signalled: its identity verified.
+    may_signal: bool,
+}
+
+/// Why it is off before the two copies decided it between them.
+enum Off {
+    /// This app is closing.
+    Gone,
+    /// An automatic one waits: the warm copy stays as it was.
+    Deferred(auto_reload::AutoReloadBlocker),
+    /// The warm copy was offered no browser host, and this app runs one now.
+    Stale,
+    /// The new copy goes, and the user may hear why.
+    Cancelled(Option<Say>),
+}
+
+/// The outgoing app once the new copy `started` said READY (`None`: it did not): seals, drains,
+/// sends GO and cuts over, or calls the handover off. `clicked` is when the user clicked;
+/// `prewarm_used` says a pre-warmed guest took the click (`handover.log`).
+///
+/// Whatever way it ends, what was typed for the pages since [`ConnMacApp::prepare_go`] is
+/// delivered by the copy that has them then: the new one, or this one ([`cutover::give_back`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the click's whole state, moved into its task"
@@ -2309,193 +2482,82 @@ pub(super) async fn hand_over_ready(
     cx: &mut AsyncWindowContext,
     dir: PathBuf,
     started: Option<Started>,
-    ready: bool,
+    ready: Option<Ready>,
     handover_nonce: u64,
     clicked: Instant,
     prewarm_used: bool,
     auto: Option<AutoRestore>,
 ) {
     let executor = cx.background_executor().clone();
-    let mut go_active = false;
-    let mut go_sent: Option<Instant> = None;
-    // The new copy may be signalled only once its identity verified before sealing.
-    let mut may_signal = true;
-    let mut sealed: Option<Arc<ClientPages>> = None;
-    let mut end: Option<OutgoingEnd> = None;
-    match (ready, started) {
-        (true, Some(started)) if !cutover::verified_alive(started) => {
-            // Its pid and start time do not name a live process: nothing is sealed and
-            // nothing is ever signalled.
-            handover::note("abort reason=guest_unverified sealed=false");
-            may_signal = false;
+    let mut attempt = Attempt {
+        pages: ClientPages::default(),
+        go_sent: None,
+        go_active: false,
+        may_signal: true,
+    };
+    let tried = match (ready, started) {
+        (Some(ready), Some(started)) => {
+            try_hand_over(
+                &this,
+                cx,
+                &dir,
+                started,
+                &ready,
+                auto.as_ref(),
+                &mut attempt,
+            )
+            .await
         }
-        (true, Some(started)) => {
-            // An automatic handover checks the gate once more before anything is captured: a
-            // signal that turned busy since the poll defers it with nothing to give back.
-            if let Some(restore) = &auto {
-                let decision = this.update_in(cx, |app, window, cx| {
-                    auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
-                });
-                match decision {
-                    Ok(PreGo::Go) => {}
-                    Ok(PreGo::Defer(blocker)) => {
-                        let restore = restore.clone();
-                        let _ = this.update(cx, |app, cx| {
-                            app.defer_auto_handover(restore, blocker, cx);
-                        });
-                        return;
-                    }
-                    Ok(PreGo::Retire) => {
-                        let restore = restore.clone();
-                        let _ = this.update(cx, |app, cx| {
-                            app.retire_stale_auto_handover(restore, cx);
-                        });
-                        return;
-                    }
-                    Err(_) => return,
-                }
-            }
-            // With a window in the Dock or full screen since the click nothing is prepared, and the
-            // handover is called off. After this the app opens no panel window
-            // ([`handover::exclusive`]); GO names those there are.
-            let prepared = this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
-            // The final admission gate: new agent calls are refused from here, and GO
-            // waits for every admitted one to reply (its server reply included). An automatic
-            // handover never waits: a call admitted since its check defers it instead.
-            let drained = match (&prepared, auto.is_some()) {
-                (Ok(Some(_)), true) => {
-                    handover::drain_agent_calls();
-                    handover::in_flight_agent_calls() == 0
-                }
-                (Ok(Some(_)), false) => drain_agent_calls(&executor).await,
-                _ => false,
-            };
-            if let (Ok(Some((_, pages))), Some(restore)) = (&prepared, auto.as_ref()) {
-                // Right before the pages are frozen and GO goes, every signal again. Input to
-                // the offered pages has been captured since `prepare_go`: a deferral now gives
-                // it back to this app's own pages and empties the queue, so nothing is lost
-                // and the warm guest's later GO replays nothing stale.
-                // The host-absence of a guest of no host is read again here too, after the drain.
-                let decision = if drained {
-                    match this.update_in(cx, |app, window, cx| {
-                        auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
-                    }) {
-                        Ok(decision) => decision,
-                        Err(_) => return,
-                    }
-                } else {
-                    PreGo::Defer(auto_reload::AutoReloadBlocker::AgentCallInFlight)
-                };
-                if decision != PreGo::Go {
-                    let back = ClientPages(pages.0.clone());
-                    let back_dir = dir.clone();
-                    executor
-                        .spawn(async move {
-                            handover_queue::stop_capture();
-                            cutover::take_back_before_seal(&back_dir, &back, handover_nonce);
-                        })
-                        .await;
-                    let restore = restore.clone();
-                    let _ = this.update(cx, |app, cx| match decision {
-                        PreGo::Defer(blocker) => app.defer_auto_handover(restore, blocker, cx),
-                        PreGo::Retire | PreGo::Go => app.retire_stale_auto_handover(restore, cx),
-                    });
-                    return;
-                }
-            }
-            if let (Ok(Some((go, mut unsealed))), true) = (prepared, drained) {
-                let mut pages = ClientPages(Vec::new());
-                let sent = loop {
-                    let sealing = ClientPages(unsealed.0.clone());
-                    let count = executor
-                        .spawn(async move { sealing.freeze_and_seal() })
-                        .await;
-                    handover::note(format_args!("sealed pages={count}/{}", unsealed.0.len()));
-                    pages.0.append(&mut unsealed.0);
-                    // The seal ran off the main thread, which could start a host meanwhile: a
-                    // guest of no host is checked once more in the same main-thread turn as GO.
-                    let sent = this.update_in(cx, |app, window, cx| {
-                        if auto
-                            .as_ref()
-                            .is_some_and(|restore| app.auto_guest_went_stale(restore, cx))
-                        {
-                            return None;
-                        }
-                        Some(app.send_go(started.pid, &dir, go.clone(), &pages, window, cx))
-                    });
-                    match sent {
-                        // A page opened meanwhile changes over with the others.
-                        Ok(Some(GoSent::Unsealed(more))) => unsealed = more,
-                        sent => break sent,
-                    }
-                };
-                let pages = Arc::new(pages);
-                if let (Ok(None), Some(restore)) = (&sent, auto.as_ref()) {
-                    // Nothing was sent: the sealed pages come back, with the input captured.
-                    let back = Arc::clone(&pages);
-                    let back_dir = dir.clone();
-                    executor
-                        .spawn(async move {
-                            handover_queue::stop_capture();
-                            back.reclaim();
-                            cutover::take_back_before_seal(
-                                &back_dir,
-                                back.as_ref(),
-                                handover_nonce,
-                            );
-                        })
-                        .await;
-                    let restore = restore.clone();
-                    let _ = this.update(cx, |app, cx| {
-                        app.retire_stale_auto_handover(restore, cx);
-                    });
-                    return;
-                }
-                sealed = Some(pages);
-                if let Ok(Some(GoSent::Sent(active))) = sent {
-                    go_active = active;
-                    go_sent = Some(Instant::now());
-                    let after_dir = dir.clone();
-                    end = Some(
-                        executor
-                            .spawn(async move {
-                                cutover::outgoing_after_go(
-                                    &after_dir,
-                                    started,
-                                    &cutover::verified_alive,
-                                    &mut || quiesce(&after_dir),
-                                    handover::DONE_TIMEOUT,
-                                    handover::POLL,
-                                )
-                            })
-                            .await,
-                    );
-                }
-            }
+        _ => {
+            log::warn!("handover: the new version did not become ready");
+            Err(Off::Cancelled(None))
         }
-        _ => log::warn!("handover: the new version did not become ready"),
-    }
-    let end = match end {
-        Some(end) => end,
-        None => {
+    };
+    let (end, say) = match tried {
+        Ok(end) => (end, None),
+        Err(Off::Gone) => return,
+        Err(Off::Cancelled(say)) => {
             let cancel_dir = dir.clone();
-            executor
-                .spawn(async move {
+            let end = executor
+                .run_blocking(move || {
                     cutover::resolve_cancel(&cancel_dir, started, &cutover::verified_alive)
                 })
-                .await
+                .await;
+            (end, say)
+        }
+        Err(off @ (Off::Deferred(_) | Off::Stale)) => {
+            let (pages, back_dir) = (attempt.pages, dir.clone());
+            let delivered = executor
+                .run_blocking(move || {
+                    cutover::give_back(&back_dir, &pages, handover_nonce, handover::POLL)
+                })
+                .await;
+            let Some(restore) = auto else { return };
+            let _ = this.update(cx, |app, cx| {
+                match off {
+                    Off::Deferred(blocker) => app.defer_auto_handover(restore, blocker, cx),
+                    _ => app.retire_stale_auto_handover(restore, cx),
+                }
+                if !delivered {
+                    // Its queue still holds keys, which a later GO would replay.
+                    app.retire_prewarm(RetireReason::Failed, cx);
+                }
+            });
+            return;
         }
     };
     match end {
         OutgoingEnd::QuitDetach => {
             // The new copy won `cutover_complete`: it is never signalled; this app
-            // detaches and quits, which lets go of [`handover::OUTGOING_LOCK`].
+            // detaches and quits, which lets go of [`handover::OUTGOING_LOCK`]. Until then its
+            // keys go on being queued, for the new copy.
             let timings = done_timings(
                 prewarm_used,
                 clicked.elapsed(),
-                go_sent.map(|sent| sent.elapsed()),
+                attempt.go_sent.map(|sent| sent.elapsed()),
             );
             handover::note(format_args!("outcome cutover_complete {timings}"));
+            let go_active = attempt.go_active;
             let _ = this.update_in(cx, |app, window, cx| {
                 #[cfg(test)]
                 {
@@ -2531,6 +2593,7 @@ pub(super) async fn hand_over_ready(
             handover::note(format_args!("outcome cancel retire_guest={retire_guest}"));
             // The new copy may be the active app since GO. While the user is still in one of the
             // two, this app and its window with the keyboard get it back.
+            let go_active = attempt.go_active;
             let _ = this.update_in(cx, |app, window, cx| {
                 let key = app.handover.key_at_go.take();
                 let now = app.foreground_at(key.as_ref(), window, cx);
@@ -2542,26 +2605,190 @@ pub(super) async fn hand_over_ready(
                     app.activate_at(key.as_ref(), window, cx);
                 }
             });
-            let nonce = handover_nonce;
-            let rollback_dir = dir.clone();
+            let (pages, may_signal) = (attempt.pages, attempt.may_signal);
             executor
-                .spawn(async move {
-                    handover_queue::stop_capture();
+                .run_blocking(move || {
+                    // Keys go on being queued, in both copies, until the pages are back.
                     let gone = if retire_guest {
-                        cutover::retire_guest(&rollback_dir, started, may_signal, handover::POLL)
+                        cutover::retire_guest(&dir, started, may_signal, handover::POLL)
                     } else {
-                        handover::lock_free(&rollback_dir, handover::INCOMING_LOCK)
+                        handover::lock_free(&dir, handover::INCOMING_LOCK)
                     };
-                    let pages = sealed.unwrap_or_else(|| Arc::new(ClientPages(Vec::new())));
-                    // Deleted only once the new copy is gone, its pages reclaimed and
-                    // the queue replayed and finalized.
-                    if cutover::rollback(&rollback_dir, pages.as_ref(), nonce, gone) {
-                        let _ = std::fs::remove_dir_all(&rollback_dir);
+                    let delivered =
+                        cutover::give_back(&dir, &pages, handover_nonce, handover::POLL);
+                    if gone && delivered {
+                        let _ = std::fs::remove_dir_all(&dir);
                     }
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| app.fail_handover(cx));
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.fail_handover(cx);
+                match say {
+                    Some(Say::NotSaved) => app.say_not_saved(window, cx),
+                    Some(Say::OtherBrowser) => {
+                        app.ask_before_restart(RestartReason::OtherBrowser, window, cx);
+                    }
+                    None => {}
+                }
+            });
         }
+    }
+}
+
+/// The new copy is READY: everything up to what the two copies decided between them.
+async fn try_hand_over(
+    this: &WeakEntity<ConnMacApp>,
+    cx: &mut AsyncWindowContext,
+    dir: &Path,
+    started: Started,
+    ready: &Ready,
+    auto: Option<&AutoRestore>,
+    attempt: &mut Attempt,
+) -> Result<OutgoingEnd, Off> {
+    let executor = cx.background_executor().clone();
+    // An automatic handover checks the gate before anything is captured, and once more right
+    // before the pages are sealed: a signal that turned busy in between defers it.
+    let gate = |cx: &mut AsyncWindowContext| -> Result<(), Off> {
+        let Some(restore) = auto else {
+            return Ok(());
+        };
+        let decision = this.update_in(cx, |app, window, cx| {
+            auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
+        });
+        match decision {
+            Ok(PreGo::Go) => Ok(()),
+            Ok(PreGo::Defer(blocker)) => Err(Off::Deferred(blocker)),
+            Ok(PreGo::Retire) => Err(Off::Stale),
+            Err(_) => Err(Off::Gone),
+        }
+    };
+    if !cutover::verified_alive(started) {
+        // Its pid and start time do not name a live process: nothing is sealed and
+        // nothing is ever signalled.
+        handover::note("abort reason=guest_unverified sealed=false");
+        attempt.may_signal = false;
+        return Err(Off::Cancelled(None));
+    }
+    gate(cx)?;
+    let prepared = this.update_in(cx, |app, window, cx| {
+        let live = app.live_page_count(cx);
+        if let Some(why) = ready.leaves_behind(live) {
+            handover::note(format_args!("abort reason={why:?} pages={live}"));
+            return Err(Off::Cancelled(
+                (why == LeftBehind::OtherBrowser).then_some(Say::OtherBrowser),
+            ));
+        }
+        app.prepare_go(dir, window, cx).map_err(|why| match why {
+            NotPrepared::NotSaved if auto.is_some() => {
+                Off::Deferred(auto_reload::AutoReloadBlocker::NotSaved)
+            }
+            NotPrepared::NotSaved => Off::Cancelled(Some(Say::NotSaved)),
+            NotPrepared::WindowAway => Off::Cancelled(None),
+        })
+    });
+    attempt.pages = prepared.map_err(|_| Off::Gone)??;
+    // The final admission gate: new agent calls are refused from here, and GO waits for every
+    // admitted one to reply (its server reply included). An automatic handover never waits: a
+    // call admitted since its check defers it instead.
+    if auto.is_some() {
+        handover::drain_agent_calls();
+        if handover::in_flight_agent_calls() > 0 {
+            return Err(Off::Deferred(
+                auto_reload::AutoReloadBlocker::AgentCallInFlight,
+            ));
+        }
+        gate(cx)?;
+    } else if !drain_agent_calls(&executor).await {
+        return Err(Off::Cancelled(None));
+    }
+    let mut unsealed = ClientPages(attempt.pages.0.clone());
+    let sent = loop {
+        let (sealing, pages) = (ClientPages(unsealed.0), attempt.pages.0.len());
+        let count = executor
+            .run_blocking(move || sealing.freeze_and_seal())
+            .await;
+        handover::note(format_args!("sealed pages={count} of={pages}"));
+        // The seal ran off the main thread, which could start a host meanwhile: a guest of no
+        // host is checked once more in the same main-thread turn as GO.
+        let sent = this.update_in(cx, |app, window, cx| {
+            if auto.is_some_and(|restore| app.auto_guest_went_stale(restore, cx)) {
+                return None;
+            }
+            Some(app.send_go(started.pid, dir, &attempt.pages, window, cx))
+        });
+        match sent {
+            // A page opened meanwhile changes over with the others.
+            Ok(Some(GoSent::Unsealed(more))) => {
+                attempt.pages.0.extend(more.0.iter().cloned());
+                unsealed = more;
+            }
+            sent => break sent,
+        }
+    };
+    match sent {
+        Err(_) => Err(Off::Gone),
+        Ok(None) => Err(Off::Stale),
+        Ok(Some(GoSent::NotSaved)) => Err(Off::Cancelled(auto.is_none().then_some(Say::NotSaved))),
+        Ok(Some(GoSent::Unsealed(_) | GoSent::Failed)) => Err(Off::Cancelled(None)),
+        Ok(Some(GoSent::Sent(active))) => {
+            attempt.go_active = active;
+            attempt.go_sent = Some(Instant::now());
+            let after_dir = dir.to_owned();
+            Ok(executor
+                .run_blocking(move || {
+                    cutover::outgoing_after_go(
+                        &after_dir,
+                        started,
+                        &cutover::verified_alive,
+                        // What this app could not queue so far is there before the new copy
+                        // looks again.
+                        &mut || {
+                            handover_queue::write_waiting();
+                        },
+                        handover::DONE_TIMEOUT,
+                        handover::POLL,
+                    )
+                })
+                .await)
+        }
+    }
+}
+
+/// The browser host this copy may observe: the running one.
+fn observer_host() -> Arc<dyn observer::ObserverHost> {
+    #[cfg(test)]
+    if let Some(host) = OBSERVER_HOST_FOR_TEST.with_borrow(Clone::clone) {
+        return host;
+    }
+    Arc::new(RuntimeHost)
+}
+
+/// The old process is gone, and this copy has its pages: delivers the last queued keys, and holds
+/// what comes from now on until the surface of its page is there. Whether they all arrived.
+fn deliver_last_keys(taking: &Taking, session: &mut ObserverSession) -> bool {
+    let since = Instant::now();
+    loop {
+        let delivered = handover_queue::deliver_and_hold(
+            &taking.dir,
+            taking.pages.iter().copied(),
+            |records| {
+                session.replay(records);
+                session.delivered(records)
+            },
+        );
+        match delivered {
+            Ok(count) => {
+                handover::note(format_args!("last_keys delivered={count}"));
+                return true;
+            }
+            Err(err) => log::warn!("handover: the last keys wait: {err}"),
+        }
+        if since.elapsed() >= LAST_KEYS_LIMIT {
+            handover::note("last_keys gave_up=true");
+            handover_queue::give_up();
+            return false;
+        }
+        std::thread::sleep(handover::POLL);
     }
 }
 
@@ -2574,8 +2801,8 @@ fn capture_input(dir: &Path, handover_nonce: u64, pages: &[HandoverPageBinding])
     });
 }
 
-/// What the windows of the new copy take over: `bindings`, in the browser host `offer` names, of
-/// the profile `windows` names.
+/// What the windows of the new copy take over: `bindings`, in the browser host `offer` names, and
+/// what `windows` says of the profiles that are put away.
 fn carried_pages(
     offer: Option<&Offer>,
     windows: Option<&handover::GroupWindows>,
@@ -2585,8 +2812,10 @@ fn carried_pages(
     let host = offer.and_then(|offer| offer.cef_host_incarnation);
     CarriedPages {
         host: host.map(HostIncarnation::to_web),
-        scope: windows.and_then(|windows| windows.scope),
         bindings: bindings.to_vec(),
+        parked: windows
+            .map(|windows| windows.parked.clone())
+            .unwrap_or_default(),
         settled,
     }
 }
@@ -2695,13 +2924,6 @@ impl Retiring {
         }
         drop(self.outgoing_lock);
     }
-}
-
-/// After DONE the outgoing app stops queueing keys; taking the queue's lock once makes sure the
-/// last captured one is written before it says it is quiesced.
-fn quiesce(dir: &Path) {
-    handover_queue::stop_capture();
-    let _ = handover_queue::LockedQueue::lock(dir, handover_queue::QUEUE_LOCK_WAIT);
 }
 
 /// Subscribes `connection` to agent panel requests, unless this copy still waits for the old

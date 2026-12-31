@@ -569,6 +569,13 @@ impl DatabasePanel {
         });
     }
 
+    /// Test helper: gives the SQL editor the keyboard.
+    #[doc(hidden)]
+    pub fn focus_sql_for_test(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sql_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// The editor's SQL for the chosen connection, if one is chosen.
     #[doc(hidden)]
     pub fn sql_for_test(&self, cx: &App) -> Option<String> {

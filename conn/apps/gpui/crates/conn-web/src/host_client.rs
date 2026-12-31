@@ -813,6 +813,20 @@ fn reap(child: &mut SpawnedChild) -> Option<ExitStatus> {
     child.wait().ok()
 }
 
+/// What one look at the host's socket found ([`HostSession::connect_existing`]). A host that could
+/// not be asked is told apart from one that is not there: it may well hold pages.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExistingHost<T> {
+    /// Attached to it.
+    Attached(T),
+    /// Nobody serves the socket.
+    Absent,
+    /// A host of another build serves it, which this one cannot talk to.
+    OtherBuild,
+    /// Something serves it and did not answer: a host that is busy, starting or leaving.
+    Busy(String),
+}
+
 impl HostSession {
     /// Launches a fresh host and connects to it (see the module docs). The socket directory must
     /// have no host: one that holds its lock or answers is refused. Blocking: run it off the UI
@@ -864,9 +878,8 @@ impl HostSession {
     }
 
     /// Connects to the host that already serves `options.socket_dir` when it proves
-    /// [`HostCommand::attach_requirement`] and sends `command`'s `HELLO`, and returns `None`
-    /// otherwise. It never launches, replaces
-    /// or shuts down a host, never creates the socket directory and never touches its lock:
+    /// [`HostCommand::attach_requirement`] and sends `command`'s `HELLO`, and says otherwise what
+    /// is there ([`ExistingHost`]). It never launches, replaces or shuts down a host, never creates the socket directory and never touches its lock:
     /// what an observer that must not disturb a running host uses. Blocking.
     ///
     /// # Errors
@@ -876,7 +889,7 @@ impl HostSession {
     pub fn connect_existing(
         command: &HostCommand,
         options: &HostOptions,
-    ) -> Result<Option<Self>, LaunchError> {
+    ) -> Result<ExistingHost<Self>, LaunchError> {
         attach::connect_existing(command, options)
     }
 

@@ -30,6 +30,7 @@ use gpui_kit::{Context, Task};
 
 use super::ConnMacApp;
 use super::thread_panels::UNKNOWN_PRIMARY;
+use crate::handover::BoundProfile;
 use crate::panels::terminal_target::{DEFAULT_TERMINAL_ID, TerminalStart};
 
 /// How long after a change it is shared, so a burst goes out once.
@@ -634,6 +635,37 @@ impl ConnMacApp {
         self.save_adopted_panels(cx);
         cx.notify();
         true
+    }
+
+    /// The profile the outgoing app of an update has bound, before anything here derives a page's
+    /// key: this copy may have started under another one long ago. `None` changes nothing.
+    pub(super) fn adopt_bound_profile(
+        &mut self,
+        bound: Option<BoundProfile>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(bound) = bound else {
+            return;
+        };
+        self.tab_sync.profile = Some(bound.id);
+        self.tab_sync.first_profile = bound.first;
+        let scope = self.tab_sync.page_scope();
+        self.right_panel
+            .update(cx, |panel, _| panel.set_page_scope(scope));
+        if self.orbit.follow_profile(bound.id) {
+            self.reload_panel_addons(cx);
+            if self.orbit.reads_hub() {
+                self.sync_orbit_profile(false, crate::orbit_sync::ProfileTrigger::Renewal, cx);
+            }
+        }
+    }
+
+    /// The bound profile, for the new copy of an update.
+    pub(super) fn bound_profile(&self) -> Option<BoundProfile> {
+        self.tab_sync.profile.map(|id| BoundProfile {
+            id,
+            first: self.tab_sync.first_profile,
+        })
     }
 
     /// The update handover ended.

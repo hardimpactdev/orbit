@@ -3266,6 +3266,12 @@ impl BrowserPanel {
             };
             #[cfg(any(test, feature = "test-support"))]
             if let Some(open) = test_opener {
+                if let Some(view) = left.and_then(|left| {
+                    crate::handover_observer::take_promoted_view(left.incarnation, left.page)
+                }) {
+                    finish(Ok(view), cx);
+                    return;
+                }
                 finish(open(&conn_web::BrowserProfile::Shared, &None), cx);
                 return;
             }
@@ -4989,14 +4995,16 @@ mod surface_tests {
     /// keyboard without telling it, and first sends what was typed before it was there.
     #[gpui_kit::test]
     fn a_tab_takes_over_a_page_without_loading_it(cx: &mut gpui_kit::TestAppContext) {
-        use crate::handover_queue;
+        use crate::handover_queue::{self, Capture};
         use crate::isolated_surface::TestViewOpener;
         use conn_web::host_runtime::testing::ScriptedHost;
         use conn_web_proto::{ClientToHost, InputEvent, KeyPhase, PageId};
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let _serial = handover_queue::CAPTURE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let channel = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private channel");
         cx.executor().allow_parking();
         let chromium = Rc::new(RefCell::new(ScriptedHost::default()));
         let opener = chromium.clone();
@@ -5012,7 +5020,12 @@ mod surface_tests {
             })
             .expect("a window")
         });
-        handover_queue::hold([1]);
+        handover_queue::start_capture(Capture {
+            dir: channel.path().to_owned(),
+            handover_nonce: 1,
+            pages: [1].into(),
+        });
+        handover_queue::deliver_and_hold(channel.path(), [1], |_| true).expect("nothing yet");
         let key = gpui_kit::Keystroke::parse("a").expect("a key");
         assert!(handover_queue::capture_keystroke(PageId(1), &key, false));
         let host = conn_web::ipc::ProcessIncarnation {

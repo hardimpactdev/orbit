@@ -16,7 +16,7 @@ use crate::handover::{self, AgentCallGuard, Go, TestHandover};
 use crate::session_state::SessionState;
 use crate::theme::apply_kit_theme;
 
-fn mount(
+pub(super) fn mount(
     cx: &mut TestAppContext,
     session_path: Option<PathBuf>,
 ) -> (AnyWindowHandle, Entity<ConnMacApp>) {
@@ -482,6 +482,12 @@ impl conn_panel_browser::handover_observer::ObservedPage for FakePage {
     ) -> Result<(), String> {
         Ok(())
     }
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn confirm(&self) -> bool {
+        true
+    }
     fn finalize(&self, _nonce: u64) -> Result<(), String> {
         self.0
             .finalized
@@ -494,8 +500,13 @@ impl conn_panel_browser::handover_observer::ObservedPage for FakePage {
 }
 
 impl conn_panel_browser::handover_observer::ObserverHost for FakeHost {
-    fn connect_read_only(&self) -> Result<Option<conn_web::ipc::ProcessIncarnation>, String> {
-        Ok(Some(FAKE_HOST))
+    fn connect_read_only(
+        &self,
+    ) -> Result<
+        conn_web::ipc::ProcessIncarnation,
+        conn_panel_browser::handover_observer::ObserverFallback,
+    > {
+        Ok(FAKE_HOST)
     }
     fn observe(
         &self,
@@ -710,10 +721,11 @@ fn the_final_agent_gate_drains_admitted_calls_and_gives_up_past_its_deadline(
 mod windows {
     use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex};
 
     use conn_panel_browser::handover_observer::{
-        ObserveError, ObservedPage, ObserverHost, ObserverSession, PageId, ReplayId,
+        ObserveError, ObservedPage, ObserverFallback, ObserverHost, ObserverSession, PageId,
+        ReplayId,
     };
     use conn_panel_browser::handover_queue::{self, QueuedInput};
     use conn_state::{RightPanelTab, WindowGroupId, WindowGroups, WindowPanelId};
@@ -723,7 +735,7 @@ mod windows {
     use super::super::panel_windows::PANEL_WINDOWS_FILE_NAME;
     use super::*;
     use crate::handover::cutover::{
-        self, ClientPages, HandoverPageBinding, HostIncarnation, Offer, OutcomeKind, PageOwner,
+        self, HandoverPageBinding, HostIncarnation, Offer, OutcomeKind, PageOwner,
     };
     use crate::handover::{
         Foreground, Frame, ObserverReport, Placed, TEST_FOREGROUND, TEST_WINDOWS,
@@ -766,8 +778,8 @@ mod windows {
     struct BrowserPage(u64, Arc<Browser>);
 
     impl ObserverHost for BrowserHost {
-        fn connect_read_only(&self) -> Result<Option<conn_web::ipc::ProcessIncarnation>, String> {
-            Ok(Some(HOST))
+        fn connect_read_only(&self) -> Result<conn_web::ipc::ProcessIncarnation, ObserverFallback> {
+            Ok(HOST)
         }
         fn observe(
             &self,
@@ -802,6 +814,12 @@ mod windows {
             let mut applied = self.1.applied.lock().expect("applied");
             applied.push((self.0, replay.seq));
             Ok(())
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn confirm(&self) -> bool {
+            true
         }
         fn finalize(&self, _nonce: u64) -> Result<(), String> {
             Ok(())
@@ -998,9 +1016,8 @@ mod windows {
         fn go(&mut self, channel: &Path) -> Go {
             self.update(|app, window, cx| {
                 app.handover.handover_nonce = 7;
-                let (go, _) = app.prepare_go(channel, window, cx).expect("prepared");
-                let none = ClientPages(Vec::new());
-                let sent = app.send_go(std::process::id(), channel, go, &none, window, cx);
+                let pages = app.prepare_go(channel, window, cx).expect("prepared");
+                let sent = app.send_go(std::process::id(), channel, &pages, window, cx);
                 assert!(matches!(sent, GoSent::Sent(_)), "GO goes");
             });
             handover::read_message(channel, handover::GO).expect("GO")
@@ -1042,27 +1059,19 @@ mod windows {
         }
     }
 
-    /// A folder for the state and a channel in it. Input capture is one for the whole process.
+    /// A folder for the state and a channel in it.
     struct World {
         temp: tempfile::TempDir,
         channel: PathBuf,
-        _capture: MutexGuard<'static, ()>,
     }
 
     impl World {
         fn new() -> Self {
-            let capture = handover_queue::CAPTURE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let temp = tempfile::tempdir().expect("tempdir");
             let channel = handover::channel_dir(temp.path(), 5, "a1");
             handover::create_channel(&channel).expect("a channel");
             HOST_FOR_TEST.set(Some(HostIncarnation::from_web(HOST)));
-            Self {
-                temp,
-                channel,
-                _capture: capture,
-            }
+            Self { temp, channel }
         }
 
         fn dir(&self) -> &Path {
@@ -1076,8 +1085,7 @@ mod windows {
 
     impl Drop for World {
         fn drop(&mut self) {
-            handover_queue::stop_capture();
-            handover_queue::release_held();
+            handover_queue::give_up();
             HOST_FOR_TEST.set(None);
             TEST_FOREGROUND.set(None);
         }
@@ -1120,6 +1128,7 @@ mod windows {
         let of = |panel: &WindowPanelId| {
             let owner = PageOwner::WindowPanel {
                 panel: panel.clone(),
+                owner_key: panel.as_str().to_owned(),
             };
             let binding = go.pages.iter().find(|binding| binding.owner == owner);
             binding.map(|binding| (binding.page, binding.visible))
@@ -1228,6 +1237,7 @@ mod windows {
         go.pages.push(HandoverPageBinding {
             owner: PageOwner::WindowPanel {
                 panel: WindowPanelId::random(),
+                owner_key: "panel-of-nobody".to_owned(),
             },
             page: 99,
             focused: true,
@@ -1451,11 +1461,17 @@ mod windows {
                 "both keys once, to the page of the window that had them"
             );
             press(&mut new);
+            new.wait(Duration::from_millis(50));
+            assert!(handover::outgoing_alive());
+            assert_eq!(
+                *browser.applied.lock().expect("applied"),
+                [(21, 1), (21, 2), (21, 3)],
+                "as it comes, though the outgoing app is still there"
+            );
             drop(exiting);
             new.wait(Duration::from_millis(100));
             assert!(!handover::outgoing_alive());
-            assert_eq!(handover_queue::take_held(PageId(21)).len(), 1);
-            assert!(handover_queue::take_held(PageId(11)).is_empty());
+            assert_eq!(browser.applied.lock().expect("applied").len(), 3, "once");
             let focused = new
                 .cx
                 .update_window(window, |_, window, cx| {
@@ -1576,6 +1592,8 @@ mod windows {
             _state: TestHandover::outgoing(),
         };
         handover::set_handed_over(true);
+        let mine = cutover::ClientPages::default();
+        assert!(cutover::give_back(&world.channel, &mine, 7, handover::POLL));
         old.update(|app, _, cx| app.fail_handover(cx));
         assert_eq!(
             TEST_WINDOWS.with_borrow(|windows| windows.clicks),
@@ -1627,9 +1645,9 @@ mod windows {
         // It saves and refreshes the offer, and dies before it sends GO.
         old.update(|app, window, cx| {
             app.handover.handover_nonce = 7;
-            assert!(app.prepare_go(&world.channel, window, cx).is_some());
+            assert!(app.prepare_go(&world.channel, window, cx).is_ok());
         });
-        handover_queue::stop_capture();
+        handover_queue::give_up();
         let refreshed = std::fs::read(world.channel.join(cutover::OFFER)).expect("the offer");
         drop(old);
 
@@ -1660,7 +1678,7 @@ mod windows {
 
 // ---- Pre-warm -------------------------------------------------------------------------------
 
-mod prewarm {
+pub(super) mod prewarm {
     use std::path::Path;
     use std::time::Instant;
 
@@ -1701,7 +1719,11 @@ mod prewarm {
         }
     }
 
-    fn set_update(cx: &mut TestAppContext, app: &Entity<ConnMacApp>, commit: Option<&str>) {
+    pub(in crate::app) fn set_update(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnMacApp>,
+        commit: Option<&str>,
+    ) {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
                 app.set_available_update_for_test(commit.map(update), cx)
@@ -1709,7 +1731,7 @@ mod prewarm {
         });
     }
 
-    fn reconcile(
+    pub(in crate::app) fn reconcile(
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
         app: &Entity<ConnMacApp>,
@@ -1725,7 +1747,10 @@ mod prewarm {
     }
 
     /// The warm guest's commit and channel.
-    fn warm(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<(String, PathBuf)> {
+    pub(in crate::app) fn warm(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnMacApp>,
+    ) -> Option<(String, PathBuf)> {
         cx.read(|cx| {
             app.read(cx)
                 .handover
@@ -1744,7 +1769,7 @@ mod prewarm {
     }
 
     /// A commit-stamped bundle running `commit`, and its `Info.plist`.
-    fn bundle(root: &Path, commit: &str) -> (RunningBundle, PathBuf) {
+    pub(in crate::app) fn bundle(root: &Path, commit: &str) -> (RunningBundle, PathBuf) {
         let app_dir = root.join("Conn.app");
         let macos = app_dir.join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).expect("bundle");
@@ -1758,7 +1783,7 @@ mod prewarm {
         )
     }
 
-    fn install(plist: &Path, commit: &str) {
+    pub(in crate::app) fn install(plist: &Path, commit: &str) {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -2095,11 +2120,7 @@ mod prewarm {
     /// off and everything stays.
     #[gpui_kit::test]
     fn a_window_in_the_dock_before_ready_calls_a_manual_handover_off(cx: &mut TestAppContext) {
-        use conn_panel_browser::handover_queue::CAPTURE_TEST_LOCK;
         for (opens, docked) in [(true, true), (true, false), (false, false)] {
-            let _capture = CAPTURE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _state = TestHandover::outgoing();
             let temp = tempfile::tempdir().expect("tempdir");
             let (window, app) = mount(cx, None);
@@ -2134,7 +2155,7 @@ mod prewarm {
                             cx,
                             dir,
                             Some(started),
-                            true,
+                            Some(handover::Ready::default()),
                             1,
                             Instant::now(),
                             false,
@@ -2275,7 +2296,7 @@ mod prewarm {
             modal_open: Some(false),
             file_picker_open: Some(false),
         }));
-        super::super::auto_reload::IDLE_FOR_TEST.set(Some(Duration::from_secs(60)));
+        conn_ui::activity::pass_for_test(Duration::from_secs(60));
         let (_dir, _guest) = live_warm(cx, &app, temp.path(), "e1", B, true);
         cx.update(|cx| {
             app.update(cx, |app, _| {
@@ -2300,7 +2321,6 @@ mod prewarm {
         place(panel_window, Some((2, frame(50.0))));
         assert_eq!(poll(cx), 1, "the warm copy takes over");
         assert!(!cx.has_pending_prompt(), "without a question");
-        super::super::auto_reload::IDLE_FOR_TEST.set(None);
         TEST_FOREGROUND.set(None);
         TEST_NATIVE_BUSY.set(None);
     }

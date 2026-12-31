@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use conn_panel_browser::handover_observer::{PageId, ReplayId};
-use conn_panel_browser::handover_queue::{self, Appended, QueuedInput};
+use conn_panel_browser::handover_queue::{self, QueuedInput};
 
 use super::*;
 use crate::handover::{
@@ -30,8 +30,8 @@ fn key(code: u32) -> QueuedInput {
     }
 }
 
-fn queue(dir: &Path, page: u64, code: u32) -> Appended {
-    handover_queue::append(dir, NONCE, PageId(page), key(code)).expect("append")
+fn queue(dir: &Path, page: u64, code: u32) -> ReplayId {
+    handover_queue::append(dir, NONCE, PageId(page), &key(code)).expect("append")
 }
 
 /// The host, as far as replays go: each `(page, replay id)` applies once, across controllers.
@@ -93,11 +93,13 @@ impl GuestPages for Guest {
 struct Outgoing(Arc<Host>);
 
 impl OutgoingPages for Outgoing {
-    fn reclaim(&self) {
+    fn take_back(&self) -> bool {
         *self.0.reclaimed.lock().expect("reclaimed") += 1;
+        true
     }
-    fn replay(&self, records: &[QueuedRecord]) {
+    fn deliver(&self, records: &[QueuedRecord]) -> bool {
         self.0.apply(records);
+        true
     }
     fn finalize(&self, _nonce: u64) {
         *self.0.finalized.lock().expect("finalized") += 1;
@@ -186,10 +188,15 @@ fn handover_commit_then_cutover_wins_and_the_outgoing_app_quits_detached() {
         vec![1, 2],
         "both keys replayed once, in order"
     );
+    // The outgoing app captures until it has exited, and so does the new copy.
+    queue(&dir, 1, 67);
+    let mut pages = Guest(Arc::clone(&host));
+    follow_queue(&dir, &mut pages);
+    follow_queue(&dir, &mut pages);
     assert_eq!(
-        queue(&dir, 1, 67),
-        Appended::Closed,
-        "the queue refuses appends once taken over"
+        host.applied_seqs(),
+        vec![1, 2, 3],
+        "nothing typed since is lost"
     );
 }
 
@@ -290,7 +297,7 @@ fn handover_crash_before_outcome_keeps_dedup_so_rollback_replays_once() {
         resolve_cancel(&dir, Some(me()), &|_| false),
         OutgoingEnd::Rollback { retire_guest: true }
     );
-    assert!(rollback(&dir, &Outgoing(Arc::clone(&host)), NONCE, true));
+    assert!(give_back(&dir, &Outgoing(Arc::clone(&host)), NONCE, POLL));
     assert_eq!(
         host.applied_seqs(),
         vec![1, 2, 3],
@@ -312,6 +319,7 @@ fn handover_pre_seal_offer_refresh_recovers_new_pages_on_pre_go_crash() {
         handover_nonce: NONCE,
         pages: go_with_pages(&[1]).pages,
         group_windows: None,
+        profile: None,
     };
     write_message(&dir, OFFER, &offer).expect("offer");
     // Right before sealing: a new tab and a switched focus.
@@ -353,12 +361,12 @@ fn handover_refused_commit_keeps_the_queue_for_rollback() {
     assert!(dir.exists(), "a refused guest never deletes the channel");
     assert_eq!(
         queue(&dir, 1, 66),
-        Appended::Queued(ReplayId {
+        ReplayId {
             handover_nonce: NONCE,
             seq: 2
-        })
+        }
     );
-    assert!(rollback(&dir, &Outgoing(Arc::clone(&host)), NONCE, true));
+    assert!(give_back(&dir, &Outgoing(Arc::clone(&host)), NONCE, POLL));
     assert_eq!(host.applied_seqs(), vec![1, 2]);
 }
 
@@ -469,8 +477,13 @@ struct HostPages(Arc<PagesHost>);
 struct HostPage(u64, Arc<PagesHost>);
 
 impl conn_panel_browser::handover_observer::ObserverHost for HostPages {
-    fn connect_read_only(&self) -> Result<Option<conn_web::ipc::ProcessIncarnation>, String> {
-        Ok(Some(REAL_HOST))
+    fn connect_read_only(
+        &self,
+    ) -> Result<
+        conn_web::ipc::ProcessIncarnation,
+        conn_panel_browser::handover_observer::ObserverFallback,
+    > {
+        Ok(REAL_HOST)
     }
     fn observe(
         &self,
@@ -514,6 +527,12 @@ impl conn_panel_browser::handover_observer::ObservedPage for HostPage {
         }]);
         Ok(())
     }
+    fn is_open(&self) -> bool {
+        !self.1.closed.lock().expect("closed").contains(&self.0)
+    }
+    fn confirm(&self) -> bool {
+        true
+    }
     fn finalize(&self, _nonce: u64) -> Result<(), String> {
         Ok(())
     }
@@ -526,14 +545,16 @@ impl conn_panel_browser::handover_observer::ObservedPage for HostPage {
 struct OldCopy(Arc<PagesHost>);
 
 impl OutgoingPages for OldCopy {
-    fn reclaim(&self) {
+    fn take_back(&self) -> bool {
         let mut controller = self.0.controller.lock().expect("controller");
         for owner in controller.values_mut() {
             *owner = "old";
         }
+        true
     }
-    fn replay(&self, records: &[QueuedRecord]) {
+    fn deliver(&self, records: &[QueuedRecord]) -> bool {
         self.0.inner.apply(records);
+        true
     }
     fn finalize(&self, _nonce: u64) {
         *self.0.inner.finalized.lock().expect("finalized") += 1;
@@ -551,6 +572,7 @@ fn three_pages(refuses: Option<u64>) -> (Arc<PagesHost>, Go) {
     for binding in &mut go.pages[1..] {
         binding.owner = PageOwner::WindowPanel {
             panel: WindowPanelId::random(),
+            owner_key: format!("panel-{}", binding.page),
         };
     }
     (host, go)
@@ -613,7 +635,7 @@ fn one_failed_page_cancels_the_whole_handover() {
         );
         // Typed until the outgoing app has its pages back.
         queue(&dir, 3, 67);
-        assert!(rollback(&dir, &OldCopy(Arc::clone(&host)), NONCE, true));
+        assert!(give_back(&dir, &OldCopy(Arc::clone(&host)), NONCE, POLL));
         assert_eq!(controllers(&host), ["old"; 3], "refused: {refuses}");
         assert_eq!(host.inner.applied_seqs(), [1, 2, 3], "once, in order");
         assert_eq!(*host.inner.finalized.lock().expect("finalized"), 1);
@@ -664,7 +686,7 @@ fn a_lost_cutover_gives_every_page_back() {
     let left = observing.lock().expect("session");
     let left = left.as_ref().expect("the session");
     assert!(left.promoted_pages().is_empty() && left.observed_pages().is_empty());
-    assert!(rollback(&dir, &OldCopy(Arc::clone(&host)), NONCE, true));
+    assert!(give_back(&dir, &OldCopy(Arc::clone(&host)), NONCE, POLL));
     assert_eq!(controllers(&host), ["old"; 3]);
 }
 
@@ -673,11 +695,22 @@ fn a_lost_cutover_gives_every_page_back() {
 fn a_commit_without_a_connection_to_the_host_is_refused() {
     let (_temp, dir) = channel();
     write_message(&dir, GO, &go_with_pages(&[1])).expect("go");
-    let mut pages = SessionPages(Some(Arc::new(Mutex::new(None))));
-    assert_eq!(guest_commit(&dir, &mut pages), CommitStep::Refused);
-    assert!(read_file(&dir, DONE).is_none());
+    for session in [None, Some(Arc::new(Mutex::new(None)))] {
+        assert_eq!(
+            guest_commit(&dir, &mut SessionPages(session)),
+            CommitStep::Refused
+        );
+        assert!(read_file(&dir, DONE).is_none());
+        assert_eq!(
+            read_outcome(&dir).map(|outcome| outcome.kind),
+            Some(OutcomeKind::Cancel)
+        );
+        let _ = std::fs::remove_file(dir.join(OUTCOME));
+    }
+    // Without a live page there is nothing to take over.
+    write_message(&dir, GO, &go_with_pages(&[])).expect("go");
     assert_eq!(
-        read_outcome(&dir).map(|outcome| outcome.kind),
-        Some(OutcomeKind::Cancel)
+        guest_commit(&dir, &mut SessionPages(None)),
+        CommitStep::Done
     );
 }

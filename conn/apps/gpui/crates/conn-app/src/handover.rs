@@ -23,7 +23,12 @@
 //! panel windows ([`GroupWindows`]); the new copy opens a concealed window for each, under its
 //! counterpart, and READY waits for the visible page of all of them. GO names them again, as they
 //! are then, and wins. All pages change over or none: a page that cannot be promoted refuses the
-//! commit before DONE, and the outgoing app takes every page back.
+//! commit before DONE, and the outgoing app takes every page back. GO names the bound Orbit profile
+//! and the pages of every profile, each by its owner key; the new copy sets that profile first.
+//!
+//! Keys for the pages have one way through, whichever copy they are typed into
+//! ([`conn_panel_browser::handover_queue`]): from the first captured one they are queued, and the
+//! queue ends only when the copy that ends up with the pages has delivered it.
 //!
 //! The two processes talk through files in a private folder in the user's temporary directory:
 //! `conn-handover-<outgoing pid>-<nonce>`, mode `0700`, owned by this user and never a symlink.
@@ -45,7 +50,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use conn_state::{WindowGroupId, WindowGroups};
+use conn_state::thread_tabs::Destination;
+use conn_state::{WindowGroupId, WindowGroups, WindowPanelId};
+
+use crate::panels::addons::{OrbitRoute, PanelAddon, PanelAddonManifest};
 
 use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection, SessionState};
 
@@ -178,6 +186,32 @@ pub(crate) struct Ready {
     /// same READY as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observer_no_host: Option<bool>,
+    /// Whether [`ObserverReport::Unavailable`] means that the running CEF host is of another
+    /// version than this copy's, so its pages can only load again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observer_other_build: Option<bool>,
+}
+
+impl Ready {
+    /// Why this copy cannot take over `pages` pages, when it said so.
+    pub(crate) fn leaves_behind(&self, pages: usize) -> Option<LeftBehind> {
+        if pages == 0 {
+            return None;
+        }
+        if self.observer_other_build == Some(true) {
+            return Some(LeftBehind::OtherBrowser);
+        }
+        (self.observer == Some(ObserverReport::Unavailable)).then_some(LeftBehind::NotConnected)
+    }
+}
+
+/// Why the new copy cannot take over the live pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeftBehind {
+    /// It brings another browser version, which cannot hold them: it never can.
+    OtherBrowser,
+    /// It is not connected to the browser host. Another one may be.
+    NotConnected,
 }
 
 /// A process's OS-verified identity: its id and start time, which tell it apart from a later
@@ -199,6 +233,89 @@ pub(crate) struct GroupWindow {
     pub(crate) frame: Frame,
 }
 
+/// The Orbit profile the outgoing app has bound. The new copy sets it before anything else and
+/// derives what its pages are known by from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BoundProfile {
+    pub(crate) id: i64,
+    /// The first one this Mac bound, whose pages carry no profile in their keys.
+    pub(crate) first: Option<i64>,
+}
+
+/// What the windows' panels were in a profile that is not bound.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ParkedPanels {
+    /// What its pages' keys carry.
+    pub(crate) scope: Option<i64>,
+    /// Where its panels are.
+    pub(crate) places: Vec<(WindowPanelId, Destination)>,
+    /// The registrations its web panels' pages were made from.
+    pub(crate) addons: Vec<CarriedAddon>,
+}
+
+/// A web panel's registration, whole: the manifest leaves out what only a profile knows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CarriedAddon {
+    manifest: PanelAddonManifest,
+    profile_origins: Option<std::collections::BTreeSet<String>>,
+    orbit_route: Option<(u64, u64)>,
+    settings: Option<serde_json::Map<String, serde_json::Value>>,
+    order: Option<i64>,
+    root_dir: Option<PathBuf>,
+    entry_rel_path: Option<String>,
+    synced: bool,
+    bundled: bool,
+}
+
+impl CarriedAddon {
+    /// `None` for a registration that holds a place without a page.
+    pub(crate) fn of(addon: &PanelAddon) -> Option<Self> {
+        let PanelAddon {
+            manifest,
+            root_dir,
+            entry_rel_path,
+            synced,
+            bundled,
+            placeholder,
+        } = addon.clone();
+        placeholder.is_none().then(|| Self {
+            profile_origins: manifest.profile_origins.clone(),
+            orbit_route: manifest
+                .orbit_route
+                .map(|route| (route.project_id, route.instance_id)),
+            settings: manifest.settings.clone(),
+            order: manifest.order,
+            manifest,
+            root_dir,
+            entry_rel_path,
+            synced,
+            bundled,
+        })
+    }
+
+    pub(crate) fn into_addon(self) -> PanelAddon {
+        PanelAddon {
+            manifest: PanelAddonManifest {
+                profile_origins: self.profile_origins,
+                orbit_route: self
+                    .orbit_route
+                    .map(|(project_id, instance_id)| OrbitRoute {
+                        project_id,
+                        instance_id,
+                    }),
+                settings: self.settings,
+                order: self.order,
+                ..self.manifest
+            },
+            root_dir: self.root_dir,
+            entry_rel_path: self.entry_rel_path,
+            synced: self.synced,
+            bundled: self.bundled,
+            placeholder: None,
+        }
+    }
+}
+
 /// The outgoing app's panel groups and their windows. An outgoing app from before them sends none,
 /// which means none were open.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,9 +324,9 @@ pub(crate) struct GroupWindows {
     pub(crate) groups: WindowGroups,
     /// The windows that are open, in the groups' order.
     pub(crate) windows: Vec<GroupWindow>,
-    /// The profile whose pages show, which their keys carry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) scope: Option<i64>,
+    /// The profiles that are put away, each with what brings its panels back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parked: Vec<ParkedPanels>,
     /// The group whose window has the keyboard. `None`: the main window, or no window of the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<WindowGroupId>,
@@ -251,6 +368,9 @@ pub(crate) struct Go {
     /// The panel windows as they are at GO.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group_windows: Option<GroupWindows>,
+    /// The bound profile at GO; `None` without one, or from an outgoing app from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<BoundProfile>,
 }
 
 impl Go {
@@ -688,8 +808,64 @@ pub(crate) fn announce_start() {
     let _ = INCOMING.set(incoming);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The handover this thread's app is the new copy of.
+    pub(crate) static TEST_INCOMING_AT: std::cell::Cell<Option<&'static Incoming>> =
+        const { std::cell::Cell::new(None) };
+    /// Blocking work gets a thread of its own, as in the app: its test's app goes on meanwhile.
+    pub(crate) static TEST_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the new copy, which has this process's id in a test, has exited.
+    pub(crate) static TEST_GUEST_EXITED: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The parts of a handover that block their thread: they wait for the other copy or the host.
+pub(crate) trait Blocking {
+    /// Runs `work` off the main thread.
+    fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> gpui_kit::Task<T>;
+}
+
+impl Blocking for gpui_kit::BackgroundExecutor {
+    fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> gpui_kit::Task<T> {
+        #[cfg(test)]
+        if TEST_THREADS.get() {
+            let queue = conn_panel_browser::handover_queue::share_for_test();
+            let views = conn_panel_browser::handover_observer::share_for_test();
+            let exited = TEST_GUEST_EXITED.with_borrow(Clone::clone);
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                queue();
+                views();
+                TEST_GUEST_EXITED.set(exited);
+                let _ = done.send(work());
+            });
+            let executor = self.clone();
+            return self.spawn(async move {
+                loop {
+                    if let Ok(result) = result.try_recv() {
+                        return result;
+                    }
+                    executor.timer(Duration::from_millis(5)).await;
+                }
+            });
+        }
+        self.spawn(async move { work() })
+    }
+}
+
 /// This process's handover from an outgoing app, if it is the new copy of one.
 pub(crate) fn incoming() -> Option<&'static Incoming> {
+    #[cfg(test)]
+    if let Some(incoming) = TEST_INCOMING_AT.get() {
+        return Some(incoming);
+    }
     INCOMING.get().and_then(Option::as_ref)
 }
 
@@ -999,6 +1175,9 @@ impl TestHandover {
         flags.outgoing_gone.store(false, Ordering::Release);
         flags.promoted.store(false, Ordering::Release);
         TEST_WINDOWS.take();
+        TEST_INCOMING_AT.set(None);
+        TEST_THREADS.set(false);
+        TEST_GUEST_EXITED.take();
         conn_panel_browser::agent_calls::reset_for_test();
     }
 }
@@ -1198,6 +1377,10 @@ pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
 /// the same time (a process that reuses the id started at another). Unknown start times never
 /// match.
 pub(crate) fn process_matches(started: Started) -> bool {
+    #[cfg(test)]
+    if let Some(exited) = TEST_GUEST_EXITED.with_borrow(Clone::clone) {
+        return !exited.load(Ordering::Acquire);
+    }
     started.start_time != 0 && process_start_time(started.pid) == Some(started.start_time)
 }
 
@@ -1778,6 +1961,25 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_cannot_ask_the_browser_host_leaves_live_pages_behind() {
+        let said = |observer, other_build| Ready {
+            observer: Some(observer),
+            observer_other_build: Some(other_build),
+            ..Ready::default()
+        };
+        let unavailable = said(ObserverReport::Unavailable, false);
+        assert_eq!(unavailable.leaves_behind(1), Some(LeftBehind::NotConnected));
+        assert_eq!(unavailable.leaves_behind(0), None, "nothing to leave");
+        let other = said(ObserverReport::Unavailable, true);
+        assert_eq!(other.leaves_behind(2), Some(LeftBehind::OtherBrowser));
+        assert_eq!(said(ObserverReport::Painted, false).leaves_behind(2), None);
+        // Connected, and the page has not painted yet or closed: the commit decides that.
+        assert_eq!(said(ObserverReport::NoFrame, false).leaves_behind(2), None);
+        // A copy too old to say it: the commit refuses what it cannot promote.
+        assert_eq!(Ready::default().leaves_behind(2), None);
+    }
+
+    #[test]
     fn arguments_drop_earlier_handover_flags_and_append_this_launch() {
         let prior = strings(&[
             "--keep",
@@ -2072,6 +2274,10 @@ mod tests {
             }),
             open_draft_id: Some("draft-1".to_owned()),
             group_windows: Some(group_windows()),
+            profile: Some(BoundProfile {
+                id: 4,
+                first: Some(1),
+            }),
         };
         let json = serde_json::to_string(&go).expect("serialize");
         assert_eq!(serde_json::from_str::<Go>(&json).expect("parse"), go);
@@ -2120,7 +2326,7 @@ mod tests {
         GroupWindows {
             groups,
             windows,
-            scope: Some(4),
+            parked: Vec::new(),
             key: Some(last),
         }
     }

@@ -26,7 +26,7 @@ use gpui_kit::{
 use super::ConnMacApp;
 use super::thread_panels::{next_write, write_layout_in_order};
 use crate::handover::cutover::{HandoverPageBinding, PageOwner};
-use crate::handover::{self, Foreground, Frame, GroupWindow, GroupWindows};
+use crate::handover::{self, Foreground, Frame, GroupWindow, GroupWindows, ParkedPanels};
 use crate::panels::header::{
     AddMenuWindows, HeaderWindows, NEW_WINDOW_ICON, OPEN_IN_NEW_WINDOW, WINDOW_ICON, WindowTarget,
     open_in_window_label,
@@ -88,16 +88,28 @@ pub(super) struct PanelWindows {
 pub(super) struct CarriedPages {
     /// The browser host they are in.
     pub(super) host: Option<conn_web::ipc::ProcessIncarnation>,
-    /// The profile whose pages they are ([`GroupWindows::scope`]).
-    pub(super) scope: Option<i64>,
     pub(super) bindings: Vec<HandoverPageBinding>,
+    /// The profiles that are put away ([`GroupWindows::parked`]).
+    pub(super) parked: Vec<ParkedPanels>,
     /// GO named them, or the old process went: the state files are final.
     pub(super) settled: bool,
 }
 
 impl CarriedPages {
-    fn hand_to(&self, view: &mut PanelWindow, cx: &mut Context<'_, PanelWindow>) {
-        view.carry(self.host, self.scope, &self.bindings, self.settled, cx);
+    fn hand_to(
+        &self,
+        view: &mut PanelWindow,
+        links: WindowLinks,
+        cx: &mut Context<'_, PanelWindow>,
+    ) {
+        view.carry(
+            links,
+            self.host,
+            &self.bindings,
+            &self.parked,
+            self.settled,
+            cx,
+        );
     }
 }
 
@@ -429,10 +441,20 @@ impl ConnMacApp {
                 frame,
             });
         }
+        let mut parked: Vec<ParkedPanels> = Vec::new();
+        for open in self.panel_windows.open.values() {
+            for more in open.view.read(cx).parked_panels() {
+                match parked.iter_mut().find(|parked| parked.scope == more.scope) {
+                    // Every window has the same registrations of a profile.
+                    Some(parked) => parked.places.extend(more.places),
+                    None => parked.push(more),
+                }
+            }
+        }
         Ok(Some(GroupWindows {
             groups,
             windows,
-            scope: self.tab_sync.page_scope(),
+            parked,
             key,
         }))
     }
@@ -586,25 +608,23 @@ impl ConnMacApp {
         });
     }
 
-    fn hand_out_carried_pages(&self, cx: &mut Context<'_, Self>) {
-        let Some(pages) = &self.panel_windows.carried else {
+    fn hand_out_carried_pages(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(pages) = self.panel_windows.carried.clone() else {
             return;
         };
-        self.update_panel_windows(cx, |view, cx| {
-            pages.hand_to(view, cx);
-        });
+        let links = self.window_links();
+        self.update_panel_windows(cx, |view, cx| pages.hand_to(view, links.clone(), cx));
     }
 
-    /// Paints the Observer frame of `page` in the window that has `panel`.
+    /// Paints the Observer frame of `page` in the window that takes it over.
     pub(super) fn paint_in_window(
         &self,
-        panel: &conn_state::WindowPanelId,
         page: u64,
         image: &std::sync::Arc<gpui_kit::RenderImage>,
         cx: &mut Context<'_, Self>,
     ) {
         self.update_panel_windows(cx, |view, cx| {
-            view.set_observer_frame(panel, page, std::sync::Arc::clone(image), cx);
+            view.set_observer_frame(page, std::sync::Arc::clone(image), cx);
         });
     }
 
@@ -697,7 +717,7 @@ impl ConnMacApp {
         self.panel_windows.counterparts.clear();
         let groups = self.panel_windows.groups.read(cx).get();
         for binding in &pages.bindings {
-            if let PageOwner::WindowPanel { panel } = &binding.owner
+            if let PageOwner::WindowPanel { panel, .. } = &binding.owner
                 && groups.group_of(panel).is_none()
             {
                 handover::note(format_args!("page released page={}", binding.page));
@@ -931,10 +951,10 @@ fn open_group_window(
                 handover::conceal(window, frame, below);
             }
             cx.new(|cx| {
-                let mut view = PanelWindow::new(id.clone(), groups, links, window, cx);
+                let mut view = PanelWindow::new(id.clone(), groups, links.clone(), window, cx);
                 // Before it draws, which makes the page of the panel it shows.
                 if let Some(pages) = carried {
-                    pages.hand_to(&mut view, cx);
+                    pages.hand_to(&mut view, links, cx);
                 }
                 view
             })

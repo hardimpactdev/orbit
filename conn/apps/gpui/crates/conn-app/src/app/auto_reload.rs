@@ -20,7 +20,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use conn_panel_browser::handover_queue;
 use gpui_kit::{App, Context, Window};
 
 use super::ConnMacApp;
@@ -36,9 +35,6 @@ pub(crate) const AUTO_RELOAD_POLL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 thread_local! {
-    /// How long this test's user gave no input: the real clock is one for all tests.
-    pub(crate) static IDLE_FOR_TEST: std::cell::Cell<Option<Duration>> =
-        const { std::cell::Cell::new(None) };
     /// Stands in for [`ConnMacApp::cef_host_absent`] in a test (tests never start a host).
     pub(crate) static HOST_ABSENT_FOR_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -161,6 +157,8 @@ pub(crate) enum AutoReloadBlocker {
     DatabaseBusy,
     DeviceStream,
     AgentCallInFlight,
+    /// Something of this app could not be saved.
+    NotSaved,
 }
 
 impl AutoReloadBlocker {
@@ -190,6 +188,7 @@ impl AutoReloadBlocker {
             Self::DatabaseBusy => "database_busy",
             Self::DeviceStream => "device_stream",
             Self::AgentCallInFlight => "agent_call_in_flight",
+            Self::NotSaved => "not_saved",
         }
     }
 }
@@ -264,15 +263,6 @@ pub(crate) fn evaluate(signals: &AutoReloadSignals) -> Result<(), AutoReloadBloc
         return Err(B::AgentCallInFlight);
     }
     Ok(())
-}
-
-/// How long the user has given this app no input, in any window.
-fn idle_for() -> Option<Duration> {
-    #[cfg(test)]
-    if let Some(idle) = IDLE_FOR_TEST.get() {
-        return Some(idle);
-    }
-    conn_ui::activity::idle_for(Instant::now())
 }
 
 /// Whether this app runs no CEF host: no warm-up begun ([`crate::runtime_warmup::active`]), the
@@ -351,6 +341,7 @@ pub(crate) struct AutoRestore {
     pub(crate) started: Option<Started>,
     pub(crate) observer: Option<ObserverReport>,
     pub(crate) observer_no_host: Option<bool>,
+    pub(crate) observer_other_build: Option<bool>,
     pub(crate) offered_cef_host: bool,
 }
 
@@ -483,8 +474,13 @@ impl ConnMacApp {
         host_absent(
             crate::runtime_warmup::active(),
             conn_web::host_runtime::HostRuntime::global().is_idle(),
-            self.right_panel.read(cx).handover_pages(cx).len() + self.window_page_count(cx),
+            self.live_page_count(cx),
         )
+    }
+
+    /// How many pages in the browser host this app holds.
+    pub(super) fn live_page_count(&self, cx: &App) -> usize {
+        self.right_panel.read(cx).handover_pages(cx).len() + self.window_page_count(cx)
     }
 
     /// Retires a warm guest of no CEF host now that this app runs or starts one, and backs the
@@ -509,6 +505,10 @@ impl ConnMacApp {
         cx: &mut App,
     ) -> AutoReloadSignals {
         let native = handover::native_busy();
+        if native.ime_composing == Some(true) {
+            // An input method takes the keys it composes with before the app gets them.
+            conn_ui::activity::note_user_input();
+        }
         let foreground = handover::foreground(window);
         let can_hand_over = self.windows_can_hand_over(window, cx);
         let busy = self.right_panel.read(cx).busy_subsystems(cx);
@@ -557,7 +557,7 @@ impl ConnMacApp {
             space_verified: Some(
                 foreground.frontmost_pid.is_some() && foreground.on_active_space.is_some(),
             ),
-            idle_for: idle_for(),
+            idle_for: conn_ui::activity::idle_for(Instant::now()),
             dictation_idle: Some(dictation_idle),
             typing: Some(window.has_pending_keystrokes()),
             ime_composing: native.ime_composing,
@@ -642,7 +642,6 @@ impl ConnMacApp {
 
     /// Undoes what an automatic handover prepared and puts its guest back in the slot as it was.
     fn give_back_auto_guest(&mut self, restore: AutoRestore, cx: &mut Context<'_, Self>) {
-        handover_queue::stop_capture();
         handover::set_handed_over(false);
         handover::admit_agent_calls();
         self.flush_all_state_now(None, cx);
@@ -657,6 +656,7 @@ impl ConnMacApp {
             ready: true,
             observer: restore.observer,
             observer_no_host: restore.observer_no_host,
+            observer_other_build: restore.observer_other_build,
             offered_cef_host: restore.offered_cef_host,
             handover_nonce: self.handover.handover_nonce,
             outgoing_lock,
@@ -924,6 +924,7 @@ mod tests {
                 pid: 7,
                 observer: Some(ObserverReport::Unavailable),
                 observer_no_host: no_host,
+                observer_other_build: None,
             };
             let json = serde_json::to_string(&ready).expect("json");
             assert!(json.contains("\"observer_no_host\""), "{json}");
@@ -939,6 +940,7 @@ mod tests {
             pid: 7,
             observer: Some(ObserverReport::Unavailable),
             observer_no_host: None,
+            observer_other_build: None,
         };
         let json = serde_json::to_string(&legacy).expect("json");
         assert!(!json.contains("observer_no_host"), "{json}");
@@ -957,6 +959,7 @@ mod tests {
             handover_nonce: 1,
             pages: Vec::new(),
             group_windows: None,
+            profile: None,
         };
         assert!(observer_no_host(Some(&offer(None))));
         assert!(!observer_no_host(Some(&offer(Some(HostIncarnation {
@@ -1221,12 +1224,14 @@ mod tests {
             pid: 7,
             observer: Some(ObserverReport::Painted),
             observer_no_host: Some(false),
+            observer_other_build: Some(false),
         };
         let json = serde_json::to_string(&ready).expect("json");
         let pid: crate::handover::Pid = serde_json::from_str(&json).expect("a pid");
         assert_eq!(pid.pid, 7);
         let old: crate::handover::Ready = serde_json::from_str("{\"pid\":7}").expect("ready");
         assert_eq!(old.observer, None);
+        assert_eq!(old.observer_other_build, None);
     }
 
     // ---- A deferral after capture started: the input goes back here, nothing stays queued ---
@@ -1234,7 +1239,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use conn_panel_browser::handover_observer::PageId;
-    use conn_panel_browser::handover_queue::{self, Appended, QueuedInput, QueuedRecord};
+    use conn_panel_browser::handover_queue::{self, QueuedInput, QueuedRecord};
 
     use crate::handover::cutover::{CommitStep, GuestPages, OutgoingPages};
 
@@ -1259,15 +1264,17 @@ mod tests {
     }
 
     impl OutgoingPages for OwnPages {
-        fn reclaim(&self) {
+        fn take_back(&self) -> bool {
             *self.reclaimed.lock().expect("reclaimed") += 1;
+            true
         }
-        fn replay(&self, records: &[QueuedRecord]) {
+        fn deliver(&self, records: &[QueuedRecord]) -> bool {
             self.replayed.lock().expect("replayed").extend(
                 records
                     .iter()
                     .map(|record| (record.page, record.replay.seq)),
             );
+            true
         }
         fn finalize(&self, nonce: u64) {
             self.finalized.lock().expect("finalized").push(nonce);
@@ -1299,39 +1306,29 @@ mod tests {
         // Captured between `prepare_go` and the deferral: two keys and a click's worth of input
         // for the visible page, one for another page.
         for (page, code) in [(1, 65), (2, 66), (1, 67)] {
-            assert!(matches!(
-                handover_queue::append(&dir, NONCE, PageId(page), typed(code)),
-                Ok(Appended::Queued(_))
-            ));
+            handover_queue::append(&dir, NONCE, PageId(page), &typed(code)).expect("queued");
         }
         let own = OwnPages::default();
-        assert_eq!(cutover::take_back_before_seal(&dir, &own, NONCE), 3);
+        assert!(cutover::give_back(&dir, &own, NONCE, handover::POLL));
         assert_eq!(
             *own.replayed.lock().expect("replayed"),
             vec![(1, 1), (2, 2), (1, 3)],
             "every queued input goes back to this app's pages, in order"
         );
         assert_eq!(*own.finalized.lock().expect("finalized"), vec![NONCE]);
-        assert_eq!(
-            *own.reclaimed.lock().expect("reclaimed"),
-            0,
-            "the pages were never frozen"
-        );
+        assert_eq!(*own.reclaimed.lock().expect("reclaimed"), 1, "first");
         let queue =
             handover_queue::LockedQueue::lock(&dir, Duration::from_millis(500)).expect("queue");
         assert!(
             queue.records().expect("records").is_empty(),
             "the queue is empty"
         );
-        assert!(!queue.is_closed(), "and open again for the next GO");
         drop(queue);
 
         // The warm guest's later GO replays nothing stale; input captured for that GO starts
         // again from the first sequence number.
-        assert!(matches!(
-            handover_queue::append(&dir, NONCE, PageId(1), typed(68)),
-            Ok(Appended::Queued(id)) if id.seq == 1
-        ));
+        let first = handover_queue::append(&dir, NONCE, PageId(1), &typed(68)).expect("queued");
+        assert_eq!(first.seq, 1);
         handover::write_message(&dir, handover::GO, &handover::Go::default()).expect("go");
         let later = LaterGuest::default();
         let seen = Arc::clone(&later.0);
@@ -1579,6 +1576,7 @@ mod app_tests {
             started: Some(cutover::own_identity()),
             observer: Some(ObserverReport::Painted),
             observer_no_host: Some(false),
+            observer_other_build: Some(false),
             offered_cef_host: true,
         }
     }

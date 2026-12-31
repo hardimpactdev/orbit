@@ -414,6 +414,11 @@ fn profile_key(key: String, scope: Option<i64>) -> String {
     }
 }
 
+/// The profile whose page [`profile_key`] knows by `key`.
+fn scope_of_key(key: &str) -> Option<i64> {
+    key.split_once(PROFILE_MARK)?.1.parse().ok()
+}
+
 /// Whether `key` is that of `unscoped`'s page in any profile ([`profile_key`]).
 fn is_page_key_of(key: &str, unscoped: &str) -> bool {
     key.split(PROFILE_MARK).next() == Some(unscoped)

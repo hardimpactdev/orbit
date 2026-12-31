@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use conn_web::FrameSnapshot;
+use conn_web::host_client::ExistingHost;
 use conn_web::host_runtime::{HostRuntime, HostView, ReattachError};
 use conn_web::ipc::ProcessIncarnation;
 pub use conn_web_proto::{PageId, ReplayId};
@@ -28,6 +29,8 @@ use crate::handover_queue::{QueuedInput, QueuedRecord};
 
 /// How long READY waits for an observed page's first rendered frame before it goes without one.
 pub const OBSERVER_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// How long the host may take to resolve replayed input.
+const CONFIRM_WAIT: Duration = Duration::from_millis(500);
 /// The poll of that wait.
 pub const OBSERVER_FRAME_POLL: Duration = Duration::from_millis(15);
 
@@ -87,6 +90,10 @@ pub trait ObservedPage: Send {
     ///
     /// The host's refusal.
     fn replay(&self, input: &QueuedInput, replay: ReplayId) -> Result<(), String>;
+    /// Whether the host still has the page.
+    fn is_open(&self) -> bool;
+    /// Whether the host applied or refused everything replayed so far.
+    fn confirm(&self) -> bool;
     /// Lets the host forget the handover's replay ids.
     ///
     /// # Errors
@@ -99,12 +106,13 @@ pub trait ObservedPage: Send {
 
 /// The host the new copy observes.
 pub trait ObserverHost: Send + Sync {
-    /// Connects read-only to the running host; `None` when none runs.
+    /// Connects read-only to the running host.
     ///
     /// # Errors
     ///
-    /// The connection's failure.
-    fn connect_read_only(&self) -> Result<Option<ProcessIncarnation>, String>;
+    /// Why there is no connection. [`ObserverFallback::may_answer_later`] says whether the host
+    /// only could not be asked now.
+    fn connect_read_only(&self) -> Result<ProcessIncarnation, ObserverFallback>;
     /// Observes `page`, only in the host `expected`.
     ///
     /// # Errors
@@ -128,18 +136,23 @@ pub trait ObserverHost: Send + Sync {
 pub struct RuntimeHost;
 
 impl ObserverHost for RuntimeHost {
-    fn connect_read_only(&self) -> Result<Option<ProcessIncarnation>, String> {
+    fn connect_read_only(&self) -> Result<ProcessIncarnation, ObserverFallback> {
+        let failed = |why: &dyn std::fmt::Display| ObserverFallback::Failed(why.to_string());
         let runtime = HostRuntime::global();
-        if runtime.is_running() {
-            return Ok(runtime.incarnation());
+        if !runtime.is_running() {
+            let exe = std::env::current_exe().map_err(|err| failed(&err))?;
+            let connector = conn_web::host_runtime::conn_mac_read_only_connector(exe);
+            match runtime.try_connect_existing_read_only(connector) {
+                Ok(ExistingHost::Attached(_generation)) => {}
+                Ok(ExistingHost::Absent) => return Err(ObserverFallback::NoHost),
+                Ok(ExistingHost::OtherBuild) => return Err(ObserverFallback::OtherBuild),
+                Ok(ExistingHost::Busy(why)) => return Err(failed(&why)),
+                Err(err) => return Err(failed(&err)),
+            }
         }
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let connector = conn_web::host_runtime::conn_mac_read_only_connector(exe);
-        match runtime.try_connect_existing_read_only(connector) {
-            Ok(Some(_generation)) => Ok(runtime.incarnation()),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        runtime
+            .incarnation()
+            .ok_or_else(|| failed(&"the host's process could not be read"))
     }
 
     fn observe(
@@ -181,6 +194,14 @@ impl ObservedPage for HostView {
         replayed.map(drop).map_err(|err| err.to_string())
     }
 
+    fn is_open(&self) -> bool {
+        self.client().is_open()
+    }
+
+    fn confirm(&self) -> bool {
+        self.client().wait_resolved(CONFIRM_WAIT).is_ok()
+    }
+
     fn finalize(&self, handover_nonce: u64) -> Result<(), String> {
         self.finalize_handover_replay(handover_nonce)
             .map_err(|err| err.to_string())
@@ -208,8 +229,18 @@ pub enum ObserverFallback {
     NoHost,
     /// The running host is not the one `offer.json` names.
     Mismatch,
-    /// Connecting failed.
+    /// The running host is of another build, which this copy cannot talk to.
+    OtherBuild,
+    /// The host could not be asked: it is busy, starting or leaving, or the connection failed.
     Failed(String),
+}
+
+impl ObserverFallback {
+    /// Whether the host may answer when it is asked again. It says nothing about its pages.
+    #[must_use]
+    pub fn may_answer_later(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 /// What a commit did with the handed-over pages.
@@ -247,10 +278,7 @@ impl ObserverSession {
         offered: ProcessIncarnation,
         visible: &[PageId],
     ) -> Result<Self, ObserverFallback> {
-        let running = host
-            .connect_read_only()
-            .map_err(ObserverFallback::Failed)?
-            .ok_or(ObserverFallback::NoHost)?;
+        let running = host.connect_read_only()?;
         if running != offered {
             return Err(ObserverFallback::Mismatch);
         }
@@ -398,15 +426,17 @@ impl ObserverSession {
     }
 
     /// Replays `records` on the promoted pages, each replay id once per session (the host
-    /// dedups them across sessions). Returns how many were sent.
+    /// dedups them across sessions). What follows an input that could not be sent waits with it, so
+    /// the order holds. Returns how many were sent.
     pub fn replay(&mut self, records: &[QueuedRecord]) -> usize {
         let mut sent = 0;
+        let mut stuck = HashSet::new();
         for record in records {
             if self.replayed.contains(&record.replay) {
                 continue;
             }
             let page = record.page_id();
-            if !self.promoted.contains(&page) {
+            if !self.promoted.contains(&page) || stuck.contains(&page) {
                 continue;
             }
             let Some(observed) = self.pages.get(&page) else {
@@ -417,10 +447,36 @@ impl ObserverSession {
                     self.replayed.insert(record.replay);
                     sent += 1;
                 }
-                Err(err) => log::warn!("handover: a queued input was not replayed: {err}"),
+                // What was for a page that closed is moot.
+                Err(_) if !observed.is_open() => {}
+                Err(err) => {
+                    log::warn!("handover: a queued input was not replayed: {err}");
+                    stuck.insert(page);
+                }
             }
         }
         sent
+    }
+
+    /// Whether every one of `records` for a promoted page that is still open reached the host,
+    /// which resolved it.
+    #[must_use]
+    pub fn delivered(&self, records: &[QueuedRecord]) -> bool {
+        let open = |page: &PageId| {
+            let observed = self
+                .pages
+                .get(page)
+                .filter(|_| self.promoted.contains(page));
+            observed.filter(|observed| observed.is_open())
+        };
+        let sent = records.iter().all(|record| {
+            open(&record.page_id()).is_none() || self.replayed.contains(&record.replay)
+        });
+        sent && self
+            .promoted
+            .iter()
+            .filter_map(open)
+            .all(|page| page.confirm() || !page.is_open())
     }
 
     /// Lets the host forget the handover's replay ids on every promoted page. Called once the
@@ -487,10 +543,29 @@ struct Promoted {
     views: HashMap<PageId, HostView>,
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
 static PROMOTED: Mutex<Option<Promoted>> = Mutex::new(None);
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Each test is an app of its own.
+    static PROMOTED: std::cell::Cell<&'static Mutex<Option<Promoted>>> =
+        std::cell::Cell::new(Box::leak(Box::default()));
+}
+
+/// Makes the thread that calls the result work on this thread's promoted views.
+#[cfg(any(test, feature = "test-support"))]
+pub fn share_for_test() -> impl FnOnce() + Send {
+    let promoted = PROMOTED.get();
+    move || PROMOTED.set(promoted)
+}
+
 fn registry() -> std::sync::MutexGuard<'static, Option<Promoted>> {
-    PROMOTED.lock().unwrap_or_else(PoisonError::into_inner)
+    #[cfg(any(test, feature = "test-support"))]
+    let registry = PROMOTED.get();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let registry = &PROMOTED;
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The view a handover promoted for `page` in host `incarnation`, taken once: a surface that
@@ -599,6 +674,12 @@ mod tests {
             }
             Ok(())
         }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn confirm(&self) -> bool {
+            true
+        }
         fn finalize(&self, _nonce: u64) -> Result<(), String> {
             self.log
                 .finalized
@@ -613,8 +694,8 @@ mod tests {
     }
 
     impl ObserverHost for FakeHost {
-        fn connect_read_only(&self) -> Result<Option<ProcessIncarnation>, String> {
-            Ok(self.incarnation)
+        fn connect_read_only(&self) -> Result<ProcessIncarnation, ObserverFallback> {
+            self.incarnation.ok_or(ObserverFallback::NoHost)
         }
         fn observe(
             &self,
@@ -769,12 +850,9 @@ mod tests {
 
     #[test]
     fn key_contract_handover_replays_whole_char_and_edit_once_in_order() {
-        use crate::handover_queue::{self, Capture, LockedQueue, QUEUE_LOCK_WAIT};
+        use crate::handover_queue::{self, Capture};
         use std::os::unix::fs::PermissionsExt as _;
 
-        let _serial = handover_queue::CAPTURE_TEST_LOCK
-            .lock()
-            .expect("capture lock");
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -796,11 +874,12 @@ mod tests {
         ks.key_char = Some("v".into());
         ks.modifiers.platform = true;
         assert!(handover_queue::capture_keystroke(page, &ks, true));
-        handover_queue::stop_capture().expect("capture ran");
-        let records = LockedQueue::lock(dir.path(), QUEUE_LOCK_WAIT)
-            .expect("lock")
-            .close_and_drain()
-            .expect("drain");
+        let mut records = Vec::new();
+        handover_queue::deliver_and_end(dir.path(), |queued| {
+            records = queued.to_vec();
+            true
+        })
+        .expect("drain");
         let (host, log) = host(&[page.0]);
         let mut session = ObserverSession::open(host, HOST, &[page]).expect("observed");
         session.promote(&[page]);

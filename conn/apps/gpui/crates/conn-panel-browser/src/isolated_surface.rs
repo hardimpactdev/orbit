@@ -1280,6 +1280,13 @@ impl IsolatedSurface {
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
+            if let Some(view) = reattach.and_then(|(incarnation, page)| {
+                crate::handover_observer::take_promoted_view(incarnation, page)
+            }) {
+                finish(ViewOpen::Reattached(Ok(view)), cx);
+                return;
+            }
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(opener) = cx.try_global::<TestViewOpener>() {
                 let opened = ViewOpen::Created((opener.0)(&profile, &policy));
                 finish(opened, cx);
@@ -1558,7 +1565,6 @@ impl IsolatedSurface {
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        conn_ui::activity::note_user_input();
         cx.emit(SurfaceEvent::UserInput {
             typed: crate::web_keyboard::edits_text(&event.keystroke),
         });

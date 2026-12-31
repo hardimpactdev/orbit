@@ -1067,6 +1067,48 @@ impl PageClient {
         })
     }
 
+    /// Whether the host still has the page, as far as this client heard, and is there itself.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        lock(&self.inner.state).closed.is_none() && self.with_state(|page| page.is_some())
+    }
+
+    /// Waits up to `timeout` until the host applied or refused every input sent so far. A page that
+    /// closed has nothing left to wait for.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Timeout`], or the connection's end.
+    pub fn wait_resolved(&self, timeout: Duration) -> Result<(), ProxyError> {
+        let sent = lock(&self.gate).last_sent();
+        self.resolved(sent, Instant::now() + timeout).map(drop)
+    }
+
+    /// Waits until `deadline` for the host to resolve every input up to `sent`. Returns the last
+    /// one it acknowledged.
+    fn resolved(&self, sent: InputSeq, deadline: Instant) -> Result<InputSeq, ProxyError> {
+        let mut state = lock(&self.inner.state);
+        loop {
+            if let Some(closed) = state.closed {
+                return Err(closed.error());
+            }
+            let page = state.pages.get(&self.page);
+            if page.is_none_or(|p| p.resolved >= sent.0) {
+                return Ok(InputSeq(page.map_or(0, |p| p.acked)));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ProxyError::Timeout);
+            }
+            state = self
+                .inner
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Seals the page's input at `through` (at most the last acknowledged input) and waits up to
     /// `timeout` for the host's barrier. Holds the gate while it sends.
     ///
@@ -1128,28 +1170,7 @@ impl PageClient {
         let sent = gate.last_sent();
         // Every input already sent resolves before the seal names its `through`. The gate stays
         // held: nothing else is sent meanwhile, and nothing is waiting to be.
-        let through = {
-            let mut state = lock(&self.inner.state);
-            loop {
-                if let Some(closed) = state.closed {
-                    return Err(closed.error());
-                }
-                let page = state.pages.get(&self.page);
-                if page.is_none_or(|p| p.resolved >= sent.0) {
-                    break InputSeq(page.map_or(0, |p| p.acked));
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(ProxyError::Timeout);
-                }
-                state = self
-                    .inner
-                    .changed
-                    .wait_timeout(state, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-        };
+        let through = self.resolved(sent, deadline)?;
         let call = self.start_seal(through)?;
         drop(gate);
         self.finish_seal(&call, deadline.saturating_duration_since(Instant::now()))
