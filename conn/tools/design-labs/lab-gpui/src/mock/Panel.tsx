@@ -9,12 +9,12 @@ import {
 import { Icon, Tool } from "./Icon";
 import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
 import { EmptyState } from "./EmptyState";
-import { panels, type Panel } from "./fixtures";
+import { panels, standsAlone, type Panel, type StandalonePanel } from "./fixtures";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
 import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearch } from "./PanelBar";
-import { Menu } from "./Menu";
+import { ContextMenu, Menu } from "./Menu";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { ordinal } from "./pullRequestFixture";
 import { StateBadge, StateIcon, type StateName } from "./StateIcon";
@@ -57,7 +57,7 @@ const DiffPanel = lazy(async () => ({
 const TerminalPanel = lazy(async () => ({
   default: (await import("./TerminalPanel")).TerminalPanel,
 }));
-const workspacePanels = {
+export const workspacePanels = {
   Browser: BrowserPanel,
   Terminal: TerminalPanel,
   Diff: DiffPanel,
@@ -67,7 +67,7 @@ const workspacePanels = {
   API: ApiPanel,
 } as const;
 
-const panelIcons: Record<Panel, string> = {
+export const panelIcons: Record<Panel, string> = {
   Tasks: "checklist",
   Browser: "globe",
   Terminal: "terminal-window",
@@ -102,6 +102,7 @@ export function SidePanel({
   onMissionControl,
   seam,
   onPanel,
+  onStandalone,
   onClose,
 }: {
   panel: Panel;
@@ -122,6 +123,8 @@ export function SidePanel({
   onMissionControl: (route: MissionControlRoute) => void;
   seam: import("react").ReactNode;
   onPanel: (panel: Panel) => void;
+  /** Opens a new standalone panel. The tab stays as it is. */
+  onStandalone: (panel: StandalonePanel) => void;
   onClose: () => void;
 }) {
   // A file opens as its own tab (`PanelSurface::File`) next to the Files tree tab.
@@ -131,6 +134,7 @@ export function SidePanel({
   const missing = [panel, active].filter((tab, i, all) => all.indexOf(tab) === i && !openTabs.includes(tab));
   if (missing.length) setOpenTabs([...openTabs, ...missing]);
   const [menu, setMenu] = useState(false);
+  const [tabMenu, setTabMenu] = useState<{ tab: Surface; x: number; y: number } | null>(null);
   function select(tab: Surface) {
     if (tab === active) return;
     if (isFile(tab)) onFile({ path: tab.slice(5), start: 0, end: 0 });
@@ -173,6 +177,10 @@ export function SidePanel({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") select(tab);
                 }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setTabMenu({ tab, x: event.clientX, y: event.clientY });
+                }}
               >
                 <button
                   type="button"
@@ -205,20 +213,54 @@ export function SidePanel({
         />
         <Tool icon="sidebar-right" label="Close panel" onClick={onClose} />
         {menu && (
-          <div className="menu">
+          <div className="menu" popover="manual" ref={(element) => element?.showPopover()}>
             {panels.map((p) => (
-              <button
-                key={p}
-                onClick={() => {
-                  if (p !== panel || activeFile) onPanel(p);
-                  setMenu(false);
-                }}
-              >
-                <Icon name={panelIcons[p]} />
-                {p}
-              </button>
+              <div key={p} className="panel-add">
+                <button
+                  onClick={() => {
+                    if (p !== panel || activeFile) onPanel(p);
+                    setMenu(false);
+                  }}
+                >
+                  <Icon name={panelIcons[p]} />
+                  {p}
+                </button>
+                {standsAlone(p) && (
+                  <button
+                    className="panel-add-standalone"
+                    aria-label={`Open ${p} standalone`}
+                    data-tip="Open standalone"
+                    onClick={() => {
+                      setMenu(false);
+                      onStandalone(p);
+                    }}
+                  >
+                    <Icon name="picture-in-picture" />
+                  </button>
+                )}
+              </div>
             ))}
           </div>
+        )}
+        {tabMenu && (
+          <ContextMenu
+            label="Tab actions"
+            at={tabMenu}
+            onClose={() => setTabMenu(null)}
+            entries={[
+              ...(standsAlone(tabMenu.tab)
+                ? ([
+                    {
+                      label: "Open standalone",
+                      icon: "picture-in-picture",
+                      run: () => onStandalone(tabMenu.tab as StandalonePanel),
+                    },
+                    "separator",
+                  ] as const)
+                : []),
+              { label: "Close tab", icon: "close", run: () => close(tabMenu.tab) },
+            ]}
+          />
         )}
       </header>
       <div className="panel-body">
@@ -476,7 +518,7 @@ function readBoard(): BoardPreferences {
     return defaultBoard;
   }
 }
-function TaskBoard({
+export function TaskBoard({
   onTask,
   onPr,
 }: {

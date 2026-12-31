@@ -34,6 +34,7 @@ import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
+import { StandaloneLab, StandaloneWindows, useOpenedStandalone } from "./Standalone";
 import { LabProjectContext } from "./LabProjectContext";
 import { ThreadDetails } from "./ThreadDetails";
 import {
@@ -52,6 +53,7 @@ import {
   filesThread,
   imageGallery,
   panels,
+  panelSlug,
   queueThread,
   backgroundThread,
   layoutShiftDraft,
@@ -109,8 +111,6 @@ const threadListChoice: LabChoice = {
 };
 const useChoice = ({ section, key, label, options, fallback }: LabChoice) =>
   useLabChoice(section, key, label, options, fallback);
-
-const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");
 
 const allThreads = [...comparisonThreads, ...subagentThreads];
 
@@ -229,6 +229,8 @@ function DesktopLab() {
   const maxPanel =
     useLabChoice(panelSize.section, panelSize.key, panelSize.label, panelSize.options, panelSize.fallback, !!panel) ===
     "maximized";
+  // Standalone panels opened from this thread. Their windows lie over this one.
+  const standalone = useOpenedStandalone(!!panel);
   const [theme, setTheme] = useState(currentTheme);
   const [opaque, setOpaque] = useState(false);
   const [context, setContext] = useState(false);
@@ -1075,6 +1077,7 @@ function DesktopLab() {
               />
             }
             onPanel={(p) => navigate(thread.id, p)}
+            onStandalone={standalone.open}
             onClose={() => {
               writeChoice(panelSize, panelSize.fallback);
               navigate(thread.id, null);
@@ -1083,6 +1086,7 @@ function DesktopLab() {
         </LabProjectContext.Provider>
       )}
     </div>
+    <StandaloneWindows over="thread" appearance={theme.appearance} windows={standalone.windows} onClose={standalone.close} />
     </div>
     <LabInspector appearance={theme.appearance} panel={panel} />
     </div>
@@ -1195,5 +1199,6 @@ function Seam({
     />
   );
 }
-createRoot(document.getElementById("root")!).render(<DesktopLab />);
+const bare = new URLSearchParams(location.search).has("standalone");
+createRoot(document.getElementById("root")!).render(bare ? <StandaloneLab /> : <DesktopLab />);
 

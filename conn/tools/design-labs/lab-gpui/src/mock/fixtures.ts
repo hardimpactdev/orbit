@@ -567,3 +567,10 @@ export const panels = [
   "Mission Control",
 ] as const;
 export type Panel = (typeof panels)[number];
+/** The panels that also open as a standalone panel, in a window of their own. The others belong to a thread. */
+export const standalonePanels = ["Mission Control", "Browser", "Database", "MCP", "API", "Devices"] as const satisfies readonly Panel[];
+export type StandalonePanel = (typeof standalonePanels)[number];
+export const standsAlone = (panel: string): panel is StandalonePanel =>
+  (standalonePanels as readonly string[]).includes(panel);
+/** A panel's name in the URL. */
+export const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");

@@ -65,3 +65,33 @@
 .panel-tab:hover .panel-tab-glyph {
   visibility: hidden;
 }
+
+/* The add menu lies over every window, standalone panels included. */
+.panel > header {
+  anchor-name: --panel-header;
+}
+.panel > header > .menu:popover-open {
+  position: fixed;
+  position-anchor: --panel-header;
+  inset: anchor(bottom) auto auto calc(anchor(left) + 5px);
+  margin: 0;
+  color: var(--ink);
+}
+/* A panel that also opens standalone has that as a button at its row's end. */
+.panel > header .panel-add {
+  display: flex;
+}
+.panel > header .panel-add > button {
+  flex: 1;
+}
+.panel > header .panel-add > .panel-add-standalone {
+  flex: none;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+  color: var(--muted);
+}
+.panel > header .panel-add > .panel-add-standalone > .icon {
+  width: 14px;
+  height: 14px;
+}

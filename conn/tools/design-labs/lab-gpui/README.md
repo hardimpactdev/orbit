@@ -7,7 +7,7 @@ Its dark palette and 16px icons come from the native client. Composer messages
 stay in the page and never start an agent run.
 
 The default is the conversation with the right panel closed. Use `?panel=browser`, `?panel=database`,
-`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
+`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. `?standalone=<panel>` shows a [standalone panel](#standalone-panels) on a bare desktop. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Approved for building
@@ -17,7 +17,7 @@ These designs are approved for the Mac app:
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
 
-Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests.
+Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests, and [standalone panels](#standalone-panels).
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
@@ -532,6 +532,39 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 **Keyboard:** as in the app.
 
 **Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
+
+## Standalone panels
+
+Still being designed: three frames to compare, none of them chosen.
+
+A standalone panel is one panel in a borderless window of its own, made to stand on another display. It belongs to no thread and has no thread list, tab strip or composer. It is always a new one: opening it leaves the thread's tab as it is, and several can be open, also two of a kind. It is never called a tab.
+
+- **Which:** Mission Control, Browser, Database, MCP, API and Devices (`standalonePanels` in `fixtures.ts`). Terminal, Files and Diff belong to their thread, so they do not have the action at all. Neither do the lab's old Tasks and Pull requests panels.
+- **Opening one:** "Open standalone" in the menu of a right click on a tab, over a line and Close tab; and in the add menu as a button at the end of a panel's row. Both have the `picture-in-picture` icon.
+- **The rule for every frame:** the window never covers one of the panel's controls and never moves one that the pointer is at.
+
+| Frame | At rest | The window's buttons | What holds the window |
+| --- | --- | --- | --- |
+| [`border`](http://127.0.0.1:5800/?standalone=mission-control) | the outer shell, 4px around the panel's card: 18px corners outside, 14px inside | [the border grows](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.controls=shown) 28px upwards, outside the window. The panel stands still | the border on all sides, and what has grown |
+| [`none`](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.frame=none) | the panel from edge to edge, with the card's 14px corners, so its containers stay parallel to them | [a bar of its own](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.frame=none&state.standalone.controls=shown), 28px, 4px over the window and as wide | the 4px over the panel's first container, and the bar |
+| [`joined`](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.frame=joined) | as `none`, with the buttons as the first thing in the panel's own bar | always there; the bar gives them 76px for good. Over Mission Control's sidebar they stand above it, and it starts 37px lower | all that is bare in the bar, and the buttons' space |
+
+- **Coming and going** (`border`, `none`): when the pointer rests for 150ms on the top 4px, where no panel has a control, so not when it only crosses them. They go 250ms after it leaves them.
+- **At the display's top** there is no room over the window: the panel gives as much of its height as is missing, [all of it](http://127.0.0.1:5800/?standalone=devices&state.standalone.size=fill&state.standalone.controls=shown) when the window fills the display. Then they stay until the pointer is past the panel's bar, so that nothing moves under it.
+- **Buttons:** three dots of 12px, 8px apart, the first 12px from the edge, each 20px to press. In colour while the window is active or the pointer is on them, else grey.
+- **Resizing:** 6px outside the window's edges, and its corners. At least 360 by 280px.
+- **Keyboard:** ⌘B hides the border and brings it back (`border`, `none`). Tab reaches the buttons and shows them.
+- **Double click** where the window is held fills the display, and again brings its size back, as does pulling it away.
+
+| State | |
+| --- | --- |
+| Not active | [`border`](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.window=inactive), [`none`](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.frame=none&state.standalone.window=inactive), [`joined`](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.frame=joined&state.standalone.window=inactive): a smaller shadow, grey buttons. Press the desktop |
+| Size | [small](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.size=small) (420 by 640px), [normal](http://127.0.0.1:5800/?standalone=mission-control) (1000 by 720px), [filling the display](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.size=fill) |
+| Two | [Mission Control and Devices](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.scene=two) |
+| Opened from a thread | [over it](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=devices&state.standalone.opened=devices); more than one with commas |
+| Empty, failed | in a small window [no database](http://127.0.0.1:5800/?standalone=database&state.standalone.size=small&state.database.env=off&state.database.vault=none), [no answer from Orbit](http://127.0.0.1:5800/?standalone=mission-control&state.standalone.size=small&state.tasks.data=unavailable), [no connection](http://127.0.0.1:5800/?standalone=mcp&state.standalone.size=small&state.mcp.connection=error) |
+
+**Only in the lab:** the stage is the display. ⌘B and the inspector change all windows at once; in the app each has its own. Two windows of a kind share the states in the inspector, and in Devices also what is open. The yellow button does nothing.
 
 ## Mission Control pages
 

@@ -27,6 +27,12 @@
   inset: calc(anchor(bottom) + 4px) auto auto min(anchor(left), calc(anchor(--panel-body right) - 272px));
   width: 264px;
 }
+/* At the pointer (`ContextMenu`). */
+.lab-context-menu:popover-open {
+  inset: auto;
+  width: 184px;
+  outline: 0;
+}
 .panel-body {
   anchor-name: --panel-body;
 }
