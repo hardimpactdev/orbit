@@ -243,6 +243,13 @@ pub(super) async fn own(
         if consumed != 1 {
             return Err(stale());
         }
+        // The host's mode is about to change, and only the profiles from before that were checked for it.
+        if db::firewall::retiring(&s.node).await.map_err(storage)? {
+            return Err(Refusal::conflict(
+                "upcloud.host",
+                "Wait until the retirement of ufw on this Node has ended.",
+            ));
+        }
         let conflict = sql("SELECT 1 FROM upcloud_firewalls WHERE (node=(SELECT id FROM nodes WHERE name = ?1) AND uuid!=?2) OR (node IS NOT (SELECT id FROM nodes WHERE name = ?1) AND uuid=?2)")
             .map_err(storage)?
             .bind(&s.node)
@@ -291,6 +298,36 @@ pub(super) async fn selected(node: Option<&str>) -> laravel::Result<Vec<Selectio
         })
     })
     .collect()
+}
+
+/// Has the profile of `node` follow the host, where Orbit's own table decides now. It is a selection of its own from then on, so a
+/// check that began with the former mode writes nothing more.
+pub(super) async fn enforce(node: &str) -> HostResult<()> {
+    let row = sql(
+        "SELECT profile FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = ?1)",
+    )
+    .map_err(storage)?
+    .bind(node)
+    .scalar::<String>()
+    .await
+    .map_err(storage)?;
+    let Some(profile) = row else {
+        return Ok(());
+    };
+    let profile: Profile = serde_json::from_str(&profile)
+        .map_err(|_| storage(laravel::Error::msg("invalid UpCloud profile")))?;
+    sql(
+        "UPDATE upcloud_firewalls SET selection=?2,profile=?3,status='pending',last_error=NULL
+        WHERE node=(SELECT id FROM nodes WHERE name = ?1)",
+    )
+    .map_err(storage)?
+    .bind(node)
+    .bind(Uuid::new_v4().to_string())
+    .bind(json!(profile.enforced()).to_string())
+    .update()
+    .await
+    .map_err(storage)?;
+    Ok(())
 }
 
 pub(super) async fn persist_web_approval(

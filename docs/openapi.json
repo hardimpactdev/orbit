@@ -18201,6 +18201,83 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/ufw/retire": {
+      "post": {
+        "operationId": "node-ufw-retire",
+        "summary": "Retire UFW",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Lets Orbit's own firewall decide on one shared Linux host in place of an active `ufw`. The node ends in `enforce` mode with `legacy` access, which opens the whole WireGuard interface and does not block public SSH. When `ufw` has rules that Orbit did not create, the request changes nothing and answers `409` `firewall.ufw_rules_unowned` with every rule and their digest; sending that digest back accepts that they stop applying. A rule is Orbit's own only by an exact comment of this installation: in its `{prefix}:` namespace, a valid `{prefix}-cluster-lan:{source}:{proto}:{port}` tag, or `{bridge}-in`, `{bridge}-docker` or `{bridge}-wireguard` of its Instance bridge. Otherwise returns a queued `firewall.ufw_retire` Operation. The node keeps the retirement only after it reached the Hub over a new connection twice, before and after `ufw` is switched off; otherwise `ufw` comes back. Allows that wait on the node become active with it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ufw_rules_sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "The digest from `firewall.ufw_rules_unowned`. It accepts that exactly those rules stop applying. Not needed when `ufw` has no rule that Orbit did not create."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the queued `firewall.ufw_retire` Operation. Its `result` has `mode`, `access` and `revision`. When the retirement was undone, the Operation fails and `result` has the `mode` (`coexist`) and `access` the node kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node keeps `ufw`, and nothing was recorded. `ufw` has rules that Orbit did not create (`firewall.ufw_rules_unowned`) or none of those that were accepted (`firewall.ufw_rules_changed`), both with `rules` and `ufw_rules_sha256` in `details`; the node is offline (`node.offline`); another firewall Operation of the node is open (`operation.target_busy`); its agent cannot retire `ufw` (`firewall.ufw_retire_unsupported`); `ufw` does not decide there (`firewall.coexist_required`); it has strict access (`firewall.legacy_required`); operator rules failed or are not finished (`firewall.rules_unfinished`, with their ids in `details.firewall_rules`); the firewall is not known or not settled (`firewall.access_unknown`, `firewall.revision_mismatch`, `firewall.revision_conflict`, `firewall.table_drifted`, `firewall.table_unknown`, `firewall.mode_mismatch`, `firewall.mode_unknown`, `firewall.transport_ports_mismatch`, `firewall.unconfirmed`, `firewall.revoking`, `firewall.emergency_open`); the rules in `ufw` cannot be read whole (`firewall.ufw_inactive`, `firewall.ufw_unreadable`, `firewall.ufw_rules_too_large`, `firewall.ufw_manages_builtins`); the node's UpCloud profile is not sound now or would not be afterwards (`upcloud.*`); or `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`ufw_rules_sha256` is not 64 lowercase hex digits, or there is another field (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it has no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/firewall-rules": {
       "get": {
         "operationId": "firewall-rule-list",

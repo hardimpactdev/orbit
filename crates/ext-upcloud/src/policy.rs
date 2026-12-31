@@ -511,6 +511,14 @@ impl Profile {
         self.web.is_some()
     }
 
+    /// The same profile for a host where Orbit's own table decides.
+    pub(super) fn enforced(&self) -> Self {
+        Self {
+            mode: PolicyMode::Enforce,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn without_web(&self) -> Self {
         let mut copy = self.clone();
         copy.web = None;
@@ -815,6 +823,47 @@ pub(super) async fn observe(
     profile: &Profile,
     context: WebContext,
 ) -> HostResult<HostPolicy> {
+    Ok(look(name, profile, context).await?.policy)
+}
+
+/// What [`observe`] made of a host, and what it made that of.
+struct Observed {
+    policy: HostPolicy,
+    /// The operator rules that the host was verified to hold.
+    rules: Vec<Rule>,
+    ports: NodePorts,
+}
+
+/// The policy that the host of `profile`, verified as it is now, has once Orbit's own table decides there in place of `ufw`: with the
+/// waiting `allows`, and with the web ports of that mode.
+pub(super) async fn project(
+    name: &str,
+    profile: &Profile,
+    context: WebContext,
+    allows: &[i64],
+) -> HostResult<HostPolicy> {
+    let Observed {
+        policy,
+        rules: mut held,
+        ports,
+    } = look(name, profile, context).await?;
+    let mut waiting = rules::list(Some(name)).await.map_err(storage)?;
+    waiting.retain(|rule| rule.waiting && allows.contains(&rule.id));
+    if waiting.len() != allows.len() {
+        return Err(host_error());
+    }
+    held.append(&mut waiting);
+    let mode = PolicyMode::Enforce;
+    let web = resolve_web(mode, policy.exposure, ports, profile.web.as_ref(), context)?;
+    Ok(HostPolicy {
+        operators: public_operators(firewall::ordered(held), policy.tunnel)?,
+        web_approval: web.approval,
+        web: web.web,
+        ..policy
+    })
+}
+
+async fn look(name: &str, profile: &Profile, context: WebContext) -> HostResult<Observed> {
     let node = db::get_node(name)
         .await
         .map_err(storage)?
@@ -873,17 +922,22 @@ pub(super) async fn observe(
         .cidr()
         .parse()
         .map_err(|_| unsafe_plan())?;
-    Ok(HostPolicy {
+    let policy = HostPolicy {
         node,
         hub,
         exposure,
         web_approval: resolved.approval,
         time: observed.time,
         dns: observed.dns,
-        operators: public_operators(operators, tunnel)?,
+        operators: public_operators(operators.clone(), tunnel)?,
         web: resolved.web,
         ssh: ports.ssh,
         tunnel,
+    };
+    Ok(Observed {
+        policy,
+        rules: operators,
+        ports,
     })
 }
 

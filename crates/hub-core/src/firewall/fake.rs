@@ -5,15 +5,17 @@ use std::time::Duration;
 
 use chrono::Utc;
 use orbit_proto::firewall::exposure::Access;
-use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
+use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress, Retirement};
+use orbit_proto::firewall::ufw::Preflight;
 use orbit_proto::firewall::{
-    Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
-    Snapshot, Unconfirmed, Verdict,
+    Applied, Apply, Digest, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, Retire,
+    SNAPSHOT_PARAM, Snapshot, Unconfirmed, Verdict,
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
     ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_GRANTS_CAPABILITY,
-    FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
+    FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, FIREWALL_UFW_RETIRE_CAPABILITY,
+    action, rpc,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -63,6 +65,22 @@ pub struct Node {
     pub unconfirmed: Option<Unconfirmed>,
     /// What it answers to a cancellation of an order it does not know. None knows no such call.
     pub cancels: Option<rpc::CancelOrderReply>,
+    /// It retires `ufw`, and says which mode it confirmed and what became of the last retirement.
+    pub retires: bool,
+    /// The rules in its `ufw` that are not Orbit's.
+    pub ufw_rules: Vec<String>,
+    /// It fails to read them with this error.
+    pub ufw_unreadable: Option<&'static str>,
+    /// It answers with these, whatever its `ufw` has.
+    pub ufw_answer: Option<Preflight>,
+    /// The last retirement it began.
+    pub retirement: Option<Retirement>,
+    /// It undoes a retirement with this code and reason.
+    pub undoes: Option<(&'static str, &'static str)>,
+    /// It undoes a retirement and cannot bring `ufw` back, until somebody lets it ([`Node::restore_ufw`]).
+    pub cannot_restore: bool,
+    /// It refuses a retirement with this code before it writes anything down.
+    pub refuses_retirement: Option<&'static str>,
 }
 
 impl Node {
@@ -97,6 +115,12 @@ impl Node {
                     .and_then(|apply| self.apply(apply)),
             ),
             rpc::kind::FIREWALL_LIST => Some(self.list()),
+            rpc::kind::FIREWALL_UFW_PREFLIGHT => Some(self.preflight()),
+            action::FIREWALL_UFW_RETIRE => Some(
+                Retire::deserialize(params)
+                    .map_err(|error| ActionError::coded("firewall.input_invalid", error))
+                    .and_then(|order| self.retire(order)),
+            ),
             <rpc::CancelOrder as rpc::Call>::KIND => self.cancels.map(|reply| Ok(json!(reply))),
             _ => {
                 let snapshot = params.get(SNAPSHOT_PARAM)?;
@@ -149,6 +173,96 @@ impl Node {
             }),
         });
         ended
+    }
+
+    fn unowned(&self) -> Digest {
+        Digest::of(self.ufw_rules.join("\n").as_bytes())
+    }
+
+    fn preflight(&self) -> Result<Value, ActionError> {
+        if let Some(error) = self.ufw_unreadable {
+            return Err(ActionError::from(error.to_owned()));
+        }
+        if !self.coexists {
+            return Err(ActionError::coded("firewall.ufw_inactive", "ufw is off"));
+        }
+        let read = || Preflight {
+            rules: self.ufw_rules.clone(),
+            ufw_rules_sha256: self.unowned(),
+        };
+        Ok(json!(self.ufw_answer.clone().unwrap_or_else(read)))
+    }
+
+    fn retire(&mut self, order: Retire) -> Result<Value, ActionError> {
+        if let Some(code) = self.refuses_retirement {
+            return Err(ActionError::coded(code, "refused by the test node"));
+        }
+        let candidate = order.snapshot.applied();
+        let refused = if !self.coexists {
+            Some(("firewall.coexist_required", "ufw does not decide"))
+        } else if self.unowned() != order.ufw_rules_sha256 {
+            Some(("firewall.ufw_rules_changed", "other rules"))
+        } else {
+            self.undoes
+        };
+        let new = order.snapshot.rules.iter().map(|rule| rule.id);
+        let new: BTreeSet<u64> = new.filter(|id| !self.rules().contains(id)).collect();
+        if new != order.allows {
+            let error = "the order does not name what is new in it";
+            return Err(ActionError::coded("firewall.input_invalid", error));
+        }
+        let mut told = Retirement {
+            order: order.order,
+            candidate,
+            phase: Phase::Confirmed,
+            failure: None,
+        };
+        if self.cannot_restore {
+            told.phase = Phase::Pending;
+            self.pending = true;
+        } else if refused.is_some() {
+            told.phase = Phase::Reverted;
+        } else {
+            self.held = Some(order.snapshot);
+            self.coexists = false;
+        }
+        let failure = if self.cannot_restore {
+            Some(("firewall.ufw_restore_failed", "ufw does not start"))
+        } else {
+            refused
+        };
+        told.failure = failure.map(|(code, reason)| Failure {
+            code: code.into(),
+            reason: format!("{code}: {reason}"),
+        });
+        self.retirement = Some(told.clone());
+        match told.failure.clone() {
+            None => Ok(json!(told)),
+            Some(Failure { code, reason }) => {
+                let error = ActionError::from_parts(reason, Some(code), None);
+                Err(error.with_details(json!({ "retirement": told })))
+            }
+        }
+    }
+
+    /// Lets a retirement that it could not undo end: `ufw` is back.
+    pub fn restore_ufw(&mut self) {
+        self.cannot_restore = false;
+        self.pending = false;
+        let told = self.retirement.as_mut().expect("a retirement began");
+        told.phase = Phase::Reverted;
+        told.failure = Some(Failure {
+            code: "firewall.unconfirmed".into(),
+            reason: "firewall.unconfirmed: the Hub did not answer".into(),
+        });
+    }
+
+    fn mode(&self) -> PolicyMode {
+        if self.coexists {
+            PolicyMode::Coexist
+        } else {
+            PolicyMode::Enforce
+        }
     }
 
     fn take(&mut self, Apply { snapshot, adds, .. }: Apply) -> Result<Value, ActionError> {
@@ -230,10 +344,10 @@ impl Node {
             live,
             applied: self.applied().filter(|_| !self.earlier),
             ssh_ports: Some(self.ssh()),
-            mode: None,
+            mode: self.retires.then(|| self.mode()),
             access: self.tells_access.then(|| self.access()),
             switch: self.switch.clone(),
-            retirement: None,
+            retirement: self.retirement.clone(),
             unconfirmed: self.unconfirmed,
             pending: self.pending,
             busy: self.busy,
@@ -284,14 +398,29 @@ pub fn announce_access(state: &AppState, node: &str) {
     );
 }
 
+/// `node`, whose firewall the test agent keeps, is a shared host whose agent can retire `ufw`, settled on what the Hub wants. It has
+/// reported that.
+pub async fn make_retirable(state: &AppState, node: &str) {
+    let agent = state.bus.agent().expect("a fake agent");
+    agent.firewall(node, |firewall| {
+        firewall.coexists = true;
+        firewall.retires = true;
+    });
+    make_switchable(state, node).await;
+    let mut known = state.node_states.known_roles(node);
+    known
+        .capabilities
+        .push(FIREWALL_UFW_RETIRE_CAPABILITY.into());
+    state.node_states.record_known_roles(node, known);
+    state.node_states.record(report(state, node), Utc::now());
+}
+
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
     let unconfirmed = agent.firewall(node, |firewall| firewall.unconfirmed);
-    let mode = agent.firewall(node, |firewall| match firewall.coexists {
-        true => PolicyMode::Coexist,
-        false => PolicyMode::Enforce,
-    });
+    let mode = agent.firewall(node, |firewall| firewall.mode());
+    let retirement = agent.firewall(node, |firewall| firewall.retirement.clone());
     let (applied, ssh_ports, access, switch) = agent.firewall(node, |firewall| {
         let applied = firewall.applied().filter(|_| !firewall.earlier);
         let access = firewall.tells_access.then(|| firewall.access());
@@ -314,7 +443,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
             .then(|| orbit_proto::firewall::BootUnitState::Enabled.into()),
         access,
         switch,
-        retirement: None,
+        retirement,
         wireguard_listen_port: None,
         applied,
         ssh_ports: Some(ssh_ports),

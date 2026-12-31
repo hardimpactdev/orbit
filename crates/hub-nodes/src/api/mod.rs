@@ -6,6 +6,7 @@ pub mod firewall_rules;
 pub mod node_access;
 pub mod node_settings;
 pub mod nodes;
+pub mod ufw_retire;
 pub mod vpn;
 
 pub use orbit_hub_core::api::canonical_wireguard_key;

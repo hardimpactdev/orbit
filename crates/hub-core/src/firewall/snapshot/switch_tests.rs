@@ -25,7 +25,7 @@ fn telling() -> Node {
 }
 
 /// A connected node that can be switched, on the first snapshot of this Hub.
-async fn node(state: &AppState, name: &str) {
+pub(super) async fn node(state: &AppState, name: &str) {
     db::insert_node(name, "10.0.0.5", &[], Utc::now())
         .await
         .unwrap();
@@ -55,11 +55,11 @@ async fn start(
 }
 
 /// Reads or changes what `n1` keeps.
-fn on<T>(state: &AppState, with: impl FnOnce(&mut Node) -> T) -> T {
+pub(super) fn on<T>(state: &AppState, with: impl FnOnce(&mut Node) -> T) -> T {
     state.bus.agent().unwrap().firewall("n1", with)
 }
 
-fn applied(state: &AppState) -> Option<Applied> {
+pub(super) fn applied(state: &AppState) -> Option<Applied> {
     on(state, |f| f.applied())
 }
 
@@ -68,7 +68,7 @@ async fn access() -> Access {
 }
 
 /// The Operation once it is over.
-async fn over(operation: &Operation) -> Operation {
+pub(super) async fn over(operation: &Operation) -> Operation {
     for _ in 0..500 {
         let now = db::get_operation(operation.id).await.unwrap().unwrap();
         if !now.status.is_open() {
@@ -79,7 +79,7 @@ async fn over(operation: &Operation) -> Operation {
     panic!("the switch is still open");
 }
 
-async fn is_running(operation: &Operation) -> bool {
+pub(super) async fn is_running(operation: &Operation) -> bool {
     let now = db::get_operation(operation.id).await.unwrap().unwrap();
     now.status == Status::Running
 }

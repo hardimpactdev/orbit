@@ -33,7 +33,7 @@ pub fn routes(route: &mut super::Api<'_>) {
 }
 
 /// The node, whose firewall Orbit keeps.
-async fn find(node: &str) -> ApiResult<db::Node> {
+pub(super) async fn find(node: &str) -> ApiResult<db::Node> {
     let n = find_node(node).await?;
     super::require_linux(&n, "firewall_rule.platform_unsupported", "firewall access")?;
     if !n.agent {
@@ -76,7 +76,12 @@ async fn set(
 ) -> ApiResult<Response> {
     let n = find(&node).await?;
     let access = wanted(&body)?;
-    match switch::start(&state, &n, access).await {
+    started(switch::start(&state, &n, access).await)
+}
+
+/// The Operation of a switch that `started`, or why the node refuses it.
+pub(super) fn started(started: Result<db::Operation, NotReady>) -> ApiResult<Response> {
+    match started {
         Ok(operation) => Ok(accepted(operation)),
         Err(NotReady::Refused(Refusal { code, why, details })) => {
             let refused = ApiError::conflict(code, why);

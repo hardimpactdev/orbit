@@ -12,6 +12,7 @@ pub(crate) mod extensions;
 pub use orbit_hub_nodes::api::firewall_access;
 pub use orbit_hub_nodes::api::firewall_audit;
 pub use orbit_hub_nodes::api::firewall_rules;
+pub use orbit_hub_nodes::api::ufw_retire;
 mod hub;
 mod hub_releases;
 mod release_pipelines;
@@ -171,6 +172,7 @@ pub fn routes(route: &mut Router) {
             node_settings::routes(route);
             node_relocate::routes(route);
             firewall_access::routes(route);
+            ufw_retire::routes(route);
             firewall_audit::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);

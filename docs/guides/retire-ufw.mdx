@@ -1,0 +1,128 @@
+---
+title: "Retire UFW on a node"
+description: "Protect SSH independently, review what you lose, and let Orbit's own firewall decide on a shared host."
+---
+
+On a shared host, `ufw` decides who gets in, so the node can't have [strict access](/architecture/firewall-access). This guide retires `ufw` on one node with [`node:ufw:retire`](/api/node/ufw-retire). The node ends in `enforce` mode with legacy access. Going strict is [a step of its own](/guides/switch-firewall-access).
+
+Retire one node at a time. Begin with a node that isn't in production, and finish every check on it, the reboot included, before you start the next.
+
+The examples use the node `node-a` with the WireGuard address `10.44.0.5` and the public addresses `203.0.113.10` and `2001:db8::10`.
+
+<Warning>
+**Orbit's table with legacy access doesn't block public SSH, and it opens the whole WireGuard interface.** A rule in `ufw` that keeps the public away from SSH stops working the moment `ufw` is off. The Hub doesn't check any of this. The checks in step 1 are yours, and unknown evidence means stop.
+</Warning>
+
+## Before you start
+
+- Hub authority, and a client that can log in to the node over WireGuard.
+- A machine outside the fleet, on neither its WireGuard network nor its LAN, with working IPv4 and IPv6.
+- An agent that announces `firewall.ufw_retire`. The Hub refuses an older one.
+
+<Steps>
+  <Step title="Protect SSH and your way in" titleSize="h2">
+    <Warning>**Stop here if you can't verify any one of these checks.** Don't retire `ufw` until you can.</Warning>
+
+    ### 1. Public SSH is closed without `ufw` and without Orbit
+
+    List every port `sshd` is configured to listen on, custom ports included:
+
+    ```bash
+    sshd -T | grep -E '^(port|listenaddress) '
+    systemctl cat ssh.socket 2>/dev/null | grep ListenStream
+    ss -Hltnp | grep -E 'sshd|systemd'
+    ```
+
+    For **every** port in the list, verify one of these on **IPv4 and IPv6**:
+
+    - **There is no public path.** The node has no public address, and no router, load balancer or provider forwards a port to one of its SSH ports. A forwarded port can have another number: public port `50022` can lead to port 22 here.
+    - **A persistent block that is neither `ufw` nor Orbit's table.** Use your provider's firewall, or [a table of your own](/guides/switch-firewall-access#block-public-ssh-outside-orbits-table). It has to hold while `ufw` stops, when it comes back after an undo, and after a reboot.
+
+    A rule in `ufw` isn't such a block, and neither is a rule you create in Orbit. A block you can't see in force, on either address family, counts as missing.
+
+    Try new connections from outside, for each port and each forwarded port. None may print `OPEN`:
+
+    ```bash
+    nc -4 -z -w 5 203.0.113.10 22 && echo OPEN
+    nc -6 -z -w 5 2001:db8::10 22 && echo OPEN
+    ```
+
+    While `ufw` is active it can hide a missing block, so these connections alone prove nothing yet. Read the independent rule itself too. Make sure the outside machine has IPv6 at all, for example with `curl -6 https://example.com`.
+
+    ### 2. A fresh private login
+
+    Open a **new** SSH session over WireGuard. A session you already have survives a changed firewall and proves nothing:
+
+    ```bash
+    ssh -o ControlMaster=no -o ControlPath=none admin@10.44.0.5 true && echo OK
+    ```
+
+    ### 3. The console
+
+    Log in through your provider's console, a serial line or a keyboard, without the node's network, and run a command as root. You need this when both SSH and the Hub are out of reach.
+
+    Keep this protection in place through the retirement, an undo, every reboot and the later switch to strict access.
+  </Step>
+
+  <Step title="Review what the node exposes" titleSize="h2">
+    Ask for the retirement without a digest. When `ufw` holds rules that Orbit didn't create, this changes nothing and lists all of them:
+
+    ```bash
+    curl -s -X POST "$HUB/api/v1/nodes/node-a/ufw/retire"
+    ```
+
+    Without such rules the request starts the retirement at once, so finish this review first. `ufw status numbered` on the node shows the same rules beside Orbit's own.
+
+    Read the complete list before you accept it. [`firewall:audit`](/api/firewall/audit) shows the listeners and flows behind it, but its list of rules can be shortened.
+
+    - **Remove listeners nobody needs.** Stop the service, or keep it on loopback, a Unix socket or a private container network.
+    - **Check access that Orbit manages against its records.** When an Instance or another node of the fleet depends on a rule in `ufw`, its relationship is missing in Orbit. Attach the database or service, or fix the Route, role or grant.
+    - **Stage only the exceptions you still need.** For something outside Orbit, such as a media player on the LAN, [create an allow](/api/firewall-rule/create#keep-an-allow-for-a-shared-host) with its exact source, port and protocol. It waits, and applies when `ufw` is retired.
+    - **Don't copy the list.** Accepting it creates no rule, and turning the old rules into a second list of allows would only keep access that nobody reviewed.
+
+    With an [UpCloud profile](/concepts/upcloud#retire-ufw-on-a-selected-node), a waiting allow for SSH makes the Hub refuse. Remove it: SSH belongs inside WireGuard.
+  </Step>
+
+  <Step title="Retire UFW" titleSize="h2">
+    Send the digest of the list you reviewed and [follow the Operation](/guides/follow-an-operation):
+
+    ```bash
+    curl -s -X POST -H 'Content-Type: application/json' \
+      -d '{"ufw_rules_sha256":"<digest>"}' "$HUB/api/v1/nodes/node-a/ufw/retire"
+    ```
+
+    A new `409 firewall.ufw_rules_unowned` means the list changed. Review it again.
+
+    The node asks the Hub twice, before and after it switches `ufw` off, and brings `ufw` back when either answer is missing. When the Operation fails, `ufw` decides again: repeat the checks of step 1, then look for the reason.
+
+    <Warning>While a retirement is pending, don't pin or downgrade the node to an agent without `firewall.ufw_retire`. An older agent ignores the pending retirement and leaves `ufw` off.</Warning>
+
+    When the Operation stays `running`, the node hasn't said how it ended. [`node:show`](/api/node/show) has the drift `firewall.ufw_restore_failed` when `ufw` doesn't start again. Orbit's table stays loaded then, and every other firewall change waits. Repair `ufw` on the console. The agent tries again by itself and the Operation ends with its next report.
+  </Step>
+
+  <Step title="Check the node" titleSize="h2">
+    Use new connections for all of these:
+
+    1. A fresh private SSH login works.
+    2. New public SSH connections are refused on every port, default and custom, over IPv4 and IPv6. Only your independent block does this now.
+    3. Each service answers the clients it's for, and each exception you staged is `active` in [`firewall-rule:list`](/api/firewall-rule/list).
+    4. A port you meant to close is closed.
+    5. `node:show` has no drift for the node's firewall.
+  </Step>
+
+  <Step title="Reboot and check again" titleSize="h2">
+    Reboot the node while you have its console open. It loads Orbit's table [before its network starts](/architecture/node-firewall#load-the-table-before-the-network-starts). Repeat every check of step 4, the public SSH checks first.
+
+    If the unit that loads the table fails at boot, the host is open until the agent has started and loaded it. `node:show` then has the drift `firewall.boot_unit_failed`.
+  </Step>
+</Steps>
+
+After an undo, repeat the private login and the public SSH checks too, and once more after a reboot in that state.
+
+## Go on to strict access
+
+Keep your SSH protection and follow [Switch a node's firewall access](/guides/switch-firewall-access). A switch to strict access that isn't confirmed falls back to the legacy table, which leaves public SSH to your own block.
+
+## Bring UFW back
+
+The API doesn't bring `ufw` back after a completed retirement. Its rules are still in its own files, but they don't include anything you changed in Orbit since.
