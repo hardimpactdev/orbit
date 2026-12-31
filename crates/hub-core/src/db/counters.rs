@@ -51,9 +51,10 @@ pub const CODES: i64 = 256;
 pub const SCHEDULES: i64 = 128;
 /// The label that every later value shares, and every one that does not look like the constant or ID it should be.
 pub const OTHER: &str = "other";
-/// The `caller` of a command that no node called: the Hub itself.
+/// The `caller` of what the Hub does itself.
 pub const HUB: &str = "orbit";
-/// The `code` of a failed command that was recorded without one.
+/// The `caller` of a request that was refused before its node was known, and the `code` of a failed command that was recorded
+/// without one.
 pub const UNKNOWN: &str = "unknown";
 /// How long before the newest counted end of a Schedule another end is still told from a repeated one.
 pub const REPORTS_KEPT: TimeDelta = TimeDelta::days(7);
@@ -259,10 +260,11 @@ pub(super) async fn count_operation(op: &Operation) -> Result<()> {
     expect(&operation_cells(kind, &node)).await
 }
 
-/// Counts the command of `activity`, which this transaction recorded. What the request sent is in none of its labels.
-pub(super) async fn count_command(activity: &NewActivity) -> Result<()> {
+/// Counts the command of `activity`, which this transaction recorded, for its node or else for `nobody`: [`HUB`] or
+/// [`UNKNOWN`]. What the request sent is in none of its labels.
+pub(super) async fn count_command(activity: &NewActivity, nobody: &'static str) -> Result<()> {
     let mut command = activity.command.as_str();
-    let mut caller = activity.caller_node.as_deref().unwrap_or(HUB);
+    let mut caller = activity.caller_node.as_deref().unwrap_or(nobody);
     // Nearly every command came from this caller before. Then both have their series, and each result has at least its zero.
     let known = known("caller", command, caller).await?;
     if !known {

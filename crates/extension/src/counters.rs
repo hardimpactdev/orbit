@@ -289,7 +289,7 @@ pub struct EventCounters {
     pub tokens: Vec<Series<3>>,
     /// Final task tokens without a known model, by type.
     pub unattributed: Vec<Series<1>>,
-    /// Recorded commands by command, calling node and status.
+    /// Recorded commands by command, caller and status. The caller is a node, the Hub itself or unknown.
     pub commands: Vec<Series<3>>,
     /// Failed commands by command and error code.
     pub command_errors: Vec<Series<2>>,

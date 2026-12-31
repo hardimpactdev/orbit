@@ -63,7 +63,7 @@ fn exposition(counters: &EventCounters, tasks: Tasks) -> String {
     );
     text.counter(
         "orbit_commands",
-        "Recorded commands by calling node, or orbit for the Hub itself, and result. Successful reads do not count.",
+        "Recorded commands by calling node, orbit for the Hub itself or unknown for a refused stranger, and result. Successful reads do not count.",
         ["command", "caller", "status"],
         &counters.commands,
     );

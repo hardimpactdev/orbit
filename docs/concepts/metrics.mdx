@@ -93,7 +93,7 @@ The Hub counts what happens in the fleet as it happens, and Prometheus reads the
 | `orbit_task_delivery_duration_seconds` | `project_id`, `until` | A histogram of the time from a task's start, with buckets from 5 minutes to 7 days. `until` is `merge` or `completion`. |
 | `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
 | `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
-| `orbit_commands_total` | `command`, `caller`, `status` | Commands that [`activity:list`](/api/activity/list) shows by default, `succeeded` or `failed`. `caller` is the name of the calling node, or `orbit`. |
+| `orbit_commands_total` | `command`, `caller`, `status` | Commands that [`activity:list`](/api/activity/list) shows by default, `succeeded` or `failed`. `caller` is the name of the calling node, `orbit` or `unknown`. |
 | `orbit_command_errors_total` | `command`, `code` | The failed ones by error code. `code` is `unknown` when the record has none. |
 | `orbit_command_duration_seconds` | `command` | A histogram of how long those commands took, with buckets from 1 millisecond to 1 minute. |
 | `orbit_schedule_runs_total` | `schedule`, `status` | Ended runs of [Schedules](/concepts/schedules), `succeeded`, `failed` or `cancelled`. `schedule` is an ID. |
@@ -107,14 +107,14 @@ A task can merge days before it ends. `orbit_task_merges_total` and `until="merg
 
 `node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. So do the first 64 reasons for attention. Later ones share `other`.
 
-A command counts when its activity is recorded. Successful reads do not count, because Orbit records only a sample of them, but failed reads do. `caller` is `orbit` for what the Hub does itself, and also for a refused call from an address that belongs to no node. It is the name at the time of the call, so a renamed node gets new series. A command that starts an Operation counts when the Hub accepts it, and its duration is the time to that answer. `orbit_operation_duration_seconds` has the time of the work.
+A command counts when its activity is recorded. Successful reads do not count, because Orbit records only a sample of them, but failed reads do. `caller` is the node's name at the time of the call, so a renamed node gets new series. It is `orbit` for what the Hub does itself, and `unknown` for a request that was refused before Orbit knew which node sent it. A command that starts an Operation counts when the Hub accepts it, and its duration is the time to that answer. `orbit_operation_duration_seconds` has the time of the work.
 
 A run counts when the Hub learns that it ended. A run on a node counts for its Schedule, whether the timer or a person started it. A run that the Hub starts itself, of an `operation`, a `task` or a `workflow`, counts for its Project schedule. These runs do not count:
 
 - a run that was `skipped`
 - a command that the node could not start, which is a failed `schedule.run` Operation
 - a run of a Schedule that is being removed
-- a run that a node reports late, more than 7 days older than the newest run counted for that Schedule
+- a run that ended more than 7 days before another one that its node reported first, which can happen when the node was away for that long; the history of its Project schedule still shows it
 
 A run without a known start counts without a duration.
 

@@ -866,6 +866,67 @@ mod tests {
         assert_eq!(failed["data"].as_array().unwrap().len(), 9);
     }
 
+    /// A request that was refused before Orbit knew its caller is not the Hub's own work. It has one caller for all of them, and
+    /// the scrape shows neither the address nor anything else of the request.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn a_command_counts_for_its_node_the_hub_or_an_unknown_caller(app: Application) {
+        const SENT: &str = "synthetic-secret";
+        let s = state(&app).await;
+        let stranger = [10, 44, 0, 99];
+        let path = format!("/api/v1/nodes/{SENT}?token={SENT}");
+        let refused = s.app.get(&path).with_ip(stranger).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let tool = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "node-show", "arguments": {"node": SENT}}});
+        let refused = s.app.request(Method::POST, "/mcp").with_ip(stranger);
+        assert_eq!(refused.json(tool).await.status(), StatusCode::FORBIDDEN);
+        // The serving node asks for a node that is not there, and the Hub records work of its own.
+        call(&s, Method::GET, "/api/v1/nodes/missing", None).await;
+        activities::insert(&activities::NewActivity {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            command: "release:alert".into(),
+            method: "INTERNAL".into(),
+            path: "/api/v1/hub".into(),
+            status: "failed",
+            http_status: None,
+            error_code: Some("release.alert_webhook_failed".into()),
+            message: None,
+            caller_node: None,
+            caller_ip: None,
+            target_node: None,
+            target_type: None,
+            target_id: None,
+            operation_id: None,
+            duration_ms: 1,
+            properties: json!({}),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let all = crate::db::counters::read().await.unwrap();
+        let counted = all.commands.iter().filter(|one| one.value > 0);
+        let counted: Vec<_> = counted
+            .map(|one| (one.labels.each_ref().map(String::as_str), one.value))
+            .collect();
+        let node = orbit_hub_core::testing::SERVING_NODE;
+        let mut expected = [
+            (["node:show", node, "failed"], 1),
+            (["node:show", "unknown", "failed"], 2),
+            (["release:alert", "orbit", "failed"], 1),
+        ];
+        expected.sort();
+        assert_eq!(counted, expected);
+        let refusals = all.command_errors.iter();
+        let mut refusals = refusals.filter(|one| one.labels[1] == "peer.identity_unknown");
+        assert_eq!(refusals.next().map(|one| one.value), Some(2));
+        let shown = format!("{all:?}");
+        assert!(
+            !shown.contains(SENT) && !shown.contains("10.44."),
+            "{shown}"
+        );
+    }
+
     #[laravel::test(app = crate::app::testing_mcp)]
     async fn mcp_lists_and_shows_activity(app: Application) {
         let s = state(&app).await;

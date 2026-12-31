@@ -292,13 +292,8 @@ mod tests {
         assert!(!answer("n1", b"{}").await.ok);
     }
 
-    /// The timer runs of a linked Schedule join its Project schedule's history once each, in any order, with their start and
-    /// end. A run by hand keeps the one row its request made, however its report arrives, and a Schedule of the Instance's
-    /// own adds none. Every report moves the Schedule's last run.
-    #[laravel::test(app = crate::app::testing)]
-    async fn timer_runs_of_a_linked_schedule_join_the_project_history_once() {
-        use ScheduleRunTrigger::{Manual, Timer};
-        let own = schedule().await;
+    /// A `command` Project schedule, and the Schedule recorded from it on the Instance of `own`.
+    async fn linked_to(own: &sdb::Schedule) -> (sdb::ProjectSchedule, sdb::Schedule) {
         let i = idb::get(own.instance_id.unwrap()).await.unwrap().unwrap();
         let definition = sdb::ProjectSchedule {
             id: uuid::Uuid::new_v4().to_string(),
@@ -325,6 +320,17 @@ mod tests {
             ..own.clone()
         };
         sdb::save(&linked).await.unwrap();
+        (definition, linked)
+    }
+
+    /// The timer runs of a linked Schedule join its Project schedule's history once each, in any order, with their start and
+    /// end. A run by hand keeps the one row its request made, however its report arrives, and a Schedule of the Instance's
+    /// own adds none. Every report moves the Schedule's last run.
+    #[laravel::test(app = crate::app::testing)]
+    async fn timer_runs_of_a_linked_schedule_join_the_project_history_once() {
+        use ScheduleRunTrigger::{Manual, Timer};
+        let own = schedule().await;
+        let (definition, linked) = linked_to(&own).await;
         let at = 1_765_000_000;
         let time = |at| DateTime::from_timestamp(at, 0).unwrap();
         let manual = sdb::ProjectScheduleRun {
@@ -392,7 +398,7 @@ mod tests {
         // The Schedule keeps the newest end of any run, the Project schedule that of its own history.
         let last = sdb::get(&linked.id).await.unwrap().unwrap().last_run;
         assert_eq!(last.last_run_at, Some(time(at + 430)));
-        let shown = sdb::get_project_schedule(i.project_id, "report")
+        let shown = sdb::get_project_schedule(definition.project_id, "report")
             .await
             .unwrap()
             .unwrap()
@@ -492,6 +498,39 @@ mod tests {
         let kept = crate::db::sql("SELECT count(*) FROM counted_schedule_runs");
         let kept = kept.unwrap().scalar::<i64>();
         assert_eq!(kept.await.unwrap(), Some(0));
+    }
+
+    /// The limit of what the Hub remembers: of a node that was away for more than a week and reports a newer run first, the
+    /// older one is recorded in the Project schedule's history, and is not counted.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_run_reported_a_week_after_a_newer_one_is_in_the_history_and_not_counted() {
+        use ScheduleRunTrigger::Timer;
+        let (definition, s) = linked_to(&schedule().await).await;
+        let at = 1_765_000_000;
+        let week = counters::REPORTS_KEPT.num_seconds();
+        let newer = run(&s, Some((Timer, at)), at + 60, Some(0));
+        let oldest_counted = run(&s, Some((Timer, at - week)), at + 60 - week, Some(0));
+        let too_old = run(&s, Some((Timer, at - week - 60)), at + 59 - week, Some(2));
+        for _ in 0..2 {
+            for report in [&newer, &oldest_counted, &too_old] {
+                let report = serde_json::to_vec(report).unwrap();
+                assert!(answer("n1", &report).await.ok);
+            }
+        }
+        assert_eq!(counted(&s.id).await, (results(2, 0), 2, 120_000));
+        let runs = sdb::list_project_schedule_runs(&definition.id, None, 10)
+            .await
+            .unwrap();
+        let ended: Vec<_> = runs
+            .iter()
+            .map(|run| (run.finished_at, run.status.as_str()))
+            .collect();
+        let expected = [
+            (Some(newer.finished_at), "succeeded"),
+            (Some(oldest_counted.finished_at), "succeeded"),
+            (Some(too_old.finished_at), "failed"),
+        ];
+        assert_eq!(ended, expected);
     }
 
     /// The Hub answers `ok: false` when it cannot count a run, records nothing, and counts it when it comes again.
