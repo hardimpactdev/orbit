@@ -53,6 +53,9 @@ test("guests get what their topology names beside the common packages, each once
   }
   expect(packagesOf(app, "dev")).toEqual(expect.arrayContaining(["docker.io", "python3", "git", "openssh-server"]));
   expect(packagesOf(app, "denied")).toEqual(["curl", "ca-certificates"]);
+  // `tunnel` runs `wg` and `socat` on every Node it joins, and firewall/access joins all three.
+  for (const peer of ["dev", "app-a", "app-b"] as const)
+    expect(packagesOf(app, peer)).toEqual(expect.arrayContaining(["wireguard-tools", "socat"]));
   expect(packagesOf({ ...app, topology: "transfer-dev" } as World, "app-a")).not.toContain("docker.io");
 });
 

@@ -124,7 +124,7 @@ Run `orbit-agent firewall render` on a node to preview the `inet orbit_firewall`
 | Action | Params | Result |
 | --- | --- | --- |
 | `firewall.apply` | `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`, `access`, `lan_address`, `source_sets`, `exposures`, `peer_addresses`), `adds` (the id of a rule an operator adds, checked against the node's own policy), `switch` (the id of an order that switches the access) | `table`, `changed` (false when the table already matched), `rules`, `revision`, `protected` when the node's floor already opens what `adds` asks for |
-| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table), `applied` (`revision` and `digest`), `access` (the confirmed one), `switch` (the last switch: `order`, `candidate`, `access`, `phase`, `failure`), `pending` (a changed table waits for its end), `busy` (another change had its turn, so the answer may be out of date) |
+| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table), `applied` (`revision` and `digest`), `access` (the confirmed one), `switch` (the last switch: `order`, `candidate`, `access`, `phase`, `failure`), `unconfirmed` (a changed table that the Hub has yet to confirm, or that was put back: `untried`, `waiting` or `reverted`), `pending` (a changed table waits for its end), `busy` (another change had its turn, so the answer may be out of date) |
 | `firewall.audit` | none | `mode`, `rules`, `flows`, `listeners`, `docker_ports`, `ufw_rules`, each section with its own status |
 
 | Error code | Meaning |

@@ -1787,6 +1787,46 @@ async fn a_queued_switch_is_judged_again_when_it_has_its_turn(app: Application) 
     }
 }
 
+/// A role order lost its confirmation while the switch waited, and the node put its table back. It is at rest and in sync, and stays that way
+/// until somebody converges it. Its last report says so, or only what it answers, when the switch has its turn right after that order.
+#[laravel::test(app = app)]
+async fn a_change_that_was_put_back_ends_a_queued_switch_to_strict_access(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let row = numbered("n1").await;
+    let sent = orders(state);
+    let unsettled = [
+        Unconfirmed::Reverted,
+        Unconfirmed::Untried,
+        Unconfirmed::Waiting,
+    ];
+    for unconfirmed in unsettled {
+        for told in ["its report", "its answer"] {
+            says(state, |_| ());
+            let queued = fake::queue_strict(state, "n1").await;
+            if told == "its report" {
+                says(state, |f| f.unconfirmed = Some(unconfirmed));
+            } else {
+                on(state, |f| f.unconfirmed = Some(unconfirmed));
+            }
+            let refused = queued.refused().await;
+            let why = format!("{unconfirmed:?} in {told}: {refused}");
+            assert_eq!(refused.code(), "firewall.unconfirmed", "{why}");
+            assert_eq!(numbered("n1").await, row, "{why}");
+            assert_eq!((orders(state), switches(state)), (sent, 0), "{why}");
+            on(state, |f| f.unconfirmed = None);
+        }
+    }
+
+    // A strict node in that state goes back all the same.
+    let strict = switched_to(state, Access::Strict).await;
+    assert_eq!(strict.status, Status::Succeeded, "{:?}", strict.error);
+    on(state, |f| f.unconfirmed = Some(Unconfirmed::Reverted));
+    let back = switched_to(state, Access::Legacy).await;
+    assert_eq!(back.status, Status::Succeeded, "{:?}", back.error);
+    assert_eq!(access().await, Access::Legacy);
+}
+
 /// The listener comes into doubt after the last look at the records, while the node still takes an ordinary snapshot. The write that would
 /// number the strict one finds out.
 #[laravel::test(app = app)]

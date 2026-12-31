@@ -27,6 +27,7 @@ export const topologies = {
       gateway: ["jq", "sqlite3", "python3"],
       dev: ["docker.io", "python3", "busybox-static", "wireguard-tools"],
       "app-a": ["docker.io", "wireguard-tools"],
+      "app-b": ["wireguard-tools"],
       denied: ["curl", "ca-certificates"],
     },
   },

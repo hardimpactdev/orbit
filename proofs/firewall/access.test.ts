@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { get } from "../lib/api";
 import { protect, withCleanup } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
+import { reported, unchanged, type Reported } from "../lib/firewall";
 import { exec, script, until, type Guest } from "../lib/incus";
 import { environment, inside, instances } from "../lib/instances";
 import { address6, addressIPv6, type Family } from "../lib/traffic";
@@ -26,7 +28,9 @@ test(
       const { ok, run, refuse, quiet, online, project, create, awake } = instances(w, observations);
       const preview = () => quiet(() => ok("GET", path)).data;
       const policy = () => exec(w, node, ["nft", "--stateless", "list", "table", "inet", "orbit_firewall"]);
-      const revision = () => preview().access.applied_revision;
+      // Read beside the evidence: a wait asks often.
+      const drift = (): string[] => get(w, "/nodes/" + node).drift.items.find((item: any) => item.family === "firewall").drift ?? [];
+      const read = (): Reported => ({ ...get(w, path).access, drift: drift() });
       const to = (access: "strict" | "legacy", more: object = {}) =>
         run("PUT", path, { access }, { kind: "firewall.access", node, seconds: 120, ...more });
 
@@ -87,8 +91,9 @@ setsid php /tmp/proof-use.php </dev/null >/dev/null 2>&1 &`);
       }
 
       // Who gets in where, by the access the Node has.
-      async function admits(access: "strict" | "legacy") {
+      async function admits(access: "strict" | "legacy", revision?: number) {
         const legacy = access === "legacy";
+        await reported(read, access, revision);
         expect(preview().access).toMatchObject({ current: access, mode: "enforce", in_sync: true });
         await stillUsed();
         expect({
@@ -132,7 +137,17 @@ systemd-run --quiet --unit=proof-listen-${allowed} socat TCP4-LISTEN:${allowed},
 systemd-run --quiet --unit=proof-listen-${denied} socat TCP4-LISTEN:${denied},reuseaddr,fork EXEC:/bin/cat`,
           60,
         );
-        for (const from of outside) expect(connects(from, address6(w, node), ssh[1])).toBe(true);
+        // The Agent takes the other SSH port into its table by itself or with this converge. Until then that drops it.
+        await run("POST", `/nodes/${node}/converge`, {}, { kind: "node.converge", seconds: 240 });
+        const listens = () => script(w, node, `ss -Hltn 'sport = :${ssh[1]}'`) !== "";
+        const inTable = () => ssh.every((port) => policy().includes(`tcp dport ${port} `));
+        await until("the other SSH port in the legacy table", 90, () => listens() && inTable(), true);
+        await until("both SSH ports in the report", 60, () => ssh.every((port) => get(w, path).ssh_ports?.includes(port)), true);
+        // Legacy access lets the public in on both, so only the table below can be what refuses them from then on.
+        for (const from of outside)
+          for (const port of ssh)
+            for (const address of [w.ips[node], address6(w, node)])
+              expect({ from, port, address, open: connects(from, address, port) }).toEqual({ from, port, address, open: true });
         script(
           w,
           node,
@@ -154,14 +169,12 @@ systemd-run --quiet --unit=proof-listen-${denied} socat TCP4-LISTEN:${denied},re
         protect(environment(w, consumer, instance.container).DB_PASSWORD);
         await run("POST", rules, { action: "allow", port: String(allowed), protocol: "tcp", source: w.ips[stranger] }, { kind: "firewall.allow", node });
         await run("POST", rules, { action: "deny", port: String(denied), protocol: "tcp" }, { kind: "firewall.deny", node });
-        // The Agent finds the other SSH port by itself or with this converge.
-        await run("POST", `/nodes/${node}/converge`, {}, { kind: "node.converge", seconds: 240 });
-        await until("both SSH ports in the report", 60, () => ssh.every((port) => preview().ssh_ports?.includes(port)), true);
         startUse();
         await until("the application's first queries", 15, () => used().length > 2);
       }
 
       async function refuses() {
+        await unchanged(read);
         await admits("legacy");
         const { exposures, closed_flows, unresolved_listeners } = preview();
         const [open] = exposures.filter((e: any) => e.port === database && e.zone === "wireguard");
@@ -177,16 +190,26 @@ systemd-run --quiet --unit=proof-listen-${denied} socat TCP4-LISTEN:${denied},re
             [422, "validation.failed", "PUT", path, { access: "open" }],
             [422, "validation.failed", "PUT", path, { access: "strict", force: true }],
           ],
-          () => [policy(), revision()],
+          () => [policy(), preview().access.applied_revision],
         );
+        // A grant to the Node alone is not enough, as the refusal says, and gives no SSH there under strict access either. One to the Hub does.
+        const admins = () => preview().admin;
+        const admin = { node: consumer, address: w.ips[consumer] };
+        expect(admins()).not.toContainEqual(admin);
+        ok("PUT", `/nodes/gateway/access/${consumer}`);
+        expect(admins()).toContainEqual(admin);
+        expect(admins().map((one: any) => one.node)).not.toContain(stranger);
+        await unchanged(read);
         // The unit that loads the table at boot is off. The Node says so with its next report.
         const unit = "orbit-agent-firewall.service";
         exec(w, node, ["systemctl", "disable", unit]);
-        const drift = () => ok("GET", "/nodes/" + node).data.drift.items.find((item: any) => item.family === "firewall").drift ?? [];
         await until("the drift of the unit", 90, () => drift().includes("firewall.boot_unit_disabled"), true);
-        refuse([[409, "firewall.boot_unit_disabled", "PUT", path, { access: "strict" }]], () => [policy(), revision()]);
+        refuse([[409, "firewall.boot_unit_disabled", "PUT", path, { access: "strict" }]], () => [
+          policy(),
+          preview().access.applied_revision,
+        ]);
         exec(w, node, ["systemctl", "enable", unit]);
-        await until("no drift", 90, () => !drift().length, true);
+        await reported(read, "legacy");
       }
 
       // The Node cannot reach the Hub with the other table, and puts the one it had back by itself.
@@ -210,10 +233,13 @@ systemd-run --quiet --unit=proof-listen-${denied} socat TCP4-LISTEN:${denied},re
           `systemd-run --quiet --unit=proof-held bash -c 'exec 3<>/dev/tcp/${w.ips[node]}/${undeclared}; echo open >/run/proof-held; while echo x >&3 && read -r -t 5 -u 3 _; do sleep 0.2; done; echo ended >/run/proof-held'`,
         );
         await until("the stranger's connection", 10, () => script(w, stranger, "cat /run/proof-held 2>/dev/null || true") === "open");
+        const before = await unchanged(read);
         const op = await to("strict");
-        expect(op.result).toEqual({ access: "strict", revision: revision(), changed: true });
+        expect(op.result).toEqual({ access: "strict", revision: expect.any(Number), changed: true });
+        expect(op.result.revision).toBeGreaterThan(before);
         await until("its end", 30, () => script(w, stranger, "cat /run/proof-held") === "ended");
-        await admits("strict");
+        await admits("strict", op.result.revision);
+        expect(preview().admin.map((one: any) => one.node)).toContain(consumer);
         expect(preview().rules.map((rule: any) => rule.action).sort()).toEqual(["allow", "deny"]);
         const again = await to("strict");
         expect(again.result).toEqual({ ...op.result, changed: false });
@@ -241,14 +267,15 @@ nft delete table inet orbit_firewall`,
           script(w, node, "systemctl start orbit-agent", 60);
         }
         await online(node);
-        await until("the settled firewall", 60, () => preview().access.in_sync, true);
         await admits("strict");
       }
 
       async function returns() {
+        const before = await unchanged(read);
         const op = await to("legacy");
-        expect(op.result).toEqual({ access: "legacy", revision: revision(), changed: true });
-        await admits("legacy");
+        expect(op.result).toEqual({ access: "legacy", revision: expect.any(Number), changed: true });
+        expect(op.result.revision).toBeGreaterThan(before);
+        await admits("legacy", op.result.revision);
         outcomes.push({ id: "returned", lane: "N", status: "ok", code: "legacy" });
       }
 
@@ -268,5 +295,5 @@ nft delete table inet orbit_firewall`,
         },
       );
     }, { restarts: [node] }),
-  480000,
+  600000,
 );

@@ -8,7 +8,7 @@ use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
 use orbit_proto::firewall::{
     Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
-    Snapshot,
+    Snapshot, Unconfirmed,
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
@@ -57,6 +57,8 @@ pub struct Node {
     /// Another change has its turn whenever it is asked, or its table waits for the Hub.
     pub busy: bool,
     pub pending: bool,
+    /// Where it stands with a changed table of its own, in its report and its answer alike. One that it put back leaves it at rest.
+    pub unconfirmed: Option<Unconfirmed>,
     /// What it answers to a cancellation of an order it does not know. None knows no such call.
     pub cancels: Option<rpc::CancelOrderReply>,
 }
@@ -224,6 +226,7 @@ impl Node {
             ssh_ports: Some(self.ssh()),
             access: self.tells_access.then(|| self.access()),
             switch: self.switch.clone(),
+            unconfirmed: self.unconfirmed,
             pending: self.pending,
             busy: self.busy,
         }))
@@ -276,6 +279,7 @@ pub fn announce_access(state: &AppState, node: &str) {
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
+    let unconfirmed = agent.firewall(node, |firewall| firewall.unconfirmed);
     let (applied, ssh_ports, access, switch) = agent.firewall(node, |firewall| {
         let applied = firewall.applied().filter(|_| !firewall.earlier);
         let access = firewall.tells_access.then(|| firewall.access());
@@ -290,7 +294,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         detected_mode: Some(PolicyMode::Enforce),
         transport_ports: Some(state.firewall_ports.transport()),
         in_sync: Some(true),
-        unconfirmed: None,
+        unconfirmed,
         emergency_open: None,
         unsettled: Default::default(),
         revoking: false,

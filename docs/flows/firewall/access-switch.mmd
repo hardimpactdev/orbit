@@ -13,6 +13,7 @@ sequenceDiagram
   %%> - `node:firewall-access:set` recorded the queued Operation. Strict access first waits for every Operation that uses a path to the node already
   %%> Requirements:
   %%> - those of `node:firewall-access:set`, except that the node itself now says what it holds
+  %%> - for strict access, no firewall change of the node is unconfirmed: neither by its last report nor by what it answers now. One that the node put back counts until somebody settles it
   %%> - no rule change and no other switch of the node is queued or runs
   GW->>N: Bring it to what the Hub wants already<br/>firewall.list · firewall.apply when it differs
   N-->>GW: Confirmed access, snapshot, last switch

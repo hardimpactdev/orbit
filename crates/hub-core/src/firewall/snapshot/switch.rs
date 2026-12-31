@@ -43,6 +43,10 @@ pub const RULES_UNFINISHED: &str = "firewall.rules_unfinished";
 pub const LISTENER_UNRESOLVED: &str = "firewall.listener_unresolved";
 /// The node did not say whether its table is the confirmed one.
 const TABLE_UNKNOWN: &str = "firewall.table_unknown";
+/// The node's table is not the confirmed one.
+const TABLE_DRIFTED: &str = "firewall.table_drifted";
+/// The node could not have a changed table confirmed, or has yet to.
+const UNCONFIRMED: &str = "firewall.unconfirmed";
 /// The node is not connected.
 const OFFLINE: &str = "node.offline";
 /// Another firewall Operation of the node is open.
@@ -376,11 +380,9 @@ fn settled_firewall(state: &AppState, node: &db::Node, when: When) -> Result<(),
     };
     let ports = judged.then(|| state.firewall_ports.transport());
     let drift = firewall_drift(&firewall, ports, snapshot);
-    let is_passing = |code: &&'static str| {
-        !judged && matches!(*code, "firewall.table_drifted" | "firewall.unconfirmed")
-    };
     let mut codes = drift.codes;
-    codes.retain(|code| !is_passing(code));
+    // The node answers itself whether it holds its confirmed table now. A change that it put back stays until somebody settles that.
+    codes.retain(|code| judged || *code != TABLE_DRIFTED);
     if judged && drift.unverifiable && codes.is_empty() {
         codes.push(TABLE_UNKNOWN);
     }
@@ -596,11 +598,24 @@ async fn begin<'a>(
             (held, report.access.filter(|held| *held == numbered.access))
         }
     };
-    if access == Access::Strict && !report.in_sync {
-        return Err(JobError::coded(
-            "firewall.table_drifted",
-            format_args!("the table of node {node} is not the one it confirmed; converge the node"),
-        ));
+    if access == Access::Strict {
+        // Its last report can be from before the change that this switch waited for.
+        if report.unconfirmed.is_some() {
+            return Err(JobError::coded(
+                UNCONFIRMED,
+                format_args!(
+                    "node {node} has a firewall change that the Hub did not confirm; converge the node"
+                ),
+            ));
+        }
+        if !report.in_sync {
+            return Err(JobError::coded(
+                TABLE_DRIFTED,
+                format_args!(
+                    "the table of node {node} is not the one it confirmed; converge the node"
+                ),
+            ));
+        }
     }
     let (Some(former), Some(former_access)) = (former, former_access) else {
         return Err(unknown(node));

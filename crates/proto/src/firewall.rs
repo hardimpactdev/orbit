@@ -61,6 +61,10 @@ pub struct Report {
     /// The last switch of the access that the node began. None before the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch: Option<switch::Progress>,
+    /// Where the node stands with a table that differs from its last confirmed one, as [`FirewallState::unconfirmed`]. One that was put back
+    /// leaves the node at rest, so nothing else here tells of it. None also from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<Unconfirmed>,
     /// A changed table is on record that is neither kept nor put back yet, also one that a crash left behind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
@@ -473,7 +477,7 @@ mod tests {
         });
         let earlier: Report = serde_json::from_value(listed.clone()).unwrap();
         assert_eq!((earlier.access, &earlier.switch), (None, &None));
-        assert!(earlier.is_stable());
+        assert!(earlier.is_stable() && earlier.unconfirmed.is_none());
         // Nothing of it is sent when there is nothing to say, so an earlier Hub reads the same.
         assert_eq!(serde_json::to_value(&earlier).unwrap(), listed);
         let earlier_state: FirewallState = serde_json::from_value(state.clone()).unwrap();
@@ -500,6 +504,7 @@ mod tests {
         let report = Report {
             access: Some(Access::Legacy),
             switch: Some(progress.clone()),
+            unconfirmed: Some(Unconfirmed::Reverted),
             pending: true,
             busy: true,
             ..earlier
@@ -507,6 +512,7 @@ mod tests {
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["access"], "legacy");
         assert_eq!(value["switch"], encoded);
+        assert_eq!(value["unconfirmed"], "reverted");
         assert!(value["pending"] == true && value["busy"] == true);
         assert_eq!(serde_json::from_value::<Report>(value).unwrap(), report);
         assert!(!report.is_stable());
