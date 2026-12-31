@@ -781,6 +781,38 @@ const runners = async () => {
     if (address.includes("refused") && !heads("Runners").some((head) => /^At \d\d:\d\d$/.test(head))) fail("agree", "the list does not say that it is old", where);
   }
 
+  // What waits and the runners are two things, 12px from each other, and one plain list while nothing waits. Only the
+  // headings of the table that one is in stay on top.
+  const reached = new Set();
+  for (const [state, address, groups] of [["ready", "", 2], ["all clear", "", 2], ["15 machines", "", 2], ["ready", own("all idle"), 0]]) {
+    await show(address, state);
+    const where = address ? "all idle" : state;
+    const found = all(".mcx-runners-group");
+    if (found.length !== groups) fail("two groups", `${found.length} groups, not ${groups}`, where);
+    if (!groups) continue;
+    const [first, second] = found.map((group) => group.getBoundingClientRect());
+    if (Math.abs(second.top - first.bottom - 12) > 0.5) fail("two groups", `${second.top - first.bottom}px between them, not 12`, where);
+    const [body, bar] = [document.querySelector(".mc-page .mcx-body"), document.querySelector(".mc-page .mcx-list-bar")];
+    // As in a low window, so that both are long enough to scroll
+    body.style.cssText = "flex: none; height: 400px";
+    // Where the bar ends once it stays on top itself
+    const edge = body.getBoundingClientRect().top + bar.getBoundingClientRect().height;
+    const onTop = () => found.filter((group) => Math.abs(group.querySelector("th").getBoundingClientRect().top - edge) < 1).map((group) => group.getAttribute("aria-label")).join();
+    // Into the middle of each
+    for (const group of found) {
+      const row = group.querySelector("tbody tr:nth-child(2)") ?? group.querySelector("tbody tr");
+      const [before, want] = [body.scrollTop, row.getBoundingClientRect().top - edge - 16];
+      body.scrollTop += want;
+      await settle();
+      if (body.scrollTop - before < want - 1) continue;
+      reached.add(group.getAttribute("aria-label"));
+      if (onTop() !== group.getAttribute("aria-label")) fail("headings", `in "${group.getAttribute("aria-label")}" the headings on top are of "${onTop()}"`, where);
+    }
+    body.scrollTop = 0;
+    body.style.cssText = "";
+  }
+  if (reached.size !== 2) fail("headings", `only "${[...reached].join()}" was long enough to scroll`);
+
   // A line shows its part of the rows, and a name narrows the list until it is pressed again
   await show("");
   const line = lines("Runners").find((entry) => text(entry).startsWith("mac-1"));
@@ -839,11 +871,11 @@ const heights = async (view) => {
   await settle();
   const rows = [...document.querySelectorAll(".mc-page .mcx-table tbody tr")];
   if (!rows.length) problems.push({ rule: "row height", what: "no rows", where: view });
-  for (const [at, row] of rows.entries()) {
+  for (const row of rows) {
     const line = row.querySelector(".mcx-row-detail");
     const height = row.getBoundingClientRect().height;
     // The last one has no line under it, which shows where its words make it higher
-    const want = !line ? 31 : at === rows.length - 1 ? 47 : 48;
+    const want = !line ? 31 : row === row.parentElement.lastElementChild ? 47 : 48;
     if (line && !line.textContent.trim()) problems.push({ rule: "row height", what: "room for a second line that has no words", where: view });
     else if (Math.abs(height - want) > 0.1) problems.push({ rule: "row height", what: `a row ${height}px high, not ${want}`, where: `${view}: ${row.textContent.slice(0, 40)}` });
   }
@@ -963,8 +995,8 @@ export function pageJobs({ results, crashes }) {
             await visit(page, view, width, `view=${view}${theme}`, width === 1500 ? view : "");
             // The detail that a click on the first row opens.
             const opened = await page.evaluate(`(async () => {
-              // Of two tables the last one is the page's own: over it stands what waits
-              const row = document.querySelector(".mc-page .mcx-table:not(:has(+ .mcx-table)) .mcx-open");
+              // Over the runners stands what waits, which leads to another page
+              const row = document.querySelector('.mc-page table[aria-label="Runners"] .mcx-open') ?? document.querySelector(".mc-page .mcx-open");
               row?.click();
               await settle();
               return row ? location.search.slice(1) : "";

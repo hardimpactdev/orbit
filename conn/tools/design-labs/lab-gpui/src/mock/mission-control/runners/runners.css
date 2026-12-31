@@ -87,12 +87,20 @@
 .mcx-runners-quiet {
   color: var(--muted);
 }
-/* What waits ends with a line, where the runners begin. */
-.mcx .mcx-body-rows > .mcx-table:has(+ .mcx-table) tbody tr:last-child td {
-  border-bottom: 1px solid var(--row-line);
+/* What waits and the runners are two things: each under its title, with the room between them that groups have. */
+.mcx-runners-group {
+  --mcx-text: var(--recording-start);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
 }
-.mcx .mcx-body-rows > .mcx-table:has(+ .mcx-table) tbody tr:last-child:not(:has(.mcx-row-detail)) td {
-  padding-bottom: 0;
+.mcx-runners-group + .mcx-runners-group {
+  margin-top: 12px;
+}
+/* Under a title they are as high as in any group, not as right under a bar. */
+.mcx .mcx-body > section.mcx-runners-group > .mcx-table th {
+  height: var(--mcx-head);
+  padding-bottom: 1px;
 }
 /* What is not in the list. */
 .panel .mcx-runners-end {

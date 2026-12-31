@@ -978,7 +978,7 @@ Still being designed. [The page](http://127.0.0.1:5800/?panel=mission-control&vi
 - **Jobs:** how many ran, the failed ones in red with their share, and the workflows in which they failed. A name leads to the workflow.
 - **Longest wait:** how long a job had to wait for a machine at most, for which kind, and whether it still does. Its chart has the longest wait of the jobs that came in each part of the period. "For a Mac" shows only these runners in the list, and a second press all again. Without a runner of one's own the row is not there.
 - **List bar:** search (name, system, node, label, workflow, pull request); Runners and Workflows as a switch over one list; System.
-- **Waiting now,** over the runners, only while something waits for a minute or cannot start: the job with its pull request, what it waits for ("mac-3, offline" amber, or "A free Mac, in about 3m"), and for how long. Five lines, then how many more. What cannot start comes first, then the longest wait.
+- **Waiting now,** a group of its own over the runners, only while something waits for a minute or cannot start. Then both have a title with their count, 12px from each other as [groups](#what-they-share) are; else the runners are one plain list. Only the headings of the table one is in stay on top. It has the job with its pull request, what it waits for ("mac-3, offline" amber, or "A free Mac, in about 3m"), and for how long. Five lines, then how many more. What cannot start comes first, then the longest wait.
 - **GitHub's own machines** are a sentence under the list: how many more jobs they ran, and how many they run now. So are runners that nobody saw for a week: they are only names at GitHub, no trouble of today, and count nowhere.
 
 | Column | Width | From | Content |

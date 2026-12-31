@@ -9,7 +9,7 @@ import { count, plural } from "../recording/words";
 import { EmptyState, Failed, Filter, Loading, Missing, Page, PanelBarButton, type PageProps } from "../shared";
 import { MINUTE, type System } from "./fixture";
 import { useKnown } from "./known";
-import { lineOf, matches, RunnerList, WaitingList, WorkflowList, type RunnerLine } from "./Lists";
+import { Group, lineOf, matches, RunnerList, waitingIn, WaitingList, WorkflowList, type RunnerLine } from "./Lists";
 import { goneSince, isForgotten, isRunning, ownRunners, recordsOf, SYSTEMS, type Known, type WorkflowRecord } from "./reading";
 import { RunnerDetail } from "./RunnerDetail";
 import { systemOf } from "./schedule";
@@ -62,6 +62,12 @@ export default function RunnersPage({ item, section, open }: PageProps) {
   const byWorkflow = section === "workflows" || !own.length;
   const links = byWorkflow ? workflows : runners;
   const { span } = PERIODS[fleet.period];
+  const queue = waitingIn(known);
+  const lines = own
+    .filter((entry) => !system || entry.system === system)
+    .map((entry) => lineOf(entry, didOf(entry, tally, known, history), known))
+    .filter(({ runner: entry, job }) => matches(search, entry.name, entry.system, entry.nodeId, ...entry.labels, job?.workflow.name, job && refOf(job.run)));
+  const list = <RunnerList lines={lines} known={known} span={span} marks={runners.list} open={open} empty="No runner matches." />;
   return (
     <Page
       label="Runners"
@@ -96,15 +102,14 @@ export default function RunnersPage({ item, section, open }: PageProps) {
         />
       ) : (
         <>
-          <WaitingList known={known} open={open} />
-          <RunnerList
-            lines={own.filter((entry) => !system || entry.system === system).map((entry) => lineOf(entry, didOf(entry, tally, known, history), known)).filter(({ runner: entry, job }) => matches(search, entry.name, entry.system, entry.nodeId, ...entry.labels, job?.workflow.name, job && refOf(job.run)))}
-            known={known}
-            span={span}
-            marks={runners.list}
-            open={open}
-            empty="No runner matches."
-          />
+          {queue.length > 0 && <WaitingList waiting={queue} known={known} open={open} />}
+          {queue.length > 0 ? (
+            <Group title="Runners" count={lines.length}>
+              {list}
+            </Group>
+          ) : (
+            list
+          )}
           <Rest known={known} hosted={hostedOf(tally, history)} span={span} open={open} />
         </>
       )}

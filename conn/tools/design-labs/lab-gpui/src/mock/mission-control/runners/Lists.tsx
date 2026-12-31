@@ -14,6 +14,16 @@ export const matches = (search: string, ...values: readonly (string | undefined)
   const words = search.trim().toLowerCase();
   return !words || values.some((value) => value?.toLowerCase().includes(words));
 };
+/** A list under its title, as groups have it on other pages. Its headings stay on top while one is in it. */
+export const Group = ({ title, count: many, children }: { title: string; count: number; children: ReactNode }) => (
+  <section className="mcx-list mcx-runners-group" aria-label={title}>
+    <div className="mcx-group-head">
+      <h3>{title}</h3>
+      <small>{many}</small>
+    </div>
+    {children}
+  </section>
+);
 const Quiet = ({ children }: { children: ReactNode }) => <span className="mcx-runners-quiet">{children}</span>;
 
 /* What waits. */
@@ -26,14 +36,13 @@ const reason = ({ missing, turn = 0, job }: Waiting) => {
   if (!missing.length) return `A runner with the label ${(job.asks as readonly string[]).at(-1)}`;
   return `${missing.map(({ name }) => name).join(" or ")}, offline`;
 };
-export function WaitingList({ known, open }: { known: Known; open: PageProps["open"] }) {
-  const waiting = queueOf(known).waiting.filter(({ job, missing }) => missing || waitOf(job, known.known) >= WAITS);
-  if (!waiting.length) return null;
+export const waitingIn = (known: Known) => queueOf(known).waiting.filter(({ job, missing }) => missing || waitOf(job, known.known) >= WAITS);
+export function WaitingList({ waiting, known, open }: { waiting: readonly Waiting[]; known: Known; open: PageProps["open"] }) {
   const rest = waiting.slice(LINES);
   const columns: readonly Column<Waiting>[] = [
     {
       key: "job",
-      label: "Waiting now",
+      label: "Job",
       flex: true,
       cell: ({ job }) => (
         <span className="mcx-runners-now">
@@ -46,14 +55,14 @@ export function WaitingList({ known, open }: { known: Known; open: PageProps["op
     { key: "waited", label: "Waited", width: "88px", align: "end", cell: ({ job }) => about(waitOf(job, known.known)) },
   ];
   return (
-    <>
+    <Group title="Waiting now" count={waiting.length}>
       <Table label="Waiting now" columns={columns} rows={waiting.slice(0, LINES)} rowId={({ job }) => String(job.id)} onOpen={({ job }) => open(placeOf(job.run, job.workflow.id))} detail={(entry, out) => out.includes("for") && `Waits for ${reason(entry).replace(/^A /, "a ")}`} />
       {rest.length > 0 && (
         <p className="mcx-runners-end">
           {rest.length} more, the longest for {about(waitOf(rest[0]!.job, known.known))}.
         </p>
       )}
-    </>
+    </Group>
   );
 }
 
