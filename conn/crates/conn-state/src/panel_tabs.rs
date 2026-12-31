@@ -87,7 +87,7 @@ fn next_terminal_request() -> u64 {
 }
 
 /// FNV-1a: a tab's identity must not change with the build that computes it.
-fn stable_hash(text: &str) -> u64 {
+pub(crate) fn stable_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
