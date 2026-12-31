@@ -5,7 +5,9 @@ use chrono::Utc;
 use orbit_hub_core::development_mail;
 use serde_json::Value;
 
-use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
+use super::{
+    CADDY_ROLES, claim_send, clear_departed, converge_locked, normalize_domain, paths, send_sites,
+};
 use crate::{
     AppState,
     db::{
@@ -132,7 +134,10 @@ impl Desired {
         candidate.domain = self.domain;
         candidate.upstream = Some(self.upstream);
         let candidates = std::slice::from_ref(&candidate);
-        converge_locked(state, &self.node, candidates, Some(step)).await?;
+        clear_departed(state, &self.node).await?;
+        let admission = Box::pin(paths::open_routed_member(state, &self.node)).await?;
+        send_sites(state, &self.node, candidates, Some(step)).await?;
+        drop(admission);
         if changed {
             routes::activate_mailpit(&candidate, Utc::now())
                 .await

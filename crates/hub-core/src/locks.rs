@@ -11,6 +11,8 @@
 //!   end releases it ([`crate::db::finish_operation`]); after a Hub restart, resume registers it again from the
 //!   stored input. Admission asks whether a holder of certain kinds holds a key ([`Locks::held_by`]).
 //!
+//! Beside the keys, the map orders the firewall paths to a node and the switches of that node to strict access: see [`paths`].
+//!
 //! A waiter waits on the map itself: every release wakes every waiter, which checks again ([`Locks::claim`],
 //! [`Locks::wait_free`]). It never sleeps on a timer.
 //!
@@ -27,6 +29,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::node_id::NodeId;
+
+pub mod paths;
 
 /// Ownership mode for a resource in the Hub's FIFO lock map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +157,7 @@ struct LockState {
     queues: HashMap<Key, Vec<QueueEntry>>,
     queued_ops: HashMap<Uuid, QueuedOp>,
     next_seq: u64,
+    paths: paths::Order,
 }
 
 struct Inner {
@@ -661,6 +666,7 @@ impl Locks {
                     }
                 }
             }
+            state.paths.release(id);
             promote_waiters(&mut state);
         }
         self.changed();

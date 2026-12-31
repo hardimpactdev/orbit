@@ -358,10 +358,13 @@ impl Records {
     /// # Errors
     ///
     /// As [`Self::load`], and why `change` fails.
-    pub(super) async fn planned(
+    pub(super) async fn planned<C>(
         state: &AppState,
-        change: impl AsyncFnOnce() -> db::Result<()>,
-    ) -> Result<Self, JobError> {
+        change: impl FnOnce() -> C,
+    ) -> Result<Self, JobError>
+    where
+        C: Future<Output = db::Result<()>>,
+    {
         let mut planned = None;
         let read = db::transaction(async |_| {
             change().await?;
@@ -1438,6 +1441,23 @@ impl Records {
                 && !self.fleet.removing.contains(&other.name)
         });
         Ok(everyone.filter_map(there).collect())
+    }
+
+    /// Every address that a connection from the node `name` can come from, as far as the records tell.
+    pub(super) fn addresses_of(&self, name: &str) -> Vec<IpAddr> {
+        let Some(node) = self.node(name) else {
+            return Vec::new();
+        };
+        let zones = [Zone::Wireguard, Zone::ClusterLan].map(|zone| address(node, zone));
+        let all = zones.into_iter().chain([literal(&node.host)]);
+        all.flatten().collect()
+    }
+
+    /// The paths that `operation` holds open, without those of what it left unfinished.
+    pub(super) fn held_by(&self, operation: Uuid) -> Vec<Opening> {
+        let own = self.held.iter();
+        let own = own.filter(|held| held.operation == operation && held.unfinished.is_none());
+        own.map(|held| held.opening.clone()).collect()
     }
 
     /// The address of the node of `opening` in its zone.

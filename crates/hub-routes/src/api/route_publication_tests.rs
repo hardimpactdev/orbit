@@ -2695,3 +2695,56 @@ fn a_restart_during_the_wait_leaves_the_site_and_its_way() {
 fn a_restart_after_caddy_took_the_change_restores_the_site() {
     restart_during_a_change(true);
 }
+
+/// The backend's node is about to get strict access, and its private address is only the host that it was enrolled with. The Caddy gets no
+/// site before that is over. When the node keeps legacy access, its operator's deny counts for the Route that waited.
+#[test]
+fn a_route_waits_for_the_switch_of_a_backend_known_by_its_host_alone() {
+    use orbit_hub_core::firewall::fake;
+
+    with_hub(async |s, agent| {
+        proxy_node(&agent, Some("10.44.0.11")).await;
+        enrolled(&agent, "services", Some("10.44.0.10")).await;
+        db::sql("UPDATE nodes SET host = '10.0.0.5', lan_ip = NULL WHERE name = 'services'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        agent.keep_firewall("services", fake::Node::default());
+        crate::presence::test_come_online(&s, "services", Utc::now())
+            .await
+            .unwrap();
+        fake::make_switchable(&s, "services").await;
+        agent.firewall("services", |f| {
+            f.reverts = Some(("firewall.unconfirmed", "no answer"));
+        });
+        let publish = async |domain: &'static str| {
+            let before = caddy_orders(&agent);
+            let switch = fake::queue_strict(&s, "services").await;
+            let hub = s.clone();
+            let published = laravel::task::spawn(async move {
+                proxy(&hub, domain, "edge", "http://10.0.0.5:9000").await
+            });
+            fake::until_waiting(1).await;
+            assert_eq!(
+                caddy_orders(&agent),
+                before,
+                "no site before the switch is over"
+            );
+            let switched = switch.ends(&s).await;
+            assert_eq!(switched.status, db::Status::Failed, "{switched:?}");
+            published.await.unwrap()
+        };
+        succeeded(&publish("open.orbit").await);
+
+        rule("services", "deny", "9000", "10.44.0.11").await;
+        let before = caddy_orders(&agent);
+        refused(
+            &publish("denied.orbit").await,
+            "denies 9000/tcp to 10.44.0.11",
+        );
+        assert_eq!(caddy_orders(&agent), before);
+        let route = rdb::by_domain("denied.orbit").await.unwrap().unwrap();
+        assert_eq!(route.status, "failed");
+    });
+}

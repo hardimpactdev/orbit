@@ -5548,3 +5548,6 @@ async fn a_clone_with_a_public_domain_waits_for_the_web_ports(app: Application) 
     assert_eq!(sites_sent(agent, "three"), ["three.example.test"]);
     assert!(is_public(&s, "three").await);
 }
+
+#[path = "transfer_switch_tests.rs"]
+mod switch_order;

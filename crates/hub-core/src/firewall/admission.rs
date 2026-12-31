@@ -91,11 +91,38 @@ pub(super) fn matches(rule: &impl Filter, port: &str, protocol: &str, source: &s
 }
 
 /// What the first of the `ordered` rules that matches everything from `source` says about it; none when no rule does.
-fn ruled(rules: &[FirewallRule], port: &str, protocol: &str, source: &str) -> Option<bool> {
+fn ruled(rules: &[impl Filter], port: &str, protocol: &str, source: &str) -> Option<bool> {
     let mut matching = rules
         .iter()
         .filter(|rule| matches(*rule, port, protocol, source));
     matching.next().map(Filter::allows)
+}
+
+/// Whether an operator's `rules` leave TCP or UDP `port` of a node with legacy access open to each of `sources`, or, with none, to
+/// everyone. Such a node lets everything through that no rule denies. The rules know no zone, so it does not matter which one that is.
+///
+/// # Errors
+///
+/// Which rule stops it, for the caller's error text.
+pub(super) fn denies_none(
+    rules: Vec<Rule>,
+    (port, protocol): (u16, Protocol),
+    sources: &[IpAddr],
+) -> Result<(), String> {
+    let protocol = named(protocol);
+    let number = port.to_string();
+    let held = rules.into_iter().filter(|rule| rule.held == Some(true));
+    let rules = ordered(held.collect());
+    let denied = |source: &str| ruled(&rules, &number, protocol, source) == Some(false);
+    let who = match sources {
+        [] => denied(EVERYONE).then(|| "everyone".to_owned()),
+        some => some.iter().map(ToString::to_string).find(|ip| denied(ip)),
+    };
+    who.map_or(Ok(()), |who| {
+        Err(format!(
+            "an operator rule denies {number}/{protocol} to {who}"
+        ))
+    })
 }
 
 /// Whether an exposure of `snapshot` lets a connection from `source`, or from everyone, through `opening` at the address `at`.

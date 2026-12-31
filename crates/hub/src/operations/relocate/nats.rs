@@ -313,9 +313,10 @@ async fn transfer(m: &Movement) -> JobResult {
         .url
         .clone()
         .ok_or("the relocation names no broker URL")?;
-    if load_step(SOURCE_STAGED).await?.is_none() {
-        paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?;
-    }
+    let admission = match load_step(SOURCE_STAGED).await? {
+        None => Some(paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?),
+        Some(_) => None,
+    };
     let deadline = deadline().await?;
     let stage = |side| BrokerHandoffStage {
         operation_id: m.id,
@@ -353,6 +354,7 @@ async fn transfer(m: &Movement) -> JobResult {
         .as_str()
         .ok_or("invalid recorded source stage")?
         .to_owned();
+    drop(admission);
     once(DESTINATION_STAGED, async {
         let stage = stage(BrokerHandoffSide::Destination {
             source: plan.listen(),

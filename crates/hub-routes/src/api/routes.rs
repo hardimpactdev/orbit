@@ -28,7 +28,7 @@ use chrono::Utc;
 use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
 use orbit_hub_core::firewall::paths;
-use orbit_proto::{action, firewall::exposure::Access};
+use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1212,7 +1212,7 @@ impl Change {
         let routes = std::slice::from_ref(&route);
         let send = if matches!(self, Self::Update { switch: true, .. }) {
             let _send = claim_send(state, &route.node).await?;
-            admit(state, &route.node, routes).await?;
+            let _admission = admit(state, &route.node, routes).await?;
             let upstream = route.upstream.clone().ok_or("proxy upstream missing")?;
             operations::send_step(
                 state,
@@ -1885,19 +1885,44 @@ pub async fn publish_step(
     step: &str,
 ) -> JobResult {
     let _send = claim_send(state, node).await?;
-    admit(state, node, candidates).await?;
+    let _admission = admit(state, node, candidates).await?;
     send_sites(state, node, candidates, Some(step)).await
 }
 
-/// Makes sure that `node` can serve the `candidates`. The caller holds the node's RouteSend claim until it sent them, so nothing
-/// changes in between where this Caddy dials.
-async fn admit(state: &AppState, node: &str, candidates: &[Route]) -> Result<(), JobError> {
+/// [`converge_step`] on the node that `instance` moved to with its Routes, which are on record there already. Its Caddy gets none of
+/// them while the node is about to get strict access, nor before everyone gets through to a public one.
+///
+/// # Errors
+///
+/// [`paths::NOT_OPEN`] when they do not. The node then serves what it did.
+pub async fn converge_moved(state: &AppState, node: &str, instance: i64, step: &str) -> JobResult {
+    let _send = claim_send(state, node).await?;
     clear_departed(state, node).await?;
-    for route in candidates {
-        // Callers nest this deep: its state stays off their stack.
-        Box::pin(paths::open_route(state, route)).await?;
-    }
-    Ok(())
+    let routes = rdb::for_instance(instance).await.map_err(db_err)?;
+    let served = |route: &&Route| route.node == node && route.status == "active";
+    let served: Vec<&Route> = routes.iter().filter(served).collect();
+    let public = served.iter().any(|route| route.publication == "public");
+    let _admission = match served.is_empty() {
+        false => Some(Box::pin(paths::open_moved_routes(state, node, public)).await?),
+        true => None,
+    };
+    send_sites(state, node, &[], Some(step)).await
+}
+
+/// Makes sure that `node` can serve the `candidates`, a private one also through the Router of its Cluster. The caller holds the node's
+/// RouteSend claim until it sent them, so nothing changes in between where this Caddy dials, and the answer as long, so no node on the
+/// way gets strict access in between.
+async fn admit(
+    state: &AppState,
+    node: &str,
+    candidates: &[Route],
+) -> Result<paths::Admission, JobError> {
+    clear_departed(state, node).await?;
+    let private = candidates
+        .iter()
+        .any(|route| route.publication == "private");
+    // Callers nest this deep: its state stays off their stack.
+    Box::pin(paths::open_routes(state, node, candidates, private)).await
 }
 
 /// Holds the Cluster of `member` for a change of `route` that its Router and DNS follow. The Router has to reach the member before
@@ -1915,14 +1940,14 @@ async fn hold_cluster<'a>(
 }
 
 /// Holds the Cluster of a private `route` for a change that its Router and DNS have nothing to follow in, such as another upstream or
-/// Instance. Visitors come through the Router all the same, so a node with strict access has to admit it. One with legacy access
-/// does, and holds nothing up.
+/// Instance. Visitors come through the Router all the same, so a node that has strict access, or is about to get it, has to admit it.
+/// One with legacy access does, and holds nothing up.
 async fn hold_member(
     state: &AppState,
     route: &Route,
 ) -> Result<Option<crate::locks::Claim>, JobError> {
     let node = db::get_node(&route.node).await.map_err(db_err)?;
-    let strict = node.is_some_and(|node| node.firewall.access == Access::Strict);
+    let strict = node.is_some_and(|node| paths::may_be_strict(state, &node));
     if route.publication != "private" || !strict {
         return Ok(None);
     }

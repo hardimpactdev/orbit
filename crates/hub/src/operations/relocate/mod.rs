@@ -376,6 +376,7 @@ impl Movement {
             to,
             ..
         } = self;
+        let mut admission = None;
         if load_step(PREPARING).await?.is_none() {
             if !self.local_source {
                 require_online(state, from).await?;
@@ -383,7 +384,7 @@ impl Movement {
             require_online(state, to).await?;
             if self.playbook.moves_row() {
                 // Before the first step: a resumed job may reach neither node while the fleet is between the two.
-                paths::open_moving_role(state, role, from, to).await?;
+                admission = Some(paths::open_moving_role(state, role, from, to).await?);
             }
         }
         record_step(PREPARING, &json!({})).await?;
@@ -392,6 +393,7 @@ impl Movement {
         } else {
             Value::Null
         };
+        drop(admission);
         let registry = self.playbook.transfer(self).await?;
         let watch = self.playbook.verify(self).await?;
         let mut result =

@@ -10,7 +10,8 @@
 //! - `instance.rollback`: the retained `old` serves again (`instance.rollback`), then the readback.
 //!
 //! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Hub
-//! records what really serves. The worker node of a split Instance is told too: it keeps the grants of the release that
+//! records what really serves. A deploy and a rollback open the way to everything the Instance attaches before their first order, and wait
+//! there for a node that is about to get strict access; from then until the readback none gets it ([`Given::open`]). The worker node of a split Instance is told too: it keeps the grants of the release that
 //! serves and ends the others ([`settle_grants`]).
 //!
 //! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow
@@ -40,6 +41,7 @@ use super::{
     JobResult, current_operation, db_err, load_step, record_step, require_online, send_action,
     send_step,
 };
+use crate::firewall::paths;
 use crate::locks::{Key, ResourceKind};
 use crate::presets;
 use crate::split_services::{self, SplitPeers};
@@ -358,7 +360,22 @@ pub async fn deploy(
     }
     let routes = release_routes(i).await?;
     // A deploy step, such as a migration, and the new release's first request use what the Instance attaches.
-    let given = Given::open(state, i).await?;
+    let (given, admission) = Given::open(state, i).await?;
+    // One admission for the whole release: it quiesces a worker, or prepares a release, and then none of its orders waits for a switch.
+    let job = deploy_given(state, i, p, &commit, routes, given, started);
+    paths::during(admission, Box::pin(job)).await
+}
+
+/// The rest of [`deploy`], with the ways to everything that is `given` open.
+async fn deploy_given(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    commit: &str,
+    routes: Vec<Value>,
+    given: Given,
+    started: Instant,
+) -> JobResult {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
@@ -374,7 +391,7 @@ pub async fn deploy(
             worker_node,
             peers,
             &operation,
-            &commit,
+            commit,
             routes,
             given,
         )
@@ -385,7 +402,7 @@ pub async fn deploy(
             state,
             ReleaseFinish {
                 instance: i,
-                commit: &commit,
+                commit,
                 prepared: &prepared,
                 started,
                 capacity: Some(capacity),
@@ -401,7 +418,7 @@ pub async fn deploy(
     let t = Instant::now();
     reserve(state, i, &operation).await?;
     let capacity = t.elapsed();
-    let released = release(state, i, p, &commit, routes, given).await;
+    let released = release(state, i, p, commit, routes, given).await;
     // The release ended: its preparation and candidate hold nothing the node's figures do not show.
     cdb::free(&operation).await.map_err(db_err)?;
     let (prepared, res, given) = released?;
@@ -409,7 +426,7 @@ pub async fn deploy(
         state,
         ReleaseFinish {
             instance: i,
-            commit: &commit,
+            commit,
             prepared: &prepared,
             started,
             capacity: Some(capacity),
@@ -1307,12 +1324,26 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     })?;
     let routes = release_routes(&i).await?;
     // The retained release comes back with the access of today.
-    let given = Given::open(state, &i).await?;
+    let (given, admission) = Given::open(state, &i).await?;
+    let job = roll_back_given(state, &i, &p, &old, routes, given, started);
+    paths::during(admission, Box::pin(job)).await
+}
+
+/// The rest of [`roll_back`], with the ways to everything that is `given` open.
+async fn roll_back_given(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    old: &str,
+    routes: Vec<Value>,
+    given: Given,
+    started: Instant,
+) -> JobResult {
     if let Some(worker_node) = i.worker_node.as_deref() {
-        return roll_back_split(state, &i, &p, worker_node, &old, routes, given, started).await;
+        return roll_back_split(state, i, p, worker_node, old, routes, given, started).await;
     }
-    let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
-    let mut params = match plan(&i, &p, &old, routes, &prepared, &given.web).await {
+    let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
+    let mut params = match plan(i, p, old, routes, &prepared, &given.web).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -1322,13 +1353,13 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
-    given.doubt(&i).await.map_err(db_err)?;
+    given.doubt(i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
     finish(
         state,
         ReleaseFinish {
-            instance: &i,
-            commit: &old,
+            instance: i,
+            commit: old,
             prepared: &prepared,
             started,
             capacity: None,
@@ -1589,8 +1620,12 @@ struct Given {
 
 impl Given {
     /// The access of each side from what the Instance attaches now, with the way to all of it open. This comes before the
-    /// first order of the release to either node.
-    async fn open(state: &AppState, i: &Instance) -> Result<Self, JobError> {
+    /// first order of the release to either node: while one of the nodes on the way is about to get strict access, the release waits
+    /// here, with everything still at work. The caller keeps the admission until both nodes have their part.
+    async fn open(
+        state: &AppState,
+        i: &Instance,
+    ) -> Result<(Self, Option<paths::Admission>), JobError> {
         let access = async |node: &str| {
             super::attach::current_access_for_node(i, node, &state.domain_suffix)
                 .await
@@ -1612,8 +1647,8 @@ impl Given {
                 owners: owners.map_err(db_err)?,
             });
         }
-        open_paths(state, &sides).await?;
-        Ok(given)
+        let admission = open_paths(state, &sides).await?;
+        Ok((given, admission))
     }
 
     fn sides<'a>(

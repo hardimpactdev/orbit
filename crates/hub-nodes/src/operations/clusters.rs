@@ -570,14 +570,16 @@ async fn give_rule(
         close_site(id, node).await?;
     }
     let routed = is_pending(id, node).await?;
-    let _send = if routed {
+    let (_send, admission) = if routed {
         let send = claim_site_sends(state, node).await;
-        Box::pin(replaceable(state, node)).await?;
-        Some(send)
+        let admission = Box::pin(replaceable(state, node)).await?;
+        (Some(send), Some(admission))
     } else {
-        None
+        (None, None)
     };
     let sent = send_config(state, id, node, config).await?;
+    // The rest waits for the Route sends of other nodes, which nobody does who holds up a switch.
+    drop(admission);
     if routed {
         forget_retained(state, id, node).await?;
         clusters::router_settled(id, node).await.map_err(db_error)?;
@@ -660,13 +662,17 @@ async fn serves_both_paths(id: i64, node: &str) -> Result<bool, JobError> {
 /// # Errors
 ///
 /// Why `node` has to keep what it holds. Nothing there changed.
-async fn replaceable(state: &AppState, node: &str) -> Result<(), JobError> {
-    Box::pin(paths::open_kept_routes(state, node)).await?;
-    if settle_dns(state).await? {
-        // A firewall can have changed during the wait.
-        Box::pin(paths::open_kept_routes(state, node)).await?;
+async fn replaceable(state: &AppState, node: &str) -> Result<paths::Admission, JobError> {
+    let admission = Box::pin(paths::open_kept_routes(state, node)).await?;
+    // Without an answer that expires, nothing changed meanwhile.
+    let published = vpn::confirm_dns(state).await?;
+    if !published {
+        return Ok(admission);
     }
-    Ok(())
+    drop(admission);
+    grace().await;
+    // A firewall can have changed during the wait.
+    Box::pin(paths::open_kept_routes(state, node)).await
 }
 
 /// Has the `dns` holder acknowledge the zone as the records give it, then waits until every earlier answer expired. Answers false
@@ -698,7 +704,7 @@ async fn withdraw_router(
 ) -> Result<Value, JobError> {
     let sent = async {
         let _send = claim_site_sends(state, node).await;
-        open_after(state, id, node, after).await?;
+        let _admission = open_after(state, id, node, after).await?;
         if is_pending(id, node).await? {
             settle_dns(state).await?;
         }
@@ -736,7 +742,7 @@ async fn open_after(
     id: i64,
     node: &str,
     after: After<'_>,
-) -> Result<(), JobError> {
+) -> Result<paths::Admission, JobError> {
     Box::pin(paths::open_planned_routes(state, node, None, async || {
         let status = after.router.map(|_| "active");
         clusters::set_router(id, after.router, status, None, after.state, Utc::now()).await
@@ -962,11 +968,12 @@ async fn settle_held(state: &AppState, id: i64, node: &str) -> Result<(), JobErr
         settle_left(state, id).await?;
         return Ok(());
     }
-    if routed {
-        replaceable(state, node).await?;
+    let admission = if routed {
+        Some(replaceable(state, node).await?)
     } else {
         settle_dns(state).await?;
-    }
+        None
+    };
     let (config, term) = due_rule(id, node).await?;
     let closes = closes(config.as_ref());
     if closes {
@@ -978,6 +985,7 @@ async fn settle_held(state: &AppState, id: i64, node: &str) -> Result<(), JobErr
             .map_err(db_error)?;
     }
     send_config(state, id, node, config).await?;
+    drop(admission);
     if routed {
         forget_retained(state, id, node).await?;
         clusters::router_settled(id, node).await.map_err(db_error)?;
@@ -1037,7 +1045,7 @@ fn is_settled(cluster: &Cluster) -> bool {
 /// order of the changes that can have been missed: a name that is gone leaves DNS before its proxy goes, and a new one comes
 /// after its owner's rule and its proxy.
 async fn settle_router(state: &AppState, id: i64, name: &str) -> Result<(), JobError> {
-    Box::pin(paths::open_kept_routes(state, name)).await?;
+    drop(Box::pin(paths::open_kept_routes(state, name)).await?);
     let plan = Plan::load_live(id).await?;
     let router = plan.node(name)?;
     let answer = plan.dns(router)?;
@@ -1045,13 +1053,16 @@ async fn settle_router(state: &AppState, id: i64, name: &str) -> Result<(), JobE
     let answers = vpn::manages_dns().await? && (plan.uses_dns() || stored);
     if retire_names(state, &plan, router).await? {
         // A firewall can have changed during the wait.
-        Box::pin(paths::open_kept_routes(state, name)).await?;
+        drop(Box::pin(paths::open_kept_routes(state, name)).await?);
     }
     for owner in plan.owners().into_iter().filter(|owner| *owner != name) {
         rule_owner(state, &plan, owner).await?;
     }
     let (config, _) = plan.router_config(router)?;
+    // Each owner's rule waited for its own node.
+    let admission = Box::pin(paths::open_served_routes(state, name)).await?;
     send_config(state, id, name, Some(config)).await?;
+    drop(admission);
     if answers {
         vpn::cluster_dns_switch(state, &answer).await?;
     }
@@ -1505,7 +1516,9 @@ async fn stage(
         open_members(state, plan, &excluded, &[router], true).await?;
     }
     // [`admit_cutover`] checked what this changes for the sites the candidate serves.
+    let admission = Box::pin(paths::before_use(state)).await?;
     send_config(state, plan.cluster.id, &router.name, Some(config)).await?;
+    drop(admission);
     plan.admit_routers(state, &router.name, old.map(|old| old.name.as_str()))
         .await?;
     probe_router(state, &router.name, &probes).await
@@ -1637,9 +1650,10 @@ async fn admit_cutover(
             None => Ok(()),
         }
     };
-    Box::pin(paths::open_planned_routes(state, &router.name, None, after)).await?;
+    // The candidate's order asks again ([`stage`]).
+    drop(Box::pin(paths::open_planned_routes(state, &router.name, None, after)).await?);
     if let Some(old) = old.filter(|old| state.presence.is_online(&old.name)) {
-        Box::pin(paths::open_planned_routes(state, &old.name, None, after)).await?;
+        drop(Box::pin(paths::open_planned_routes(state, &old.name, None, after)).await?);
     }
     // The candidate can be a former Router that clients still reach by an earlier answer.
     if is_pending(id, &router.name).await? {
@@ -1828,7 +1842,8 @@ async fn finish_cutover(
     };
     // A firewall can have changed since the check before the staging. Both Routers then go on until a retry.
     if let Some(old) = old.filter(|old| state.presence.is_online(&old.name)) {
-        open_after(state, c.id, &old.name, after).await?;
+        // Its withdrawal asks again ([`withdraw_router`]).
+        drop(open_after(state, c.id, &old.name, after).await?);
     }
     if old.is_some() && plan.mailpit_holder() == Some(&router.name) {
         let (config, _) = plan.router_config(router)?;
@@ -2356,13 +2371,13 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
     };
     // The Router's sites get their new dials with its configuration, before the member is one. A Router that missed an
     // earlier change, such as this member's own detachment, goes over to this configuration in one step.
-    Box::pin(paths::open_planned_routes(
+    let planned = Box::pin(paths::open_planned_routes(
         &state,
         &router,
         None,
         async || joined.write().await,
-    ))
-    .await?;
+    ));
+    drop(planned.await?);
     let outdated = is_pending(id, &router).await?;
     if outdated {
         let current = Plan::load_live(id).await?;
@@ -2397,7 +2412,9 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
         clusters::router_pending(id, &router, Utc::now())
             .await
             .map_err(db_error)?;
+        let admission = Box::pin(paths::before_use(&state)).await?;
         send_config(&state, id, &router, Some(config)).await?;
+        drop(admission);
         if has_routes {
             probe_router(&state, &router, &probes).await?;
         }
@@ -2544,13 +2561,13 @@ pub async fn node_remove_job(
         closes,
     };
     // The Router's sites go to the member by its own address afterwards. The way they use now stays open until the end.
-    Box::pin(paths::open_planned_routes(
+    let planned = Box::pin(paths::open_planned_routes(
         &state,
         &router,
         Some(&member),
         async || left.write().await,
-    ))
-    .await?;
+    ));
+    drop(planned.await?);
     if has_routes {
         // From here on the member's rule, the Router or DNS can be other than the records say.
         clusters::router_pending(id, &router, Utc::now())
@@ -2616,8 +2633,9 @@ pub async fn node_remove_job(
             Ok(())
         };
         // A firewall can have changed since the check before the commit. The Router then keeps its proxies for a retry.
-        Box::pin(paths::open_served_routes(&state, &router)).await?;
+        let admission = Box::pin(paths::open_served_routes(&state, &router)).await?;
         send_config(&state, id, &router, Some(config)).await?;
+        drop(admission);
         let published_dns = previous_dns.is_some() || (!has_routes && (used_dns || dns.is_some()));
         if !has_routes && (used_dns || dns.is_some()) {
             vpn::publish_cluster_dns(&state).await?;
@@ -2861,7 +2879,8 @@ async fn open_direct(
     answer: &DirectAnswer,
 ) -> Result<(), JobError> {
     let id = plan.cluster.id;
-    Box::pin(paths::open_planned_routes(
+    // The Router's order asks again ([`stage_direct`]).
+    let planned = Box::pin(paths::open_planned_routes(
         state,
         &router.name,
         None,
@@ -2871,8 +2890,8 @@ async fn open_direct(
             db::vpn::delete_cluster_answer(id).await?;
             db::vpn::set_direct_answer(answer, now).await
         },
-    ))
-    .await
+    ));
+    planned.await.map(drop)
 }
 
 /// Stages direct access in proved steps while `router` (when there is one) keeps serving. With `prove_deny`, first
@@ -2915,6 +2934,7 @@ async fn stage_direct(
     }
     if let Some(router) = router {
         let config = member_config(plan, &router.name, Some(router), Some(clients))?;
+        let _admission = Box::pin(paths::before_use(state)).await?;
         if router_required || plan.routes_on(&router.name) {
             send_config(state, plan.cluster.id, &router.name, config).await?;
         } else if let Err(error) = send_config(state, plan.cluster.id, &router.name, config).await {

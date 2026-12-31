@@ -656,7 +656,7 @@ async fn create_phases(
                 access: &attachments.order["access"],
                 owners: attachments.nodes.clone(),
             };
-            open_paths(state, &[side]).await?;
+            let _admission = open_paths(state, &[side]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -1232,33 +1232,36 @@ pub(crate) struct Side<'a> {
 }
 
 /// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
-/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
-/// anything: an order that may run already waits for nobody.
+/// refusal sends none. The paths stay open until it ends, and no node on the way gets strict access while the caller keeps the answer: until
+/// the order that gives the access to the containers is answered. One that goes on after a Hub restart had them open before it sent
+/// anything: an order that may run already asks nobody again, unless a switch to strict access came since.
 ///
 /// # Errors
 ///
 /// As [`paths::open`].
-pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(), JobError> {
+pub(crate) async fn open_paths(
+    state: &AppState,
+    sides: &[Side<'_>],
+) -> Result<Option<paths::Admission>, JobError> {
     let reaches = |access: &Value| {
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
     if !sides.iter().any(|side| reaches(side.access)) {
-        return Ok(());
+        return Ok(None);
     }
-    let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
-    let opened = json!(opened);
-    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
-        return Ok(());
-    }
+    let mut opened = Vec::new();
     for side in sides {
         let listener = attach::listener_node(side.node, side.access);
         let listener = listener.await.map_err(db_err)?;
-        let known: Vec<_> = side.owners.iter().cloned().chain(listener).collect();
-        paths::open_access(state, side.node, side.access, &known).await?;
+        opened.push(paths::Side {
+            consumer: side.node,
+            access: side.access,
+            known: side.owners.iter().cloned().chain(listener).collect(),
+        });
     }
-    record_step(STEP_PATHS_OPEN, &opened).await?;
-    Ok(())
+    let admission = paths::open_sides(state, STEP_PATHS_OPEN, &opened);
+    Ok(Some(Box::pin(admission).await?))
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
@@ -1482,7 +1485,7 @@ async fn deploy_default(
                 access: &access,
                 owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
             };
-            open_paths(state, &[side]).await?;
+            let _admission = open_paths(state, &[side]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {

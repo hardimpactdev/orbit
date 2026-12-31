@@ -1,6 +1,7 @@
 //! A node's firewall as an agent that takes snapshots keeps it, for tests ([`crate::bus::fake::Agent::keep_firewall`]).
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use chrono::Utc;
 use orbit_proto::firewall::exposure::Access;
@@ -18,6 +19,9 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::db::Operation;
+use crate::locks::{Claim, Key, ResourceKind};
+use crate::operations::{self, JobError};
 
 /// What one node holds, and how it answers.
 #[derive(Debug, Clone, Default)]
@@ -294,4 +298,81 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         ssh_ports: Some(ssh_ports),
     });
     report
+}
+
+/// `node`, whose firewall the test agent keeps, can be switched and settled on what the Hub wants.
+pub async fn make_switchable(state: &AppState, node: &str) {
+    let agent = state.bus.agent().expect("a fake agent");
+    agent.firewall(node, |firewall| firewall.tells_access = true);
+    announce_access(state, node);
+    super::snapshot::deliver(state, node)
+        .await
+        .expect("the node takes its snapshot");
+}
+
+/// A switch to strict access that somebody asked for while another sender has its turn on the node's firewall. Nothing of it is on
+/// record yet.
+pub struct Queued {
+    turn: Option<Claim>,
+    started: tokio::task::JoinHandle<Result<Option<Operation>, JobError>>,
+}
+
+/// Asks for strict access to `node`, and holds the switch up before it begins.
+pub async fn queue_strict(state: &AppState, node: &str) -> Queued {
+    let key = Key::new(ResourceKind::FirewallSend, node);
+    let turn = state.locks.claim([key], None).await.expect("its turn");
+    Queued {
+        turn: Some(turn),
+        ..ask_for_strict(state, node).await
+    }
+}
+
+/// Asks for strict access to `node`. Answers once the switch is announced, whatever it waits for then.
+pub async fn ask_for_strict(state: &AppState, node: &str) -> Queued {
+    let before = state.locks.strict_switches();
+    let (hub, name) = (state.clone(), node.to_owned());
+    let started = laravel::task::spawn(async move {
+        super::snapshot::switch::start(&hub, &name, Access::Strict).await
+    });
+    while state.locks.strict_switches() == before {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Queued {
+        turn: None,
+        started,
+    }
+}
+
+impl Queued {
+    /// Lets the switch go on and waits for its end.
+    pub async fn ends(self, state: &AppState) -> Operation {
+        drop(self.turn);
+        let started = self.started.await.expect("the switch did not panic");
+        let operation = started.expect("the switch began").expect("a switch");
+        let ended = operations::wait_settled(state, operation.id, Duration::from_secs(20)).await;
+        ended.expect("the switch ended")
+    }
+
+    /// Whether it is on record, or came to nothing.
+    pub fn began(&self) -> bool {
+        self.started.is_finished()
+    }
+}
+
+/// Waits until `count` running Operations are on record as waiting, or having waited, for a switch to strict access.
+pub async fn until_waiting(count: i64) {
+    for _ in 0..2000 {
+        let waiting = crate::db::sql(
+            "SELECT COUNT(DISTINCT s.operation) FROM operation_steps s JOIN operations o ON o.id = s.operation
+             WHERE o.finished_at IS NULL AND s.step LIKE 'firewall.awaited.%'",
+        );
+        let waiting = waiting.expect("a query").scalar::<i64>().await;
+        if waiting.expect("the steps read") == Some(count) {
+            // Whatever one of them did wrongly before its wait would be sent by now.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fewer or more Operations than {count} wait for a switch");
 }

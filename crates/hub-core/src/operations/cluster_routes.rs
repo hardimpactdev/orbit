@@ -99,7 +99,8 @@ impl<'a> RouteChanges<'a> {
         })
     }
 
-    /// Makes sure that the Routers reach the changed members, before one of those gets a new private site.
+    /// Makes sure that the Routers reach the changed members, before one of those gets a new private site. The order that gives it that
+    /// asks again ([`paths::open_routes`]), once its sender holds the member's Route sends.
     ///
     /// # Errors
     ///
@@ -108,7 +109,7 @@ impl<'a> RouteChanges<'a> {
         for (id, router) in &self.routers {
             let changed = self.members.get(id).into_iter().flatten();
             for member in changed.filter(|member| **member != router) {
-                Box::pin(paths::open_routed_member(self.state, member)).await?;
+                drop(Box::pin(paths::open_routed_member(self.state, member)).await?);
             }
         }
         Ok(())

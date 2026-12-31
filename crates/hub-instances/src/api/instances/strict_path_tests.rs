@@ -2571,3 +2571,6 @@ async fn a_half_written_app_follows_a_listener_that_moved(app: Application) {
     );
     assert!(held_paths::unfinished(id).await.unwrap().is_empty());
 }
+
+#[path = "switch_order_tests.rs"]
+mod switch_order;

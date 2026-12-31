@@ -13,6 +13,8 @@
 //! - An order that never began changed nothing: the Hub did not send it, the node refused it before it did anything, or its
 //!   journal fenced it ([`fence`]).
 //! - A switch that was taken back keeps its number, and nobody confirms its snapshot any more.
+//! - One to strict access is announced before it waits for its turn ([`crate::locks::paths`]). From then until it is settled no
+//!   Operation starts to use a path to the node ([`resolved`]), and its snapshot has the paths of those that did before.
 
 use orbit_proto::firewall::PolicyMode;
 use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
@@ -22,6 +24,7 @@ use orbit_proto::{ActionResult, FIREWALL_ACCESS_CAPABILITY};
 use super::*;
 use crate::db::Operation;
 use crate::db::firewall::{Given, Switch, Switched};
+use crate::node_id::NodeId;
 use crate::operations::{interrupt, kinds};
 
 /// The node has yet to say what became of a switch, so nothing else is sent to it.
@@ -150,6 +153,49 @@ fn unsettled(node: &str, why: &str) -> JobError {
     )
 }
 
+/// Whether a switch of `node` to strict access is on record that the node has yet to settle, whatever became of its Operation.
+pub(in crate::firewall) fn is_open_to_strict(node: &db::Node) -> bool {
+    let open = node.firewall.switch.as_ref();
+    open.is_some_and(|open| open.access == Access::Strict)
+}
+
+/// Waits until no switch to strict access of any of `nodes` is announced or open, however long a node is away. `operation`, which
+/// waits, holds up none of them meanwhile.
+///
+/// # Errors
+///
+/// A cancel while it waits, or when the records do not read.
+pub(in crate::firewall) async fn resolved(
+    state: &AppState,
+    operation: Option<Uuid>,
+    nodes: &BTreeSet<NodeId>,
+) -> Result<(), JobError> {
+    let mut settled = state.firewall_attempts.settled.subscribe();
+    cancel::wait(async {
+        let mut releases = state.locks.releases(None);
+        if let Some(operation) = operation {
+            state.locks.yield_paths(operation);
+        }
+        loop {
+            settled.borrow_and_update();
+            // It is on record before it stops being announced, so in this order none is missed.
+            let announced = nodes
+                .iter()
+                .any(|node| state.locks.is_behind_switch(operation, *node));
+            let is_open = |node: &db::Node| nodes.contains(&node.id) && is_open_to_strict(node);
+            let known = db::list_nodes(None, usize::MAX >> 1).await;
+            if !announced && !known.map_err(db_err)?.iter().any(is_open) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = settled.changed() => {}
+                _ = releases.next() => {}
+            }
+        }
+    })
+    .await
+}
+
 /// Whether the agent of `node` says which access it confirmed and what became of a switch.
 pub(super) fn tells(state: &AppState, node: &str) -> bool {
     let known = state.node_states.known_roles(node);
@@ -165,6 +211,9 @@ pub(super) fn tells(state: &AppState, node: &str) -> bool {
 /// what became of it. Otherwise this one takes its place in the same write, also when it asks for the access that the node has:
 /// the node then confirms that one by a number of its own. Until that write the open one stays as it is.
 ///
+/// A switch to strict access first waits for the orders that use a path to the node already. No other one goes out from then on until
+/// the switch is settled.
+///
 /// # Errors
 ///
 /// - [`UNSUPPORTED`], [`UNAVAILABLE`], `node.offline` or `node.not_found`: the node cannot be switched.
@@ -177,6 +226,19 @@ pub async fn start(
     node: &str,
     access: Access,
 ) -> Result<Option<Operation>, JobError> {
+    // Until this returns: by then the switch is on record, or came to nothing.
+    let _announced = match db::get_node(node).await.map_err(db_err)? {
+        Some(record) if access == Access::Strict => {
+            let switch = state.locks.begin_strict_switch(record.id);
+            cancel::wait(async {
+                switch.first().await;
+                Ok(())
+            })
+            .await?;
+            Some(switch)
+        }
+        _ => None,
+    };
     let queue = Queue::enter(state, node).await?;
     let record = queue.record().await?;
     let known = state.node_states.known_roles(node);
