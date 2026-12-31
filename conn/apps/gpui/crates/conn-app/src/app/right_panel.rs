@@ -10,7 +10,7 @@ use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPane
 use gpui_kit::{App, Context, Focusable, Window};
 
 use crate::panels::SurfaceVisibility;
-use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
+use crate::shell::{Beside, PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
@@ -1349,6 +1349,14 @@ impl ConnMacApp {
                 viewport_w,
                 self.beside_chat_and_panel_width(viewport_w),
             ))
+    }
+
+    /// Which sides of the thread's card have a gap and another card.
+    pub(super) fn beside_chat(&self, viewport_w: f32) -> Beside {
+        Beside {
+            left: self.sidebar_beside_chat(viewport_w),
+            right: self.right_panel_beside_chat(viewport_w),
+        }
     }
 
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the

@@ -624,8 +624,8 @@ pub(crate) struct ChatView {
     sent_lane_px: f32,
     /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
-    /// That width.
-    width_px: f32,
+    /// The width of the thread's card in it, less than the column's where the shell shows beside it.
+    card_width_px: f32,
     /// The height the app draws the thread at (`ConnMacApp::chat_height`).
     height_px: f32,
     /// Where the timeline shows: down to the composer and what is attached to it. Rows are painted
@@ -963,7 +963,7 @@ impl ChatView {
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
             width: ChatWidth::default(),
-            width_px: 0.0,
+            card_width_px: 0.0,
             height_px: f32::MAX,
             timeline_shown: Rc::default(),
             under_side_cards: false,
@@ -1370,11 +1370,16 @@ impl ChatView {
             .map(|(_, text)| text.as_str())
     }
 
-    /// Lays the thread out for the width the app draws it at. The rows' new lane width is
+    /// Lays the thread out for the width the app draws it at, and its card in that. The rows' new lane width is
     /// measured in the same frame (`commit_viewport_for_frame`), and a thread of another width is
     /// drawn again anyway, so only another layout asks for a frame.
-    pub(crate) fn set_width(&mut self, width_px: f32, cx: &mut Context<'_, Self>) {
-        self.width_px = width_px;
+    pub(crate) fn set_width(
+        &mut self,
+        width_px: f32,
+        card_width_px: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.card_width_px = card_width_px;
         let width = ChatWidth::of(width_px);
         if self.width == width {
             return;

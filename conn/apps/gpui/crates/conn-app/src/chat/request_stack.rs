@@ -490,7 +490,7 @@ impl ChatView {
             buttons.sum::<f32>() + words.len().saturating_sub(1) as f32 * ACTION_GAP_PX
         };
         let wanted = width(&left, HOVER_PAD_PX) + ACTION_GAP_PX + width(&right, BUTTON_PAD_PX);
-        let room = super::composer_column_px(self.width_px - 2.0 * crate::shell::CARD_EDGE_PX)
+        let room = super::composer_column_px(self.card_width_px - 2.0 * crate::shell::CARD_EDGE_PX)
             - (super::COMPOSER_TEXT_PX - HOVER_PAD_PX)
             - ACTION_ROOM_PX;
         if wanted > room { 2 } else { 1 }

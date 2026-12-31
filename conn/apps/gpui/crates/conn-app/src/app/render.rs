@@ -183,10 +183,7 @@ impl ConnMacApp {
     ) -> impl IntoElement {
         let header = regions::header_region(&self.regions.header, self.geometry.header_height_px);
 
-        let beside = Beside {
-            left: self.sidebar_beside_chat(viewport_w),
-            right: self.right_panel_beside_chat(viewport_w),
-        };
+        let beside = self.beside_chat(viewport_w);
 
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
         let chat = if self.terminal_drawer_visible() {
@@ -939,8 +936,10 @@ impl Render for ConnMacApp {
         if !maximized {
             // The thread is laid out for the width it is drawn at, before it renders this frame.
             let chat_width = self.chat_column_width(viewport_w);
+            let (left, right) = self.beside_chat(viewport_w).margins_px(&self.geometry);
+            let card_width = chat_width - left - right;
             self.chat
-                .update(cx, |chat, cx| chat.set_width(chat_width, cx));
+                .update(cx, |chat, cx| chat.set_width(chat_width, card_width, cx));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
             let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
@@ -963,7 +962,10 @@ impl Render for ConnMacApp {
             // An agent's conversation in the panel is laid out for the panel's width.
             if let Some(agent) = &self.task_agent {
                 let width = self.right_panel_drawn_width(viewport_w);
-                agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
+                // It is read only and shows no request, which alone goes by the card's own width.
+                agent
+                    .chat
+                    .update(cx, |chat, cx| chat.set_width(width, width, cx));
             }
             let column = self.render_right_panel_column(viewport_w, window, cx);
             root = if narrow && !maximized {

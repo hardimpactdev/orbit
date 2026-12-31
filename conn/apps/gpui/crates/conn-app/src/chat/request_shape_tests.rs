@@ -180,6 +180,7 @@ struct Scene {
     window: AnyWindowHandle,
     app: Entity<crate::app::ConnMacApp>,
     chat: Entity<ChatView>,
+    width: f32,
 }
 
 impl Scene {
@@ -237,7 +238,12 @@ impl Scene {
             settle(ctx, window);
         }
         hover(ctx, window, point(px(2.0), px(2.0)));
-        Self { window, app, chat }
+        Self {
+            window,
+            app,
+            chat,
+            width,
+        }
     }
 
     /// The narrowest thread the seam allows, beside an open right panel.
@@ -248,19 +254,46 @@ impl Scene {
         height: f32,
     ) -> Self {
         let scene = Self::open(ctx, request, "cargo build", theme, PANEL_WINDOW_PX, height);
+        scene.open_panel(ctx);
+        scene
+    }
+
+    /// The same with the thread list hidden, in a window as wide as that takes.
+    fn beside_panel_alone(
+        ctx: &mut HeadlessAppContext,
+        request: Request,
+        theme: &str,
+        height: f32,
+    ) -> Self {
+        let scene = Self::open(ctx, request, "cargo build", theme, 900.0, height);
+        ctx.update_window(scene.window, |_, window, cx| {
+            window.click("sidebar-collapse-btn", cx);
+        })
+        .expect("a window");
+        scene.open_panel(ctx);
+        scene
+    }
+
+    fn open_panel(&self, ctx: &mut HeadlessAppContext) {
         ctx.update(|cx| {
-            scene.app.update(cx, |app, cx| {
+            self.app.update(cx, |app, cx| {
                 if !app.layout().right_panel_open {
                     app.toggle_right_panel(cx);
                 }
             });
         });
-        scene.set_thread_width(ctx, 280.0);
-        scene
+        self.set_thread_width(ctx, 280.0);
     }
 
     fn set_thread_width(&self, ctx: &mut HeadlessAppContext, thread_px: f32) {
-        let panel = PANEL_WINDOW_PX - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - thread_px;
+        let sidebar = ctx.update(|cx| self.app.read(cx).layout().sidebar_open);
+        // The thread list and the gap beside it, and the gap beside the panel.
+        let list = if sidebar {
+            conn_state::SIDEBAR_DEFAULT_WIDTH + 4.0
+        } else {
+            0.0
+        };
+        let panel = self.width - list - 4.0 - thread_px;
         ctx.update(|cx| {
             self.app
                 .update(cx, |app, cx| app.set_right_panel_width_for_test(panel, cx));
@@ -623,43 +656,52 @@ fn requests_fit_the_narrowest_thread_beside_a_panel() {
 #[test]
 fn a_second_line_of_buttons_has_its_height_in_the_lowest_window() {
     let mut ctx = headless();
-    let scene = Scene::beside_panel(
-        &mut ctx,
-        Request::Secret,
-        "dark-ocean",
-        crate::MIN_WINDOW_HEIGHT_PX,
-    );
-    let composer = ctx.update(|cx| scene.chat.read(cx).composer_for_test());
-    ctx.update_window(scene.window, |_, window, cx| {
-        composer.update(cx, |composer, cx| {
-            composer.set_text_for_test(&["a line"; 8].join("\n"), window, cx);
-        });
-    })
-    .expect("a window");
-    let mut seen = [false; 2];
-    for step in 0..=24 {
-        let thread_px = 280.0 + 2.5 * step as f32;
-        scene.set_thread_width(&mut ctx, thread_px);
-        let card = scene.card(&mut ctx, Request::Secret);
-        let body = scene.body(&mut ctx, card);
-        let open = scene.find(&mut ctx, "secret-url-secret-1");
-        let save = scene.find(&mut ctx, "secret-save-secret-1");
-        let lines = if save.top() > open.top() { 2 } else { 1 };
-        seen[lines - 1] = true;
-        let counted = ctx.update(|cx| scene.chat.read(cx).request_lines(cx));
-        assert_eq!(counted, lines, "{thread_px}px: as counted");
-        assert!(
-            f32::from(body.size.height) >= 39.5,
-            "{thread_px}px: {body:?} keeps its least"
-        );
-        near(f32::from(card.bottom() - save.bottom()), 6.0, "under Save");
-        let dock = scene.find(&mut ctx, "chat-composer-card");
-        assert!(
-            card.top() >= px(44.0) && card.bottom() < dock.top(),
-            "{card:?}"
-        );
+    let low = crate::MIN_WINDOW_HEIGHT_PX;
+    // With the thread list hidden the thread's card has the shell's inset at its left, so the same
+    // column leaves it less.
+    for (list, scene) in [
+        (
+            "shown",
+            Scene::beside_panel(&mut ctx, Request::Secret, "dark-ocean", low),
+        ),
+        (
+            "hidden",
+            Scene::beside_panel_alone(&mut ctx, Request::Secret, "dark-ocean", low),
+        ),
+    ] {
+        let composer = ctx.update(|cx| scene.chat.read(cx).composer_for_test());
+        ctx.update_window(scene.window, |_, window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.set_text_for_test(&["a line"; 8].join("\n"), window, cx);
+            });
+        })
+        .expect("a window");
+        let mut seen = [false; 2];
+        for thread_px in 280_u16..=320 {
+            let at = format!("{thread_px}px, the list {list}");
+            scene.set_thread_width(&mut ctx, f32::from(thread_px));
+            let card = scene.card(&mut ctx, Request::Secret);
+            let body = scene.body(&mut ctx, card);
+            let open = scene.find(&mut ctx, "secret-url-secret-1");
+            let save = scene.find(&mut ctx, "secret-save-secret-1");
+            let lines = if save.top() > open.top() { 2 } else { 1 };
+            seen[lines - 1] = true;
+            let counted = ctx.update(|cx| scene.chat.read(cx).request_lines(cx));
+            assert_eq!(counted, lines, "{at}: as counted");
+            // The body's box has a line of its own over what scrolls in it.
+            assert!(
+                f32::from(body.size.height) >= 40.0 + 1.0 - 0.5,
+                "{at}: {body:?} keeps its least"
+            );
+            near(f32::from(card.bottom() - save.bottom()), 6.0, &at);
+            let dock = scene.find(&mut ctx, "chat-composer-card");
+            assert!(
+                card.top() >= px(44.0) && card.bottom() < dock.top(),
+                "{at}: {card:?}"
+            );
+        }
+        assert_eq!(seen, [true, true], "both layouts, with the list {list}");
     }
-    assert_eq!(seen, [true, true], "both layouts are in the range");
 }
 
 #[test]
