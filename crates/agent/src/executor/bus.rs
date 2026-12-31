@@ -943,7 +943,8 @@ mod tests {
             .unwrap();
         let client = async_nats::connect(&old.url).await.unwrap();
         let mut ctx = crate::executor::tests::ctx();
-        ctx.broker = crate::executor::hub_switch::Broker::new(&old.url, Some(client.clone()));
+        ctx.broker = crate::executor::hub_switch::Broker::new(&old.url);
+        ctx.broker.connected(client.clone());
         ctx.link = Some(crate::executor::Link {
             uplink: Uplink::over_nats(client.clone(), prefix, node),
             runtime: tokio::runtime::Handle::current(),

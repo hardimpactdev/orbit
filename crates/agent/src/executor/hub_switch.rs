@@ -10,7 +10,7 @@
 //! own: the source's HTTPS listener and the destination's pull, import and activation. A restarted agent resumes them
 //! ([`resume_broker_handoff`]) before it dials any broker.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::roles::nats;
 use super::{Context, firewall, role, roles};
-use crate::hub_switch::{self, HubTarget, Outcome, Side, Stager, Store};
+use crate::hub_switch::{self, HubTarget, Outcome, Side, Stager, Startup, Store};
 
 fn input<T: DeserializeOwned>(params: &Value) -> Result<T, ActionError> {
     T::deserialize(params).map_err(|err| ActionError::coded("hub_switch.input_invalid", err))
@@ -55,30 +55,48 @@ fn failure(err: &anyhow::Error) -> ActionError {
 /// How long a rollback tries to bring the broker connection back before the agent starts again.
 const MOVE_BACK_WAIT: Duration = Duration::from_secs(5);
 
-/// The broker in effect while this agent runs, and the agent's connection there. An agent that reaches its Hub over the
-/// message bus may have none; a switch then only records the broker. A step puts its broker in effect ([`step`]), and
-/// [`Self::follow`] moves the connection there afterwards. Clones share it.
+/// The broker in effect while this agent runs, and the agent's connection there. It is the one place that says so:
+/// whatever dials or names the broker asks here each time, and neither keeps a URL nor works one out from the saved
+/// switch, which does not know what the agent started with. Clones share it.
+///
+/// It begins with `ORBIT_NATS_URL`, before anything can ask. The start settles the saved switch ([`start`]), and from then
+/// on each side of a switch that a [`HubTarget`] applies puts its broker in effect. [`Self::follow`] moves the connection
+/// there afterwards. An agent that reaches its Hub over the message bus may have no such connection.
 #[derive(Clone)]
 pub struct Broker(Arc<Line>);
 
 struct Line {
-    client: Option<async_nats::Client>,
     effect: watch::Sender<(Side, String)>,
-    /// The broker the client was sent to last. None while a move has not ended.
-    dialed: tokio::sync::Mutex<Option<String>>,
+    connection: OnceLock<Connection>,
     stranded: CancellationToken,
 }
 
+struct Connection {
+    client: async_nats::Client,
+    /// The broker the client was sent to last. None while a move has not ended.
+    dialed: tokio::sync::Mutex<Option<String>>,
+}
+
 impl Broker {
-    /// The broker at `url`, which the agent chose at its start, with its `client` there.
+    /// The broker at `url`, with no connection yet.
     #[must_use]
-    pub fn new(url: &str, client: Option<async_nats::Client>) -> Self {
+    pub fn new(url: &str) -> Self {
         Self(Arc::new(Line {
-            client,
             effect: watch::Sender::new((Side::Destination, url.to_owned())),
-            dialed: tokio::sync::Mutex::new(Some(url.to_owned())),
+            connection: OnceLock::new(),
             stranded: CancellationToken::new(),
         }))
+    }
+
+    /// Takes the agent's `client`, which dialed the broker in effect. An agent has one.
+    pub fn connected(&self, client: async_nats::Client) {
+        let dialed = tokio::sync::Mutex::new(Some(self.url()));
+        let _ = self.0.connection.set(Connection { client, dialed });
+    }
+
+    /// Puts the broker of `side` in effect.
+    pub(crate) fn put(&self, side: Side, url: &str) {
+        self.0.effect.send_replace((side, url.to_owned()));
     }
 
     /// The broker in effect.
@@ -94,11 +112,11 @@ impl Broker {
     /// waits for one. A rollback does not: the prior broker is there, so the agent starts again to dial it
     /// ([`Self::stranded`]), as after a rollback at the deadline.
     pub async fn follow(self) {
-        let Some(client) = &self.0.client else {
+        let Some(Connection { client, dialed }) = self.0.connection.get() else {
             return;
         };
         let mut effect = self.0.effect.subscribe();
-        let mut dialed = self.0.dialed.lock().await;
+        let mut dialed = dialed.lock().await;
         loop {
             let (side, url) = effect.borrow_and_update().clone();
             if dialed.as_deref() == Some(url.as_str()) {
@@ -136,6 +154,23 @@ async fn reconnect(client: &async_nats::Client, url: &str) -> Result<(), String>
     client.force_reconnect().await.map_err(|err| failed(&err))
 }
 
+/// Settles the saved switch at the agent's start, over `target`, and puts the broker it leaves in `broker`. That may be
+/// another one than `ORBIT_NATS_URL`, with which `broker` came.
+///
+/// # Errors
+///
+/// As [`hub_switch::startup`]. `broker` then stays as it was, or as the side that was applied last left it.
+pub fn start(
+    store: &Store,
+    target: HubTarget,
+    broker: &Broker,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Startup> {
+    let start = hub_switch::startup(store, target.with_broker(broker), &broker.url(), now)?;
+    broker.put(Side::Destination, &start.nats_url);
+    Ok(start)
+}
+
 #[cfg(not(test))]
 fn target(ctx: &Context) -> HubTarget {
     HubTarget::system(&ctx.roles)
@@ -144,19 +179,15 @@ fn target(ctx: &Context) -> HubTarget {
 #[cfg(test)]
 use bus_tests::target;
 
-/// Runs one step of the switch in its turn, and notes the broker it put in effect, also when it failed: that may have
-/// rolled the switch back.
+/// Runs one step of the switch in its turn.
 fn step<T>(
     ctx: &Context,
     run: impl FnOnce(&mut Stager<HubTarget>, DateTime<Utc>) -> anyhow::Result<T>,
 ) -> Result<T, ActionError> {
     let _turn = hub_switch::exclusive();
-    let mut stager = Stager::new(Store::in_state_dir(&ctx.roles.state), target(ctx));
-    let out = run(&mut stager, Utc::now());
-    if let Some(effect) = &stager.endpoints().broker_in_effect {
-        ctx.broker.0.effect.send_replace(effect.clone());
-    }
-    out.map_err(|err| failure(&err))
+    let target = target(ctx).with_broker(&ctx.broker);
+    let mut stager = Stager::new(Store::in_state_dir(&ctx.roles.state), target);
+    run(&mut stager, Utc::now()).map_err(|err| failure(&err))
 }
 
 fn answer(outcome: &Outcome) -> Value {

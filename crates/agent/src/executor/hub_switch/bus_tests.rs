@@ -25,10 +25,12 @@ use orbit_proto::{ActionResult, Order, Receipt};
 use uuid::Uuid;
 
 use super::super::bus::{Bus, LinuxOrderHandler, Running};
+use super::super::firewall::confirm;
 use super::*;
 use crate::hub_switch::tests::wireguard::{Node, OLD_HUB};
-use crate::hub_switch::{bootstrap_nats_url, startup, watch as watch_deadline};
+use crate::hub_switch::{bootstrap_nats_url, watch as watch_deadline};
 use crate::journal::Journal;
+use crate::observer::state as observer;
 use crate::orders::{ACK_WAIT, OrderConsumer, OrderDelivery, ReceiptSink};
 use crate::test_bus::{Fleet, Http, Line, NODE, SOON, endpoint, eventually, now, public};
 use crate::test_nats::Nats;
@@ -93,6 +95,10 @@ enum Move {
 /// One run of the agent: what a restart loses.
 struct Run {
     broker: Broker,
+    /// What the agent reports of its broker.
+    observer: observer::Broker,
+    /// What asks the Hub to confirm a changed firewall.
+    firewall: confirm::Hub,
     nats: OrderConsumer<LinuxOrderHandler, Receipts>,
     orders: Arc<BusOrders<LinuxOrderHandler, Receipts>>,
 }
@@ -134,6 +140,7 @@ impl Disk {
         }
     }
 
+    /// What the daemon settles the switch over at its start and at the deadline.
     fn target(&self) -> HubTarget {
         TARGETS.lock().unwrap().as_ref().unwrap()[&self.node.roles.state]()
     }
@@ -149,8 +156,25 @@ impl Disk {
         connect: impl AsyncFnOnce(&str) -> Option<async_nats::Client>,
     ) -> Run {
         let bootstrap = bootstrap_nats_url(&self.env).unwrap();
-        let start = startup(&self.node.store, self.target(), &bootstrap, Utc::now()).unwrap();
-        let broker = Broker::new(&start.nats_url, connect(&start.nats_url).await);
+        // In the order of `main`: the firewall knows its Hub before the start settles the switch.
+        let broker = Broker::new(&bootstrap);
+        let firewall = confirm::Hub::over(confirm::Broker {
+            active: broker.clone(),
+            credentials: confirm::tests::credentials(&self.journal),
+            node: NODE.into(),
+            prefix: "orbit".into(),
+        });
+        let store = &self.node.store;
+        let started = start(store, self.target(), &broker, Utc::now()).unwrap();
+        let client = connect(&started.nats_url).await;
+        if let Some(client) = &client {
+            broker.connected(client.clone());
+        }
+        let client = match client {
+            Some(client) => client,
+            None => no_broker().await,
+        };
+        let observer = observer::Broker::new(broker.clone(), store.clone(), client);
         let mut ctx = super::super::tests::ctx();
         ctx.roles = self.node.roles.clone();
         ctx.broker = broker.clone();
@@ -170,6 +194,8 @@ impl Disk {
         let hub_key = HubKey::new(Some(public(&self.hub)));
         Run {
             broker,
+            observer,
+            firewall,
             nats: OrderConsumer {
                 node: NODE.into(),
                 journal: self.journal(),
@@ -250,6 +276,12 @@ struct World {
     _serving: Serving,
 }
 
+/// A client that never finds its broker.
+async fn no_broker() -> async_nats::Client {
+    let options = async_nats::ConnectOptions::new().retry_on_initial_connect();
+    options.connect("nats://127.0.0.1:9").await.unwrap()
+}
+
 async fn no_client(_: &str) -> Option<async_nats::Client> {
     None
 }
@@ -297,6 +329,11 @@ impl World {
             run,
             _serving: serving,
         }
+    }
+
+    /// The agent's connection to its broker.
+    fn client(&self) -> async_nats::Client {
+        self.run.broker.0.connection.get().unwrap().client.clone()
     }
 
     async fn send(&self, way: Way, id: &str, kind: &str, params: &Value) -> ActionResult {
@@ -603,13 +640,21 @@ async fn hub_switch_rolls_back_at_the_deadline_with_both_ways_gone() {
         world.line.cut().await;
         let watch = watch_deadline(
             world.disk.node.store.clone(),
-            world.disk.target(),
+            world.disk.target().with_broker(&world.run.broker),
             Duration::from_secs(15),
         );
-        let ended = tokio::time::timeout(SOON, watch).await.unwrap();
-        // The daemon starts again on that.
-        assert!(ended.unwrap_err().to_string().contains(PRIOR));
-        assert_eq!(world.disk.phase(), HubSwitchPhase::RolledBack);
+        let watch = tokio::spawn(watch);
+        rolled_back(&world.disk).await;
+        if moved == Move::Broker {
+            // The daemon starts again on that.
+            let ended = tokio::time::timeout(SOON, watch).await.unwrap().unwrap();
+            assert!(ended.unwrap_err().to_string().contains(PRIOR));
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!watch.is_finished(), "nothing else had moved");
+            watch.abort();
+        }
+        assert_eq!(world.run.broker.url(), PRIOR);
         assert_eq!(world.disk.node.hub_keys(), [OLD_HUB]);
 
         world.line.mend().await;
@@ -694,7 +739,7 @@ fn port(url: &str) -> u16 {
 async fn live_nats_hub_switch_over_the_bus_reconnects_the_broker_only_for_another_broker() {
     let (old, new) = tokio::join!(Nats::start(), Nats::start());
     let world = World::with(&old.url, dialed).await;
-    let client = world.run.broker.0.client.clone().unwrap();
+    let client = world.client();
     let bus = world.line.node.status().borrow().connected.clone();
     assert_eq!(connects(&client), 1);
 
@@ -776,7 +821,7 @@ async fn live_nats_hub_switch_rollback_over_the_bus_leaves_a_broker_that_is_gone
     let gone = format!("nats://{}", closed.local_addr().unwrap());
     drop(closed);
     let world = World::with(&old.url, dialed).await;
-    let client = world.run.broker.0.client.clone().unwrap();
+    let client = world.client();
     world
         .switched(Way::Bus, 1, &prepare_of(1, Move::Broker, &gone, 300))
         .await;
@@ -805,4 +850,263 @@ async fn live_nats_hub_switch_rollback_over_the_bus_leaves_a_broker_that_is_gone
     );
     let world = world.restart().await;
     assert_eq!(world.run.broker.url(), old.url);
+}
+
+/// The deadline as the daemon keeps it.
+fn watched(world: &World) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(watch_deadline(
+        world.disk.node.store.clone(),
+        world.disk.target().with_broker(&world.run.broker),
+        Duration::from_millis(100),
+    ))
+}
+
+async fn rolled_back(disk: &Disk) {
+    eventually("the deadline rolls back", || {
+        disk.phase() == HubSwitchPhase::RolledBack
+    })
+    .await;
+}
+
+/// The Hub's word is lost, and that alone. The tunnel goes back, and nothing else of the agent notices.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_hub_switch_vpn_deadline_rolls_back_beside_a_healthy_broker() {
+    let nats = Nats::start().await;
+    let world = World::with(&nats.url, dialed).await;
+    let client = world.client();
+    let watch = watched(&world);
+    let bus = world.line.node.status().borrow().connected.clone();
+    for (operation, way) in [(1, Way::Bus), (2, Way::Nats)] {
+        let prepare = prepare_of(operation, Move::Vpn, &nats.url, 2);
+        world.switched(way, operation, &prepare).await;
+        assert_eq!(world.disk.node.hub_keys(), [new_hub()]);
+        rolled_back(&world.disk).await;
+        eventually("the prior tunnel", || {
+            world.disk.node.hub_keys() == [OLD_HUB]
+        })
+        .await;
+        for late in [Way::Bus, Way::Nats] {
+            let id = format!("op-{operation}.keep.{late:?}");
+            let refused = world
+                .send(late, &id, action::HUB_SWITCH_CONFIRM, &step_of(operation))
+                .await;
+            assert_eq!(
+                refused.error_code.as_deref(),
+                Some("hub_switch.rolled_back")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !watch.is_finished(),
+            "the agent goes on, and watches the next"
+        );
+    }
+    client.flush().await.unwrap();
+    assert_eq!(
+        (connects(&client), client.connection_state()),
+        (1, State::Connected)
+    );
+    assert_eq!(world.line.node.status().borrow().connected, bus);
+    assert_eq!(world.run.broker.url(), nats.url);
+    let stranded = tokio::time::timeout(Duration::from_millis(100), world.run.broker.stranded());
+    assert!(stranded.await.is_err());
+    watch.abort();
+}
+
+/// Whatever a prepare names, nothing moved before its execute.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_hub_switch_expired_prepare_leaves_the_broker_connection_alone() {
+    let nats = Nats::start().await;
+    let world = World::with(&nats.url, dialed).await;
+    let client = world.client();
+    let watch = watched(&world);
+    for (operation, moved, broker) in [(1, Move::Vpn, &*nats.url), (2, Move::Broker, DEST)] {
+        let prepare = prepare_of(operation, moved, broker, 1);
+        let id = format!("op-{operation}.stage");
+        let staged = world
+            .send(Way::Bus, &id, action::HUB_SWITCH_PREPARE, &prepare)
+            .await;
+        assert!(staged.ok, "{staged:?}");
+        rolled_back(&world.disk).await;
+        let id = format!("op-{operation}.go");
+        let refused = world
+            .send(
+                Way::Bus,
+                &id,
+                action::HUB_SWITCH_EXECUTE,
+                &step_of(operation),
+            )
+            .await;
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("hub_switch.rolled_back")
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!watch.is_finished(), "{moved:?}");
+        assert_eq!(world.disk.node.hub_keys(), [OLD_HUB]);
+        assert_eq!(world.disk.node.syncs(), 0);
+    }
+    client.flush().await.unwrap();
+    assert_eq!(
+        (connects(&client), client.connection_state()),
+        (1, State::Connected)
+    );
+    assert_eq!(world.run.broker.url(), nats.url);
+    watch.abort();
+}
+
+/// Everything of the agent that names or dials the broker does so at `url`, where the Hub answers.
+async fn everything_is_on(world: &World, url: &str) {
+    let hub = async_nats::connect(url).await.unwrap();
+    let answers = confirm::tests::answers(&hub, NODE, |reply| reply).await;
+    let run = &world.run;
+    assert_eq!(run.broker.url(), url);
+    let observed = run.observer.observe(Utc::now());
+    let applied = serde_json::from_value(json!({"revision": 1, "digest": "0".repeat(64)})).unwrap();
+    let confirmed =
+        tokio::task::block_in_place(|| run.firewall.ask(applied, Duration::from_secs(3)));
+    answers.abort();
+    let named = (observed.target.as_deref(), run.firewall.port(), confirmed);
+    assert_eq!(named, (Some(url), Ok(Some(port(url))), Ok(())));
+}
+
+/// The broker moved for good and the one before is gone. Then the VPN does not get through, and goes back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_hub_switch_vpn_rollback_after_a_broker_move_keeps_every_connection_there() {
+    for ordered in [true, false] {
+        let (old, new) = tokio::join!(Nats::start(), Nats::start());
+        let world = World::with(&old.url, dialed).await;
+        let client = world.client();
+        let watch = watched(&world);
+        everything_is_on(&world, &old.url).await;
+        world
+            .switched(Way::Bus, 1, &prepare_of(1, Move::Broker, &new.url, 300))
+            .await;
+        eventually("the client is there", || {
+            client.server_info().port == port(&new.url)
+        })
+        .await;
+        let kept = world
+            .send(
+                Way::Bus,
+                "op-1.keep",
+                action::HUB_SWITCH_CONFIRM,
+                &step_of(1),
+            )
+            .await;
+        assert!(kept.ok, "{kept:?}");
+        drop(old);
+        everything_is_on(&world, &new.url).await;
+
+        let seconds = if ordered { 300 } else { 2 };
+        let prepare = prepare_of(2, Move::Vpn, &new.url, seconds);
+        world.switched(Way::Bus, 2, &prepare).await;
+        everything_is_on(&world, &new.url).await;
+        if ordered {
+            let back = world
+                .send(
+                    Way::Bus,
+                    "op-2.back",
+                    action::HUB_SWITCH_ROLLBACK,
+                    &step_of(2),
+                )
+                .await;
+            assert!(back.ok, "{back:?}");
+        }
+        rolled_back(&world.disk).await;
+        everything_is_on(&world, &new.url).await;
+        assert_eq!(client.server_info().port, port(&new.url));
+        assert_eq!(connects(&client), 2, "there, and nowhere since");
+        assert!(ordered || !watch.is_finished());
+        watch.abort();
+        // The next start reads it from the disk.
+        let world = world.restart().await;
+        everything_is_on(&world, &new.url).await;
+    }
+}
+
+/// The agent died between making the new broker permanent and noting the confirmation, and starts after the deadline.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_hub_switch_recovery_of_a_cut_off_confirmation_dials_the_prior_broker() {
+    let old = Nats::start().await;
+    let world = World::with(&old.url, no_client).await;
+    world
+        .switched(Way::Bus, 1, &prepare_of(1, Move::Broker, DEST, 1))
+        .await;
+    std::fs::write(&world.disk.env, format!("ORBIT_NATS_URL={DEST}\n")).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let world = world.restart().await;
+    assert_eq!(world.disk.phase(), HubSwitchPhase::RolledBack);
+    everything_is_on(&world, &old.url).await;
+}
+
+/// A start with no switch under way takes the broker from `agent.env`, also when that changed since the last switch ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_switch_a_clean_start_takes_the_broker_from_the_bootstrap_file() {
+    const EDITED: &str = "nats://10.9.0.3:4333";
+    let named = |world: &World, url: &str| {
+        let run = &world.run;
+        let observed = run.observer.observe(Utc::now());
+        assert_eq!(run.broker.url(), url);
+        assert_eq!(observed.target.as_deref(), Some(url));
+        assert_eq!(run.firewall.port(), Ok(Some(port(url))));
+    };
+    let world = World::new().await;
+    named(&world, PRIOR);
+    world
+        .switched(Way::Bus, 1, &prepare_of(1, Move::Broker, DEST, 300))
+        .await;
+    let back = world
+        .send(
+            Way::Bus,
+            "op-1.back",
+            action::HUB_SWITCH_ROLLBACK,
+            &step_of(1),
+        )
+        .await;
+    assert!(back.ok, "{back:?}");
+    std::fs::write(&world.disk.env, format!("ORBIT_NATS_URL={EDITED}\n")).unwrap();
+    let world = world.restart().await;
+    named(&world, EDITED);
+    // A confirmed switch goes on deciding it.
+    world
+        .switched(Way::Bus, 2, &prepare_of(2, Move::Broker, DEST, 300))
+        .await;
+    let kept = world
+        .send(
+            Way::Bus,
+            "op-2.keep",
+            action::HUB_SWITCH_CONFIRM,
+            &step_of(2),
+        )
+        .await;
+    assert!(kept.ok, "{kept:?}");
+    std::fs::write(&world.disk.env, format!("ORBIT_NATS_URL={PRIOR}\n")).unwrap();
+    let world = world.restart().await;
+    named(&world, DEST);
+}
+
+/// The start rolls the switch back and cannot bring the tunnel back. What the agent dials and what it names is the prior
+/// broker all the same, though the bootstrap file it read names the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_switch_a_start_that_fails_to_restore_the_tunnel_still_goes_back_to_the_prior_broker() {
+    let world = World::new().await;
+    world
+        .switched(Way::Bus, 1, &prepare_of(1, Move::Vpn, DEST, 1))
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let disk = &world.disk;
+    disk.node.break_tunnel();
+    let broker = Broker::new(DEST);
+    let failed = start(&disk.node.store, disk.target(), &broker, Utc::now());
+    assert!(failed.is_err());
+    assert_eq!(disk.phase(), HubSwitchPhase::RolledBack);
+    assert_eq!(
+        (broker.url(), disk.permanent()),
+        (PRIOR.into(), PRIOR.into())
+    );
 }

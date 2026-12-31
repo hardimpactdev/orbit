@@ -467,17 +467,17 @@ where
 async fn serve() -> anyhow::Result<()> {
     let mut config = Config::from_env()?;
     config.validate()?;
-    executor::firewall::confirm::through(&config);
+    // What the agent dials and reports as its broker from here on, whoever asks and whatever a hub switch does.
+    let broker = executor::hub_switch::Broker::new(&config.nats_url);
+    executor::firewall::confirm::through(&config, &broker);
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
-    // The broker observation resolves the effective broker from this and the switch state on every read.
-    let mut bootstrap_nats_url = config.nats_url.clone();
     // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
     executor::hub_switch::resume_broker_handoff(&config.roles);
-    let hub_switch_active = match hub_switch::startup(
+    let hub_switch_active = match executor::hub_switch::start(
         &switch_store,
         hub_switch::HubTarget::system(&config.roles),
-        &config.nats_url,
+        &broker,
         Utc::now(),
     ) {
         Ok(start) => {
@@ -485,21 +485,18 @@ async fn serve() -> anyhow::Result<()> {
             if active {
                 tracing::info!(nats = %start.nats_url, "an active hub switch decides the NATS broker");
             }
-            config.use_nats_url(start.nats_url)?;
-            if !active {
-                // A switch that ended leaves its broker in agent.env.
-                bootstrap_nats_url.clone_from(&config.nats_url);
-            }
             active
         }
         Err(err) => {
             tracing::error!(
                 err = format!("{err:#}"),
-                "ignore the unreadable hub switch state; ORBIT_NATS_URL decides"
+                nats = %broker.url(),
+                "could not settle the hub switch; the broker that is in effect decides"
             );
             false
         }
     };
+    config.use_nats_url(broker.url())?;
     let started_at: DateTime<Utc> = Utc::now();
     let agent_env = std::path::PathBuf::from(format!("{}/agent.env", config.roles.etc()));
     if executor::role::seed_role_settings_if_missing(&config.roles, &agent_env, |key| {
@@ -547,7 +544,7 @@ async fn serve() -> anyhow::Result<()> {
                 if hub_switch_active {
                     hub_switch::Stager::new(
                         switch_store.clone(),
-                        hub_switch::HubTarget::system(&config.roles),
+                        hub_switch::HubTarget::system(&config.roles).with_broker(&broker),
                     )
                     .broker_unreachable()
                     .context("roll back the hub switch")?;
@@ -556,6 +553,7 @@ async fn serve() -> anyhow::Result<()> {
             }
         },
     };
+    broker.connected(client.clone());
     // An agent from before identities moves once nothing is under way here.
     let mover = {
         let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
@@ -571,7 +569,7 @@ async fn serve() -> anyhow::Result<()> {
     let moving_switch = switch_store.clone();
     let hub_switch_watch = tokio::spawn(hub_switch::watch(
         switch_store,
-        hub_switch::HubTarget::system(&config.roles),
+        hub_switch::HubTarget::system(&config.roles).with_broker(&broker),
         Duration::from_secs(15),
     ));
     tracing::info!(
@@ -622,6 +620,7 @@ async fn serve() -> anyhow::Result<()> {
     let (registry_ready, websocket_ready) = tokio::sync::watch::channel(false);
     let websocket_apps = tokio::spawn(observer::websocket_apps::run(
         config.clone(),
+        broker.clone(),
         uplink.clone(),
         connected.clone(),
         std::sync::Arc::clone(&seal),
@@ -673,7 +672,7 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&deferred_conn_servers),
         std::sync::Arc::clone(&terminal),
         observer::state::Broker::new(
-            &bootstrap_nats_url,
+            broker.clone(),
             hub_switch::Store::in_state_dir(&config.roles.state),
             client.clone(),
         ),
@@ -707,7 +706,6 @@ async fn serve() -> anyhow::Result<()> {
         std::env::var("ORBIT_AGENT_JOURNAL")
             .unwrap_or_else(|_| format!("{}/journal", config.roles.state)),
     );
-    let broker = executor::hub_switch::Broker::new(&config.nats_url, uplink.nats().cloned());
     let ctx = executor::Context {
         started_at,
         node: config.node.clone(),
