@@ -237,6 +237,71 @@ async fn offline() -> (i64, Arc<Fake>) {
 }
 
 #[laravel::test(app = app)]
+async fn task_start_node_offline_waits_for_a_wake_before_probing(_app: Application) {
+    let (task, fake) = offline().await;
+    *fake.power.lock().unwrap() = "asleep";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    conn_answers(
+        &fake,
+        Some(ThreadActivity {
+            active_run_id: Some("run-1".into()),
+            ..run_answer("run-1", "running", None)
+        }),
+    );
+    let done = start_offline(&fake, task).await;
+    assert_eq!(done.error_code.as_deref(), Some(wake::waking().code));
+    assert!(tasks::find(task).await.unwrap().node_offline());
+    assert_eq!(fake.turn_status_reads.load(Ordering::SeqCst), 0);
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.turn_status_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert_eq!(active_run(task).await, ("run-1".into(), false));
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_skips_a_wake_on_an_offline_node(_app: Application) {
+    let (task, fake) = offline().await;
+    *fake.node_offline.lock().unwrap() = true;
+    for (power, busy) in [("asleep", false), ("awake", true)] {
+        *fake.power.lock().unwrap() = power;
+        *fake.sleeping.lock().unwrap() = busy;
+        let done = start_offline(&fake, task).await;
+        assert_eq!(done.error_code.as_deref(), Some("tasks.node_offline"));
+        assert!(!tasks_store::wake_requested(task).await.unwrap());
+        assert_eq!(wake_operations(&fake), 0);
+        assert!(tasks::find(task).await.unwrap().node_offline());
+    }
+    assert_eq!(fake.turn_status_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_start_node_offline_keeps_the_run_when_the_wake_fails(_app: Application) {
+    let (task, fake) = offline().await;
+    *fake.sleeping.lock().unwrap() = true;
+    fake.fail_wakes(Some("Wake refused."));
+    let done = start_offline(&fake, task).await;
+    assert_eq!(done.error_code.as_deref(), Some(wake::waking().code));
+    woken(&fake).await;
+    assert_eq!(wake_operations(&fake), 1);
+    assert!(fake.calls().contains(&"instance_wake"));
+    assert!(tasks::find(task).await.unwrap().node_offline());
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert!(tasks_store::wake_operation(task).await.unwrap().is_none());
+    assert!(
+        crate::retries::get(task, crate::retries::RetryKind::Wake)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(active_run(task).await, ("run-1".into(), false));
+    assert_eq!(prompts(&fake).len(), 1);
+}
+
+#[laravel::test(app = app)]
 async fn task_start_node_offline_refuses_guidance_and_an_unanswered_probe(_app: Application) {
     let (task, fake) = offline().await;
     let guidance = lifecycle::Start::parse(br#"{"guidance":"Repair the check."}"#).unwrap();

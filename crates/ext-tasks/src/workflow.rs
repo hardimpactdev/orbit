@@ -1638,6 +1638,21 @@ fn offline_turn(group: &Row, workflow: &Workflow) -> bool {
         )
 }
 
+pub(crate) async fn offline_recovery(group: &Row) -> HostResult<bool> {
+    Ok(group.node_offline()
+        && store::workflow(group.id)
+            .await?
+            .is_some_and(|workflow| offline_turn(group, &workflow)))
+}
+
+pub(crate) fn node_offline() -> Refusal {
+    Refusal::new(
+        503,
+        "tasks.node_offline",
+        "The task instance's node or Conn Server is still unreachable.",
+    )
+}
+
 /// Whether a start adds `guidance` to the implementer turn it releases or builds. `false` when the turn that waits to be
 /// sent already carries it as its latest guidance. Any other start refuses it.
 async fn adds_guidance(
@@ -2112,7 +2127,7 @@ pub(crate) async fn start(
     host: &Arc<dyn Host>,
     task: i64,
     attempt: &crate::store::Attempt,
-    guidance: Option<&str>,
+    request: Option<&crate::lifecycle::Start>,
 ) -> HostResult<()> {
     // A person gives a red published head to the implementer: it leaves the merge queue first, as every red CI round's
     // does. A refusal of GitHub's changes nothing, so the question stays.
@@ -2125,18 +2140,24 @@ pub(crate) async fn start(
         if !crate::store::fence(task, attempt).await? {
             return Err(crate::lifecycle::superseded());
         }
+        let guidance = request.and_then(|start| start.guidance.as_deref());
         if Box::pin(prepare_start_with(task, guidance)).await? {
             changed(task).await?;
+        }
+        // A manual start takes over only after observers have seen the prepared step.
+        if request.is_some() {
+            crate::retries::clear(task).await?;
         }
         Ok(())
     })
     .await?;
-    let retry = publication_retry(&tasks::find(task).await?).await?;
+    let group = tasks::find(task).await?;
+    let retry = publication_retry(&group).await?;
     // A sleeping task instance is woken first, also when no step is left: a ready one clears `wake_failed`. While it
     // wakes, the start returns and the wake resumes the step.
     if !wake::ready(&**host, task).await? {
-        // A publication retry fails while its wake runs, as `task:complete` does; the wake's end publishes.
-        if retry {
+        // The wake still has to publish or probe the accepted run.
+        if retry || offline_recovery(&group).await? {
             return Err(wake::waking());
         }
         return Ok(());
@@ -5687,6 +5708,8 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
     let prepared = tasks::transaction(async {
         let prepared = prepare_start(task).await?;
         if prepared {
+            // The agent is working again. Retire the stall flag before announcing its resend.
+            recompute_attention(task).await?;
             changed(task).await?;
         }
         Ok(prepared)
@@ -6226,11 +6249,7 @@ async fn reconcile_turn(
             // Never a turn failure: the probes are counted, and enough of them in a row flag `node_offline`.
             TaskTurnStatus::Unknown | _ => {
                 if matches!(locked, Locked::Held) {
-                    return Err(Refusal::new(
-                        503,
-                        "tasks.node_offline",
-                        "The task instance's node or Conn Server is still unreachable.",
-                    ));
+                    return Err(node_offline());
                 }
                 crate::retries::probe_unknown(&**host, task, coords.instance_id, probed).await?;
                 return Ok(false);

@@ -474,6 +474,59 @@ async fn a_retry_invalidates_an_older_failure_wake(_app: Application) {
 }
 
 #[laravel::test(app = app)]
+async fn a_merge_hold_wakes_during_a_retry_and_exhaustion_still_wakes(_app: Application) {
+    use crate::{
+        model::HoldReason,
+        problem,
+        retries::{self, RetryKind},
+    };
+    let fake = hub().await;
+    let task = create(json!({"owner": thread("a")})).await;
+    running(task, 91).await;
+    let pull = orbit_extension::TaskPullRequest {
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        commit: orbit_proto::instance_check::Commit::parse(&"a".repeat(40)).unwrap(),
+    };
+    changed(async {
+        crate::publish::moved(task, &pull).await?;
+        workflow::changed(task).await
+    })
+    .await;
+    sent(&fake).await;
+    retries::record(task, RetryKind::Wake, "Wake refused.", None)
+        .await
+        .unwrap();
+    flag(task, AttentionReason::WakeFailed).await;
+    assert!(sent(&fake).await.iter().all(|event| !event.wake));
+    let hold = HoldReason::ConflictRepeated;
+    problem::settle(task, hold.decision(), Some(hold))
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":merge_held"));
+
+    sql("UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1 AND kind = 'wake'")
+        .unwrap()
+        .bind(task)
+        .bind(i64::from(RetryKind::Wake.policy().max_attempts))
+        .statement()
+        .await
+        .unwrap();
+    retries::tick_at(&fake.host(), Utc::now() + chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    let events = sent(&fake).await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":needs_attention"));
+    assert_eq!(
+        events[0].task.attention_reason.as_deref(),
+        Some("wake_failed")
+    );
+}
+
+#[laravel::test(app = app)]
 async fn only_an_immediate_merge_hold_on_the_published_head_wakes(_app: Application) {
     use crate::{model::HoldReason, problem};
     use orbit_extension::task_merge::TaskReviews as _;

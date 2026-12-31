@@ -53,7 +53,7 @@ const GUIDANCE_MAX: usize = 2_000;
 pub(crate) struct Start {
     /// Steers one more repair round.
     #[serde(default, deserialize_with = "guidance_text")]
-    guidance: Option<String>,
+    pub(crate) guidance: Option<String>,
 }
 
 /// A present `guidance` must be a string: `null` is refused.
@@ -496,8 +496,6 @@ pub(crate) async fn start(
     if instance.is_none() {
         admit_start(&*host, &task, StartAdmission::Start).await?;
     }
-    // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows.
-    crate::retries::clear(id).await?;
     // Only a start request that ended is replaced: one that still waits keeps its failed node excluded.
     if instance.is_none() && binding.is_none_or(|binding| !binding.requested) {
         failover::clear(id).await?;
@@ -513,7 +511,7 @@ pub(crate) async fn start(
                     &worker,
                     id,
                     task.created_at,
-                    start.guidance,
+                    Some(start),
                     Trigger::Requested,
                     None,
                 )
@@ -952,12 +950,12 @@ async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
     created_at: chrono::DateTime<Utc>,
-    guidance: Option<String>,
+    request: Option<Start>,
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let outcome = Box::pin(attempt_admission(
-        host, id, created_at, guidance, trigger, admitted,
+        host, id, created_at, request, trigger, admitted,
     ))
     .await;
     if !matches!(outcome, Ok(Outcome::Started { .. })) {
@@ -972,7 +970,7 @@ async fn attempt_admission(
     host: &Arc<dyn Host>,
     id: i64,
     created_at: chrono::DateTime<Utc>,
-    guidance: Option<String>,
+    mut request: Option<Start>,
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
@@ -1066,6 +1064,11 @@ async fn attempt_admission(
             } else {
                 crate::deliveries::observe(id).await?;
             }
+            // Keep the retry visible through the claim. A bound task still has to prepare its saved step.
+            if request.is_some() && binding.is_none_or(|binding| binding.instance_id.is_none()) {
+                crate::retries::clear(id).await?;
+                request = None;
+            }
             Ok((None, new_claim))
         })
         .await?;
@@ -1084,7 +1087,7 @@ async fn attempt_admission(
     match result {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id, &attempt, guidance.as_deref()).await {
+            if let Err(error) = workflow::start(host, id, &attempt, request.as_ref()).await {
                 if error.code == ATTEMPT_SUPERSEDED {
                     return Err(error);
                 }
@@ -1248,7 +1251,9 @@ async fn turn_failed(
     trigger: Trigger,
     error: &Refusal,
 ) -> HostResult<()> {
-    if trigger == Trigger::Requested || error.code == "tasks.node_offline" {
+    if trigger == Trigger::Requested
+        || matches!(error.code, "tasks.node_offline" | "tasks.instance_waking")
+    {
         return Ok(());
     }
     fenced(id, attempt, async {

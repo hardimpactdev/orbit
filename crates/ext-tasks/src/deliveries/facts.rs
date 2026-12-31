@@ -125,10 +125,8 @@ impl Facts {
             return Some(ended);
         }
         let now = &self.seen;
-        if now.attention_retried {
-            return (before != Some(now)).then_some(TaskEventKind::StateChanged);
-        }
-        if let Some(failed) = self.attention.and_then(failure_event)
+        if !now.attention_retried
+            && let Some(failed) = self.attention.and_then(failure_event)
             && before.is_none_or(|before| {
                 before.attention_retried
                     || before.attention_since != now.attention_since
@@ -274,14 +272,27 @@ fn hold_summary(key: &str, explanation: &str) -> String {
     format!("{key} is waiting to merge. {explanation}")
 }
 
-/// The retry row stays through its final attempt. Its removal makes a remaining failure wakeable.
+/// A wake can take over from an automatic retry until the saved step resumes.
 async fn attention_retried(row: &Row) -> HostResult<bool> {
     if let Some(attention) = &row.attention {
-        for &kind in retries::retried_by(attention.reason) {
-            if retries::get(row.id, kind).await?.is_some() {
-                return Ok(true);
-            }
+        if matches!(
+            attention.reason,
+            AttentionReason::WakeFailed
+                | AttentionReason::PublishFailed
+                | AttentionReason::TurnFailed
+        ) && (store::wake_requested(row.id).await?
+            || store::wake_operation(row.id).await?.is_some())
+        {
+            return Ok(true);
         }
+        if attention.reason == AttentionReason::StartFailed
+            && store::start_record(row.id)
+                .await?
+                .is_some_and(|start| start.requested)
+        {
+            return Ok(true);
+        }
+        return retries::active(row.id, retries::retried_by(attention.reason)).await;
     }
     Ok(false)
 }
