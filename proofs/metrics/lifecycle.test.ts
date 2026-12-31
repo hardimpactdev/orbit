@@ -74,6 +74,7 @@ test(
         const counters = request(w, "/metrics/counters");
         expect([counters.status, counters.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
         expect(counters.text).toMatch(/^orbit_operations_total\{epoch="[0-9a-f]{32}",kind="[^"]+",node="[^"]+",status="succeeded"\} [1-9]/m);
+        expect(counters.text).toMatch(/^orbit_commands_total\{epoch="[0-9a-f]{32}",command="extension:enable",caller="[^"]+",status="succeeded"\} [1-9]/m);
         refuse(
           [
             [409, "metrics.assignment_missing", "GET", "/metrics/credentials"],

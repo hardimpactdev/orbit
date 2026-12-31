@@ -125,7 +125,13 @@ pub async fn read_sampled(
     .is_some())
 }
 
+/// Records `a` and counts its command ([`super::counters`]) in one transaction. Successful reads are sampled, so they do not
+/// count.
 pub async fn insert(a: &NewActivity) -> Result<i64> {
+    super::transaction(async |_| insert_in_tx(a).await).await
+}
+
+async fn insert_in_tx(a: &NewActivity) -> Result<i64> {
     let id = sql(
         "INSERT INTO activities (request_id, command, method, path, status, http_status, error_code, message,
              caller_ip, target_node, target_type, target_id, operation_id, duration_ms, properties, created_at, caller_node)
@@ -155,6 +161,9 @@ pub async fn insert(a: &NewActivity) -> Result<i64> {
     let read = a.status == "succeeded" && matches!(a.method.as_str(), "GET" | "HEAD");
     if !read && !a.command.starts_with("activity:") {
         crate::realtime::created(crate::realtime::Record::Activity(id)).await?;
+    }
+    if !read {
+        super::counters::count_command(a).await?;
     }
     Ok(id)
 }

@@ -335,6 +335,63 @@ mod tests {
         assert_eq!(last["meta"]["next_cursor"], Value::Null);
     }
 
+    /// The event counters hold what `activity:list` shows by default, whether it came over HTTP or MCP. A path or tool that
+    /// Orbit does not have is no command and leaves nothing.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn commands_count_as_they_are_listed_and_hold_nothing_that_was_sent(app: Application) {
+        const SENT: &str = "synthetic-secret";
+        let s = state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let platform = Some(json!({"platform": "macos"}));
+        call(&s, Method::PATCH, "/api/v1/nodes/n1", platform).await;
+        for _ in 0..2 {
+            call(&s, Method::GET, "/api/v1/nodes", None).await;
+        }
+        let missing = format!("/api/v1/nodes/{SENT}");
+        call(&s, Method::GET, &missing, None).await;
+        let unknown = format!("/api/v1/{SENT}/x?token={SENT}");
+        for method in [Method::GET, Method::POST] {
+            let (status, _) = call(&s, method, &unknown, Some(json!({"name": SENT}))).await;
+            assert!(status.is_client_error(), "{status}");
+        }
+        for (tool, arguments) in [("node-show", json!({"node": SENT})), (SENT, json!({}))] {
+            let request = s.app.request(Method::POST, "/mcp");
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}});
+            request.json(call).await;
+        }
+
+        let mut listed = std::collections::BTreeMap::new();
+        for row in activities(&s, "").await["data"].as_array().unwrap() {
+            let of = |key: &str| row[key].as_str().unwrap_or("orbit").to_owned();
+            *listed
+                .entry([of("command"), of("caller_node"), of("status")])
+                .or_insert(0) += 1;
+        }
+        assert_eq!(listed.values().sum::<u64>(), 3, "{listed:?}");
+        let all = crate::db::counters::read().await.unwrap();
+        let counted = all.commands.iter().filter(|one| one.value > 0);
+        let counted = counted.map(|one| (one.labels.clone(), one.value)).collect();
+        assert_eq!(listed, counted);
+        let errors: Vec<_> = all.command_errors.iter().collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].labels, ["node:show", "not_found"]);
+        assert_eq!(errors[0].value, 2);
+        assert!(!format!("{all:?}").contains(SENT));
+    }
+
+    /// A command whose name does not look like one would count as `other`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn every_command_can_have_series_of_its_own(_app: Application) {
+        let mut names = crate::api::catalogue().iter().map(|op| op.name);
+        assert_eq!(
+            names.find(|name| !crate::db::counters::is_constant(name)),
+            None
+        );
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn show_returns_the_full_record_without_secrets(app: Application) {
         let s = state(&app).await;

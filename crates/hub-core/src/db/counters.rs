@@ -8,6 +8,10 @@
 //! apart. A rollback takes the count with it, and a repeated end finds the event ended. Counting needs no switch, no network
 //! and no history: it reads the event's own record and never the node it names.
 //!
+//! A recorded command ([`super::activities::insert`]) and the end of a schedule's run are events as well. A run that a node
+//! reports counts with the report ([`count_reported_run`]), and one that the Hub started where its history ends it
+//! ([`super::schedules`]). Neither moves the other.
+//!
 //! [`ATTENTION`] is counted by a trigger of the Tasks extension, beside the ones that make its attention events: no Rust code
 //! sees one of those happen.
 //!
@@ -15,23 +19,44 @@
 //! back, so it starts another epoch with every series at zero ([`ROTATE`]).
 //!
 //! Labels are bounded: the first [`KINDS`] Operation kinds and the first [`MODELS`] provider and model pairs of an epoch keep
-//! series of their own, and every later one counts as [`OTHER`]. The trigger does the same with the first 64 reasons.
+//! series of their own, and every later one counts as [`OTHER`]. The trigger does the same with the first 64 reasons. So do the
+//! first [`COMMANDS`] commands and [`SCHEDULES`] schedules, and for each command its callers and codes, up to [`CALLERS`] and
+//! [`CODES`] pairs in all. A command beyond such a pair keeps its name, so its total stays right.
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use laravel::db::Row;
 use orbit_extension::counters::{
-    BOUNDS, Baseline, CYCLE_BOUNDS, CycleEnd, DELIVERY_BOUNDS, Durations, EndedTask, EventCounters,
-    ModelLabel, OPERATION_BOUNDS, ReviewVerdict, Series, TaskResult, TokenCounts,
+    BOUNDS, Baseline, Bounds, COMMAND_BOUNDS, CYCLE_BOUNDS, CycleEnd, DELIVERY_BOUNDS, Durations,
+    EndedTask, EventCounters, ModelLabel, OPERATION_BOUNDS, ReviewVerdict, SCHEDULE_BOUNDS, Series,
+    TaskResult, TokenCounts, bound_label,
 };
+use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleRunTrigger};
 
-use super::{Operation, Result, Status, json_list, sql, time, ts};
+use super::{
+    Operation, Result, Status, activities::NewActivity, json_list, schedules::run_status, sql,
+    time, ts,
+};
 
 /// How many Operation kinds keep series of their own.
 pub const KINDS: i64 = 128;
 /// How many provider and model pairs keep series of their own.
 pub const MODELS: i64 = 64;
-/// The label every later kind, provider and model shares.
+/// How many commands keep series of their own.
+pub const COMMANDS: i64 = 128;
+/// How many pairs of a command and its caller keep series of their own.
+pub const CALLERS: i64 = 512;
+/// How many pairs of a command and its error code keep series of their own.
+pub const CODES: i64 = 256;
+/// How many schedules keep series of their own.
+pub const SCHEDULES: i64 = 128;
+/// The label that every later value shares, and every one that does not look like the constant or ID it should be.
 pub const OTHER: &str = "other";
+/// The `caller` of a command that no node called: the Hub itself.
+pub const HUB: &str = "orbit";
+/// The `code` of a failed command that was recorded without one.
+pub const UNKNOWN: &str = "unknown";
+/// How long before the newest counted end of a Schedule another end is still told from a repeated one.
+pub const REPORTS_KEPT: TimeDelta = TimeDelta::days(7);
 
 /// Starts another epoch with every known series at zero. A restore runs it on the copy it is about to install, if that
 /// has the tables: an older one gets its first epoch from the migration.
@@ -57,11 +82,25 @@ const ATTENTION: &str = "attention";
 const CYCLE_MS: &str = "cycle_ms";
 const TOKENS: &str = "tokens";
 const UNATTRIBUTED: &str = "unattributed";
+/// By command, caller and status.
+const COMMAND: &str = "commands";
+/// By command and code.
+const COMMAND_ERRORS: &str = "command_errors";
+/// By command and part, as in [`OPERATION_MS`].
+const COMMAND_MS: &str = "command_ms";
+/// By schedule and status.
+const SCHEDULE_RUNS: &str = "schedule_runs";
+/// By schedule and part, as in [`OPERATION_MS`].
+const SCHEDULE_MS: &str = "schedule_ms";
 
 /// The part of a histogram that holds the sum. The others are its buckets, by upper bound in seconds.
 const SUM: &str = "sum";
 /// The bucket above the last bound.
 const INF: &str = "inf";
+
+/// The results of a command, and of a run that a node reports.
+const SUCCEEDED: &str = run_status::SUCCEEDED;
+const FAILED: &str = run_status::FAILED;
 
 const FINISHED: [Status; 3] = [Status::Succeeded, Status::Failed, Status::Cancelled];
 const DEPLOYED: [bool; 2] = [true, false];
@@ -78,11 +117,11 @@ const fn deploy_result(succeeded: bool) -> &'static str {
 type Cell<'a> = (&'static str, &'a str, &'a str, &'a str, u64);
 
 /// The part of a histogram with `bounds` that an observation of `elapsed` milliseconds is in.
-fn bucket(bounds: &[u32], elapsed: u64) -> String {
+fn bucket(bounds: &Bounds, elapsed: u64) -> String {
     let mut bounds = bounds.iter();
     bounds
-        .find(|bound| elapsed <= u64::from(**bound) * 1000)
-        .map_or_else(|| INF.to_owned(), u32::to_string)
+        .find(|bound| elapsed <= u64::from(**bound))
+        .map_or_else(|| INF.to_owned(), |bound| bound_label(*bound))
 }
 
 /// Records the cells of `known` that are not there yet at zero.
@@ -123,17 +162,22 @@ fn is_label(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+[]".contains(&c))
 }
 
-/// Whether the pair keeps series of its own in this epoch: it does already, or fewer than `cap` do.
-async fn assigned(family: &'static str, cap: i64, first: &str, second: &str) -> Result<bool> {
-    sql("INSERT INTO counter_labels (family, label_1, label_2)
-         SELECT ?1, ?2, ?3 WHERE (SELECT count(*) FROM counter_labels WHERE family = ?1) < ?4
-         ON CONFLICT DO NOTHING")?
-    .bind(family)
-    .bind(first)
-    .bind(second)
-    .bind(cap)
-    .statement()
-    .await?;
+/// Whether `label` looks like a command or an error code: lowercase words with `:` or `.` between them, or one word without
+/// digits. A path, a token and free text do not.
+#[must_use]
+pub fn is_constant(label: &str) -> bool {
+    let word = |c: u8| c.is_ascii_lowercase() || c == b'_';
+    is_label(label)
+        && label.starts_with(|c: char| c.is_ascii_lowercase())
+        && (label.bytes().all(word)
+            || label.contains([':', '.'])
+                && label
+                    .bytes()
+                    .all(|c| word(c) || c.is_ascii_digit() || b"-.:".contains(&c)))
+}
+
+/// Whether the pair has series of its own in this epoch already.
+async fn known(family: &'static str, first: &str, second: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS (SELECT 1 FROM counter_labels WHERE family = ?1 AND label_1 = ?2 AND label_2 = ?3)")?
         .bind(family)
         .bind(first)
@@ -141,6 +185,24 @@ async fn assigned(family: &'static str, cap: i64, first: &str, second: &str) -> 
         .scalar::<bool>()
         .await?
         .unwrap_or(false))
+}
+
+/// Whether the pair keeps series of its own in this epoch: it does already, or fewer than `cap` do.
+async fn assigned(family: &'static str, cap: i64, first: &str, second: &str) -> Result<bool> {
+    // Nearly every event has labels that are there, so this comes first and writes nothing.
+    if known(family, first, second).await? {
+        return Ok(true);
+    }
+    let added = sql("INSERT INTO counter_labels (family, label_1, label_2)
+         SELECT ?1, ?2, ?3 WHERE (SELECT count(*) FROM counter_labels WHERE family = ?1) < ?4
+         ON CONFLICT DO NOTHING")?
+    .bind(family)
+    .bind(first)
+    .bind(second)
+    .bind(cap)
+    .update()
+    .await?;
+    Ok(added > 0)
 }
 
 async fn kind_label(kind: &str) -> Result<&str> {
@@ -195,6 +257,101 @@ pub(super) async fn count_operation(op: &Operation) -> Result<()> {
     ])
     .await?;
     expect(&operation_cells(kind, &node)).await
+}
+
+/// Counts the command of `activity`, which this transaction recorded. What the request sent is in none of its labels.
+pub(super) async fn count_command(activity: &NewActivity) -> Result<()> {
+    let mut command = activity.command.as_str();
+    let mut caller = activity.caller_node.as_deref().unwrap_or(HUB);
+    // Nearly every command came from this caller before. Then both have their series, and each result has at least its zero.
+    let known = known("caller", command, caller).await?;
+    if !known {
+        if !(is_constant(command) && assigned("command", COMMANDS, command, "").await?) {
+            command = OTHER;
+        }
+        if !(is_label(caller) && assigned("caller", CALLERS, command, caller).await?) {
+            caller = OTHER;
+        }
+    }
+    let elapsed = u64::try_from(activity.duration_ms).unwrap_or(0).min(MAX);
+    let bucket = bucket(&COMMAND_BOUNDS, elapsed);
+    let mut hits = vec![
+        (COMMAND, command, caller, activity.status, 1),
+        (COMMAND_MS, command, &bucket, "", 1),
+        (COMMAND_MS, command, SUM, "", elapsed),
+    ];
+    if activity.status == FAILED {
+        let code = activity.error_code.as_deref().unwrap_or(UNKNOWN);
+        let own = is_constant(code) && assigned("code", CODES, command, code).await?;
+        let code = if own { code } else { OTHER };
+        hits.push((COMMAND_ERRORS, command, code, "", 1));
+    }
+    add(&hits).await?;
+    if known {
+        return Ok(());
+    }
+    expect(&[SUCCEEDED, FAILED].map(|status| (COMMAND, command, caller, status, 0))).await
+}
+
+/// Counts the run of Schedule `schedule` that its node reported, unless it counted before. A node sends a run until it has
+/// an answer, and the runs it kept in no order, so the last run alone does not tell. `counted_schedule_runs` holds the ends of
+/// the [`REPORTS_KEPT`] before the newest one. An end from before that is in doubt and does not count.
+pub async fn count_reported_run(schedule: &str, run: &ScheduleRun) -> Result<()> {
+    let first = sql(
+        "INSERT INTO counted_schedule_runs (schedule_id, finished_at, trigger)
+         SELECT ?1, ?2, ?3 WHERE ?2 >= coalesce(
+             (SELECT max(finished_at) FROM counted_schedule_runs WHERE schedule_id = ?1), ?2) - ?4
+         ON CONFLICT DO NOTHING",
+    )?
+    .bind(schedule)
+    .bind(run.finished_at.timestamp_millis())
+    .bind(run.trigger.map_or("", ScheduleRunTrigger::as_str))
+    .bind(REPORTS_KEPT.num_milliseconds())
+    .update()
+    .await?;
+    if first == 0 {
+        return Ok(());
+    }
+    sql(
+        "DELETE FROM counted_schedule_runs WHERE schedule_id = ?1 AND finished_at <
+             (SELECT max(finished_at) FROM counted_schedule_runs WHERE schedule_id = ?1) - ?2",
+    )?
+    .bind(schedule)
+    .bind(REPORTS_KEPT.num_milliseconds())
+    .delete()
+    .await?;
+    let status = match run.status {
+        ScheduleRunStatus::Success => SUCCEEDED,
+        ScheduleRunStatus::Error => FAILED,
+    };
+    count_schedule_run(schedule, status, run.started_at, run.finished_at).await
+}
+
+/// Counts a run of `schedule` that this transaction ended with `status`. Without a start it has no duration.
+pub(super) async fn count_schedule_run(
+    schedule: &str,
+    status: &str,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: DateTime<Utc>,
+) -> Result<()> {
+    let own = is_label(schedule) && assigned("schedule", SCHEDULES, schedule, "").await?;
+    let schedule = if own { schedule } else { OTHER };
+    // As for an Operation, a clock that was set back makes no negative time.
+    let elapsed = started_at
+        .map(|start| u64::try_from((finished_at - start).num_milliseconds()).unwrap_or(0));
+    let part = elapsed.map(|elapsed| (bucket(&SCHEDULE_BOUNDS, elapsed), elapsed));
+    let mut hits = vec![(SCHEDULE_RUNS, schedule, status, "", 1)];
+    if let Some((bucket, elapsed)) = &part {
+        hits.push((SCHEDULE_MS, schedule, bucket, "", 1));
+        hits.push((SCHEDULE_MS, schedule, SUM, "", *elapsed));
+    }
+    add(&hits).await?;
+    expect(&[
+        (SCHEDULE_RUNS, schedule, SUCCEEDED, "", 0),
+        (SCHEDULE_RUNS, schedule, FAILED, "", 0),
+        (SCHEDULE_MS, schedule, SUM, "", 0),
+    ])
+    .await
 }
 
 fn deploy_cells(project: &str) -> [Cell<'_>; 2] {
@@ -351,6 +508,11 @@ pub async fn read() -> Result<EventCounters> {
         cycles: Vec::new(),
         tokens: Vec::new(),
         unattributed: Vec::new(),
+        commands: Vec::new(),
+        command_errors: Vec::new(),
+        command_durations: Vec::new(),
+        schedule_runs: Vec::new(),
+        schedule_durations: Vec::new(),
     };
     for row in &rows {
         let Some(series) = row.try_get::<Option<String>>(2)? else {
@@ -370,6 +532,21 @@ pub async fn read() -> Result<EventCounters> {
             ATTENTION => all.attention.push(counter([one, two], value, baseline)),
             MERGES => all.merges.push(counter([one], value, baseline)),
             UNATTRIBUTED => all.unattributed.push(counter([one], value, baseline)),
+            COMMAND => all
+                .commands
+                .push(counter([one, two, three], value, baseline)),
+            COMMAND_ERRORS => all
+                .command_errors
+                .push(counter([one, two], value, baseline)),
+            SCHEDULE_RUNS => all.schedule_runs.push(counter([one, two], value, baseline)),
+            COMMAND_MS => {
+                let own = histogram(&mut all.command_durations, [one], baseline);
+                observe(own, &COMMAND_BOUNDS, &two, value, baseline);
+            }
+            SCHEDULE_MS => {
+                let own = histogram(&mut all.schedule_durations, [one], baseline);
+                observe(own, &SCHEDULE_BOUNDS, &two, value, baseline);
+            }
             OPERATION_MS => {
                 let own = histogram(&mut all.durations, [one], baseline);
                 observe(own, &OPERATION_BOUNDS, &two, value, baseline);
@@ -421,7 +598,7 @@ fn histogram<const LABELS: usize>(
 /// Adds the row of one `part` to `histogram`.
 fn observe<const LABELS: usize>(
     histogram: &mut Durations<LABELS>,
-    bounds: &[u32; BOUNDS],
+    bounds: &Bounds,
     part: &str,
     value: u64,
     baseline: Baseline,
@@ -431,7 +608,7 @@ fn observe<const LABELS: usize>(
         histogram.baseline = baseline;
         return;
     }
-    let own = bounds.iter().position(|bound| bound.to_string() == part);
+    let own = bounds.iter().position(|bound| bound_label(*bound) == part);
     for count in &mut histogram.cumulative[own.unwrap_or(BOUNDS)..] {
         *count += value;
     }
@@ -443,3 +620,6 @@ fn baseline(row: &Row) -> Result<Baseline> {
         zero: row.try_get(8)?,
     })
 }
+
+#[cfg(test)]
+mod tests;
