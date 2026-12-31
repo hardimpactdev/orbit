@@ -30,10 +30,10 @@ pub(crate) use queue::{
     Held, cancel_buffered_notifications, hold_queue, hold_queued, is_voice_request,
     referenced_attachment_ids, release_unattended_holds, voice_turn, voice_turn_waits,
 };
-pub(crate) use request::can_steer_active_wake;
+pub(crate) use request::{can_steer_active_wake, request_pending};
 pub(crate) use run::{
-    IdleWrite, RunEnd, failure, finish_run, finish_run_as, latest_executed_run,
-    next_runs_on_failed_provider, settle_provider_thread, start_next_queued,
+    IdleWrite, RunEnd, failure, failure_holds_queue, finish_run, finish_run_as,
+    latest_executed_run, next_runs_on_failed_provider, settle_provider_thread, start_next_queued,
 };
 pub(crate) use stop::{
     FORCE_STOP_REASON, interrupt_request, mark_stop_unresponsive, stop_thread_work,

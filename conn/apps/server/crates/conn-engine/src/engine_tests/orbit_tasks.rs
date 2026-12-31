@@ -512,6 +512,47 @@ async fn orbit_wake_steers_into_running_turn_only_when_session_keeps_its_tools()
     assert_eq!(run_of(&proj, "run:t1:2")["status"], "queued");
 }
 
+#[tokio::test]
+async fn failed_turn_rebinds_unread_orbit_wake_before_hub_redelivery() {
+    check_failed_orbit_wake(false).await;
+}
+
+#[tokio::test]
+async fn failed_turn_rebinds_provider_cancelled_orbit_wake() {
+    check_failed_orbit_wake(true).await;
+}
+
+async fn check_failed_orbit_wake(cancelled: bool) {
+    let db = TempDb::new(&format!("orbit-wake-failure-{cancelled}"));
+    let (engine, provider) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent")
+            .with_non_interrupting_steering()
+            .leaving_steers_unread(),
+    );
+    start_hanging_turn(&engine).await;
+    let event = merged(1, 1, "m", true);
+    assert!(apply(&engine, event.clone()).await.settles);
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::Posted
+    );
+    let id = orbit_wake_id("t1", 1, "m");
+    fail_turn_with_unread_steer(&engine, &provider, &id, cancelled).await;
+    assert_eq!(
+        target(&engine, 1, "m").await,
+        Some(OrbitSettleTarget::AfterRun("run:t1:2".into()))
+    );
+    assert_eq!(
+        post(&engine, &event, "m").await.unwrap(),
+        OrbitWakeOutcome::AlreadyDelivered
+    );
+    on_thread(&engine, "queue.resume", "resume", json!({})).await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(run_statuses(&p).len(), 2);
+    assert_eq!(run_for(&p, &id)["status"], "completed");
+}
+
 /// While a steered wake's outbox row is still in flight, completion settlement waits without
 /// marking the completion kept; if the steer declines and queues a follow-up run (early or late),
 /// the completion rebinds to that follow-up run.

@@ -634,14 +634,9 @@ impl Inner {
     ) {
         let (thread, run) = (thread_id.to_owned(), run_id.to_owned());
         let (thread_id, run_id) = (thread_id.to_owned(), run_id.to_owned());
-        // A usage limit writes no hold: starting checks the limited provider instead
-        // (`usageLimitHoldsQueue`), so work on another provider can still start.
-        let held_on_failure = failure.as_ref().is_some_and(|f| {
-            !matches!(
-                f.detail["class"].as_str(),
-                Some("validation_error" | "usage_limit")
-            )
-        });
+        let held_on_failure = failure
+            .as_ref()
+            .is_some_and(|f| crate::commands::failure_holds_queue(&f.detail));
         let checkpointing = self.checkpoints.is_some();
         let next = self
             .write(move |tx| {
@@ -664,14 +659,12 @@ impl Inner {
                 let mut unread_steers = Vec::new();
                 let now = tx.now().to_owned();
                 for mut item in tx.entities_where(&thread_id, "turnItems", "runId", &run_id)? {
-                    if item["type"] == "user_message"
-                        && item["status"] == "pending"
-                        && matches!(
-                            item["inputIntent"].as_str(),
-                            Some("steer" | "promoted_queued_to_steer")
-                        )
+                    // Claude cancels unread steers before it reports a failed turn.
+                    if is_steer_item(&item)
+                        && (item["status"] == "pending"
+                            || (status == "failed" && item["status"] == "cancelled"))
                     {
-                        if status == "completed" {
+                        if matches!(status, "completed" | "failed") {
                             if let Some(message_id) = item["messageId"].as_str() {
                                 let ordinal = item["ordinal"].as_u64().unwrap_or(u64::MAX);
                                 unread_steers.push((ordinal, message_id.to_owned()));
@@ -689,6 +682,24 @@ impl Inner {
                         }
                     }
                 }
+                unread_steers.sort_unstable();
+                // Queue unread wakes while the failing run still owns the turn. They then
+                // participate in the same provider hold and queue selection as other work.
+                let mut effects = vec![];
+                if status == "failed"
+                    && !unread_steers.is_empty()
+                    && tx
+                        .entity(&thread_id, "runs", &run_id)?
+                        .is_some_and(|run| crate::commands::is_active(&run))
+                {
+                    effects.extend(requeue_unread_steers(
+                        tx,
+                        &thread_id,
+                        &run_id,
+                        &unread_steers,
+                        status,
+                    )?);
+                }
                 let ended = finish_run_as(
                     tx,
                     &thread_id,
@@ -700,9 +711,6 @@ impl Inner {
                     crate::commands::IdleWrite::TurnEnd,
                     end,
                 )?;
-                if !ended {
-                    unread_steers.clear();
-                }
                 if ended
                     && status == "completed"
                     && let Some(reason) = &stop_reason
@@ -723,83 +731,29 @@ impl Inner {
                 // `checkpoint.capture` waits in the thread's lane, as upstream's effect: a rollback
                 // admitted meanwhile runs after it and sees the run completed. The capture ends
                 // the run's end.
-                let mut effects = if captured {
-                    let mut effects = vec![crate::commands::Effect::CaptureCheckpoint {
+                if captured {
+                    effects.push(crate::commands::Effect::CaptureCheckpoint {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
-                    }];
+                    });
                     // A stopped run is over now, so the next message can start its run before
                     // the capture ends: a settled thread's sessions close ahead of that start.
                     effects.extend(crate::families::close_settled(tx, &thread_id)?);
-                    effects
                 } else {
-                    let mut effects = crate::families::on_run_end(tx, &thread_id, &run_id)?;
+                    effects.extend(crate::families::on_run_end(tx, &thread_id, &run_id)?);
                     if status == "completed" {
                         crate::commands::release_unattended_holds(tx, &thread_id, &run_id)?;
                     }
                     effects.extend(start_next_queued(tx, &thread_id, None)?);
-                    effects
-                };
-                // Requeue unread steers in the same transaction that completes the run so a
-                // waiting completion (e.g. an Orbit task wake) rebinds before any waiter can
-                // observe the run as completed, and shares the fallback receipt with
-                // `Inner::steer`.
-                unread_steers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                for (_, message_id) in unread_steers {
-                    let (attempt_id, model_selection) = crate::store::Store::latest_steer_attempt(
-                        tx.sql(),
+                }
+                if ended && status == "completed" {
+                    effects.extend(requeue_unread_steers(
+                        tx,
                         &thread_id,
                         &run_id,
-                        &message_id,
-                    )?;
-                    let fallback_command_id =
-                        steer_fallback_command_id(&run_id, &message_id, attempt_id.as_deref());
-                    if tx.outcome(&fallback_command_id)?.is_some() {
-                        continue;
-                    }
-                    let Some(message) = tx.entity(&thread_id, "messages", &message_id)? else {
-                        continue;
-                    };
-                    let command = steer_follow_up_command(
-                        &thread_id,
-                        &run_id,
-                        &message_id,
-                        &fallback_command_id,
-                        &message,
-                        model_selection,
-                    );
-                    let key = crate::store::ReceiptKey {
-                        command_id: &fallback_command_id,
-                        command_type: "message.dispatch",
-                        owner: crate::store::ReceiptOwner::Thread(&thread_id),
-                    };
-                    match crate::commands::message_dispatch(tx, command) {
-                        Ok(follow_effects) => {
-                            tx.record_accepted_receipt(&key)?;
-                            effects.extend(follow_effects);
-                        }
-                        Err(
-                            crate::commands::CommandError::Rejected(reason)
-                            | crate::commands::CommandError::ThreadArchived(reason),
-                        ) => {
-                            tx.record_refusal(&key, &reason)?;
-                            eprintln!(
-                                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
-                            );
-                        }
-                        Err(crate::commands::CommandError::SelectionRefused(refusal)) => {
-                            eprintln!(
-                                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {}",
-                                refusal.message
-                            );
-                        }
-                        Err(crate::commands::CommandError::InVoiceCall(reason)) => {
-                            eprintln!(
-                                "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
-                            );
-                        }
-                        Err(crate::commands::CommandError::Store(e)) => return Err(e),
-                    }
+                        &unread_steers,
+                        status,
+                    )?);
                 }
                 tx.enqueue(None, &effects)?;
                 Ok(captured)
@@ -3650,7 +3604,7 @@ impl Inner {
                 let Some(mut item) = tx.entity(&tid, "turnItems", &item_id)? else {
                     return Ok(());
                 };
-                if item["type"] != "user_message"
+                if !is_steer_item(&item)
                     || !(item["status"] == "pending" || item["status"] == "completed")
                     || (item["status"] == status && !(at_prompt_start && status == "completed"))
                 {
@@ -5077,6 +5031,84 @@ fn session_ended() -> Value {
     )
 }
 
+/// Rebind unread steers in the run-end transaction. A late provider rejection and
+/// this recovery share one receipt per attempt.
+fn requeue_unread_steers(
+    tx: &mut crate::store::Tx<'_>,
+    thread_id: &str,
+    run_id: &str,
+    unread_steers: &[(u64, String)],
+    status: &str,
+) -> crate::store::StoreResult<Vec<crate::commands::Effect>> {
+    let mut effects = vec![];
+    for (_, message_id) in unread_steers {
+        let Some(message) = tx.entity(thread_id, "messages", message_id)? else {
+            continue;
+        };
+        // The watcher has advanced and Orbit already recorded delivery. Neither will
+        // resend an unread wake. Keep the existing failure policy for other steers.
+        if status == "failed" && message["activeWake"] != true {
+            continue;
+        }
+        let (attempt_id, model_selection) =
+            crate::store::Store::latest_steer_attempt(tx.sql(), thread_id, run_id, message_id)?;
+        let fallback_command_id =
+            steer_fallback_command_id(run_id, message_id, attempt_id.as_deref());
+        if tx.outcome(&fallback_command_id)?.is_some() {
+            continue;
+        }
+        let command = steer_follow_up_command(
+            thread_id,
+            run_id,
+            message_id,
+            &fallback_command_id,
+            &message,
+            model_selection,
+        );
+        let key = crate::store::ReceiptKey {
+            command_id: &fallback_command_id,
+            command_type: "message.dispatch",
+            owner: crate::store::ReceiptOwner::Thread(thread_id),
+        };
+        match crate::commands::message_dispatch(tx, command) {
+            Ok(follow_effects) => {
+                tx.record_accepted_receipt(&key)?;
+                effects.extend(follow_effects);
+            }
+            Err(
+                crate::commands::CommandError::Rejected(reason)
+                | crate::commands::CommandError::ThreadArchived(reason),
+            ) => {
+                tx.record_refusal(&key, &reason)?;
+                eprintln!(
+                    "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
+                );
+            }
+            Err(crate::commands::CommandError::SelectionRefused(refusal)) => {
+                eprintln!(
+                    "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {}",
+                    refusal.message
+                );
+            }
+            Err(crate::commands::CommandError::InVoiceCall(reason)) => {
+                eprintln!(
+                    "conn-engine: could not queue unread steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {reason}"
+                );
+            }
+            Err(crate::commands::CommandError::Store(e)) => return Err(e),
+        }
+    }
+    Ok(effects)
+}
+
+fn is_steer_item(item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("user_message" | "notification"))
+        && matches!(
+            item["inputIntent"].as_str(),
+            Some("steer" | "promoted_queued_to_steer")
+        )
+}
+
 /// Shared fallback command id for a steer attempt so `end_run`, `steer_declined`, and
 /// `Inner::steer` deduplicate on one receipt instead of creating duplicate follow-up runs.
 fn steer_fallback_command_id(run_id: &str, message_id: &str, attempt_id: Option<&str>) -> String {
@@ -5104,6 +5136,7 @@ fn steer_follow_up_command(
         "attachments": message["attachments"],
         "dispatchMode": {"type": "queue_after_active"},
         "steerFollowUpOfRunId": run_id,
+        "activeWake": message["activeWake"] == true,
         "createdBy": message["createdBy"],
         "creationSource": message["creationSource"],
     });

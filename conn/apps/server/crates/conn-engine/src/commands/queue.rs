@@ -574,6 +574,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             .cloned(),
         title_seed: None,
         target_capabilities: None,
+        active_wake: message["activeWake"] == true,
         notification: message
             .get("notification")
             .filter(|v| v.is_object())
