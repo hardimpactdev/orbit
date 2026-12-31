@@ -300,7 +300,12 @@ async fn mint(
     installation_id: i64,
     target: &Target,
 ) -> Result<Zeroizing<String>, ReadStatus> {
-    let jwt = Zeroizing::new(credentials.jwt().map_err(|_| ReadStatus::Unavailable)?);
+    let jwt = Zeroizing::new(
+        credentials
+            .jwt()
+            .await
+            .map_err(|_| ReadStatus::Unavailable)?,
+    );
     let answer = send(
         request(
             Method::POST,

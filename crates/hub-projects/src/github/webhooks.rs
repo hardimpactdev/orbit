@@ -10,14 +10,14 @@ use serde_json::json;
 
 use super::{Credentials, GitHubError, Result, request, send};
 
-fn app_request(
+async fn app_request(
     api: &str,
     credentials: &Credentials,
     method: Method,
     path: &str,
 ) -> Result<PendingRequest> {
     // `request` already refuses redirects, so the App JWT never leaves GitHub's API.
-    Ok(request(method, api, path).token(credentials.jwt()?))
+    Ok(request(method, api, path).token(credentials.jwt().await?))
 }
 
 /// Changes the public webhook URL and signing secret as a single GitHub configuration update.
@@ -28,12 +28,14 @@ pub async fn update_hook_config(
     secret: &str,
 ) -> Result<()> {
     let response = send(
-        app_request(api, credentials, Method::PATCH, "/app/hook/config")?.json(json!({
-            "url": url,
-            "content_type": "json",
-            "secret": secret,
-            "insecure_ssl": "0",
-        })),
+        app_request(api, credentials, Method::PATCH, "/app/hook/config")
+            .await?
+            .json(json!({
+                "url": url,
+                "content_type": "json",
+                "secret": secret,
+                "insecure_ssl": "0",
+            })),
     )
     .await?;
     if response.successful() {
@@ -77,9 +79,12 @@ pub async fn list_hook_deliveries(
     if let Some(cursor) = cursor {
         query.push(("cursor", cursor));
     }
-    let response =
-        send(app_request(api, credentials, Method::GET, "/app/hook/deliveries")?.query(query))
-            .await?;
+    let response = send(
+        app_request(api, credentials, Method::GET, "/app/hook/deliveries")
+            .await?
+            .query(query),
+    )
+    .await?;
     if !response.successful() {
         return Err(GitHubError::Unavailable);
     }
@@ -127,12 +132,15 @@ pub async fn hook_delivery(
     credentials: &Credentials,
     delivery_id: u64,
 ) -> Result<DeliveryDetail> {
-    let response = send(app_request(
-        api,
-        credentials,
-        Method::GET,
-        &format!("/app/hook/deliveries/{delivery_id}"),
-    )?)
+    let response = send(
+        app_request(
+            api,
+            credentials,
+            Method::GET,
+            &format!("/app/hook/deliveries/{delivery_id}"),
+        )
+        .await?,
+    )
     .await?;
     if !response.successful() {
         return Err(GitHubError::Unavailable);
@@ -150,12 +158,15 @@ pub async fn redeliver_hook_delivery(
     credentials: &Credentials,
     delivery_id: u64,
 ) -> Result<()> {
-    let response = send(app_request(
-        api,
-        credentials,
-        Method::POST,
-        &format!("/app/hook/deliveries/{delivery_id}/attempts"),
-    )?)
+    let response = send(
+        app_request(
+            api,
+            credentials,
+            Method::POST,
+            &format!("/app/hook/deliveries/{delivery_id}/attempts"),
+        )
+        .await?,
+    )
     .await?;
     if response.status() == StatusCode::ACCEPTED {
         Ok(())

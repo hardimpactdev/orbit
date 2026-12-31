@@ -165,14 +165,17 @@ pub async fn check_runs(
     sha: &str,
     check_name: &str,
 ) -> Result<Vec<CheckRun>> {
-    check_runs_inner(api, token, repository, sha, check_name)
-        .await
-        .map_err(|failure| match failure {
-            CheckRunsFailure::RateLimited | CheckRunsFailure::Unauthorized => {
-                GitHubError::Unavailable
+    match check_runs_inner(api, token, repository, sha, check_name).await {
+        Ok(runs) => Ok(runs),
+        Err(CheckRunsFailure::RateLimited) => Err(GitHubError::Unavailable),
+        Err(CheckRunsFailure::Unauthorized) => {
+            if let Ok(cache) = super::read_cache::resolve().await {
+                cache.forget(repository);
             }
-            CheckRunsFailure::Other(err) => err,
-        })
+            Err(GitHubError::Unavailable)
+        }
+        Err(CheckRunsFailure::Other(err)) => Err(err),
+    }
 }
 
 async fn check_runs_inner(

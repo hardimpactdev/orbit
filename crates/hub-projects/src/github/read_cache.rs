@@ -229,7 +229,8 @@ impl ReadCache {
         let id = installation.id;
         let result = installation
             .token(permission, |grant| async move {
-                mint(api, repository, &credentials.jwt()?, id, grant).await
+                let jwt = credentials.jwt().await?;
+                mint(api, repository, &jwt, id, grant).await
             })
             .await;
         match result {

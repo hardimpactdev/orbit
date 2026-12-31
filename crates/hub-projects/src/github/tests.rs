@@ -318,9 +318,10 @@ async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
             client::response().status(403).header("retry-after", "60"),
         )
         .prevent_stray_requests();
+    let credentials = Credentials::new(42, TEST_KEY.to_owned());
     let now = Utc::now().timestamp();
     for timestamp in [now, now + 1] {
-        let jwt = app_jwt(42, TEST_KEY, timestamp).unwrap();
+        let jwt = credentials.jwt_at(timestamp).await.unwrap();
         let mint = request(
             client::reqwest::Method::POST,
             DEFAULT_API,
@@ -339,4 +340,18 @@ async fn newly_signed_app_jwts_observe_the_same_mint_backoff() {
     assert_eq!(snapshot.quotas[0].scope, "app:42");
     assert_eq!(snapshot.callers[0].caller, "github.token_mint");
     assert_eq!(snapshot.callers[0].shed, 1);
+
+    // An unbound JWT with the same issuer cannot share or read App 42's backoff bucket.
+    let unbound = app_jwt(42, TEST_KEY, now + 2).unwrap();
+    let mint = request(
+        client::reqwest::Method::POST,
+        DEFAULT_API,
+        "/app/installations/5/access_tokens",
+    )
+    .token(unbound);
+    assert!(matches!(
+        send_for_token(mint).await,
+        Err(TokenError::RateLimited(_))
+    ));
+    http.assert_sent_count(2);
 }

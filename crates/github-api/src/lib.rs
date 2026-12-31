@@ -256,6 +256,8 @@ pub struct RequestSpec {
     pub bearer_token: Option<Zeroizing<String>>,
     /// Explicit GitHub App installation ID when known by the caller.
     pub installation_id: Option<i64>,
+    /// Explicit GitHub App ID when authenticating with a trusted App JWT.
+    pub app_id: Option<i64>,
     /// Optional explicit rate-limit bucket override (inferred from URL when `None`).
     pub bucket: Option<Bucket>,
     /// Caller priority tier for budget reservation.
@@ -289,6 +291,7 @@ impl fmt::Debug for RequestSpec {
             .field("method", &self.method)
             .field("url", &self.url)
             .field("installation_id", &self.installation_id)
+            .field("app_id", &self.app_id)
             .field("priority", &self.priority)
             .field("cache", &self.cache)
             .field("has_token", &self.bearer_token.is_some())
@@ -307,6 +310,7 @@ impl RequestSpec {
             query: Vec::new(),
             bearer_token: None,
             installation_id: None,
+            app_id: None,
             bucket: None,
             priority: Priority::Interactive,
             cache: CachePolicy::Bypass,
@@ -342,6 +346,13 @@ impl RequestSpec {
     #[must_use]
     pub fn installation_id(mut self, id: i64) -> Self {
         self.installation_id = Some(id);
+        self
+    }
+
+    /// Associates the request with an explicit GitHub App ID.
+    #[must_use]
+    pub fn app_id(mut self, id: i64) -> Self {
+        self.app_id = Some(id);
         self
     }
 
@@ -686,6 +697,17 @@ impl GitHubApi {
             .bind_token_installation(token, installation_id);
     }
 
+    /// Associates a trusted, locally signed GitHub App JWT (by non-reversible SHA-256 fingerprint)
+    /// with its GitHub App ID so rotated App JWTs share the App's quota ledger and secondary
+    /// backoff without trusting unverified JWT claims.
+    pub fn bind_token_app(&self, token: &str, app_id: i64) {
+        self.0
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bind_token_app(token, app_id);
+    }
+
     /// Captures a live snapshot of tracked quotas and rolling 60-minute per-caller counters.
     pub fn snapshot(&self) -> Snapshot {
         let now = self.now();
@@ -726,7 +748,7 @@ impl GitHubApi {
         let token_str = spec.bearer_token.as_deref().map(String::as_str);
         let scope = {
             let mut ledger = self.0.ledger.lock().unwrap_or_else(PoisonError::into_inner);
-            let scope = ledger.resolve_scope(spec.installation_id, token_str, &host);
+            let scope = ledger.resolve_scope(spec.installation_id, spec.app_id, token_str, &host);
             if let Err(limit) = ledger.check_and_reserve(
                 &scope,
                 inferred_bucket,
@@ -760,7 +782,8 @@ impl GitHubApi {
         let eligible_for_cache = spec.method == Method::GET
             && spec.cache == CachePolicy::Conditional
             && spec.body_limit_mode == BodyLimitMode::Reject
-            && !looks_like_jwt(token_str);
+            && !looks_like_jwt(token_str)
+            && !matches!(scope, Scope::App(_));
         let cache_key = eligible_for_cache.then(|| CacheKey {
             auth_key: cache_auth_key(token_str, &host),
             url: url_str.clone(),

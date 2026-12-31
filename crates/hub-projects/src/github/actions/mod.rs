@@ -211,7 +211,7 @@ impl ActionsClient {
                 source.repository_id,
                 permission,
                 |grant| async move {
-                    let jwt = credentials.jwt()?;
+                    let jwt = credentials.jwt().await?;
                     mint(api, &jwt, source, grant).await
                 },
             )

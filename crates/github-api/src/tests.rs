@@ -757,30 +757,33 @@ async fn an_error_page_over_the_body_limit_keeps_its_status() {
     );
 }
 
-fn app_jwt(issuer: impl serde::Serialize, timestamp: i64) -> String {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
-    let claims =
-        URL_SAFE_NO_PAD.encode(serde_json::json!({"iss": issuer, "iat": timestamp}).to_string());
-    format!("{header}.{claims}.c2ln")
-}
+// Realistic RS256 JWT strings with `{"iss":"42",...}` / `{"iss":42,...}` claims.
+// Header: `{"alg":"RS256","typ":"JWT"}` -> `eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9`
+const JWT_APP_42_FIRST: &str =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiI0MiIsImlhdCI6MX0.c2lnMQ";
+const JWT_APP_42_NEXT: &str =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQyLCJpYXQiOjJ9.c2lnMg";
+const JWT_APP_42_UNVERIFIED: &str =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiI0MiIsImlhdCI6M30.c3Bvb2Y";
+const JWT_APP_43: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQzLCJpYXQiOjF9.c2lnMw";
 
 #[tokio::test]
-async fn rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff() {
+async fn bound_rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff() {
     let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-    let first = app_jwt("42", now.timestamp());
-    let next = app_jwt(42, now.timestamp() + 1);
     for (route, kind) in [
         ("pulls", RateLimitKind::Primary),
         ("secondary", RateLimitKind::Secondary),
     ] {
         let (base, server) = start_fake_github(0, now.timestamp() + 300).await;
         let api = GitHubApi::standalone().with_clock(Arc::new(move || now));
+        api.bind_token_app(JWT_APP_42_FIRST, 42);
+        api.bind_token_app(JWT_APP_42_NEXT, 42);
+        api.bind_token_app(JWT_APP_43, 43);
         let request = |path: &str| {
             RequestSpec::path("github.token_mint", Method::GET, &base, path)
                 .priority(Priority::Critical)
         };
-        api.send(request(&format!("/repos/acme/orbit/{route}")).bearer_token(&first))
+        api.send(request(&format!("/repos/acme/orbit/{route}")).bearer_token(JWT_APP_42_FIRST))
             .await
             .unwrap();
         let path = if kind == RateLimitKind::Secondary {
@@ -788,7 +791,7 @@ async fn rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff
         } else {
             "/repos/acme/orbit/pulls"
         };
-        let blocked = api.send(request(path).bearer_token(&next)).await;
+        let blocked = api.send(request(path).bearer_token(JWT_APP_42_NEXT)).await;
         assert!(matches!(blocked, Err(ApiError::RateLimited(limit)) if limit.kind == kind));
         let snapshot = api.snapshot();
         assert_eq!(snapshot.quotas.len(), 1);
@@ -796,7 +799,7 @@ async fn rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff
         assert_eq!(snapshot.callers[0].shed, 1);
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         assert!(
-            api.send(request("/repos/acme/orbit/pulls").bearer_token(app_jwt(43, 1)))
+            api.send(request("/repos/acme/orbit/pulls").bearer_token(JWT_APP_43))
                 .await
                 .unwrap()
                 .successful()
@@ -804,17 +807,84 @@ async fn rotated_app_jwts_share_primary_quota_and_cross_bucket_secondary_backoff
     }
 }
 
+#[tokio::test]
+async fn unverified_jwts_cannot_share_or_poison_app_quota() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let (base, server) = start_fake_github(500, now.timestamp() + 300).await;
+    let api = GitHubApi::standalone().with_clock(Arc::new(move || now));
+    api.bind_token_app(JWT_APP_42_FIRST, 42);
+
+    // An unbound RS256 bearer claiming `iss: "42"` hits a secondary rate limit.
+    let spoofed = api
+        .send(
+            RequestSpec::path(
+                "external",
+                Method::GET,
+                &base,
+                "/repos/acme/orbit/secondary",
+            )
+            .bearer_token(JWT_APP_42_UNVERIFIED)
+            .priority(Priority::Critical),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed.rate_limit().unwrap().kind, RateLimitKind::Secondary);
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+    // The legitimate bound App 42 JWT is completely unaffected by the unbound bearer.
+    let legit = api
+        .send(
+            RequestSpec::path(
+                "github.token_mint",
+                Method::GET,
+                &base,
+                "/repos/acme/orbit/pulls",
+            )
+            .bearer_token(JWT_APP_42_FIRST)
+            .priority(Priority::Critical),
+        )
+        .await
+        .unwrap();
+    assert!(legit.successful());
+    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+
+    let snapshot = api.snapshot();
+    assert_eq!(snapshot.quotas.len(), 2);
+    assert!(snapshot.quotas.iter().any(|q| q.scope == "app:42"));
+    assert!(
+        snapshot
+            .quotas
+            .iter()
+            .any(|q| q.scope.starts_with("token:"))
+    );
+}
+
 #[test]
-fn invalid_app_issuers_stay_token_scoped() {
+fn unbound_jwts_and_invalid_app_ids_stay_token_scoped() {
     let mut ledger = crate::ledger::Ledger::default();
-    for issuer in serde_json::json!([0, -1, 1.5, "0", "+42", " 42", "9223372036854775808", null])
-        .as_array()
-        .unwrap()
-    {
-        let jwt = app_jwt(issuer, 1);
+    assert!(matches!(
+        ledger.resolve_scope(None, None, Some(JWT_APP_42_UNVERIFIED), "api.github.com"),
+        crate::Scope::Token(_)
+    ));
+    for invalid in [0, -1, i64::MIN] {
+        ledger.bind_token_app(JWT_APP_42_UNVERIFIED, invalid);
         assert!(matches!(
-            ledger.resolve_scope(None, Some(&jwt), "api.github.com"),
+            ledger.resolve_scope(
+                None,
+                Some(invalid),
+                Some(JWT_APP_42_UNVERIFIED),
+                "api.github.com"
+            ),
             crate::Scope::Token(_)
         ));
     }
+    assert_eq!(
+        ledger.resolve_scope(
+            None,
+            Some(42),
+            Some(JWT_APP_42_UNVERIFIED),
+            "api.github.com"
+        ),
+        crate::Scope::App(42)
+    );
 }

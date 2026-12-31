@@ -227,6 +227,26 @@ async fn token(settings: &Settings, api: &str, permission: Permission) -> Result
         .await
 }
 
+/// Evicts cached read credentials for `repository` when GitHub rejects a cached token
+/// (non-rate-limited 401/403), while keeping rate-limited tokens and backoff state intact.
+async fn evict_if_rejected(repository: &Repository, status: StatusCode, rate_limited: bool) {
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && !rate_limited
+        && let Ok(cache) = read_cache::resolve().await
+    {
+        cache.forget(repository);
+    }
+}
+
+async fn send_cached(
+    repository: &Repository,
+    request: laravel::http::client::PendingRequest,
+) -> Result<super::Answer> {
+    let reply = send(request).await?;
+    evict_if_rejected(repository, reply.status(), reply.rate_limit().is_some()).await;
+    Ok(reply)
+}
+
 impl<'a> Source<'a> {
     async fn open(settings: &'a Settings, api: &'a str) -> Result<Self> {
         Ok(Self {
@@ -238,7 +258,8 @@ impl<'a> Source<'a> {
 
     async fn commits(&self, start: &str) -> Result<Vec<Commit>> {
         let path = format!("{}/commits", self.settings.repository.path());
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(&self.token)
                 .query([("sha", start)])
@@ -290,7 +311,8 @@ impl<'a> Source<'a> {
     async fn predates_linux_check(&self, sha: &str) -> Result<bool> {
         let path = format!("{}/contents/{WORKFLOW}", self.settings.repository.path());
         let raw = "application/vnd.github.raw+json";
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request_with_accept(Method::GET, self.api, &path, raw)
                 .token(&self.token)
                 .query([("ref", sha)]),
@@ -339,7 +361,8 @@ impl<'a> Source<'a> {
             "{}/compare/{base}...{head}",
             self.settings.repository.path()
         );
-        let reply = send(
+        let reply = send_cached(
+            &self.settings.repository,
             request(Method::GET, self.api, &path)
                 .token(&self.token)
                 .query([("per_page", 1)]),
@@ -1410,5 +1433,109 @@ mod tests {
             Binary::Agent(Platform::LinuxAarch64).asset(&sha),
             format!("orbit-agent-{sha}-linux-aarch64.tar.gz")
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rejected_release_token_is_evicted_while_rate_limited_token_is_kept(
+        _app: laravel::Application,
+    ) {
+        use laravel::http::client;
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use serde_json::json;
+
+        store_app(TEST_KEY).await;
+        let api = "https://api.github.com";
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let expires = (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        let mint_reply = |tok: &str| {
+            json!({
+                "token": tok,
+                "permissions": {"checks": "read", "contents": "read"},
+                "expires_at": expires,
+            })
+        };
+        let commits_reply = json!([{"sha": HEAD, "parents": []}]);
+
+        // 1. Warm the read cache, then hit a rate-limited 403 -> cached token is preserved and
+        //    the secondary backoff stays active in the GitHubApi ledger.
+        let http = client::fake()
+            .with("*/installation", json!({"id": 5}))
+            .with("*/access_tokens", mint_reply("tok-1"))
+            .with(
+                "*/repos/a/shop/commits?*",
+                client::sequence()
+                    .push(commits_reply.clone())
+                    .push(client::response().status(403).header("retry-after", "60")),
+            )
+            .prevent_stray_requests();
+        assert!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await,
+            Err(GitHubError::Unavailable)
+        );
+        http.assert_sent_count(4);
+        drop(http);
+
+        // Cached token was NOT evicted by the rate-limited 403 (0 network calls).
+        let no_net = client::fake().prevent_stray_requests();
+        assert_eq!(
+            read_cache::resolve()
+                .await
+                .unwrap()
+                .token(api, &settings.repository, Permission::ReleaseRead)
+                .await
+                .unwrap(),
+            "tok-1"
+        );
+        // Backoff is still active on installation:5 -> request is shed pre-flight without network.
+        assert_eq!(
+            settings
+                .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                .await,
+            Err(GitHubError::Unavailable)
+        );
+        no_net.assert_sent_count(0);
+        drop(no_net);
+
+        // 2. Clear rate-limit backoff, then hit non-rate-limited 401 and 403 -> each evicts the
+        //    cached token so the following release call mints a fresh token and recovers.
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .clear_quotas();
+        for (status, next_tok) in [(401, "tok-2"), (403, "tok-3")] {
+            let http = client::fake()
+                .with("*/installation", json!({"id": 5}))
+                .with("*/access_tokens", mint_reply(next_tok))
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    client::sequence()
+                        .push(client::response().status(status).body("{}"))
+                        .push(commits_reply.clone()),
+                )
+                .prevent_stray_requests();
+            assert_eq!(
+                settings
+                    .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                    .await,
+                Err(GitHubError::Unavailable),
+                "HTTP {status}"
+            );
+            assert!(
+                settings
+                    .is_same_or_descendant_on_main(api, HEAD, HEAD)
+                    .await
+                    .unwrap(),
+                "recovery after HTTP {status}"
+            );
+            // 1 rejected commit read + 1 installation + 1 fresh mint + 1 recovered commit read.
+            http.assert_sent_count(4);
+        }
     }
 }
