@@ -33,14 +33,14 @@ sequenceDiagram
   else admitted
     Note over GW: Start Operation<br/>cluster.router_set · status: running
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    opt a private Route in the Cluster has a public certificate
+      GW->>R: cluster.router_probe without a probe
+      %%> What it does:
+      %%> - asks whether the candidate can present and prove a public certificate, also one that has no Caddy and no CA yet. That changes nothing there
+      %%> Failure:
+      %%> - `route.certificate_unsupported` when its Orbit Agent cannot: no node, Router selection or DNS answer changed, in an inactive Cluster either
+    end
     alt Cluster is inactive
-      opt a private Route in the Cluster has a public certificate
-        GW->>R: cluster.router_probe without a probe
-        %%> What it does:
-        %%> - asks whether the candidate can present and prove a public certificate
-        %%> Failure:
-        %%> - `route.certificate_unsupported` when its Orbit Agent cannot: no node, record or DNS answer changed
-      end
       GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates
       Note over GW: Record Router<br/>router_status: active · succeeded
       %%> Result:

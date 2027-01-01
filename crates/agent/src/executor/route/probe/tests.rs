@@ -296,3 +296,24 @@ fn the_decision_reads_the_status_and_the_policy_marker() {
     assert!(decide(b"").is_err());
     assert!(decide(b"SSH-2.0-OpenSSH\r\n\r\n").is_err());
 }
+
+/// A member that never served anything has no CA yet: the Hub asks it what it can before it prepares it as a Router. What it says
+/// of a site needs one all the same.
+#[test]
+fn an_agent_without_a_ca_says_what_it_can_and_proves_nothing() {
+    let ctx = crate::executor::tests::ctx();
+    assert!(ctx.roles.effective().pki.is_none());
+    let ask = |probes: Vec<Probe>| {
+        super::super::probe_cluster(&ctx, &serde_json::json!({ "probes": probes }))
+    };
+    let report: ProbeReport = serde_json::from_value(ask(Vec::new()).unwrap()).unwrap();
+    assert_eq!(report.probed, 0);
+    assert!(report.direct_client_policy && report.public_certificates);
+    for trust in [Trust::Fleet, Trust::Public] {
+        let site = Probe {
+            trust,
+            ..probe("127.0.0.1:1", None)
+        };
+        assert_eq!(ask(vec![site]).unwrap_err().code(), "pki.no_caddy");
+    }
+}

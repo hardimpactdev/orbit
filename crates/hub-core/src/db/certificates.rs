@@ -170,27 +170,24 @@ impl Certificate {
     }
 }
 
-/// The record of a Route that has, or had, a public certificate.
+/// The record of a Route whose issuer was chosen.
 #[derive(Clone)]
 pub struct Stored {
     pub route_id: i64,
-    /// Whether clients are to get [`Self::certificate`]. Otherwise they are to get one of the node's own.
-    pub enabled: bool,
-    pub certificate: Certificate,
+    /// The public certificate that clients are to get. None: one of the node's own.
+    pub public: Option<Certificate>,
     /// The node that proved to clients what this record says.
     pub served_by: Option<String>,
     pub retry_at: Option<DateTime<Utc>>,
 }
 
-/// The columns of [`Shown`] in a query that joins `route_certificates` as `rc` and its certificate as `ci`, from column `at` on.
+/// The columns of [`Shown`] in a query that joins `route_certificates` as `rc` and its certificate as `ci`, from column `at` on: the
+/// first says whether there is a record.
 pub(super) fn shown(r: &Row, at: usize) -> Result<Option<Shown>> {
-    let Some(enabled) = r.try_get::<Option<i64>>(at)? else {
+    if r.try_get::<Option<i64>>(at)?.is_none() {
         return Ok(None);
-    };
-    let dates = match enabled {
-        0 => None,
-        _ => Some((time(r, at + 1)?, time(r, at + 2)?)),
-    };
+    }
+    let dates = opt_time(r, at + 1)?.zip(opt_time(r, at + 2)?);
     Ok(Some(Shown {
         issuer: if dates.is_some() { LETS_ENCRYPT } else { ORBIT },
         not_after: dates.map(|(_, not_after)| not_after),
@@ -215,9 +212,9 @@ fn certificate(r: &Row, at: usize) -> Result<Certificate> {
 macro_rules! select_certificates {
     ($tail:literal) => {
         concat!(
-            "SELECT c.route_id, c.enabled, (SELECT name FROM nodes WHERE id = c.served_by), c.retry_at,
+            "SELECT c.route_id, (SELECT name FROM nodes WHERE id = c.served_by), c.retry_at,
                     i.leaf_sha256, i.hostname, i.chain, i.private_key, i.not_before, i.not_after
-             FROM route_certificates c JOIN issued_certificates i ON i.leaf_sha256 = c.leaf_sha256
+             FROM route_certificates c LEFT JOIN issued_certificates i ON i.leaf_sha256 = c.leaf_sha256
              JOIN routes r ON r.id = c.route_id ",
             $tail
         )
@@ -227,10 +224,12 @@ macro_rules! select_certificates {
 fn stored(r: &Row) -> Result<Stored> {
     Ok(Stored {
         route_id: r.try_get(0)?,
-        enabled: r.try_get::<i64>(1)? != 0,
-        served_by: r.try_get(2)?,
-        retry_at: opt_time(r, 3)?,
-        certificate: certificate(r, 4)?,
+        served_by: r.try_get(1)?,
+        retry_at: opt_time(r, 2)?,
+        public: match r.try_get::<Option<String>>(3)? {
+            Some(_) => Some(certificate(r, 3)?),
+            None => None,
+        },
     })
 }
 
@@ -247,7 +246,7 @@ pub async fn get(route_id: i64) -> Result<Option<Stored>> {
 /// The active Routes whose clients are to get a public certificate.
 pub async fn enabled() -> Result<Vec<Stored>> {
     sql(select_certificates!(
-        "WHERE c.enabled = 1 AND r.status = 'active' ORDER BY c.route_id"
+        "WHERE c.leaf_sha256 IS NOT NULL AND r.status = 'active' ORDER BY c.route_id"
     ))?
     .select()
     .await?
@@ -259,7 +258,7 @@ pub async fn enabled() -> Result<Vec<Stored>> {
 /// [`enabled`], and the active Routes that are on their way back to the node's own authority until a node proved that.
 pub async fn tracked() -> Result<Vec<Stored>> {
     sql(select_certificates!(
-        "WHERE (c.enabled = 1 OR c.served_by IS NULL) AND r.status = 'active' ORDER BY c.route_id"
+        "WHERE (c.leaf_sha256 IS NOT NULL OR c.served_by IS NULL) AND r.status = 'active' ORDER BY c.route_id"
     ))?
     .select()
     .await?
@@ -286,7 +285,7 @@ pub async fn issued(route_id: i64) -> Result<Vec<Certificate>> {
 pub async fn owners() -> Result<Vec<(i64, String)>> {
     sql(
         "SELECT r.id, n.name FROM route_certificates c JOIN routes r ON r.id = c.route_id JOIN nodes n ON n.id = r.node
-         WHERE c.enabled = 1 AND r.status = 'active' ORDER BY r.id",
+         WHERE c.leaf_sha256 IS NOT NULL AND r.status = 'active' ORDER BY r.id",
     )?
     .select()
     .await?
@@ -337,17 +336,15 @@ pub async fn keep(route_id: i64, hostname: &str, issued: &Issued) -> Result<()> 
     Ok(())
 }
 
-/// Records what clients of the Route are to get from now on: the certificate `leaf_sha256`, or with `enabled` off one of the
+/// Records what clients of the Route are to get from now on: the certificate `public`, by its leaf, or without one the
 /// node's own. Nobody proved it then, so the timer sees to it until [`proved`].
-pub async fn record(route_id: i64, enabled: bool, leaf_sha256: &str) -> Result<()> {
+pub async fn record(route_id: i64, public: Option<&str>) -> Result<()> {
     sql(
-        "INSERT INTO route_certificates (route_id, enabled, leaf_sha256) VALUES (?1, ?2, ?3)
-         ON CONFLICT (route_id) DO UPDATE SET enabled = excluded.enabled, leaf_sha256 = excluded.leaf_sha256,
-             served_by = NULL, error_code = NULL, retry_at = NULL",
+        "INSERT INTO route_certificates (route_id, leaf_sha256) VALUES (?1, ?2)
+         ON CONFLICT (route_id) DO UPDATE SET leaf_sha256 = excluded.leaf_sha256, served_by = NULL, error_code = NULL, retry_at = NULL",
     )?
     .bind(route_id)
-    .bind(i64::from(enabled))
-    .bind(leaf_sha256)
+    .bind(public)
     .statement()
     .await?;
     touch(route_id).await
@@ -367,7 +364,7 @@ pub async fn proved(route_id: i64, node: &str) -> Result<()> {
     sql(
         "DELETE FROM issued_certificates AS old WHERE route_id = ?1 AND EXISTS (
              SELECT 1 FROM route_certificates c JOIN issued_certificates i ON i.leaf_sha256 = c.leaf_sha256
-             WHERE c.route_id = ?1 AND c.enabled = 1 AND i.leaf_sha256 != old.leaf_sha256 AND i.not_after >= old.not_after)",
+             WHERE c.route_id = ?1 AND i.leaf_sha256 != old.leaf_sha256 AND i.not_after >= old.not_after)",
     )?
     .bind(route_id)
     .delete()

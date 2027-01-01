@@ -106,9 +106,13 @@ pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
 /// Verifies each listener using only the authorities the probe trusts ([`Trust`](orbit_proto::cluster::Trust), the installed
 /// Fleet Root CA unless it says otherwise) and the requested SNI, and each probe's HTTP direct-client
 /// [`Access`](orbit_proto::cluster::Access) decision. The answer carries the `direct_client_policy` and
-/// `public_certificates` capabilities, which older Orbit Agents lack.
+/// `public_certificates` capabilities, which older Orbit Agents lack. Without a probe it is the answer to what the agent can, also of
+/// a node that has no CA yet.
 pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, ActionError> {
     let orbit_proto::cluster::Probes { probes } = params(p)?;
+    if probes.is_empty() {
+        return serde_json::to_value(probe::report(0)).map_err(|e| e.to_string().into());
+    }
     let settings = ctx.roles.effective();
     let pki = settings
         .pki
@@ -203,11 +207,16 @@ mod probe {
         while let Some(result) = checks.next().await {
             result?;
         }
-        Ok(ProbeReport {
+        Ok(report(probed))
+    }
+
+    /// The report of `probed` passed probes, with what this agent can.
+    pub(super) fn report(probed: usize) -> ProbeReport {
+        ProbeReport {
             probed,
             direct_client_policy: true,
             public_certificates: true,
-        })
+        }
     }
 
     async fn one(probe: Probe, client: &TlsConnector, limit: Duration) -> Result<(), ActionError> {

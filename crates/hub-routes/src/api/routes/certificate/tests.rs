@@ -155,7 +155,7 @@ impl Fixture {
 
     async fn leaf(&self) -> String {
         let stored = certificates::get(self.route).await.unwrap();
-        stored.unwrap().certificate.leaf_sha256
+        stored.unwrap().public.unwrap().leaf_sha256
     }
 }
 
@@ -533,15 +533,14 @@ async fn the_timer_renews_with_a_third_left_and_follows_the_answering_node(
     let key = db::encrypt("K".to_owned()).await.unwrap();
     let stored = |left: i64, served_by: Option<&str>, retry: Option<i64>| Stored {
         route_id: 1,
-        enabled: true,
-        certificate: Certificate {
+        public: Some(Certificate {
             leaf_sha256: "L".into(),
             hostname: DOMAIN.into(),
             chain: "C".into(),
             key: key.clone(),
             not_before: now - TimeDelta::days(90 - left),
             not_after: now + TimeDelta::days(left),
-        },
+        }),
         served_by: served_by.map(str::to_owned),
         retry_at: retry.map(|hours| now + TimeDelta::hours(hours)),
     };
@@ -580,7 +579,7 @@ async fn the_timer_renews_with_a_third_left_and_follows_the_answering_node(
     );
     // The way back to the node's own authority is followed until it is proved, and no longer.
     let own = |served_by| Stored {
-        enabled: false,
+        public: None,
         ..stored(80, served_by, None)
     };
     assert_eq!(ask(&own(None), "edge"), Due::Now);
@@ -701,6 +700,23 @@ fn a_connection_lost_during_a_reset_is_made_good_when_the_node_is_back() {
             let shown = until(&f, |shown| shown["served_by"] == "edge").await;
             assert_eq!(shown["error_code"], Value::Null);
             assert_eq!(f.world.inner().issued, 1);
+            timer.abort();
+        });
+    }
+}
+
+/// The same for a Route that never had a public certificate: what a reset began is finished, and nothing is ordered for it.
+#[test]
+fn a_connection_lost_during_the_first_reset_is_made_good_too() {
+    for noticed in [true, false] {
+        with_route(async |f| {
+            let timer = laravel::task::spawn(run((*f.state).clone()));
+            let between = lose_during(&f, "orbit").await;
+            assert_eq!(between["issuer"], "orbit");
+            reconnect(&f, noticed).await;
+            assert_eq!(until(&f, Value::is_null).await, Value::Null);
+            assert_eq!(f.presents(), None);
+            assert_eq!(f.world.inner().accounts, 0);
             timer.abort();
         });
     }

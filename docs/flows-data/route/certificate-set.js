@@ -41,7 +41,7 @@
       "    Note over GW: Find the node that answers clients",
       "    %%> What it does:",
       "    %%> - it is the Router of an active Cluster in `router` mode, and otherwise the serving node",
-      "    %%> - with `orbit`, a Router that is offline cannot hold this up: the issuer goes on record, the Operation succeeds with `served_by` null, and the Hub has it proved as soon as a node can",
+      "    %%> - with `orbit`, a Router that is offline cannot hold this up: the issuer goes on record, also for a Route that never had a public certificate, the Operation succeeds with `served_by` null, and the Hub has it proved as soon as a node can",
       "    alt issuer is lets_encrypt",
       "      GW->>A: cluster.router_probe without a probe",
       "      %%> What it does:",

@@ -224,8 +224,8 @@ fn asked_authority(error: &JobError) -> bool {
 #[derive(Clone, Copy)]
 enum Wanted<'a> {
     Public(&'a Certificate),
-    /// One from the node's own authority. Names the certificate that stays on record with it.
-    Own(Option<&'a str>),
+    /// One from the node's own authority.
+    Own,
 }
 
 /// Has clients of `route` get a public certificate.
@@ -260,8 +260,8 @@ fn choose<'a>(
 ) -> Option<&'a Certificate> {
     let newest = kept.iter().find(|one| one.hostname == domain);
     newest.filter(|one| one.renews_at() > now).or_else(|| {
-        let unproved = before.filter(|one| one.enabled && one.served_by.is_none())?;
-        let recorded = &unproved.certificate;
+        let unproved = before.filter(|one| one.served_by.is_none())?;
+        let recorded = unproved.public.as_ref()?;
         (recorded.hostname == domain && recorded.not_after > now).then_some(recorded)
     })
 }
@@ -275,10 +275,10 @@ fn back<'a>(
     domain: &str,
     now: DateTime<Utc>,
 ) -> Option<Wanted<'a>> {
-    let Some(before) = before.filter(|before| before.enabled) else {
-        return Some(Wanted::Own(Some(&chosen.leaf_sha256)));
+    let Some(before) = before.and_then(|before| before.public.as_ref()) else {
+        return Some(Wanted::Own);
     };
-    let recorded = std::iter::once(&before.certificate).chain(kept);
+    let recorded = std::iter::once(before).chain(kept);
     let mut other = recorded.filter(|one| {
         one.leaf_sha256 != chosen.leaf_sha256 && one.hostname == domain && one.not_after > now
     });
@@ -308,30 +308,21 @@ async fn order(state: &AppState, route: &Route) -> Result<Certificate, JobError>
 
 /// Has clients of `route` get a certificate from the node's own authority.
 async fn withdraw(state: &AppState, route: &Route) -> JobResult {
-    let before = certificates::get(route.id).await.map_err(db_err)?;
-    let recorded = before
-        .as_ref()
-        .map(|stored| &*stored.certificate.leaf_sha256);
     let result = |node: Option<&str>| json!({"route_id": route.id, "domain": route.domain, "issuer": certificates::ORBIT, "served_by": node});
     let node = match answering(route).await.map_err(db_err)? {
         Answering::Node(node) if node == route.node || online(state, &node) => node,
         Answering::Changing => return Err(cluster_changing()),
         // Nobody can prove it now. It is on record, and the timer does as soon as somebody can.
         Answering::Node(_) | Answering::Nobody => {
-            if let Some(leaf) = recorded {
-                certificates::record(route.id, false, leaf)
-                    .await
-                    .map_err(db_err)?;
-            }
+            certificates::record(route.id, None).await.map_err(db_err)?;
             return Ok(result(None));
         }
     };
-    let now = Utc::now();
-    let back = before
-        .as_ref()
-        .filter(|one| one.enabled && one.certificate.not_after > now)
-        .map(|one| Wanted::Public(&one.certificate));
-    settle(state, route, &node, Wanted::Own(recorded), back).await?;
+    let before = certificates::get(route.id).await.map_err(db_err)?;
+    let before = before.and_then(|before| before.public);
+    let back = before.as_ref().filter(|one| one.not_after > Utc::now());
+    let back = back.map(Wanted::Public);
+    settle(state, route, &node, Wanted::Own, back).await?;
     Ok(result(Some(&node)))
 }
 
@@ -379,23 +370,19 @@ async fn establish(
     wanted: Wanted<'_>,
     step: &str,
 ) -> Result<(), JobError> {
-    let recorded = match wanted {
-        Wanted::Public(one) => Some((true, &*one.leaf_sha256)),
-        Wanted::Own(leaf) => leaf.map(|leaf| (false, leaf)),
+    let public = match wanted {
+        Wanted::Public(one) => Some(&*one.leaf_sha256),
+        Wanted::Own => None,
     };
-    if let Some((public, leaf)) = recorded {
-        certificates::record(route.id, public, leaf)
-            .await
-            .map_err(db_err)?;
-    }
-    if let Wanted::Own(_) = wanted {
+    certificates::record(route.id, public)
+        .await
+        .map_err(db_err)?;
+    if public.is_none() {
         orbit_hub_core::pki::cover(state, node, &route.domain).await?;
     }
     send(state, route, node, step).await?;
     prove(state, route, node, wanted, &format!("{step}-prove")).await?;
-    if recorded.is_some() {
-        certificates::proved(route.id, node).await.map_err(db_err)?;
-    }
+    certificates::proved(route.id, node).await.map_err(db_err)?;
     Ok(())
 }
 
@@ -433,7 +420,7 @@ async fn prove(
     })?;
     let (trust, leaf_sha256) = match wanted {
         Wanted::Public(one) => (Trust::Public, Some(one.leaf_sha256.clone())),
-        Wanted::Own(_) => (Trust::Fleet, None),
+        Wanted::Own => (Trust::Fleet, None),
     };
     let probe = Probe {
         domain: route.domain.clone(),
@@ -483,7 +470,7 @@ enum Due {
 /// another node answers: that one never had the public one.
 fn is_proved(stored: &Stored, answering: &str) -> bool {
     match stored.served_by.as_deref() {
-        Some(node) => node == answering || !stored.enabled,
+        Some(node) => node == answering || stored.public.is_none(),
         None => false,
     }
 }
@@ -502,13 +489,10 @@ fn due(
         return Due::At(now + SOON);
     };
     let proved = is_proved(stored, answering);
-    if proved && !stored.enabled {
-        return Due::Never;
-    }
-    let first = if proved {
-        stored.certificate.renews_at()
-    } else {
-        now
+    let first = match &stored.public {
+        _ if !proved => now,
+        Some(public) => public.renews_at(),
+        None => return Due::Never,
     };
     if first <= now && reached.is_none() {
         return Due::WhenOnline;
@@ -630,7 +614,7 @@ async fn start(state: &AppState, route: Route) -> db::Result<()> {
     operations::run(state, op, move |s| async move {
         // The issuer as it is now that nothing else changes it: one that was just chosen stays.
         let recorded = certificates::get(route.id).await.map_err(db_err)?;
-        let public = recorded.is_some_and(|stored| stored.enabled);
+        let public = recorded.is_some_and(|stored| stored.public.is_some());
         let done = Box::pin(attempt(&s, &route, public, true)).await;
         if let Err(error) = &done {
             tracing::warn!(route = route.id, code = error.code(), %error, "a certificate was not renewed or proved");
@@ -650,8 +634,9 @@ pub(super) async fn presented_by(node: &str) -> db::Result<bool> {
 pub(super) async fn of(route: &Route) -> db::Result<Option<PublicCertificate>> {
     let stored = certificates::get(route.id).await?;
     Ok(stored
-        .filter(|stored| stored.enabled && stored.certificate.hostname == route.domain)
-        .map(|stored| stored.certificate.public()))
+        .and_then(|stored| stored.public)
+        .filter(|public| public.hostname == route.domain)
+        .map(|public| public.public()))
 }
 
 #[cfg(test)]

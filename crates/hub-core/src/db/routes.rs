@@ -230,7 +230,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.enabled, ci.not_before, ci.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND (rc.enabled = 1 OR rc.served_by IS NULL) LEFT JOIN issued_certificates ci ON ci.leaf_sha256 = rc.leaf_sha256 ",
+            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.route_id, ci.not_before, ci.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND (rc.leaf_sha256 IS NOT NULL OR rc.served_by IS NULL) LEFT JOIN issued_certificates ci ON ci.leaf_sha256 = rc.leaf_sha256 ",
             $($tail)+
         )
     };

@@ -92,7 +92,10 @@ async fn remove(Path(zone): Path<String>) -> ApiResult<Response> {
     let zone = zone_name(&zone)?;
     transaction(async || {
         for stored in certificates::enabled().await? {
-            let proves = certificates::zone_of(&stored.certificate.hostname).await?;
+            let Some(public) = &stored.public else {
+                continue;
+            };
+            let proves = certificates::zone_of(&public.hostname).await?;
             if proves.is_some_and(|proves| proves.zone == zone) {
                 return Err(ApiError::conflict(
                     "acme.zone_in_use",

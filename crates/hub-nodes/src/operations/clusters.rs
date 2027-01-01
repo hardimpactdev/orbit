@@ -523,7 +523,7 @@ impl Plan {
 /// The public certificates that clients of private Routes get, by domain.
 async fn public_certificates() -> Result<BTreeMap<String, (PublicCertificate, String)>, JobError> {
     let stored = db::certificates::enabled().await.map_err(db_error)?;
-    let certificates = stored.into_iter().map(|stored| stored.certificate);
+    let certificates = stored.into_iter().filter_map(|stored| stored.public);
     Ok(certificates
         .map(|one| (one.hostname.clone(), (one.public(), one.leaf_sha256)))
         .collect())
@@ -1611,6 +1611,15 @@ async fn send_probes(state: &AppState, node: &str, probes: &[Probe]) -> JobResul
     send_action(state, node, action::CLUSTER_ROUTER_PROBE, probes).await
 }
 
+/// Asks the Orbit Agent of `node` whether it presents public certificates. An older one without a CA does not get to an answer.
+async fn ask_public_certificates(state: &AppState, node: &str) -> Result<(), JobError> {
+    let reply = match send_probes(state, node, &[]).await {
+        Err(error) if error.code() == "pki.no_caddy" => Value::Null,
+        reply => reply?,
+    };
+    require_public_certificates(node, &reply)
+}
+
 /// Whether a `cluster.router_probe` reply is of an Orbit Agent that presents public certificates and proves them. An older one
 /// presents its own, and passes a probe of it, whatever it was asked.
 fn require_public_certificates(node: &str, reply: &Value) -> Result<(), JobError> {
@@ -1768,11 +1777,6 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
     let old = old_name.map(|name| plan.node(name)).transpose()?;
     if plan.uses_dns() {
         vpn::cluster_dns_ready().await?;
-    }
-    if plan.has_public_certificates() {
-        // Before anything of the working Router changes. [`stage`] has the candidate prove each certificate before DNS leads to it.
-        let reply = send_probes(state, &router.name, &[]).await?;
-        require_public_certificates(&router.name, &reply)?;
     }
     if !retry {
         if let Some(old) = old.filter(|old| state.presence.is_online(&old.name)) {
@@ -2145,6 +2149,11 @@ pub fn stuck(cluster: &Cluster) -> bool {
 pub async fn job(state: AppState, id: i64, node: String, change: Change) -> JobResult {
     let plan = Plan::load(id).await?;
     let router = plan.node(&node)?;
+    if matches!(change, Change::Set | Change::Activate) && plan.has_public_certificates() {
+        // Before anything of the candidate or of a working Router changes. [`stage`] has the candidate prove each certificate
+        // before DNS leads to it.
+        Box::pin(ask_public_certificates(&state, &node)).await?;
+    }
     match change {
         Change::Set if plan.cluster.state == State::Inactive => {
             apply_pki(&state, &node, action::CLUSTER_ROUTER_PREPARE).await?;
