@@ -910,6 +910,7 @@ async fn serve(
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
+        lan_addresses: Box::new(lan_peers::current_lan_addresses),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -1384,6 +1385,7 @@ mod tests {
             )),
             wireguard: wg,
             lan_peers_trigger,
+            lan_addresses: Box::new(lan_peers::current_lan_addresses),
         };
         let ping = orders::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);

@@ -22,7 +22,7 @@ curl -s -X POST "$HUB/api/v1/tasks/1/step" \
 
 Every new candidate commit requires an independent review before `publish`. At `implement_finished`, pass the check and use `review`. Even with `override_reason`, you cannot publish from this gate. You can override a verdict only at `review_finished`, after the reviewer has judged that commit.
 
-The answer is `202` with the `tasks.step` Operation. A sleeping task instance is woken first, and the step goes out once it is awake. After a publication the task instance parks.
+The answer is `202` with the `tasks.step` Operation. A sleeping task instance (when no wake is already queued or running) accepts `task:step` directly, records the step, and queues its wake; the step goes out once it is awake. After a publication the task instance parks.
 
 ## Flow
 

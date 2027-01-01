@@ -153,6 +153,11 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
+    /// What the default Instance of each Project has committed. Without that its node never answers.
+    pub(crate) sources:
+        Mutex<std::collections::BTreeMap<i64, Option<orbit_proto::dependencies::Inventory>>>,
+    /// The Projects whose default Instance was asked for that, in order.
+    pub(crate) scans: Mutex<Vec<i64>>,
     pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -763,7 +768,7 @@ impl Host for Fake {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
-        unreachable!("github_contents_access")
+        Box::pin(async { Err(Refusal::conflict("source.protected", "It is private.")) })
     }
 
     fn github_runner_registration<'a>(
@@ -909,9 +914,18 @@ impl Host for Fake {
 
     fn instance_named<'a>(
         &'a self,
-        _project: i64,
+        project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        if self.sources.lock().unwrap().contains_key(&project) {
+            return Box::pin(async move {
+                let facts = self.instance(project).await?;
+                Ok(facts.map(|facts| InstanceFacts {
+                    project_id: project,
+                    ..facts
+                }))
+            });
+        }
         let placed = self.placed.lock().unwrap();
         let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
         Box::pin(async move { Ok(copy) })
@@ -947,7 +961,23 @@ impl Host for Fake {
         instance: &'a InstanceFacts,
         branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        unreachable!("committed_dependencies")
+        self.scans.lock().unwrap().push(instance.project_id);
+        let committed = self
+            .sources
+            .lock()
+            .unwrap()
+            .get(&instance.project_id)
+            .cloned();
+        Box::pin(async move {
+            match committed {
+                Some(Some(inventory)) => Ok(inventory),
+                Some(None) => std::future::pending().await,
+                None => Err(Refusal::conflict(
+                    "dependencies.checkout_unusable",
+                    "No checkout.",
+                )),
+            }
+        })
     }
 
     /// No relay environment is current: `task:list` rows read Hub state without one.
@@ -5790,6 +5820,62 @@ mod deferred_wakes {
     }
 
     #[laravel::test(app = app)]
+    async fn published_pull_request_wake_is_admitted_ahead_of_older_unpublished_linux_wake(
+        _app: Application,
+    ) {
+        let published_task = task_with_instance().await;
+        published(&published_task).await;
+        let unpublished_older = another().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, unpublished_older).await;
+        ask(&fake, published_task.id).await;
+        assert_eq!(woke(&fake), [0; 0]);
+
+        // One slot frees up: the published PR wake takes it ahead of the older unpublished wake.
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [published_task.id]);
+        assert_eq!(waiting(published_task.id).await, Value::Null);
+        assert!(
+            waiting(unpublished_older).await["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 of its 1")
+        );
+    }
+
+    #[laravel::test(app = app)]
+    async fn published_pull_request_wake_holds_free_slots_ahead_of_older_unpublished_lighter_wake(
+        _app: Application,
+    ) {
+        let published_heavy = task_with_instance().await;
+        published(&published_heavy).await;
+        let unpublished_older_light = another().await;
+        let fake = fake("asleep").await;
+        fake.needed_task_slots.lock().unwrap().insert(INSTANCE, 2);
+        slots(&fake, 2, 2);
+        ask(&fake, unpublished_older_light).await;
+        ask(&fake, published_heavy.id).await;
+
+        // One of two slots frees: the unpublished lighter wake waits behind the published PR wake.
+        *fake.used_task_slots.lock().unwrap() = 1;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [0; 0]);
+        assert_eq!(
+            waiting(unpublished_older_light).await["message"],
+            "Linux task node dev has 1 of its 2 task slots taken and a published pull request wake waits for the free ones."
+        );
+
+        let _gate = hold(&fake);
+        *fake.used_task_slots.lock().unwrap() = 0;
+        signal(&fake).await;
+        assert_eq!(woke(&fake), [published_heavy.id]);
+        assert_eq!(waiting(published_heavy.id).await, Value::Null);
+    }
+
+    #[laravel::test(app = app)]
     async fn wake_fifo_never_waits_behind_a_wake_the_node_cannot_hold(_app: Application) {
         let (heavy, light, fake) = heavy_and_light().await;
         let _gate = hold(&fake);
@@ -6792,6 +6878,99 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
     assert_eq!(fake.calls(), ["instance_wake"], "a replay wakes nothing");
     assert_eq!(wake_operations(&fake), 1);
     assert_eq!(claimed_wakes().await, 0, "a replay reserves nothing");
+}
+
+#[laravel::test(app = app)]
+async fn task_wake_capacity_refusal_at_sleeping_gate_points_to_task_step_without_recording(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    tasks_store::sql(
+        "UPDATE tasks SET mode = 'interactive', owner_environment_id = 'env', owner_thread_id = 'a' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let group = tasks::find(group.id).await.unwrap();
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.used_task_slots.lock().unwrap() = 1;
+    let host = fake.host();
+
+    // Gate opened with an automatic wake already queued (`wake_requested == true`): task:wake
+    // refuses without falsely telling the caller to submit task:step while waking.
+    Box::pin(feedback_round(&host, &group)).await;
+    wake::settled_claims().await;
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    let while_waking = explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (while_waking.status, while_waking.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(!while_waking.message.contains("submit task:step now"));
+
+    // Sleeping gate with no wake queued (`wake_waiting: null`): task:wake still records nothing,
+    // and points the caller to task:step so they can record the step and queue the wake.
+    tasks::transaction(async {
+        tasks_store::clear_wake(group.id).await?;
+        gate::clear_wake(group.id).await
+    })
+    .await
+    .unwrap();
+    let request = Uuid::new_v4();
+    let while_asleep = explicit_request(&host, group.id, request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (while_asleep.status, while_asleep.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(
+        while_asleep
+            .message
+            .contains("submit task:step now to record the step and queue the wake."),
+        "{}",
+        while_asleep.message
+    );
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(
+        tasks_store::wake_waiting_code(group.id).await.unwrap(),
+        None
+    );
+    assert!(
+        tasks_store::wake_request(&request.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
+
+    // Unowned implement-only sleeping gate cannot call task:step, so task:wake does not suggest it.
+    tasks_store::sql(
+        "UPDATE tasks SET owner_environment_id = NULL, owner_thread_id = NULL WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(group.id)
+    .statement()
+    .await
+    .unwrap();
+    let unowned = explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (unowned.status, unowned.code),
+        (409, orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    );
+    assert!(
+        !unowned.message.contains("submit task:step now"),
+        "{}",
+        unowned.message
+    );
 }
 
 /// The slot a `task:wake` reserved is released when its admission rolls back (nothing was dispatched) and when the node

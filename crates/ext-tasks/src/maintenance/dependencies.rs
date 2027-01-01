@@ -8,7 +8,10 @@ use orbit_proto::{
 };
 use serde::Serialize;
 
-use super::advisories::{self, Matches};
+use super::{
+    advisories::{self, Matches},
+    observe::Snapshot,
+};
 use crate::github::{Error, RepositoryClient};
 
 /// The Instance that holds a Project's own checkout.
@@ -54,6 +57,8 @@ enum Source {
 pub(super) struct ProjectSource {
     pub(super) branch: String,
     pub(super) commit: String,
+    /// Whether it was read at the public repository, which tells where the branch is.
+    pub(super) public: bool,
 }
 
 #[derive(Serialize)]
@@ -73,7 +78,7 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = default_branch(&*host, &project).await?;
+    let (source, inventory) = default_branch(&*host, &project, None).await?;
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
@@ -103,17 +108,19 @@ pub(super) async fn instance(
 ///
 /// The Project's own checkout in the fleet comes first, and nobody outside is asked then, also when its lockfiles are refused: a
 /// request would tell something of what they have. Without a usable checkout, GitHub is asked, but only if it says that the
-/// repository is public. Of any other source it never hears.
+/// repository is public. Of any other source it never hears. If that is still at the commit of `known`, which was read there, its
+/// inventory is reused.
 pub(super) async fn default_branch(
     host: &dyn Host,
     project: &ProjectFacts,
+    known: Option<&Snapshot>,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let unusable = match in_fleet(host, project).await {
         Err(refusal) if UNUSABLE.contains(&refusal.code) => refusal,
         decided => return decided,
     };
     match host.github_contents_access(project.id).await {
-        Ok(access) => at_github(host, project, access).await,
+        Ok(access) => at_github(host, project, access, known).await,
         Err(refusal) if refusal.code == "source.protected" => Err(unusable),
         Err(refusal) if refusal.code == "source.github_app_required" => {
             let missing = unusable.code == CHECKOUT_REQUIRED;
@@ -121,6 +128,18 @@ pub(super) async fn default_branch(
         }
         Err(refusal) => Err(refusal),
     }
+}
+
+/// The branch that `project` is configured for, or that its own checkout is for. `None` when only GitHub knows it.
+pub(super) async fn configured_branch(
+    host: &dyn Host,
+    project: &ProjectFacts,
+) -> HostResult<Option<String>> {
+    if project.default_branch.is_some() {
+        return Ok(project.default_branch.clone());
+    }
+    let checkout = host.instance_named(project.id, DEFAULT_INSTANCE).await?;
+    Ok(checkout.and_then(|checkout| checkout.branch))
 }
 
 /// What is committed in the checkout of the default Instance. It counts only while that is on the default branch.
@@ -156,13 +175,19 @@ async fn in_fleet(
             "The Project's default Instance is not on the default branch, or its agent does not tell where it is.",
         )
     })?;
-    Ok((ProjectSource { branch, commit }, inventory))
+    let source = ProjectSource {
+        branch,
+        commit,
+        public: false,
+    };
+    Ok((source, inventory))
 }
 
 async fn at_github(
     host: &dyn Host,
     project: &ProjectFacts,
     access: GitHubContentsAccess,
+    known: Option<&Snapshot>,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let mut client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
         .map_err(github_error)?
@@ -177,8 +202,16 @@ async fn at_github(
         None => client.default_branch().await.map_err(github_error)?,
     };
     let commit = client.branch_head(&branch).await.map_err(github_error)?;
+    let source = ProjectSource {
+        branch,
+        commit,
+        public: true,
+    };
+    if let Some(known) = known.filter(|known| known.source.commit == source.commit) {
+        return Ok((source, known.inventory.clone()));
+    }
     // Every name is asked for, whatever is there: which requests GitHub gets says nothing about the inventory.
-    let reads = join_all(Lockfile::ALL.map(|file| client.lockfile(&commit, file))).await;
+    let reads = join_all(Lockfile::ALL.map(|file| client.lockfile(&source.commit, file))).await;
     let mut files: Vec<(Lockfile, Vec<Package>)> = Vec::new();
     for (file, read) in Lockfile::ALL.into_iter().zip(reads) {
         if let Some(preferred) = file.preferred()
@@ -194,7 +227,7 @@ async fn at_github(
         }
     }
     let inventory = Inventory::from_lockfiles(files);
-    let source = ProjectSource { branch, commit };
+    within_limit(&inventory)?;
     Ok((source, inventory))
 }
 
@@ -244,12 +277,17 @@ pub(super) async fn advisory_matches(
     host: &dyn Host,
     inventory: &Inventory,
 ) -> HostResult<Matches> {
-    if !inventory.fits_reply() {
-        return Err(Refusal::new(
-            422,
-            "dependencies.inventory_too_large",
-            "The dependency inventory exceeds the reply limit.",
-        ));
-    }
+    within_limit(inventory)?;
     advisories::lookup(host, inventory).await
+}
+
+fn within_limit(inventory: &Inventory) -> HostResult<()> {
+    if inventory.fits_reply() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        422,
+        "dependencies.inventory_too_large",
+        "The dependency inventory exceeds the reply limit.",
+    ))
 }

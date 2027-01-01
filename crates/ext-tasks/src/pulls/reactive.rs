@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     github::{Review, workflow_run},
+    maintenance::observe::{self, Push},
     model::HoldReason,
     problem::{self, Decision},
     workflow::CiOutcome,
@@ -98,6 +99,23 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     let (host, reviews) = resolve_services().await?;
     if !conflicts_enabled(&*host).await? {
         return Ok(0);
+    }
+    if let MergeEvent::Push {
+        branch,
+        default_branch,
+        before,
+        head,
+        pushed_at,
+    } = &event
+    {
+        let push = Push {
+            branch,
+            default_branch: default_branch.as_deref(),
+            before: before.as_ref(),
+            head,
+            pushed_at: *pushed_at,
+        };
+        observe::pushed(project, &push).await?;
     }
     let auto_merge = auto_merge(&*host, project).await?;
     // Tasks already read the merge from the delivery itself: without `auto_merge` there is no group to advance.

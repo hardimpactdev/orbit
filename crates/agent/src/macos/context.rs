@@ -2,6 +2,7 @@
 //! the state reports share, whatever brings them.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use tokio::sync::Notify;
 use super::clones::vmpal_run_as;
 use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
-use super::{host, lan_peers, scaleset, vmpal};
+use super::{host, scaleset, vmpal};
 
 // The Mac has no Linux runtime inventory. Report only problems with its own Conn Server.
 fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObservation> {
@@ -29,6 +30,9 @@ fn conn_server_observation() -> Option<orbit_proto::conn_server::ConnServerObser
         instances: BTreeMap::new(),
     })
 }
+
+/// Reads a Mac's LAN addresses.
+pub(crate) type LanAddresses = Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>;
 
 pub struct MacContext {
     /// What the Hub calls the node in the orders that name it.
@@ -63,6 +67,8 @@ pub struct MacContext {
     pub wireguard: WireGuardManager,
     /// Notified after `node.wireguard_lan_peers` so the event-driven controller arms its one-shot settle deadline.
     pub lan_peers_trigger: Arc<Notify>,
+    /// Reads the LAN addresses this Mac reports: [`super::lan_peers::current_lan_addresses`], except in a test that controls them.
+    pub(crate) lan_addresses: LanAddresses,
 }
 
 impl MacContext {
@@ -188,7 +194,7 @@ impl MacContext {
             database_sizes: None,
             running_vm_templates,
             vm_template_clis,
-            lan_addresses: lan_peers::current_lan_addresses(),
+            lan_addresses: (self.lan_addresses)(),
             agent: None,
             boot_id: None,
             seq: 0,
@@ -236,7 +242,7 @@ impl MacContext {
         let terminal = self.terminal.report();
         report.remote_control_terminal = terminal.status;
         report.remote_control_terminal_digest = terminal.digest;
-        report.lan_addresses = lan_peers::current_lan_addresses();
+        report.lan_addresses = (self.lan_addresses)();
         report.wireguard = self.wireguard.observe();
         if !self.awaiting_fixed_path
             && report
@@ -361,7 +367,7 @@ impl MacContext {
 }
 
 /// The Mac's WireGuard address, which its host Conn Server registration reaches Hub from.
-pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> {
+pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<Ipv4Addr> {
     wg.interface()?;
     wg.list()
         .into_iter()
@@ -378,7 +384,7 @@ pub(crate) fn journal_dir(state_dir: impl AsRef<Path>) -> PathBuf {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{remote_control_terminal, scaleset};
+    use super::super::{lan_peers, remote_control_terminal, scaleset};
     use super::*;
 
     pub(in crate::macos) fn ctx() -> MacContext {
@@ -409,6 +415,7 @@ pub(super) mod tests {
             scaleset,
             wireguard,
             lan_peers_trigger,
+            lan_addresses: Box::new(lan_peers::current_lan_addresses),
         }
     }
 

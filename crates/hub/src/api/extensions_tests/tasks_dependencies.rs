@@ -88,6 +88,14 @@ struct Sources {
     private: BTreeMap<&'static str, String>,
     new_commit: AtomicBool,
     no_lockfiles: AtomicBool,
+    /// GitHub fails to tell the head of the branch.
+    fails: AtomicBool,
+    /// GitHub takes that request and never answers.
+    hangs: AtomicBool,
+    /// The head of the branch, in place of the first commit or the new one.
+    head: Mutex<Option<String>>,
+    /// Lockfiles by name, in place of all others.
+    served: Mutex<Option<BTreeMap<&'static str, String>>>,
     scans: AtomicUsize,
     /// What GitHub says of the repository when it lists those of the installation.
     listed_private: AtomicBool,
@@ -96,12 +104,33 @@ struct Sources {
 }
 
 impl Sources {
-    fn commit(&self) -> &'static str {
-        if self.new_commit.load(Ordering::Relaxed) {
+    fn commit(&self) -> String {
+        let usual = if self.new_commit.load(Ordering::Relaxed) {
             NEXT_COMMIT
         } else {
             COMMIT
-        }
+        };
+        let head = self.head.lock().unwrap().clone();
+        head.unwrap_or_else(|| usual.to_owned())
+    }
+
+    fn go_to(&self, commit: &str) {
+        *self.head.lock().unwrap() = Some(commit.to_owned());
+    }
+
+    fn serve<const N: usize>(&self, lockfiles: [(&'static str, String); N]) {
+        *self.served.lock().unwrap() = Some(BTreeMap::from(lockfiles));
+    }
+
+    /// What GitHub was asked since the last call, in no order.
+    fn asked(&self) -> Vec<String> {
+        let requests = std::mem::take(&mut *self.requests.lock().unwrap());
+        let mut asked: Vec<_> = requests
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.uri))
+            .collect();
+        asked.sort();
+        asked
     }
 }
 
@@ -149,8 +178,14 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
         .route("/repos/acme/probe-project/commits/main", get(|State(fixtures): State<Arc<Sources>>, headers: HeaderMap| async move {
             require_installation(&headers);
             fixtures.scans.fetch_add(1, Ordering::Relaxed);
+            if fixtures.fails.load(Ordering::Relaxed) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if fixtures.hangs.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
             // GitHub's answer has the changes of the commit, so its ETag differs with the lockfiles too.
-            Json(json!({"sha":fixtures.commit(), "files":fixtures.private}))
+            Json(json!({"sha":fixtures.commit(), "files":fixtures.private})).into_response()
         }))
         .route("/repos/acme/probe-project/contents/{file}", get(
             |State(fixtures): State<Arc<Sources>>, headers: HeaderMap, Path(file): Path<String>, Query(reference): Query<GitRef>| async move {
@@ -159,6 +194,12 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
                 assert_eq!(reference.commit, fixtures.commit());
                 if fixtures.no_lockfiles.load(Ordering::Relaxed) {
                     return StatusCode::NOT_FOUND.into_response();
+                }
+                if let Some(served) = &*fixtures.served.lock().unwrap() {
+                    return served.get(file.as_str()).map_or_else(
+                        || StatusCode::NOT_FOUND.into_response(),
+                        |lockfile| lockfile.clone().into_response(),
+                    );
                 }
                 if !fixtures.private.is_empty() {
                     return fixtures.private.get(file.as_str()).map_or_else(
@@ -204,15 +245,76 @@ async fn tell_visibility(s: &TestState, private: bool) {
             "id": 5, "full_name": "acme/probe-project", "private": private,
             "updated_at": db::ts(Utc::now()),
         },
-    })
-    .to_string();
+    });
+    deliver(s, "repository", &body).await;
+}
+
+/// GitHub tells in a signed webhook of its push `number`, which moved `branch` from `before` to `head` that many seconds after the
+/// last hour. The repository defaults to `main`.
+async fn push(s: &TestState, branch: &str, before: &str, head: &str, number: i64) {
+    let body = json!({
+        "ref": format!("refs/heads/{branch}"), "before": before, "after": head, "deleted": false,
+        "repository": {
+            "id": 5, "full_name": "Acme/Probe-Project", "default_branch": "main",
+            "pushed_at": Utc::now().timestamp() - 3600 + number,
+        },
+    });
+    deliver(s, "push", &body).await;
+}
+
+/// Every source was last asked for this many minutes ago.
+async fn asked_before(minutes: i64) {
+    db::sql(
+        "UPDATE task_project_sources
+         SET attempted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' minutes')",
+    )
+    .unwrap()
+    .bind(minutes)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// The hourly tick when every source is due again.
+async fn reconcile() {
+    asked_before(6 * 60).await;
+    hour().await;
+}
+
+/// The hourly maintenance routine. Answers how many rounds there are.
+async fn routine() -> i64 {
+    let work = crate::extensions::registry()
+        .find("tasks")
+        .unwrap()
+        .scheduled_work();
+    crate::extensions::schedule::tick("tasks", &work[4])
+        .await
+        .unwrap();
+    crate::extensions::settle_background().await;
+    let rounds = db::sql("SELECT count(*) FROM task_maintenance_rounds").unwrap();
+    rounds.scalar::<i64>().await.unwrap().unwrap()
+}
+
+/// The hourly tick.
+async fn hour() {
+    let work = crate::extensions::registry()
+        .find("tasks")
+        .unwrap()
+        .scheduled_work();
+    crate::extensions::schedule::tick("tasks", &work[3])
+        .await
+        .unwrap();
+}
+
+async fn deliver(s: &TestState, event: &str, body: &Value) {
+    let body = body.to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let signature = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
     let answer = s
         .app
         .request(Method::POST, "/api/v1/github/webhook")
-        .header("x-github-event", "repository")
+        .header("x-github-event", event)
         .header("x-hub-signature-256", format!("sha256={signature}"))
         .header("content-type", "application/json")
         .body(body)
@@ -238,7 +340,7 @@ async fn checkout(
         .unwrap();
     agent.answers_for(NODE, move |kind, params| {
         (kind == <rpc::DependencyScan as rpc::Call>::KIND).then(|| {
-            let read = if params["branch"] == "main" {
+            let read = if params["branch"].is_string() {
                 &committed
             } else {
                 &edited
@@ -537,8 +639,7 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         assert_eq!(patch_project(&s, json!({"maintenance":"on","default_branch":"main"})).await.0, StatusCode::OK);
         let metrics = MetricsNode::place(&app, &s).await;
         metrics.follow(&feeds).await;
-        let tasks = crate::extensions::registry().find("tasks").unwrap();
-        let observe = async || crate::extensions::schedule::tick("tasks", &tasks.scheduled_work()[3]).await.unwrap();
+        let observe = reconcile;
         let observed = async || {
             db::sql("SELECT repository || ' ' || branch || ' ' || commit_sha || ' ' || pending_advisories FROM task_project_observations")
                 .unwrap().scalar::<String>().await.unwrap()
@@ -626,11 +727,12 @@ async fn tasks_dependencies_of_a_protected_source_come_from_the_checkout_in_the_
         assert_eq!(observed().await, Some(format!("acme/probe-project main {NEXT_COMMIT} []")));
         assert!(asked().is_empty());
 
-        // Maintenance stays what someone turned on.
+        // Also a Project without maintenance is observed, and as privately.
         assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
-        let scans = agent_scans(&app).await;
+        *committed.lock().unwrap() = scanned(COMMIT, "main");
         observe().await;
-        assert_eq!(agent_scans(&app).await, scans);
+        assert_eq!(observed().await, good);
+        assert!(asked().is_empty());
     }).await;
     server.abort();
 }
@@ -654,8 +756,7 @@ async fn tasks_dependencies_refused_in_the_checkout_are_not_looked_up_at_github(
         metrics.follow(&feeds).await;
         let good = Arc::new(Mutex::new(scanned(COMMIT, "main")));
         checkout(&app, project, Arc::clone(&good), good).await;
-        let work = crate::extensions::registry().find("tasks").unwrap().scheduled_work();
-        let observe = async || crate::extensions::schedule::tick("tasks", &work[3]).await.unwrap();
+        let observe = reconcile;
         let confirmed = async || {
             let count = db::sql("SELECT count(*) FROM task_project_observations WHERE evidence IS NOT NULL").unwrap();
             count.scalar::<i64>().await.unwrap() == Some(1)
@@ -776,6 +877,7 @@ async fn tasks_maintenance_follows_the_commit_of_a_checkout_and_not_its_local_ed
             .unwrap()
             .scheduled_work();
         let hour = async || {
+            asked_before(6 * 60).await;
             for work in [&work[3], &work[4]] {
                 crate::extensions::schedule::tick("tasks", work)
                     .await
@@ -946,11 +1048,9 @@ async fn watch(private: BTreeMap<&'static str, String>) -> Seen {
                 StatusCode::OK
             );
             let metrics = MetricsNode::place(&app, &s).await;
-            let tasks = crate::extensions::registry().find("tasks").unwrap();
-            let observe = || crate::extensions::schedule::tick("tasks", &tasks.scheduled_work()[3]);
             let start = Utc::now();
             // No copy yet, a good one, two outages that are tried again, and a good one.
-            observe().await.unwrap();
+            reconcile().await;
             metrics.follow(&feeds).await;
             for (hours, failure) in [
                 (0, None),
@@ -960,7 +1060,7 @@ async fn watch(private: BTreeMap<&'static str, String>) -> Seen {
             ] {
                 feeds.fail(failure);
                 metrics.refresh(start + TimeDelta::hours(hours)).await;
-                observe().await.unwrap();
+                reconcile().await;
                 let (status, body) = call(&s, Method::GET, PROJECT_PATH, None).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert!(
@@ -1144,8 +1244,25 @@ async fn findings(project: i64) -> (Value, Value) {
     (read(0), read(1))
 }
 
+/// The repository and branch that `project` is recorded for, the commit, and whether its findings are confirmed.
+async fn observation(project: i64) -> Option<(String, String, bool)> {
+    let row = db::sql(
+        "SELECT repository || ' ' || branch, commit_sha, evidence IS NOT NULL FROM task_project_observations WHERE project_id = ?1",
+    )
+    .unwrap()
+    .bind(project)
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    ))
+}
+
 #[tokio::test]
-async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() {
+async fn tasks_observe_records_changed_findings_of_every_project() {
     let fixtures = Arc::new(Sources {
         mixed_lockfiles: true,
         ..Default::default()
@@ -1163,14 +1280,30 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         let metrics = MetricsNode::place(&app, &s).await;
         metrics.follow(&feeds).await;
         let mut now = Utc::now();
-        let tick = || async {
-            crate::extensions::schedule::tick("tasks", work).await.unwrap();
-        };
+        let tick = reconcile;
+        let hour = || crate::extensions::schedule::tick("tasks", work);
+        // Nobody turns maintenance on for any of them. The first is public at GitHub. The second has a checkout in the fleet on the
+        // branch that it releases from, and no App. Of the third there is no source that Orbit could read.
         let project_id = create_project(&s).await;
         store_app(&s, false).await;
+        let mut others = Vec::new();
+        for slug in ["customer", "unreadable"] {
+            let (status, body) = call(&s, Method::POST, "/api/v1/projects", Some(json!({
+                "slug":slug, "type":"laravel-app", "root":"public",
+                "repository_url":format!("https://git.example.com/acme/{slug}.git"), "default_branch":"release",
+            }))).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            others.push(body["data"]["id"].as_i64().unwrap());
+        }
+        let [customer, unreadable] = others[..] else { panic!("two more Projects") };
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "release")));
+        let instance = checkout(&app, customer, Arc::clone(&committed), Arc::default()).await;
+        // Its container sleeps, and nothing wakes it for this.
+        db::sql("UPDATE instances SET power = 'asleep', branch = 'release' WHERE id = ?1")
+            .unwrap().bind(instance).statement().await.unwrap();
         tick().await;
+        assert_eq!(agent_scans(&app).await, 0, "Tasks is off");
         enable_tasks(&s).await;
-        tick().await;
         // The feeds are kept up to date also while no Project is observed.
         let refreshes = || metrics.asked(rpc::kind::METRICS_ADVISORIES_REFRESH);
         assert!(refreshes().is_empty());
@@ -1180,8 +1313,6 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         assert_eq!(fixtures.scans.load(Ordering::Relaxed), 0);
         assert_eq!(operation_count().await, 0);
 
-        let (status, body) = patch_project(&s, json!({"maintenance":"on"})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
         let (status, task) = call(&s, Method::POST, "/api/v1/tasks", Some(json!({
             "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency.",
             "objectives":[{
@@ -1205,20 +1336,63 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         let path = "/api/v1/operations?kind=project.observe";
         let (status, listing) = call(&s, Method::GET, path, None).await;
         assert_eq!(status, StatusCode::OK, "{listing}");
-        assert_eq!(listing["data"].as_array().unwrap().len(), 1);
-        let op = &listing["data"][0];
-        assert_eq!(op["status"], "succeeded");
-        assert_eq!(op["kind"], "project.observe");
-        let detail = format!("/api/v1/operations/{}", op["id"].as_str().unwrap());
-        let (status, detail) = call(&s, Method::GET, &detail, None).await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
-        assert_eq!(detail["data"]["input"]["project_id"], project_id);
+        let mut changed = BTreeSet::new();
+        for op in listing["data"].as_array().unwrap() {
+            assert_eq!(op["status"], "succeeded");
+            assert_eq!(op["kind"], "project.observe");
+            let detail = format!("/api/v1/operations/{}", op["id"].as_str().unwrap());
+            let (status, detail) = call(&s, Method::GET, &detail, None).await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            changed.insert(detail["data"]["input"]["project_id"].as_i64().unwrap());
+        }
+        assert_eq!(changed, BTreeSet::from([project_id, customer]));
+        assert_eq!(operation_count().await, 2);
         assert_eq!(tool(&s, "operation-list", json!({"kind":"project.observe"})).await, (listing, false));
 
+        // The one that cannot be read holds up no other, and nothing says that it is clean.
+        assert_eq!(observation(project_id).await, Some(("acme/probe-project main".into(), COMMIT.into(), true)));
+        assert_eq!(observation(customer).await, Some(("git.example.com/acme/customer release".into(), COMMIT.into(), true)));
+        assert_eq!(observation(unreadable).await, None);
+        assert_eq!(findings(customer).await.1, json!([
+            {"ecosystem":"cargo","name":"itoa","version":"1.0.15","id":"RUSTSEC-2000-0001"}
+        ]));
+
+        // Until the next hour would be the seventh nobody is asked again, whether there was an answer or not.
+        let counts = async || (fixtures.scans.load(Ordering::Relaxed), agent_scans(&app).await, fixtures.requests.lock().unwrap().len());
+        let asked = counts().await;
+        for minutes in [0, 4 * 60 + 59] {
+            asked_before(minutes).await;
+            hour().await.unwrap();
+            assert_eq!(counts().await, asked, "after {minutes} minutes");
+        }
+        // At the same commit the recorded inventory is good, so GitHub is asked for no lockfile.
+        let requests = asked.2;
+        asked_before(5 * 60).await;
+        hour().await.unwrap();
+        assert_eq!((counts().await.0, counts().await.1), (asked.0 + 1, asked.1 + 1));
+        let later: Vec<_> = fixtures.requests.lock().unwrap()[requests..].iter().map(|request| request.uri.clone()).collect();
+        assert!(!later.iter().any(|uri| uri.contains("/contents/")), "{later:?}");
+
+        // A new commit is recorded, and alone is no Operation.
         fixtures.new_commit.store(true, Ordering::Relaxed);
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "release");
         tick().await;
         assert_eq!(findings(project_id).await, (updates, advisories));
-        assert_eq!(operation_count().await, 1);
+        for project in [project_id, customer] {
+            let (_, commit, confirmed) = observation(project).await.unwrap();
+            assert_eq!((commit.as_str(), confirmed), (NEXT_COMMIT, true));
+        }
+        assert_eq!(operation_count().await, 2);
+        // A checkout on another branch says nothing about the one that is configured.
+        *committed.lock().unwrap() = scanned(COMMIT, "main");
+        tick().await;
+        let (_, commit, confirmed) = observation(customer).await.unwrap();
+        assert_eq!((commit.as_str(), confirmed), (NEXT_COMMIT, false));
+        assert!(observation(project_id).await.unwrap().2);
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "release");
+        let orders: BTreeSet<_> = crate::api::tests::state(&app).await.bus.agent().unwrap().runs()
+            .into_iter().filter(|run| run.node == NODE).map(|run| run.kind).collect();
+        assert_eq!(orders, BTreeSet::from([<rpc::DependencyScan as rpc::Call>::KIND.to_owned()]), "its node was asked for nothing else");
 
         publish(&feeds, 1);
         now += TimeDelta::hours(25);
@@ -1229,7 +1403,7 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         assert_eq!(current.1[0]["id"], "GHSA-new-fixture");
         assert_eq!(current.1.as_array().unwrap().len(), 3);
         tick().await;
-        assert_eq!(operation_count().await, 2);
+        assert_eq!(operation_count().await, 3);
         // Neither an outage nor a node that does not answer ends a finding, although the feeds would have fewer now.
         publish(&feeds, 0);
         for failure in [Failure::Refused, Failure::Interrupted, Failure::Garbled] {
@@ -1238,7 +1412,7 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
             metrics.refresh(now).await;
             tick().await;
             assert_eq!(findings(project_id).await, current);
-            assert_eq!(operation_count().await, 2);
+            assert_eq!(operation_count().await, 3);
         }
         feeds.fail(None);
         publish(&feeds, 1);
@@ -1248,8 +1422,15 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         tick().await;
         metrics.fail(None);
         assert_eq!(findings(project_id).await, current);
-        assert_eq!(operation_count().await, 2);
+        assert_eq!(operation_count().await, 3);
 
+        // Good findings start nothing in a Project that did not ask for maintenance.
+        tick().await;
+        assert!(observation(project_id).await.unwrap().2 && observation(customer).await.unwrap().2);
+        let routine = &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[4];
+        crate::extensions::schedule::tick("tasks", routine).await.unwrap();
+        let rounds = db::sql("SELECT count(*) FROM task_maintenance_rounds").unwrap();
+        assert_eq!(rounds.scalar::<i64>().await.unwrap(), Some(0));
         let (status, body) = call(&s, Method::GET, "/api/v1/tasks", None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"].as_array().unwrap().len(), 1);
@@ -1257,9 +1438,6 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
         assert_eq!(body["data"][0]["status"], task["data"]["status"]);
 
         let scans = fixtures.scans.load(Ordering::Relaxed);
-        assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
-        tick().await;
-        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
         assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
         tick().await;
         assert_eq!(fixtures.scans.load(Ordering::Relaxed), scans);
@@ -1271,21 +1449,982 @@ async fn tasks_observe_records_changed_findings_only_for_maintenance_projects() 
 
         assert_eq!(switch(&s, "tasks", "enable").await.0, StatusCode::OK);
         fixtures.no_lockfiles.store(true, Ordering::Relaxed);
+        fixtures.new_commit.store(false, Ordering::Relaxed);
         tick().await;
         assert_eq!(findings(project_id).await, (json!([]), json!([])));
-        assert_eq!(operation_count().await, 3);
+        assert_eq!(operation_count().await, 4);
     }).await;
     server.abort();
 }
 
+/// The feeds change, and nobody can read the source of the Project.
+#[tokio::test]
+async fn tasks_match_recorded_packages_again_without_their_source() {
+    let fixtures = Arc::<Sources>::default();
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, true).await;
+        checkout(
+            &app,
+            project,
+            Arc::new(Mutex::new(scanned(COMMIT, "main"))),
+            Arc::default(),
+        )
+        .await;
+        let hour = async || {
+            let work = crate::extensions::registry()
+                .find("tasks")
+                .unwrap()
+                .scheduled_work();
+            crate::extensions::schedule::tick("tasks", &work[3])
+                .await
+                .unwrap();
+        };
+        let confirmed = async || observation(project).await.unwrap().2;
+        // The inventory is recorded before there is anything to match it in, and nothing says that it is clean.
+        hour().await;
+        assert_eq!(findings(project).await, (json!([]), json!([])));
+        assert!(!confirmed().await);
+        let scans = agent_scans(&app).await;
+        assert_eq!(scans, 1);
+
+        // From here on the node of the Project is away.
+        crate::presence::test_go_offline(&*crate::api::tests::state(&app).await, NODE, Utc::now())
+            .await;
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        hour().await;
+        let (updates, advisories) = findings(project).await;
+        assert_eq!(
+            (&updates[0]["latest"], &advisories[0]["id"]),
+            (&json!("1.0.16"), &json!("RUSTSEC-2000-0001"))
+        );
+        assert!(confirmed().await);
+        // An unchanged feed is not asked again.
+        let matched = || metrics.asked(rpc::kind::METRICS_ADVISORIES).len();
+        let before = matched();
+        hour().await;
+        assert_eq!(matched(), before);
+
+        let itoa = |id: &str, fixed: &str| {
+            let events = json!([{"introduced": "0"}, {"fixed": fixed}]);
+            advisory(id, Ecosystem::Cargo, "itoa", &events)
+        };
+        let mut now = Utc::now();
+        let mut next = async |id: &str, fixed: &str, failure: Option<Failure>| {
+            feeds.publish(Ecosystem::Cargo, &[itoa(id, fixed)]);
+            feeds.fail(failure);
+            now += TimeDelta::hours(25);
+            metrics.refresh(now).await;
+            hour().await;
+            let (updates, advisories) = findings(project).await;
+            (
+                updates[0]["latest"].as_str().unwrap().to_owned(),
+                advisories[0]["id"].as_str().unwrap().to_owned(),
+            )
+        };
+        let found = |fixed: &str, id: &str| (fixed.to_owned(), id.to_owned());
+        assert_eq!(
+            next("RUSTSEC-2", "1.0.17", None).await,
+            found("1.0.17", "RUSTSEC-2")
+        );
+        assert!(confirmed().await);
+        // A feed that fails ends nothing and confirms nothing, until it is back.
+        assert_eq!(
+            next("RUSTSEC-3", "1.0.18", Some(Failure::Refused)).await,
+            found("1.0.17", "RUSTSEC-2")
+        );
+        assert!(!confirmed().await);
+        assert_eq!(
+            next("RUSTSEC-3", "1.0.18", None).await,
+            found("1.0.18", "RUSTSEC-3")
+        );
+        assert!(confirmed().await);
+        assert_eq!(agent_scans(&app).await, scans);
+        assert!(
+            fixtures.requests.lock().unwrap().is_empty(),
+            "no source was asked"
+        );
+
+        // Once the source is due and does not answer, the recorded packages are matched on, but a feed does not confirm them.
+        asked_before(6 * 60).await;
+        assert_eq!(
+            next("RUSTSEC-4", "1.0.19", None).await,
+            found("1.0.19", "RUSTSEC-4")
+        );
+        assert!(!confirmed().await);
+        assert_eq!(
+            next("RUSTSEC-5", "1.0.20", None).await,
+            found("1.0.20", "RUSTSEC-5")
+        );
+        assert!(!confirmed().await);
+        assert_eq!(observation(project).await.unwrap().1, COMMIT);
+        // The source is back.
+        crate::presence::test_heartbeat(NODE, Utc::now())
+            .await
+            .unwrap();
+        reconcile().await;
+        assert!(confirmed().await);
+    })
+    .await;
+    server.abort();
+}
+
+/// A push makes what is recorded of the commit before stale at once: the routine is a job of its own and does not wait for a read.
+#[tokio::test]
+async fn tasks_start_no_maintenance_from_a_commit_that_a_push_left_behind() {
+    let fixtures = Arc::new(Sources {
+        listed_private: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, true).await;
+        let configured = json!({"maintenance":"on","default_branch":"release"});
+        assert_eq!(patch_project(&s, configured).await.0, StatusCode::OK);
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "release")));
+        checkout(&app, project, Arc::clone(&committed), Arc::default()).await;
+        let routine = async || {
+            let work = crate::extensions::registry()
+                .find("tasks")
+                .unwrap()
+                .scheduled_work();
+            crate::extensions::schedule::tick("tasks", &work[4])
+                .await
+                .unwrap();
+            let rounds = db::sql("SELECT count(*) FROM task_maintenance_rounds").unwrap();
+            rounds.scalar::<i64>().await.unwrap().unwrap()
+        };
+        let recorded = async || {
+            let (_, commit, confirmed) = observation(project).await.unwrap();
+            (commit, confirmed)
+        };
+        reconcile().await;
+        assert_eq!(recorded().await, (COMMIT.to_owned(), true));
+        let good = findings(project).await;
+
+        // Pushes to another branch say nothing about the one that is configured.
+        push(&s, "main", COMMIT, NEXT_COMMIT, 1).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded().await, (COMMIT.to_owned(), true));
+        push(&s, "release", COMMIT, NEXT_COMMIT, 2).await;
+        assert_eq!(routine().await, 0, "its read may not even have begun");
+        crate::extensions::settle_background().await;
+        // The checkout is behind until someone updates it. What an earlier release recorded of it does not count either.
+        reconcile().await;
+        assert_eq!(recorded().await, (COMMIT.to_owned(), false));
+        assert_eq!(findings(project).await, good);
+        assert_eq!(routine().await, 0);
+        db::sql("UPDATE task_project_observations SET evidence = '{}'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(routine().await, 0);
+
+        // A deploy of the default Instance updates the checkout.
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "release");
+        let tasks = crate::extensions::registry().find("tasks").unwrap();
+        tasks
+            .copy_admission_may_have_reopened(project)
+            .await
+            .unwrap();
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded().await, (NEXT_COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+        let (_, tasks) = call(&s, Method::GET, "/api/v1/tasks", None).await;
+        let brief = tasks["data"][0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains(NEXT_COMMIT) && !brief.contains(COMMIT),
+            "{brief}"
+        );
+        assert!(
+            fixtures.requests.lock().unwrap().is_empty(),
+            "nobody outside was asked"
+        );
+    })
+    .await;
+    server.abort();
+}
+
+/// What the lockfiles of a checkout have decides neither whether GitHub is asked nor when anybody is, also after a push that left
+/// the checkout behind.
+#[tokio::test]
+async fn tasks_ask_the_same_of_a_checkout_that_is_behind_whatever_its_lockfiles_have() {
+    let fixtures = Arc::new(Sources {
+        new_commit: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        // No webhook told whether it is public, and GitHub would say that it is.
+        store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        checkout(&app, project, Arc::clone(&committed), Arc::default()).await;
+        reconcile().await;
+        assert!(observation(project).await.unwrap().2);
+        push(&s, "main", COMMIT, NEXT_COMMIT, 1).await;
+        crate::extensions::settle_background().await;
+
+        let agent = Arc::clone(crate::api::tests::state(&app).await.bus.agent().unwrap());
+        let refused = |reason: &'static str| {
+            agent.answers_for(NODE, move |kind, _| {
+                (kind == <rpc::DependencyScan as rpc::Call>::KIND)
+                    .then(|| Err(reason.to_owned().into()))
+            });
+        };
+        let work = crate::extensions::registry()
+            .find("tasks")
+            .unwrap()
+            .scheduled_work();
+        for reason in [
+            None,
+            Some("dependencies.lockfile_invalid: synthetic"),
+            Some("dependencies.inventory_too_large: synthetic"),
+        ] {
+            reason.map(refused);
+            let scans = agent_scans(&app).await;
+            reconcile().await;
+            for _ in 0..2 {
+                crate::extensions::schedule::tick("tasks", &work[3])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(agent_scans(&app).await, scans + 1, "{reason:?}");
+            let asked = fixtures.requests.lock().unwrap().len();
+            assert_eq!(asked, 0, "{reason:?}: GitHub was asked");
+            let (_, commit, confirmed) = observation(project).await.unwrap();
+            assert_eq!((commit.as_str(), confirmed), (COMMIT, false), "{reason:?}");
+        }
+        // Another branch is asked for within the hour, and no sooner again when that is refused.
+        let scans = agent_scans(&app).await;
+        for branch in ["release", "main"] {
+            db::sql("UPDATE projects SET default_branch = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(project)
+                .bind(branch)
+                .statement()
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                crate::extensions::schedule::tick("tasks", &work[3])
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(agent_scans(&app).await, scans + 2);
+        assert!(fixtures.requests.lock().unwrap().is_empty());
+        // A checkout that is known to be unusable before a lockfile is read leaves the public source to GitHub, as ever.
+        refused("dependencies.checkout_unusable: synthetic");
+        reconcile().await;
+        assert!(!fixtures.requests.lock().unwrap().is_empty());
+        let (_, commit, confirmed) = observation(project).await.unwrap();
+        assert_eq!((commit.as_str(), confirmed), (NEXT_COMMIT, true));
+        // There a push is followed by a read of its own.
+        fixtures.new_commit.store(false, Ordering::Relaxed);
+        push(&s, "main", NEXT_COMMIT, COMMIT, 2).await;
+        crate::extensions::settle_background().await;
+        let (_, commit, confirmed) = observation(project).await.unwrap();
+        assert_eq!((commit.as_str(), confirmed), (COMMIT, true));
+    })
+    .await;
+    server.abort();
+}
+
+/// The release before reads and writes the same table, also after this one did.
+#[tokio::test]
+async fn tasks_observations_stay_readable_and_writable_for_the_release_before() {
+    let fixtures = Arc::<Sources>::default();
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, false).await;
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        patch_project(&s, json!({"maintenance":"on"})).await;
+        // Its statements, word for word.
+        let write = async |commit: &str, updates: &str| {
+            db::sql(
+                "INSERT INTO task_project_observations
+                    (project_id, repository, branch, commit_sha, inventory, pending_updates, pending_advisories)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM task_project_settings
+                 WHERE project_id = ?1 AND maintenance = 'on'
+                 ON CONFLICT (project_id) DO UPDATE SET
+                    repository = excluded.repository,
+                    branch = excluded.branch,
+                    commit_sha = excluded.commit_sha,
+                    inventory = excluded.inventory,
+                    pending_updates = excluded.pending_updates,
+                    pending_advisories = excluded.pending_advisories
+                 WHERE (repository, branch, inventory, pending_updates, pending_advisories)
+                    <> (excluded.repository, excluded.branch, excluded.inventory,
+                        excluded.pending_updates, excluded.pending_advisories)",
+            )
+            .unwrap()
+            .bind(project)
+            .bind("acme/probe-project")
+            .bind("main")
+            .bind(commit)
+            .bind(r#"{"lockfiles":["composer.lock"],"packages":[{"ecosystem":"composer","name":"psr/log","version":"2.0.0"}]}"#)
+            .bind(updates)
+            .bind("[]")
+            .update()
+            .await
+            .unwrap()
+        };
+        let pending = r#"[{"ecosystem":"composer","name":"psr/log","version":"2.0.0","latest":"3.0.0"}]"#;
+        assert_eq!(write(NEXT_COMMIT, pending).await, 1);
+        // Its pending work stays while this release only matches, and until it reads the source.
+        let kept = (serde_json::from_str::<Value>(pending).unwrap(), json!([]));
+        assert_eq!(findings(project).await, kept);
+        // Its inventory does not say which packages are public, so nothing is known of them while the source is away.
+        fixtures.fails.store(true, Ordering::Relaxed);
+        reconcile().await;
+        for _ in 0..2 {
+            assert_eq!(findings(project).await, kept);
+            assert!(!observation(project).await.unwrap().2);
+            assert_eq!(routine().await, 0);
+            hour().await;
+        }
+        fixtures.fails.store(false, Ordering::Relaxed);
+        // The source is back with the same version, and its lockfile does not prove any more that it is the public package.
+        fixtures.serve([("composer.lock", json!({"packages":[{"name":"psr/log","version":"2.0.0"}]}).to_string())]);
+        fixtures.go_to(&"5".repeat(40));
+        reconcile().await;
+        for _ in 0..2 {
+            let (updates, advisories) = findings(project).await;
+            assert_eq!((&updates[0]["name"], &updates[0]["latest"]), (&json!("psr/log"), &json!("3.0.0")));
+            assert_eq!((updates.as_array().unwrap().len(), advisories), (1, json!([])));
+            assert_eq!(recorded(project).await, ("5".repeat(40), false));
+            assert_eq!(routine().await, 0);
+            hour().await;
+        }
+        *fixtures.served.lock().unwrap() = None;
+        fixtures.go_to(COMMIT);
+        reconcile().await;
+        assert_eq!(observation(project).await.unwrap(), ("acme/probe-project main".into(), COMMIT.into(), true));
+        let (updates, advisories) = findings(project).await;
+        assert_eq!(updates, json!([{"ecosystem":"composer","name":"psr/log","version":"3.0.2","latest":"4.0.0"}]));
+        assert_eq!(advisories, json!([{"ecosystem":"composer","name":"psr/log","version":"3.0.2","id":"GHSA-composer-fixture"}]));
+        assert_eq!(write(NEXT_COMMIT, pending).await, 1);
+        reconcile().await;
+        assert_eq!(findings(project).await, (updates, advisories));
+        assert_eq!(routine().await, 1);
+    })
+    .await;
+    server.abort();
+}
+
+/// A public App Project on a Hub with current feeds.
+struct Public {
+    fixtures: Arc<Sources>,
+    feeds: Feeds,
+    metrics: MetricsNode,
+    project: i64,
+}
+
+/// Runs `test` for a [`Public`] Project with `settings`, which has no checkout in the fleet yet.
+async fn with_public(
+    settings: Value,
+    test: impl AsyncFnOnce(&laravel::Application, &TestState, Public),
+) {
+    let fixtures = Arc::<Sources>::default();
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let feeds = Feeds::start().await;
+    publish(&feeds, 0);
+    let app = crate::app::testing_mcp_from(hub(&api));
+    app.scope(async || {
+        let s = state(&app).await;
+        enable_tasks(&s).await;
+        let project = create_project(&s).await;
+        store_app(&s, false).await;
+        assert_eq!(patch_project(&s, settings).await.0, StatusCode::OK);
+        let metrics = MetricsNode::place(&app, &s).await;
+        metrics.follow(&feeds).await;
+        let public = Public {
+            fixtures,
+            feeds,
+            metrics,
+            project,
+        };
+        test(&app, &s, public).await;
+    })
+    .await;
+    server.abort();
+}
+
+/// The commit that is recorded of `project`, and whether that is confirmed.
+async fn recorded(project: i64) -> (String, bool) {
+    let (_, commit, confirmed) = observation(project).await.unwrap();
+    (commit, confirmed)
+}
+
+/// Whatever the checkout had when it was last read, GitHub gets the same requests once it has to be asked.
+#[tokio::test]
+async fn tasks_read_a_public_source_alike_whatever_the_checkout_had_before() {
+    let mut seen = Vec::new();
+    for refusal in [
+        None,
+        Some("dependencies.lockfile_invalid: synthetic"),
+        Some("dependencies.inventory_too_large: synthetic"),
+    ] {
+        with_public(json!({"maintenance":"off"}), async |app, _, public| {
+            let Public {
+                fixtures, project, ..
+            } = public;
+            let contents = |asked: &[String]| {
+                asked
+                    .iter()
+                    .filter(|uri| uri.contains("/contents/"))
+                    .count()
+            };
+            reconcile().await;
+            assert_eq!(contents(&fixtures.asked()), Lockfile::ALL.len());
+            // Nothing changed, so the recorded packages are good.
+            reconcile().await;
+            assert_eq!(contents(&fixtures.asked()), 0);
+            assert_eq!(recorded(project).await, (COMMIT.to_owned(), true));
+
+            // Someone works in the default Instance, and has not published the commit.
+            let unpublished = Arc::new(Mutex::new(scanned(&"3".repeat(40), "main")));
+            checkout(app, project, unpublished, Arc::default()).await;
+            if let Some(refusal) = refusal {
+                let agent = Arc::clone(crate::api::tests::state(app).await.bus.agent().unwrap());
+                agent.answers_for(NODE, move |kind, _| {
+                    (kind == <rpc::DependencyScan as rpc::Call>::KIND)
+                        .then(|| Err(refusal.to_owned().into()))
+                });
+            }
+            reconcile().await;
+            assert!(fixtures.asked().is_empty(), "{refusal:?}");
+            crate::presence::test_go_offline(
+                &*crate::api::tests::state(app).await,
+                NODE,
+                Utc::now(),
+            )
+            .await;
+            let mut asked = Vec::new();
+            for _ in 0..3 {
+                reconcile().await;
+                asked.push(fixtures.asked());
+            }
+            assert_eq!(
+                recorded(project).await,
+                (COMMIT.to_owned(), true),
+                "{refusal:?}"
+            );
+            assert_eq!(
+                asked
+                    .iter()
+                    .map(|asked| contents(asked))
+                    .collect::<Vec<_>>(),
+                [Lockfile::ALL.len(), 0, 0],
+                "{refusal:?}"
+            );
+            seen.push(asked);
+        })
+        .await;
+    }
+    assert!(seen.iter().all(|asked| *asked == seen[0]), "{seen:?}");
+}
+
+/// The same after a push that GitHub does not tell of yet, and that is taken back before it does.
+#[tokio::test]
+async fn tasks_read_a_public_source_alike_around_an_answer_that_is_not_believed() {
+    for before in [COMMIT.to_owned(), "6".repeat(40)] {
+        let mut seen = Vec::new();
+        for refusal in [
+            None,
+            Some("dependencies.lockfile_invalid: synthetic"),
+            Some("dependencies.inventory_too_large: synthetic"),
+        ] {
+            with_public(json!({"maintenance":"off"}), async |app, s, public| {
+                let Public {
+                    fixtures, project, ..
+                } = public;
+                reconcile().await;
+                let unpublished = Arc::new(Mutex::new(scanned(&"3".repeat(40), "main")));
+                checkout(app, project, unpublished, Arc::default()).await;
+                if let Some(refusal) = refusal {
+                    let agent =
+                        Arc::clone(crate::api::tests::state(app).await.bus.agent().unwrap());
+                    agent.answers_for(NODE, move |kind, _| {
+                        (kind == <rpc::DependencyScan as rpc::Call>::KIND)
+                            .then(|| Err(refusal.to_owned().into()))
+                    });
+                }
+                reconcile().await;
+                crate::presence::test_go_offline(
+                    &*crate::api::tests::state(app).await,
+                    NODE,
+                    Utc::now(),
+                )
+                .await;
+                fixtures.asked();
+
+                // Each step, and the hour after it. GitHub has the first commit all the time.
+                let mut asked = Vec::new();
+                push(s, "main", &before, NEXT_COMMIT, 3600).await;
+                crate::extensions::settle_background().await;
+                asked.push(fixtures.asked());
+                assert!(!recorded(project).await.1);
+                hour().await;
+                asked.push(fixtures.asked());
+                push(s, "main", NEXT_COMMIT, COMMIT, 3601).await;
+                crate::extensions::settle_background().await;
+                asked.push(fixtures.asked());
+                assert_eq!(
+                    recorded(project).await,
+                    (COMMIT.to_owned(), true),
+                    "{refusal:?}"
+                );
+                hour().await;
+                asked.push(fixtures.asked());
+                reconcile().await;
+                asked.push(fixtures.asked());
+                let contents = |asked: &Vec<String>| {
+                    asked
+                        .iter()
+                        .filter(|uri| uri.contains("/contents/"))
+                        .count()
+                };
+                let all = Lockfile::ALL.len();
+                assert_eq!(
+                    asked.iter().map(contents).collect::<Vec<_>>(),
+                    [all, all, all, 0, 0],
+                    "{refusal:?}"
+                );
+                assert!(asked[3].is_empty(), "the source is not due");
+                seen.push(asked);
+            })
+            .await;
+        }
+        assert!(seen.iter().all(|asked| *asked == seen[0]), "{seen:?}");
+    }
+}
+
+/// Of two packages with pending work one stops to prove where it comes from. Its work stays and waits, and that of the other goes on.
+#[tokio::test]
+async fn tasks_keep_pending_work_that_nothing_proves_to_be_done() {
+    with_public(json!({"maintenance":"on"}), async |_, s, public| {
+        let Public {
+            fixtures, project, ..
+        } = public;
+        let cargo = || ("Cargo.lock", String::from_utf8(CARGO.to_vec()).unwrap());
+        let composer =
+            |packages: Value| ("composer.lock", json!({"packages":packages}).to_string());
+        fixtures.serve([
+            cargo(),
+            (
+                "composer.lock",
+                String::from_utf8(COMPOSER.to_vec()).unwrap(),
+            ),
+        ]);
+        reconcile().await;
+        let names = |findings: &Value| {
+            let findings = findings.as_array().unwrap().iter();
+            findings
+                .map(|finding| finding["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let good = findings(project).await;
+        assert_eq!(
+            (names(&good.0), names(&good.1)),
+            (
+                vec!["psr/log".into(), "itoa".into()],
+                vec!["psr/log".into(), "itoa".into()]
+            )
+        );
+
+        fixtures.serve([
+            cargo(),
+            composer(json!([{"name":"psr/log","version":"3.0.2"}])),
+        ]);
+        fixtures.go_to(NEXT_COMMIT);
+        reconcile().await;
+        let kept = findings(project).await;
+        assert_eq!(
+            (names(&kept.0), names(&kept.1)),
+            (names(&good.0), names(&good.1))
+        );
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+        let (_, tasks) = call(s, Method::GET, "/api/v1/tasks", None).await;
+        let titles: Vec<_> = tasks["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["title"].clone())
+            .collect();
+        assert_eq!(titles, ["Maintain Cargo dependencies"]);
+
+        // Alone it confirms nothing, and it ends with its package.
+        fixtures.serve([composer(json!([{"name":"psr/log","version":"3.0.2"}]))]);
+        fixtures.go_to(&"7".repeat(40));
+        reconcile().await;
+        assert_eq!(names(&findings(project).await.0), ["psr/log"]);
+        assert!(!recorded(project).await.1);
+        fixtures.serve([composer(json!([{"name":"psr/log","version":"5.0.0"}]))]);
+        fixtures.go_to(&"8".repeat(40));
+        reconcile().await;
+        assert_eq!(findings(project).await, (json!([]), json!([])));
+    })
+    .await;
+}
+
+/// The default Instance follows another branch than the one that GitHub is asked for while it is away.
+#[tokio::test]
+async fn tasks_remember_what_a_branch_left_through_a_read_of_another() {
+    with_public(json!({"maintenance":"on"}), async |app, s, public| {
+        let Public {
+            fixtures,
+            feeds,
+            metrics,
+            project,
+        } = public;
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "release")));
+        let instance = checkout(app, project, Arc::clone(&committed), Arc::default()).await;
+        db::sql("UPDATE instances SET branch = 'release' WHERE id = ?1")
+            .unwrap()
+            .bind(instance)
+            .statement()
+            .await
+            .unwrap();
+        reconcile().await;
+        assert_eq!(
+            observation(project).await,
+            Some(("acme/probe-project release".into(), COMMIT.into(), true))
+        );
+
+        crate::presence::test_go_offline(&*crate::api::tests::state(app).await, NODE, Utc::now())
+            .await;
+        fixtures.go_to(&"4".repeat(40));
+        push(s, "release", COMMIT, NEXT_COMMIT, 1).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(
+            observation(project).await,
+            Some(("acme/probe-project main".into(), "4".repeat(40), true))
+        );
+        reconcile().await;
+
+        crate::presence::test_heartbeat(NODE, Utc::now())
+            .await
+            .unwrap();
+        for revision in [0, 1] {
+            publish(&feeds, revision);
+            metrics
+                .refresh(Utc::now() + TimeDelta::hours(25 * (revision as i64 + 1)))
+                .await;
+            reconcile().await;
+            hour().await;
+            assert!(!recorded(project).await.1);
+            assert_eq!(routine().await, 0);
+        }
+        *committed.lock().unwrap() = scanned(NEXT_COMMIT, "release");
+        reconcile().await;
+        assert_eq!(
+            observation(project).await,
+            Some((
+                "acme/probe-project release".into(),
+                NEXT_COMMIT.into(),
+                true
+            ))
+        );
+        assert_eq!(routine().await, 1);
+    })
+    .await;
+}
+
+/// However many pushes came since, a checkout that stayed where it was is not confirmed again.
+#[tokio::test]
+async fn tasks_do_not_confirm_a_checkout_that_comes_back_after_many_pushes() {
+    with_public(json!({"maintenance":"on"}), async |app, s, public| {
+        let Public {
+            fixtures,
+            feeds,
+            metrics,
+            project,
+        } = public;
+        let committed = Arc::new(Mutex::new(scanned(COMMIT, "main")));
+        checkout(app, project, Arc::clone(&committed), Arc::default()).await;
+        reconcile().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), true));
+
+        crate::presence::test_go_offline(&*crate::api::tests::state(app).await, NODE, Utc::now())
+            .await;
+        let mut before = COMMIT.to_owned();
+        for number in 1..=60 {
+            let head = format!("{number:040x}");
+            fixtures.go_to(&head);
+            push(s, "main", &before, &head, number).await;
+            crate::extensions::settle_background().await;
+            assert_eq!(recorded(project).await, (head.clone(), true));
+            before = head;
+        }
+        crate::presence::test_heartbeat(NODE, Utc::now())
+            .await
+            .unwrap();
+        reconcile().await;
+        assert!(!recorded(project).await.1);
+        // Nor does another feed.
+        publish(&feeds, 1);
+        metrics.refresh(Utc::now() + TimeDelta::hours(25)).await;
+        for _ in 0..2 {
+            hour().await;
+            assert!(!recorded(project).await.1);
+            assert_eq!(routine().await, 0);
+            reconcile().await;
+        }
+
+        // A commit that was made there since has another package. It is recorded and matched on, and starts no round: after so many
+        // pushes nobody knows whether the branch left it.
+        let unpublished = "c".repeat(40);
+        let mut made = scanned(&unpublished, "main");
+        made["packages"] = json!([{"ecosystem":"cargo","name":"collides","version":"1.0.0"}]);
+        *committed.lock().unwrap() = made;
+        reconcile().await;
+        assert_eq!(recorded(project).await, (unpublished.clone(), false));
+        let (updates, _) = findings(project).await;
+        assert_eq!(
+            (&updates[0]["name"], &updates[0]["latest"]),
+            (&json!("collides"), &json!("2.0.0"))
+        );
+        let events = json!([{"introduced": "0"}, {"fixed": "3.0.0"}]);
+        feeds.publish(
+            Ecosystem::Cargo,
+            &[advisory("RUSTSEC-3", Ecosystem::Cargo, "collides", &events)],
+        );
+        metrics.refresh(Utc::now() + TimeDelta::hours(50)).await;
+        let scans = agent_scans(app).await;
+        hour().await;
+        let (updates, advisories) = findings(project).await;
+        assert_eq!(
+            (&updates[0]["latest"], &advisories[0]["id"]),
+            (&json!("3.0.0"), &json!("RUSTSEC-3"))
+        );
+        assert_eq!(agent_scans(app).await, scans);
+        // One that the branch is known to have left does not take its place.
+        *committed.lock().unwrap() = scanned(&format!("{:040x}", 55), "main");
+        reconcile().await;
+        assert_eq!(recorded(project).await, (unpublished, false));
+        assert_eq!(routine().await, 0);
+        publish(&feeds, 1);
+        metrics.refresh(Utc::now() + TimeDelta::hours(75)).await;
+
+        // The branch goes back to where the checkout is.
+        *committed.lock().unwrap() = scanned(COMMIT, "main");
+        fixtures.go_to(COMMIT);
+        push(s, "main", &before, COMMIT, 61).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+    })
+    .await;
+}
+
+/// GitHub says itself where the branch of a public source is, so a webhook that was missed holds nothing up for good.
+#[tokio::test]
+async fn tasks_follow_a_public_branch_that_went_back_without_a_webhook() {
+    with_public(json!({"maintenance":"on"}), async |_, s, public| {
+        let Public {
+            fixtures, project, ..
+        } = public;
+        reconcile().await;
+        fixtures.go_to(NEXT_COMMIT);
+        push(s, "main", COMMIT, NEXT_COMMIT, 1).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+
+        fixtures.go_to(COMMIT);
+        reconcile().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+
+        // Right after a push GitHub can still answer with the commit before. That is read again within the hour.
+        push(s, "main", COMMIT, NEXT_COMMIT, 3600).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), false));
+        fixtures.go_to(NEXT_COMMIT);
+        hour().await;
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+    })
+    .await;
+}
+
+/// The Hub stops while it waits for the source.
+#[tokio::test]
+async fn tasks_confirm_nothing_after_a_read_that_was_cut_off() {
+    with_public(json!({"maintenance":"on"}), async |_, _, public| {
+        let Public {
+            fixtures,
+            feeds,
+            metrics,
+            project,
+        } = public;
+        reconcile().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), true));
+        let good = findings(project).await;
+
+        fixtures.hangs.store(true, Ordering::Relaxed);
+        fixtures.go_to(NEXT_COMMIT);
+        let scans = fixtures.scans.load(Ordering::Relaxed);
+        let cut_off = async {
+            while fixtures.scans.load(Ordering::Relaxed) == scans {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = reconcile() => panic!("GitHub does not answer"),
+            () = cut_off => {}
+        }
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), false));
+        assert_eq!(findings(project).await, good);
+        assert_eq!(routine().await, 0);
+
+        // The next tick reads it again at once. A changed feed alone confirms nothing.
+        publish(&feeds, 1);
+        metrics.refresh(Utc::now() + TimeDelta::hours(25)).await;
+        fixtures.hangs.store(false, Ordering::Relaxed);
+        fixtures.fails.store(true, Ordering::Relaxed);
+        hour().await;
+        assert_eq!(fixtures.scans.load(Ordering::Relaxed), scans + 2);
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), false));
+        assert_eq!(findings(project).await.0[0]["latest"], "5.0.0");
+        assert_eq!(routine().await, 0);
+        fixtures.fails.store(false, Ordering::Relaxed);
+        reconcile().await;
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+    })
+    .await;
+}
+
+/// Each lockfile is under the limit for a file, and together they are over the one that the Metrics node can be asked about.
+#[tokio::test]
+async fn tasks_keep_the_last_inventory_that_can_be_matched() {
+    with_public(json!({"maintenance":"on"}), async |_, _, public| {
+        let Public { fixtures, feeds, metrics, project } = public;
+        reconcile().await;
+        let good = (recorded(project).await, findings(project).await);
+        assert!(good.0.1 && !good.1.0.as_array().unwrap().is_empty());
+        let inventory = async || {
+            let inventory = db::sql("SELECT inventory FROM task_project_observations").unwrap();
+            inventory.scalar::<String>().await.unwrap()
+        };
+        let packages = inventory().await;
+
+        let mut pnpm = "lockfileVersion: '9.0'\npackages:\n".to_owned();
+        for index in 0..8_000 {
+            pnpm.push_str(&format!("  '@example/module-{index:04}@1.0.0':\n    resolution: {{integrity: sha512-fixture}}\n"));
+        }
+        let composer: Vec<_> = (0..8_000)
+            .map(|index| json!({"name":format!("example/module-{index:04}"),"version":"1.0.0"}))
+            .collect();
+        fixtures.serve([
+            ("pnpm-lock.yaml", pnpm),
+            ("composer.lock", json!({"packages":composer}).to_string()),
+        ]);
+        fixtures.go_to(NEXT_COMMIT);
+        reconcile().await;
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), false));
+        assert_eq!((inventory().await, findings(project).await), (packages, good.1));
+        assert_eq!(routine().await, 0);
+        // The packages that are recorded are matched on.
+        publish(&feeds, 1);
+        metrics.refresh(Utc::now() + TimeDelta::hours(25)).await;
+        hour().await;
+        assert_eq!(findings(project).await.0[0]["latest"], "5.0.0");
+        assert_eq!(recorded(project).await, (COMMIT.to_owned(), false));
+
+        fixtures.serve([("composer.lock", String::from_utf8(COMPOSER.to_vec()).unwrap())]);
+        reconcile().await;
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+        assert_eq!(routine().await, 1);
+    })
+    .await;
+}
+
+/// The push that repairs a source is heard, although nothing is recorded that would say which branch it is about.
+#[tokio::test]
+async fn tasks_hear_of_a_push_to_the_repository_default_before_anything_is_recorded() {
+    with_public(json!({"maintenance":"off"}), async |_, s, public| {
+        let Public {
+            fixtures, project, ..
+        } = public;
+        fixtures.serve([("package-lock.json", "{".to_owned())]);
+        reconcile().await;
+        assert_eq!(observation(project).await, None);
+        fixtures.asked();
+
+        fixtures.serve([(
+            "composer.lock",
+            String::from_utf8(COMPOSER.to_vec()).unwrap(),
+        )]);
+        fixtures.go_to(NEXT_COMMIT);
+        push(s, "feature", COMMIT, NEXT_COMMIT, 1).await;
+        crate::extensions::settle_background().await;
+        assert!(fixtures.asked().is_empty());
+        push(s, "main", COMMIT, NEXT_COMMIT, 2).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(recorded(project).await, (NEXT_COMMIT.to_owned(), true));
+
+        // A branch that is configured counts, and not the default of the repository.
+        assert_eq!(
+            patch_project(s, json!({"default_branch":"release"}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        fixtures.asked();
+        push(s, "main", NEXT_COMMIT, COMMIT, 3).await;
+        crate::extensions::settle_background().await;
+        assert!(fixtures.asked().is_empty());
+        push(s, "release", COMMIT, NEXT_COMMIT, 4).await;
+        crate::extensions::settle_background().await;
+        let asked = fixtures.asked();
+        assert!(
+            asked.iter().any(|uri| uri.contains("/commits/release")),
+            "{asked:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tasks_routine_creates_bounded_groups_and_finishes_after_the_last_task() {
-    let (api, server) = mock_sources(Arc::new(Sources {
+    let fixtures = Arc::new(Sources {
         mixed_lockfiles: true,
         extra_npm_packages: 10,
         ..Default::default()
-    }))
-    .await;
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
     let feeds = Feeds::start().await;
     publish(&feeds, 1);
     let app = crate::app::testing_mcp_from(hub(&api));
@@ -1305,20 +2444,51 @@ async fn tasks_routine_creates_bounded_groups_and_finishes_after_the_last_task()
         tick(routine).await;
         assert_eq!(operation_count().await, 0, "a Project needs an observation");
 
+        // The inventory alone is the one Operation until there are findings.
         tick(observe).await;
         tick(routine).await;
-        assert_eq!(operation_count().await, 0, "an observation needs a Metrics node");
+        assert_eq!(operation_count().await, 1, "a round needs a Metrics node");
         let metrics = MetricsNode::place(&app, &s).await;
         tick(observe).await;
         tick(routine).await;
-        assert_eq!(operation_count().await, 0, "an observation needs every feed");
+        assert_eq!(operation_count().await, 1, "a round needs every feed");
         metrics.follow(&feeds).await;
 
         tick(observe).await;
         assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
         tick(routine).await;
-        assert_eq!(operation_count().await, 1, "maintenance is off");
+        assert_eq!(operation_count().await, 2, "maintenance is off");
         assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+
+        // A read of the source that failed confirms nothing until the next one.
+        fixtures.fails.store(true, Ordering::Relaxed);
+        reconcile().await;
+        tick(routine).await;
+        assert_eq!(operation_count().await, 2, "the source could not be read");
+        fixtures.fails.store(false, Ordering::Relaxed);
+        reconcile().await;
+        // Another Project has the same good findings and did not ask for maintenance.
+        let (status, other) = call(&s, Method::POST, "/api/v1/projects", Some(json!({
+            "slug":"opted-out", "type":"laravel-app", "root":"public",
+            "repository_url":"https://github.com/acme/opted-out.git",
+        }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{other}");
+        db::sql("INSERT INTO task_project_observations
+                 SELECT ?1, 'acme/opted-out', branch, commit_sha, inventory, pending_updates, pending_advisories, evidence
+                 FROM task_project_observations WHERE project_id = ?2")
+            .unwrap().bind(other["data"]["id"].as_i64().unwrap()).bind(project_id).statement().await.unwrap();
+        // No round starts from another source than the one that is configured now, or from a commit that the last read did not confirm.
+        for (spoil, mend) in [
+            ("UPDATE task_project_observations SET repository = 'acme/before' WHERE repository = 'acme/probe-project'",
+             "UPDATE task_project_observations SET repository = 'acme/probe-project' WHERE repository = 'acme/before'"),
+            ("UPDATE task_project_sources SET read_commit = 'other'",
+             "UPDATE task_project_sources SET read_commit = (SELECT commit_sha FROM task_project_observations)"),
+        ] {
+            db::sql(spoil).unwrap().statement().await.unwrap();
+            tick(routine).await;
+            assert_eq!(operation_count().await, 2, "{spoil}");
+            db::sql(mend).unwrap().statement().await.unwrap();
+        }
 
         tokio::join!(tick(routine), tick(routine));
         // Each maintenance task entered todo and started by itself; this Hub has no node, so each start fails.
@@ -1445,11 +2615,7 @@ async fn tasks_routine_waits_for_evidence_that_is_current() {
             .find("tasks")
             .unwrap()
             .scheduled_work();
-        let observe = async || {
-            crate::extensions::schedule::tick("tasks", &work[3])
-                .await
-                .unwrap()
-        };
+        let observe = reconcile;
         let routine = async || {
             crate::extensions::schedule::tick("tasks", &work[4])
                 .await

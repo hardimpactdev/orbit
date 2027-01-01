@@ -1150,15 +1150,30 @@ pub(crate) async fn wake_requested(task: i64) -> Result<bool> {
     )
 }
 
-/// When the task's requested wake was first asked for, its place among its node's wakes; `None` without a request.
-pub(crate) async fn wake_requested_at(task: i64) -> Result<Option<String>> {
-    Ok(
-        sql("SELECT wake_requested_at FROM task_instances WHERE task_id = ?1")?
-            .bind(task)
-            .scalar::<Option<String>>()
-            .await?
-            .flatten(),
-    )
+/// A task's place among its node's requested wakes: published pull requests come ahead of unpublished tasks, then
+/// oldest request first.
+pub(crate) struct WakePlace {
+    pub published: bool,
+    pub requested_at: String,
+}
+
+/// The task's priority and request time among its node's wakes; `None` without a request.
+pub(crate) async fn wake_place(task: i64) -> Result<Option<WakePlace>> {
+    sql(
+        "SELECT EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id), b.wake_requested_at
+         FROM task_instances b
+         WHERE b.task_id = ?1 AND b.wake_requested_at IS NOT NULL",
+    )?
+    .bind(task)
+    .select_one()
+    .await?
+    .map(|r| {
+        Ok(WakePlace {
+            published: r.try_get(0)?,
+            requested_at: r.try_get(1)?,
+        })
+    })
+    .transpose()
 }
 
 /// The wake ended: its waiting steps resume or are flagged. Call it in a transaction. Answers whether the wake still
@@ -1226,15 +1241,19 @@ pub(crate) struct LinuxWake {
     pub requested_at: String,
     /// It was refused its slots and waits for them.
     pub waiting_for_slots: bool,
+    /// Whether the task already has a published pull request (prioritized ahead of unpublished wakes).
+    pub published: bool,
 }
 
-/// The requested Linux wakes, in request order.
+/// The requested Linux wakes, published pull requests first, then in request order.
 pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
     sql(
-        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS ?1
-         FROM task_instances
-         WHERE wake_requested_at IS NOT NULL AND host IS NULL AND instance_id IS NOT NULL
-         ORDER BY wake_requested_at, task_id",
+        "SELECT b.task_id, b.instance_id, b.wake_requested_at, b.wake_waiting_code IS ?1,
+                EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id)
+         FROM task_instances b
+         WHERE b.wake_requested_at IS NOT NULL AND b.host IS NULL AND b.instance_id IS NOT NULL
+         ORDER BY EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id) DESC,
+                  b.wake_requested_at, b.task_id",
     )?
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .select()
@@ -1246,6 +1265,7 @@ pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
             instance: r.try_get(1)?,
             requested_at: r.try_get(2)?,
             waiting_for_slots: r.try_get(3)?,
+            published: r.try_get(4)?,
         })
     })
     .collect()
