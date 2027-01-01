@@ -1574,12 +1574,17 @@ impl Host for Fake {
             if let Some(error) = error {
                 return Err(Refusal::new(503, "instance.wake_failed", error));
             }
+            tasks_store::sql("UPDATE instances SET power = 'awake' WHERE id = ?1")?
+                .bind(id)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
             *self.power.lock().unwrap() = "awake";
             Ok(())
         })
     }
 
-    fn instance_sleep_frozen(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         Box::pin(async move {
             self.called("instance_sleep_frozen");
             if self.power() != "awake" {
@@ -1601,6 +1606,11 @@ impl Host for Fake {
                 }
                 mac_power("instance.sleep", refusal.is_none().then_some("asleep")).await?;
                 if refusal.is_none() {
+                    tasks_store::sql("UPDATE instances SET power = 'asleep' WHERE id = ?1")?
+                        .bind(id)
+                        .statement()
+                        .await
+                        .map_err(crate::database_error)?;
                     *fake.power.lock().unwrap() = "asleep";
                 }
                 *fake.sleeping.lock().unwrap() = false;
@@ -1934,8 +1944,21 @@ impl Host for Fake {
                 error_code: None,
                 input: input.clone(),
             };
+            let op_id = facts.id;
             // As the Hub does, `admit` writes in one transaction that rolls back whole when it refuses.
-            if let Err(refusal) = crate::tasks::transaction(admit(facts.id)).await {
+            if let Err(refusal) = crate::tasks::transaction(async {
+                tasks_store::sql(
+                    "INSERT INTO operations (id, kind, status) VALUES (?1, ?2, 'running')",
+                )?
+                .bind(op_id.to_string())
+                .bind(kind)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+                admit(op_id).await
+            })
+            .await
+            {
                 facts.status = OperationStatus::Failed;
                 facts.error = Some(refusal.message.clone());
                 facts.error_code = Some(refusal.code.to_owned());
@@ -1949,6 +1972,20 @@ impl Host for Fake {
             // The Operation holds its lock until its job ends.
             let job = Box::pin(async move {
                 let result = job.await.map(drop);
+                let status = if result.is_ok() {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                let _ = tasks_store::sql(
+                    "UPDATE operations SET status = ?2, finished_at = ?3 WHERE id = ?1",
+                )
+                .unwrap()
+                .bind(op_id.to_string())
+                .bind(status)
+                .bind(tasks_store::ts(Utc::now()))
+                .statement()
+                .await;
                 drop(lock);
                 result
             });

@@ -1082,12 +1082,8 @@ async fn published_pr_wake_takes_priority_over_older_unpublished_wake_and_todo_o
     // Once `active` parks, the published PR wakes ahead of both the older unpublished wake and `queued_todo`.
     run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 90).await;
     resume_free(&fake.host()).await.unwrap();
-    crate::wake::settled_claims().await;
-    crate::queue::settled().await;
+    quiet(&fake).await;
     lifecycle::starts_settled().await;
-    for (id, _, _) in fake.operation_inputs() {
-        fake.settle(id).await;
-    }
     assert_eq!(woken(&fake), [92]);
     assert!(!store::wake_requested(published).await.unwrap());
     assert!(store::wake_requested(unpublished).await.unwrap());
@@ -1132,12 +1128,8 @@ async fn published_pr_wake_takes_priority_over_older_unpublished_wake_on_mac(_ap
     // Once `active` parks, the published PR wins the Mac wake deterministically over the older unpublished wake.
     run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 90).await;
     resume_free(&fake.host()).await.unwrap();
-    crate::wake::settled_claims().await;
-    crate::queue::settled().await;
+    quiet(&fake).await;
     lifecycle::starts_settled().await;
-    for (id, _, _) in fake.operation_inputs() {
-        fake.settle(id).await;
-    }
     assert_eq!(woken(&fake), [92]);
     assert!(!store::wake_requested(published).await.unwrap());
     assert!(store::wake_requested(unpublished).await.unwrap());
