@@ -919,16 +919,6 @@ async fn a_reviewed_draft_without_ci_becomes_ready_and_merges_only_with_auto_mer
             reviewed_draft(&github, task).await;
             github.lock().unwrap().no_merge_queue = !queue;
             if !auto_merge {
-                db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
-                    .await
-                    .unwrap();
-                webhook::build_node_online(&s).await;
-                db::sql("UPDATE instances SET node = ?1")
-                    .unwrap()
-                    .bind(BUILD_NODE)
-                    .statement()
-                    .await
-                    .unwrap();
                 let (status, body) = patch_project(&s, json!({"auto_merge": "off"})).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
             }

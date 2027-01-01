@@ -20,7 +20,13 @@ pub(super) fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
 
 pub(super) async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     let project = auto_merge_project(s).await;
-    let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+    if db::get_node(BUILD_NODE).await.unwrap().is_none() {
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+    }
+    super::webhook::build_node_online(s).await;
+    let (task, _) = task(project, BRANCH, BUILD_NODE).await;
     publication(task, 61, HEAD).await;
     let mut pull = pull_json(61, BRANCH);
     pull["mergeable"] = json!(true);
@@ -2602,6 +2608,7 @@ async fn orbit_shows_an_unread_policy_on_its_approved_draft() {
 
             github.lock().unwrap().rules = None;
             orbit.admit().await;
+            crate::extensions::settle_background().await;
             assert_eq!(cause(&orbit.s, task).await, Value::Null);
             let gh = github.lock().unwrap();
             assert_eq!(gh.ready_calls, 1);
