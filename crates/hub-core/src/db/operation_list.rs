@@ -352,6 +352,22 @@ impl Search {
         Ok(())
     }
 
+    /// The rowids of those on `nodes` whose end was recorded after `place`. It goes to them on each node: the nodes may have had no
+    /// end for long, and all that ended on others since is no part of the search.
+    fn ended_after(&mut self, place: i64, nodes: Option<&[String]>) -> Result<String> {
+        let place = self.number(place);
+        let Some(nodes) = nodes else {
+            return Ok(format!(
+                "SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {place}"
+            ));
+        };
+        let nodes = self.text(json_list(nodes)?);
+        Ok(format!(
+            "SELECT l.rowid FROM json_each({nodes}) n CROSS JOIN operations l INDEXED BY operations_node_end_recorded
+             WHERE l.node = n.value AND l.end_recorded > {place}"
+        ))
+    }
+
     fn conditions(&self) -> String {
         if self.conditions.is_empty() {
             "true".to_owned()
@@ -497,10 +513,10 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             if !matches!(after, Some(LongestPlace::Ended { .. })) {
                 let mut open = Search::matching(f, false);
                 open.on(nodes)?;
-                let last_end = open.number(last_end);
+                let later = open.ended_after(last_end, nodes)?;
                 open.conditions.push(format!(
                     "rowid IN (SELECT rowid FROM operations INDEXED BY operations_duration WHERE duration_ms IS NULL
-                     UNION ALL SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {last_end})"
+                     UNION ALL {later})"
                 ));
                 if let Some(LongestPlace::Open { rowid }) = after {
                     let rowid = open.number(*rowid);
@@ -511,10 +527,9 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             if rows.len() < limit {
                 let mut ended = Search::matching(f, false);
                 ended.on(nodes)?;
-                let last_end = ended.number(last_end);
+                let later = ended.ended_after(last_end, nodes)?;
                 ended.conditions.push(format!(
-                    "duration_ms IS NOT NULL AND rowid NOT IN
-                     (SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {last_end})"
+                    "duration_ms IS NOT NULL AND rowid NOT IN ({later})"
                 ));
                 if let Some(LongestPlace::Ended { duration_ms, id }) = after {
                     let (ms, id) = (ended.number(*duration_ms), ended.text(id));

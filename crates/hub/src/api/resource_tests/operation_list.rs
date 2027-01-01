@@ -869,6 +869,89 @@ async fn pages_by_duration_agree_with_the_list_on_parts_of_a_millisecond(app: Ap
     }
 }
 
+/// The steps by which SQLite answers `statement`.
+async fn plan(statement: &str) -> Vec<String> {
+    let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
+    let mut query = db::sql(Box::leak(explain)).unwrap();
+    for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
+        query = query.bind(None::<String>);
+    }
+    let steps = query.select().await.unwrap();
+    steps.iter().map(|row| row.try_get(3).unwrap()).collect()
+}
+
+/// A node on which little happens, in a fleet where much does: the pages of its reader look for the ends recorded after the first
+/// page on that node alone, and not through all that ended on others since its last one.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_of_a_quiet_node_read_no_ends_of_others(app: Application) {
+    fleet(&app).await;
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statements);
+    laravel::db::listen(move |query| seen.lock().unwrap().push(query.sql.clone()));
+    for (reader, filter) in [(MINI, ""), (SERVING_IP, "&node=sabre")] {
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let ended = past("sabre", "node.action", "succeeded", 9000, Some(600_000)).await;
+        db::sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
+             SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = 'shark'), 'node.action',
+                 '{}', 'succeeded', '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00' FROM n",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        let mut all = vec![ended];
+        for age in [90, 80] {
+            all.push(past("sabre", "node.action", "running", age, None).await);
+        }
+        all.reverse();
+        let finished = Utc::now();
+
+        statements.lock().unwrap().clear();
+        let (mut found, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let uri = format!("?sort=-duration&limit=1{filter}{cursor}");
+            let body = read(&app, reader, &uri).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+            // The end of each that runs is recorded late.
+            let shown = found.last().unwrap();
+            if *shown != ended {
+                succeed(*shown, finished).await;
+            }
+        }
+        assert_eq!(found, all, "{reader}");
+
+        let searches = std::mem::take(&mut *statements.lock().unwrap());
+        for group in ["ORDER BY rowid DESC", "ORDER BY duration_ms DESC"] {
+            let searches: Vec<&String> = searches
+                .iter()
+                .filter(|one| one.contains("end_recorded >") && one.contains(group))
+                .collect();
+            assert!(!searches.is_empty(), "{reader}: {group}");
+            for search in searches {
+                let steps = plan(search).await;
+                let on_node = "operations_node_end_recorded (node=? AND end_recorded>?)";
+                assert!(
+                    steps.iter().any(|step| step.contains(on_node))
+                        && !steps
+                            .iter()
+                            .any(|step| step.contains(" operations_end_recorded")),
+                    "{reader}: {group}: {steps:#?}"
+                );
+            }
+        }
+    }
+}
+
 /// A long history is neither read nor counted to its end, and an index leads to each page and each count.
 #[laravel::test(app = crate::app::testing)]
 async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Application) {
@@ -1045,13 +1128,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
         for (statements, index) in [(&page, paged), (&count, counted)] {
             let mut plans = Vec::new();
             for statement in statements {
-                let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
-                let mut query = db::sql(Box::leak(explain)).unwrap();
-                for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
-                    query = query.bind(None::<String>);
-                }
-                let plan = query.select().await.unwrap();
-                plans.extend(plan.iter().map(|row| row.try_get::<String>(3).unwrap()));
+                plans.extend(plan(statement).await);
             }
             assert!(
                 plans.iter().any(|step| step.contains(index)),
