@@ -1594,6 +1594,9 @@ async fn a_changed_command_needs_a_new_check_before_a_publication_whatever_the_r
     _app: Application,
 ) {
     let task = manual().await;
+    crate::check::set_command(1, &json!("cargo test"))
+        .await
+        .unwrap();
     let fake = fake("awake").await;
     draft_rejected(&fake, task, 1, &changes_on(&sha(1), "Rename the helper.")).await;
     let exports = count(&fake, "export_task_branch");
@@ -1903,6 +1906,9 @@ async fn idle_step(task: i64, delivered: Option<&Commit>) -> Step {
 #[laravel::test(app = app)]
 async fn an_edit_loop_with_a_delivery_is_checked_and_advances_to_draft_review(_app: Application) {
     let task = manual().await;
+    crate::check::set_command(1, &json!("cargo test"))
+        .await
+        .unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
     let step_at = idle_step(task, Some(&sha(1))).await;
@@ -2252,6 +2258,9 @@ enum Ended {
 /// loop while the Hub runs, so no recovery comes by to start the check.
 async fn replayed_follow_up(ended: Ended) {
     let task = manual().await;
+    crate::check::set_command(1, &json!("cargo test"))
+        .await
+        .unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
     dispatch_with_host(&host, task).await.unwrap();
