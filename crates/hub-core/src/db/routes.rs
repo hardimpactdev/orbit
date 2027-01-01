@@ -122,8 +122,9 @@ async fn insert_route(
     fleet: bool,
 ) -> Result<Option<i64>> {
     let id = sql(concat!(
-        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
-         SELECT ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
+        // After every ID that a Route ever had: what the machines counted for one is never another's.
+        "INSERT INTO routes (id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
+         SELECT 1 + MAX((SELECT COALESCE(MAX(id), 0) FROM routes), (SELECT deleted FROM route_ids)), ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
     ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).bind(i64::from(fleet)).insert_returning_id().await?;

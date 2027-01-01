@@ -38,6 +38,8 @@ mod peer;
 #[cfg(target_os = "linux")]
 mod proxy_cli;
 #[cfg(target_os = "linux")]
+mod route_requests;
+#[cfg(target_os = "linux")]
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
@@ -706,6 +708,8 @@ async fn serve() -> anyhow::Result<()> {
         std::env::var("ORBIT_AGENT_JOURNAL")
             .unwrap_or_else(|_| format!("{}/journal", config.roles.state)),
     );
+    let route_requests = route_requests::RouteRequests::new(&config.roles);
+    let route_requests = std::sync::Arc::new(route_requests);
     let ctx = executor::Context {
         started_at,
         node: config.node.clone(),
@@ -732,6 +736,7 @@ async fn serve() -> anyhow::Result<()> {
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
+        route_requests: std::sync::Arc::clone(&route_requests),
         deferred_conn_servers,
         lan_peers_trigger,
         hub_key,
@@ -791,6 +796,7 @@ async fn serve() -> anyhow::Result<()> {
         })
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
+    let route_looks = tokio::spawn(std::sync::Arc::clone(&route_requests).run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
     let host_conn_server_registration = {
         use orbit_agent::conn_guest::register;
@@ -903,6 +909,9 @@ async fn serve() -> anyhow::Result<()> {
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);
+    route_looks.abort();
+    let _ = route_looks.await;
+    route_requests.withdraw();
     websocket_apps.abort();
     let _ = websocket_apps.await;
     observer::websocket_apps::withdraw(&shutdown_roles).context("withdraw Reverb credentials")?;

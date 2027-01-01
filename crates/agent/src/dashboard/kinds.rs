@@ -1,8 +1,8 @@
 //! How the Operations of each kind went ([`OperationKinds`]).
 //!
 //! The numbers are added up from whole hours by the rules of every other counter. The times are read for a window at once: each
-//! kind has a histogram, and all of their buckets in every hour of a month would be too much for one answer. Nothing is lost, as
-//! only a window that was observed from its start to its end has a quantile.
+//! kind has a histogram, and all of their buckets in every hour of a month would be too much for one answer. So Prometheus itself
+//! adds their hours up, by the same rules: an hour that was not observed costs a window no more than that hour.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,10 +14,9 @@ use super::{Counted, Counter, Due, Found, HOUR, Probe, quantile, target_reasons}
 
 /// What is asked about the times of a window. Every part of a histogram is scraped with the others and goes back with them, so its
 /// count alone says how much was observed.
-pub(super) const TIMES: [Probe; 8] = [
+pub(super) const TIMES: [Probe; 7] = [
     Probe::Increase(Counter::KindDurations),
     Probe::Increase(Counter::KindSums),
-    Probe::Increase(Counter::KindCounts),
     Probe::Observed(Counter::KindCounts),
     Probe::Resets(Counter::KindCounts),
     Probe::UnknownStart(Counter::KindCounts),
@@ -43,10 +42,17 @@ struct Histogram {
     /// How many took at most each bound.
     buckets: Vec<(f64, f64)>,
     sum: f64,
-    count: f64,
     scrapes: f64,
     reset: bool,
     unknown_start: bool,
+}
+
+impl Histogram {
+    /// How many there are: every one took at most the last bound.
+    fn count(&self) -> f64 {
+        let all = self.buckets.iter().find(|(bound, _)| bound.is_infinite());
+        all.map_or(0.0, |(_, count)| *count)
+    }
 }
 
 impl<'a> Times<'a> {
@@ -82,8 +88,7 @@ impl<'a> Times<'a> {
                     kind.buckets
                         .extend(bound.parse().ok().map(|bound: f64| (bound, value)));
                 }
-                Probe::Increase(Counter::KindSums) => kind.sum = value,
-                Probe::Increase(_) => kind.count = value,
+                Probe::Increase(_) => kind.sum = value,
                 Probe::Observed(_) => kind.scrapes = value,
                 Probe::Resets(_) => kind.reset = value > 0.0,
                 Probe::UnknownStart(_) => kind.unknown_start = value > 0.0,
@@ -109,18 +114,12 @@ impl<'a> Times<'a> {
         own.chain(self.reasons.iter().copied()).collect()
     }
 
-    /// The time that `share` of the Operations of `kind` took at most. There is none for a window that is not whole.
+    /// The time that `share` of those Operations of `kind` that were observed took at most.
     fn quantile(&self, kind: &str, share: f64) -> Count {
         let nothing = Histogram::default();
         let own = self.kinds.get(kind).unwrap_or(&nothing);
         let reasons = self.missing(own.scrapes, own.reset, own.unknown_start);
-        let whole = reasons.is_empty();
-        known(
-            whole
-                .then(|| quantile(share, own.buckets.clone()))
-                .flatten(),
-            reasons,
-        )
+        known(quantile(share, own.buckets.clone()), reasons)
     }
 
     /// The mean of all kinds. One that is new takes only its first Operations from it, when it began with them, and nothing when
@@ -134,15 +133,16 @@ impl<'a> Times<'a> {
             all().any(|one| one.unknown_start),
         );
         let (sum, count) = all().fold((0.0, 0.0), |(sum, count), one| {
-            (sum + one.sum, count + one.count)
+            (sum + one.sum, count + one.count())
         });
-        let whole = reasons.iter().all(|reason| *reason == Reason::UnknownStart);
-        known((whole && count > 0.0).then(|| sum / count), reasons)
+        known((count > 0.0).then(|| sum / count), reasons)
     }
 }
 
-/// A time, or why there is none.
+/// A time and what it misses, or why there is none. One that waits only for the first scrape of an hour has no value until then.
 fn known(value: Option<f64>, mut reasons: BTreeSet<Reason>) -> Count {
+    let waits = reasons.iter().eq([&Reason::Pending]);
+    let value = value.filter(|_| !waits);
     if value.is_none() && reasons.is_empty() {
         reasons.insert(Reason::NoEvents);
     }

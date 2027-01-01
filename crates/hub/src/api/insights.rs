@@ -41,11 +41,14 @@ use crate::{
     db::{self, FinishedFilter, Status, deployments::ProductionFilter},
 };
 
+pub(crate) mod routes;
+
 /// How long one source may take. The Metrics node and Plausible stop by themselves before that, and then keep what they have.
 const BUDGET: Duration = Duration::from_secs(20);
 
 pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:dashboard", "/insights/dashboard", show);
+    route.get("insights:routes", "/insights/routes", routes::show);
 }
 
 #[derive(Deserialize)]
@@ -482,17 +485,7 @@ pub(crate) async fn read(
         reply.operation_kinds.get_or_insert_with(unread);
     }
     let metrics = metrics_state(&reply);
-    let reply = reply.unwrap_or_else(|gap| {
-        let late = gap == Gap::TimedOut;
-        Reply::gap(
-            query,
-            if late {
-                Reason::TimedOut
-            } else {
-                Reason::Unavailable
-            },
-        )
-    });
+    let reply = reply.unwrap_or_else(|gap| Reply::gap(query, unanswered(gap)));
     let sources = SourceStates {
         metrics,
         visitors: visitors_state(&sites, query),
@@ -610,12 +603,7 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
         Ok(reply) => reply,
         Err(gap) => return SourceState::unavailable(*gap),
     };
-    let numbers = reply.counts().map(|one| {
-        // That nothing finished, so that nothing took any time, is all there is to know.
-        let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
-        let whole = one.coverage == Coverage::Complete || nothing;
-        (one.value.is_some() || nothing, whole)
-    });
+    let numbers = reply.counts().map(number);
     // Models that were read have their own counts, also when some have no past.
     let unread = reply.models.iter().filter(|all| !all.reasons.is_empty());
     // So have the Projects and the kinds of Operations.
@@ -629,13 +617,29 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     // The counters are one target, and each machine is another.
     let scrapes = reply.machines.iter().map(|one| one.newest_scrape);
     let newest = scrapes.chain([reply.newest_scrape]).flatten().max();
-    let state = SourceState::of_parts(numbers.chain(unread).chain(disks), newest);
+    answered(numbers.chain(unread).chain(disks), reply.counts(), newest)
+}
+
+/// Whether `one` has a value, and whether that is all of it.
+fn number(one: &Count) -> (bool, bool) {
+    // That nothing finished, so that nothing took any time, is all there is to know.
+    let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
+    let whole = one.coverage == Coverage::Complete || nothing;
+    (one.value.is_some() || nothing, whole)
+}
+
+/// The state of Metrics when it answered with these `parts`, whose numbers are `counts`, and was scraped last at `newest`.
+fn answered<'a>(
+    parts: impl Iterator<Item = (bool, bool)>,
+    mut counts: impl Iterator<Item = &'a Count>,
+    newest: Option<DateTime<Utc>>,
+) -> SourceState {
+    let state = SourceState::of_parts(parts, newest);
     if state.status != Availability::Unavailable {
         return state;
     }
     // It answered, and has no number. When it last scraped can still be known.
-    let late = |one: &Count| one.reasons.contains(&Reason::TimedOut);
-    let reason = if reply.counts().all(late) {
+    let reason = if counts.all(|one| one.reasons.contains(&Reason::TimedOut)) {
         Gap::TimedOut
     } else {
         Gap::Unavailable
@@ -643,6 +647,15 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
     SourceState {
         observed_at: newest,
         ..SourceState::unavailable(reason)
+    }
+}
+
+/// Why each bucket is a gap when Metrics could not be asked because of `gap`.
+fn unanswered(gap: Gap) -> Reason {
+    if gap == Gap::TimedOut {
+        Reason::TimedOut
+    } else {
+        Reason::Unavailable
     }
 }
 
@@ -803,11 +816,16 @@ pub(crate) mod tests {
 
     /// Fails unless `data` is what `docs/openapi.json` says that the Dashboard is: every field is documented and none is missing.
     pub(crate) fn assert_documented(data: &Value) {
+        assert_fits("InsightsDashboard", data);
+    }
+
+    /// As [`assert_documented`], for what the document calls `name`.
+    pub(crate) fn assert_fits(name: &str, data: &Value) {
         let document: Value =
             serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
         let schemas = &document["components"]["schemas"];
-        if let Err(fault) = fits(schemas, &schemas["InsightsDashboard"], data) {
-            panic!("the Dashboard is not as documented: {fault}\n{data:#}");
+        if let Err(fault) = fits(schemas, &schemas[name], data) {
+            panic!("{name} is not as documented: {fault}\n{data:#}");
         }
     }
 

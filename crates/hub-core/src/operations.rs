@@ -257,7 +257,9 @@ pub fn call_timeout(kind: &str) -> Duration {
         | rpc::kind::DOCKER_PROCESS_STATE
         | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
         // The agent stops by itself before that, and then says so.
-        rpc::kind::METRICS_DASHBOARD => orbit_proto::dashboard::BUDGET + Duration::from_secs(5),
+        rpc::kind::METRICS_DASHBOARD | rpc::kind::METRICS_ROUTES => {
+            orbit_proto::dashboard::BUDGET + Duration::from_secs(5)
+        }
         rpc::kind::METRICS_TASK_FACTS
         | rpc::kind::METRICS_TASK_REPORT
         | rpc::kind::METRICS_TASK_ROLLING => orbit_proto::task_insights::TIMEOUT,

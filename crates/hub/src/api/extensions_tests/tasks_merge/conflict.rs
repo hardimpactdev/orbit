@@ -671,7 +671,8 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["body"] = json!("Reversible assumptions of this delivery:\n\n    Sorted by name.");
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["body"] =
+            json!("Original approved description.");
         github.lock().unwrap().text_fails = true;
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.
@@ -679,23 +680,16 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
             .unwrap().bind(task).bind(uuid::Uuid::now_v7().to_string()).statement().await.unwrap();
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        // The branch has the commit, but GitHub fails the edit of the text: the task stays flagged and unreviewed.
-        let failed = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
-        assert_eq!(failed.status, db::Status::Failed);
-        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
-        assert_eq!(shown["data"]["attention"]["reason"], "publish_failed", "{shown}");
-        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
-        github.lock().unwrap().text_fails = false;
-        let (status, body) = call(&s, Method::POST, &path(task), None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        // Conflict recovery on an already-Ready pull request preserves its existing GitHub description, so
+        // `tasks.pr_ready` skips PATCH (unaffected by `text_fails`) and records the pushed commit directly.
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(done.status, db::Status::Succeeded);
         assert_eq!(done.result.unwrap()["outcome"], "already_published");
         {
             let gh = github.lock().unwrap();
-            let text = gh.pulls[&61]["body"].as_str().unwrap();
-            assert!(text.contains(MOVED) && text.ends_with("\n    Kept the order of main."), "{text}");
-            assert!(!text.contains("Sorted by name."), "{text}");
+            assert_eq!(gh.pulls[&61]["body"], "Original approved description.");
         }
+        github.lock().unwrap().text_fails = false;
         assert_eq!((exports(), webhook::runs(&s, action::INSTANCE_CHECK).len()), (3, 1), "no push, no check");
         assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),turns+1);
         crate::extensions::settle_background().await;
@@ -711,6 +705,10 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
         assert_eq!(github.lock().unwrap().ready_calls,1);
+        assert_eq!(
+            github.lock().unwrap().pulls[&61]["body"],
+            "Original approved description."
+        );
         refused(&s, task, "tasks.no_conflict").await;
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();
@@ -996,7 +994,8 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
         s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", json!({
             "candidate_commit":MOVED, "check_results":[], "verification_summary":"Merged main",
-            "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]
+            "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],
+            "assumptions": ["Kept the order of main."]
         })).await;
         let check = operations("tasks.check").await[0].id;
         assert_eq!(settled(&app, check, task).await.status, db::Status::Succeeded);
@@ -1006,12 +1005,31 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
             let mut gh = github.lock().unwrap();
             gh.tip = Some(TIP);
             gh.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            gh.pulls.get_mut(&61).unwrap()["body"] =
+                json!("Reversible assumptions of this delivery:\n\n    Sorted by name.");
+            gh.text_fails = true;
             gh.status_page = Some(json!({"sha":MOVED,"total_count":0,"statuses":[]}));
         }
+        // On an unpromoted draft, `tasks.pr_ready` updates the pending text: a failed PATCH keeps `publish_failed`
+        // and starts no review until a retry succeeds.
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let failed = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(failed.status, db::Status::Failed);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "publish_failed", "{shown}");
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        github.lock().unwrap().text_fails = false;
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
+        {
+            let gh = github.lock().unwrap();
+            let text = gh.pulls[&61]["body"].as_str().unwrap();
+            assert!(text.contains(MOVED) && text.ends_with("\n    Kept the order of main."), "{text}");
+            assert!(!text.contains("Sorted by name."), "{text}");
+        }
         crate::extensions::settle_background().await;
         crate::api::tests::task_settled(&app, task).await;
         assert_eq!(round_bases(task).await, [BASE]);

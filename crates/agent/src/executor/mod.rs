@@ -104,6 +104,8 @@ pub struct Context {
     pub hibernation: crate::wake::idle::Settings,
     /// Shared recent active-use tracker (visit wakes, explicit wakes, and observed Caddy HTTP growth).
     pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
+    /// What visitors ask of this node's Routes, from the looks at Caddy's counters that idle sleep makes too.
+    pub route_requests: std::sync::Arc<crate::route_requests::RouteRequests>,
     /// Containers whose Conn Server restart was deferred due to active turns, swept
     /// lazily once idle.
     pub deferred_conn_servers: std::sync::Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
@@ -523,6 +525,7 @@ pub(crate) mod tests {
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
+            route_requests: std::sync::Arc::default(),
             deferred_conn_servers: std::sync::Arc::new(
                 orbit_agent::conn_guest::DeferredConnServerSet::default(),
             ),

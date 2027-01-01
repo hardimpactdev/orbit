@@ -4309,7 +4309,7 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, realtime follower, and shared Tokio runtime handle.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
@@ -4564,6 +4564,12 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func reserveProject(projectId: Int64) async throws  -> FfiOrbitReservation
     
     /**
+     * Allows one new attempt after the Hub refused this device ([`OrbitListener::on_refused`]).
+     * Without a refusal, or without a follower, it does nothing.
+     */
+    func retryAfterAccessRefresh() 
+    
+    /**
      * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
      * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
      * `HubPullRequestViewResponse` JSON object.
@@ -4609,16 +4615,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener) async throws  -> FfiStartedOrbitThread
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
+     * `listener`. The follower decides the transport, asks for a full read on each new connection,
+     * and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
     func startRealtime(listener: OrbitListener) 
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops the active realtime follower, if any, with its connection and every task it started.
+     * Safe to call more than once.
      */
     func stopRealtime() 
     
@@ -4790,7 +4796,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Hub client, NATS realtime follower, and shared Tokio runtime handle.
+ * UniFFI handle to the Orbit Hub client, realtime follower, and shared Tokio runtime handle.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -5459,6 +5465,18 @@ open func reserveProject(projectId: Int64)async throws  -> FfiOrbitReservation  
 }
     
     /**
+     * Allows one new attempt after the Hub refused this device ([`OrbitListener::on_refused`]).
+     * Without a refusal, or without a follower, it does nothing.
+     */
+open func retryAfterAccessRefresh()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_retry_after_access_refresh(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
      * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
      * `HubPullRequestViewResponse` JSON object.
@@ -5560,10 +5578,9 @@ open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listen
 }
     
     /**
-     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
-     * `PROFILE_NOTICES`, plus a
-     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
-     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`) and forwards what it hears to
+     * `listener`. The follower decides the transport, asks for a full read on each new connection,
+     * and polls only while it has none. Reads `GET /api/v1/conn/me` now and every 5 minutes.
      * Replaces any active follower.
      */
 open func startRealtime(listener: OrbitListener)  {try! rustCall() {
@@ -5576,7 +5593,8 @@ open func startRealtime(listener: OrbitListener)  {try! rustCall() {
 }
     
     /**
-     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
+     * Stops the active realtime follower, if any, with its connection and every task it started.
+     * Safe to call more than once.
      */
 open func stopRealtime()  {try! rustCall() {
         uniffiCallStatus in
@@ -5992,13 +6010,19 @@ public protocol OrbitListener: AnyObject, Sendable {
     func onTasksChanged(taskId: Int64?) 
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
-     * `Polling`.
+     * Fired when the realtime follower transitions between `Connecting`, `Live`, and `Polling`.
      */
     func onRealtimeStatus(status: FfiTasksLiveStatus) 
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired each time the Hub refuses this device: `NotANode` (`peer.identity_unknown`) or
+     * `AccessRequired` (`node_access.required`). Nothing asks the Hub by timer from then on, until
+     * [`OrbitCore::retry_after_access_refresh`] or a new start.
+     */
+    func onRefused(reason: FfiOrbitErrorReason) 
+    
+    /**
+     * Fired when a Node or Instance changed.
      */
     func onFleetChanged() 
     
@@ -6086,8 +6110,7 @@ open func onTasksChanged(taskId: Int64?)  {try! rustCall() {
 }
     
     /**
-     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
-     * `Polling`.
+     * Fired when the realtime follower transitions between `Connecting`, `Live`, and `Polling`.
      */
 open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
         uniffiCallStatus in
@@ -6099,7 +6122,21 @@ open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
 }
     
     /**
-     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
+     * Fired each time the Hub refuses this device: `NotANode` (`peer.identity_unknown`) or
+     * `AccessRequired` (`node_access.required`). Nothing asks the Hub by timer from then on, until
+     * [`OrbitCore::retry_after_access_refresh`] or a new start.
+     */
+open func onRefused(reason: FfiOrbitErrorReason)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitlistener_on_refused(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiOrbitErrorReason_lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Fired when a Node or Instance changed.
      */
 open func onFleetChanged()  {try! rustCall() {
         uniffiCallStatus in
@@ -6196,6 +6233,30 @@ fileprivate struct UniffiCallbackInterfaceOrbitListener {
                 }
                 return uniffiObj.onRealtimeStatus(
                      status: try FfiConverterTypeFfiTasksLiveStatus_lift(status)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onRefused: { (
+            uniffiHandle: UInt64,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeOrbitListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onRefused(
+                     reason: try FfiConverterTypeFfiOrbitErrorReason_lift(reason)
                 )
             }
 
@@ -32705,6 +32766,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_reserve_project() != 16040) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_retry_after_access_refresh() != 3057) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json() != 26672) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -32717,10 +32781,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 49625) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 49998) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 50130) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
@@ -32771,16 +32835,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed() != 39529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 18806) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 31452) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 28361) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_refused() != 11260) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 28485) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 20845) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed() != 469) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 30247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed() != 61840) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_ffitextfits_fits() != 56087) {

@@ -344,6 +344,12 @@ sequenceDiagram
         end
       end
     end
+    opt the node is the active Router of a Cluster
+      Note over GW,N: Send its Cluster configuration again<br/>cluster.caddy_configure
+      %%> What it does:
+      %%> - as a change of a private Route does, with the IDs of the Routes it forwards, so that an agent that was just swapped counts their requests (see insights/routes). Caddy's configuration stays the same and is not loaded again
+      %%> - a failure holds up nothing here. It is on record for the next converge or Route change
+    end
     opt VPN hub is converged
       %% path: vpn
       GW->>B: Publish node.wireguard_converge order<br/>orbit.agent.{node}.orders

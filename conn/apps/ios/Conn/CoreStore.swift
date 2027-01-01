@@ -186,7 +186,7 @@ final class CoreStore {
     /// Bumped by every link and by anything that supersedes one; a resolution applies only under
     /// the generation it started with.
     @ObservationIgnored private var linkGeneration: UInt64 = 0
-    /// The Hub client that resolves task agents' links, made on first use.
+    /// The app's one Hub client (`hubClient`).
     @ObservationIgnored private var linkOrbit: OrbitCore?
     /// Asks Hub where a task agent's link stands (`OrbitCore.resolveAgentLink`). Tests replace it.
     @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
@@ -281,23 +281,21 @@ final class CoreStore {
         }
     }
 
-    @ObservationIgnored private var pullRequestFollower: PullRequestChangeFollower?
+    /// Hub's change notices for the visible screen. Only the root store follows them.
+    @ObservationIgnored lazy var realtime = OrbitRealtime(hub: .init(
+        start: { [weak self] listener in try self?.hubClient().startRealtime(listener: listener) },
+        stop: { [weak self] in self?.linkOrbit?.stopRealtime() },
+        retry: { [weak self] in self?.linkOrbit?.retryAfterAccessRefresh() }))
 
-    /// Hub's pull request notices while the Pull requests page is on screen.
-    var pullRequestChanges: PullRequestChangeFollower {
-        if let pullRequestFollower { return pullRequestFollower }
-        let created = PullRequestChangeFollower(
-            listen: { [weak self] changed in
-                guard let orbit = try? self?.hubClient() else { return }
-                orbit.startRealtime(listener: PullRequestsListener(changed))
-            },
-            stop: { [weak self] in self?.linkOrbit?.stopRealtime() })
-        pullRequestFollower = created
-        return created
+    /// The workspace is on screen in the foreground: follows Hub's notices, if nothing does yet.
+    func followHub() {
+        guard scope.isEmpty, !inBackground else { return }
+        realtime.start()
     }
 
-    /// The Hub client shared by task agents' links and the Pull requests page, made on first use.
-    private func hubClient() throws -> OrbitCore {
+    /// The app's one Hub client, for Tasks, Pull requests, task agents' links and Hub's notices. Made
+    /// on first use.
+    func hubClient() throws -> OrbitCore {
         if let linkOrbit { return linkOrbit }
         let created = try OrbitCore(hubUrl: Self.taskHub)
         linkOrbit = created
@@ -321,12 +319,13 @@ final class CoreStore {
     @ObservationIgnored private var receivedInitialPath = false
     @ObservationIgnored private var inBackground = false
 
-    private func pathChanged(available: Bool) {
+    func pathChanged(available: Bool) {
         defer { receivedInitialPath = true }
         guard receivedInitialPath, available, !inBackground else { return }
         for store in [self] + Array(linked.values) {
             store.core?.probe(rebindQuic: true)
         }
+        if scope.isEmpty { realtime.restart() }
         Task { await discoverLinked() }
     }
 
@@ -1737,12 +1736,15 @@ final class CoreStore {
         switch phase {
         case .active:
             endBackgroundTask()
+            let returned = inBackground
             for store in stores {
                 store.inBackground = false
                 store.session?.foreground()
             }
+            if returned, scope.isEmpty { realtime.restart() }
         case .background:
             guard !inBackground else { return }
+            if scope.isEmpty { realtime.stop() }
             discoveryRun?.cancel()
             discoveryRun = nil
             demandRefreshTask?.cancel()
@@ -2219,21 +2221,6 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
 
     func onProvidersChanged() {
         Task { @MainActor [weak store] in store?.handleProvidersChanged() }
-    }
-}
-
-/// Hub's pull request notices, handed over on the main actor.
-private final class PullRequestsListener: OrbitListener, @unchecked Sendable {
-    private let changed: @MainActor () -> Void
-
-    init(_ changed: @escaping @MainActor () -> Void) { self.changed = changed }
-
-    func onTasksChanged(taskId: Int64?) {}
-    func onRealtimeStatus(status: FfiTasksLiveStatus) {}
-    func onFleetChanged() {}
-    func onProfileChanged() {}
-    func onPullRequestsChanged() {
-        Task { @MainActor [changed] in changed() }
     }
 }
 

@@ -493,6 +493,58 @@ async fn a_refused_device_asks_again_only_after_its_access_was_refreshed() {
     }
 }
 
+/// Another request may meet the refusal first, while the follower still waits for the Hub or cannot reach it.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_met_elsewhere_counts_until_the_next_attempt() {
+    let hour = Duration::from_secs(3600);
+    for away in [true, false] {
+        let hub = Hub::new(
+            move || {
+                if away {
+                    (503, json!({}))
+                } else {
+                    contract("bus_show")
+                }
+            },
+            || contract("ticket_grant"),
+        );
+        let mut app = App::follow(&hub, Timing::default());
+        app.drain(Duration::from_secs(1)).await;
+        let attempt = app.follower.attempt();
+        app.follower.refused(attempt, TasksErrorReason::NotANode);
+        eventually("the refusal", async || !lock(&app.refusals).is_empty()).await;
+        // Told again, as by a second request.
+        app.follower.refused(attempt, TasksErrorReason::NotANode);
+        let asked = hub.asked();
+        assert_eq!(app.drain(hour).await, [], "a poll has others ask the Hub");
+        assert_eq!(hub.asked(), asked);
+        assert_eq!(*lock(&app.refusals), [TasksErrorReason::NotANode]);
+        assert_eq!(*app.status.borrow(), TasksLiveStatus::Polling);
+
+        app.follower.retry_after_access_refresh();
+        // The answer to a request from before says nothing of this attempt.
+        app.follower.refused(attempt, TasksErrorReason::NotANode);
+        tokio::time::sleep(hour).await;
+        assert!(hub.asked().0 > asked.0 + 1, "the follower goes on");
+        assert_eq!(lock(&app.refusals).len(), 1);
+
+        // One that it met itself is not reported again, nor kept for the next attempt.
+        hub.shows(|| contract("access_required"));
+        eventually("its own refusal", async || lock(&app.refusals).len() == 2).await;
+        let attempt = app.follower.attempt();
+        app.follower
+            .refused(attempt, TasksErrorReason::AccessRequired);
+        tokio::time::sleep(hour).await;
+        assert_eq!(lock(&app.refusals).len(), 2);
+        hub.shows(|| (503, json!({})));
+        let asked = hub.asked();
+        app.follower.retry_after_access_refresh();
+        tokio::time::sleep(hour).await;
+        assert!(hub.asked().0 > asked.0 + 1, "the follower goes on");
+        assert_eq!(lock(&app.refusals).len(), 2);
+    }
+}
+
 /// A Hub that is away, or fails the grant, says nothing of this device's access. One that has nothing to follow it with
 /// admits it all the same.
 #[tokio::test(start_paused = true)]
@@ -1115,6 +1167,43 @@ async fn live_bus_a_late_ticket_a_revocation_and_a_refresh_leave_one_follower() 
         apps(&hub_client).await.is_empty()
     })
     .await;
+}
+
+/// A follower that hears the bus leaves it once another request met the Hub's refusal.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_BUS_SERVER"]
+async fn live_bus_a_refusal_met_elsewhere_leaves_the_bus_until_a_retry() {
+    let fleet = Arc::new(Fleet::new());
+    let server = fleet.serve(free_address());
+    let hub_client = fleet.hub(server.address).await;
+    let address = server.address;
+    let (shows, grants) = (Arc::clone(&fleet), Arc::clone(&fleet));
+    let hub = Hub::new(
+        move || shows.show("bus_show", address),
+        move || grants.grant("ticket_grant", 1, 900),
+    );
+    let mut app = App::follow(&hub, quick());
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    let asked = hub.asked();
+
+    let attempt = app.follower.attempt();
+    app.follower
+        .refused(attempt, TasksErrorReason::AccessRequired);
+    app.is(TasksLiveStatus::Polling).await;
+    eventually("the app left the bus", async || {
+        apps(&hub_client).await.is_empty()
+    })
+    .await;
+    app.hears_nothing().await;
+    assert_eq!(hub.asked(), asked);
+    assert_eq!(*lock(&app.refusals), [TasksErrorReason::AccessRequired]);
+
+    app.follower.retry_after_access_refresh();
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    assert_eq!(hub.asked(), (asked.0 + 1, asked.1 + 1));
+    assert_eq!(apps(&hub_client).await.len(), 1);
 }
 
 /// A way to the bus at `server` that can go silent: it drops what comes and tells nobody.

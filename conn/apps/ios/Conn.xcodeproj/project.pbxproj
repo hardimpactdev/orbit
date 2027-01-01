@@ -47,6 +47,7 @@
 		6F9BCB0C86C5194BDEC5EC2B /* DictationCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6238CD140D2C5DC06AA8E088 /* DictationCapture.swift */; };
 		73047E5F9DFA34EE0F6DD707 /* SyntheticVoicePeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B636CD7BB9ED5CDB77E39B1 /* SyntheticVoicePeer.swift */; };
 		78C290AC4382C0F1F747DFE7 /* PullRequestsHubTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B4B7310FB74040F17F70675 /* PullRequestsHubTests.swift */; };
+		79736CCB9CE67F2882768266 /* OrbitRealtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2241C93186158F3104D6B8 /* OrbitRealtime.swift */; };
 		81ACCAD59054D26173D66C69 /* DictationStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6B09EC8F18DC24FA4786D87 /* DictationStream.swift */; };
 		84DFC64BD3E602F503726B27 /* SavedConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0968A91F058C170A6686766 /* SavedConversationView.swift */; };
 		86321F6363F4A8745EF2D4F7 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = EDA32A0E0799E8E9618CEB60 /* WebRTC */; };
@@ -140,6 +141,7 @@
 		3341300D754CB97F598B98C8 /* NewThreadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewThreadView.swift; sourceTree = "<group>"; };
 		362BABC1D0CE218BFEC81CE0 /* ThreadMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadMessages.swift; sourceTree = "<group>"; };
 		39A3B253D5E54290326DB72E /* ThreadLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadLinkTests.swift; sourceTree = "<group>"; };
+		3B2241C93186158F3104D6B8 /* OrbitRealtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitRealtime.swift; sourceTree = "<group>"; };
 		3D3FE73635BB92AB18553D21 /* ConnSymbolNames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnSymbolNames.swift; sourceTree = "<group>"; };
 		3F9B5C07BE44FE6255C87CAB /* ConnTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ConnTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3FD5FA009FB12D3D66A47B57 /* ThreadText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadText.swift; sourceTree = "<group>"; };
@@ -342,6 +344,7 @@
 				195AC4C2F3764E276F2218A3 /* ModelPickerSheet.swift */,
 				3341300D754CB97F598B98C8 /* NewThreadView.swift */,
 				E26EA68AF617A11A6E036C60 /* OrbitConnectView.swift */,
+				3B2241C93186158F3104D6B8 /* OrbitRealtime.swift */,
 				C9CA7C5134613DD1AAA8BC68 /* PendingApprovalCard.swift */,
 				070B85D9B8F0787AF450159A /* PendingUserInputCard.swift */,
 				1F65962CC313C95F8536F99C /* ProjectIcon.swift */,
@@ -560,6 +563,7 @@
 				61076398806FFD92BE0A5E40 /* ModelPickerSheet.swift in Sources */,
 				A48B0233539A33A746A0C0A0 /* NewThreadView.swift in Sources */,
 				17CA94C6E222134A31BF4D14 /* OrbitConnectView.swift in Sources */,
+				79736CCB9CE67F2882768266 /* OrbitRealtime.swift in Sources */,
 				B41AE3C505014F8382E4184F /* PendingApprovalCard.swift in Sources */,
 				45DA92F4D278DDAA743C2E43 /* PendingUserInputCard.swift in Sources */,
 				CD6DD3D516307B359973BFDC /* ProjectIcon.swift in Sources */,

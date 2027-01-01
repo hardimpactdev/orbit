@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     sync::{Arc, Mutex},
 };
@@ -66,6 +67,7 @@ mod kinds;
 mod machines;
 mod projects;
 mod reach;
+mod routes;
 
 /// What Prometheus stored: the samples of each series, by time.
 #[derive(Clone, Default)]
@@ -248,6 +250,7 @@ fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
         let pattern = regex::escape(form)
             .replace("LABEL", r"([\w, ]+)")
             .replace("SERIES", r"(\w+\{[^}]*\})")
+            .replace("HOUR", r"(increase.+?)")
             .replace("N", r"(\d+)");
         let found = Regex::new(&format!("^{pattern}$")).unwrap();
         let found = found.captures(expression)?;
@@ -256,6 +259,47 @@ fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
     };
     let key = (expression.to_owned(), form);
     read.entry(key).or_insert_with(parse).clone()
+}
+
+/// What each series of a histogram went up in the `length` of the hour that `expression` is about, up to `t`: nothing when its
+/// count went back, or when the hour has a minute that no scrape is near.
+fn measured<'a>(world: &'a World, expression: &str, t: i64, length: i64) -> Vec<(&'a str, f64)> {
+    let number = |text: &str| text.parse::<i64>().unwrap();
+    let range = length + 60_000;
+    let (own, seen) = expression
+        .split_once(" and on () ")
+        .unwrap_or((expression, ""));
+    if let Some((minutes, all)) = seen.rsplit_once(" >= ") {
+        assert_eq!(number(all), length / 60_000);
+        let minutes = evaluate(world, minutes, t);
+        if minutes.iter().all(|(.., seen)| *seen < number(all) as f64) {
+            return Vec::new();
+        }
+    } else {
+        assert!(length < 60_000, "{expression}");
+    }
+    let form = "increase(SERIES[Nms]) unless ignoring (le) resets(SERIES[Nms]) > 0";
+    let p = parts(own, form).unwrap_or_else(|| panic!("no hour of a window: {own}"));
+    assert_eq!((number(&p[1]), number(&p[3])), (range, range));
+    // The labels of a series but for the name and the bound.
+    let whose = |series: &str| {
+        let (_, labels) = series.split_once('{').unwrap();
+        let labels = labels.trim_end_matches('}').split(',');
+        let labels = labels.filter(|label| !label.starts_with("le="));
+        labels.map(str::to_owned).collect::<BTreeSet<_>>()
+    };
+    let back = world.select(&p[2]).into_iter();
+    let back = back.filter(|(_, samples)| resets(within(samples, t, range)) > 0);
+    let back: Vec<_> = back.map(|(series, _)| whose(series)).collect();
+    let found = world
+        .select(&p[0])
+        .into_iter()
+        .filter_map(|(series, samples)| {
+            let value = increase(within(samples, t, range), t, range)?;
+            let value = value * length as f64 / range as f64;
+            (back.is_empty() || !back.contains(&whose(series))).then_some((&**series, value))
+        });
+    found.collect()
 }
 
 /// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
@@ -340,17 +384,22 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         }
         return sums;
     }
-    // For a window that has no value after a reset.
-    if let Some(p) = form("sum by (LABEL) (increase(SERIES[Nms])) * N / N") {
-        assert_eq!(p[2], p[4]);
-        let range = number(&p[2]);
-        let mut sums = grouped(&p[0], &p[1], &|samples| {
-            increase(within(samples, t, range), t, range)
-        });
-        for (_, _, sum) in &mut sums {
-            *sum = *sum * number(&p[3]) as f64 / range as f64;
+    // All hours of a window in one number: the whole ones, and then the one it ends in.
+    if let Some(p) = form(
+        "sum by (LABEL) (label_replace(sum_over_time((HOUR)[Nms:3600000ms] offset Nms) * 3600000 / 3660000, \"span\", \"hours\", \"\", \"\") or (HOUR) * N / N)",
+    ) {
+        let (hour, last) = (3_600_000, number(&p[3]));
+        assert_eq!((t - last) % hour, 0);
+        assert_eq!((number(&p[5]), number(&p[6])), (last, last + 60_000));
+        let whole = (0..number(&p[2]) / hour).map(|ago| (&p[1], t - last - ago * hour, hour));
+        let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+        for (own, at, length) in whole.chain([(&p[4], t, last)]) {
+            for (series, value) in measured(world, own, at, length) {
+                *sums.entry(label(series, &p[0])).or_default() += value;
+            }
         }
-        return sums;
+        let sums = sums.into_iter();
+        return sums.map(|(own, sum)| (p[0].clone(), own, sum)).collect();
     }
     if let Some(p) = form("count by (LABEL) (resets(SERIES[Nms]) > 0)") {
         return grouped(&p[0], &p[1], &|samples| {
@@ -427,6 +476,9 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             .filter_map(|(_, s)| Some(within(s, t, 300_000).last()?.0))
             .max();
         return Vec::from_iter(newest.map(|at| (String::new(), String::new(), at as f64)));
+    }
+    if let Some(found) = routes::evaluate(world, expression, t) {
+        return found;
     }
     machines::evaluate(world, expression, t)
         .unwrap_or_else(|| panic!("not one of the fixed queries: {expression}"))

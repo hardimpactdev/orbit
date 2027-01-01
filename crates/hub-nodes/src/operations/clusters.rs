@@ -99,6 +99,8 @@ struct Plan {
     cluster: Cluster,
     nodes: BTreeMap<String, Node>,
     routes: Vec<(String, String)>,
+    /// The ID of each of them, by its domain, and of the private Routes on other nodes.
+    ids: BTreeMap<String, i64>,
     /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
@@ -145,6 +147,7 @@ impl Plan {
             cluster,
             nodes,
             routes,
+            ids: clusters::private_route_ids().await.map_err(db_error)?,
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),
@@ -416,6 +419,7 @@ impl Plan {
                 proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
+                    route: self.ids.get(domain).copied(),
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
@@ -3321,6 +3325,7 @@ mod tests {
                 .iter()
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
+            ids: BTreeMap::new(),
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),

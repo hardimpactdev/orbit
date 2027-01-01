@@ -41,6 +41,9 @@ conn-orbit = { workspace = true, features = ["testkit"] }
 conn-state-testkit.workspace = true
 conn-ws.workspace = true
 futures.workspace = true
+# What the realtime follower logs (`orbit.rs`), as `conn-orbit` logs it.
+log = "0.4"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 
 [lints]

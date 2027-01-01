@@ -798,6 +798,7 @@ metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
+metrics.routes
 metrics.task_facts
 metrics.task_facts_failed
 metrics.task_report
