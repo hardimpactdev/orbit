@@ -50,6 +50,7 @@ use super::browser_inline_logins::{
 };
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
 use super::declarative_browser::icon_asset;
+use crate::handover_observer::HandoverPage;
 use crate::page_use::{PageNote, PageUse, same_address};
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets};
@@ -367,6 +368,14 @@ pub struct BrowserPanel {
     host_scripts: Cell<usize>,
     /// The automation hook needs this page while it is hidden, so its view is made anyway.
     view_while_hidden: Rc<Cell<bool>>,
+    /// The page the next view takes over instead of making one ([`Self::take_over`]).
+    reattach: Rc<Cell<Option<LeftPage>>>,
+    /// The page this panel stands in for in a test, which has no view.
+    #[cfg(any(test, feature = "test-support"))]
+    page_for_test: Option<conn_web_proto::PageId>,
+    /// The addresses this panel loaded.
+    #[cfg(any(test, feature = "test-support"))]
+    loads_for_test: usize,
     /// Preview requests the automation hook sent this page, view or not.
     #[cfg(all(any(test, feature = "test-support"), feature = "automation"))]
     preview_requests: Cell<usize>,
@@ -587,6 +596,11 @@ impl BrowserPanel {
             #[cfg(any(test, feature = "test-support"))]
             host_scripts: Cell::new(0),
             view_while_hidden: Rc::new(Cell::new(false)),
+            reattach: Rc::new(Cell::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            page_for_test: None,
+            #[cfg(any(test, feature = "test-support"))]
+            loads_for_test: 0,
             #[cfg(all(any(test, feature = "test-support"), feature = "automation"))]
             preview_requests: Cell::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1207,10 +1221,96 @@ impl BrowserPanel {
 
     /// The page this tab controls and a handle on its commands, for an update handover.
     #[must_use]
-    pub fn handover_page(&self) -> Option<(conn_web_proto::PageId, conn_web::proxy::PageClient)> {
-        let view = self.view.borrow();
-        let view = view.as_ref()?;
-        Some((view.page_id(), view.client()))
+    pub fn handover_page(&self) -> Option<HandoverPage> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(page) = self.page_for_test {
+            return Some(HandoverPage { page, client: None });
+        }
+        self.view.borrow().as_ref().map(HandoverPage::of)
+    }
+
+    /// Takes over `page`, which the Conn before this one left in the host process `incarnation`:
+    /// nothing loads, and the page keeps what it holds. `url` is what the tab says until then, and
+    /// what it loads when the page is gone. `focused` is whether the page has the keyboard, which
+    /// it is not told again.
+    pub fn take_over(
+        &mut self,
+        incarnation: conn_web::ipc::ProcessIncarnation,
+        page: conn_web_proto::PageId,
+        url: Option<String>,
+        focused: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(url) = url {
+            self.url = normalize_url(&url);
+        }
+        self.visits.restored();
+        self.user_load = true;
+        self.reattach.set(Some(LeftPage {
+            incarnation,
+            page,
+            focused,
+        }));
+        #[cfg(any(test, feature = "test-support"))]
+        if conn_ui::in_test() && !cx.has_global::<super::isolated_surface::TestViewOpener>() {
+            self.page_for_test = Some(page);
+            cx.notify();
+            return;
+        }
+        // The host closes a page nobody holds for long, so this waits for no layout.
+        self.make_view_while_hidden(Some(HIDDEN_PAGE_BOUNDS), cx);
+    }
+
+    /// The view of a page that was taken over is there: what a load would have told of it.
+    fn page_taken_over(&mut self, cx: &mut Context<'_, Self>) {
+        {
+            let view = self.view.borrow();
+            let Some(view) = view.as_ref() else {
+                return;
+            };
+            if let Some((document, _)) = view.document() {
+                self.page_document.committed(document, view.url());
+            }
+            self.page_document.loaded = !view.is_loading();
+        }
+        if self.page_document.loaded {
+            self.inject_when_shown();
+        }
+        self.report_title(cx);
+    }
+
+    /// Whether the page itself has the keyboard, not the address field.
+    #[must_use]
+    pub fn page_has_keyboard(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    /// Gives the page the keyboard.
+    pub fn focus_page(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Whether something of this tab is open over the page: a menu, a list or a question.
+    #[must_use]
+    pub fn overlay_open(&self) -> bool {
+        self.context_menu.is_some()
+            || self.vault_logins.open
+            || self.inline_logins.shown()
+            || self.completion.is_open()
+            || self.prompt_dialog.is_some()
+            || !self.page_dialogs.is_empty()
+    }
+
+    /// Makes this tab stand in for one whose view shows `page`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_page_for_test(&mut self, page: Option<conn_web_proto::PageId>) {
+        self.page_for_test = page;
+    }
+
+    /// How many addresses this tab loaded. A page that was taken over loads none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn loads_for_test(&self) -> usize {
+        self.loads_for_test
     }
 
     /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
@@ -2501,6 +2601,10 @@ impl BrowserPanel {
 
     fn load(&mut self, url: impl Into<String>, source: Navigation, cx: &mut Context<'_, Self>) {
         let target = normalize_url(&url.into());
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.loads_for_test += 1;
+        }
         trace_browser(&format!(
             "navigate scheme={} ({source:?}, runtime {:?}, view {})",
             conn_web::trace_scheme(&target),
@@ -2763,6 +2867,7 @@ impl BrowserPanel {
         let last_scale = self.last_scale.clone();
         let visible = self.visible.clone();
         let view_while_hidden = self.view_while_hidden.clone();
+        let reattach = self.reattach.clone();
         let applied_hidden = self.applied_hidden.clone();
         let applied_frame_rate = self.applied_frame_rate.clone();
         let host_handle = self.host_handle.clone();
@@ -2784,6 +2889,12 @@ impl BrowserPanel {
             let began = std::time::Instant::now();
             // Every Browser tab shares the one Browser profile; no web panel uses it.
             let request = browser_view_request(rect, scale, &url);
+            // Only now that the view can be made.
+            let left = reattach.take();
+            if left.is_some() {
+                // A page is taken over out of sight; none is made there in its place.
+                view_while_hidden.set(false);
+            }
             #[cfg(any(test, feature = "test-support"))]
             let test_opener = cx
                 .try_global::<super::isolated_surface::TestViewOpener>()
@@ -2969,10 +3080,17 @@ impl BrowserPanel {
                         // Load milestones reach CDP listeners (the agent driver waits on them).
                         browser_view.cdp_subscribe(&["Page"]);
                         browser_view.resume_events();
+                        if let Some(left) = left {
+                            browser_view.note_page_focus(left.focused);
+                            crate::handover_queue::deliver_held(&browser_view);
+                        }
                         *view_slot.borrow_mut() = Some(browser_view);
                         if let Some(panel) = entity.upgrade() {
                             panel.update(cx, |panel, cx| {
                                 panel.phase = RuntimePhase::Running;
+                                if left.is_some() {
+                                    panel.page_taken_over(cx);
+                                }
                                 panel.wake_task = Some(cx.spawn(async move |this, cx| {
                                     let mut seen_page_state = None;
                                     while wake_rx.recv().await.is_some() {
@@ -3124,6 +3242,18 @@ impl BrowserPanel {
                             });
                         }
                     }
+                    Err(err) if left.is_some() => {
+                        // Closed meanwhile: a tab on screen loads its address, another one when
+                        // it shows.
+                        log::info!("the tab's page could not be taken over: {err}");
+                        if let Some(panel) = entity.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.phase = RuntimePhase::Running;
+                                panel.maybe_create_view_deferred(cx);
+                                cx.notify();
+                            });
+                        }
+                    }
                     Err(err) => {
                         if let Some(panel) = entity.upgrade() {
                             panel.update(cx, |panel, cx| {
@@ -3136,10 +3266,19 @@ impl BrowserPanel {
             };
             #[cfg(any(test, feature = "test-support"))]
             if let Some(open) = test_opener {
+                if let Some(view) = left.and_then(|left| {
+                    crate::handover_observer::take_promoted_view(left.incarnation, left.page)
+                }) {
+                    finish(Ok(view), cx);
+                    return;
+                }
                 finish(open(&conn_web::BrowserProfile::Shared, &None), cx);
                 return;
             }
             let pending = cx.background_executor().spawn(async move {
+                if let Some(left) = left {
+                    return take_left_page(left, rect, scale);
+                }
                 let url = request.url.clone();
                 let mut blank = request;
                 // The first document loads only once the passkey template is registered, so it
@@ -4290,6 +4429,35 @@ fn browser_view_request(rect: WebRect, scale: f32, url: &str) -> ViewRequest {
     request
 }
 
+/// A page the Conn before this one left in the browser host, for a tab to take over.
+#[derive(Clone, Copy, Debug)]
+struct LeftPage {
+    incarnation: conn_web::ipc::ProcessIncarnation,
+    page: conn_web_proto::PageId,
+    focused: bool,
+}
+
+/// The size of a page that is taken over before it is laid out.
+const HIDDEN_PAGE_BOUNDS: WebRect = WebRect {
+    x: 0.0,
+    y: 0.0,
+    width: 900.0,
+    height: 700.0,
+};
+
+/// The view an update handover promoted for `left`, else one attached to it now.
+fn take_left_page(left: LeftPage, bounds: WebRect, scale: f32) -> Result<BrowserView, WebError> {
+    let LeftPage {
+        incarnation, page, ..
+    } = left;
+    if let Some(view) = crate::handover_observer::take_promoted_view(incarnation, page) {
+        return Ok(view);
+    }
+    HostRuntime::global()
+        .attach_view_for_incarnation(incarnation, page, bounds, scale)
+        .map_err(|err| WebError::Runtime(err.to_string()))
+}
+
 /// The page bridge, told which document it goes into. A document that has it keeps the first.
 fn bridge_script(document: DocumentId) -> String {
     format!(
@@ -4821,6 +4989,105 @@ mod surface_tests {
             assert_eq!(panel.read(cx).target_url(), PAGE);
         })
         .expect("completions");
+    }
+
+    /// An update hands a tab its page: it loads nothing, says where the page is, keeps the page's
+    /// keyboard without telling it, and first sends what was typed before it was there.
+    #[gpui_kit::test]
+    fn a_tab_takes_over_a_page_without_loading_it(cx: &mut gpui_kit::TestAppContext) {
+        use crate::handover_queue::{self, Capture};
+        use crate::isolated_surface::TestViewOpener;
+        use conn_web::host_runtime::testing::ScriptedHost;
+        use conn_web_proto::{ClientToHost, InputEvent, KeyPhase, PageId};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let channel = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private channel");
+        cx.executor().allow_parking();
+        let chromium = Rc::new(RefCell::new(ScriptedHost::default()));
+        let opener = chromium.clone();
+        let (window, panel) = cx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |_, _| {
+                Ok(opener.borrow_mut().open())
+            })));
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("a window")
+        });
+        handover_queue::start_capture(Capture {
+            dir: channel.path().to_owned(),
+            handover_nonce: 1,
+            pages: [1].into(),
+        });
+        handover_queue::deliver_and_hold(channel.path(), [1], |_| true).expect("nothing yet");
+        let key = gpui_kit::Keystroke::parse("a").expect("a key");
+        assert!(handover_queue::capture_keystroke(PageId(1), &key, false));
+        let host = conn_web::ipc::ProcessIncarnation {
+            pid: 4242,
+            start_time_us: 1_000,
+        };
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_visible(true, cx);
+                let saved = Some("https://saved.test/".to_owned());
+                panel.take_over(host, PageId(1), saved, true, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                let page = panel.handover_page().expect("its page").page;
+                assert_eq!(page, PageId(1));
+                assert_eq!(panel.page_url(), "https://site.test/", "where the page is");
+                // Typed into the stand-in after the held keys went.
+                let client = panel.handover_page().expect("its page").client;
+                let client = client.expect("a real page");
+                handover_queue::send_keystroke(&client, &key, false);
+                panel.focus_page(window, cx);
+            });
+        })
+        .expect("a window");
+        cx.run_until_parked();
+        cx.read(|cx| panel.read(cx).ensure_bridge_injected());
+        // Two scripts: the bridge as the page was taken over, and the one just now.
+        let mut chromium = chromium.borrow_mut();
+        let mut sent = chromium.sent_before_next_script();
+        sent.extend(chromium.sent_before_next_script());
+        let keys = sent.iter().filter_map(|message| match message {
+            ClientToHost::Input(input) => Some(&input.event),
+            _ => None,
+        });
+        assert!(
+            matches!(
+                keys.collect::<Vec<_>>()[..],
+                [
+                    InputEvent::Key {
+                        phase: KeyPhase::Up,
+                        ..
+                    },
+                    InputEvent::Key {
+                        phase: KeyPhase::Up,
+                        ..
+                    }
+                ]
+            ),
+            "the held key and the next one, once, and no focus change: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|message| matches!(
+                message,
+                ClientToHost::Navigate { .. } | ClientToHost::History { .. }
+            )),
+            "nothing loads: {sent:?}"
+        );
+        assert!(!handover_queue::capture_keystroke(PageId(1), &key, false));
+        handover_queue::release_held();
     }
 
     /// The page's frames repaint it alone, over and over. What the toolbars show still follows

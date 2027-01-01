@@ -40,11 +40,7 @@ impl SharedStore {
     }
 
     fn install(path: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
-        let store = path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|json| DatabaseStore::from_persisted_json(&json).ok())
-            .unwrap_or_default();
+        let store = path.as_ref().and_then(Self::read).unwrap_or_default();
         let shared = cx.new(|_| Self {
             path,
             store,
@@ -52,6 +48,27 @@ impl SharedStore {
         });
         cx.set_global(AppStore(shared.clone()));
         shared
+    }
+
+    fn read(path: &PathBuf) -> Option<DatabaseStore> {
+        let json = std::fs::read_to_string(path).ok()?;
+        DatabaseStore::from_persisted_json(&json).ok()
+    }
+
+    /// Takes what the file holds now. Nothing to do while no panel asked for the store: it is read
+    /// then.
+    pub(crate) fn reload(cx: &mut App) {
+        let Some(shared) = cx.try_global::<AppStore>().map(|store| store.0.clone()) else {
+            return;
+        };
+        shared.update(cx, |shared, cx| {
+            if let Some(store) = shared.path.as_ref().and_then(Self::read) {
+                shared.store = store;
+                shared.unsaved = false;
+                cx.emit(StoreChanged { by: None });
+                cx.notify();
+            }
+        });
     }
 
     /// Makes the file at `path` the app's store, as a start of the app does; without one the

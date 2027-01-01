@@ -581,21 +581,7 @@ impl ConnMacApp {
             self.session_saves.quitting = false;
             self.handover.state = super::HandoverUiState::Idle;
             log::warn!("update_check: did not restart, as not all state could be saved");
-            let answer = window.prompt(
-                gpui_kit::PromptLevel::Warning,
-                "Conn did not restart",
-                Some(
-                    "Conn could not save its state to this Mac, so it did not restart for the \
-                     update. Check that the disk has space, then try again.",
-                ),
-                &["OK"],
-                cx,
-            );
-            cx.spawn(async move |_, _| {
-                let _ = answer.await;
-            })
-            .detach();
-            cx.notify();
+            self.say_not_saved(window, cx);
             return;
         }
 
@@ -615,6 +601,25 @@ impl ConnMacApp {
                 );
             }
         }
+    }
+
+    /// Not all state could be saved, so the update waits and this copy goes on.
+    pub(super) fn say_not_saved(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            "Conn did not restart",
+            Some(
+                "Conn could not save its state to this Mac, so it did not restart for the \
+                 update. Check that the disk has space, then try again.",
+            ),
+            &["OK"],
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            let _ = answer.await;
+        })
+        .detach();
+        cx.notify();
     }
 
     /// How quitting will leave the browser host.
