@@ -170,7 +170,7 @@ struct World {
     fleet: Arc<Fleet>,
     bus: Bus,
     hub: Client,
-    _receipts: Serving,
+    _receipts: client::Serving,
     node: Client,
     orders: Arc<BusOrders<Platform, BusReceipts>>,
     serving: Option<Serving>,
@@ -247,7 +247,7 @@ impl World {
 }
 
 /// The Hub on `bus`, which does with the node's receipts as `platform` says.
-async fn hub(fleet: &Fleet, bus: &Bus, platform: &Platform) -> (Client, Serving) {
+async fn hub(fleet: &Fleet, bus: &Bus, platform: &Platform) -> (Client, client::Serving) {
     let hub = fleet.hub(bus).await;
     let platform = platform.clone();
     let subject = fleet::to_hub(ask::RECEIPT, NODE);
@@ -636,6 +636,46 @@ async fn no_receipt_is_offered_once_nobody_serves_the_orders() {
     let world = world.restart(&platform).await;
     assert!(world.call(signed).await.unwrap().ok);
     platform.ends_once().await;
+}
+
+/// An order is still under way when its service stops, and its call stays open as the connection does. That holds up neither the end of
+/// the offers, nor does it begin new ones once it is over, also when it is one that would end the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_call_keeps_no_offer_alive_once_nobody_serves_the_orders() {
+    let platform = Platform::new(1);
+    platform.refuses("hub.not_ready");
+    let mut world = World::new(&platform).await;
+    let signed = world.sign(&an_order("op.node.remove.0", action::NODE_REMOVE));
+    assert_eq!(world.refused(signed).await, ORDER_UNAVAILABLE);
+    eventually("it is offered again", || platform.offered() > 1).await;
+
+    let held = world.sign(&an_order("op.node.remove.1", action::NODE_REMOVE));
+    let (hub, subject) = (world.hub.clone(), fleet::to_node(NODE, fleet::ORDER));
+    let held = tokio::spawn(async move { hub.call(&subject, held.into(), SOON).await });
+    eventually("another order runs", || platform.ran() == 2).await;
+    drop(world.serving.take());
+    let gone = async {
+        while !world.orders.last().again.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(2), gone).await;
+    assert!(gone.is_ok(), "the open call keeps the offers alive");
+    assert!(!held.is_finished() && world.node.status().borrow().connected.is_some());
+
+    // What was on its way has arrived by then.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let offered = platform.offered();
+    platform.hub(Stores::Confirmed);
+    platform.gate.add_permits(1);
+    let answer = held.await.unwrap().unwrap_err();
+    assert_eq!(answer.code(), Some(ORDER_UNAVAILABLE));
+    tokio::time::sleep(PARTING + RECEIPT_AGAIN * 10).await;
+    assert_eq!(
+        (platform.offered(), platform.torn_down()),
+        (offered, vec![])
+    );
+    assert!(world.orders.last().again.is_empty());
 }
 
 /// Both halves together: [`crate::bus`] takes the connection to another bus while an order runs. The orders are served there

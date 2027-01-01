@@ -9,11 +9,11 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
 use laravel::Application;
-use orbit_agent::bus_orders::{BusOrders, BusReceipts};
+use orbit_agent::bus_orders::{BusOrders, BusReceipts, Serving};
 use orbit_agent::journal::Journal;
 use orbit_agent::lane::HubKey;
 use orbit_agent::orders::{ClaimBusy, OrderDelivery, OrderHandler, should_stop_self};
-use orbit_bus_client::{Client, client::Serving};
+use orbit_bus_client::Client;
 use orbit_bus_proto::{Refusal, code};
 use orbit_hub_core::asks::{self, Asks};
 use orbit_hub_core::bus_orders;
@@ -150,9 +150,13 @@ impl Agent {
     }
 }
 
-/// The first `node.remove` of a new Operation, as its job sends it.
-async fn removal() -> String {
-    let op = operations::record(NODE, operations::kind::NODE_REMOVE, json!({})).await;
+/// The first `node.remove` of a new Operation of `kind`, as its job sends it. Only the removal of a whole node claims that.
+async fn removal(kind: &str) -> String {
+    if kind == operations::kind::NODE_REMOVE {
+        let refused = db::node_removal::claim(NODE, false, Utc::now()).await;
+        assert_eq!(refused.unwrap(), None);
+    }
+    let op = operations::record(NODE, kind, json!({})).await;
     operations::first_order_id(op.unwrap().id, action::NODE_REMOVE)
 }
 
@@ -214,7 +218,7 @@ async fn an_agent_whose_confirmation_was_lost_ends_without_another_order(app: Ap
         }
     });
 
-    let id = removal().await;
+    let id = removal(operations::kind::NODE_REMOVE).await;
     assert_eq!(remove(&state, &id).await.unwrap()["stopping"], true);
     assert_eq!(offered.load(Ordering::SeqCst), 1);
     assert_eq!(agent.ended(), 0, "it does not know yet");
@@ -226,17 +230,102 @@ async fn an_agent_whose_confirmation_was_lost_ends_without_another_order(app: Ap
     assert_eq!(stored(&id).await, receipt);
 }
 
+/// The Hub and everybody else lose the bus after the node did what `path` asks for and before the Hub has the receipt, for longer
+/// than the order may take. So the removal fails and the node stays one of the fleet. The receipt that the node offers once the bus
+/// is back is too late: the agent and its journal stay, and the next removal works.
+async fn an_outage_outlasts_the_removal(app: &Application, path: &str) {
+    let s = state(app).await;
+    let state: AppState = (*s).clone();
+    let mut agent = Agent::start(&state).await;
+    if state.is_serving_node(NODE) {
+        // Whoever may use the Hub may remove its host's agent.
+        let caller = orbit_hub_core::testing::SERVING_NODE;
+        db::access::add_grant(caller, NODE, Utc::now())
+            .await
+            .unwrap();
+    }
+    state.asks.on(ask::RECEIPT, async |_, _| {
+        Err::<(), _>(Refusal::new(asks::NOT_READY, SECRET))
+    });
+    let (status, accepted) = call(&s, Method::DELETE, path, Some(json!({"force": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let operation: uuid::Uuid = accepted["data"]["id"].as_str().unwrap().parse().unwrap();
+    let id = operations::first_order_id(operation, action::NODE_REMOVE);
+    eventually(async || agent.platform.unconfirmed.load(Ordering::SeqCst) > 0).await;
+    agent.bus.stop().await;
+    let now = async || db::get_operation(operation).await.unwrap().unwrap();
+    assert!(now().await.status.is_open());
+
+    // Nobody but the removal and the agent's offers waits for anything meanwhile.
+    tokio::time::pause();
+    while now().await.status.is_open() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::resume();
+    let failed = now().await;
+    assert_eq!(failed.status, db::Status::Failed, "{failed:?}");
+    assert_eq!(failed.error_code.as_deref(), Some("operation.timed_out"));
+    assert!(!db::node_removal::claimed(NODE).await.unwrap());
+
+    // What the Hub itself says to the node from now on.
+    let (hub, said) = (answers(&state), Arc::new(Mutex::new(Vec::new())));
+    let hears = Arc::clone(&said);
+    state.asks.on_bytes(ask::RECEIPT, move |node, payload| {
+        let (hub, hears) = (hub.clone(), Arc::clone(&hears));
+        async move {
+            let answer = hub.test_ask(ask::RECEIPT, &node, payload).await;
+            let code = answer.as_ref().err().map(|refusal| refusal.code.clone());
+            hears.lock().unwrap().push(code);
+            answer
+        }
+    });
+    agent.bus.start().await;
+    eventually(async || !said.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for code in said.lock().unwrap().iter() {
+        assert_eq!(code.as_deref(), Some(ask::DENIED));
+    }
+    assert_eq!(agent.ended(), 0, "the Hub still counts on the node");
+    assert_eq!(stored(&id).await, None);
+    let kept = agent.journal.get(&id).unwrap().unwrap().result.unwrap();
+    assert!(kept.ok);
+    let node = db::get_node(NODE).await.unwrap().unwrap();
+    assert!(node.agent && node.nats_key.is_some());
+
+    let on_bus = Some(crate::presence::Transport::Bus);
+    eventually(async || state.presence.transport(NODE) == on_bus).await;
+    let (status, accepted) = call(&s, Method::DELETE, path, Some(json!({"force": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let done = finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    eventually(async || agent.ended() > 0).await;
+    assert_eq!(agent.platform.ran.load(Ordering::SeqCst), 2, "one for each");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_receipt_that_outlives_its_failed_removal_ends_no_agent(app: Application) {
+    an_outage_outlasts_the_removal(&app, &format!("/api/v1/nodes/{NODE}")).await;
+}
+
+fn serving_leaver() -> Application {
+    crate::app::testing_with(|state| state.serving_node = Some(NODE.into()))
+}
+
+#[laravel::test(app = serving_leaver)]
+async fn a_receipt_that_outlives_its_failed_agent_removal_ends_no_agent(app: Application) {
+    an_outage_outlasts_the_removal(&app, &format!("/api/v1/nodes/{NODE}/agent")).await;
+}
+
 /// The node's identity changes while the Hub has no receipt yet, so for a moment the node is a stranger to the bus. That is no word of
 /// the Hub that it has the receipt: the agent keeps its journal and stays. The change is given up, and the agent ends once the
 /// Hub stored the receipt.
-#[laravel::test(app = crate::app::testing)]
-async fn an_agent_that_is_kept_off_the_bus_for_a_moment_keeps_its_result(app: Application) {
-    let state: AppState = (*state(&app).await).clone();
+async fn kept_off_the_bus_for_a_moment(app: &Application, kind: &str) {
+    let state: AppState = (*state(app).await).clone();
     let agent = Agent::start(&state).await;
     state.asks.on(ask::RECEIPT, async |_, _| {
         Err::<(), _>(Refusal::new(asks::NOT_READY, SECRET))
     });
-    let id = removal().await;
+    let id = removal(kind).await;
     let given_up = async {
         eventually(async || agent.platform.unconfirmed.load(Ordering::SeqCst) > 0).await;
     };
@@ -262,7 +351,21 @@ async fn an_agent_that_is_kept_off_the_bus_for_a_moment_keeps_its_result(app: Ap
     assert!(kept.ok);
 
     drop(claim);
+    if db::node_removal::claimed(NODE).await.unwrap() {
+        // The Hub does not let in who is to leave, unless whoever changed it says that this is over.
+        orbit_hub_core::bus_link::reidentified(&state, NODE).await;
+    }
     agent.ends_once().await;
     assert_eq!(stored(&id).await, Some(kept));
     drop(agent.bus);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_node_that_is_kept_off_the_bus_for_a_moment_keeps_its_result(app: Application) {
+    kept_off_the_bus_for_a_moment(&app, operations::kind::NODE_REMOVE).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_agent_that_is_kept_off_the_bus_for_a_moment_keeps_its_result(app: Application) {
+    kept_off_the_bus_for_a_moment(&app, operations::kind::NODE_AGENT_REMOVE).await;
 }

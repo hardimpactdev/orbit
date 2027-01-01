@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use async_nats::jetstream::AckKind;
 use chrono::{DateTime, Utc};
-use orbit_bus_client::client::Serving;
+use orbit_bus_client::client;
 use orbit_bus_client::proto::{MAX_PAYLOAD, Refusal, code, fleet, order};
 use orbit_bus_client::{Client, Error};
 use orbit_proto::jetstream::{ACK_WAIT, Acknowledge};
@@ -38,7 +38,7 @@ use orbit_proto::{
 use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::bytes::Bytes;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zeroize::Zeroizing;
 
 use crate::journal::{Journal, Recall, perform};
@@ -96,6 +96,14 @@ impl ReceiptSink for BusReceipts {
         tracing::warn!(id = %receipt.order, %why, "the Hub did not confirm a receipt");
         false
     }
+}
+
+/// The orders of a node, as long as it serves them ([`BusOrders::serve`]). Dropped, it serves them no more, and offers no receipt to
+/// the Hub any more, also while a call for an order is still open. An action goes on.
+pub struct Serving {
+    /// What the handler cannot hold: an open call keeps that.
+    _offers: DropGuard,
+    _calls: client::Serving,
 }
 
 /// Checks the orders for one node and carries them out.
@@ -180,15 +188,15 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
         let orders = Arc::clone(self);
         let subject = fleet::to_node(&self.node, fleet::ORDER);
         let over = CancellationToken::new();
-        // The client drops the handler, and this with it, once nobody serves the orders any more.
-        let guard = over.clone().drop_guard();
-        client
-            .serve_calls(&subject, move |request| {
-                let _ = &guard;
-                let (orders, over) = (Arc::clone(&orders), over.clone());
-                async move { orders.answer(&request.payload, over).await }
-            })
-            .await
+        let offers = over.clone().drop_guard();
+        let calls = client.serve_calls(&subject, move |request| {
+            let (orders, over) = (Arc::clone(&orders), over.clone());
+            async move { orders.answer(&request.payload, over).await }
+        });
+        Ok(Serving {
+            _offers: offers,
+            _calls: calls.await?,
+        })
     }
 
     /// The result of the order in `signed`, once it has one. Dropping the future leaves an action that began alone. `over` is
@@ -272,7 +280,8 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
     }
 
     /// Offers the receipt of `order` to the Hub again until it is confirmed, and ends the agent then. Nothing of the order runs
-    /// again, and the Hub need not send it again. It goes on until `over` is cancelled, and only once for each order.
+    /// again, and the Hub need not send it again. It goes on until `over` is cancelled, which ends it at once, and only once for each
+    /// order.
     fn confirm_later(self: &Arc<Self>, order: Order, over: &CancellationToken) {
         let stop = over.child_token();
         {
@@ -420,7 +429,9 @@ impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
                 let _ = answers.send(Ok(result));
                 return;
             }
-            if !self.confirmed(id, &result).await {
+            // Once nobody serves the orders, the agent's next run takes it up. What was confirmed before that still ends this one.
+            let confirmed = over.run_until_cancelled(self.confirmed(id, &result));
+            if confirmed.await != Some(true) {
                 tracing::warn!(%id, %kind, "receipt not confirmed; the agent stays, and offers it again");
                 drop(claim);
                 self.handler.on_receipt_failed(after).await;

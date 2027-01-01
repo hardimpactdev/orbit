@@ -788,8 +788,10 @@ fn receipt(order: &str, result: ActionResult) -> Vec<u8> {
     serde_json::to_vec(&orbit_proto::Receipt { order, result }).unwrap()
 }
 
-/// The first `node.remove` of a new Operation on `node`.
+/// The first `node.remove` of a new Operation on `node`, which claimed it.
 async fn new_removal(node: &str) -> String {
+    let refused = db::node_removal::claim(node, false, Utc::now()).await;
+    assert_eq!(refused.unwrap(), None);
     let op = record(node, kind::NODE_REMOVE, json!({})).await.unwrap();
     first_order_id(op.id, REMOVE)
 }
@@ -914,6 +916,51 @@ async fn after_a_restart_the_records_alone_answer_for_an_order_with_a_receipt(ap
         () = settles("n1", 0) => {}
     }
     assert!(over_nats(hub).is_empty());
+}
+
+/// The node says that its `node.remove` worked, to whoever asks or cancels it, before the Hub has the receipt. That ends nothing: the
+/// node stays until the Hub took the receipt, so the removal under way still waits for that.
+#[laravel::test(app = app)]
+async fn a_removal_waits_for_its_receipt_whatever_its_journal_says(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    bus_orders::answer_nodes(state);
+    let bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let n1 = join(&bus, state, "n1").await;
+    n1.orders.held.send_replace(true);
+    let id = new_removal("n1").await;
+    let mut sends = Box::pin(remove(state, "n1", &id));
+    tokio::select! {
+        ended = &mut sends => panic!("{ended:?}"),
+        () = until("the order", || !n1.orders.ran().is_empty()) => {}
+    }
+    n1.orders
+        .journal
+        .lock()
+        .unwrap()
+        .insert(id.clone(), removed());
+    let call = CancelOrder {
+        id: id.clone(),
+        kind: REMOVE.into(),
+    };
+    let give_up = tokio::time::Instant::now() + LIMIT;
+    let cancelled = cancel_order(state, "n1", &call, LIMIT, LIMIT).await;
+    assert_eq!(cancelled.unwrap(), CancelOrderReply::Finished);
+    assert_eq!(unfinished("n1").await, 1, "after a cancellation");
+    let stopped = bus_orders::stop(&state.bus_link, "n1", &call, LIMIT, give_up).await;
+    assert_eq!(stopped.unwrap(), bus_orders::Stopped::Ended);
+    assert_eq!(unfinished("n1").await, 1, "after a stop");
+    let recalled = recall_order_journal(state, "n1", REMOVE, &id, LIMIT).await;
+    assert_eq!(recalled.unwrap(), removed());
+    assert_eq!(unfinished("n1").await, 1, "after a recall");
+
+    let offered = state
+        .asks
+        .test_ask(ask::RECEIPT, "n1", receipt(&id, removed()));
+    offered.await.unwrap();
+    let ended = within("the removal", sends).await;
+    assert_eq!(ended.unwrap(), removed().output);
+    assert_eq!(unfinished("n1").await, 0);
 }
 
 /// A receipt that the records cannot take is not confirmed and wakes nobody. The node offers it again.

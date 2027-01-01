@@ -171,8 +171,12 @@ pub async fn ended(id: &str, node: &str, until: Option<i64>) -> Result<()> {
 }
 
 /// Stores `result` as the receipt of the order `id` that `node` got over the bus as a `kind`, which ended with it. The first one
-/// counts for good, and the same one may come again. Answers whether the records have it now: not for an order that `node` never
-/// got so, nor for one that has another receipt, and nothing changes then.
+/// counts for good, and the same one may come again at any time. Answers whether the records have it now: not for an order that
+/// `node` never got so, nor for one that has another receipt, and nothing changes then.
+///
+/// The first one must come while somebody still counts on it: the order is unfinished ([`close`]), its Operation has not ended, and a
+/// `node.remove` still holds its claim on the node ([`super::node_removal`]). After that the node is one of the fleet again, and a
+/// node that heard of a receipt would leave it all the same. One statement decides all of that.
 ///
 /// # Errors
 /// The records cannot be written. They are as before then.
@@ -186,11 +190,15 @@ pub async fn store_receipt(
         .map_err(|_| laravel::Error::msg(format!("the receipt of order {id} is no JSON")))?;
     let stored = sql("UPDATE order_transports SET receipt = ?3, unfinished_until = NULL
          WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND transport = 'bus' AND kind = ?4
-             AND (receipt IS NULL OR receipt = ?3)")?
+             AND (receipt = ?3 OR (receipt IS NULL AND unfinished_until IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM operations o WHERE o.id = ?5 AND (o.status NOT IN ('queued', 'running')
+                     OR (o.kind = 'node.remove'
+                         AND NOT EXISTS (SELECT 1 FROM node_removals r WHERE r.node = order_transports.node))))))")?
     .bind(id)
     .bind(node)
     .bind(receipt)
     .bind(kind)
+    .bind(operation(id).map(|id| id.to_string()))
     .update()
     .await?;
     Ok(stored > 0)
@@ -207,12 +215,30 @@ pub async fn receipt(id: &str, node: &str) -> Result<Option<ActionResult>> {
     .bind(node)
     .scalar::<String>()
     .await?;
+    read_receipt(id, receipt)
+}
+
+fn read_receipt(id: &str, receipt: Option<String>) -> Result<Option<ActionResult>> {
     // The parser's own words may quote it.
-    let read = |receipt: String| {
-        serde_json::from_str(&receipt)
-            .map_err(|_| laravel::Error::msg(format!("the receipt of order {id} is malformed")))
-    };
-    receipt.map(read).transpose()
+    let malformed = |_| laravel::Error::msg(format!("the receipt of order {id} is malformed"));
+    receipt
+        .map(|receipt| serde_json::from_str(&receipt).map_err(malformed))
+        .transpose()
+}
+
+/// Gives up waiting for the order `id` of `node`, unless it has its receipt, which it answers then. Otherwise [`store_receipt`] takes
+/// none any more, until the order is sent again ([`begin`]). One statement decides between the two.
+///
+/// # Errors
+/// The records cannot be written, or the receipt is malformed.
+pub async fn close(id: &str, node: &str) -> Result<Option<ActionResult>> {
+    let receipt = sql("UPDATE order_transports SET unfinished_until = NULL
+         WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND transport = 'bus' RETURNING receipt")?
+    .bind(id)
+    .bind(node)
+    .scalar::<Option<String>>()
+    .await?;
+    read_receipt(id, receipt.flatten())
 }
 
 /// Notes that every order with a receipt ended. Only a Hub from before the receipts can have noted otherwise, when it sent one
@@ -581,13 +607,82 @@ mod tests {
         assert!(orders.iter().all(|order| order.id != id), "{orders:?}");
         assert!(orders.iter().any(|order| order.id == ping), "{orders:?}");
 
-        sql("UPDATE order_transports SET receipt = '\"synthetic-hunter2\"'")
+        sql("UPDATE order_transports SET receipt = '\"synthetic-hunter2\"' WHERE receipt IS NOT NULL")
             .unwrap()
             .statement()
             .await
             .unwrap();
         let error = receipt(&id, "n1").await.unwrap_err();
         assert!(!format!("{error} {error:?}").contains("synthetic-hunter2"));
+    }
+
+    /// Whoever gives up on an order takes its receipt if there is one, and no first one comes later. The same order sent again takes one.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_that_was_given_up_takes_no_first_receipt(_app: laravel::Application) {
+        const REMOVE: &str = orbit_proto::action::NODE_REMOVE;
+        node("n1").await;
+        let now = Utc::now();
+        let result = ActionResult::success(Uuid::nil(), json!({}));
+        let id = order().await;
+        pin(&id, "n1", ON_BUS).await.unwrap();
+        let store = async || store_receipt(&id, "n1", REMOVE, &result).await.unwrap();
+        for _ in 0..2 {
+            begin(&id, "n1", REMOVE, now, false).await.unwrap();
+            assert_eq!(close(&id, "n1").await.unwrap(), None);
+            assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
+            assert!(!store().await);
+            assert_eq!(receipt(&id, "n1").await.unwrap(), None);
+        }
+        begin(&id, "n1", REMOVE, now, false).await.unwrap();
+        assert!(store().await);
+        assert_eq!(close(&id, "n1").await.unwrap().as_ref(), Some(&result));
+        assert!(store().await, "the same one still counts");
+    }
+
+    /// A first receipt needs somebody who counts on it. One that is stored stays confirmed whatever became of the Operation.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_a_removal_under_way_takes_a_first_receipt(_app: laravel::Application) {
+        const REMOVE: &str = orbit_proto::action::NODE_REMOVE;
+        node("n1").await;
+        let now = Utc::now();
+        let result = ActionResult::success(Uuid::nil(), json!({}));
+        let removal = db::node_removal::claim("n1", false, now);
+        assert_eq!(removal.await.unwrap(), None);
+        for (kind, claims) in [("node.remove", true), ("node.agent_remove", false)] {
+            let op = operations::record("n1", kind, json!({})).await.unwrap().id;
+            let id = operations::first_order_id(op, REMOVE);
+            pin(&id, "n1", ON_BUS).await.unwrap();
+            begin(&id, "n1", REMOVE, now, false).await.unwrap();
+            let store = async || store_receipt(&id, "n1", REMOVE, &result).await.unwrap();
+            let status = async |status: &str| {
+                sql("UPDATE operations SET status = ?2 WHERE id = ?1")
+                    .unwrap()
+                    .bind(op.to_string())
+                    .bind(status)
+                    .statement()
+                    .await
+                    .unwrap();
+            };
+            for ended in ["failed", "cancelled", "succeeded"] {
+                status(ended).await;
+                assert!(!store().await, "{kind} {ended}");
+            }
+            status("running").await;
+            if claims {
+                db::node_removal::release("n1").await.unwrap();
+                assert!(!store().await, "{kind} gave the node back");
+                let again = db::node_removal::claim("n1", false, now);
+                assert_eq!(again.await.unwrap(), None);
+            }
+            assert_eq!(receipt(&id, "n1").await.unwrap(), None);
+            assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
+            assert!(store().await, "{kind}");
+            db::node_removal::release("n1").await.unwrap();
+            for ended in ["succeeded", "failed"] {
+                status(ended).await;
+                assert!(store().await, "{kind} {ended}: it has it already");
+            }
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

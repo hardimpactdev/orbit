@@ -227,7 +227,8 @@ fn unanswered(node: &str, wait: Duration, why: &str) -> ActionError {
 /// Takes the receipts of the nodes' orders from now on ([`ask::RECEIPT`]). The node hears that one is stored only after it is, and
 /// whoever waits for it does so too.
 ///
-/// A receipt that is not for an order of the node that ends its agent is refused like one of an order that nobody knows.
+/// A receipt that is not for an order of the node that ends its agent is refused like one of an order that nobody knows. So is the
+/// first one that comes after its removal failed: the node is one of the fleet again, and must stay.
 pub fn answer_nodes(state: &AppState) {
     let link = Arc::clone(&state.bus_link);
     state.asks.on(ask::RECEIPT, move |node, payload: Bytes| {
@@ -261,39 +262,49 @@ pub fn answer_nodes(state: &AppState) {
 struct Stored<'a> {
     id: &'a str,
     node: &'a str,
-    /// Changes with every receipt that is stored. It is there before the records are read, so none is missed.
+    /// Counts the receipts that were stored. It is there before the records are read, so none is missed.
     news: watch::Receiver<u64>,
+    /// The count when the records were last read, and had none for this order.
+    read: Option<u64>,
 }
 
 impl<'a> Stored<'a> {
     fn of(link: &Link, id: &'a str, node: &'a str) -> Self {
-        let news = link.receipts();
-        Self { id, node, news }
-    }
-
-    /// The receipt, if it is stored by now.
-    async fn now(&mut self) -> Option<ActionResult> {
-        self.news.borrow_and_update();
-        match db::order_transports::receipt(self.id, self.node).await {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                tracing::warn!(order = %self.id, node = %self.node, %error, "cannot read whether an order has a receipt");
-                // Nobody has looked, then.
-                self.news.mark_changed();
-                None
-            }
+        Self {
+            id,
+            node,
+            news: link.receipts(),
+            read: None,
         }
     }
 
-    /// The receipt, once one is stored after [`Self::now`] looked.
+    /// The receipt, if it is stored by now. Reads the records only when they may have got one since the last time.
+    async fn now(&mut self) -> Option<ActionResult> {
+        let count = *self.news.borrow_and_update();
+        if self.read == Some(count) {
+            return None;
+        }
+        match db::order_transports::receipt(self.id, self.node).await {
+            Ok(None) => self.read = Some(count),
+            Ok(receipt) => return receipt,
+            Err(error) => {
+                tracing::warn!(order = %self.id, node = %self.node, %error, "cannot read whether an order has a receipt");
+                self.read = None;
+            }
+        }
+        None
+    }
+
+    /// The receipt, once one is stored.
     async fn comes(&mut self) -> ActionResult {
         loop {
-            // The link has the other end, and outlives this.
-            let _ = self.news.changed().await;
             if let Some(result) = self.now().await {
                 return result;
             }
-            if self.news.has_changed().unwrap_or(false) {
+            if self.read.is_some() {
+                // The link has the other end, and outlives this.
+                let _ = self.news.changed().await;
+            } else {
                 tokio::time::sleep(RETRY).await;
             }
         }
@@ -350,8 +361,24 @@ pub async fn send(
     )
     .await;
     let secrets = secrets.map_err(db_err)?;
-    let mut result = deliver(link, node, order, wait, resend).await?;
-    ended(&order.id, node, None).await;
+    let mut result = match deliver(link, node, order, wait, resend).await {
+        Ok(result) => {
+            ended(&order.id, node, None).await;
+            result
+        }
+        // The caller gives the node up now, or takes it back. A receipt that was stored meanwhile still counts, and none does later.
+        Err(error) if order.kind == action::NODE_REMOVE => {
+            match db::order_transports::close(&order.id, node).await {
+                Ok(Some(result)) => result,
+                Ok(None) => return Err(error),
+                Err(closing) => {
+                    tracing::warn!(order = %order.id, %node, error = %closing, "cannot note that an order was given up");
+                    return Err(error);
+                }
+            }
+        }
+        Err(error) => return Err(error),
+    };
     if secrets {
         withhold(node, &order.id, &order.kind, &mut result);
     }
@@ -362,6 +389,14 @@ pub async fn send(
 async fn ended(id: &str, node: &str, until: Option<i64>) {
     if let Err(error) = db::order_transports::ended(id, node, until).await {
         tracing::warn!(order = %id, %node, %error, "cannot note that an order ended");
+    }
+}
+
+/// [`ended`], as `node` itself said of an order of `kind`. A `node.remove` ends with its receipt: the node still has to store that after
+/// it `worked`, or may have to, and whoever sent the order waits for it.
+async fn ended_there(id: &str, node: &str, kind: &str, worked: bool) {
+    if !(worked && kind == action::NODE_REMOVE) {
+        ended(id, node, None).await;
     }
 }
 
@@ -506,11 +541,11 @@ pub async fn cancel(
         ControlFlow::Break(_) => return Ok(rpc::CancelOrderReply::Finished),
         ControlFlow::Continue(reply) => reply?,
     };
-    if matches!(
-        reply,
-        rpc::CancelOrderReply::Fenced | rpc::CancelOrderReply::Finished
-    ) {
-        ended(&order.id, node, None).await;
+    match reply {
+        rpc::CancelOrderReply::Fenced => ended(&order.id, node, None).await,
+        // It does not say how.
+        rpc::CancelOrderReply::Finished => ended_there(&order.id, node, &order.kind, true).await,
+        rpc::CancelOrderReply::Signaled | rpc::CancelOrderReply::Recovering => {}
     }
     Ok(reply)
 }
@@ -558,7 +593,7 @@ pub async fn stop(
         };
         match reply {
             rpc::OrderOutcomeReply::Ended(result) => {
-                ended(&order.id, node, None).await;
+                ended_there(&order.id, node, &order.kind, result.ok).await;
                 return Ok(match result.error_code.as_deref() {
                     Some(rpc::CANCELLED) => Stopped::Cancelled,
                     _ => Stopped::Ended,
@@ -590,27 +625,25 @@ pub async fn recall(
         wait_seconds: wait.as_secs().saturating_sub(5),
     };
     let asked = call(link, node, &outcome, wait, retry);
-    let mut result = match Stored::of(link, id, node).or(asked).await {
-        ControlFlow::Break(result) => result,
+    let (mut result, stored) = match Stored::of(link, id, node).or(asked).await {
+        ControlFlow::Break(result) => (result, true),
         ControlFlow::Continue(reply) => {
             let rpc::OrderOutcomeReply::Ended(result) = reply? else {
                 return Ok(None);
             };
-            ended(id, node, None).await;
-            result
+            (result, false)
         }
     };
     // Records that cannot be read say nothing about it.
     let sent = db::order_transports::sent(id, node)
         .await
         .unwrap_or_default();
+    let kind = sent.kind.as_deref().unwrap_or_default();
+    if !stored {
+        ended_there(id, node, kind, result.ok).await;
+    }
     if !sent.plain {
-        withhold(
-            node,
-            id,
-            sent.kind.as_deref().unwrap_or_default(),
-            &mut result,
-        );
+        withhold(node, id, kind, &mut result);
     }
     Ok(Some(result))
 }

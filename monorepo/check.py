@@ -1370,6 +1370,7 @@ AGENT_BUS_PROOF_SUITES = {
         "a_receipt_whose_confirmation_was_lost_is_offered_again_without_its_order",
         "only_the_hubs_confirmation_of_a_receipt_ends_the_agent",
         "no_receipt_is_offered_once_nobody_serves_the_orders",
+        "an_open_call_keeps_no_offer_alive_once_nobody_serves_the_orders",
         "no_parameter_reaches_a_log_an_error_or_the_journal"),
     "hub_calls": bus_suite(
         "hub_calls", "every_valid_call_reaches_its_handler_over_the_bus",
