@@ -154,7 +154,7 @@ This caller reaches one Schedule that runs every minute in an Instance, and one 
 | Field | Meaning |
 | --- | --- |
 | `series` | `schedule_runs` in the groups `total` and `failed`, and `schedule_run_seconds` with the `longest` run. A caller that reaches no schedule with a counted run gets none. |
-| `schedules.found` | At most 20 schedules: those with most failures in the current window first, of these the one with the longest run, then the most frequent. |
+| `schedules.found` | At most 50 schedules: those with most failures in the current window first, of these the one with the longest run, then the most frequent. |
 | `ref`, `target`, `place` | The schedule, what has it, and the name of that node or the slug of that Project. `path` is its own read, which needs Hub access and is `null` without it. |
 | `longest` | The seconds of the longest run. It is exact when the schedule ran once in the hour, and `0` for a run that ended in the second in which it began. Otherwise no run took longer: it is the upper step of the histogram that the run is in, or the time of all runs of that hour together when that is less. A run without a known start has no time, and one that ended in an hour without a number is not in it. |
 | `change` | Counts compare when at least 95% of the hours of both windows are complete and the counter was there all the time. The longest runs compare only between two complete windows. Nothing compares across a restored database. |

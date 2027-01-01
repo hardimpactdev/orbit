@@ -321,15 +321,15 @@ async fn a_reader_gets_the_runs_of_the_schedules_that_it_reaches(app: Applicatio
     assert_eq!(asked(&app).await.0, before + 1);
 
     // The list is cut among those of the reader.
-    for at in 0..20 {
+    for at in 0..50 {
         add(&format!("elsewhere-{at}"), None, Some(NODE), true).await;
     }
     expect(READER_IP, false, &[queue, parted, backup, own]).await;
-    for at in 0..17 {
+    for at in 0..47 {
         add(&format!("here-{at}"), None, Some("app"), true).await;
     }
     let shown = show(&app, "InsightsSchedules", &path, READER_IP).await;
-    assert_eq!(shown["schedules"]["found"].as_array().unwrap().len(), 20);
+    assert_eq!(shown["schedules"]["found"].as_array().unwrap().len(), 50);
     assert_eq!(shown["schedules"]["more"], true);
     assert!(!shown.to_string().contains("elsewhere"));
     assert_eq!(counters::SCHEDULES, 128);

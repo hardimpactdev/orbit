@@ -14,7 +14,7 @@ use super::{Compared, Count, Metric, Period, Reason, Series, Window, misfit, rou
 use crate::metrics::is_label;
 
 /// The most commands, callers or schedules that a list has: those with most failures first.
-pub const MAX_LISTED: usize = 20;
+pub const MAX_LISTED: usize = 50;
 
 /// The most error codes of one command: the most frequent ones.
 pub const MAX_ERRORS: usize = 5;
@@ -466,18 +466,18 @@ mod tests {
     /// An answer names only schedules of its question, each once, and is about what was asked.
     #[test]
     fn an_answer_about_runs_has_no_more_than_its_question_reaches() {
-        let ids = (1..=21).map(Uuid::from_u128).collect();
+        let ids = (1..=51).map(Uuid::from_u128).collect();
         let asked = query(About::Schedules { fleet: false, ids });
         let wrong = Some(Reason::Unavailable);
         for (name, reply, fault) in [
             ("some", schedules(&asked, 1..=2, false), None),
-            ("another", schedules(&asked, 21..=22, false), wrong),
+            ("another", schedules(&asked, 51..=52, false), wrong),
             ("twice", schedules(&asked, [1, 1].into_iter(), false), wrong),
             ("more, and room", schedules(&asked, 1..=2, true), wrong),
-            ("twenty of 21", schedules(&asked, 1..=20, true), None),
+            ("fifty of 51", schedules(&asked, 1..=50, true), None),
             (
                 "too many",
-                schedules(&asked, 1..=21, false),
+                schedules(&asked, 1..=51, false),
                 Some(Reason::TooLarge),
             ),
             (

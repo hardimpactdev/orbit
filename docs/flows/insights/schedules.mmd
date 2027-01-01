@@ -45,7 +45,7 @@ sequenceDiagram
         Note over A: Only its own numbers are gaps with the reason. The others stay
       end
       A->>A: List the schedules of the question, those with most failures first, then the one with the longest run, then the most frequent
-      %%> At most 20. `more` says that the caller reaches others that ran
+      %%> At most 50. `more` says that the caller reaches others that ran
       A-->>G: The series, the lists and the newest scrape
       %%> The Hub checks that the answer fits the question. It calculates nothing
     end

@@ -587,11 +587,11 @@ async fn activity_compares_nothing_over_a_restore() {
     assert_eq!((update.finished.change, update.p95.change), (None, None));
 }
 
-/// The lists end after twenty and say that there are more. What the Hub calls `other` takes no place from a name.
+/// The lists end after fifty and say that there are more. What the Hub calls `other` takes no place from a name.
 #[tokio::test]
-async fn twenty_of_21_commands_are_listed_and_all_are_counted() {
+async fn fifty_of_51_commands_are_listed_and_all_are_counted() {
     let mut hub = Hub::known().calls(TODAY, 30, "other", "other", Some("other"), 4.0);
-    for i in 1..=21 {
+    for i in 1..=51 {
         let (name, node) = (format!("synthetic:{i:02}"), format!("node-{i:02}"));
         hub = hub.calls(TODAY, i, &name, &node, Some("not_found"), 0.02);
     }
@@ -599,9 +599,9 @@ async fn twenty_of_21_commands_are_listed_and_all_are_counted() {
     for (more, code) in (1..).zip(codes) {
         hub = hub.calls(
             TODAY,
-            30 + more,
-            "synthetic:21",
-            "node-21",
+            60 + more,
+            "synthetic:51",
+            "node-51",
             Some(code),
             0.02,
         );
@@ -611,13 +611,13 @@ async fn twenty_of_21_commands_are_listed_and_all_are_counted() {
     let reply = asked(&source, &activity(None)).await;
     let list = commands(&reply);
     let found: Vec<_> = list.found.iter().map(|one| one.name.clone()).collect();
-    let expected = (2..=21).rev().map(|i| format!("synthetic:{i:02}"));
+    let expected = (2..=51).rev().map(|i| format!("synthetic:{i:02}"));
     assert_eq!((found, list.more), (expected.collect(), true));
     let Lists::Activity { callers, .. } = &reply.lists else {
         unreachable!()
     };
-    assert_eq!((callers.found.len(), callers.more), (20, true));
-    let all = 30 + (1..=21).sum::<i64>() + (31..=36).sum::<i64>();
+    assert_eq!((callers.found.len(), callers.more), (50, true));
+    let all = 30 + (1..=51).sum::<i64>() + (61..=66).sum::<i64>();
     assert!(near(reply.series[0].current.value, all as f64));
     // The codes of a command are cut too, those that came most often first.
     let errors = list.found[0].errors.as_ref().unwrap();

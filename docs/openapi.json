@@ -12336,7 +12336,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns the commands that `activity:list` shows by default over one period and the period before it: how many there were, how many failed and how long they took, over time and for at most 20 commands and 20 callers. It needs Hub access, as `activity:list` does. What was not measured is null and never zero.",
+        "description": "Returns the commands that `activity:list` shows by default over one period and the period before it: how many there were, how many failed and how long they took, over time and for at most 50 commands and 50 callers. It needs Hub access, as `activity:list` does. What was not measured is null and never zero.",
         "parameters": [
           {
             "name": "period",
@@ -12410,7 +12410,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns the ended runs of the schedules that the caller reaches over one period and the period before it: how many there were, how many failed and how long the longest took, over time and for at most 20 schedules. What was not measured is null and never zero.",
+        "description": "Returns the ended runs of the schedules that the caller reaches over one period and the period before it: how many there were, how many failed and how long the longest took, over time and for at most 50 schedules. What was not measured is null and never zero.",
         "parameters": [
           {
             "name": "period",
@@ -53091,7 +53091,7 @@
             "properties": {
               "found": {
                 "type": "array",
-                "maxItems": 20,
+                "maxItems": 50,
                 "items": {
                   "$ref": "#/components/schemas/InsightsCommand"
                 }
@@ -53121,7 +53121,7 @@
             "properties": {
               "found": {
                 "type": "array",
-                "maxItems": 20,
+                "maxItems": 50,
                 "items": {
                   "$ref": "#/components/schemas/InsightsCaller"
                 }
@@ -53370,7 +53370,7 @@
             "properties": {
               "found": {
                 "type": "array",
-                "maxItems": 20,
+                "maxItems": 50,
                 "items": {
                   "$ref": "#/components/schemas/InsightsSchedule"
                 }

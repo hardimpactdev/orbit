@@ -218,10 +218,10 @@ The commands that [`activity:list`](/api/activity/list) shows by default: change
 | Field | Meaning |
 | --- | --- |
 | `series` | `commands` in the groups `total` and `failed`, and `command_seconds` as the median (`p50`) and the 95th percentile (`p95`). Times are counted by command only, so with `by=caller` there are none. |
-| `commands.found` | At most 20 commands: those with most failures in the current window first, of these the one with the highest `p95`, then the most frequent. `other` has all commands after the first 128 and comes last. |
+| `commands.found` | At most 50 commands: those with most failures in the current window first, of these the one with the highest `p95`, then the most frequent. `other` has all commands after the first 128 and comes last. |
 | `errors` | The five most frequent codes of a command in the current window. |
 | `most_failures` | The caller for whom the command failed most often in the current window, with any code. |
-| `callers.found` | At most 20 callers in the same order, without times. `orbit` is the Hub itself, and `unknown` a request that was refused before its node was known. A renamed node is a new caller. |
+| `callers.found` | At most 50 callers in the same order, without times. `orbit` is the Hub itself, and `unknown` a request that was refused before its node was known. A renamed node is a new caller. |
 | `p50`, `p95` | As exact as the steps of the histogram, from a millisecond to a minute. A command that took longer counts as a minute. |
 | `change` | Counts compare when at least 95% of the hours of both windows are complete and the counter was there all the time. Times compare only between two complete windows. Nothing compares across a restored database. |
 
