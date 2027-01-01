@@ -325,26 +325,26 @@ impl ListQuery {
     }
 
     /// The order that the caller asked for, from its cursor on. A cursor belongs to one order.
-    fn order(&self, filter: &Filter<'_>) -> ApiResult<Order> {
-        let invalid = || ApiError::validation("cursor", "invalid cursor");
+    async fn order(&self, filter: &Filter<'_>) -> ApiResult<Order> {
         let cursor = self.cursor.as_deref();
-        match (self.sort.as_deref(), &filter.window) {
-            (Some("-duration"), _) => cursor.map_or_else(
-                || Ok(Order::longest()),
-                |cursor| Order::longest_after(&decode_cursor(cursor)?).ok_or_else(invalid),
-            ),
-            (Some(_), _) => Err(ApiError::validation("sort", "sort must be -duration")),
-            (None, Some(window)) => Ok(Order::Finished(
+        let nodes = filter.nodes.as_deref();
+        let order = match (self.sort.as_deref(), &filter.window, cursor) {
+            (Some("-duration"), _, None) => Some(Order::longest()),
+            (Some("-duration"), _, Some(cursor)) => {
+                Order::longest_after(&decode_cursor(cursor)?, nodes).await?
+            }
+            (Some(_), ..) => return Err(ApiError::validation("sort", "sort must be -duration")),
+            (None, Some(window), cursor) => Some(Order::Finished(
                 cursor
                     .map(|cursor| finished_place(cursor, window))
                     .transpose()?,
             )),
-            (None, None) => Ok(Order::Newest(
-                cursor
-                    .map(|cursor| decode_cursor(cursor)?.parse().map_err(|_| invalid()))
-                    .transpose()?,
-            )),
-        }
+            (None, None, None) => Some(Order::Newest(None)),
+            (None, None, Some(cursor)) => {
+                Order::newest_after(&decode_cursor(cursor)?, nodes).await?
+            }
+        };
+        order.ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))
     }
 }
 
@@ -357,9 +357,9 @@ async fn list(
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let mut filter = q.filter()?;
-    let order = q.order(&filter)?;
     let reached = crate::access::reached_nodes(&state, &caller).await?;
     filter.nodes = operation_list::nodes(reached.as_deref(), q.node.as_deref()).await?;
+    let order = q.order(&filter).await?;
     let mut rows = operation_list::list(&filter, &order, limit + 1).await?;
     let more = rows.len() > limit;
     rows.truncate(limit);

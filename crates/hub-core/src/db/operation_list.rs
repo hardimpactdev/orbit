@@ -94,7 +94,7 @@ macro_rules! called {
 const COLUMNS: &str = concat!(
     "rowid, finished_at, duration_ms, id, COALESCE((SELECT name FROM node_names n WHERE n.id = operations.node), node),
      kind, status, target_type, target_id,
-     CASE target_type WHEN 'node' THEN (SELECT name FROM node_names t WHERE t.id = target_id) WHEN 'instance' THEN ",
+     CASE target_type WHEN 'node' THEN (SELECT name FROM nodes t WHERE t.id = target_id) WHEN 'instance' THEN ",
     called!("name", "instances", "id"),
     " WHEN 'process' THEN ",
     called!("name", "processes", "id"),
@@ -167,38 +167,64 @@ impl Order {
         }
     }
 
-    /// What a cursor holds to go on after `row`.
+    /// What a cursor holds to go on after `row`. It names the row: the rowid would tell how many others there are.
     pub fn position(&self, row: &Listed) -> String {
         match self {
-            Self::Newest(_) => row.rowid.to_string(),
+            Self::Newest(_) => row.operation.id.to_string(),
             Self::Finished(_) => row.finished_place().position(),
             Self::Longest { as_of, .. } => match row.duration_ms {
                 Some(ms) if row.finished_at.as_ref().is_some_and(|at| at <= as_of) => {
                     format!("longest|{as_of}|{ms}|{}", row.operation.id)
                 }
-                _ => format!("longest|{as_of}|{}", row.rowid),
+                _ => format!("longest|{as_of}|{}", row.operation.id),
             },
         }
     }
 
-    /// [`Order::Longest`] after the `position` of a cursor, if that is one of it.
-    pub fn longest_after(position: &str) -> Option<Self> {
-        let (as_of, place) = position.strip_prefix("longest|")?.split_once('|')?;
-        super::parse_time(as_of).ok()?;
-        let after = match place.split_once('|') {
-            None => LongestPlace::Open {
-                rowid: place.parse().ok()?,
-            },
-            Some((ms, id)) => LongestPlace::Ended {
-                duration_ms: ms.parse().ok()?,
-                id: id.parse::<Uuid>().ok()?.to_string(),
-            },
+    /// [`Order::Newest`] after the `position` of a cursor, if that is an Operation on `nodes`.
+    pub async fn newest_after(position: &str, nodes: Option<&[String]>) -> Result<Option<Self>> {
+        let rowid = accepted(position, nodes).await?;
+        Ok(rowid.map(|rowid| Self::Newest(Some(rowid))))
+    }
+
+    /// [`Order::Longest`] after the `position` of a cursor, if that is one of it and names an Operation on `nodes`.
+    pub async fn longest_after(position: &str, nodes: Option<&[String]>) -> Result<Option<Self>> {
+        let held = position
+            .strip_prefix("longest|")
+            .and_then(|held| held.split_once('|'))
+            .filter(|(as_of, _)| super::parse_time(as_of).is_ok());
+        let Some((as_of, place)) = held else {
+            return Ok(None);
         };
-        Some(Self::Longest {
+        let after = match place.split_once('|') {
+            None => accepted(place, nodes)
+                .await?
+                .map(|rowid| LongestPlace::Open { rowid }),
+            Some((ms, id)) => {
+                ms.parse()
+                    .ok()
+                    .zip(id.parse::<Uuid>().ok())
+                    .map(|(duration_ms, id)| LongestPlace::Ended {
+                        duration_ms,
+                        id: id.to_string(),
+                    })
+            }
+        };
+        Ok(after.map(|after| Self::Longest {
             as_of: as_of.to_owned(),
             after: Some(after),
-        })
+        }))
     }
+}
+
+/// The rowid of Operation `id`, if it is on `nodes`.
+async fn accepted(id: &str, nodes: Option<&[String]>) -> Result<Option<i64>> {
+    sql("SELECT rowid FROM operations
+         WHERE id = ?1 AND (?2 IS NULL OR node IN (SELECT value FROM json_each(?2)))")?
+    .bind(id)
+    .bind(nodes.map(json_list).transpose()?)
+    .scalar::<i64>()
+    .await
 }
 
 impl Listed {
@@ -318,13 +344,44 @@ impl Search {
     }
 }
 
-/// The index that leads to what few Operations have in common, if `f` asks for that.
-fn narrow(f: &Filter<'_>) -> Option<&'static str> {
-    match (f.target, f.error_code) {
+/// The search for `f`, the index that leads to it, and the lanes it goes through: what few Operations have in common, or else
+/// each status and time when `ended`, and each node. A page and its count take the same path.
+fn path(f: &Filter<'_>, ended: bool) -> Result<(Search, &'static str, Vec<String>)> {
+    let nodes = f.nodes.as_deref();
+    let narrow = match (f.target, f.error_code) {
         (Some(_), _) => Some("INDEXED BY operations_target"),
         (None, Some(_)) => Some("INDEXED BY operations_error"),
         (None, None) => None,
+    };
+    let mut search = Search::matching(f, ended && narrow.is_none());
+    if let Some(index) = narrow {
+        search.on(nodes)?;
+        return Ok((search, index, Vec::new()));
     }
+    let mut lanes = Vec::new();
+    if ended {
+        let statuses = match f.status {
+            Some(status) => vec![status.as_str()],
+            None => [Status::Succeeded, Status::Failed, Status::Cancelled]
+                .map(Status::as_str)
+                .to_vec(),
+        };
+        let statuses = search.text(json_list(&statuses)?);
+        search.conditions.push("status = s.value".to_owned());
+        lanes.push(format!("json_each({statuses}) s"));
+    }
+    if let Some(nodes) = nodes {
+        let nodes = search.text(json_list(nodes)?);
+        search.conditions.push("node = n.value".to_owned());
+        lanes.push(format!("json_each({nodes}) n"));
+    }
+    let index = match (ended, nodes) {
+        (true, None) => "INDEXED BY operations_finished",
+        (true, Some(_)) => "INDEXED BY operations_node_finished",
+        (false, None) => "",
+        (false, Some(_)) => "INDEXED BY operations_node_accepted",
+    };
+    Ok((search, index, lanes))
 }
 
 /// What `node` of the Operations that a caller finds may hold: those of the nodes it has `reached`, if it does not reach all, and
@@ -363,56 +420,20 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
     let nodes = f.nodes.as_deref();
     match order {
         Order::Newest(before) => {
-            let mut search = Search::matching(f, false);
+            let (mut search, index, lanes) = path(f, false)?;
             if let Some(before) = before {
                 let before = search.number(*before);
                 search.conditions.push(format!("rowid < {before}"));
             }
-            let (index, lanes) = match (narrow(f), nodes) {
-                (None, Some(nodes)) => {
-                    let nodes = search.text(json_list(nodes)?);
-                    search.conditions.push("node = n.value".to_owned());
-                    (
-                        "INDEXED BY operations_node_accepted",
-                        vec![format!("json_each({nodes}) n")],
-                    )
-                }
-                (index, _) => {
-                    search.on(nodes)?;
-                    (index.unwrap_or_default(), Vec::new())
-                }
-            };
             search.rows(index, &lanes, NEWEST, limit).await
         }
         Order::Finished(after) => {
-            let narrow = narrow(f);
-            let mut search = Search::matching(f, narrow.is_none());
+            let (mut search, index, lanes) = path(f, true)?;
             if let Some(after) = after {
                 let (at, id) = (search.text(&after.at), search.text(&after.id));
                 search.conditions.push(format!(
                     "finished_at <= {at} AND (finished_at < {at} OR id < {id})"
                 ));
-            }
-            if let Some(index) = narrow {
-                search.on(nodes)?;
-                return search.rows(index, &[], ENDED, limit).await;
-            }
-            // The index has the time after the status, and after the node.
-            let statuses = match f.status {
-                Some(status) => vec![status.as_str()],
-                None => [Status::Succeeded, Status::Failed, Status::Cancelled]
-                    .map(Status::as_str)
-                    .to_vec(),
-            };
-            let statuses = search.text(json_list(&statuses)?);
-            search.conditions.push("status = s.value".to_owned());
-            let mut lanes = vec![format!("json_each({statuses}) s")];
-            let mut index = "INDEXED BY operations_finished";
-            if let Some(nodes) = nodes {
-                let nodes = search.text(json_list(nodes)?);
-                search.conditions.push("node = n.value".to_owned());
-                lanes.push(format!("json_each({nodes}) n"));
-                index = "INDEXED BY operations_node_finished";
             }
             search.rows(index, &lanes, ENDED, limit).await
         }
@@ -457,12 +478,15 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
 
 /// How many Operations match `f`, up to [`MOST_COUNTED`], and whether there are more.
 pub async fn total(f: &Filter<'_>) -> Result<(usize, bool)> {
-    let mut search = Search::matching(f, false);
-    search.on(f.nodes.as_deref())?;
+    let (mut search, mut index, mut lanes) = path(f, f.window.is_some() || f.status.is_some())?;
+    if index.is_empty() {
+        index = "INDEXED BY operations_duration";
+    }
+    lanes.push(format!("operations {index}"));
     let limit = search.number(MOST_COUNTED as i64 + 1);
     let text = format!(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM operations {} WHERE {} LIMIT {limit})",
-        narrow(f).unwrap_or("INDEXED BY operations_duration"),
+        "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE {} LIMIT {limit})",
+        lanes.join(" CROSS JOIN "),
         search.conditions()
     );
     let rows = search.select(text).await?;

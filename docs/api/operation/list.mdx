@@ -20,7 +20,7 @@ description: "List Operations with their target, step and error code, narrowed, 
 - **Total**: `meta.total` is how many Operations match on all pages, counted up to 1,000. `meta.total_capped` is `true` when there are more.
 - **Polling**: While `status` is `queued` or `running`, `poll_after_seconds` starts at `2` seconds, increases by `1` every `10` seconds after the first `10` seconds, and caps at `15` seconds (`min(15, 2 + max(0, elapsed - 10) / 10)`). Once `status` is `succeeded`, `cancelled` or `failed`, `poll_after_seconds` is `null`.
 - **Resumed and interrupted Operations.** Recovered Operations keep their UUID. Check `status=queued` and `status=running` separately for open work. Use `status=failed` and inspect the error for `operation.interrupted` before deciding whether to retry. See [recovery rules](/concepts/operations#durable-operations).
-- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page. A cursor belongs to the order it came from.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page. A cursor belongs to the order it came from. It is invalid once the Operation that it names is gone from the history: start again without it.
 - **Errors**: Each `error` is redacted as in [operation:show](/api/operation/show).
 
 ## Flow

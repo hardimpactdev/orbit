@@ -34,6 +34,7 @@
       "    %%> - reads matching Operation rows from SQLite newest first, fetching one extra row to detect another page",
       "    %%> - in a span without `sort`, the last one to finish comes first and those that finished at once are ordered by ID. The cursor is that place, so no page repeats or misses a row. An index by status and time leads to it",
       "    %%> - by duration, those that took equally long are ordered by ID. The cursor also holds when the first page was read: one that ends later keeps its place among those that had not ended, so no page repeats it",
+      "    %%> - newest first, and among those that had not ended, the cursor names the last Operation shown and its place is looked up. It tells nothing of others between, and one whose Operation is gone is invalid (`422`)",
       "    %%> - names each target as it is called now. One that was deleted, has no name of its own (a task, several nodes) or whose number another record has since keeps its reference with a null `name`",
       "    %%> - counts the matches up to 1,000",
       "    %%> Errors:",

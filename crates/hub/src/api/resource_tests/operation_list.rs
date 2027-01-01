@@ -612,12 +612,20 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
     .statement()
     .await
     .unwrap();
+    // The failures of six minutes, and all that ended in the first of the two and a half hours.
+    let failures =
+        "&status=failed&finished_from=2026-12-01T00:00:00Z&finished_before=2026-12-01T00:06:00Z";
+    let first_hour = "finished_from=2026-12-01T00:00:00Z&finished_before=2026-12-01T01:00:00Z";
     for (peer, query, total, capped) in [
         (SERVING_IP, "", 1000, true),
         (SERVING_IP, "&status=failed", 1000, true),
         (SERVING_IP, "&target_type=instance&target_id=7", 200, false),
         (MINI, "", 1000, true),
         (MINI, "&error_code=synthetic.1", 143, false),
+        (SERVING_IP, "&status=running", 0, false),
+        (SERVING_IP, failures, 215, false),
+        (MINI, failures, 47, false),
+        (MINI, &format!("&{first_hour}"), 812, false),
     ] {
         let body = read(&app, peer, &format!("?limit=200{query}")).await;
         assert_eq!(body["meta"]["total"], total, "{query}");
@@ -637,13 +645,14 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
         || Some("2026-12-01T00:00:00Z".parse().unwrap().."2026-12-02T00:00:00Z".parse().unwrap());
     let target = Some(("instance", "50"));
     let code = Some("synthetic.1");
-    for (filter, order, index) in [
+    for (filter, order, paged, counted) in [
         (
             Filter {
                 nodes: some(),
                 ..Filter::default()
             },
             Order::Newest(None),
+            "operations_node_accepted (node=?",
             "operations_node_accepted (node=?",
         ),
         (
@@ -654,6 +663,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
             },
             Order::Newest(None),
             "operations_target (target_type=? AND target_id=?",
+            "operations_target (target_type=? AND target_id=?",
         ),
         (
             Filter {
@@ -661,6 +671,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
                 ..Filter::default()
             },
             Order::Newest(None),
+            "operations_error (error_code=?",
             "operations_error (error_code=?",
         ),
         (
@@ -670,6 +681,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
             },
             Order::Newest(None),
             "operations_status (status=?",
+            "operations_finished (status=?",
         ),
         (
             Filter {
@@ -677,6 +689,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
                 ..Filter::default()
             },
             Order::Finished(None),
+            "operations_finished (status=? AND finished_at>? AND finished_at<?",
             "operations_finished (status=? AND finished_at>? AND finished_at<?",
         ),
         (
@@ -687,6 +700,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
             },
             Order::Finished(None),
             "operations_node_finished (node=? AND status=? AND finished_at>? AND finished_at<?",
+            "operations_node_finished (node=? AND status=? AND finished_at>? AND finished_at<?",
         ),
         (
             Filter {
@@ -696,11 +710,13 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
             },
             Order::Finished(None),
             "operations_target (target_type=? AND target_id=?",
+            "operations_target (target_type=? AND target_id=?",
         ),
         (
             Filter::default(),
             Order::longest(),
             "operations_duration (duration_ms>?",
+            "SCAN operations USING COVERING INDEX operations_duration",
         ),
         (
             Filter {
@@ -710,43 +726,138 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
             },
             Order::longest(),
             "operations_duration (duration_ms>?",
+            "operations_node_accepted (node=?",
+        ),
+        (
+            Filter {
+                status: Some(Status::Failed),
+                window: window(),
+                ..Filter::default()
+            },
+            Order::Finished(None),
+            "operations_finished (status=? AND finished_at>? AND finished_at<?",
+            "operations_finished (status=? AND finished_at>? AND finished_at<?",
+        ),
+        (
+            Filter {
+                status: Some(Status::Failed),
+                window: window(),
+                nodes: some(),
+                ..Filter::default()
+            },
+            Order::Finished(None),
+            "operations_node_finished (node=? AND status=? AND finished_at>? AND finished_at<?",
+            "operations_node_finished (node=? AND status=? AND finished_at>? AND finished_at<?",
+        ),
+        (
+            Filter {
+                status: Some(Status::Running),
+                nodes: some(),
+                ..Filter::default()
+            },
+            Order::Newest(None),
+            "operations_node_accepted (node=?",
+            "operations_node_finished (node=? AND status=?",
         ),
     ] {
         statements.lock().unwrap().clear();
         let rows = operation_list::list(&filter, &order, 201).await.unwrap();
-        assert!(!rows.is_empty() || filter.status.is_some(), "{filter:?}");
+        let open = filter.status == Some(Status::Running);
+        assert!(!rows.is_empty() || open, "{filter:?}");
+        let page = std::mem::take(&mut *statements.lock().unwrap());
         operation_list::total(&filter).await.unwrap();
-        let statements = std::mem::take(&mut *statements.lock().unwrap());
-        let mut plans = Vec::new();
-        for statement in &statements {
-            let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
-            let mut query = db::sql(Box::leak(explain)).unwrap();
-            for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
-                query = query.bind(None::<String>);
+        let count = std::mem::take(&mut *statements.lock().unwrap());
+        assert_eq!(count.len(), 1);
+        // Each on its own: a page that seeks says nothing of its count.
+        for (statements, index) in [(&page, paged), (&count, counted)] {
+            let mut plans = Vec::new();
+            for statement in statements {
+                let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
+                let mut query = db::sql(Box::leak(explain)).unwrap();
+                for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
+                    query = query.bind(None::<String>);
+                }
+                let plan = query.select().await.unwrap();
+                plans.extend(plan.iter().map(|row| row.try_get::<String>(3).unwrap()));
             }
-            let plan = query.select().await.unwrap();
-            plans.extend(plan.iter().map(|row| row.try_get::<String>(3).unwrap()));
+            assert!(
+                plans.iter().any(|step| step.contains(index)),
+                "{filter:?} {order:?} by {index}: {plans:#?}"
+            );
+            // Only the count of everything walks an index, and it stops at its bound.
+            let walks = |step: &String| step.starts_with("SCAN operations") || step == "SCAN o";
+            assert!(
+                index.starts_with("SCAN") || !plans.iter().any(walks),
+                "{filter:?} {order:?}: {plans:#?}"
+            );
         }
-        assert!(
-            plans.iter().any(|step| step.contains(index)),
-            "{filter:?} {order:?}: {plans:#?}"
-        );
-        assert!(
-            !plans
-                .iter()
-                .any(|step| step == "SCAN operations" || step == "SCAN o"),
-            "{plans:#?}"
-        );
         // What is long is in the order of its index: nothing sorts all of it.
         if matches!(order, Order::Longest { .. }) {
-            let statement = statements
-                .iter()
-                .find(|one| one.contains("duration_ms DESC"))
-                .unwrap();
+            let statement = page.iter().find(|one| one.contains("duration_ms DESC"));
+            let statement = statement.unwrap();
             assert!(
                 statement.contains("INDEXED BY operations_duration"),
                 "{statement}"
             );
+        }
+    }
+}
+
+/// Between the Operations that a limited reader finds are others. Its cursors name what it was shown, and never how many came
+/// between.
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
+    fleet(&app).await;
+    let mut own = Vec::new();
+    let mut hidden = Uuid::nil();
+    for between in [0, 2, 1, 3] {
+        for _ in 0..between {
+            hidden = past("shark", "node.action", "running", 10, None).await;
+        }
+        own.push(past("sabre", "node.action", "running", 10, None).await);
+    }
+    own.reverse();
+    let text = |cursor: &str| -> String {
+        let bytes = (0..cursor.len()).step_by(2);
+        bytes
+            .map(|at| char::from(u8::from_str_radix(&cursor[at..at + 2], 16).unwrap()))
+            .collect()
+    };
+    for sort in ["", "&sort=-duration"] {
+        let (mut found, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let body = read(&app, MINI, &format!("?limit=1{sort}{cursor}")).await;
+            assert_eq!(body["meta"]["total"], 4);
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            let held = text(next);
+            let held: Vec<&str> = held.split('|').collect();
+            let last = found.last().unwrap().to_string();
+            match held[..] {
+                [id] if sort.is_empty() => assert_eq!(id, last),
+                ["longest", _, id] if !sort.is_empty() => assert_eq!(id, last),
+                _ => panic!("{sort}: {held:?}"),
+            }
+            cursor = format!("&cursor={next}");
+        }
+        assert_eq!(found, own, "{sort}");
+    }
+    // One that it was not shown is no place in its list, and neither is a cursor from before.
+    for place in [hidden.to_string(), Uuid::new_v4().to_string(), "3".into()] {
+        for (sort, place) in [
+            ("", place.clone()),
+            (
+                "&sort=-duration",
+                format!("longest|{}|{place}", db::ts(Utc::now())),
+            ),
+        ] {
+            let cursor: String = place.bytes().map(|byte| format!("{byte:02x}")).collect();
+            let uri = format!("/api/v1/operations?limit=1{sort}&cursor={cursor}");
+            let (status, body) = from(&app, MINI, Method::GET, &uri).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{place}: {body}");
+            assert!(body["error"]["details"]["cursor"].is_array(), "{body}");
         }
     }
 }
