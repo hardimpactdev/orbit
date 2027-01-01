@@ -289,17 +289,23 @@ pub(crate) async fn undecided(
     stored(&row).map(Some)
 }
 
+/// Why run `run` of `task` did not end well, or `None` when it did.
+pub(crate) async fn ended_badly(task: i64, run: &str) -> HostResult<Option<TurnFailureReason>> {
+    let reason = sql("SELECT reason FROM task_turn_failures
+         WHERE task_id = ?1 AND run_id = ?2 AND outcome <> 'settled'")?
+    .bind(task)
+    .bind(run)
+    .scalar::<String>()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(reason.as_deref().map(TurnFailureReason::parse))
+}
+
 /// Whether Orbit gave run `run` of `task` up, rather than Conn reporting how it ended: the run can still go on there.
 pub(crate) async fn given_up(task: i64, run: &str) -> HostResult<bool> {
-    let reason = sql("SELECT reason FROM task_turn_failures WHERE task_id = ?1 AND run_id = ?2")?
-        .bind(task)
-        .bind(run)
-        .scalar::<String>()
-        .await
-        .map_err(crate::database_error)?;
-    Ok(reason.is_some_and(|reason| {
+    Ok(ended_badly(task, run).await?.is_some_and(|reason| {
         matches!(
-            TurnFailureReason::parse(&reason),
+            reason,
             TurnFailureReason::Stalled
                 | TurnFailureReason::Unconfirmed
                 | TurnFailureReason::InstanceUnavailable

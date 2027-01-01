@@ -816,11 +816,34 @@ pub struct DeliveredTask {
     /// out, and an older agent or Conn Server drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_agent: Option<DeliveredAgent>,
+    /// The turn that this event brings the result of. Its task instance sleeps, so Conn Server cannot read it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_agent: Option<FinishedAgent>,
     /// RFC 3339 in UTC with nine fraction digits.
     pub updated_at: String,
 }
 
-/// The task agent's turn that runs now: the run and thread on the task instance's own Conn Server.
+/// An agent turn that ended, with what it left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishedAgent {
+    #[serde(flatten)]
+    pub agent: DeliveredAgent,
+    pub status: TurnEnd,
+    /// The run's last reply, redacted, or why there is none.
+    pub summary: String,
+}
+
+/// How the run of a [`FinishedAgent`] ended, in Conn's words for a delegated task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEnd {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// A task agent's turn: the run and thread on the task instance's own Conn Server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveredAgent {
@@ -979,9 +1002,19 @@ mod tests {
             "run:t2:1"
         );
         assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        let mut ended = wire["task"]["activeAgent"].clone();
         wire["task"]["activeAgent"] = serde_json::Value::Null;
-        let delivery: TaskDelivery = serde_json::from_value(wire).unwrap();
+        let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(delivery.task.active_agent, None);
+        assert_eq!(delivery.task.finished_agent, None);
+
+        ended["status"] = "completed".into();
+        ended["summary"] = "The menu is fixed.".into();
+        wire["task"]["finishedAgent"] = ended.clone();
+        let delivery: TaskDelivery = serde_json::from_value(wire).unwrap();
+        let finished = delivery.task.finished_agent.unwrap();
+        assert_eq!(finished.status, TurnEnd::Completed);
+        assert_eq!(serde_json::to_value(finished).unwrap(), ended);
     }
 
     #[test]

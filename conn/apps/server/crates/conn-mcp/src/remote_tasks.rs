@@ -315,30 +315,67 @@ impl McpService {
 
     /// Attaches the agent turn `turn` that the Hub's delivery `sync` names to its owner thread
     /// `parent`, and follows it: its end wakes the thread as any remote task's does. `false` when
-    /// it would wake nobody, so the Hub has to: this server reaches no such environment, or the
-    /// engine refused it ([`conn_engine::Engine::attach_orbit_agent`]). The thread there is not
-    /// told: Orbit started it, and a thread delegated from another one is none of its agents.
+    /// it would wake nobody, so the Hub has to: Orbit lists no such environment here, or the
+    /// engine refused it ([`conn_engine::Engine::attach_orbit_agent`]). An error says nothing
+    /// about the turn: the Hub sends the delivery again. The thread there is not told: Orbit
+    /// started it, and a thread delegated from another one is none of its agents.
     pub async fn attach_orbit_agent(
         self: &Arc<Self>,
         parent: &str,
         sync: &conn_engine::OrbitTaskSync,
         turn: &conn_engine::OrbitAgentTurn,
     ) -> Result<bool, String> {
-        let Some(peers) = self.links() else {
-            return Ok(false);
+        let engine = &self.config.engine;
+        // A turn the thread follows needs nothing from Orbit, so no failure there revokes it.
+        let label = match turn.followed(&engine.subagent_rows(parent).await?) {
+            Some(row) => row["remoteChild"]["label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            None => {
+                let Some(peers) = self.links() else {
+                    return Ok(false);
+                };
+                let Some(link) = peers.get(&turn.environment_id).await? else {
+                    return Ok(false);
+                };
+                link.label
+            }
         };
-        let Some(link) = peers.get(&turn.environment_id).await? else {
-            return Ok(false);
-        };
-        let task = self
-            .config
-            .engine
-            .attach_orbit_agent(parent, sync, turn, &link.label)
+        let task = engine
+            .attach_orbit_agent(parent, sync, turn, &label)
             .await?;
         if let Some(task) = &task {
             self.follow_remote_task(parent, task);
         }
         Ok(task.is_some())
+    }
+
+    /// Ends the task that follows `turn` with the result the Hub read before the task instance
+    /// went to sleep: its follower cannot read it there any more, and Conn wakes no instance.
+    /// The first result stands, so nothing changes when the follower was faster, and nothing
+    /// when the thread does not follow the turn.
+    pub async fn finish_orbit_agent(
+        &self,
+        parent: &str,
+        turn: &conn_engine::OrbitAgentTurn,
+        status: &str,
+        result: &str,
+    ) -> Result<(), String> {
+        let rows = self.config.engine.subagent_rows(parent).await?;
+        let Some(task) = turn
+            .followed(&rows)
+            .filter(|row| row["result"].is_null())
+            .and_then(|row| row["id"].as_str())
+        else {
+            return Ok(());
+        };
+        self.complete_remote(parent, task, status, result, Some("ran-out"), None, None)
+            .await
+            .map_err(|step| match step {
+                Step::Defect(message) => message,
+                Step::Peer(failure) => failure.message,
+            })
     }
 
     /// The parent thread's projection, or `None` when it is gone.
@@ -417,19 +454,25 @@ impl McpService {
             .await
     }
 
-    /// Stops the task's thread there as its Stop button does. `key` names the stop, so each is
-    /// recorded there once however often it is sent.
+    /// Stops the work of the task `row` in its thread there as its Stop button does. `key` names
+    /// the stop, so each is recorded there once however often it is sent. An Orbit agent's task
+    /// is one run of a thread that Orbit goes on using, so the stop names that run and passes
+    /// over any other.
     async fn stop_there(
         &self,
         scope: &Scope,
-        remote: &Value,
+        row: &Value,
         key: &str,
         reason: Option<&str>,
     ) -> Result<(), PeerFailure> {
+        let remote = &row["remoteChild"];
         let thread = remote["threadId"].as_str().unwrap_or_default();
         let mut args = Map::new();
         args.insert("threadId".into(), json!(thread));
         args.insert("stop".into(), json!(true));
+        if conn_engine::is_orbit_run(row) && remote["runId"].is_string() {
+            args.insert("runId".into(), remote["runId"].clone());
+        }
         if let Some(reason) = reason {
             args.insert("reason".into(), json!(reason));
         }
@@ -794,7 +837,7 @@ impl McpService {
                 Some(run) => format!("{count}:{run}"),
                 None => count,
             };
-            match self.stop_there(&scope, &remote, &key, None).await {
+            match self.stop_there(&scope, &row, &key, None).await {
                 Ok(()) => {}
                 // Its thread there runs above what this side may touch; no retry changes that.
                 Err(failure) if is_mode_refusal(&failure) => eprintln!(
@@ -1344,7 +1387,8 @@ pub(crate) async fn delegate(
             eprintln!("conn-mcp: could not record a remote task: {error}");
             // Nothing here follows a thread the task was never recorded for, so stop it there.
             let scope = service.follow_scope(&caller.thread_id, thread);
-            let _ = service.stop_there(&scope, &remote, "stop", None).await;
+            let unrecorded = json!({"remoteChild": remote});
+            let _ = service.stop_there(&scope, &unrecorded, "stop", None).await;
             return Err(fail(
                 "orchestration_error",
                 "Unable to record the delegated task.",
@@ -1584,7 +1628,9 @@ pub(crate) async fn answered(cx: &Cx<'_>, environment: &str, request: &Args) {
 }
 
 /// `RemoteDelegation.followUp`: a forwarded send that started or queued a run on the thread of
-/// one of this thread's finished tasks there is a new task. Any other send returns as it came.
+/// one of this thread's finished tasks there is a new task. So is a run queued behind one of an
+/// Orbit agent's that still goes on: that task is its own run only. Any other send returns as it
+/// came.
 pub(crate) async fn follow_up(
     cx: &Cx<'_>,
     environment: &str,
@@ -1604,19 +1650,22 @@ pub(crate) async fn follow_up(
         row["remoteChild"]["environmentId"] == environment
             && row["remoteChild"]["threadId"] == sent["threadId"]
     };
-    let Some(finished) = parent["subagents"]
+    let earlier = |row: &Value| {
+        !row["result"].is_null()
+            || (conn_engine::is_orbit_run(row)
+                && row["remoteChild"]["runId"].is_string()
+                && row["remoteChild"]["runId"] != sent["runId"])
+    };
+    let Some(earlier) = parent["subagents"]
         .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| there(row) && !row["result"].is_null())
-        })
+        .and_then(|rows| rows.iter().find(|row| there(row) && earlier(row)))
         .cloned()
     else {
         return Ok(sent);
     };
     // Bound as a follow-up here is: a background caller's foreground run may have ended.
     let owner = follow_up_owner_run(&parent);
-    let (Some(owner), false) = (owner, finished["model"].is_null()) else {
+    let (Some(owner), false) = (owner, earlier["model"].is_null()) else {
         return Ok(sent);
     };
     if owner["rootNodeId"].is_null() {
@@ -1636,21 +1685,21 @@ pub(crate) async fn follow_up(
         "parentRunId": owner["id"],
         "parentNodeId": owner["rootNodeId"],
         "task": request.get("message").cloned().unwrap_or(Value::Null),
-        "driver": finished["driver"],
+        "driver": earlier["driver"],
         "modelSelection": {
-            "instanceId": finished["providerInstanceId"],
-            "model": finished["model"],
+            "instanceId": earlier["providerInstanceId"],
+            "model": earlier["model"],
         },
         "remoteChild": {
             "environmentId": environment,
             "threadId": sent["threadId"],
-            "label": finished["remoteChild"]["label"],
+            "label": earlier["remoteChild"]["label"],
             "runId": sent["runId"],
         },
         "completionWake": "always",
     });
-    if finished["title"].is_string() {
-        command["title"] = finished["title"].clone();
+    if earlier["title"].is_string() {
+        command["title"] = earlier["title"].clone();
     }
     let service = cx.service;
     let recorded = service.config.engine.remote_task(command).await;
@@ -1712,6 +1761,13 @@ pub(crate) async fn cancel(cx: &Cx<'_>, parent: &str, row: &Value, args: &Args) 
     let service = cx.service;
     let remote = remote_child(row).cloned().unwrap_or(Value::Null);
     let task = row["id"].as_str().unwrap_or_default();
+    // The thread let it go, or it was one run of an Orbit agent that is over: whatever its thread
+    // there does now is another owner's, or another task's.
+    if row["detachedAt"].is_string()
+        || (row["result"].is_string() && conn_engine::is_orbit_run(row))
+    {
+        return Ok(json!({"taskId": task, "status": row["status"]}));
+    }
     let reason = args.get("reason").and_then(Value::as_str);
     let thread = match cx.projection(parent).await {
         Ok(p) => p["thread"].clone(),
@@ -1730,11 +1786,7 @@ pub(crate) async fn cancel(cx: &Cx<'_>, parent: &str, row: &Value, args: &Args) 
     let count = remote["stopCount"].as_u64();
     if let Some(result) = row["result"].as_str() {
         // Best effort: the result stands whether or not the stop gets there.
-        if service
-            .stop_there(&scope, &remote, &key, reason)
-            .await
-            .is_ok()
-        {
+        if service.stop_there(&scope, row, &key, reason).await.is_ok() {
             let _ = service
                 .complete_remote(
                     parent,
@@ -1756,7 +1808,7 @@ pub(crate) async fn cancel(cx: &Cx<'_>, parent: &str, row: &Value, args: &Args) 
     // A link that is gone or a machine that is down still cancels the task here; its
     // follower keeps trying to stop it there, across restarts.
     let unstopped = service
-        .stop_there(&scope, &remote, &key, reason)
+        .stop_there(&scope, row, &key, reason)
         .await
         .err()
         .map(|failure| failure.message);

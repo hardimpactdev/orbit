@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use crate::{
     SLUG,
-    model::AttentionReason,
+    model::{AttentionReason, TaskStatus},
     owner::Owner,
     store::{self, sql},
     tasks,
@@ -254,26 +254,32 @@ async fn send_all(owner: &Owner) -> HostResult<()> {
 /// The owner's first pending row, as the event Conn Server takes, and how often it failed.
 async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
     loop {
-        let Some((event, attempts, queued, superseded)) = first(owner).await? else {
+        let Some(row) = first(owner).await? else {
             return Ok(None);
         };
+        let event = row.event;
         // Settlement still belongs to the old owner, even after deletion or reassignment.
         if matches!(
             event.event_kind,
             TaskEventKind::Merged | TaskEventKind::Cancelled | TaskEventKind::OwnerUnbound
         ) {
-            return Ok(Some((event, attempts)));
+            return Ok(Some((event, row.attempts)));
         }
-        if !superseded
-            && let Some(row) = owned(owner, event.task.task_id).await?
-            && row.created_at <= queued
-            && !tasks::status_of(&row)?.ended()
+        if !row.superseded
+            && let Some(task) = told_owner(owner, event.task.task_id).await?
+            && task.created_at <= row.queued
         {
-            if super::facts::live(&row, event.event_kind, &event.task, queued).await? {
-                return Ok(Some((event, attempts)));
+            // What waits about a turn goes out before a merge that came meanwhile. A cancel took it back.
+            if row.turn && tasks::status_of(&task)? == TaskStatus::Completed {
+                return Ok(Some((event, row.attempts)));
             }
-            if event.event_kind == TaskEventKind::TurnStalled {
-                super::release_obsolete_stall(&row, queued).await?;
+            if task.ended_at.is_none() && !tasks::status_of(&task)?.ended() {
+                if super::facts::live(&task, event.event_kind, &event.task, row.queued).await? {
+                    return Ok(Some((event, row.attempts)));
+                }
+                if event.event_kind == TaskEventKind::TurnStalled {
+                    super::release_obsolete_stall(&task, row.queued).await?;
+                }
             }
         }
         sql("DELETE FROM task_deliveries WHERE sequence = ?1 AND state = 'pending'")?
@@ -284,17 +290,30 @@ async fn next(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32)>> {
     }
 }
 
+/// A pending row.
+struct Pending {
+    event: TaskDelivery,
+    attempts: u32,
+    queued: DateTime<Utc>,
+    /// A later row says all that this one does.
+    superseded: bool,
+    /// It tells an agent turn, or brings its result.
+    turn: bool,
+}
+
 /// Older queues can repeat the same wake. Only the last stall can name the current run.
 /// A stale wake can follow the only ownership snapshot or a still-open gate. Only a
 /// settlement supersedes a different kind without checking that the successor is live.
-async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<Utc>, bool)>> {
+/// Nothing supersedes a row about an agent turn.
+async fn first(owner: &Owner) -> HostResult<Option<Pending>> {
     let Some(row) = sql("SELECT sequence, kind, task, attempts, created_at,
-         EXISTS (SELECT 1 FROM task_deliveries n WHERE n.state = 'pending'
+         d.turn_run IS NULL AND EXISTS (SELECT 1 FROM task_deliveries n WHERE n.state = 'pending'
              AND n.environment_id = d.environment_id AND n.thread_id = d.thread_id
              AND n.task_id = d.task_id AND n.sequence > d.sequence
              AND (n.kind = d.kind OR n.kind IN ('merged', 'cancelled', 'owner_unbound'))),
-         EXISTS (SELECT 1 FROM task_delivery_states s WHERE s.task_id = d.task_id
-             AND s.environment_id = d.environment_id AND s.thread_id = d.thread_id AND s.attached_run = d.ended_run)
+         EXISTS (SELECT 1 FROM task_owner_turns t
+             WHERE t.task_id = d.task_id AND t.run_id = d.ended_run AND t.attached),
+         d.turn_run IS NOT NULL
          FROM task_deliveries d WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
          ORDER BY sequence LIMIT 1")?
     .bind(&owner.environment_id)
@@ -338,13 +357,13 @@ async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<
         ))
     };
     let (event, attempts) = read().map_err(crate::database_error)?;
-    let queued = store::parse_time(&row.try_get::<String>(4).map_err(store::Error::from)?)?;
-    Ok(Some((
+    Ok(Some(Pending {
         event,
         attempts,
-        queued,
-        row.try_get(5).map_err(store::Error::from)?,
-    )))
+        queued: store::parse_time(&row.try_get::<String>(4).map_err(store::Error::from)?)?,
+        superseded: row.try_get(5).map_err(store::Error::from)?,
+        turn: row.try_get(7).map_err(store::Error::from)?,
+    }))
 }
 
 /// Records what became of `event`. Answers whether the owner's next row may go.
@@ -375,21 +394,10 @@ async fn settle(
         }
     };
     let gone = tasks::transaction(async {
-        if let TaskDeliverReply::Delivered { attached, .. } = reply
+        if let TaskDeliverReply::Delivered { attached: true, .. } = reply
             && let Some(agent) = &event.task.active_agent
         {
-            // Also when a newer event replaced this one on its way: Conn has the subagent.
-            sql(
-                "UPDATE task_delivery_states SET attached_run = ?4
-                 WHERE task_id = ?1 AND environment_id = ?2 AND thread_id = ?3",
-            )?
-            .bind(task)
-            .bind(&owner.environment_id)
-            .bind(&owner.thread_id)
-            .bind(attached.then_some(agent.run_id.as_str()))
-            .statement()
-            .await
-            .map_err(store::Error::from)?;
+            super::turns::attached(task, &agent.run_id, event.sequence).await?;
         }
         let settled = sql("UPDATE task_deliveries SET state = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
              WHERE sequence = ?1 AND state = 'pending'")?
@@ -501,11 +509,18 @@ async fn reached(owner: &Owner, task: i64, over: &[AttentionReason]) -> HostResu
     Ok(())
 }
 
-/// The open task `task` while `owner` owns it.
-async fn owned(owner: &Owner, task: i64) -> HostResult<Option<store::Row>> {
+/// The task `task` while `owner` owns it, or owned it when it ended.
+async fn told_owner(owner: &Owner, task: i64) -> HostResult<Option<store::Row>> {
     Ok(store::get(task)
         .await?
-        .filter(|row| row.owner.as_ref() == Some(owner) && row.ended_at.is_none()))
+        .filter(|row| row.owner.as_ref() == Some(owner)))
+}
+
+/// The open task `task` while `owner` owns it.
+async fn owned(owner: &Owner, task: i64) -> HostResult<Option<store::Row>> {
+    Ok(told_owner(owner, task)
+        .await?
+        .filter(|row| row.ended_at.is_none()))
 }
 
 #[cfg(test)]

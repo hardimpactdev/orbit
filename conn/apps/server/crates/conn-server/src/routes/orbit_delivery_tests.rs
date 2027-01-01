@@ -1794,6 +1794,10 @@ mod tasks {
     struct TaskInstance {
         calls: Mutex<Vec<String>>,
         ended: tokio::sync::Semaphore,
+        /// The task is parked: its Conn Server answers nobody.
+        asleep: std::sync::atomic::AtomicBool,
+        /// Orbit does not list its environments now.
+        unlisted: std::sync::atomic::AtomicBool,
     }
 
     impl TaskInstance {
@@ -1801,6 +1805,8 @@ mod tasks {
             Arc::new(Self {
                 calls: Mutex::default(),
                 ended: tokio::sync::Semaphore::new(0),
+                asleep: Default::default(),
+                unlisted: Default::default(),
             })
         }
 
@@ -1819,7 +1825,11 @@ mod tasks {
             environment_id: &str,
         ) -> conn_engine::BoxFuture<'_, Result<Option<conn_mcp::LinkInfo>, String>> {
             let known = environment_id == "env-task";
+            let unlisted = self.unlisted.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                if unlisted {
+                    return Err("Orbit does not answer.".into());
+                }
                 Ok(known.then(|| conn_mcp::LinkInfo {
                     label: "Task copy".into(),
                     access: "full-access".into(),
@@ -1833,7 +1843,14 @@ mod tasks {
             call: conn_mcp::PeerCall,
         ) -> conn_engine::BoxFuture<'_, Result<Value, conn_mcp::PeerFailure>> {
             self.calls.lock().unwrap().push(call.tool.clone());
+            let asleep = self.asleep.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                if asleep {
+                    return Err(conn_mcp::PeerFailure {
+                        code: "orchestration_error".into(),
+                        message: "The Orbit Instance is asleep.".into(),
+                    });
+                }
                 let run = call.arguments.get("runId").cloned();
                 Ok(match call.tool.as_str() {
                     "conn_thread_wait" => {
@@ -2054,6 +2071,114 @@ mod tasks {
             rig.deliver(&invalid).await,
             (400, json!({"reason": "invalid_event"}))
         );
+    }
+
+    /// The result of the agent's run `run`, as the Hub read it before the task instance slept.
+    fn finished(rig: &Rig, key: &str, sequence: u64, run: u32, status: &str) -> Value {
+        let mut event = rig.turn_event(key, "state_changed", false, sequence, run);
+        let mut ended = event["task"]["activeAgent"].take();
+        ended["status"] = json!(status);
+        ended["summary"] = json!(format!("Summary of turn {run}."));
+        event["task"]["finishedAgent"] = ended;
+        event
+    }
+
+    /// The turn ends and the task parks while this server is away, so nothing can read the
+    /// agent's thread any more. The Hub's result wakes the owner, once, whether this server had
+    /// the subagent before the outage or hears of the turn only afterwards.
+    #[tokio::test]
+    async fn a_turn_that_ended_during_an_outage_wakes_the_owner_from_the_hubs_result() {
+        for known_before in [true, false] {
+            let instance = TaskInstance::new();
+            let mut rig = Rig::new().await.with_instance(&instance);
+            let mut ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+            if !known_before {
+                ready["task"]["activeAgent"] = Value::Null;
+            }
+            rig.deliver(&ready).await;
+            rig.until_idle().await;
+            let mcp = rig.state.deps.mcp.clone().unwrap();
+            mcp.stop_remote_tasks().await;
+            rig.engine().shutdown().await;
+            drop((mcp, rig.state));
+
+            instance
+                .asleep
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            rig = Rig::open(rig.dir, false).await.with_instance(&instance);
+            rig.state.deps.mcp.as_ref().unwrap().start_remote_tasks();
+            let accepted = rig.turn_event("turn:1", "state_changed", false, 2, 1);
+            assert_eq!(rig.deliver(&accepted).await, attached(false, true));
+            assert_eq!(rig.heard("Summary of turn 1.").await, 0);
+            let ended = finished(&rig, "turn:1:end", 3, 1, "completed");
+            for _ in 0..2 {
+                assert_eq!(rig.deliver(&ended).await, answer(false));
+            }
+            rig.until_heard("Summary of turn 1.").await;
+            // The task merges at once. What the turn said still reaches its owner.
+            let mut merged = sequenced(rig.event("m:1", "merged", true), 4);
+            merged["task"]["pullRequest"] = Value::Null;
+            assert_eq!(rig.deliver(&merged).await, answer(true));
+            rig.until_idle().await;
+            assert_eq!(
+                rig.heard("Summary of turn 1.").await,
+                1,
+                "known before: {known_before}"
+            );
+            let rows = rig.subagents().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["status"], "completed");
+            assert!(
+                instance.calls().iter().all(|tool| {
+                    ["conn_thread_read", "conn_thread_wait"].contains(&tool.as_str())
+                }),
+                "nothing woke or stopped the task instance"
+            );
+        }
+    }
+
+    /// The follower told the end already, or the thread never had the turn: a result changes
+    /// nothing. One that names no status is refused.
+    #[tokio::test]
+    async fn a_result_the_thread_has_already_or_never_asked_for_wakes_nobody() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        let ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+        rig.deliver(&ready).await;
+        instance.ended.add_permits(1);
+        rig.until_heard("Summary of turn 1.").await;
+        rig.until_idle().await;
+        for (sequence, run) in [(2, 1), (3, 2)] {
+            let event = finished(&rig, &format!("end:{run}"), sequence, run, "completed");
+            assert_eq!(rig.deliver(&event).await, answer(false));
+        }
+        assert_eq!(rig.heard("Summary of turn").await, 1);
+        assert_eq!(rig.subagents().await.len(), 1);
+        let odd = finished(&rig, "end:3", 4, 1, "asleep");
+        assert_eq!(
+            rig.deliver(&odd).await,
+            (400, json!({"reason": "invalid_event"}))
+        );
+    }
+
+    /// Orbit does not list its environments when the turn is told. The delivery fails, so the
+    /// Hub sends it again, and the wake it carried is not posted twice.
+    #[tokio::test]
+    async fn a_turn_told_while_orbit_lists_nothing_is_attached_by_the_retry() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        instance.unlisted.store(true, SeqCst);
+        let ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+        assert_eq!(rig.deliver(&ready).await.0, 500);
+        assert!(rig.subagents().await.is_empty());
+        instance.unlisted.store(false, SeqCst);
+        assert_eq!(rig.deliver(&ready).await, attached(false, true));
+        instance.unlisted.store(true, SeqCst);
+        let again = rig.turn_event("s:2", "state_changed", false, 2, 1);
+        assert_eq!(rig.deliver(&again).await, attached(false, true));
+        assert_eq!(rig.subagents().await.len(), 1);
+        assert_eq!(rig.heard("instance_ready").await, 1);
     }
 }
 

@@ -29,7 +29,7 @@
       "  %%> - when the Hub starts, an interactive task of the previous Hub that no annotation batch created moves to the gates. What is under way goes on, a delivery that waited for `task:finish` is checked, and a task that waits without one pauses at `implement_finished` with the next implementer turn held. A follow-up turn that Conn never acknowledged is settled with `task:turn` first, and the check of its delivery starts as it settles",
       "  alt the check of an implementer turn failed or is unconfigured",
       "    G->>D: Pause at implement_finished<br/>commit · line diff · check outcome · held turn",
-      "    %%> - an `unconfigured` check holds the reviewer's turn and shows its warning. A failed check holds the repair, however often it failed before: no repair budget applies. A passing check opens the managed draft pull request and starts the reviewer immediately without pausing",
+      "    %%> - an `unconfigured` check holds the reviewer's turn and shows its warning. A failed check holds the repair, however often it failed before: no repair budget applies. A passing check opens the managed draft pull request and starts the reviewer immediately without pausing. It still wakes the owner with `implement_finished` (see `task/owner-delivery`)",
       "  else the reviewer requested changes",
       "    G->>D: Pause at review_finished<br/>verdict · findings · held repair",
       "    %%> - no review limit applies. The step after a loop that would have stopped begins the next loop. An approval advances without pausing",

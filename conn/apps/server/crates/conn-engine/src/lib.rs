@@ -111,7 +111,7 @@ pub use guard::{
 };
 pub use orbit_tasks::{
     OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
-    OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id, scoped_id,
+    OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, is_orbit_run, orbit_wake_id, scoped_id,
 };
 pub use restart::RestartPolicy;
 pub use retention::{

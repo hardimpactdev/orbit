@@ -10,8 +10,9 @@
 //! `orbit_task_wake_deliveries` keeps which events woke the thread, so a retry never wakes it
 //! again, also after the message's receipt expired.
 //!
-//! A turn of a task's agent is an ordinary remote task of the owner thread ([`attach_agent`]),
-//! whose row id names the turn. Every removal of the task releases those rows.
+//! A turn of a task's agent is an ordinary remote task of the owner thread ([`attach_agent`]).
+//! Its row names the Orbit task in [`ROW_TASK`], and so does the row of a follow-up sent to the
+//! agent's thread. Every removal of the task releases those rows.
 
 use conn_contract::ThreadOrbitTask;
 use conn_source_control_core::registry::thread_keys::ThreadPullRequestKey;
@@ -23,7 +24,7 @@ use crate::commands::{
     CommandError, Effect, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject,
     settle, thread_pull_request_link,
 };
-use crate::store::{StoreResult, Tx, err};
+use crate::store::{Draft, StoreResult, Tx, err};
 use crate::{families, membership};
 
 pub(crate) const FIELD: &str = "orbitTasks";
@@ -42,6 +43,9 @@ const WAKE_EVENT: &str = "orbitWakeEvent";
 /// The field that makes a remote task request the attachment of an [`OrbitAgentTurn`], next to
 /// [`DELIVERY`].
 pub(crate) const AGENT_TURN: &str = "orbitAgentTurn";
+/// The field of a remote task's row that holds the id of the Orbit task whose agent it follows.
+/// Each such row stands for exactly one run of the agent's thread.
+pub(crate) const ROW_TASK: &str = "orbitTaskId";
 /// Why [`admit`] refuses a write. Never recorded, and never shown to a caller.
 pub(crate) const SUPERSEDED: &str = "\u{0}orbit delivery superseded";
 pub(crate) const DELIVERED: &str = "\u{0}orbit wake delivered";
@@ -127,8 +131,10 @@ pub enum OrbitTaskChange {
     Upsert(Box<ThreadOrbitTask>),
     /// The thread no longer owns the task.
     Unbound,
-    /// The task merged or was cancelled.
+    /// The task merged. What its agents said before is still the thread's.
     Ended,
+    /// The task was cancelled.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -167,7 +173,10 @@ impl OrbitTaskSync {
         Some(Version {
             sequence: i64::try_from(self.sequence).ok()?,
             updated_at: conn_support::time::utc_nanos_from_iso(&self.updated_at)?,
-            is_terminal: self.change == OrbitTaskChange::Ended,
+            is_terminal: matches!(
+                self.change,
+                OrbitTaskChange::Ended | OrbitTaskChange::Cancelled
+            ),
         })
     }
 
@@ -203,16 +212,9 @@ pub struct OrbitAgentTurn {
     pub title: String,
 }
 
-/// What every turn of task `task_id`'s agents has its row id start with.
-fn agent_turns(task_id: i64) -> String {
-    families::task_node_id(&format!("{AGENT}:{task_id}:"))
-}
-
-/// Whether `row` is a turn of an Orbit task's agent, not a follow-up sent to its thread.
-pub(crate) fn is_agent_turn(row: &Value) -> bool {
-    row["id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with(&families::task_node_id(&format!("{AGENT}:"))))
+/// Whether `row` follows one run of an Orbit task's agent.
+pub fn is_orbit_run(row: &Value) -> bool {
+    row[ROW_TASK].is_i64()
 }
 
 impl OrbitAgentTurn {
@@ -232,7 +234,7 @@ impl OrbitAgentTurn {
 
     /// The task among `rows` whose end wakes, or woke, the thread for this turn: its own, or one
     /// an agent attached to the same run. An open one without a run follows the newest.
-    fn followed<'a>(&self, rows: &'a [Value]) -> Option<&'a Value> {
+    pub fn followed<'a>(&self, rows: &'a [Value]) -> Option<&'a Value> {
         rows.iter().find(|row| {
             let run = &row["remoteChild"]["runId"];
             row["origin"] == "app_owned"
@@ -257,7 +259,7 @@ impl OrbitAgentTurn {
                 "environmentId": self.environment_id, "threadId": self.thread_id,
                 "label": label, "title": self.title, "runId": self.run_id,
             },
-            "completionWake": "always",
+            "completionWake": "always", ROW_TASK: sync.task_id,
             AGENT_TURN: self, DELIVERY: sync,
         })
     }
@@ -494,9 +496,9 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
 
 /// Attaches an [`OrbitAgentTurn`] to its owner thread: a remote task, as `attach_subagent` records
 /// one, under the thread's active run, else its latest. The thread may be idle, as Orbit starts
-/// turns on its own. It writes nothing when the thread has the turn's task, when a newer delivery
-/// is recorded, or when the turn's end could not wake the thread: it is archived, settled or has
-/// no run yet. [`followed_turn`] then says which.
+/// turns on its own. A task of the thread that follows the run already becomes the Orbit task's.
+/// It writes nothing when a newer delivery is recorded, or when the turn's end could not wake the
+/// thread: it is archived, settled or has no run yet. [`OrbitAgentTurn::followed`] then says which.
 pub(crate) fn attach_agent(tx: &mut Tx<'_>, mut command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     let sync: OrbitTaskSync = decode(command[DELIVERY].clone())?;
@@ -504,15 +506,29 @@ pub(crate) fn attach_agent(tx: &mut Tx<'_>, mut command: Value) -> Outcome {
     let thread = live_thread(tx, &thread_id)?;
     let current = record(tx.sql(), &thread_id, sync.task_id)?
         .is_some_and(|(stored, removed)| !removed && Some(stored) == sync.version());
-    let key = turn.key(sync.task_id);
+    if !current {
+        return Ok(vec![]);
+    }
     let rows = tx.entities(&thread_id, "subagents")?;
-    if !current
-        || turn.followed(&rows).is_some()
-        // Let go before, when the thread lost the task during this turn.
-        || rows.iter().any(|row| row["id"] == families::task_node_id(&key).as_str())
-        || !thread["archivedAt"].is_null()
-        || crate::is_settled(&thread)
-    {
+    if let Some(row) = turn.followed(&rows) {
+        if row[ROW_TASK] != sync.task_id {
+            let mut row = row.clone();
+            row[ROW_TASK] = json!(sync.task_id);
+            let run = row["runId"].as_str().map(str::to_owned);
+            tx.append(
+                Draft::new(&thread_id, "subagent.updated", row)
+                    .run(run.as_deref())
+                    .without_instance(),
+            )?;
+        }
+        return Ok(vec![]);
+    }
+    let key = turn.key(sync.task_id);
+    // Let go before, when the thread lost the task during this turn.
+    let released = rows
+        .iter()
+        .any(|row| row["id"] == families::task_node_id(&key).as_str());
+    if released || !thread["archivedAt"].is_null() || crate::is_settled(&thread) {
         return Ok(vec![]);
     }
     let Some(run) =
@@ -525,24 +541,19 @@ pub(crate) fn attach_agent(tx: &mut Tx<'_>, mut command: Value) -> Outcome {
     Ok(vec![])
 }
 
-/// The id of the thread's task that follows `turn`, or `None` when its end wakes nobody here.
-pub(crate) fn followed_turn(rows: &[Value], turn: &OrbitAgentTurn) -> Option<String> {
-    turn.followed(rows)?["id"].as_str().map(str::to_owned)
-}
-
 /// The thread no longer owns the task: it stops following the task's agents, with the follow-ups
-/// it sent them, and no wake of theirs reaches it. Their work is not stopped and their
-/// environment is not called: another owner may follow it, and the task instance may sleep.
+/// it sent them, and no wake of theirs reaches it. After a merge, what they said before still
+/// does. Their work is not stopped and their environment is not called: another owner may follow
+/// it, and the task instance may sleep.
 fn release_agents(
     tx: &mut Tx<'_>,
     thread_id: &str,
     sync: &OrbitTaskSync,
 ) -> StoreResult<Vec<Effect>> {
-    let turns = agent_turns(sync.task_id);
     let agents: Vec<(Value, Value)> = tx
         .entities(thread_id, "subagents")?
         .iter()
-        .filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with(&turns)))
+        .filter(|row| row[ROW_TASK] == sync.task_id)
         .map(|row| {
             let remote = &row["remoteChild"];
             (remote["environmentId"].clone(), remote["threadId"].clone())
@@ -552,16 +563,20 @@ fn release_agents(
         return Ok(vec![]);
     }
     let note = match sync.change {
-        OrbitTaskChange::Ended => {
+        OrbitTaskChange::Ended | OrbitTaskChange::Cancelled => {
             "The Orbit task ended, so this thread no longer follows its agent."
         }
-        _ => "This thread no longer owns the Orbit task, so it no longer follows its agent.",
+        OrbitTaskChange::Unbound | OrbitTaskChange::Upsert(_) => {
+            "This thread no longer owns the Orbit task, so it no longer follows its agent."
+        }
     };
+    let merged = sync.change == OrbitTaskChange::Ended;
     membership::release(tx, thread_id, note, None, |row| {
-        agents.iter().any(|(environment, thread)| {
-            row["remoteChild"]["environmentId"] == *environment
-                && row["remoteChild"]["threadId"] == *thread
-        })
+        !(merged && row["result"].is_string())
+            && agents.iter().any(|(environment, thread)| {
+                row["remoteChild"]["environmentId"] == *environment
+                    && row["remoteChild"]["threadId"] == *thread
+            })
     })
 }
 
@@ -607,7 +622,7 @@ fn write_record(
 ) -> StoreResult<()> {
     let task = match &sync.change {
         OrbitTaskChange::Upsert(task) => Some(json!(task).to_string()),
-        OrbitTaskChange::Unbound | OrbitTaskChange::Ended => None,
+        OrbitTaskChange::Unbound | OrbitTaskChange::Ended | OrbitTaskChange::Cancelled => None,
     };
     conn.execute(
         "INSERT INTO orbit_tasks

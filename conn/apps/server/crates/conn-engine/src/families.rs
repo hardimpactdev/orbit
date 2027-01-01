@@ -1639,10 +1639,10 @@ pub(crate) fn stop_children(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<Vec
     for mut row in tx.entities(thread_id, "subagents")? {
         // A task in a linked environment ends here; its follower then stops it there. One
         // with its result keeps it, but its thread there may run follow-up work. An Orbit
-        // agent's later turns are tasks of their own, and a released task runs for another owner.
+        // agent's later runs are tasks of their own, and a released task runs for another owner.
         if row["origin"] == "app_owned" && row["remoteChild"].is_object() {
             if row["detachedAt"].is_string()
-                || (row["result"].is_string() && crate::orbit_tasks::is_agent_turn(&row))
+                || (row["result"].is_string() && crate::orbit_tasks::is_orbit_run(&row))
             {
                 continue;
             }
@@ -1944,7 +1944,7 @@ pub(crate) fn attach_remote_parent(tx: &mut Tx<'_>, c: Value) -> Outcome {
 /// child is a thread in a linked environment. The parent gets the task node, its `subagents`
 /// row and turn item, as for a local task, but no child thread here. A follow-up to a finished
 /// task there binds to the run a follow-up here would (`followUpOwnerRun`).
-pub(crate) fn remote_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
+pub(crate) fn remote_request(tx: &mut Tx<'_>, mut c: Value) -> Outcome {
     let command_id = c["commandId"].as_str().unwrap_or_default().to_owned();
     let parent_id = c["parentThreadId"].as_str().unwrap_or_default().to_owned();
     let parent_run_id = c["parentRunId"].as_str().unwrap_or_default().to_owned();
@@ -1956,10 +1956,20 @@ pub(crate) fn remote_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let Some(parent) = tx.thread(&parent_id)? else {
         return reject(format!("Thread {parent_id} does not exist."));
     };
-    let follows_up = tx
+    let siblings: Vec<Value> = tx
         .entities(&parent_id, "subagents")?
+        .into_iter()
+        .filter(|row| same_remote_thread(row, &remote))
+        .collect();
+    // A run beside one of an Orbit agent's is that agent's too, also while the other still runs.
+    let orbit_task = siblings
         .iter()
-        .any(|row| !row["result"].is_null() && same_remote_thread(row, &remote));
+        .find(|row| crate::orbit_tasks::is_orbit_run(row) && row["detachedAt"].is_null())
+        .map(|row| row[crate::orbit_tasks::ROW_TASK].clone());
+    if let Some(orbit_task) = &orbit_task {
+        c[crate::orbit_tasks::ROW_TASK] = orbit_task.clone();
+    }
+    let follows_up = orbit_task.is_some() || siblings.iter().any(|row| !row["result"].is_null());
     let run = tx.entity(&parent_id, "runs", &parent_run_id)?;
     let bound = match &run {
         Some(run) if follows_up => {
@@ -2023,6 +2033,9 @@ pub(crate) fn record_remote(
     });
     if c["completionWake"].is_string() {
         row["completionWake"] = c["completionWake"].clone();
+    }
+    if crate::orbit_tasks::is_orbit_run(c) {
+        row[crate::orbit_tasks::ROW_TASK] = c[crate::orbit_tasks::ROW_TASK].clone();
     }
     tx.append(draft("subagent.updated", row))?;
     let parent_title = parent["title"].as_str().unwrap_or("Thread");

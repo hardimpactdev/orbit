@@ -35,7 +35,7 @@
       "  %%> Durability:",
       "  %%> - `conn-engine` stores the task locally (without creating a local child thread) so it survives parent-server restarts",
       "  %%> - Spawns one background follower per open task (`MAX_FOLLOWERS = 1024`)",
-      "  %%> - An Orbit task delivery with `activeAgent` enters here without a launch: the turn of the task's agent becomes a remote task of the owner thread, once per turn, also while that thread is idle. `owner_unbound`, `merged` and `cancelled` release it without a stop or a wake",
+      "  %%> - An Orbit task delivery with `activeAgent` enters here without a launch: the turn of the task's agent becomes a remote task of the owner thread, once per turn, also while that thread is idle. `finishedAgent` completes it when its task instance sleeps. `owner_unbound`, `merged` and `cancelled` release it without a stop",
       "  Local-->>Parent: Return taskId & childThreadId<br/>next: end turn, completion wakes you",
       "  %%> Reactive contract:",
       "  %%> - Parent ends its turn without polling (`task_status` or `sleep` loops are unnecessary)",

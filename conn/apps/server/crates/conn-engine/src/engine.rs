@@ -3421,7 +3421,9 @@ impl Engine for SqliteEngine {
                 Err(error) => return Err(error.to_string()),
             }
             let rows = self.subagent_rows(&thread_id).await?;
-            Ok(crate::orbit_tasks::followed_turn(&rows, &turn))
+            Ok(turn
+                .followed(&rows)
+                .and_then(|row| row["id"].as_str().map(str::to_owned)))
         })
     }
 

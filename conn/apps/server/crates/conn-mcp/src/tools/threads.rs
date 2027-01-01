@@ -1669,7 +1669,9 @@ pub(super) async fn interrupt(cx: &Cx<'_>, args: &Args) -> ToolResult {
     if !view::is_live(&run) {
         return Ok(json!({"threadId": id, "runId": run["id"], "status": run["status"]}));
     }
-    let command = if bool_arg(args, "stop") == Some(true) {
+    // A stop that names a run still waiting is about that run: the one before it goes on.
+    let waiting = str_arg(args, "runId").is_some() && run["status"] == "queued";
+    let command = if bool_arg(args, "stop") == Some(true) && !waiting {
         // A linked environment stops a task it delegated here (`remote_tasks::stop_there`):
         // that cancel must reach the task's own delegates too, or they run on and wake it.
         // Older servers ignore the field and always cascade.

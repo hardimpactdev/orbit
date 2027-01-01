@@ -309,6 +309,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   follow-up: a new task here, whose `taskId` the send returns (`RemoteDelegation.followUp`).
   An Orbit task's agent turns are followed the same way for the thread that owns the task
   (`McpService::attach_orbit_agent`, from [`/api/orbit/tasks/deliver`](../../docs/orbit-sidecar.md#6-task-delivery)).
+  Each of those tasks is one run of the agent's thread: another run there is a task of its own, and
+  a stop names the run.
   At most 1,024 followers run at once.
 
 `tools.implemented` is the served set. `agent_texts_name_only_known_unserved_tools` checks

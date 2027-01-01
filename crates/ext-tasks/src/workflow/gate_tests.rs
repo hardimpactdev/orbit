@@ -192,7 +192,7 @@ async fn a_clean_manual_task_opens_a_draft_pr_and_advances_without_gate_pauses(_
     assert_eq!(gate_of(task).await, Value::Null, "the check still runs");
 
     // Passing check opens the managed draft PR and dispatches the independent reviewer automatically.
-    assert!(run_check(task).await.is_none());
+    check_passes(task).await;
     assert_eq!(gate_of(task).await, Value::Null);
     assert!(should_publish(task).await.unwrap());
     publish::schedule(Arc::clone(&host), task);
@@ -239,7 +239,7 @@ async fn a_clean_manual_task_opens_a_draft_pr_and_advances_without_gate_pauses(_
     );
     assert_eq!(kinds(task).await, []);
 
-    // No routine gate wakes were delivered along the clean path.
+    // The clean path pauses nowhere: the owner is woken for the end of the check and the publication.
     crate::deliveries::settled().await;
     let gate_wakes: Vec<_> = fake
         .deliveries
@@ -252,11 +252,19 @@ async fn a_clean_manual_task_opens_a_draft_pr_and_advances_without_gate_pauses(_
                 orbit_proto::conn::TaskEventKind::ImplementFinished
                     | orbit_proto::conn::TaskEventKind::ReviewFinished
                     | orbit_proto::conn::TaskEventKind::PostPublishAttention
+                    | orbit_proto::conn::TaskEventKind::PrPublished
             )
         })
         .map(|event| event.event_kind)
         .collect();
-    assert!(gate_wakes.is_empty(), "{gate_wakes:?}");
+    assert_eq!(
+        gate_wakes,
+        [
+            orbit_proto::conn::TaskEventKind::ImplementFinished,
+            orbit_proto::conn::TaskEventKind::PrPublished
+        ],
+        "the end of the check, and then the draft pull request"
+    );
 }
 
 /// Red hosted CI on an approved manual draft pauses at `post_publish_attention`, wakes the sleeping task instance
@@ -2014,6 +2022,22 @@ async fn owned_by_a_thread(task: i64) {
     tasks::transaction(changed(task)).await.unwrap();
 }
 
+/// The Hub's record of the task instance, whose power the fake's sleeps and wakes change.
+async fn instance_row() {
+    set(
+        "INSERT INTO instances (id, project_id, name, branch) VALUES (?1, 1, 'task-1-copy', 'task-1-copy')",
+        INSTANCE,
+    )
+    .await;
+}
+
+/// The check of the task's delivery passes, and the Hub commits that on its own, as `check_finished` does.
+async fn check_passes(task: i64) {
+    assert!(run_check(task).await.is_none());
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::settled().await;
+}
+
 /// How often the owner was told of a gate after publication, once every send has ended.
 async fn attention_told(fake: &Fake) -> usize {
     crate::deliveries::settled().await;
@@ -2382,17 +2406,28 @@ async fn every_accepted_turn_of_a_manual_task_reaches_its_owner_once(_app: Appli
     assert_eq!(implementer[0].0, "implementer");
 
     answer(task, &delivery_of(&sha(1))).await;
-    assert!(run_check(task).await.is_none());
+    check_passes(task).await;
+    let events = owner_events(&fake).await;
+    assert_eq!(
+        events.last().unwrap(),
+        &("implement_finished".to_owned(), true, None),
+        "the check's own news, besides the turn's end from Conn"
+    );
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    assert_eq!(gate_of(task).await, Value::Null, "nothing pauses");
     publish::schedule(fake.host(), task);
     published_now(&fake, task, &sha(1)).await;
     let events = owner_events(&fake).await;
+    let order: Vec<_> = events
+        .iter()
+        .filter(|event| event.1)
+        .map(|event| event.0.as_str())
+        .collect();
+    assert_eq!(order, ["pr_published"], "{events:?}");
     let reviewer = turns(&events);
     assert_eq!(reviewer.len(), 1, "{events:?}");
     assert_eq!(reviewer[0].0, "reviewer");
     assert!(reviewer[0].1.starts_with(orbit_proto::rpc::REVIEW_THREAD));
-    for (kind, wake, _) in &events {
-        assert_eq!(*wake, kind == "pr_published", "{events:?}");
-    }
 
     answer(task, &changes_on(&sha(1), "Rename the helper.")).await;
     assert!(
@@ -2668,4 +2703,151 @@ async fn recovered_failed_gate_wake_clears_attention_before_notifying_owner(_app
             .is_some_and(|s| s.contains("Its task instance is now awake and ready for task:step.")),
         "{event:?}"
     );
+}
+
+/// The history of the fake Conn: every thread's run `run-<n>` answered `Summary of run-<n>.`
+fn answers_history(fake: &Fake) {
+    *fake.history.lock().unwrap() = Some(Arc::new(|call| {
+        let items = (1..=9)
+            .flat_map(|n| {
+                ["Working on it.".to_owned(), format!("Summary of run-{n}.")]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(at, text)| {
+                        serde_json::from_value(json!({
+                            "itemId": format!("i{n}-{at}"), "runId": format!("run-{n}"), "type": "assistant_message",
+                            "role": "assistant", "text": text, "attachmentCount": 0, "streaming": false,
+                        }))
+                        .unwrap()
+                    })
+            })
+            .collect();
+        Ok(orbit_proto::rpc::TaskHistoryReply {
+            version: orbit_proto::conn::TASK_HISTORY_VERSION,
+            thread_id: call.thread_id.clone(),
+            delegated_from: None,
+            status: orbit_proto::rpc::TaskHistoryStatus::Complete,
+            reason: None,
+            items,
+            omitted_items: 0,
+            oversized_items: vec![],
+            export_next_cursor: None,
+            export_has_more: false,
+            children: vec![],
+            children_next_cursor: None,
+            children_has_more: false,
+        })
+    }));
+}
+
+/// The turns whose end the owner was told with its result: the run, its status and its summary.
+fn results(events: &[orbit_proto::conn::TaskDelivery]) -> Vec<(String, String, String)> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let ended = json!(event.task)["finishedAgent"].clone();
+            let text = |field: &str| ended[field].as_str().unwrap_or_default().to_owned();
+            (!ended.is_null()).then(|| {
+                assert!(!event.wake, "Conn wakes the owner for it");
+                (text("runId"), text("status"), text("summary"))
+            })
+        })
+        .collect()
+}
+
+/// The owner's Conn Server is away from the review on, the reviewer approves while hosted CI runs, and the task parks at
+/// once: nobody can read the sleeping task instance, so the Hub brings the results it read before the sleep.
+#[laravel::test(app = app)]
+async fn a_parked_turn_brings_its_result_to_an_owner_that_was_away(_app: Application) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    instance_row().await;
+    let host = fake.host();
+    answers_history(&fake);
+    dispatch_with_host(&host, task).await.unwrap();
+    crate::deliveries::settled().await;
+    let accepted = std::mem::take(&mut *fake.deliveries.lock().unwrap());
+    let implementer = accepted.last().unwrap().task.active_agent.clone().unwrap();
+
+    fake.delivery_replies
+        .lock()
+        .unwrap()
+        .extend(
+            (0..40).map(|_| orbit_proto::rpc::TaskDeliverReply::Retryable {
+                code: "conn.unavailable".into(),
+                message: String::new(),
+            }),
+        );
+    answer(task, &delivery_of(&sha(1))).await;
+    check_passes(task).await;
+    publish::schedule(fake.host(), task);
+    published_now(&fake, task, &sha(1)).await;
+    answer(task, &approval_of(&sha(1))).await;
+    assert!(approved_draft_awaits_ci(task).await.unwrap());
+    park::consider(&host, task).await.unwrap();
+    super::park_tests::parked(&fake).await;
+    park::settled().await;
+    crate::deliveries::settled().await;
+    fake.delivery_replies.lock().unwrap().clear();
+    fake.deliveries.lock().unwrap().clear();
+
+    let wakes_before = count(&fake, "instance_wake");
+    crate::deliveries::returned(&["env-1".into()])
+        .await
+        .unwrap();
+    crate::deliveries::settled().await;
+    let events = std::mem::take(&mut *fake.deliveries.lock().unwrap());
+    let reviewer = events
+        .iter()
+        .find_map(|event| event.task.active_agent.clone())
+        .expect("the reviewer's turn is told first");
+    assert_eq!(reviewer.role, "reviewer");
+    let result = |run: &str| {
+        (
+            run.to_owned(),
+            "completed".to_owned(),
+            format!("Summary of {run}."),
+        )
+    };
+    assert_eq!(
+        results(&events),
+        [result(&implementer.run_id), result(&reviewer.run_id)]
+    );
+    assert_eq!(fake.power(), "asleep", "nothing woke the task instance");
+    assert_eq!(count(&fake, "instance_wake"), wakes_before);
+
+    // Another look, and the next change, tell no result again.
+    tasks::transaction(changed(task)).await.unwrap();
+    crate::deliveries::returned(&["env-1".into()])
+        .await
+        .unwrap();
+    crate::deliveries::settled().await;
+    assert_eq!(results(&fake.deliveries.lock().unwrap()), []);
+}
+
+/// A run that failed for good parks the task. Its `turn_failed` is silent, so the result has to come along.
+#[laravel::test(app = app)]
+async fn a_parked_failed_turn_brings_its_failure(_app: Application) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    instance_row().await;
+    let host = fake.host();
+    dispatch_with_host(&host, task).await.unwrap();
+    let failure = TurnFailure::only(TurnFailureReason::QuotaExhausted);
+    assert!(
+        failed_turn::end_run(task, &failure, None, Utc::now(), Utc::now())
+            .await
+            .unwrap()
+    );
+    crate::deliveries::settled().await;
+    fake.deliveries.lock().unwrap().clear();
+    // Conn answers no history: the reply is unknown, the end of the turn is not.
+    assert!(park::consider(&host, task).await.unwrap());
+    crate::deliveries::settled().await;
+    let told = results(&fake.deliveries.lock().unwrap());
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1, "failed");
+    assert!(told[0].2.contains("quota_exhausted"), "{}", told[0].2);
 }

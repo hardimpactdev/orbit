@@ -472,6 +472,8 @@ pub(crate) struct Standing {
     pub commit: Option<Commit>,
     pub turn: Option<RunningTurn>,
     pub accepted: Option<AcceptedTurn>,
+    /// The task is in the edit loop of an annotation batch, which has no gates.
+    pub edits: bool,
 }
 
 /// Reads where `task` stands. A task without a readable workflow stands nowhere.
@@ -544,6 +546,7 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
         }),
         turn,
         accepted,
+        edits: workflow.interactive.is_some(),
     })
 }
 

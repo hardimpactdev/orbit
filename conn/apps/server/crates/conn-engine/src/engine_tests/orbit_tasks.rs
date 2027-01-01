@@ -1711,7 +1711,7 @@ async fn an_archived_or_settled_owner_gets_no_orbit_agent() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_removed_task_releases_its_agents_without_a_stop_or_a_wake() {
-    for removal in [OrbitTaskChange::Unbound, OrbitTaskChange::Ended] {
+    for removal in [OrbitTaskChange::Unbound, OrbitTaskChange::Cancelled] {
         let db = TempDb::new(&format!("orbit-agent-release-{removal:?}"));
         let (engine, _) = open(&db);
         dispatch(&engine, create("t1", "c1")).await;
@@ -1852,4 +1852,153 @@ async fn a_stop_reaches_only_the_running_orbit_agent_turn() {
         [("t1".to_owned(), running)],
         "its follower stops it there"
     );
+}
+
+/// The thread attached the agent itself before Orbit named the run. That row is the task's from
+/// then on, so it goes with the task, and nothing else of the thread does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reused_row_is_released_with_the_task() {
+    for removal in [OrbitTaskChange::Unbound, OrbitTaskChange::Cancelled] {
+        let db = TempDb::new(&format!("orbit-agent-reused-{removal:?}"));
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, message("t1", "c2", "hang")).await;
+        for (id, environment, agent) in [
+            ("manual", "env-task", "agent"),
+            ("same-machine", "env-task", "helper"),
+            ("elsewhere", "env-other", "agent"),
+        ] {
+            engine
+                .remote_task(remote(
+                    id,
+                    "delegated_task.remote.request",
+                    json!({
+                        "parentRunId": "run:t1:1", "parentNodeId": "node:run:t1:1:root", "task": "x",
+                        "driver": "remote", "modelSelection": {"instanceId": "claudeAgent", "model": "m"},
+                        "remoteChild": {"environmentId": environment, "threadId": agent, "label": "B",
+                            "runId": "run:agent:1"},
+                        "completionWake": "always",
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+        let sync = owned(&engine, 1, 1).await;
+        let manual = "node:delegated-task:manual";
+        for _ in 0..2 {
+            let task = attach(&engine, &sync, &turn("agent", "run:agent:1")).await;
+            assert_eq!(task.as_deref(), Some(manual));
+        }
+        engine
+            .remote_task(remote(
+                "asks",
+                "delegated_task.remote.pending",
+                json!({"taskId": manual, "request": {"requestId": "q1", "kind": "user-input"}}),
+            ))
+            .await
+            .unwrap();
+        apply(&engine, change(1, 2, AT, removal)).await;
+
+        let row = subagent(&engine, manual).await;
+        assert_eq!(row["status"], "interrupted", "{row}");
+        assert_eq!(row["remoteChild"]["stoppedThere"], true);
+        assert_eq!(engine.subagent_rows("t1").await.unwrap().len(), 3);
+        let open: Vec<String> = engine
+            .open_remote_tasks(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, task)| task)
+            .collect();
+        assert_eq!(
+            open,
+            [
+                "node:delegated-task:same-machine",
+                "node:delegated-task:elsewhere"
+            ]
+        );
+        let p = projection(&engine, "t1").await;
+        assert!(
+            p["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|run| run["status"] != "queued"),
+            "no wake is left: {}",
+            p["runs"]
+        );
+    }
+}
+
+/// A merge ends what still runs, but a result that waits behind the owner's turn is told: the
+/// thread owned the task when its agent said it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_merged_task_keeps_the_results_that_wait_and_ends_the_rest() {
+    let db = TempDb::new("orbit-agent-merged");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let sync = owned(&engine, 1, 1).await;
+    let done = attach(&engine, &sync, &turn("agent", "run:agent:1"))
+        .await
+        .unwrap();
+    let running = attach(&engine, &sync, &turn("agent", "run:agent:2"))
+        .await
+        .unwrap();
+    ends(&engine, "done", &done, "The last word").await;
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Ended)).await;
+    assert_eq!(subagent(&engine, &running).await["status"], "interrupted");
+    assert_eq!(subagent(&engine, &done).await["status"], "completed");
+    assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+    assert_eq!(told(&engine, "The last word").await, 1);
+    let p = projection(&engine, "t1").await;
+    let queued = p["runs"].as_array().unwrap().iter();
+    assert_eq!(queued.filter(|run| run["status"] == "queued").count(), 1);
+}
+
+/// A run queued behind the one that goes on is recorded while the owner is idle, as the Orbit
+/// task's, so it goes with the task too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_beside_an_open_orbit_turn_is_the_tasks_too() {
+    let db = TempDb::new("orbit-agent-beside");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "hello")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let sync = owned(&engine, 1, 1).await;
+    let request = |id: &str, agent: &str| {
+        remote(
+            id,
+            "delegated_task.remote.request",
+            json!({
+                "parentRunId": "run:t1:1", "parentNodeId": "node:run:t1:1:root", "task": "more",
+                "driver": "remote", "modelSelection": {"instanceId": "remote", "model": "remote"},
+                "remoteChild": {"environmentId": "env-task", "threadId": agent, "label": "B",
+                    "runId": "run:agent:2"},
+            }),
+        )
+    };
+    attach(&engine, &sync, &turn("agent", "run:agent:1"))
+        .await
+        .unwrap();
+    engine
+        .remote_task(request("queued", "agent"))
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .remote_task(request("other", "helper"))
+            .await
+            .is_err(),
+        "an idle thread still starts no other remote task"
+    );
+    assert_eq!(engine.open_remote_tasks(10).await.unwrap().len(), 2);
+    apply(&engine, change(1, 2, AT, OrbitTaskChange::Unbound)).await;
+    assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
 }
