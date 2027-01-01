@@ -413,6 +413,7 @@ async fn instance(host: &dyn Host, task: &Row) -> Result<String, Declined> {
 
 /// The implementer that delivered the published commit, in its existing Conn conversation.
 async fn implementer(task: i64, commit: &Commit) -> Result<i64, Declined> {
+    let commit = workflow::carry::delivered_head(task, commit.clone()).await?;
     store::sql(
         "SELECT h.agent_id FROM task_handoffs h
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id

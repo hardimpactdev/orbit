@@ -66,6 +66,17 @@ pub struct Export {
     pub carrier: Carrier,
 }
 
+/// Fast-forward the delivered checkout to a proven push. Only the host sees the read token.
+#[derive(Serialize, Deserialize)]
+pub struct SyncTaskHead {
+    #[serde(flatten)]
+    pub checkout: TaskCheckout,
+    pub published: Commit,
+    pub starting_commit: Commit,
+    pub repository_url: String,
+    pub source_token: String,
+}
+
 /// Updates the task checkout's tracking ref for the default branch. The read grant stays on the node.
 #[derive(Serialize, Deserialize)]
 pub struct FetchMergeBase {

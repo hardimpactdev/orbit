@@ -754,8 +754,7 @@ async fn work_is_safe(
     let (expected, branch) = (expected(binding), binding.name.as_str());
     // Recorded only once the task branch was pushed and its pull request opened or updated.
     let saved = match crate::publish::pull_request(task).await? {
-        // An update someone pushed on GitHub is not in the checkout, which still holds the delivery it updates.
-        Some(pull) => Some(workflow::carry::delivered_head(task, pull.commit).await?),
+        Some(pull) => Some(workflow::carry::checkout_head(task, pull.commit).await?),
         None => None,
     };
     let refuse = async |problems: Vec<String>| {

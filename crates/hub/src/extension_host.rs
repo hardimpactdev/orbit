@@ -548,6 +548,18 @@ impl Resources for HubResources {
         })
     }
 
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: Commit,
+        published: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::sync_head(&self.state, id, delivered, published).await
+        })
+    }
+
     fn prepare_task_merge(
         &self,
         id: i64,

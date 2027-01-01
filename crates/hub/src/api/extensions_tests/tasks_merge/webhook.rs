@@ -177,7 +177,8 @@ async fn external_touch(task: i64) -> bool {
 /// own change, a bot's, or a delivery with no sender records nothing, and the merge queue reads them as before.
 #[tokio::test]
 async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
-    let app = app();
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let project = create_project(&s).await;
@@ -186,6 +187,11 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(61, pull_json(61, BRANCH));
         let event = |action: &str, sender: Option<&str>| {
             let mut event = pull_event(action, 61, HEAD, false);
             if let Some(kind) = sender {
@@ -1355,6 +1361,81 @@ async fn request_changes_with(
         Some(body),
     )
     .await
+}
+
+#[tokio::test]
+async fn push_sync_precedes_conflict_and_request_changes_turns() {
+    fn orders(kind: &str, params: &Value) -> Result<Value, ActionError> {
+        match kind {
+            action::INSTANCE_TASK_SYNC | action::INSTANCE_TASK_MERGE_BASE => {
+                assert_eq!(params["source_token"], READ_TOKEN);
+                Ok(Value::Null)
+            }
+            rpc::kind::TASK_TURN => {
+                Ok(json!({"thread_id":"implementer","run_id":params["request_id"]}))
+            }
+            _ => conflict_node_order(kind, params),
+        }
+    }
+    for conflict in [true, false] {
+        let remote = base_updates::Remote::new();
+        let github = MockGitHub::default();
+        let app = merge_app_on(
+            Arc::clone(&github),
+            orders,
+            Some(TRUSTED),
+            Some(remote.path().to_owned()),
+        );
+        app.scope(async || {
+            let s = state(&app).await;
+            let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
+            assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+            let branch = format!("{BRANCH}-61");
+            instances::set_container(instance, "instance-fixture", "10.44.0.42", &branch, remote.base, Utc::now()).await.unwrap();
+            publication(task, 61, remote.approved).await;
+            approve(task, remote.approved).await;
+            base_updates::assessed(task, remote.base).await;
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.step.Approved', ?2, '$.review_approval_id', 'a1') WHERE task_id = ?1")
+                .unwrap().bind(task).bind(remote.approved).statement().await.unwrap();
+            db::sql("UPDATE task_handoffs SET commit_sha = ?2 WHERE task_id = ?1 AND kind = 'delivery'")
+                .unwrap().bind(task).bind(remote.approved).statement().await.unwrap();
+            let head = remote.merge();
+            remote.git(&["branch", &branch, head]);
+            base_updates::show(&github, head, "pending");
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            let queue = app.resolve::<dyn TaskMergeQueue>().await;
+            queue.task_published(task).await.unwrap();
+            assert_eq!(base_updates::standing(task).await, (head.to_owned(), head.to_owned()));
+            assert!(runs(&s, action::INSTANCE_TASK_SYNC).is_empty());
+            let kind = if conflict {
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+                let (status, body) = call(&s, Method::POST, &format!("/api/v1/tasks/{task}/resolve-conflicts"), None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                "tasks.resolve_conflicts"
+            } else {
+                let (status, body) = request_changes_with(&s, task, "0195e6a0-0000-7000-8000-0000000000a1", head, REQUEST).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                "tasks.request_changes"
+            };
+            let op = settled(&app, operations(kind).await[0].id, task).await;
+            assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+            crate::extensions::settle_background().await;
+            let syncs = runs(&s, action::INSTANCE_TASK_SYNC);
+            assert_eq!(syncs.len(), 1);
+            assert_eq!(syncs[0]["commit"], remote.approved);
+            assert_eq!(syncs[0]["published"], head);
+            assert_eq!(syncs[0]["branch"], branch);
+            let mut expected = vec![action::INSTANCE_TASK_SYNC];
+            if conflict {
+                expected.push(action::INSTANCE_TASK_MERGE_BASE);
+                assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE)[0]["commit"], head);
+                assert_eq!(implementer_turns(&s), 1);
+            }
+            expected.push(rpc::kind::TASK_TURN);
+            let orders = s.bus.agent().unwrap().runs();
+            assert_eq!(orders.iter().map(|r| r.kind.as_str()).filter(|k| expected.contains(k)).collect::<Vec<_>>(), expected);
+        }).await;
+    }
 }
 
 async fn corrections(s: &TestState, task: i64) -> Value {
