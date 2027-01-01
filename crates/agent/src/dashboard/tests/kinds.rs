@@ -208,14 +208,37 @@ async fn limited(backend: Backend) {
     assert_eq!(reply, backend.store(alone).await.ask(&query).await);
 }
 
-/// A kind says of a window what the totals say, by the same rules, but for a quantile of a window that misses anything: that is
-/// null with the reason, and no zero.
+/// Adds `name` with all of `ran`, which the Hub counted in another epoch until `restore`.
+fn restored(world: World, name: &str, restore: i64, ran: &[Ran]) -> World {
+    let world = world
+        .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
+        .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0));
+    let after: Vec<Ran> = ran.iter().filter(|one| one.0 > restore).copied().collect();
+    let mut before = kind(world.clone(), name, ran);
+    for (series, samples) in &mut before.series {
+        *series = series.replace(&LATER.simple().to_string(), &EARLIER.simple().to_string());
+        samples.retain(|(t, _)| *t < restore);
+    }
+    let known = world.series.len();
+    let mut world = times(numbers(world, name, restore, &after), name, restore, &after);
+    world.series.extend(before.series.split_off(known));
+    world
+}
+
+/// A kind says of a window what the totals say, by the same rules. With only one kind its times are the totals themselves: those
+/// of what was measured, with what is missing.
 async fn alike(backend: Backend) {
     let (missed, down) = (at("2026-12-29T14:20:17Z"), at("2026-12-29T16:10:00Z"));
-    // An Operation every ten minutes, of which every third failed.
-    let ran = (0..310).map(|i| {
+    // An Operation every ten minutes, of which every third failed. Those around the longest hole took longer than any other.
+    let ran = (0..310_i64).map(|i| {
+        let t = at(START) + 300 + i * 600;
         let status = if i % 3 == 0 { "failed" } else { "succeeded" };
-        (at(START) + 300 + i * 600, 3.0, status, OWN)
+        let seconds = if (down..down + 900).contains(&t) {
+            5000.0
+        } else {
+            [0.5, 3.0, 40.0, 400.0][usize::try_from(i % 4).unwrap()]
+        };
+        (t, seconds, status, OWN)
     });
     let ran: Vec<Ran> = ran.collect();
     let created = at("2026-12-29T20:30:00Z");
@@ -223,34 +246,92 @@ async fn alike(backend: Backend) {
     let whole = World::new(START, |_| false).one_epoch();
     let holes = World::new(START, |t| t == missed || (down..down + 900).contains(&t)).one_epoch();
     let single = World::new(START, |t| t == missed).one_epoch();
+    // The Hub is away for two minutes every four hours, in the middle of an hour.
+    let restarts = World::new(START, |t| (t - at(START) - 1800).rem_euclid(14_400) < 120);
     let young = World::new("2026-12-29T09:00:00Z", |_| false).one_epoch();
-    let lost = Some(Reason::MissedScrapes);
+    let noon = World::new("2026-12-29T12:00:00Z", |_| false).one_epoch();
+    // They began 30 hours before the end, when there had been Operations already.
+    let known = World::new("2026-12-29T04:42:00Z", |_| false).one_epoch();
+    let mut back = kind(whole.clone(), "node.converge", &ran);
+    for (series, samples) in &mut back.series {
+        let from = samples.partition_point(|(t, _)| *t < created);
+        if !series.starts_with(EPOCH) {
+            let stood = samples[from].1;
+            for (_, value) in &mut samples[from..] {
+                *value -= stood / 2.0;
+            }
+        }
+    }
+    let lost = BTreeSet::from([Reason::MissedScrapes]);
+    let unseen = BTreeSet::from([Reason::MissedScrapes, Reason::UnknownStart]);
+    let none = BTreeSet::new();
     for (name, world, now, before) in [
         (
             "whole",
             kind(whole.clone(), "node.converge", &ran),
-            None,
-            None,
+            none.clone(),
+            none.clone(),
         ),
-        ("holes", kind(holes, "node.converge", &ran), lost, None),
+        (
+            "holes",
+            kind(holes, "node.converge", &ran),
+            lost.clone(),
+            none.clone(),
+        ),
         (
             "one scrape less",
             kind(single, "node.converge", &ran),
-            lost,
-            None,
+            lost.clone(),
+            none.clone(),
         ),
-        // The counters are a day old, so there is no period before.
-        ("young", kind(young, "node.converge", &ran), None, lost),
+        (
+            "restarts",
+            kind(restarts.one_epoch(), "node.converge", &ran),
+            lost.clone(),
+            lost.clone(),
+        ),
+        // The counters are a day old, so there is little of the period before.
+        (
+            "young",
+            kind(young, "node.converge", &ran),
+            none.clone(),
+            unseen.clone(),
+        ),
+        // And here there is nothing of it.
+        (
+            "since noon",
+            kind(noon, "node.converge", &ran),
+            unseen.clone(),
+            lost.clone(),
+        ),
+        (
+            "30 hours old",
+            kind(known, "node.converge", &ran),
+            none.clone(),
+            unseen.clone(),
+        ),
         (
             "a new kind",
             times(
-                numbers(whole, "node.converge", created, &later),
+                numbers(whole.clone(), "node.converge", created, &later),
                 "node.converge",
                 created,
                 &later,
             ),
-            Some(Reason::Absent),
-            Some(Reason::Absent),
+            BTreeSet::from([Reason::Absent]),
+            BTreeSet::from([Reason::Absent]),
+        ),
+        (
+            "a counter that went back",
+            back,
+            BTreeSet::from([Reason::Reset]),
+            none.clone(),
+        ),
+        (
+            "a restored database",
+            restored(World::new(START, |_| false), "node.converge", created, &ran),
+            BTreeSet::from([Reason::Restored]),
+            none.clone(),
         ),
     ] {
         let source = backend.store(world).await;
@@ -290,37 +371,177 @@ async fn alike(backend: Backend) {
                     None => assert_eq!(found.value, None, "{name} {end}"),
                 }
             }
-            for (group, found) in [("p50", &one.p50), ("p95", &one.p95)] {
-                let total = of(Metric::OperationSeconds, group);
-                for (found, total, reason) in [
-                    (&found.current, &total.current, now),
-                    (&found.previous, &total.previous, before),
-                ] {
-                    let case = format!("{name} {end} {group}: {found:?}");
-                    if let Some(reason) = reason {
-                        assert_eq!(found.value, None, "{case}");
-                        assert!(found.reasons.contains(&reason), "{case}");
+            let windows = [
+                (
+                    &one.p50.current,
+                    &one.p95.current,
+                    &kinds.mean.current,
+                    &now,
+                ),
+                (
+                    &one.p50.previous,
+                    &one.p95.previous,
+                    &kinds.mean.previous,
+                    &before,
+                ),
+            ];
+            for (at, (p50, p95, mean, reasons)) in windows.into_iter().enumerate() {
+                for (group, found) in [("p50", p50), ("p95", p95)] {
+                    let total = of(Metric::OperationSeconds, group);
+                    let total = [&total.current, &total.previous][at];
+                    let case = format!("{name} {end} {group}: {found:?} {total:?}");
+                    assert_eq!(
+                        (&found.reasons, &total.reasons),
+                        (reasons, reasons),
+                        "{case}"
+                    );
+                    assert_eq!(found.coverage, total.coverage, "{case}");
+                    match total.value {
+                        Some(value) => assert!(near(found.value, value), "{case}"),
+                        None => assert_eq!(found.value, None, "{case}"),
+                    }
+                }
+                let case = format!("{name} {end}: {mean:?}");
+                let measured = at == 0 || !["since noon", "a new kind"].contains(&name);
+                assert_eq!(mean.value.is_some(), measured, "{case}");
+                assert_eq!(
+                    (&mean.reasons, mean.coverage),
+                    (reasons, p50.coverage),
+                    "{case}"
+                );
+                // The Operations took these seconds by turns. The long one is a part of that where its hour was measured.
+                if let Some(mean) = mean.value {
+                    let long = at == 0 && !["holes", "a new kind"].contains(&name);
+                    let expected = 443.5 / 4.0 + if long { 5000.0 / 144.0 } else { 0.0 };
+                    // An hour or two have no whole rows.
+                    let most = if name == "young" && at == 1 {
+                        40.0
                     } else {
-                        assert_eq!(found.coverage, Coverage::Complete, "{case}");
-                        assert!(
-                            (found.value.unwrap() - total.value.unwrap()).abs() < 0.01,
-                            "{case}"
-                        );
-                    }
+                        12.0
+                    };
+                    assert!((mean - expected).abs() < most, "{case}, not {expected}");
                 }
-                let whole = now.is_none() && before.is_none();
-                assert_eq!(found.change.is_some(), whole, "{name}: {found:?}");
             }
-            for (found, reason) in [(&kinds.mean.current, now), (&kinds.mean.previous, before)] {
-                match reason {
-                    None => assert!((found.value.unwrap() - 3.0).abs() < 0.05, "{found:?}"),
-                    Some(reason) => {
-                        assert_eq!(found.value, None, "{name}: {found:?}");
-                        assert!(found.reasons.contains(&reason), "{name}: {found:?}");
-                    }
-                }
+            let whole = now.is_empty() && before.is_empty();
+            for time in [&one.p50, &one.p95, &kinds.mean] {
+                assert_eq!(time.change.is_some(), whole, "{name}: {time:?}");
             }
         }
+    }
+}
+
+/// The times of a window with gaps are those of the Operations that were measured in it, for each kind and for all of them.
+async fn with_gaps(backend: Backend) {
+    // Two kinds that are nothing alike, one Operation every 7 and every 20 minutes, and the seconds of each by turns.
+    let every = |pace: i64, seconds: &[f64]| -> Vec<Ran> {
+        let times = (at(START) + 200..at(NOW)).step_by(usize::try_from(pace).unwrap());
+        let ran = times.zip(seconds.iter().cycle());
+        ran.map(|(t, &seconds)| (t, seconds, "succeeded", OWN))
+            .collect()
+    };
+    let check = every(420, &[20.0, 45.0, 45.0, 90.0, 200.0, 50.0, 25.0]);
+    let create = every(1200, &[250.0, 700.0, 500.0]);
+    let in_hole = at("2026-12-29T18:30:00Z");
+    // This one finished in the gaps only, and that one in the period before.
+    let hidden = [(in_hole, 3.0, "succeeded", OWN)];
+    let past = [(at("2026-12-28T20:30:00Z"), 3.0, "succeeded", OWN)];
+    let (day, before) = (at("2026-12-29T11:00:00Z"), at("2026-12-28T11:00:00Z"));
+    let hole = (at("2026-12-29T18:00:00Z"), at("2026-12-29T19:00:00Z"));
+    let whole = (0, 0);
+    let missed = at("2026-12-29T14:20:17Z");
+    let lost = [Reason::MissedScrapes];
+    let began = at("2026-12-29T04:42:00Z");
+    let start = [Reason::MissedScrapes, Reason::UnknownStart];
+    for (name, first, down, now, previous) in [
+        (
+            "one scrape",
+            START,
+            &(|t| t == missed) as &dyn Fn(i64) -> bool,
+            (whole, &lost[..]),
+            ((0, 0), &[][..]),
+        ),
+        (
+            "restarts",
+            START,
+            &|t| (t - at(START) - 1800).rem_euclid(10_800) < 120,
+            (whole, &lost),
+            (whole, &lost),
+        ),
+        (
+            "a hole",
+            START,
+            &|t| (in_hole - 400..in_hole + 400).contains(&t),
+            (hole, &lost),
+            (whole, &[]),
+        ),
+        (
+            "30 hours",
+            "2026-12-29T04:42:00Z",
+            &|_| false,
+            (whole, &[]),
+            ((0, began + 17), &start),
+        ),
+    ] {
+        let world = World::new(first, down).one_epoch();
+        let world = kind(world, "tasks.check", &check);
+        let world = kind(world, "instance.create", &create);
+        let world = kind(world, "synthetic.hidden", &hidden);
+        let world = kind(world, "synthetic.past", &past);
+        let query = about(true);
+        let reply = backend.store(world).await.ask(&query).await;
+        assert_eq!(reply.fault(&query), None);
+        let kinds = list(&reply);
+        let length = at(NOW) - day;
+        let windows = [(day, now), (before, previous)];
+        let of = |both: &Compared, window: usize| [&both.current, &both.previous][window].clone();
+        for (window, (from, (gap, reasons))) in windows.into_iter().enumerate() {
+            let measured = |ran: &[Ran]| -> Vec<f64> {
+                let own = ran.iter().filter(|(t, ..)| {
+                    (from..from + length).contains(t) && !(gap.0..gap.1).contains(t)
+                });
+                own.map(|one| one.1).collect()
+            };
+            let reasons: BTreeSet<Reason> = reasons.iter().copied().collect();
+            let complete = reasons.is_empty();
+            let assert_time = |what: &str, count: Count, expected: f64| {
+                let case = format!("{name}, {window}, {what}, not {expected}: {count:?}");
+                let error = (count.value.unwrap() - expected).abs();
+                assert!(error <= 0.05 * expected, "{case}");
+                assert_eq!(count.reasons, reasons, "{case}");
+                assert_eq!(count.coverage == Coverage::Complete, complete, "{case}");
+            };
+            for (kind, ran) in [("tasks.check", &check), ("instance.create", &create)] {
+                let one = named(kinds, kind);
+                let took = measured(ran);
+                let buckets = BOUNDS.map(|bound| {
+                    let bound: f64 = bound.parse().unwrap();
+                    (
+                        bound,
+                        took.iter().filter(|one| **one <= bound).count() as f64,
+                    )
+                });
+                for (share, time) in [(0.5, &one.p50), (0.95, &one.p95)] {
+                    let expected = quantile(share, buckets.to_vec()).unwrap();
+                    assert_time(&format!("{kind} {share}"), of(time, window), expected);
+                }
+            }
+            let all = [&check[..], &create, &hidden, &past].map(measured).concat();
+            let mean = all.iter().sum::<f64>() / all.len() as f64;
+            assert_time("the mean", of(&kinds.mean, window), mean);
+        }
+        // Nothing of this one was measured in the current window. What finished before the first scrape is not in the list.
+        if name != "30 hours" {
+            let past = named(kinds, "synthetic.past");
+            let nothing = now.1.iter().copied().collect();
+            assert!(past.p95.previous.value.is_some(), "{name}: {past:?}");
+            assert_eq!(past.p95.current, Count::new(None, nothing), "{name}");
+        }
+        let hidden = kinds.found.iter().any(|one| one.kind == "synthetic.hidden");
+        assert_eq!(hidden, name != "a hole");
+        for one in &kinds.found {
+            assert_eq!((one.p50.change, one.p95.change), (None, None), "{name}");
+        }
+        assert_eq!(kinds.mean.change, None);
     }
 }
 
@@ -458,6 +679,31 @@ async fn first_scrapes(backend: Backend) {
     }
 }
 
+/// The first scrape of an hour takes no time from a window that misses more than that: what was measured stays.
+#[tokio::test]
+async fn dashboard_keeps_the_times_of_a_window_with_a_gap_when_an_hour_begins() {
+    let missed = at("2026-12-29T14:20:17Z");
+    let world = four_in(World::new(START, |t| t == missed));
+    let query = Query {
+        end: "2026-12-30T10:00:05Z".parse().unwrap(),
+        ..about(true)
+    };
+    let reply = Backend::StandIn.store(world).await.ask(&query).await;
+    assert_eq!(reply.fault(&query), None);
+    let kinds = list(&reply);
+    let create = named(kinds, "instance.create");
+    for (time, expected) in [(&create.p50, 450.0), (&create.p95, 585.0)] {
+        assert!((time.current.value.unwrap() - expected).abs() < 1.0);
+    }
+    for time in [&create.p50, &create.p95, &kinds.mean] {
+        let gaps = BTreeSet::from([Reason::MissedScrapes, Reason::Pending]);
+        assert_eq!(time.current.reasons, gaps, "{time:?}");
+        assert_eq!(time.current.coverage, Coverage::Incomplete);
+        let pending = Count::new(None, BTreeSet::from([Reason::Pending]));
+        assert_eq!((&time.previous, time.change), (&pending, None));
+    }
+}
+
 #[tokio::test]
 async fn dashboard_knows_no_time_of_a_window_before_the_first_scrape_of_its_last_hour() {
     first_scrapes(Backend::StandIn).await;
@@ -492,8 +738,19 @@ async fn dashboard_tells_a_part_of_the_fleet_no_kind_and_no_time_of_others() {
 }
 
 #[tokio::test]
-async fn dashboard_says_the_same_of_a_kind_as_its_totals_and_no_time_of_a_window_with_a_gap() {
+async fn dashboard_says_the_same_of_a_kind_as_its_totals_also_of_a_window_with_a_gap() {
     alike(Backend::StandIn).await;
+}
+
+#[tokio::test]
+async fn dashboard_gives_the_times_of_what_was_measured_in_a_window_with_gaps() {
+    with_gaps(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_gives_the_same_times_of_a_window_with_gaps_with_a_real_prometheus() {
+    with_gaps(Backend::Prometheus).await;
 }
 
 #[tokio::test]
@@ -556,8 +813,8 @@ async fn dashboard_lists_twenty_kinds_of_those_the_caller_reaches() {
     }
 }
 
-/// A kind that ran for the first time takes nothing from the mean of the others, but for what it began with. Its own times are not
-/// known, as the window is not whole for it.
+/// A kind that ran for the first time takes nothing from the mean of the others, but for what it began with. Its own times are
+/// those of what was seen of it, and say that the window is not whole for it.
 #[tokio::test]
 async fn dashboard_keeps_the_mean_when_a_kind_is_new() {
     let old = both([10, 10], [0, 0], 3.0, OWN);
@@ -588,8 +845,13 @@ async fn dashboard_keeps_the_mean_when_a_kind_is_new() {
         assert_eq!(mean.reasons, reasons.iter().copied().collect());
         assert_eq!(kinds.mean.change.is_some(), reasons.is_empty());
         let new = named(kinds, "tool.update");
-        assert_eq!(new.p50.current.value, None);
-        assert!(new.p50.current.reasons.contains(&Reason::Absent));
+        let mut partly = BTreeSet::from([Reason::Absent]);
+        partly.extend(&reasons);
+        for (time, expected) in [(&new.p50, 3.0), (&new.p95, 4.8)] {
+            assert!((time.current.value.unwrap() - expected).abs() < 0.05);
+            assert_eq!(time.current.reasons, partly);
+            assert_eq!((time.previous.value, time.change), (None, None));
+        }
         assert!(new.failed.current.value.unwrap() > 0.9);
         assert_eq!(
             new.failed.previous,
@@ -608,24 +870,8 @@ async fn dashboard_keeps_the_mean_when_a_kind_is_new() {
 async fn dashboard_compares_no_kind_across_a_restore() {
     // The previous window ends at 10:42:05, and the current one starts at 11:00.
     let restore = at("2026-12-29T10:50:00Z");
-    let mut world = World::new(START, |_| false)
-        .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
-        .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0));
     let ran = both([10, 10], [2, 2], 3.0, OWN);
-    let after: Vec<Ran> = ran.iter().filter(|one| one.0 > restore).copied().collect();
-    let mut before = kind(world.clone(), "node.converge", &ran);
-    for (series, samples) in &mut before.series {
-        *series = series.replace(&LATER.simple().to_string(), &EARLIER.simple().to_string());
-        samples.retain(|(t, _)| *t < restore);
-    }
-    let known = world.series.len();
-    world = times(
-        numbers(world, "node.converge", restore, &after),
-        "node.converge",
-        restore,
-        &after,
-    );
-    world.series.extend(before.series.split_off(known));
+    let world = restored(World::new(START, |_| false), "node.converge", restore, &ran);
     let query = about(true);
     let reply = Backend::StandIn.store(world).await.ask(&query).await;
     assert_eq!(reply.fault(&query), None);

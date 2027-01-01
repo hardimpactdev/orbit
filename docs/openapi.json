@@ -51595,7 +51595,7 @@
           },
           "p50": {
             "$ref": "#/components/schemas/InsightsCompared",
-            "description": "The median of its seconds from creation to end. Null for a window that is not `complete`, and without access to the whole fleet."
+            "description": "The median of its seconds from creation to end. Of what was measured, when the window is `incomplete`. Null when nothing was, while the first scrape of an hour is all that is missing (`pending`), and without access to the whole fleet."
           },
           "p95": {
             "$ref": "#/components/schemas/InsightsCompared",

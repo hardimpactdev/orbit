@@ -76,7 +76,8 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
     let range: f64 = range.map_or(0.0, |range| range.parse().unwrap());
     let minutes = range / 60_000.0;
     let has = |text: &str| query.contains(text);
-    if has("orbit_counter_epoch_start") {
+    // The times by kind are added up in Prometheus, which looks there for the hours without a hole.
+    if has("orbit_counter_epoch_start") && !has("orbit_operation_duration_seconds") {
         let epoch = has("by (epoch)");
         return vec![(
             if epoch {

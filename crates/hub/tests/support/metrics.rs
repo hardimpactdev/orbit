@@ -1021,7 +1021,7 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
     let mut tokens = tokens.filter(|one| one["metric"] == "tokens");
     assert!(tokens.all(|one| one["previous"]["coverage"] == "complete"));
 
-    let partly: [(&str, Change); 16] = [
+    let partly: [(&str, Change); 17] = [
         ("a kind that is new", |_, reply| {
             let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
             (kind.failed.previous, kind.failed.change) = (missing(Reason::Absent), None);
@@ -1029,6 +1029,11 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
         ("a time that is not known", |_, reply| {
             let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
             (kind.p95.previous, kind.p95.change) = (missing(Reason::MissedScrapes), None);
+        }),
+        ("a time of a part of the window", |_, reply| {
+            let kind = &mut reply.operation_kinds.as_mut().unwrap().found[0];
+            let short = dashboard::Count::new(Some(3.0), BTreeSet::from([Reason::MissedScrapes]));
+            (kind.p95.current, kind.p95.change) = (short, None);
         }),
         ("no mean", |_, reply| {
             let kinds = reply.operation_kinds.as_mut().unwrap();
@@ -1106,6 +1111,12 @@ async fn dashboard_metrics_are_partial_while_any_number_of_either_window_is_miss
                 }
                 _ => {}
             }
+        }
+        if name == "a time of a part of the window" {
+            let expected =
+                json!({"value": 3.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]});
+            let kind = &shown["operation_kinds"]["found"][0];
+            assert_eq!(kind["p95"]["current"], expected);
         }
     }
 
