@@ -9,19 +9,21 @@ use axum::{
     Extension, Json,
     extract::{Query as Parameters, rejection::QueryRejection},
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use laravel::container::Inject;
 use orbit_extension::{
     Host,
     dashboard::{
-        Compared, Period, Reason, Window,
+        Compared, Period, Reason,
         routes::{Domains, Query, Reply},
     },
     insights::{Gap, MetricsSource, Reference},
 };
 use serde::Serialize;
 
-use super::{Ask, Reached, SeriesView, SourceState, answered, in_time, number, unanswered};
+use super::{
+    Ask, Frame, SeriesView, SourceState, answered, in_time, number, unanswered, whole_second,
+};
 use crate::{
     AppState,
     access::{self, Caller},
@@ -45,19 +47,11 @@ pub(super) async fn show(
     Ok(Json(Body { data }))
 }
 
-/// The whole answer. Everything in it is about the time [`Self::end`].
+/// The whole answer.
 #[derive(Debug, Serialize)]
 pub(crate) struct Requests {
-    period: Period,
-    scope: Reached,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    step_seconds: i64,
-    /// How many numbers each series has in each window.
-    buckets: usize,
-    /// Whether the window ends before its last bucket does.
-    last_partial: bool,
-    previous: Window,
+    #[serde(flatten)]
+    frame: Frame,
     sources: Sources,
     /// All requests and the failed ones, or nothing for a caller who reaches no Route.
     series: Vec<SeriesView>,
@@ -65,8 +59,8 @@ pub(crate) struct Requests {
 }
 
 #[derive(Debug, Serialize)]
-struct Sources {
-    metrics: SourceState,
+pub(super) struct Sources {
+    pub(super) metrics: SourceState,
 }
 
 /// The domains behind the requests, those with most failures first.
@@ -102,33 +96,17 @@ pub(crate) async fn read(
         (route, name)
     });
     let (routes, names): (Vec<_>, HashMap<_, _>) = named.unzip();
-    let past = TimeDelta::nanoseconds(now.timestamp_subsec_nanos().into());
     let query = Query {
         routes,
-        end: now - past,
+        end: whole_second(now),
         period,
     };
     let metrics = laravel::resolve::<dyn MetricsSource>().await?;
     let reply = in_time(metrics.routes(host, &query)).await;
     let source = state_of(&reply);
     let reply = reply.unwrap_or_else(|gap| Reply::gap(&query, unanswered(gap)));
-    let window = query.current();
-    let parts = window.split(period.bucket());
     Ok(Requests {
-        period,
-        scope: if fleet {
-            Reached::Fleet
-        } else {
-            Reached::Granted
-        },
-        start: window.start,
-        end: window.end,
-        step_seconds: period.bucket().num_seconds(),
-        buckets: parts.len(),
-        last_partial: parts
-            .last()
-            .is_some_and(|last| last.end - last.start < period.bucket()),
-        previous: period.previous(window.end),
+        frame: Frame::new(period, fleet, query.end),
         sources: Sources { metrics: source },
         series: reply.series.into_iter().map(SeriesView::from).collect(),
         domains: DomainsView::new(reply.domains, names),

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod routes;
+pub mod runs;
 
 /// How long the node works on one question. The Hub waits longer, so a node that runs out of time still says so itself.
 pub const BUDGET: Duration = Duration::from_secs(10);
@@ -105,6 +106,15 @@ pub enum Metric {
     Memory,
     /// Requests to Routes. Only an answer about these has it ([`routes`]).
     Requests,
+    /// Recorded commands. Only an answer about what ran has this and the next three ([`runs`]).
+    Commands,
+    /// How long those commands took, in seconds: estimated quantiles.
+    CommandSeconds,
+    /// Ended runs of schedules.
+    ScheduleRuns,
+    /// The longest of those runs, in seconds: no run took longer. It is exact where a schedule ran once in an hour. Otherwise it is
+    /// the upper bound of the histogram's bucket, or the time of all its runs in the hour when that is less.
+    ScheduleRunSeconds,
 }
 
 impl Metric {
@@ -116,13 +126,17 @@ impl Metric {
             Self::DeliveredMerges => &["matched"],
             Self::TaskResults => &["completed", "cancelled"],
             Self::Operations => &["succeeded", "failed", "cancelled"],
-            Self::OperationSeconds | Self::MergeToProductionSeconds => &["p50", "p95"],
+            Self::OperationSeconds | Self::MergeToProductionSeconds | Self::CommandSeconds => {
+                &["p50", "p95"]
+            }
             Self::Tokens | Self::UnattributedTokens => {
                 &["input", "output", "other_input", "other_output"]
             }
             Self::Cpu => &["busy"],
             Self::Memory => &["used"],
             Self::Requests => &[routes::TOTAL, routes::FAILED],
+            Self::Commands | Self::ScheduleRuns => runs::GROUPS,
+            Self::ScheduleRunSeconds => &["longest"],
         }
     }
 }
@@ -588,6 +602,21 @@ impl Series {
     }
 }
 
+/// Why `own` are not the series of an answer that has the ones of `expected`, if so: there is more, something else, or one contradicts
+/// itself.
+fn misfit(own: &[Series], expected: &[Series]) -> Option<Reason> {
+    let buckets = |all: &[Series]| {
+        let buckets = all.iter().map(|one| one.buckets.len() + one.earlier.len());
+        buckets.sum::<usize>()
+    };
+    if own.len() > expected.len() || buckets(own) > buckets(expected) {
+        return Some(Reason::TooLarge);
+    }
+    let shapes = own.iter().map(Series::shape);
+    let fits = shapes.eq(expected.iter().map(Series::shape)) && own.iter().all(Series::sound);
+    (!fits).then_some(Reason::Unavailable)
+}
+
 /// Whether `change` can be the one of `metric` between the two windows. Complete ones have one, with a share exactly when there
 /// is something to share, unless the metric goes on in another epoch, which can begin between them. Other windows can have one,
 /// but no times, and none without a value or across a restore. How much they may miss and what the numbers are is the node's to
@@ -599,12 +628,23 @@ fn compares_fairly(
     current: &Count,
 ) -> bool {
     use Metric::{
-        MergeToProductionSeconds, OperationSeconds, Operations, Tokens, UnattributedTokens,
+        CommandSeconds, Commands, MergeToProductionSeconds, OperationSeconds, Operations,
+        ScheduleRunSeconds, ScheduleRuns, Tokens, UnattributedTokens,
     };
-    let times = matches!(metric, OperationSeconds | MergeToProductionSeconds);
+    let times = matches!(
+        metric,
+        OperationSeconds | MergeToProductionSeconds | CommandSeconds | ScheduleRunSeconds
+    );
     let goes_on = matches!(
         metric,
-        Operations | OperationSeconds | Tokens | UnattributedTokens
+        Operations
+            | OperationSeconds
+            | Tokens
+            | UnattributedTokens
+            | Commands
+            | CommandSeconds
+            | ScheduleRuns
+            | ScheduleRunSeconds
     );
     let whole = previous.complete().is_some() && current.complete().is_some();
     let restored = |count: &Count| count.reasons.contains(&Reason::Restored);

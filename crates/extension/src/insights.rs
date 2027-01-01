@@ -1,5 +1,6 @@
 //! What the extensions tell the Hub's Dashboard read (`GET /api/v1/insights/dashboard`), each about its own records. Metrics tells
-//! the read of the requests to Routes (`GET /api/v1/insights/routes`) too.
+//! the reads of the requests to Routes, of the commands and of the runs of schedules (`GET /api/v1/insights/{routes,activity,schedules}`)
+//! too.
 //!
 //! The Hub resolves once what the caller reaches and asks every source the same [`Query`], so all of them have one time anchor
 //! and one scope. A source that has nothing to say answers with a [`Gap`]: never with a zero, and never with the text of an
@@ -14,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     Host,
-    dashboard::{Query, Reply, routes},
+    dashboard::{Query, Reply, routes, runs},
 };
 
 /// How many named items a list of the Dashboard has.
@@ -130,6 +131,10 @@ pub enum Reference {
     AiProvider(String),
     /// A Route, by its ID.
     Route(i64),
+    /// A Schedule on a node or in an Instance, by its ID.
+    Schedule(Uuid),
+    /// A Project schedule whose runs the Hub starts, by its ID.
+    ProjectSchedule(Uuid),
 }
 
 /// One named record, without its bodies.
@@ -182,6 +187,16 @@ pub trait MetricsSource: Send + Sync + 'static {
         host: &'a dyn Host,
         query: &'a routes::Query,
     ) -> BoxFuture<'a, Result<routes::Reply, Gap>>;
+
+    /// As [`Self::answer`], about the commands or the runs of schedules.
+    ///
+    /// # Errors
+    /// A [`Gap`] when that node cannot be asked at all.
+    fn runs<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a runs::Query,
+    ) -> BoxFuture<'a, Result<runs::Reply, Gap>>;
 }
 
 /// The distinct visitors of a site in one window. Each number is the provider's own: a visitor who comes back counts once in

@@ -1,0 +1,184 @@
+{
+  "data": {
+    "period": "24h",
+    "scope": "fleet",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "only": null,
+    "series": [
+      {
+        "metric": "commands",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+          "value": 48.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+          "value": 24.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 24, "ratio": 1.0}
+      },
+      {
+        "metric": "commands",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 2.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 0.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 2, "ratio": null}
+      },
+      {
+        "metric": "command_seconds",
+        "group": "p50",
+        "estimated": true,
+        "current": {
+          "values": [0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04],
+          "value": 0.0475,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04, 0.04],
+          "value": 0.04,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      },
+      {
+        "metric": "command_seconds",
+        "group": "p95",
+        "estimated": true,
+        "current": {
+          "values": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+          "value": 0.88,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 3, "last": 3, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "previous": {
+          "values": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+          "value": 0.9,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": null
+      }
+    ],
+    "commands": {
+      "found": [
+        {
+          "name": "task:create",
+          "finished": {
+            "current": {"value": 28.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 24.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 4, "ratio": 0.1667}
+          },
+          "failed": {
+            "current": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2, "ratio": null}
+          },
+          "p50": {
+            "current": {"value": 0.04, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.04, "coverage": "complete", "reasons": []},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": 0.9, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.9, "coverage": "complete", "reasons": []},
+            "change": null
+          },
+          "errors": [{"code": "github.unavailable", "count": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]}}],
+          "most_failures": {"caller": "app-2", "count": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]}}
+        },
+        {
+          "name": "schedule:run",
+          "finished": {
+            "current": {"value": 20.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "p50": {
+            "current": {"value": 0.075, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "p95": {
+            "current": {"value": 0.0975, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "errors": [],
+          "most_failures": null
+        }
+      ],
+      "more": false,
+      "reasons": []
+    },
+    "callers": {
+      "found": [
+        {
+          "name": "app-2",
+          "finished": {
+            "current": {"value": 28.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 24.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 4, "ratio": 0.1667}
+          },
+          "failed": {
+            "current": {"value": 2.0, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2, "ratio": null}
+          }
+        },
+        {
+          "name": "orbit",
+          "finished": {
+            "current": {"value": 20.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["missed_scrapes", "absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}

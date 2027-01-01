@@ -42,6 +42,7 @@ use crate::{
 };
 
 pub(crate) mod routes;
+pub(crate) mod runs;
 
 /// How long one source may take. The Metrics node and Plausible stop by themselves before that, and then keep what they have.
 const BUDGET: Duration = Duration::from_secs(20);
@@ -49,6 +50,8 @@ const BUDGET: Duration = Duration::from_secs(20);
 pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:dashboard", "/insights/dashboard", show);
     route.get("insights:routes", "/insights/routes", routes::show);
+    route.get("insights:activity", "/insights/activity", runs::activity);
+    route.get("insights:schedules", "/insights/schedules", runs::schedules);
 }
 
 #[derive(Deserialize)]
@@ -74,9 +77,9 @@ async fn show(
     Ok(Json(Body { data }))
 }
 
-/// The whole answer. Everything in it is about the time [`Self::end`].
+/// What an answer is about. Everything in it is about the time [`Self::end`].
 #[derive(Debug, Serialize)]
-pub(crate) struct Dashboard {
+struct Frame {
     period: Period,
     scope: Reached,
     start: DateTime<Utc>,
@@ -87,6 +90,41 @@ pub(crate) struct Dashboard {
     /// Whether the window ends before its last bucket does.
     last_partial: bool,
     previous: Window,
+}
+
+impl Frame {
+    fn new(period: Period, fleet: bool, end: DateTime<Utc>) -> Self {
+        let (window, step) = (period.current(end), period.bucket());
+        let parts = window.split(step);
+        Self {
+            period,
+            scope: if fleet {
+                Reached::Fleet
+            } else {
+                Reached::Granted
+            },
+            start: window.start,
+            end: window.end,
+            step_seconds: step.num_seconds(),
+            buckets: parts.len(),
+            last_partial: parts
+                .last()
+                .is_some_and(|last| last.end - last.start < step),
+            previous: period.previous(end),
+        }
+    }
+}
+
+/// The time of a read in whole seconds. Plausible counts in these, so every source ends with one.
+fn whole_second(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - TimeDelta::nanoseconds(now.timestamp_subsec_nanos().into())
+}
+
+/// The whole answer.
+#[derive(Debug, Serialize)]
+pub(crate) struct Dashboard {
+    #[serde(flatten)]
+    frame: Frame,
     sources: SourceStates,
     series: Vec<SeriesView>,
     /// `None` when they are left out, as [`Self::omitted`] then says.
@@ -435,13 +473,11 @@ pub(crate) async fn read(
             "Access to a node is required.",
         )
     })?;
-    // Plausible counts in whole seconds, so all sources end with one.
-    let past = TimeDelta::nanoseconds(now.timestamp_subsec_nanos().into());
     let query = &Query {
         scope: Scope::Granted,
         epoch: access.epoch,
         reach: access.reach,
-        end: now - past,
+        end: whole_second(now),
         period,
     };
     let fleet = query.reach.fleet;
@@ -530,23 +566,9 @@ pub(crate) async fn read(
             memory: used.memory.into(),
         });
     }
-    let parts = window.split(period.bucket());
     let finished = |path: &str| finished_path(path, span);
     Ok(Dashboard {
-        period,
-        scope: if fleet {
-            Reached::Fleet
-        } else {
-            Reached::Granted
-        },
-        start: window.start,
-        end: window.end,
-        step_seconds: period.bucket().num_seconds(),
-        buckets: parts.len(),
-        last_partial: parts
-            .last()
-            .is_some_and(|last| last.end - last.start < period.bucket()),
-        previous: query.previous(),
+        frame: Frame::new(period, fleet, query.end),
         sources,
         series: reply.series.into_iter().map(SeriesView::from).collect(),
         models: reply.models,

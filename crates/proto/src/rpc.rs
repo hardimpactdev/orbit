@@ -967,6 +967,12 @@ impl Call for crate::dashboard::routes::Query {
     type Reply = crate::dashboard::routes::Reply;
 }
 
+/// Reads what ran, as [`crate::dashboard::Query`] reads what a resource counted.
+impl Call for crate::dashboard::runs::Query {
+    const KIND: &'static str = kind::METRICS_RUNS;
+    type Reply = crate::dashboard::runs::Reply;
+}
+
 /// Changes the copy of the task facts on the node that runs Metrics, or asks how far it has come. A page that the node has is
 /// taken again without effect.
 impl Call for crate::task_insights::FactsCall {
@@ -1018,6 +1024,7 @@ pub mod kind {
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
     pub const METRICS_ROUTES: &str = "metrics.routes";
+    pub const METRICS_RUNS: &str = "metrics.runs";
     pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
     pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
@@ -1053,6 +1060,7 @@ pub mod kind {
         CADDY_METRICS_DISCOVERY,
         METRICS_DASHBOARD,
         METRICS_ROUTES,
+        METRICS_RUNS,
         METRICS_TASK_FACTS,
         METRICS_TASK_REPORT,
         METRICS_TASK_ROLLING,
@@ -1170,6 +1178,13 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::dashboard::routes::Query,
     ) -> impl Future<Output = Result<crate::dashboard::routes::Reply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no metrics.routes handler".into()))
+    }
+
+    fn metrics_runs(
+        &self,
+        _: crate::dashboard::runs::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::runs::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.runs handler".into()))
     }
 
     fn metrics_task_facts(
@@ -1427,6 +1442,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::METRICS_ROUTES => {
             let call = decode!(crate::dashboard::routes::Query);
             encode(&Answer::from(handler.metrics_routes(call).await))
+        }
+        kind::METRICS_RUNS => {
+            let call = decode!(crate::dashboard::runs::Query);
+            encode(&Answer::from(handler.metrics_runs(call).await))
         }
         kind::METRICS_TASK_FACTS => run!(crate::task_insights::FactsCall, metrics_task_facts),
         kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
