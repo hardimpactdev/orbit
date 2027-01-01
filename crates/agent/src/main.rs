@@ -713,7 +713,7 @@ async fn serve() -> anyhow::Result<()> {
     let process_states = tokio::spawn(process_states::run(
         uplink.clone(),
         config.roles.clone(),
-        line.connection(),
+        line.reach(),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());

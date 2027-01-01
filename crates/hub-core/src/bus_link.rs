@@ -2002,6 +2002,36 @@ mod tests {
         assert_eq!(ask().await, 6 * 3600);
     }
 
+    /// An agent that still has a name on NATS gets no certificate at any step of its move, and nothing notes that it did. Once the
+    /// name is gone the same request counts.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_is_certified_only_once_its_agent_moved_to_the_identity(app: Application) {
+        use crate::db::node_wire::{Phase, test_legacy, test_moved};
+
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        hold("a").await;
+        let key = NodeKey::generate().unwrap();
+        db::set_nats_key("a", &key.public()).await.unwrap();
+        let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
+        let now = Utc::now();
+        let request = Certify::sign(&key, &identity("a").await, &own, now.timestamp());
+        let peer = "10.44.0.21".parse().unwrap();
+        for phase in [None, Some(Phase::Migrating), Some(Phase::CuttingOver)] {
+            test_legacy("a", phase).await;
+            let refused = certify(&state, &request, peer, now).await;
+            assert!(
+                matches!(refused, Err(CertifyError::Refused)),
+                "{phase:?}: {refused:?}"
+            );
+            let noted = "SELECT count(*) FROM nodes WHERE bus_certified_at IS NOT NULL";
+            let noted = db::sql(noted).unwrap().scalar::<i64>().await;
+            assert_eq!(noted.unwrap(), Some(0), "{phase:?}");
+        }
+        test_moved("a").await;
+        certify(&state, &request, peer, now).await.unwrap();
+    }
+
     /// The Hub outlives its own certificate: the bus takes it also after that one ended.
     #[laravel::test(app = crate::testing::testing)]
     async fn the_hub_renews_its_certificate_before_it_ends(app: Application) {

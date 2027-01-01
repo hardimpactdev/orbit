@@ -2742,9 +2742,11 @@ esac
                                     "ai_forwarder::", "github_credentials::", "wake::", limit,
                                     *(part for name in check.AGENT_BUS_PROOF_SUITES["agent settings"].skip
                                       for part in ("--skip", name))),
-            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::", limit),
+            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::",
+                                   "process_states::", limit),
             "agent firewall": suite("orbit-agent", binary, "executor::firewall::confirm::", limit),
-            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_", limit)}
+            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_",
+                               "bus_link::tests::a_node_is_certified_", limit)}
         wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
         bus = "crates/agent/src/bus.rs"
         for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], check.DEFERRED_REASON),

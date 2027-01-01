@@ -48,6 +48,8 @@ const AT_ONCE: usize = 4;
 const MAX_OUTPUT: usize = 256 * 1024;
 /// How long the Hub may take to note a report.
 const REPLY: Duration = Duration::from_secs(10);
+/// The first pause before a report that the Hub did not take goes out again. It doubles, and the next look has the last word.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// A Process, and what its count of restarts belongs to: it begins anew with another boot, container or cgroup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,7 +367,8 @@ pub fn withdraw(settings: &Settings) {
     }
 }
 
-/// Looks once a minute, and tells the Hub what changed, or everything once the node is connected again.
+/// Looks once a minute, and tells the Hub what changed, or everything once the node is connected again. `connected` is the node's
+/// connection with the Hub at its other end: another Hub knows nothing of what this one was told.
 pub async fn run(uplink: Uplink, settings: Settings, connected: watch::Receiver<(u64, bool)>) {
     withdraw(&settings);
     let files = Files::of(&settings);
@@ -384,6 +387,8 @@ async fn run_with(
     let mut told = Told::new();
     let mut ledger = None;
     let (mut last, mut connection) = (None, None);
+    // When the last look goes out again, and the pause after that.
+    let (mut retry, mut pause) = (None, RETRY);
     loop {
         let looked = tokio::select! {
             _ = interval.tick() => true,
@@ -393,6 +398,12 @@ async fn run_with(
                 }
                 false
             }
+            () = async {
+                match retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => false,
         };
         if looked {
             let (look, files, held) = (look.clone(), files.clone(), ledger.take());
@@ -414,17 +425,40 @@ async fn run_with(
         }
         let (now, up) = *connected.borrow_and_update();
         let again = connection != Some(now);
-        if !up || !(looked || again) {
+        // Whatever it was, what goes out now is the newest. Without a connection nothing does, and the next one gets everything.
+        let retries = retry.is_some_and(|at| at <= tokio::time::Instant::now());
+        if !up {
+            retry = None;
             continue;
         }
+        if !(looked || again || retries) {
+            continue;
+        }
+        retry = None;
         if again {
             told.held = None;
+            pause = RETRY;
         }
         if let Some(look) = &last {
             connection = Some(now);
-            // The next look says it again.
-            if let Err(error) = told.tell(&uplink, look).await {
-                tracing::debug!(%error, "the Hub did not take the states of the Processes");
+            tokio::select! {
+                biased;
+                // The answer is lost with the connection. The next one gets everything, without waiting for it.
+                changed = connected.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    connected.mark_changed();
+                }
+                told = told.tell(&uplink, look) => match told {
+                    Ok(()) => pause = RETRY,
+                    // As while the Hub starts.
+                    Err(error) => {
+                        tracing::debug!(%error, again_in = ?pause, "the Hub did not take the states of the Processes");
+                        retry = Some(tokio::time::Instant::now() + pause);
+                        pause = (pause * 2).min(Duration::from_secs(EVERY_SECS));
+                    }
+                },
             }
         }
     }

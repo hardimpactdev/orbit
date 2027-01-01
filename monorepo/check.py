@@ -1599,10 +1599,12 @@ AGENT_BUS_PROOF_SUITES = {
         # The modules of the macOS forwarder and of its role end in the same words.
         target=AGENT_BINARY, skip=("mac_ai_forwarder::", "executor::roles::")),
     "agent reports": BusSuite(
-        ("observer::state::", "schedule_reports::"),
+        ("observer::state::", "schedule_reports::", "process_states::"),
         ("observer::state::tests::state_goes_over_the_bus_whole_at_each_connect_above_all_that_came_before",
          "observer::state::tests::seq_is_monotonic_within_one_boot",
-         "schedule_reports::tests::an_unconfirmed_run_goes_over_the_bus_again_and_counts_once"),
+         "schedule_reports::tests::an_unconfirmed_run_goes_over_the_bus_again_and_counts_once",
+         "process_states::tests::an_answer_lost_with_its_connection_holds_up_no_report_over_the_next_one",
+         "process_states::tests::a_report_that_the_hub_did_not_take_goes_out_again_before_the_next_look"),
         target=AGENT_BINARY),
     "agent firewall": BusSuite(
         ("executor::firewall::confirm::",),
@@ -1610,9 +1612,10 @@ AGENT_BUS_PROOF_SUITES = {
         target=AGENT_BINARY),
     # What the Hub itself makes of the agent's reports.
     "hub state": BusSuite(
-        ("presence::tests::a_node_",),
+        ("presence::tests::a_node_", "bus_link::tests::a_node_is_certified_"),
         ("presence::tests::a_node_that_reconnects_to_the_bus_is_taken_at_its_word_again",
-         "presence::tests::a_node_reports_over_the_bus_and_its_former_put_never_comes_back"),
+         "presence::tests::a_node_reports_over_the_bus_and_its_former_put_never_comes_back",
+         "bus_link::tests::a_node_is_certified_only_once_its_agent_moved_to_the_identity"),
         package="orbit-hub-core"),
 }
 

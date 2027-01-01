@@ -277,5 +277,16 @@ pub async fn test_legacy(name: &str, phase: Option<Phase>) {
     run.await.expect("a node from before the identities");
 }
 
+/// Tests: the agent of the node called `name` finished its move to the identity, by the steps that the Hub records. Only then is it
+/// certified for the message bus.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_moved(name: &str) {
+    let wire = of(name).await.expect("read the node").expect("a node");
+    let legacy = wire.legacy.expect("its agent has yet to move");
+    begin_cutover(wire.id).await.expect("begin the move");
+    let finished = finish_cutover(wire.id, &legacy).await;
+    assert!(finished.expect("finish the move"), "the node changed");
+}
+
 #[cfg(test)]
 mod tests;
