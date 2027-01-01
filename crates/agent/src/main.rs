@@ -36,6 +36,8 @@ mod observer;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]
+mod process_states;
+#[cfg(target_os = "linux")]
 mod proxy_cli;
 #[cfg(target_os = "linux")]
 mod route_requests;
@@ -603,7 +605,8 @@ async fn serve() -> anyhow::Result<()> {
             );
             broker.connected(client.clone(), &config.nats_url);
             (
-                Line::new(Way::nats(uplink, connected.clone())),
+                // From here on everything follows the line: this says nothing any more once the agent is on the bus.
+                Line::new(Way::nats(uplink, connected)),
                 Some(client),
             )
         }
@@ -706,6 +709,11 @@ async fn serve() -> anyhow::Result<()> {
         uplink.clone(),
         config.roles.clone(),
         std::sync::Arc::clone(&runs_queued),
+    ));
+    let process_states = tokio::spawn(process_states::run(
+        uplink.clone(),
+        config.roles.clone(),
+        line.connection(),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -818,6 +826,7 @@ async fn serve() -> anyhow::Result<()> {
     let conn_events = {
         let (relay, client, uplink) = (conn_relay.clone(), client.clone(), uplink.clone());
         let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
+        let connected = line.connection();
         tokio::spawn(async move {
             if let Some(client) = client {
                 tokio::select! {
@@ -969,6 +978,9 @@ async fn serve() -> anyhow::Result<()> {
     let _ = lan_peers.await;
     host_conn_server_registration.abort();
     let _ = host_conn_server_registration.await;
+    process_states.abort();
+    let _ = process_states.await;
+    process_states::withdraw(&shutdown_roles);
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);

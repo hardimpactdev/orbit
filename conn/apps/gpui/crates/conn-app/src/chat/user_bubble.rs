@@ -1,5 +1,5 @@
 //! Human user message bubbles: framed attachments/review comments, bubble width sizing,
-//! captions, and grouped corner radii.
+//! and captions.
 
 use conn_contract::ChatAttachment;
 use gpui_kit::{
@@ -7,11 +7,11 @@ use gpui_kit::{
     Styled, Window, div, px, relative,
 };
 
+use super::card_face::{CARD_BODY_PAD_X_PX, CARD_RADIUS_PX};
 use super::color::hsla;
 use super::{
-    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, BUBBLE_GROUPED_RADIUS_PX, BUBBLE_RADIUS_PX, ChatView,
-    MONO_FONT_FAMILY, UI_FONT_PX, USER_ACTIONS_PAD_TOP_PX, attachment_thumb, cache, markdown,
-    selection, thread_links,
+    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, UI_FONT_PX,
+    USER_ACTIONS_PAD_TOP_PX, attachment_thumb, cache, markdown, selection, thread_links,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -48,7 +48,6 @@ pub(super) struct UserBubble<'a> {
     pub(super) review_comments: &'a [conn_state::ReviewComment],
     pub(super) is_steer: bool,
     pub(super) created_at: Option<&'a str>,
-    pub(super) grouped_with_previous: bool,
     pub(super) grouped_with_next: bool,
 }
 
@@ -173,12 +172,13 @@ impl ChatView {
             }
         }
         for comment in review_comments {
-            // Header: 11px padding, a 14px icon, 8px gap, the label; body: 14px padding.
+            // Header: 11px padding, a 14px icon, 8px gap, the label; body: its own padding.
             let header = 22.0
                 + 14.0
                 + 8.0
                 + Self::widest_line_px(window, &comment.label(), UI_FONT_PX, &font);
-            let body = 28.0 + Self::widest_line_px(window, &comment.diff, 13.0, &mono);
+            let body = 2.0 * CARD_BODY_PAD_X_PX
+                + Self::widest_line_px(window, &comment.diff, markdown::CODE_FONT_PX, &mono);
             // The quote card's own 3px frame, both sides.
             widest = widest.max(header.max(body) + 6.0);
         }
@@ -228,7 +228,7 @@ impl ChatView {
             .flex()
             .flex_col()
             .min_w_0()
-            .rounded(px(BUBBLE_RADIUS_PX))
+            .rounded(px(CARD_RADIUS_PX))
             .text_size(px(BODY_FONT_PX))
             .line_height(px(BODY_LINE_HEIGHT_PX))
             .text_color(hsla(self.tokens.message_foreground));
@@ -339,7 +339,6 @@ impl ChatView {
             review_comments,
             is_steer,
             created_at,
-            grouped_with_previous,
             grouped_with_next,
         } = bubble;
         // A message that carries review comments shows each as a card, so the inline links and
@@ -369,7 +368,7 @@ impl ChatView {
             .collect::<Vec<_>>()
             .join("\n\n");
         // Attachments and review comments are painted on the bubble itself: a 3px frame around
-        // the caption and the blocks, which keep the 14px radius when grouped.
+        // the caption and the blocks.
         let framed = !attachments.is_empty() || !review_comments.is_empty();
         // A framed message labels its Article structurally; its caption is a Label of its own.
         let article_label: String = if framed {
@@ -391,7 +390,7 @@ impl ChatView {
                 article_label,
             )
             .bg(hsla(self.tokens.message_surface));
-        let mut bubble = self.render_message_body(
+        let bubble = self.render_message_body(
             bubble,
             MessageBody {
                 caption_key: id,
@@ -405,13 +404,6 @@ impl ChatView {
             window,
             cx,
         );
-
-        if grouped_with_previous && !framed {
-            bubble = bubble.rounded_tr(px(BUBBLE_GROUPED_RADIUS_PX));
-        }
-        if grouped_with_next && !framed {
-            bubble = bubble.rounded_br(px(BUBBLE_GROUPED_RADIUS_PX));
-        }
 
         #[cfg(test)]
         let bubble = gpui_kit::TestSupportExt::test_support(bubble);

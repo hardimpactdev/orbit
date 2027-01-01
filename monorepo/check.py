@@ -925,6 +925,11 @@ TASK_CHECK_DEFERRED = {
     ("conn-server", "tools/check.sh --group flows"),
     ("conn-server", "cargo build-musl-release"),
 }
+LINUX_CONTRACTS_SHAPE_STEPS = {
+    ("contracts", "test"),
+    ("contracts", "fetch (check-shape.sh is offline)"),
+    ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
+}
 LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("orbit", "test"),
     ("orbit", "doctests"),
@@ -932,24 +937,76 @@ LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("orbit-core-yaml-nightly", "test"),
     ("remote-control", "test"),
     ("conn-core", "test"),
-    ("contracts", "test"),
-    ("contracts", "fetch (check-shape.sh is offline)"),
-    ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
+    *LINUX_CONTRACTS_SHAPE_STEPS,
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 # The workspaces whose directly changed crates run their unit tests on Linux, by step group.
 DIRECT_TEST_WORKSPACES = {"orbit": ".", "conn-core": "conn", "contracts": "contracts"}
+# Workspace manifests and lockfiles do not block direct crate tests; toolchain, lint and Cargo config files still do.
+DIRECT_TEST_CROSS_CUTTING_FILES = surfaces.WORKSPACE_FILES - {"Cargo.toml", "Cargo.lock"}
 DIRECT_TEST_LABEL = "unit tests of directly changed crates"
-DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
+DIRECT_TEST_LIMIT = 12  # directly changed crates, over all three workspaces
 # Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
 HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
 # orbit-hub runs only the tests of its changed modules.
 HUB_FOLDER = "crates/hub"
 HUB_ROOT = f"{HUB_FOLDER}/src/main.rs"
 HUB_TARGETED_TEST_LABEL = "targeted unit tests of orbit-hub"
-HUB_TARGETED_TEST_LIMIT = 80  # tests, over all changed modules
+HUB_TARGETED_TEST_LIMIT = 120  # tests, over all changed modules
 DIRECT_INTEGRATION_TEST_LABEL = "changed integration tests"
 DIRECT_INTEGRATION_TEST_LIMIT = 8  # test targets, over all three workspaces
+
+# Fast cross-crate contract invariants run in Linux --task-check whenever their inputs change, even in wide changes.
+# Matches CRATES in crates/agent/tests/action_codes.rs (verified by monorepo/test_check.py).
+ACTION_CODES_CRATES = (
+    "agent", "agent-database", "agent-tools", "agent-vpn", "ai-forwarder", "atomic-file",
+    "broker-handoff", "broker-inspect", "bulk", "caddy", "command", "core-yaml", "dns", "docker",
+    "firewall", "git", "host", "http", "http1-server", "incus", "power", "proto", "proxy",
+    "redact", "vpn-zone",
+)
+ACTION_CODES_ROOTS = (*(f"crates/{name}/src/" for name in ACTION_CODES_CRATES), "contracts/bus-proto/src/")
+ACTION_CODES_FILES = {
+    "crates/proto/src/action_codes.txt",
+    "crates/proto/src/action_codes.rs",
+    "crates/agent/tests/action_codes.rs",
+}
+ACTION_CODES_LABEL = "agent action codes"
+
+GITHUB_APP_EVENTS_INPUTS = {"crates/hub-core/src/db/github.rs"}
+GITHUB_APP_EVENTS_FILTERS = ("api::github::tests::", "github::actions::observe::tests::")
+GITHUB_APP_EVENTS_LABEL = "GitHub App event invariants"
+
+HUB_ROUTE_INVENTORY_FILTER = "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency"
+HUB_ROUTE_INVENTORY_LABEL = "Hub route inventory"
+
+
+def exporter_shape_input(path: str) -> bool:
+    """Whether `path` affects docs/openapi.json's derived slots or contracts/hub-openapi's shape proofs."""
+    if any(surfaces.match(path, pattern) for pattern in surfaces.CONTRACTS_INERT):
+        return False
+    return (path in {"docs/openapi.json", "contracts/Cargo.toml", "contracts/Cargo.lock"}
+            or path.startswith(surfaces.DOCUMENT_SOURCES))
+
+
+def action_codes_input(path: str) -> bool:
+    """Whether `path` is scanned by crates/agent/tests/action_codes.rs."""
+    if path in ACTION_CODES_FILES:
+        return True
+    if not path.endswith(".rs"):
+        return False
+    for root in ACTION_CODES_ROOTS:
+        if path.startswith(root):
+            return all("test" not in part for part in path.removeprefix(root).split("/"))
+    return False
+
+
+def hub_route_inventory_input(path: str) -> bool:
+    """Whether a changed non-test Hub API source can add, change or drop a registered HTTP route."""
+    prefix = f"{HUB_FOLDER}/src/api/"
+    if not path.startswith(prefix) or not path.endswith(".rs"):
+        return False
+    return not any(part in ("tests", "tests.rs") or part.endswith(("_tests", "_tests.rs"))
+                   for part in path.removeprefix(prefix).split("/"))
 
 # --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
@@ -1029,11 +1086,24 @@ def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_p
     ))
 
 
+def contracts_members() -> dict[str, str]:
+    """The packages of the contracts workspace, as {name: folder}."""
+    folders = (f"contracts/{member}" for member in
+               ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
+    return {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder for folder in folders}
+
+
 def workspace_wide(path: str) -> bool:
-    """Whether a path reaches every crate of a workspace in DIRECT_TEST_WORKSPACES, or the selector itself."""
+    """Whether a path changes toolchain, lint or Cargo config across a workspace in DIRECT_TEST_WORKSPACES,
+    a scoped workflow, or the selector itself. Manifests and lockfiles (Cargo.toml, Cargo.lock) are excluded
+    so dependency bumps still run direct crate tests."""
     folder, _, name = path.rpartition("/")
+    cargo_config = any(path.startswith(".cargo/" if ws == "." else f"{ws}/.cargo/")
+                       for ws in DIRECT_TEST_WORKSPACES.values())
     return (path.startswith("tools/ci-plan/") or path in ci_plan.CONFIG | ci_plan.TEST_CONFIG
-            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in surfaces.WORKSPACE_FILES)
+            or path in surfaces.SCOPED_WORKFLOWS or path in surfaces.CONN_ALL or path in surfaces.CONN_WIDE
+            or cargo_config
+            or (folder or ".") in DIRECT_TEST_WORKSPACES.values() and name in DIRECT_TEST_CROSS_CUTTING_FILES)
 
 
 def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspace) -> dict[str, dict[str, str]]:
@@ -1047,14 +1117,14 @@ def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspac
     changed = [p for p in paths if not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)]
     if "conn-core" in groups:
         graph = graphs() if callable(graphs) else graphs
+        core_selected = info.get("conn_core", ())
         crates["conn-core"] = {name: folder for folder, name in graph.members["conn-core"].items()
-                               if name in info.get("conn_core", ()) and any(p.startswith(folder + "/") for p in changed)}
+                               if ("<workspace>" in core_selected or name in core_selected)
+                               and any(p.startswith(folder + "/") for p in changed)}
     if "contracts" in groups:
         # The planner reads no graph of this workspace.
-        folders = (f"contracts/{member}" for member in
-                   ci_plan.read_toml(ROOT / "contracts/Cargo.toml")["workspace"]["members"])
-        crates["contracts"] = {ci_plan.read_toml(ROOT / folder / "Cargo.toml")["package"]["name"]: folder
-                               for folder in folders if any(p.startswith(folder + "/") for p in changed)}
+        crates["contracts"] = {name: folder for name, folder in contracts_members().items()
+                               if any(p.startswith(folder + "/") for p in changed)}
     return crates
 
 
@@ -1228,16 +1298,26 @@ def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Cou
 
 
 def hub_test_filters(paths: list[str]) -> list[str]:
-    """The changed orbit-hub modules whose tests are few enough to run locally, without those inside another one."""
+    """The changed orbit-hub modules whose tests fit within HUB_TARGETED_TEST_LIMIT, without those inside another one.
+    When the union exceeds the budget, greedily retain the smallest fitting modules instead of dropping all of them."""
     files, tests = rust_tests(HUB_ROOT, default_features(ci_plan.read_toml(ROOT / HUB_FOLDER / "Cargo.toml")))
     selected = set()
     for module in {m for path in paths for m in files.get(path, ()) if m}:
         if 0 < sum(n for name, n in tests.items() if rust_inside(name, module)) <= HUB_TARGETED_TEST_LIMIT:
             selected.add(module)
     filters = sorted(m for m in selected if not any(m != other and rust_inside(m, other) for other in selected))
+
     # libtest matches a filter anywhere in a test's name, so count what these filters really run.
-    total = sum(n for name, n in tests.items() if any(f"{m}::" in f"{name}::" for m in filters))
-    return filters if total <= HUB_TARGETED_TEST_LIMIT else []
+    def matched_count(mods: list[str]) -> float:
+        return sum(n for name, n in tests.items() if any(f"{m}::" in f"{name}::" for m in mods))
+
+    if matched_count(filters) <= HUB_TARGETED_TEST_LIMIT:
+        return filters
+    kept: list[str] = []
+    for module in sorted(filters, key=lambda m: (matched_count([m]), m)):
+        if matched_count([*kept, module]) <= HUB_TARGETED_TEST_LIMIT:
+            kept.append(module)
+    return sorted(kept)
 
 
 def integration_roots(folder: str, manifest: dict) -> dict[str, str]:
@@ -1277,16 +1357,22 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
     """Run the unit tests and the changed integration tests of a few directly changed crates beside each workspace's
     `test` step, which stays deferred: hosted CI runs the rest and every reverse dependent. orbit-hub runs only the unit
     tests of its changed modules. A wide change gets no local test step."""
+    keep_contracts = any(exporter_shape_input(p) for p in paths)
     tests = {s.group: s for s in steps
-             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs}
+             if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs
+             and not (keep_contracts and s.group == "contracts")}
     if not tests:
         return
     crates, reason = {}, ""
-    if info.get("full") or "<workspace>" in info.get("conn_core", ()) or any(map(workspace_wide, paths)):
+    if info.get("full") or info.get("conservative") or any(map(workspace_wide, paths)):
         reason = "the change is cross-cutting"
     else:
         crates = direct_test_crates(paths, info, tests, graphs=graphs if graphs is not None else _root_graphs,
                                     workspace=workspace)
+        if keep_contracts and "orbit" in crates:
+            # The active `contracts` workspace `test` step already tests every contract package.
+            for name in contracts_members():
+                crates["orbit"].pop(name, None)
         count = len({name for group in crates.values() for name in group})
         if count > DIRECT_TEST_LIMIT:
             reason = f"{count} directly changed crates, over the limit of {DIRECT_TEST_LIMIT}"
@@ -1322,6 +1408,61 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
                                    "--", "--test-threads=4"], step.env))
         at = steps.index(step)
         steps[at:at] = added
+
+
+def add_fast_contract_checks(paths: list[str], steps: list[Step]) -> None:
+    """Run fast cross-crate contract invariants on Linux --task-check before the deferred Orbit `test` step."""
+    added: list[Step] = []
+    if any(action_codes_input(p) for p in paths):
+        already = any(
+            not s.deferred and not s.needs and s.group == "orbit"
+            and s.label == f"{DIRECT_INTEGRATION_TEST_LABEL} (orbit-agent)"
+            and "action_codes" in s.argv
+            for s in steps
+        )
+        if not already:
+            added.append(Step(
+                "orbit", ACTION_CODES_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-agent", "--test", "action_codes"],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if not GITHUB_APP_EVENTS_INPUTS.isdisjoint(paths):
+        already = any(
+            not s.deferred and not s.needs and s.group == "orbit" and s.label == DIRECT_TEST_LABEL
+            and "--lib" in s.argv
+            and any(s.argv[i:i + 2] == ["-p", "orbit-hub-projects"] for i in range(len(s.argv) - 1))
+            for s in steps
+        )
+        if not already:
+            added.append(Step(
+                "orbit", GITHUB_APP_EVENTS_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects", "--lib", "--",
+                 "--test-threads=4", *GITHUB_APP_EVENTS_FILTERS],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if any(hub_route_inventory_input(p) for p in paths):
+        has_api_contract = any(
+            not s.deferred and not s.needs and s.argv == ["contracts/check-hub-api.sh"]
+            for s in steps
+        )
+        has_targeted = any(
+            not s.deferred and not s.needs and s.group == "orbit" and s.label == HUB_TARGETED_TEST_LABEL
+            and "--test-threads=4" in s.argv
+            and any(f in HUB_ROUTE_INVENTORY_FILTER
+                    for f in s.argv[s.argv.index("--test-threads=4") + 1:])
+            for s in steps
+        )
+        if not has_api_contract and not has_targeted:
+            added.append(Step(
+                "orbit", HUB_ROUTE_INVENTORY_LABEL, ".",
+                [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                 "--test-threads=4", HUB_ROUTE_INVENTORY_FILTER],
+                {"CARGO_INCREMENTAL": "0"},
+            ))
+    if not added:
+        return
+    at = next((i for i, s in enumerate(steps) if (s.group, s.label) == ("orbit", "test")), len(steps))
+    steps[at:at] = added
 
 
 # The proof of the agent's message bus. A change of the bus modules runs it whatever else it touches, since the modules' own
@@ -1404,13 +1545,14 @@ AGENT_BUS_PROOF_SUITES = {
          "transport::tests::live_nats_no_parameter_reaches_the_log"),
         nats=True),
     "agent ways": BusSuite(
-        ("ways::tests::live_nats_",),
+        ("ways::tests::live_nats_", "process_states::tests::live_nats_"),
         ("ways::tests::live_nats_an_installed_agent_learns_the_origin_and_moves_to_the_bus_while_it_runs",
          "ways::tests::live_nats_an_agent_that_starts_on_the_bus_needs_no_nats_and_drains_it_later",
          "ways::tests::live_nats_a_rolled_back_broker_takes_a_draining_agent_back_without_a_restart",
          "ways::tests::live_nats_the_settings_an_agent_follows_come_over_the_bus_once_it_is_there",
          "ways::tests::live_nats_a_report_that_nats_did_not_store_proves_no_health_whoever_sent_it",
-         "ways::tests::live_nats_an_update_is_confirmed_after_a_failed_bus_attempt_or_rolled_back"),
+         "ways::tests::live_nats_an_update_is_confirmed_after_a_failed_bus_attempt_or_rolled_back",
+         "process_states::tests::live_nats_the_hub_gets_everything_over_the_bus_once_the_agent_is_there"),
         target=AGENT_BINARY, nats=True),
     "agent start": BusSuite(
         ("ways::tests::the_bus_hears_", "ways::tests::an_agent_under_"),
@@ -1608,13 +1750,13 @@ def workspace_fmt_packages(cwd: str, paths: list[str]) -> list[str] | None:
     return sorted(packages)
 
 
-def will_run_locally_on_linux(s: Step) -> bool:
+def will_run_locally_on_linux(s: Step, keep_contracts: bool = False) -> bool:
     if s.deferred or s.needs or s.group == ALWAYS:
         return False
     if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
         return False
     if (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS:
-        return False
+        return keep_contracts and (s.group, s.label) in LINUX_CONTRACTS_SHAPE_STEPS
     return True
 
 
@@ -1622,6 +1764,7 @@ def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
     """Scope workspace-wide `cargo fmt --all -- --check` (and conn-server fast-lint fmt) to changed
     Cargo packages in Linux --task-check mode. Keeps full cargo fmt when rustfmt config, workspace
     Cargo.toml, or an unmapped `.rs` file changed."""
+    keep_contracts = any(exporter_shape_input(p) for p in paths)
     out: list[Step] = []
     for idx, s in enumerate(steps):
         if s.deferred:
@@ -1633,7 +1776,7 @@ def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
                 out.append(s)
             elif not pkgs:
                 # Omit fmt when zero workspace `.rs` files changed, unless it is the only runnable step left.
-                if not any(will_run_locally_on_linux(other) for other in (*out, *steps[idx + 1:])):
+                if not any(will_run_locally_on_linux(other, keep_contracts) for other in (*out, *steps[idx + 1:])):
                     out.append(s)
             else:
                 out.append(Step(s.group, s.label, s.cwd, ["cargo", "fmt", *package_args(pkgs), "--", "--check"],
@@ -1743,12 +1886,14 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     return scope_linux_steps(direct_paths, kept, info, graphs=graphs, workspace=workspace, trusted=trusted) + deferred
 
 
-def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators and
-    add_direct_tests' steps and the Hub API contract local and defer heavy Rust test suites, flows, musl release builds
-    and the exporter's shape proofs to Hosted CI.
+def task_check_profile(steps: list[Step], paths: list[str] | tuple[str, ...] = ()) -> list[Step]:
+    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators,
+    add_direct_tests' steps, add_fast_contract_checks' steps, the Hub API contract, and (when exporter
+    or OpenAPI inputs change) the contracts workspace's tests and exporter shape proofs local, and defer
+    heavy Rust test suites, flows and musl release builds to Hosted CI.
     On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
+    keep_contracts = not IS_MAC and any(exporter_shape_input(p) for p in paths)
     extra_deferred: list[Step] = []
     for s in steps:
         if s.needs and s.kind == "platform":
@@ -1766,6 +1911,8 @@ def task_check_profile(steps: list[Step]) -> list[Step]:
             s.argv = ["tools/check.sh", "--group", "fast-lint"]
             extra_deferred.append(Step("conn-server", "tools/check.sh --group rust", s.cwd,
                                        ["tools/check.sh", "--group", "rust"], deferred=DEFERRED_REASON))
+        elif keep_contracts and (s.group, s.label) in LINUX_CONTRACTS_SHAPE_STEPS:
+            continue
         elif ((s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED
               or (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS):
             s.deferred = DEFERRED_REASON
@@ -2135,8 +2282,9 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
             if IS_LINUX:
                 steps = linux_task_check_steps(paths, steps, info)
                 add_direct_tests(paths, steps, info)
+                add_fast_contract_checks(paths, steps)
                 add_agent_bus_proof(paths, steps)
-            steps = task_check_profile(steps)
+            steps = task_check_profile(steps, paths)
             info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
         steps = always_steps() + steps
     except FileNotFoundError as error:

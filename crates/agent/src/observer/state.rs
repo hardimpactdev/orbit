@@ -200,6 +200,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY.to_owned(),
             // `node.converge` and `role.add` keep the origin. A Mac's agent cannot yet.
             orbit_proto::HUB_URL_CAPABILITY.to_owned(),
+            orbit_proto::process_states::CAPABILITY.to_owned(),
         ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),

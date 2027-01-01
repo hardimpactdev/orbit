@@ -194,6 +194,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _instance = phases.time("lock", || {
         instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold)
     });
+    let _process = processes::Change::of(&req.kind, &req.params);
     let mut result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
         action::INSTANCE_EXEC => instance::exec::run(ctx, &req.params),

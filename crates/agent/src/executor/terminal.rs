@@ -304,6 +304,7 @@ pub(crate) mod tests {
         let mut expected = [
             orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY,
             orbit_proto::HUB_URL_CAPABILITY,
+            orbit_proto::process_states::CAPABILITY,
             REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY,
         ];
         expected.sort_unstable();

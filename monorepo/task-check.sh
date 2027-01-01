@@ -7,9 +7,10 @@
 #   cd /srv/workspace && monorepo/task-check.sh --plan              # print the selection only
 #   cd /srv/workspace && monorepo/task-check.sh --report <file>     # also write check.py's JSON report
 #
-# Exit codes: 0 every check passed, 1 an executed check failed, 2 a setup, infrastructure or usage failure
-# (check.py's contract; a check failure wins when both occur). With --report, a setup failure of this script
-# before check.py runs writes a report of the same shape, with that failure as its only step.
+# Exit codes: 0 every check passed, 1 an executed check failed (including a stale base behind refs/remotes/origin/main
+# or TASK_CHECK_BASE), 2 a setup, infrastructure or usage failure (check.py's contract; a check failure wins when both
+# occur). With --report, a failure of this script before check.py runs writes a report of the same shape, with that
+# failure as its only step.
 #
 # Orbit runs task_check with bash -e in the Instance's application folder (`/srv/workspace/<root>`, a `docs`
 # root override included). On Linux the launcher starts from a fresh environment (HOME, USER, Conn Server's unit
@@ -55,16 +56,27 @@ head=""
 json_text() {
   printf '%s' "$1" | tr '\000-\037' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
-# A setup failure before check.py ran: exit 2, with --report a report of check.py's shape.
-fail() {
-  printf 'task-check: %s\n' "$*" >&2
+write_failure_report() {
+  local status=$1 code=$2 check_count=$3 setup_count=$4 step=$5 failure=$6 message=$7
   if [ -n "$report" ]; then
     local head_json=null
     [ -z "$head" ] || head_json="\"$head\""
-    printf '{\n  "head": %s,\n  "status": "setup_failure",\n  "exit_code": 2,\n  "failures": {"check": 0, "setup": 1},\n  "steps": [\n    {"group": "task-check", "step": "setup", "result": "failed", "failure": "setup", "message": "%s"}\n  ]\n}\n' \
-      "$head_json" "$(json_text "$*")" >"$report" || printf 'task-check: cannot write the report %s\n' "$report" >&2
+    printf '{\n  "head": %s,\n  "status": "%s",\n  "exit_code": %s,\n  "failures": {"check": %s, "setup": %s},\n  "steps": [\n    {"group": "task-check", "step": "%s", "result": "failed", "failure": "%s", "message": "%s"}\n  ]\n}\n' \
+      "$head_json" "$status" "$code" "$check_count" "$setup_count" "$step" "$failure" "$(json_text "$message")" >"$report" ||
+      printf 'task-check: cannot write the report %s\n' "$report" >&2
   fi
+}
+# A setup failure before check.py ran: exit 2, with --report a report of check.py's shape.
+fail() {
+  printf 'task-check: %s\n' "$*" >&2
+  write_failure_report setup_failure 2 0 1 setup setup "$*"
   exit 2
+}
+# A check failure detected before check.py ran (such as a branch behind its base): exit 1, with --report a check_failure report.
+fail_check() {
+  printf 'task-check: %s\n' "$*" >&2
+  write_failure_report check_failure 1 1 0 "base current" check "$*"
+  exit 1
 }
 
 unset CDPATH
@@ -123,6 +135,10 @@ merge=$(git merge-base "$base" "$head") || fail "HEAD $head shares no history wi
 changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) || fail "cannot read the working tree's changes"
 [ "$merge" != "$head" ] || [ -n "$changes" ] ||
   fail "HEAD $head is already in $source ($base) and the working tree is clean: nothing to check"
+if [ "$merge" != "$base" ]; then
+  behind=$(git rev-list --count "$merge..$base") || fail "cannot count commits between $merge and $base"
+  fail_check "HEAD $head is $behind commit(s) behind $source ($base; merge base $merge): merge $source into this branch and re-run"
+fi
 
 # Steps and the tools they start call `python3` by name: a private link makes that the selected Python.
 shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX") || fail "cannot create a temporary folder in ${TMPDIR:-/tmp}"

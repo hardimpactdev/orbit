@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use super::{Context, role, roles};
 
 mod audit;
+pub(crate) use audit::docker_serves;
 pub(crate) mod boot;
 pub(crate) mod confirm;
 pub(crate) mod emergency;

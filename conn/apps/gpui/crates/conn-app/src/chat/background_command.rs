@@ -12,9 +12,9 @@ use gpui_kit::{
 
 use super::color::{hsla, muted_icon};
 use super::{
-    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, TIMELINE_INSET_PX,
-    WORK_ICON_GAP_PX, WORK_LABEL_INDENT_PX, WORK_ROW_MIN_HEIGHT_PX, ax_snippet, icons,
-    work_icon_box,
+    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, OUTPUT_FONT_PX,
+    OUTPUT_LINE_HEIGHT_PX, TIMELINE_INSET_PX, WORK_ICON_GAP_PX, WORK_LABEL_INDENT_PX,
+    WORK_ROW_MIN_HEIGHT_PX, ax_snippet, icons, work_icon_box,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -212,8 +212,8 @@ impl ChatView {
                 .border_color(hsla(self.tokens.shell_divider))
                 .font_family(MONO_FONT_FAMILY)
                 .font_weight(FontWeight::NORMAL)
-                .text_size(px(11.5))
-                .line_height(px(18.0))
+                .text_size(px(OUTPUT_FONT_PX))
+                .line_height(px(OUTPUT_LINE_HEIGHT_PX))
                 .text_color(hsla(self.tokens.muted_foreground))
                 .child(body);
             #[cfg(test)]

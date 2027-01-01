@@ -581,6 +581,7 @@ const COLLECTIONS: &[&str] = &[
     "projects",
     "egress",
     "operations",
+    // Its handler limits it to the Processes that the caller may read.
     "processes",
     "routes",
     "schedules",
@@ -888,6 +889,12 @@ pub async fn reached_nodes(
     }
     let reach = adb::reach(caller.node_id, false).await?;
     Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
+}
+
+/// Whose Processes a list for `caller` is limited to ([`db::processes::list_readable`]): `None` has every one.
+pub async fn process_reader(state: &AppState, caller: &Caller) -> db::Result<Option<NodeId>> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((!fleet).then_some(caller.node_id))
 }
 
 /// The Routes whose requests `caller` may read, and whether that is all of them ([`adb::routes`]).
