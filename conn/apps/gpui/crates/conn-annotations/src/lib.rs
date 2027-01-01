@@ -619,7 +619,7 @@ pub fn is_annotation_toggle_shortcut(keystroke: &gpui_kit::Keystroke) -> bool {
     (m.platform || m.control) && m.shift && !m.alt && keystroke.key.eq_ignore_ascii_case("a")
 }
 
-/// `rounded-bubble` radius of Conn's floating thread cards (the Details card, `CARD_RADIUS_PX`).
+/// The corners of the annotation popover, a floating card of its own.
 const POPOVER_RADIUS_PX: f32 = 14.0;
 /// Rows inside a floating card: `rounded-lg`, `px-2.5` (the Details card's `ROW_*` tokens).
 const POPOVER_ROW_RADIUS_PX: f32 = 8.0;

@@ -154,7 +154,15 @@ pub mod routes {
     /// The Route kinds that hold the Instances named by their input's `instance_id` and `previous_instance_id` while they
     /// run: a deploy, rollback or another Instance change waits for them or is refused, as each Route change rewrites the
     /// Instance's domain, `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
-    pub const HOLDING_KINDS: [&str; 5] = [CREATE, UPDATE, TARGET_SET, DESTROY, CACHE_TOKEN_ROTATE];
+    pub const HOLDING_KINDS: [&str; 7] = [
+        CREATE,
+        UPDATE,
+        TARGET_SET,
+        DESTROY,
+        CACHE_TOKEN_ROTATE,
+        CERTIFICATE_SET,
+        CERTIFICATE_RENEW,
+    ];
 
     pub const CREATE: &str = "route.create";
     pub const DESTROY: &str = "route.destroy";
@@ -163,6 +171,9 @@ pub mod routes {
     pub const UPDATE: &str = "route.update";
     pub const CACHE_PURGE: &str = "route.cache_purge";
     pub const CACHE_TOKEN_ROTATE: &str = "route.cache_token_rotate";
+    pub const CERTIFICATE_SET: &str = "route.certificate_set";
+    /// The Hub starts it on its own: a certificate is due, or another node answers for its Route.
+    pub const CERTIFICATE_RENEW: &str = "route.certificate_renew";
 }
 pub mod schedules {
     use orbit_proto::action;

@@ -66,6 +66,7 @@ pub mod object;
 pub mod packages;
 pub mod phases;
 pub mod pki;
+pub mod process_states;
 pub mod production;
 pub mod provider_cli;
 pub mod provider_template;

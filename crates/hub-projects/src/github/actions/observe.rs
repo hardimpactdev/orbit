@@ -768,7 +768,8 @@ impl Reader<'_> {
                 let check = self.client.recent_runs_page(since, 1).await?;
                 i64::try_from(check.total) == Ok(began_total) && newest(&check) == newest_run
             };
-            let reconciled = (unchanged && covered).then_some(self.now);
+            // Every run created since `since` was read by now.
+            let reconciled = (unchanged && covered).then_some(since);
             return self.store(observations, Discovery::Done, reconciled).await;
         }
     }
@@ -777,13 +778,14 @@ impl Reader<'_> {
         &self,
         observed: Vec<Observed>,
         discovery: Discovery,
-        reconciled_at: Option<DateTime<Utc>>,
+        reconciled_from: Option<DateTime<Utc>>,
     ) -> Step<()> {
         store::record(
             self.repository_id,
             &observed,
             &Progress {
-                reconciled_at,
+                reconciled_at: reconciled_from.map(|_| self.now),
+                discovered_from: reconciled_from,
                 discovery,
             },
             self.now,
@@ -825,6 +827,7 @@ fn observed(run: &Run, jobs: Vec<Job>, now: DateTime<Utc>) -> Observed {
             .into_iter()
             .map(|job| store::Job {
                 job_id: job.id,
+                name: Some(job.name),
                 labels: job.labels,
                 status: status(job.status),
                 created_at: job.created_at,

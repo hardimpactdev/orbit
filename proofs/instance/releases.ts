@@ -203,9 +203,10 @@ export function releases(w: World, observations: Observations, slug: string, sou
   const physical = () => script(w, node, `readlink ${root()}/live; cat ${root()}/.release/inventory.json
 curl -qfsS --unix-socket /run/orbit-caddy/admin.sock http://localhost/config/`);
   const journal = () => JSON.parse(exec(w, node, ["cat", root() + "/.release/operation.json"]));
+  // What the Node sees of a Process is new every minute, so it is no part of what stays.
   const state = () => {
     const { release, container, address, status, node: owner } = show(id);
-    return { instance: { release, container, address, status, owner }, selection: ok("GET", base + "/releases").data, routes: ok("GET", "/routes?instance=" + id).data, processes: processes(), containers: inventory(w, node, true).filter((c) => c.name !== "prepare-instance-" + id), physical: physical() };
+    return { instance: { release, container, address, status, owner }, selection: ok("GET", base + "/releases").data, routes: ok("GET", "/routes?instance=" + id).data, processes: processes().map((p: any) => ({ ...p, observed: null })), containers: inventory(w, node, true).filter((c) => c.name !== "prepare-instance-" + id), physical: physical() };
   };
   const failedRelease = (commit: string, code: string) =>
     run("POST", base + "/deploy", { commit }, { kind: "instance.deploy", node, seconds: 300, status: "failed", code });

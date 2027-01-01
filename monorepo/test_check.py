@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -2483,11 +2484,12 @@ esac
     def test_openapi_only_defers_heavy_tests_and_keeps_fast_lint_and_validators(self):
         doc = "docs/openapi.json"
         steps, _ = self.cli_steps(doc)
-        self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling", "conn-checks"})
+        self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling"})
         local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
         deferred = {(s.group, s.label) for s in steps if s.deferred}
         self.assertTrue({("orbit", "clippy"), ("api-contract", self.HUB_API),
-                         ("api-contract", "operations against docs/openapi.json")} <= local, local)
+                         ("api-contract", "operations against docs/openapi.json"),
+                         *check.LINUX_CONTRACTS_SHAPE_STEPS} <= local, local)
         self.assertNotIn(("orbit", "fmt"), local)
         self.assertIn(("orbit", "test"), deferred)
 
@@ -2574,12 +2576,12 @@ esac
     def test_only_direct_orbit_crates_run_clippy_and_unit_tests(self):
         projects = "crates/hub-projects/src/github/actions/mod.rs"
         proto = "crates/proto/src/lib.rs"
-        for paths, direct in (
-            ([projects], ["orbit-hub-projects"]),
-            (["crates/agent/src/lib.rs"], ["orbit-agent"]),
-            ([proto], ["orbit-proto"]),
-            (["crates/ext-tasks/src/lib.rs"], ["orbit-ext-tasks"]),
-            ([proto, projects], ["orbit-hub-projects", "orbit-proto"]),
+        for paths, direct, action_codes in (
+            ([projects], ["orbit-hub-projects"], False),
+            (["crates/agent/src/lib.rs"], ["orbit-agent"], True),
+            ([proto], ["orbit-proto"], True),
+            (["crates/ext-tasks/src/lib.rs"], ["orbit-ext-tasks"], False),
+            ([proto, projects], ["orbit-hub-projects", "orbit-proto"], True),
         ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
@@ -2592,7 +2594,8 @@ esac
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_clippy_packages"], direct)
                 orbit_local = [s for s in steps if s.group == "orbit" and not s.deferred and not s.needs]
-                self.assertEqual([s.label for s in orbit_local], ["fmt", "clippy", check.DIRECT_TEST_LABEL])
+                expected_labels = ["fmt", "clippy", check.DIRECT_TEST_LABEL] + ([check.ACTION_CODES_LABEL] if action_codes else [])
+                self.assertEqual([s.label for s in orbit_local], expected_labels)
                 self.assertEqual(orbit_local[2].argv, ["dev/cargo.sh", "test", "--locked",
                                                        *(a for n in direct for a in ("-p", n)), "--lib", "--bins"])
                 self.assertEqual(orbit_local[1].argv, ["dev/cargo.sh", "clippy", "--locked",
@@ -2658,14 +2661,19 @@ esac
                 self.assertEqual(set(reasons.values()), {check.DEFERRED_REASON})
 
     def test_wide_changes_defer_every_unit_test_with_the_reason(self):
-        crates = [f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power")]
+        crates = [f"crates/{name}/src/lib.rs" for name in (
+            "ext-ai-router", "ext-analytics", "ext-conn", "ext-documents", "ext-metrics", "ext-tasks",
+            "ext-upcloud", "ext-vault", "extension", "github-api", "github-repository", "orbit-bus",
+        )]
         theme = "conn/crates/conn-theme/src/lib.rs"
         self.assertEqual(self.direct_tests(*crates)[0]["orbit"][1].count("-p"), check.DIRECT_TEST_LIMIT)
         wide = "the change is cross-cutting"
         for paths, reason in (
-            ([*crates, theme], "5 directly changed crates, over the limit of 4"),
-            (["Cargo.toml", crates[0]], wide), (["Cargo.lock", crates[0]], wide),
-            (["conn/Cargo.lock", theme], wide), (["contracts/Cargo.toml", crates[0]], wide),
+            ([*crates, theme], f"13 directly changed crates, over the limit of {check.DIRECT_TEST_LIMIT}"),
+            (["clippy.toml", crates[0]], wide), (["rust-toolchain.toml", crates[0]], wide),
+            (["conn/rust-toolchain.toml", theme], wide), (["conn/.cargo/config.toml", theme], wide),
+            (["contracts/rustfmt.toml", crates[0]], wide),
+            ([".github/workflows/conn-checks.yml", crates[0]], wide),
             (["tools/ci-plan/plan.py", crates[0]], None), (["tools/ci-plan/test_plan.py", crates[0]], wide),
         ):
             with self.subTest(paths=paths):
@@ -2676,6 +2684,28 @@ esac
                     self.assertTrue(deferred.startswith(check.DEFERRED_REASON), deferred)
                     if reason:
                         self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
+
+    def test_manifests_and_lockfiles_keep_direct_tests_running(self):
+        ext = "crates/ext-tasks/src/lib.rs"
+        theme = "conn/crates/conn-theme/src/lib.rs"
+        for paths, expected in (
+            (["Cargo.toml", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["Cargo.lock", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["conn/Cargo.toml", theme], {"conn-core": ("conn", ["-p", "conn-theme", "--lib", "--bins"])}),
+            (["conn/Cargo.lock", theme], {"conn-core": ("conn", ["-p", "conn-theme", "--lib", "--bins"])}),
+            (["contracts/Cargo.toml", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["contracts/Cargo.lock", ext], {"orbit": (".", ["-p", "orbit-ext-tasks", "--lib", "--bins"])}),
+            (["Cargo.lock"], {}),
+            (["conn/Cargo.lock"], {}),
+        ):
+            with self.subTest(paths=paths):
+                local, reasons = self.direct_tests(*paths)
+                self.assertEqual(local, expected)
+                for group, deferred in reasons.items():
+                    if group == "contracts" and any(check.exporter_shape_input(p) for p in paths):
+                        self.assertEqual(deferred, "")
+                    else:
+                        self.assertEqual(deferred, check.DEFERRED_REASON)
 
     def bus_proof(self, *paths, **kwargs):
         """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
@@ -2709,7 +2739,8 @@ esac
             "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_", limit)}
         wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
         bus = "crates/agent/src/bus.rs"
-        for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], wide),
+        for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], check.DEFERRED_REASON),
+                              (["clippy.toml", bus], wide),
                               (["Cargo.lock", "crates/agent/Cargo.toml", "contracts/bus-client/src/client.rs",
                                 "monorepo/check.py", bus], None)):
             with self.subTest(paths=paths):
@@ -2834,13 +2865,21 @@ esac
 
     def test_targeted_hub_tests_keep_the_gate_of_direct_tests(self):
         proof = f"{self.HUB}/api/resource_tests/route_publication.rs"
-        others = [f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power")]
-        for extra in (["Cargo.lock"], ["tools/ci-plan/plan.py"], others):
+        others = [f"crates/{name}/src/lib.rs" for name in (
+            "ext-ai-router", "ext-analytics", "ext-conn", "ext-documents", "ext-metrics", "ext-tasks",
+            "ext-upcloud", "ext-vault", "extension", "github-api", "github-repository", "orbit-bus",
+        )]
+        for extra in (["clippy.toml"], ["tools/ci-plan/plan.py"], others):
             with self.subTest(extra=extra):
                 self.assertIsNone(self.hub_filters(proof, *extra))
                 self.assertEqual(self.integration_tests("crates/hub/tests/cli.rs", *extra), {})
+        self.assertEqual(self.hub_filters(proof, "Cargo.lock"), ["api::resource_tests::route_publication::"])
         local, _ = self.direct_tests(proof, others[0])
-        self.assertEqual(local, {"orbit": (".", ["-p", "orbit-redact", "--lib", "--bins"])})
+        self.assertEqual(local, {"orbit": (".", ["-p", "orbit-ext-ai-router", "--lib", "--bins"])})
+
+    def test_real_multi_module_hub_diff_fits_raised_budget(self):
+        filters = self.hub_filters(f"{self.HUB}/api/tests.rs", f"{self.HUB}/api/resource_tests/operation_list.rs")
+        self.assertEqual(filters, ["api::resource_tests::operation_list::", "api::tests::"])
 
     def test_the_hub_budget_counts_what_the_filters_run(self):
         def tests(count):
@@ -2855,9 +2894,13 @@ esac
             f"{self.HUB}/near.rs": tests(1), f"{self.HUB}/over_near.rs": tests(limit),
         }):
             for names, expected in (
-                (["full"], ["full::"]), (["full", "one"], []), (["wide"], []), (["wide", "one"], ["one::"]),
+                (["full"], ["full::"]),
+                # Over budget: keep the smaller fitting module instead of dropping every module.
+                (["full", "one"], ["one::"]),
+                (["wide"], []), (["wide", "one"], ["one::"]),
                 # Exactly at the limit: the tests of half::inner count once.
-                (["half", "half/inner", "rest"], ["half::", "rest::"]), (["half", "rest", "one"], []),
+                (["half", "half/inner", "rest"], ["half::", "rest::"]),
+                (["half", "rest", "one"], ["one::", "rest::"]),
                 # libtest also runs over_near's tests for the filter `near::`.
                 (["near"], []),
             ):
@@ -2925,9 +2968,11 @@ esac
             (["conn/crates/conn-database/tests/helper_stdio.rs"],
              {("conn-core", "conn-database"): ("conn", ["helper_stdio"])}),
             (["conn/crates/conn-state/tests/reducers.rs"], {("conn-core", "conn-state"): ("conn", ["reducers"])}),
-            # An Orbit member too: tested once.
-            (["contracts/hub-shared-operations/tests/session_contract.rs"],
-             {("contracts", "orbit-hub-shared-operations"): ("contracts", ["session_contract"])}),
+            # Non-exporter contracts crate integration target runs through add_direct_tests.
+            (["contracts/target-notices/tests/legacy_exchange.rs"],
+             {("contracts", "orbit-target-notices"): ("contracts", ["legacy_exchange"])}),
+            # Exporter-input contracts tests run through the active `contracts` workspace `test` step.
+            (["contracts/hub-shared-operations/tests/session_contract.rs"], {}),
             (["crates/agent/tests/deleted.rs"], {}), (["crates/orbit-bus/src/lib.rs"], {}),
         ):
             with self.subTest(paths=paths):
@@ -3106,9 +3151,170 @@ esac
         found = self.integration_tests(*paths)
         self.assertEqual(sum(len(targets) for _, targets in found.values()), check.DIRECT_INTEGRATION_TEST_LIMIT)
         # The limit is shared by all workspaces, and leaves the unit tests alone.
-        paths.append("contracts/hub-shared-operations/tests/session_contract.rs")
+        paths.append("contracts/target-notices/tests/legacy_exchange.rs")
         self.assertEqual(self.integration_tests(*paths), {})
         self.assertEqual(set(self.direct_tests(*paths)[0]), {"orbit", "contracts"})
+
+    def test_fast_contract_constants_match_real_sources(self):
+        # ACTION_CODES_CRATES matches CRATES in crates/agent/tests/action_codes.rs exactly.
+        text = (ROOT / "crates/agent/tests/action_codes.rs").read_text()
+        match = re.search(r"const CRATES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", text, re.S)
+        self.assertIsNotNone(match)
+        parsed = tuple(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertEqual(check.ACTION_CODES_CRATES, parsed)
+
+        # GitHub App event invariant filters match real runnable tests in orbit-hub-projects.
+        proj_features = check.default_features(check.ci_plan.read_toml(ROOT / "crates/hub-projects/Cargo.toml"))
+        _, proj_tests = check.rust_tests("crates/hub-projects/src/lib.rs", proj_features)
+        for prefix in check.GITHUB_APP_EVENTS_FILTERS:
+            matched = sum(n for name, n in proj_tests.items() if prefix in f"{name}::")
+            self.assertGreater(matched, 0, prefix)
+
+        # Hub route inventory filter matches the real test in orbit-hub.
+        hub_features = check.default_features(check.ci_plan.read_toml(ROOT / check.HUB_FOLDER / "Cargo.toml"))
+        _, hub_tests = check.rust_tests(check.HUB_ROOT, hub_features)
+        self.assertGreater(hub_tests["api::tests::route_inventory_tests"], 0)
+        self.assertIn("fn registered_routes_export_with_admission_and_idempotency(",
+                      (ROOT / "crates/hub/src/api/tests/route_inventory_tests.rs").read_text())
+
+    def test_agent_action_codes_runs_for_scanned_sources_and_skips_unrelated_and_duplicates(self):
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--test", "action_codes"]
+        for paths in (
+            ["crates/redact/src/lib.rs"],
+            ["crates/agent/src/lib.rs"],
+            ["contracts/bus-proto/src/order.rs"],
+            ["crates/proto/src/action_codes.txt"],
+            ["crates/proto/src/action_codes.rs"],
+            ["clippy.toml", "crates/redact/src/lib.rs"],
+        ):
+            with self.subTest(positive=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.ACTION_CODES_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when changed integration tests already run `orbit-agent --test action_codes`.
+        steps, _ = self.cli_steps("crates/agent/tests/action_codes.rs")
+        self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in steps))
+        self.assertEqual(self.integration_tests("crates/agent/tests/action_codes.rs"),
+                         {("orbit", "orbit-agent"): (".", ["action_codes"])})
+        # When >8 integration targets drop direct integration tests, the fast action_codes check still runs.
+        many = [*(f"crates/agent/tests/{n}.rs" for n in ("action_codes", "cli", "conn_guest", "conn_relay", "provisioning_shell")),
+                "crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs",
+                "crates/proto/tests/dependencies.rs", "contracts/target-notices/tests/legacy_exchange.rs"]
+        many_steps, _ = self.cli_steps(*many)
+        self.assertTrue(any(s.label == check.ACTION_CODES_LABEL and not s.deferred for s in many_steps))
+        # Negative controls: unrelated crates, test-named files, plain check, macOS.
+        for paths in (
+            ["crates/ext-tasks/src/lib.rs"],
+            ["crates/hub-projects/src/github/actions/mod.rs"],
+            ["crates/orbit-bus/src/lib.rs"],
+            ["crates/agent/src/bus_tests.rs"],
+            ["crates/agent/tests/cli.rs"],
+            ["contracts/github-pr/src/lib.rs"],
+        ):
+            with self.subTest(negative=paths):
+                steps, _ = self.cli_steps(*paths)
+                self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in steps))
+        plain, _ = self.cli_steps("crates/redact/src/lib.rs", task_check=False)
+        self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in plain))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            mac, _ = self.cli_steps("crates/redact/src/lib.rs")
+            self.assertFalse(any(s.label == check.ACTION_CODES_LABEL for s in mac))
+
+    def test_github_app_event_invariants_run_for_db_github_and_deduplicate_with_hub_projects(self):
+        db_github = "crates/hub-core/src/db/github.rs"
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub-projects", "--lib", "--",
+                         "--test-threads=4", *check.GITHUB_APP_EVENTS_FILTERS]
+        for paths in ([db_github], ["Cargo.lock", db_github], ["clippy.toml", db_github]):
+            with self.subTest(paths=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.GITHUB_APP_EVENTS_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when orbit-hub-projects's own unit tests already run locally.
+        both, _ = self.cli_steps(db_github, "crates/hub-projects/src/github/actions/mod.rs")
+        self.assertFalse(any(s.label == check.GITHUB_APP_EVENTS_LABEL for s in both))
+        # Negative controls.
+        for path in ("crates/hub-core/src/lib.rs", "crates/hub-projects/src/github/actions/mod.rs"):
+            steps, _ = self.cli_steps(path)
+            self.assertFalse(any(s.label == check.GITHUB_APP_EVENTS_LABEL for s in steps))
+
+    def test_hub_route_inventory_runs_for_non_test_api_sources_and_deduplicates(self):
+        expected_argv = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                         "--test-threads=4", check.HUB_ROUTE_INVENTORY_FILTER]
+        for paths in (
+            ["crates/hub/src/api/mod.rs"],
+            ["crates/hub/src/api/idempotency.rs"],
+            ["crates/hub/src/api/insights/routes.rs"],
+            ["clippy.toml", "crates/hub/src/api/mod.rs"],
+        ):
+            with self.subTest(positive=paths):
+                steps, _ = self.cli_steps(*paths)
+                step, = [s for s in steps if s.label == check.HUB_ROUTE_INVENTORY_LABEL]
+                self.assertEqual((step.group, step.cwd, step.argv, step.deferred, step.needs),
+                                 ("orbit", ".", expected_argv, "", ""))
+                suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+                self.assertLess(steps.index(step), steps.index(suite))
+        # Deduplicated when contracts/check-hub-api.sh runs or targeted Hub tests already cover api::tests::.
+        for paths in (
+            ["crates/hub/src/api/mod.rs", "docs/openapi.json"],
+            ["crates/hub/src/api/mod.rs", "crates/hub/src/api/tests.rs"],
+            ["crates/hub/src/api/tests/route_inventory_tests.rs"],
+        ):
+            with self.subTest(dedup=paths):
+                steps, _ = self.cli_steps(*paths)
+                self.assertFalse(any(s.label == check.HUB_ROUTE_INVENTORY_LABEL for s in steps))
+        # Negative controls: test files under api/ and non-api Hub files.
+        for path in (
+            "crates/hub/src/app.rs",
+            "crates/hub/src/api/resource_tests/operation_list.rs",
+            "crates/hub/src/api/metrics_node_tests.rs",
+            "crates/hub/src/api/extensions_tests/tasks_insights.rs",
+        ):
+            with self.subTest(negative=path):
+                steps, _ = self.cli_steps(path)
+                self.assertFalse(any(s.label == check.HUB_ROUTE_INVENTORY_LABEL for s in steps))
+
+    def test_exporter_shape_inputs_keep_contracts_tests_and_shape_proofs_without_duplication(self):
+        for path in (
+            "docs/openapi.json",
+            "contracts/hub-shared-operations/src/wire.rs",
+            "contracts/hub-shared-operations/tests/session_contract.rs",
+            "contracts/hub-operations/src/task.rs",
+            "contracts/hub-openapi/src/lib.rs",
+            "contracts/Cargo.toml",
+            "contracts/Cargo.lock",
+        ):
+            with self.subTest(positive=path):
+                steps, _ = self.cli_steps(path)
+                local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= local, (path, local))
+                # No redundant direct/integration test steps for contracts or shared contract crates in orbit.
+                self.assertFalse(any(s.group == "contracts" and s.label == check.DIRECT_TEST_LABEL for s in steps))
+                self.assertFalse(any(s.group == "contracts"
+                                     and s.label.startswith(check.DIRECT_INTEGRATION_TEST_LABEL) for s in steps))
+                orbit_direct = [s for s in steps if s.group == "orbit" and s.label == check.DIRECT_TEST_LABEL]
+                self.assertEqual(orbit_direct, [])
+        # Negative controls: non-exporter contract crates, inert provenance docs, root Cargo.lock, and macOS.
+        for path in (
+            "contracts/github-pr/src/lib.rs",
+            "contracts/bus-proto/src/lib.rs",
+            "Cargo.lock",
+        ):
+            with self.subTest(negative=path):
+                steps, _ = self.cli_steps(path)
+                deferred = {(s.group, s.label) for s in steps if s.deferred}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= deferred, (path, deferred))
+        self.assertFalse(check.exporter_shape_input("contracts/hub-shared-operations/PROVENANCE.md"))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            for path in ("docs/openapi.json", "contracts/hub-openapi/src/lib.rs"):
+                steps, _ = self.cli_steps(path)
+                deferred = {(s.group, s.label) for s in steps if s.deferred}
+                self.assertTrue(check.LINUX_CONTRACTS_SHAPE_STEPS <= deferred, (path, deferred))
 
     def test_orbit_direct_clippy_includes_non_member_inputs_and_excludes_inert_sources(self):
         proto = "crates/proto/src/lib.rs"
@@ -3150,7 +3356,7 @@ esac
         ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
-                steps = [s for s in steps if s.label != check.HUB_TARGETED_TEST_LABEL]
+                steps = [s for s in steps if s.label not in (check.HUB_TARGETED_TEST_LABEL, check.ACTION_CODES_LABEL)]
                 full, original = check.plan(paths)
                 expected = [s for s in check.task_check_profile(full) if s.group == "orbit"]
                 expected[0].argv = fmt_argv

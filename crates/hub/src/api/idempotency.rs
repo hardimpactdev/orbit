@@ -428,6 +428,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/routes/{}/cache/token/rotate",
         "route.cache_token_rotate",
     ),
+    endpoint(
+        "PUT",
+        "/api/v1/routes/{}/certificate",
+        "route.certificate_set",
+    ),
     // Databases
     endpoint("POST", "/api/v1/database-servers", "database_server.create"),
     endpoint(

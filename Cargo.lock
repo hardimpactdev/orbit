@@ -1873,6 +1873,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2161,6 +2163,29 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "ring",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3440,6 +3465,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
  "x509-parser",
  "zeroize",
  "zip",
@@ -3690,6 +3716,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4184,6 +4211,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "hmac 0.12.1",
+ "instant-acme",
  "ipnet",
  "laravel-rust",
  "laravel-rust-database",
@@ -4387,6 +4415,7 @@ dependencies = [
  "orbit-hub-core",
  "orbit-hub-test-support",
  "orbit-proto",
+ "pem",
  "serde",
  "serde_json",
  "sha2 0.10.9",

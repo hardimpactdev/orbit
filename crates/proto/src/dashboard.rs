@@ -382,6 +382,10 @@ pub enum Reason {
     Unavailable,
     /// It is known about the whole fleet only, which the question does not reach. Nothing is missing: no answer could have it.
     FleetAccessRequired,
+    /// GitHub refused the Hub, or limited it. Only the Hub's own read of CI jobs says this and the next one.
+    Refused,
+    /// The Hub did not read GitHub for that time, or no longer keeps what it read.
+    Unread,
 }
 
 /// What was counted in a span, and how much of the span that covers.

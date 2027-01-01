@@ -921,6 +921,7 @@ process.rollback_failed
 process.start
 process.start_failed
 process.startup_check
+process.states
 process.status_failed
 process.stop
 process.stop_failed

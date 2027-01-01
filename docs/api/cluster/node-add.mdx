@@ -35,5 +35,6 @@ A matching `Idempotency-Key` replays the original response or Operation.
 | `409` | `cluster.router_transition_conflict` | A Router transition is unfinished. |
 | `409` | `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `node.removing` | The Node belongs to another Cluster, shares a LAN address with a member, or is being removed. |
 | `409` | `cluster.router_required`, `route.router_required` | The active Cluster needs a Router for its TLD or private Routes. |
+| `409` | `cluster.public_certificate` | The Node presents a public certificate for a private Route itself. Set its issuer to `orbit` with [`route:certificate:set`](/api/route/certificate-set) first. |
 | `409` | `cluster.idempotency_conflict` | The key was used with a different target or input. |
 | `422` | `validation.failed` | Invalid identifier. |

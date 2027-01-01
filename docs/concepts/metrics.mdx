@@ -43,6 +43,27 @@ Each Linux node measures its managed [database servers](/concepts/databases#meas
 
 A server has no series in a minute in which it was not measured. The native exporter and the one that Orbit runs in Docker both show them. An existing Docker exporter gets the folder for it when its node converges, or with [`metrics:exporter:enable`](/api/metrics/exporter-enable). An `external` exporter shows them when it reads `/var/lib/prometheus/node-exporter` with its textfile collector. [`insights:databases`](/api/insights/databases) reads them over time.
 
+### Processes
+
+On each Linux node with a managed host exporter, `orbit-agent` publishes what it sees of the node's [Processes](/concepts/processes#observed-states) once a minute, including those inside Instances.
+
+| Metric | Type | Labels | What it says |
+| --- | --- | --- | --- |
+| `orbit_process_up` | gauge | `process` | `1` while the Process is `running`, and `0` while it is `starting`, `restarting`, `stopped` or `failed`. |
+| `orbit_process_restarts_total` | counter | `process` | How often systemd or Docker started the Process again after it ended by itself. |
+
+`process` is the ID of the Process, which no other Process ever gets. Join it with [`process:list`](/api/process/list) for the name, the node and `desired_state`: a stopped Process has `0` too.
+
+Only restarts after a Process ended by itself count. A start, stop, restart, update or deploy by Orbit adds nothing. The total stays when `orbit-agent` or the node restarts. These limits apply:
+
+- Restarts from before the first look of a node do not count.
+- Restarts between a restart by Orbit and the next look, at most a minute, can be counted too low and never too high.
+- A new Process shows zero restarts for its first two minutes, so that `increase()` sees its first ones.
+- A Process that the last look did not see has no series: it was removed, its Instance sleeps, or the node could not look. Its total continues if it is back within 30 days.
+- Both series disappear when `orbit-agent` stops. After a crash of the agent the last values stay. `node_textfile_mtime_seconds` for `orbit-processes.prom` says when it looked last.
+
+A node publishes two series for each Process.
+
 ### Collection settings
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.

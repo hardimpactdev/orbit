@@ -1206,7 +1206,7 @@ async fn candidate(
     let lock = host.lock(TASKS, &task.to_string()).await?;
     let Some(draft) = crate::workflow::draft(task)
         .await?
-        .filter(|d| d.head == *head && !d.ready)
+        .filter(|d| d.head == *head && !d.ready && !d.update_body)
     else {
         return Ok(None);
     };
@@ -1555,6 +1555,8 @@ async fn reentered(repository: &Repository, pull: &PullRequest, head: &Commit) -
     if is_orbit(&repository.name) {
         let live = orbit::main_queue(repository, pull, head).await?;
         if !live.queued {
+            // Record removals seen while this held head is live so a later head never inherits them.
+            eviction::observe(project, pull.number, head, &live).await?;
             return Ok(false);
         }
         // Advance the queue timeline mark before forgetting the old removal.

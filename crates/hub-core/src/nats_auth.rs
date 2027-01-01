@@ -241,6 +241,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::kv::node_state_subject(prefix, node),
         subject::progress(prefix, node),
         subject::schedule_runs(prefix, node),
+        orbit_proto::process_states::subject(prefix, node),
         subject::power(prefix, node),
         orbit_proto::conn::observation_subject(prefix, node),
         orbit_proto::conn::inventory_subject(prefix, node),

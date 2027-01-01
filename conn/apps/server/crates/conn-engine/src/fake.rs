@@ -170,6 +170,9 @@ pub struct FakeProvider {
     process_exit: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     pub(crate) steer_receipt: TestGate,
+    /// Holds the next `interrupt_turn` before it does anything, as a provider slow to stop.
+    #[cfg(test)]
+    pub(crate) interrupt_gate: TestGate,
     #[cfg(test)]
     pub(crate) open_session_gate: TestGate,
     #[cfg(test)]
@@ -276,6 +279,8 @@ impl FakeProvider {
             answer_gate: None,
             #[cfg(test)]
             steer_receipt: Arc::default(),
+            #[cfg(test)]
+            interrupt_gate: Arc::default(),
             #[cfg(test)]
             open_session_gate: Arc::default(),
             #[cfg(test)]
@@ -501,6 +506,8 @@ struct FakeSession {
     #[cfg(test)]
     steer_receipt: TestGate,
     #[cfg(test)]
+    interrupt_gate: TestGate,
+    #[cfg(test)]
     start_turn_gate: TestGate,
     #[cfg(test)]
     decline_injection_gate: TestGate,
@@ -706,6 +713,8 @@ impl Provider for FakeProvider {
                     goal_stop_check: self.goal_stop_check.clone(),
                     #[cfg(test)]
                     steer_receipt: self.steer_receipt.clone(),
+                    #[cfg(test)]
+                    interrupt_gate: self.interrupt_gate.clone(),
                     #[cfg(test)]
                     start_turn_gate: self.start_turn_gate.clone(),
                     #[cfg(test)]
@@ -1893,6 +1902,14 @@ impl Session for FakeSession {
 
     fn interrupt_turn(&self, _input: InterruptInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
+            #[cfg(test)]
+            {
+                let held = crate::lock(&self.interrupt_gate).take();
+                if let Some((entered, release)) = held {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+            }
             if self.stuck.load(Ordering::SeqCst) {
                 return Err(ProviderError::InterruptTimeout { timeout_ms: 10_000 });
             }

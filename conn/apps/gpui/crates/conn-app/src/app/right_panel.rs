@@ -10,7 +10,7 @@ use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPane
 use gpui_kit::{App, Context, Focusable, Window};
 
 use crate::panels::SurfaceVisibility;
-use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
+use crate::shell::{Beside, PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
@@ -325,6 +325,8 @@ impl ConnMacApp {
     /// Toggles the right panel slot (`Cmd+Alt+B`).
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<'_, Self>) {
         self.pending_restore_right_panel = None;
+        // The menu hangs from the panel's header.
+        self.right_panel_add_menu_open = false;
         self.layout.right_panel_open = !self.layout.right_panel_open;
         self.sync_browser_visibility(cx);
         self.sync_device_fleet(cx);
@@ -1341,6 +1343,14 @@ impl ConnMacApp {
             ))
     }
 
+    /// Which sides of the thread's card have a gap and another card.
+    pub(super) fn beside_chat(&self, viewport_w: f32) -> Beside {
+        Beside {
+            left: self.sidebar_beside_chat(viewport_w),
+            right: self.right_panel_beside_chat(viewport_w),
+        }
+    }
+
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the
     /// right panel and their gaps leave. The thread is laid out for it (`ChatWidth`).
     pub(crate) fn chat_column_width(&self, viewport_w: f32) -> f32 {
@@ -1472,6 +1482,29 @@ impl ConnMacApp {
             }
             _ => false,
         }
+    }
+
+    /// Closes the add-surface menu.
+    pub(super) fn dismiss_add_menu(&mut self, cx: &mut Context<'_, Self>) {
+        if std::mem::take(&mut self.right_panel_add_menu_open) {
+            cx.notify();
+        }
+    }
+
+    /// For the root, while that menu is open: a press beside it closes it, also one that a panel
+    /// keeps for itself.
+    pub(super) fn render_add_menu_closer(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.right_panel_add_menu_open {
+            return None;
+        }
+        let app = cx.weak_entity();
+        let place = &self.right_panel_add_menu_place;
+        Some(place.closed_by_press_beside(move |cx| {
+            let _ = app.update(cx, |app, cx| app.dismiss_add_menu(cx));
+        }))
     }
 
     /// Handles a key while the add-surface menu is open: a surface's letter opens it, Escape

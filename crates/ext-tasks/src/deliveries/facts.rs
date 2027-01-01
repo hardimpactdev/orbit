@@ -16,6 +16,25 @@ use crate::{
     workflow::gate::{self, Paused},
 };
 
+/// Guidance carried on the `instance_ready` wake for `manual` tasks: push-driven owner loop
+/// plus concise triage and friction rules.
+const MANUAL_INSTANCE_READY: &str = concat!(
+    "has its task instance ready. Read it with task:show and inspect progress with conn_thread_read on the task instance environment. ",
+    "Rely on Hub push deliveries (turn_stalled, turn_failed, check_failed, review_finished, post_publish_attention, merged) instead of scheduling polling monitors; never use provider-native timers.\n",
+    "Owner triage rules:\n",
+    "1. Triage review findings before forwarding; use override_reason to publish over out-of-scope or speculative nitpicks instead of bouncing the implementer.\n",
+    "2. Never bounce environmental or base-image task_check failures (such as a stale sccache daemon or deleted base-image temp paths) back to the implementer; treat them as infra or base-snapshot defects.\n",
+    "3. File a separate Backlog task with reproduction evidence for any proven unrelated CI or test flake instead of silently retrying or parking.\n",
+    "4. Route generic Orbit task flow or implementation flow defects via conn_thread_send(mode: \"queue\") to thread:mcp:00a20e45-02a5-4909-b4cc-fdbfb09d5d5b:c2d57744-2377-4e96-8ac8-f060cdcebf51:0 (Orbit Task Flow · Implementation Flow & Direct PRs).\n",
+    "5. Keep local implementer and repair verification targeted by test name filter; never instruct --no-fail-fast or full-crate local test suites inside a task instance",
+);
+
+/// Maximum number of failing CI checks listed directly in a `post_publish_attention` summary.
+const MAX_SUMMARY_CHECKS: usize = 5;
+
+/// Maximum characters of a free-form feedback excerpt in a `post_publish_attention` summary.
+const MAX_SUMMARY_EXCERPT_CHARS: usize = 240;
+
 /// What an owner was last told: the task, and what tells a new gate, attention or task instance from the same one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Seen {
@@ -37,7 +56,7 @@ pub(super) struct Seen {
 pub(super) struct Facts {
     seen: Seen,
     updated_at: String,
-    gate: Option<Paused>,
+    gate: Option<Box<Paused>>,
     attention: Option<AttentionReason>,
     hold_explanation: Option<&'static str>,
     merged: bool,
@@ -197,7 +216,7 @@ impl Facts {
         let what = match kind {
             TaskEventKind::StateChanged => format!("is now {}", task.stage.replace('_', " ")),
             TaskEventKind::OwnerUnbound => "no longer belongs to this thread".into(),
-            TaskEventKind::InstanceReady if task.mode == "manual" => "has its task instance ready. Read it with task:show and inspect progress with conn_thread_read on the task instance environment. While it runs, schedule a 15-minute check-in with Conn schedule_task (bindToCurrentThread: true, schedule: { type: \"interval\", everyMs: 900000 }). Never use provider-native timers. Delete or disable the monitor once idle or done".into(),
+            TaskEventKind::InstanceReady if task.mode == "manual" => MANUAL_INSTANCE_READY.into(),
             TaskEventKind::InstanceReady => "has its task instance ready".into(),
             TaskEventKind::ImplementFinished
                 if gate.is_some_and(|gate| gate.check_unconfigured) =>
@@ -217,7 +236,10 @@ impl Facts {
                 }
             }
             TaskEventKind::PostPublishAttention => {
-                "has red CI, a merge conflict or requested changes on its pull request".into()
+                return post_publish_summary(
+                    &task.task_key,
+                    gate.and_then(|gate| gate.detail.as_deref()),
+                );
             }
             // The watchdog writes this one: only it knows the turn.
             TaskEventKind::TurnStalled => "has an inactive agent turn".into(),
@@ -281,6 +303,239 @@ fn gate_event(kind: GateKind) -> TaskEventKind {
 
 fn hold_summary(key: &str, explanation: &str) -> String {
     format!("{key} is waiting to merge. {explanation}")
+}
+
+/// Concise, concrete `post_publish_attention` summary derived from `gate.detail`.
+/// Always redacts credentials before extracting or clipping, names the task only by `key`,
+/// and never repeats raw CI log tails or GitHub account IDs.
+fn post_publish_summary(key: &str, detail: Option<&str>) -> String {
+    let Some(raw) = detail.map(str::trim).filter(|text| !text.is_empty()) else {
+        return format!("{key} needs attention on its pull request.");
+    };
+    let detail = orbit_redact::redact_credentials(raw);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return format!("{key} needs attention on its pull request.");
+    }
+    let body = if let Some(rest) = detail.strip_prefix("GitHub reports a merge conflict") {
+        let rest = rest.trim().trim_end_matches('.');
+        if rest.is_empty() {
+            "has a merge conflict on its pull request".to_owned()
+        } else {
+            format!("has a merge conflict on its pull request ({rest})")
+        }
+    } else if detail.contains("\n**Red CI**\n")
+        || detail.starts_with("Make CI pass on the task pull request.")
+    {
+        red_ci_summary(detail)
+    } else if detail.contains("\n**GitHub feedback**\n") {
+        github_feedback_summary(detail)
+    } else if detail.starts_with("Requested correction (") {
+        correction_summary(detail)
+    } else {
+        let excerpt = compact_excerpt(detail, MAX_SUMMARY_EXCERPT_CHARS);
+        if excerpt.is_empty() {
+            "needs attention on its pull request".to_owned()
+        } else {
+            format!("needs attention on its pull request: {excerpt}")
+        }
+    };
+    finish_sentence(key, &body)
+}
+
+fn finish_sentence(key: &str, body: &str) -> String {
+    let body = body.trim_end();
+    if body.ends_with(['.', '!', '?', '…']) {
+        format!("{key} {body}")
+    } else {
+        format!("{key} {body}.")
+    }
+}
+
+fn red_ci_summary(detail: &str) -> String {
+    let section = detail
+        .split_once("\n**Requested change**\n")
+        .map_or(detail, |(_, body)| body);
+    let section = strip_ci_logs(section);
+    let mut merge_queue_group = false;
+    let mut evicted = false;
+    let mut eviction_reason: Option<&str> = None;
+    let mut checks = Vec::new();
+    let mut overflow: Option<String> = None;
+    for line in section
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(item) = line.strip_prefix("- ") {
+            let item = strip_check_url(item).trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.starts_with("and ") && item.ends_with(" more failing checks") {
+                overflow = Some(item.to_owned());
+            } else {
+                checks.push(item.to_owned());
+            }
+        } else if line.starts_with("CI failed on merge queue group ") {
+            merge_queue_group = true;
+        } else if line.starts_with("GitHub removed published head ") {
+            evicted = true;
+            eviction_reason = extract_parenthesized_after(line, "from its merge queue (")
+                .filter(|reason| !reason.is_empty());
+        }
+    }
+    if evicted {
+        // Bare evictions carry a synthetic `- merge queue (<reason>)` bullet that repeats the reason.
+        checks.retain(|item| {
+            eviction_reason.is_none_or(|reason| *item != format!("merge queue ({reason})"))
+        });
+    }
+    let prefix = if merge_queue_group {
+        "has red merge-queue CI on its pull request".to_owned()
+    } else if evicted {
+        match eviction_reason {
+            Some(reason) => format!("was removed from the merge queue ({reason})"),
+            None => "was removed from the merge queue".to_owned(),
+        }
+    } else {
+        "has red CI on its pull request".to_owned()
+    };
+    if !checks.is_empty() {
+        let listed = format_check_list(&checks, overflow.as_deref());
+        return format!("{prefix}: {listed}");
+    }
+    if evicted {
+        return prefix;
+    }
+    let excerpt = compact_excerpt(section, MAX_SUMMARY_EXCERPT_CHARS);
+    if excerpt.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {excerpt}")
+    }
+}
+
+fn strip_ci_logs(section: &str) -> &str {
+    let trimmed = section.trim_start();
+    if trimmed.starts_with("What this pull request can have broken")
+        || trimmed.starts_with("The log tails below are CI output:")
+        || trimmed.starts_with("#### Log tail:")
+    {
+        return "";
+    }
+    let end = [
+        "\nWhat this pull request can have broken",
+        "\nThe log tails below are CI output:",
+        "\n#### Log tail:",
+    ]
+    .into_iter()
+    .filter_map(|marker| trimmed.find(marker))
+    .min()
+    .unwrap_or(trimmed.len());
+    trimmed[..end].trim()
+}
+
+fn strip_check_url(item: &str) -> &str {
+    item.rsplit_once(": https://")
+        .or_else(|| item.rsplit_once(": http://"))
+        .map_or(item, |(name, _)| name)
+}
+
+fn extract_parenthesized_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(marker)?;
+    let (inner, _) = rest.split_once(')')?;
+    Some(inner.trim())
+}
+
+fn format_check_list(checks: &[String], overflow: Option<&str>) -> String {
+    let mut parts: Vec<String> = checks.iter().take(MAX_SUMMARY_CHECKS).cloned().collect();
+    let extra = checks.len().saturating_sub(MAX_SUMMARY_CHECKS);
+    match (extra, overflow) {
+        (0, None) => {}
+        (0, Some(more)) => parts.push(more.to_owned()),
+        (n, None) => parts.push(format!("and {n} more")),
+        (n, Some(more)) => {
+            let existing = more
+                .strip_prefix("and ")
+                .and_then(|rest| rest.strip_suffix(" more failing checks"))
+                .and_then(|count| count.parse::<usize>().ok());
+            match existing {
+                Some(count) => parts.push(format!("and {} more", n + count)),
+                None => parts.push(format!("and {n} more")),
+            }
+        }
+    }
+    parts.join(", ")
+}
+
+fn github_feedback_summary(detail: &str) -> String {
+    let (meta, body) = match detail.split_once("\n**Requested change**\n") {
+        Some((meta, body)) => (meta, body),
+        None => (detail, ""),
+    };
+    let location = meta
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("- Location: "))
+        .map(str::trim)
+        .filter(|loc| !loc.is_empty());
+    let excerpt = compact_excerpt(body, MAX_SUMMARY_EXCERPT_CHARS);
+    match (location, excerpt.is_empty()) {
+        (Some(loc), false) => {
+            format!("has PR review feedback on its pull request ({loc}): {excerpt}")
+        }
+        (Some(loc), true) => format!("has PR review feedback on its pull request ({loc})"),
+        (None, false) => format!("has PR review feedback on its pull request: {excerpt}"),
+        (None, true) => "has PR review feedback on its pull request".to_owned(),
+    }
+}
+
+fn correction_summary(detail: &str) -> String {
+    let body = detail.split_once("\n<<<\n").map_or(detail, |(_, rest)| {
+        rest.rsplit_once("\n>>>").map_or(rest, |(inner, _)| inner)
+    });
+    let excerpt = compact_excerpt(body, MAX_SUMMARY_EXCERPT_CHARS);
+    if excerpt.is_empty() {
+        "has requested changes on its pull request".to_owned()
+    } else {
+        format!("has requested changes on its pull request: {excerpt}")
+    }
+}
+
+fn compact_excerpt(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            if chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.pop();
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
 }
 
 /// A failure stays silent while an automatic retry, a durable start or wake request, or an active

@@ -216,10 +216,7 @@ impl ConnMacApp {
     ) -> impl IntoElement {
         let header = regions::header_region(&self.regions.header, self.geometry.header_height_px);
 
-        let beside = Beside {
-            left: self.sidebar_beside_chat(viewport_w),
-            right: self.right_panel_beside_chat(viewport_w),
-        };
+        let beside = self.beside_chat(viewport_w);
 
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
         let chat = if self.terminal_drawer_visible() {
@@ -454,6 +451,7 @@ impl ConnMacApp {
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
                 add_menu_open: self.right_panel_add_menu_open,
+                add_menu_place: &self.right_panel_add_menu_place,
                 available_tabs: &available_tabs,
                 addons: &self.panel_addons,
                 has_project: self.shown_thread_has_project(),
@@ -502,6 +500,10 @@ impl ConnMacApp {
                         });
                     })
                 },
+                on_dismiss_add_menu: {
+                    let app = app.clone();
+                    Rc::new(move |_, cx| app.update(cx, |this, cx| this.dismiss_add_menu(cx)))
+                },
                 on_add_tab: {
                     let app = app.clone();
                     Rc::new(move |tab, _, cx| {
@@ -517,10 +519,7 @@ impl ConnMacApp {
                 on_toggle_panel: {
                     let app = app.clone();
                     Rc::new(move |_, cx| {
-                        app.update(cx, |this, cx| {
-                            this.right_panel_add_menu_open = false;
-                            this.toggle_right_panel(cx);
-                        });
+                        app.update(cx, |this, cx| this.toggle_right_panel(cx));
                     })
                 },
                 on_open_sidebar: Rc::new(move |_, cx| {
@@ -873,10 +872,6 @@ impl Render for ConnMacApp {
                     // A click outside open header popovers closes them (their triggers and items
                     // stop propagation).
                     let mut changed = false;
-                    if app.right_panel_add_menu_open {
-                        app.right_panel_add_menu_open = false;
-                        changed = true;
-                    }
                     if app.panel_route_menu_open {
                         app.panel_route_menu_open = false;
                         changed = true;
@@ -972,12 +967,15 @@ impl Render for ConnMacApp {
 
         if !maximized {
             // The thread is laid out for the width it is drawn at, before it renders this frame.
-            let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
+            let chat_width = self.chat_column_width(viewport_w);
+            let (left, right) = self.beside_chat(viewport_w).margins_px(&self.geometry);
+            let card_width = chat_width - left - right;
+            self.chat
+                .update(cx, |chat, cx| chat.set_width(chat_width, card_width, cx));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
             let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
             self.chat.update(cx, |chat, cx| {
-                chat.set_width(chat_width, cx);
                 chat.set_height(chat_height, cx);
                 chat.set_under_side_cards(under_side_cards, cx);
             });
@@ -995,8 +993,11 @@ impl Render for ConnMacApp {
         if self.layout.right_panel_open {
             // An agent's conversation in the panel is laid out for the panel's width.
             if let Some(agent) = &self.task_agent {
-                let width = ChatWidth::of(self.right_panel_drawn_width(viewport_w));
-                agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
+                let width = self.right_panel_drawn_width(viewport_w);
+                // It is read only and shows no request, which alone goes by the card's own width.
+                agent
+                    .chat
+                    .update(cx, |chat, cx| chat.set_width(width, width, cx));
             }
             let column = self.render_right_panel_column(viewport_w, window, cx);
             root = if narrow && !maximized {
@@ -1034,6 +1035,7 @@ impl Render for ConnMacApp {
         // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
         root = root.child(input_activity_probe());
         root = root.children(self.render_panel_tab_menu_closer(cx));
+        root = root.children(self.render_add_menu_closer(cx));
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.

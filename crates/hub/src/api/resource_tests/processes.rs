@@ -1,7 +1,7 @@
 //! Process handler tests against an in-memory database. NATS is not running, so agent contact
 //! is tested through the offline paths; the local run covers the agent paths.
 
-use laravel::Application;
+use laravel::{Application, testing::MakesHttpRequests as _};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -124,4 +124,63 @@ async fn instance_changes_wait_for_a_change_of_its_processes(app: Application) {
     let (status, res) = call(&s, Method::POST, &format!("{P}/{}/stop", queue.id), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     wait(&s, res["data"]["id"].as_str().unwrap()).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_limited_reader_lists_only_the_processes_it_may_read(app: Application) {
+    let s = state(&app).await;
+    let addresses = [
+        ("n1", "10.44.0.21"),
+        ("n2", "10.44.0.22"),
+        ("reader", "10.44.0.23"),
+    ];
+    for (node, address) in addresses {
+        db::access::insert_operator_node(node, address, "linux", Utc::now())
+            .await
+            .unwrap();
+    }
+    with_instance().await;
+    for (node, instance_id, name) in [
+        ("n1", None, "granted"),
+        ("n1", Some(5), "instance"),
+        ("n2", None, "foreign"),
+        ("reader", None, "own"),
+    ] {
+        let new = db::processes::NewProcess {
+            node: node.into(),
+            instance_id,
+            project_process_id: None,
+            name: name.into(),
+            runtime: "systemd".into(),
+            spec: serde_json::Map::new(),
+            desired_state: "running".into(),
+        };
+        db::processes::insert_process(&new, Utc::now())
+            .await
+            .unwrap();
+    }
+    for (consumer, serving) in [("reader", "n1"), ("n1", "n2")] {
+        db::access::add_grant(consumer, serving, Utc::now())
+            .await
+            .unwrap();
+    }
+    let names = async |address: std::net::Ipv4Addr, query: &str| {
+        let request = s.app.request(Method::GET, format!("{P}{query}"));
+        let answer = request.with_ip(address).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{}", answer.text());
+        let body: Value = serde_json::from_str(&answer.text()).unwrap();
+        let rows = body["data"].as_array().unwrap().iter();
+        let names = rows.map(|row| row["name"].as_str().unwrap().to_owned());
+        names.collect::<Vec<_>>().join(" ")
+    };
+    let [n1, _, reader] = addresses.map(|(_, address)| address.parse().unwrap());
+    let host = crate::api::tests::SERVING_IP;
+    assert_eq!(names(host, "").await, "granted instance foreign own");
+    assert_eq!(names(reader, "").await, "granted instance own");
+    assert_eq!(names(reader, "?node=n2").await, "");
+    let of = |kind: &str, id: &str| format!("?target_type={kind}&target_id={id}");
+    assert_eq!(names(reader, &of("node", "n2")).await, "");
+    assert_eq!(names(reader, &of("instance", "5")).await, "instance");
+    // A node reads its own Processes, and those of an Instance on it only with a grant.
+    assert_eq!(names(n1, "").await, "granted foreign");
 }

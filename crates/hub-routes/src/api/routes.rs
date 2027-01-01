@@ -51,6 +51,7 @@ use crate::{
     operations::{self, JobResult},
 };
 
+pub mod certificate;
 pub mod github_webhook;
 pub mod mailpit;
 
@@ -80,6 +81,12 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/routes/{route}/cache/token/rotate",
         cache_token_rotate,
     );
+    route.put(
+        "route:certificate:set",
+        "/routes/{route}/certificate",
+        certificate::set,
+    );
+    super::acme_zones::routes(route);
 }
 
 fn view(r: Route) -> Value {
@@ -1041,6 +1048,14 @@ async fn start_update_with_cache(
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         assert_user_managed(&route)?;
         require_active(&route)?;
+        if route.has_public_certificate()
+            && (route.domain != domain || route.publication != publication)
+        {
+            return Err(ApiError::conflict(
+                "route.certificate_active",
+                "Set the Route's certificate issuer back to orbit before changing its domain or publication.",
+            ));
+        }
         if upstream.is_some() && (route.instance_id.is_some() || route.upstream.is_none()) {
             return Err(ApiError::validation(
                 "upstream",
@@ -1790,6 +1805,8 @@ pub async fn unsettled_nodes() -> db::Result<BTreeSet<String>> {
         kind::UPDATE,
         kind::TARGET_SET,
         kind::CACHE_TOKEN_ROTATE,
+        kind::CERTIFICATE_SET,
+        kind::CERTIFICATE_RENEW,
     ];
     let mut nodes = BTreeSet::new();
     for (_, op) in db::open_operations_ordered().await? {
@@ -2129,6 +2146,9 @@ async fn send_sites(
         keep.sort_unstable();
         keep.dedup();
         let routes = published(own, &publishing);
+        // Callers nest this deep: what few Routes need stays off their stack.
+        let answers = Box::pin(certificate::presented_by(node));
+        let answers = answers.await.map_err(db_err)?;
         let mut sites = Vec::with_capacity(routes.len());
         for stored in &routes {
             let r = candidate(stored.id).unwrap_or(stored);
@@ -2153,6 +2173,16 @@ async fn send_sites(
                         hub,
                         path: format!("{}{path}", super::PREFIX)
                     });
+                }
+                // Behind a Cluster Router the clients get it from there, and the Router a certificate under the Fleet Root CA.
+                if answers
+                    && r.has_public_certificate()
+                    && let Some(certificate) = Box::pin(certificate::of(r)).await.map_err(db_err)?
+                {
+                    site["certificate"] = json!(certificate);
+                    // The node's web ports can be open to the internet, where a trusted certificate would pass for a public
+                    // site. A Router has the same rule for what it proxies.
+                    site["clients"] = json!([crate::access::WireGuardNetwork::configured().cidr()]);
                 }
                 // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports. Behind a
                 // Cluster Router the holder's Caddy admits the Router instead, for as long as it holds that rule.
@@ -2542,6 +2572,7 @@ mod tests {
             edge_cache: false,
             edge_cache_purge_on_deploy: false,
             edge_cache_purge_token: None,
+            certificate: None,
         };
         let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -2776,6 +2807,7 @@ mod tests {
             edge_cache: false,
             edge_cache_purge_on_deploy: false,
             edge_cache_purge_token: None,
+            certificate: None,
         };
         assert_eq!(
             site(&r, None).unwrap(),

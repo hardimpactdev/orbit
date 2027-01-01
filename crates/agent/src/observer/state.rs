@@ -199,6 +199,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         extra_capabilities: vec![
             orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
             orbit_proto::FIREWALL_UFW_RETIRE_CAPABILITY.to_owned(),
+            orbit_proto::process_states::CAPABILITY.to_owned(),
         ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),

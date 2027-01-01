@@ -38,6 +38,8 @@ mod observer;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]
+mod process_states;
+#[cfg(target_os = "linux")]
 mod proxy_cli;
 #[cfg(target_os = "linux")]
 mod route_requests;
@@ -650,6 +652,11 @@ async fn serve() -> anyhow::Result<()> {
         config.roles.clone(),
         std::sync::Arc::clone(&runs_queued),
     ));
+    let process_states = tokio::spawn(process_states::run(
+        uplink.clone(),
+        config.roles.clone(),
+        connected.clone(),
+    ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let lan_peers_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
     // The orders running now; the agent's own restart also waits for the background host changes
@@ -914,6 +921,9 @@ async fn serve() -> anyhow::Result<()> {
     let _ = lan_peers.await;
     host_conn_server_registration.abort();
     let _ = host_conn_server_registration.await;
+    process_states.abort();
+    let _ = process_states.await;
+    process_states::withdraw(&shutdown_roles);
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);

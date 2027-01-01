@@ -374,6 +374,7 @@ fn every_site_consists_of_one_counted_handler() {
                 domain: "feature-a.shop.test".into(),
                 upstream: "10.0.0.4:443".into(),
                 route: None,
+                certificate: None,
             }],
             direct_clients: vec![],
         },
@@ -696,6 +697,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
                 domain: "shop-alt.prod".into(),
                 upstream: "10.0.0.4:8443".into(),
                 route: None,
+                certificate: None,
             }],
             direct_clients: vec![],
         },
@@ -764,6 +766,7 @@ fn only_an_unrestricted_production_proxy_dials_the_cluster_member() {
         domain: domain.into(),
         upstream: "10.0.0.4:8443".into(),
         route: None,
+        certificate: None,
     };
     let cluster = orbit_proto::cluster::Config {
         proxies: vec![proxy("shop.prod"), proxy("*.wild.prod")],
@@ -905,6 +908,7 @@ fn a_router_only_obtains_certificates_for_the_names_it_serves() {
                 domain: "shop.prod".into(),
                 upstream: "10.0.0.4:443".into(),
                 route: None,
+                certificate: None,
             }],
             direct_clients: vec![],
         },
@@ -971,6 +975,7 @@ fn edge_cached_public_route_fronts_varnish_and_serves_origin_loopback() {
                 domain: "nckrtl.prod".into(),
                 upstream: "10.0.0.10:8443".into(),
                 route: None,
+                certificate: None,
             }],
             ..Default::default()
         },
@@ -1410,5 +1415,94 @@ fn empty_member_sources_without_direct_clients_keep_allowing_direct_access() {
     assert_eq!(
         direct_access(&scoped, "route-2", "203.0.113.9", None),
         orbit_proto::cluster::Access::Denied
+    );
+}
+
+fn certificate(name: &str) -> Value {
+    json!({"chain": format!("{name} chain"), "key": format!("{name} key")})
+}
+
+/// The Hub's certificate replaces the node's own for that one name: who may visit, the upstream and all other names stay.
+#[test]
+fn a_public_certificate_changes_only_what_its_private_name_presents() {
+    let plain = [
+        json!({"id": 1, "domain": "shop.orbit", "publication": "private", "upstream": "http://10.0.0.5:80"}),
+        json!({"id": 2, "domain": "tool.example.com", "publication": "private", "upstream": "http://127.0.0.1:9000"}),
+        json!({"id": 3, "domain": "www.example.com", "publication": "public", "upstream": "http://10.0.0.6:80"}),
+    ];
+    let mut trusted = plain.clone();
+    trusted[1]["certificate"] = certificate("tool");
+    let before = json_of(&config(&base(80, 443), &state(&plain)));
+    let mut after = json_of(&config(&base(80, 443), &state(&trusted)));
+
+    assert!(before["apps"]["tls"].get("certificates").is_none());
+    assert_eq!(
+        before["apps"]["tls"]["automation"]["policies"][1]["subjects"],
+        json!(["shop.orbit", "tool.example.com"])
+    );
+    assert_eq!(
+        after["apps"]["tls"]["certificates"],
+        json!({"load_pem": [{"certificate": "tool chain", "key": "tool key"}]})
+    );
+    assert_eq!(
+        after["apps"]["tls"]["automation"]["policies"][1],
+        json!({"subjects": ["shop.orbit"], "issuers": [{"module": "internal", "ca": "orbit"}]})
+    );
+    after["apps"]["tls"] = before["apps"]["tls"].clone();
+    assert_eq!(after, before);
+}
+
+/// The Router presents the certificate, and its own way to the member stays under the Fleet Root CA.
+#[test]
+fn a_router_presents_a_public_certificate_and_still_checks_the_member_against_the_fleet_root() {
+    let mut b = base(80, 443);
+    b.authority = Some(Authority {
+        root: KeyPair {
+            certificate: "/var/lib/orbit/pki/root.crt".into(),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: None,
+    });
+    let router = |certificate: Option<Value>| {
+        let mut state = State::default();
+        let proxy = |domain: &str, certificate| orbit_proto::cluster::Proxy {
+            domain: domain.into(),
+            upstream: "10.0.0.4:443".into(),
+            route: None,
+            certificate,
+        };
+        state.clusters.insert(
+            2,
+            orbit_proto::cluster::Config {
+                router_sources: vec!["10.44.0.0/24".into()],
+                proxies: vec![
+                    proxy("shop.prod", None),
+                    proxy(
+                        "tool.example.com",
+                        certificate.map(|c| serde_json::from_value(c).unwrap()),
+                    ),
+                ],
+                ..orbit_proto::cluster::Config::default()
+            },
+        );
+        json_of(&config(&b, &state))
+    };
+    let (before, after) = (router(None), router(Some(certificate("tool"))));
+    assert_eq!(after["apps"]["http"], before["apps"]["http"]);
+    let routes = &after["apps"]["http"]["servers"]["orbit"]["routes"];
+    let upstream = &routes[1]["handle"][0]["routes"][1]["handle"][0]["transport"]["tls"];
+    assert_eq!(upstream["server_name"], "tool.example.com");
+    assert_eq!(
+        upstream["ca"]["pem_files"],
+        json!(["/var/lib/orbit/pki/root.crt"])
+    );
+    assert_eq!(
+        after["apps"]["tls"]["certificates"]["load_pem"][0]["key"],
+        "tool key"
+    );
+    assert_eq!(
+        after["apps"]["tls"]["automation"]["policies"][0]["subjects"],
+        json!(["shop.prod"])
     );
 }
