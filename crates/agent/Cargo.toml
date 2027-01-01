@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The public advisory feeds as a server in a test's own process.
+test-fixtures = ["dep:axum"]
+
 [dependencies]
+axum = { workspace = true, optional = true }
 orbit-proto = { path = "../proto", features = ["egress", "macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-bulk = { path = "../bulk" }

@@ -4530,7 +4530,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Scans the root lockfiles from the Project's default branch at one GitHub commit and checks locked versions for OSV advisories. Includes development and transitive packages.",
+        "description": "Scans the root lockfiles from the Project's default branch at one GitHub commit and matches locked versions in the public advisories that the Metrics node has downloaded. Without a GitHub App source, it scans the Project's default Instance. No package name or version leaves the fleet. Includes development and transitive packages.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -4554,7 +4554,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Tasks extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
+            "description": "The Tasks extension is off (extension.disabled) or the Project has neither a GitHub App source nor a default Instance (source.github_app_required).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4574,7 +4574,7 @@
             }
           },
           "502": {
-            "description": "GitHub or the advisory service could not complete the read.",
+            "description": "GitHub (github.unavailable) or the Metrics node (dependencies.advisories_unavailable) could not complete the read.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6812,7 +6812,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Scans the root lockfiles from the Instance's workspace, or the live release for a production Instance and checks locked versions for OSV advisories. Includes development and transitive packages.",
+        "description": "Scans the root lockfiles from the Instance's workspace, or the live release for a production Instance, and matches locked versions in the public advisories that the Metrics node has downloaded. No package name or version leaves the fleet. Includes development and transitive packages.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -6856,7 +6856,7 @@
             }
           },
           "502": {
-            "description": "The owning node or the advisory service could not complete the read.",
+            "description": "The owning node (dependencies.agent_unavailable, dependencies.lockfile_unreadable) or the Metrics node (dependencies.advisories_unavailable) could not complete the read.",
             "content": {
               "application/json": {
                 "schema": {
@@ -33656,7 +33656,8 @@
             "required": [
               "source",
               "lockfiles",
-              "packages"
+              "packages",
+              "advisory_feeds"
             ],
             "properties": {
               "source": {
@@ -33725,6 +33726,101 @@
                 "items": {
                   "$ref": "#/components/schemas/LockedDependency"
                 }
+              },
+              "advisory_feeds": {
+                "type": "array",
+                "description": "The Metrics node's copy of the public feed of each ecosystem among the packages.",
+                "items": {
+                  "$ref": "#/components/schemas/AdvisoryFeed"
+                }
+              }
+            }
+          }
+        }
+      },
+      "AdvisoryFeed": {
+        "type": "object",
+        "required": [
+          "ecosystem",
+          "state",
+          "source",
+          "revision",
+          "published_at",
+          "checked_at",
+          "databases"
+        ],
+        "properties": {
+          "ecosystem": {
+            "type": "string",
+            "enum": [
+              "composer",
+              "npm",
+              "cargo"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "current",
+              "stale",
+              "missing"
+            ],
+            "description": "current: confirmed in the last 48 hours, and the last check did not fail. stale: the last good copy after a failed or overdue check. missing: no copy."
+          },
+          "source": {
+            "type": "string",
+            "description": "The address of the whole public feed."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the archive that the copy is made from."
+          },
+          "published_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the publisher last changed the feed."
+          },
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the node last confirmed that the copy is the published one."
+          },
+          "databases": {
+            "type": "array",
+            "description": "The advisory databases in the feed, with the licence of each.",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "licence",
+                "url"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "licence": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "SPDX identifier. Null for a database that Orbit does not know."
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
               }
             }
           }
@@ -33762,7 +33858,7 @@
               "type": "string"
             },
             "uniqueItems": true,
-            "description": "OSV advisory IDs for the locked version. An empty array means no advisory matched. Null means the locked version could not be queried."
+            "description": "IDs of the public advisories that affect the locked version. An empty array means that a current feed has none. Null means unknown: the version cannot be compared, or the feed is missing, or it is stale and has none."
           }
         }
       },

@@ -1373,6 +1373,20 @@ pub trait Host: Transactions {
         node_id: &'a str,
         query: &'a crate::task_insights::RollingQuery,
     ) -> BoxFuture<'a, HostResult<crate::task_insights::RollingReply>>;
+    /// Asks that node which public advisories affect the packages of `query`, at most [`orbit_proto::advisories::PAGE_BYTES`] of
+    /// them. It matches them in its own copy of the feeds: nothing of the query leaves the fleet or is kept. Refuses with
+    /// `dependencies.advisories_unavailable` when the node gives no answer.
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>>;
+    /// Has that node check its advisory feeds in the background if that is due, and answers how they are. Refuses as
+    /// [`Self::metrics_advisories`] does.
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.

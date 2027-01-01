@@ -1669,6 +1669,21 @@ impl Host for Fake {
         unreachable!("metrics_task_rolling")
     }
 
+    fn metrics_advisories<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_proto::advisories::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::advisories::Reply>> {
+        unreachable!("metrics_advisories")
+    }
+
+    fn metrics_advisories_refresh<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Vec<orbit_proto::advisories::Feed>>> {
+        unreachable!("metrics_advisories_refresh")
+    }
+
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         unreachable!("web_instances")
     }

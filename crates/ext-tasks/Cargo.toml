@@ -21,8 +21,6 @@ chrono.workspace = true
 futures.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.7.0" }
 laravel-rust.workspace = true
-orbit-http = { path = "../http" }
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -37,7 +35,7 @@ tracing-subscriber.workspace = true
 async-nats.workspace = true
 orbit-extension = { path = "../extension", features = ["testing"] }
 # What the Metrics node computes from the task facts that this extension sends it.
-orbit-agent = { path = "../agent" }
+orbit-agent = { path = "../agent", features = ["test-fixtures"] }
 
 [lints]
 workspace = true

@@ -1,12 +1,18 @@
 use axum::{Json, extract::Path};
-use futures::future::try_join_all;
+use futures::future::join_all;
 use laravel::container::Inject;
-use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
-use orbit_proto::dependencies::{Inventory, Lockfile, Package};
+use orbit_extension::{Host, HostResult, InstanceFacts, ProjectFacts, Refusal};
+use orbit_proto::{
+    advisories::Feed,
+    dependencies::{Inventory, Lockfile, Package},
+};
 use serde::Serialize;
 
-use super::advisories;
+use super::advisories::{self, Matches};
 use crate::github::{Error, RepositoryClient};
+
+/// The Instance that holds a Project's own checkout.
+const DEFAULT_INSTANCE: &str = "default";
 
 #[derive(Serialize)]
 pub(super) struct Response {
@@ -18,6 +24,8 @@ struct Report {
     source: Source,
     lockfiles: Vec<String>,
     packages: Vec<PackageReport>,
+    // The copies of the public feeds that the packages were matched in.
+    advisory_feeds: Vec<Feed>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +53,7 @@ pub(super) struct ProjectSource {
 struct PackageReport {
     #[serde(flatten)]
     package: Package,
-    // null means the lockfile did not supply a version that OSV can check.
+    // null means unknown: the version cannot be compared, or its feed is missing or too old to rule an advisory out.
     advisory_ids: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -57,13 +65,23 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = project_inventory(&*host, &project).await?;
+    let (source, inventory) = match project_inventory(&*host, &project).await {
+        Ok(read) => read,
+        // Orbit may not read this source at GitHub, and asks nobody there about it: the fleet has a checkout.
+        Err(refusal) if refusal.code == "source.github_app_required" => {
+            return match host.instance_named(project.id, DEFAULT_INSTANCE).await? {
+                Some(checkout) => instance_report(&*host, checkout).await,
+                None => Err(refusal),
+            };
+        }
+        Err(refusal) => return Err(refusal),
+    };
     let source = Source::Project {
         project_id: project.id,
         branch: source.branch,
         commit: source.commit,
     };
-    report(source, inventory).await
+    report(&*host, source, inventory).await
 }
 
 pub(super) async fn instance(
@@ -74,13 +92,17 @@ pub(super) async fn instance(
         .instance(id)
         .await?
         .ok_or_else(|| Refusal::new(404, "instance.not_found", "The Instance does not exist."))?;
+    instance_report(&*host, instance).await
+}
+
+async fn instance_report(host: &dyn Host, instance: InstanceFacts) -> HostResult<Json<Response>> {
     let inventory = host.instance_dependencies(&instance).await?;
     let source = Source::Instance {
         project_id: instance.project_id,
         instance_id: instance.id,
         branch: instance.branch,
     };
-    report(source, inventory).await
+    report(host, source, inventory).await
 }
 
 pub(super) async fn project_inventory(
@@ -100,50 +122,29 @@ pub(super) async fn project_inventory(
         None => client.default_branch().await.map_err(github_error)?,
     };
     let commit = client.branch_head(&branch).await.map_err(github_error)?;
-    let files = try_join_all(
-        Lockfile::ALL
-            .into_iter()
-            .filter(|file| file.preferred().is_none())
-            .map(|file| read_lockfile(&client, &commit, file)),
-    )
-    .await?;
-    let inventory = Inventory::from_lockfiles(files.into_iter().flatten());
+    // Every name is asked for, whatever is there: which requests GitHub gets says nothing about the inventory.
+    let reads = join_all(Lockfile::ALL.map(|file| client.lockfile(&commit, file))).await;
+    let mut files: Vec<(Lockfile, Vec<Package>)> = Vec::new();
+    for (file, read) in Lockfile::ALL.into_iter().zip(reads) {
+        if let Some(preferred) = file.preferred()
+            && files.iter().any(|(present, _)| *present == preferred)
+        {
+            continue;
+        }
+        if let Some(bytes) = read.map_err(github_error)? {
+            let packages = file.parse(&bytes).map_err(|error| {
+                Refusal::new(422, "dependencies.lockfile_invalid", error.to_string())
+            })?;
+            files.push((file, packages));
+        }
+    }
+    let inventory = Inventory::from_lockfiles(files);
     let source = ProjectSource {
         repository: access.repository,
         branch,
         commit,
     };
     Ok((source, inventory))
-}
-
-async fn read_lockfile(
-    client: &RepositoryClient,
-    commit: &str,
-    file: Lockfile,
-) -> HostResult<Option<(Lockfile, Vec<Package>)>> {
-    let (file, bytes) =
-        if let Some(bytes) = client.lockfile(commit, file).await.map_err(github_error)? {
-            (file, bytes)
-        } else {
-            let Some(alternate) = Lockfile::ALL
-                .into_iter()
-                .find(|candidate| candidate.preferred() == Some(file))
-            else {
-                return Ok(None);
-            };
-            let Some(bytes) = client
-                .lockfile(commit, alternate)
-                .await
-                .map_err(github_error)?
-            else {
-                return Ok(None);
-            };
-            (alternate, bytes)
-        };
-    let packages = file
-        .parse(&bytes)
-        .map_err(|error| Refusal::new(422, "dependencies.lockfile_invalid", error.to_string()))?;
-    Ok(Some((file, packages)))
 }
 
 fn github_error(error: Error) -> Refusal {
@@ -159,15 +160,19 @@ fn github_error(error: Error) -> Refusal {
     }
 }
 
-async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Response>> {
-    let matches = advisory_matches(&inventory).await?;
+async fn report(
+    host: &dyn Host,
+    source: Source,
+    inventory: Inventory,
+) -> HostResult<Json<Response>> {
+    let matches = advisory_matches(host, &inventory).await?;
     let packages = inventory
         .packages
         .into_iter()
-        .zip(matches)
-        .map(|(package, advisory_ids)| PackageReport {
+        .zip(matches.packages)
+        .map(|(package, known)| PackageReport {
             package,
-            advisory_ids,
+            advisory_ids: known.advisory_ids,
         })
         .collect();
     Ok(Json(Response {
@@ -175,13 +180,15 @@ async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Respons
             source,
             lockfiles: inventory.lockfiles,
             packages,
+            advisory_feeds: matches.feeds,
         },
     }))
 }
 
 pub(super) async fn advisory_matches(
+    host: &dyn Host,
     inventory: &Inventory,
-) -> HostResult<Vec<Option<std::collections::BTreeSet<String>>>> {
+) -> HostResult<Matches> {
     if !inventory.fits_reply() {
         return Err(Refusal::new(
             422,
@@ -189,5 +196,5 @@ pub(super) async fn advisory_matches(
             "The dependency inventory exceeds the reply limit.",
         ));
     }
-    advisories::lookup(&inventory.packages).await
+    advisories::lookup(host, &inventory.packages).await
 }

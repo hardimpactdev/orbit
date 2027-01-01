@@ -963,6 +963,18 @@ impl Call for crate::task_insights::RollingQuery {
     type Reply = crate::task_insights::RollingReply;
 }
 
+/// Matches locked packages in the public advisories on the node that runs Metrics. It changes nothing.
+impl Call for crate::advisories::Query {
+    const KIND: &'static str = kind::METRICS_ADVISORIES;
+    type Reply = crate::advisories::Reply;
+}
+
+/// Starts the check of those advisories that is due, if any, and answers how they are.
+impl Call for crate::advisories::Refresh {
+    const KIND: &'static str = kind::METRICS_ADVISORIES_REFRESH;
+    type Reply = Vec<crate::advisories::Feed>;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -985,6 +997,8 @@ pub mod kind {
     pub const METRICS_TASK_FACTS: &str = "metrics.task_facts";
     pub const METRICS_TASK_REPORT: &str = "metrics.task_report";
     pub const METRICS_TASK_ROLLING: &str = "metrics.task_rolling";
+    pub const METRICS_ADVISORIES: &str = "metrics.advisories";
+    pub const METRICS_ADVISORIES_REFRESH: &str = "metrics.advisories_refresh";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
@@ -1017,6 +1031,8 @@ pub mod kind {
         METRICS_TASK_FACTS,
         METRICS_TASK_REPORT,
         METRICS_TASK_ROLLING,
+        METRICS_ADVISORIES,
+        METRICS_ADVISORIES_REFRESH,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
@@ -1143,6 +1159,22 @@ pub trait Handler: Send + Sync + 'static {
         _: crate::task_insights::RollingQuery,
     ) -> Result<crate::task_insights::RollingReply, String> {
         Err("rpc.unknown: no metrics.task_rolling handler".into())
+    }
+
+    fn metrics_advisories(
+        &self,
+        _: crate::advisories::Query,
+    ) -> Result<crate::advisories::Reply, String> {
+        Err("rpc.unknown: no metrics.advisories handler".into())
+    }
+
+    fn metrics_advisories_refresh(
+        &self,
+        _: crate::advisories::Refresh,
+    ) -> impl Future<Output = Result<Vec<crate::advisories::Feed>, String>> + Send {
+        std::future::ready(Err(
+            "rpc.unknown: no metrics.advisories_refresh handler".into()
+        ))
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -1364,6 +1396,13 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::METRICS_TASK_REPORT => run!(crate::task_insights::Query, metrics_task_report),
         kind::METRICS_TASK_ROLLING => {
             run!(crate::task_insights::RollingQuery, metrics_task_rolling)
+        }
+        kind::METRICS_ADVISORIES => run!(crate::advisories::Query, metrics_advisories),
+        kind::METRICS_ADVISORIES_REFRESH => {
+            let call = decode!(crate::advisories::Refresh);
+            encode(&Answer::from(
+                handler.metrics_advisories_refresh(call).await,
+            ))
         }
 
         OrderOutcome::KIND => {

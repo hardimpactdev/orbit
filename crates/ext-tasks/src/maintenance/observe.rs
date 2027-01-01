@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     dependencies::{self, ProjectSource},
     settings,
-    updates::{Catalog, Update},
+    updates::{self, Update},
 };
 use crate::SLUG;
 
@@ -31,19 +31,18 @@ pub(crate) async fn tick() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(database_error)?;
-    let mut catalog = Catalog::new()?;
     for project in projects {
         if !host.extension_enabled(SLUG).await? {
             break;
         }
-        if let Err(error) = observe(&*host, project, &mut catalog).await {
+        if let Err(error) = observe(&*host, project).await {
             tracing::warn!(project, code = error.code, "Project observation failed");
         }
     }
     Ok(())
 }
 
-async fn observe(host: &dyn Host, id: i64, catalog: &mut Catalog) -> HostResult<()> {
+async fn observe(host: &dyn Host, id: i64) -> HostResult<()> {
     let _hold = match host.try_lock(SLUG, &format!("observe:{id}")) {
         Ok(hold) => hold,
         Err(error) if error.code == "extension.busy" => return Ok(()),
@@ -57,19 +56,29 @@ async fn observe(host: &dyn Host, id: i64, catalog: &mut Catalog) -> HostResult<
         Err(error) if error.code == "source.github_app_required" => return Ok(()),
         Err(error) => return Err(error),
     };
-    let (matches, updates) = tokio::try_join!(
-        dependencies::advisory_matches(&inventory),
-        catalog.updates(&inventory.packages),
-    )?;
+    let matches = dependencies::advisory_matches(host, &inventory).await?;
+    // What a missing or stale feed leaves out would end a finding that still holds, so the last observation stays.
+    if !matches.complete() {
+        return Err(Refusal::new(
+            503,
+            "dependencies.advisories_stale",
+            "An advisory feed is missing or out of date on the Metrics node.",
+        ));
+    }
+    let updates = updates::known(&inventory.packages, &matches.packages);
     let advisories = inventory
         .packages
         .iter()
-        .zip(matches)
-        .flat_map(|(package, ids)| {
-            ids.into_iter().flatten().map(move |id| Advisory {
-                package: package.clone(),
-                id,
-            })
+        .zip(matches.packages)
+        .flat_map(|(package, known)| {
+            known
+                .advisory_ids
+                .into_iter()
+                .flatten()
+                .map(move |id| Advisory {
+                    package: package.clone(),
+                    id,
+                })
         })
         .collect();
     let observation = Observation::new(&source, &inventory, &updates, &advisories)?;
@@ -100,7 +109,7 @@ impl<'a> Observation<'a> {
     }
 
     async fn save(self, host: &dyn Host, project: &ProjectFacts) -> HostResult<bool> {
-        // The switch or Project source may have changed while the provider calls were in flight.
+        // The switch or Project source may have changed while the reads were in flight.
         if !host.extension_enabled(SLUG).await?
             || !host
                 .project_by_id(project.id)

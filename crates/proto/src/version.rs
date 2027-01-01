@@ -14,7 +14,7 @@ use std::fmt;
 const MAX_LEN: usize = 255;
 
 /// One prerelease identifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Ident {
     Number(u64),
     Text(String),
@@ -38,7 +38,7 @@ impl PartialOrd for Ident {
 }
 
 /// A SemVer version as constraints compare it; build metadata is dropped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Version {
     major: u64,
     minor: u64,

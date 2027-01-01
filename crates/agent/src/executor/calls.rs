@@ -141,6 +141,25 @@ impl Handler for Calls {
         self.0.task_insights.rolling(&query)
     }
 
+    fn metrics_advisories(
+        &self,
+        query: orbit_proto::advisories::Query,
+    ) -> Result<orbit_proto::advisories::Reply, String> {
+        self.0.advisories.answer(&query, chrono::Utc::now())
+    }
+
+    async fn metrics_advisories_refresh(
+        &self,
+        _: orbit_proto::advisories::Refresh,
+    ) -> Result<Vec<orbit_proto::advisories::Feed>, String> {
+        let now = chrono::Utc::now();
+        if self.0.advisories.due(now) {
+            let advisories = Arc::clone(&self.0.advisories);
+            tokio::spawn(async move { advisories.refresh(now).await });
+        }
+        Ok(self.0.advisories.feeds(now))
+    }
+
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
         self.1.outcome(&self.2, id)
     }

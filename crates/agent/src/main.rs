@@ -719,6 +719,7 @@ async fn serve() -> anyhow::Result<()> {
         ),
         model_access: std::sync::Arc::default(),
         task_insights: executor::task_insights(&config.roles.state),
+        advisories: executor::advisories(&config.roles.state),
         roles: config.roles,
         link: Some(executor::Link {
             uplink: uplink.clone(),

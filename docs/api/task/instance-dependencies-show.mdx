@@ -15,6 +15,9 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the [`tasks`](/concepts/tasks) extension to be enabled (`409 extension.disabled` when off).
+- **Source**: The lockfiles in the Instance's workspace, or in the live release of a production Instance.
+- **Advisories**: The node that runs [Metrics](/concepts/metrics#public-advisories) matches the packages in public feeds that it downloads whole. No package name or version leaves the fleet.
+- **Unknown is not clean**: `advisory_ids` is `[]` only when a current feed has no advisory for the version. It is `null` when the version cannot be compared, such as `dev-main`, when the feed is missing, or when a stale feed names none. `advisory_feeds` gives the state, revision and licences of each feed.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-dependencies-show` when `tasks` is enabled.
 
 ## Error codes
@@ -25,4 +28,5 @@ curl -s "$HUB/api/v1/instances/12/dependencies"
 | `404` | `not_found` | Instance not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `422` | `validation.failed` | Invalid identifier. |
-| `502` | `bad_gateway` | Upstream dependency lookup failed. |
+| `502` | `dependencies.agent_unavailable`, `dependencies.lockfile_unreadable` | The node of the Instance could not read the lockfiles. |
+| `502` | `dependencies.advisories_unavailable` | Metrics is off or on no node, or its node did not answer. |

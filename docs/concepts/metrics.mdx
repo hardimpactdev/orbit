@@ -148,6 +148,24 @@ The Hub keeps the task history, and the node only has a copy of these facts. The
 
 <div className="flow-at" data-chart="metrics/task-facts"></div>
 
+## Public advisories
+
+The Metrics node also matches locked packages with public vulnerability advisories, for [`project:dependencies:show`](/api/task/project-dependencies-show), [`instance:dependencies:show`](/api/task/instance-dependencies-show) and [maintenance](/concepts/tasks#dependency-scanning-and-maintenance-rounds). It downloads the whole [OSV export](https://google.github.io/osv.dev/data/#data-dumps) for Packagist, npm and crates.io, about 250 MB together, and keeps about 35 MB of it in the agent's state folder.
+
+What it downloads is the same for every fleet. The Hub sends it the packages to match over the fleet's own connection, and the node keeps and logs none of them.
+
+| State | Meaning |
+| --- | --- |
+| `current` | The node confirmed the copy in the last 48 hours, and its last check did not fail. |
+| `stale` | The last good copy, after a failed or overdue check. Advisories it names still count. A package it does not name is unknown, not clean. |
+| `missing` | There is no copy yet, so every package is unknown. |
+
+The node checks each feed once a day, and an hour after a failure. It downloads only an archive that changed. A new copy replaces the old one only when every record in it can be read. The first download starts within a minute after Tasks and Metrics are both on. The node must reach `osv-vulnerabilities.storage.googleapis.com` over HTTPS. To use a mirror with the same layout, set `ORBIT_ADVISORY_FEEDS_URL` for its `orbit-agent`.
+
+Each read names the source, revision and licences of the feeds it used. The databases are the GitHub Advisory Database (CC-BY 4.0), RustSec (CC0 1.0), OpenSSF Malicious Packages (Apache 2.0), the Drupal Advisory Database (MIT), the Erlang Ecosystem Foundation CNA (CC-BY 4.0) and the Global Security Database (CC0 1.0).
+
+<div className="flow-at" data-chart="metrics/advisories"></div>
+
 ## Rolling task metrics
 
 Prometheus reads the last 30 days of task delivery from [`metrics:task-insights`](/api/task/metrics-task-insights) as the job `task-insights`. The Metrics node computes them from the same facts for every scrape, and the Hub only passes them on.

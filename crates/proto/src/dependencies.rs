@@ -86,6 +86,10 @@ pub enum Ecosystem {
     Cargo,
 }
 
+impl Ecosystem {
+    pub const ALL: [Self; 3] = [Self::Composer, Self::Npm, Self::Cargo];
+}
+
 /// The locked identity of a registry package. Transitive and dev dependencies are included.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Package {

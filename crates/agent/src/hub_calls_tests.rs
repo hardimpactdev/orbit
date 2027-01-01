@@ -5,13 +5,13 @@ use std::time::Duration;
 use orbit_bus_client::client::LogReader;
 use orbit_proto::conn::{ReceiptFile, Work};
 use orbit_proto::dashboard;
-use orbit_proto::dependencies::Inventory;
+use orbit_proto::dependencies::{Ecosystem, Inventory, Package};
 use orbit_proto::firewall::Report;
 use orbit_proto::rpc::{Answer, Call, kind};
 use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
-use orbit_proto::task_insights;
 use orbit_proto::websocket_apps::App;
+use orbit_proto::{advisories, task_insights};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -182,6 +182,20 @@ impl rpc::Handler for Desk {
             },
         ))
     }
+    fn metrics_advisories(&self, query: advisories::Query) -> Result<advisories::Reply, String> {
+        self.note(&query);
+        Ok(advisories::Reply {
+            feeds: Vec::new(),
+            packages: vec![advisories::Match::default(); query.packages.len()],
+        })
+    }
+    async fn metrics_advisories_refresh(
+        &self,
+        call: advisories::Refresh,
+    ) -> Result<Vec<advisories::Feed>, String> {
+        self.note(&call);
+        Ok(vec![feed()])
+    }
     fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
         if id == "op.long" {
             self.looks.fetch_add(1, Ordering::SeqCst);
@@ -314,6 +328,26 @@ fn inventory(instance: u64) -> Inventory {
     Inventory {
         lockfiles: vec![format!("{instance}/bun.lock")],
         packages: Vec::new(),
+    }
+}
+
+fn package() -> Package {
+    Package {
+        ecosystem: Ecosystem::Npm,
+        name: "example".into(),
+        version: "1.0.0".into(),
+    }
+}
+
+fn feed() -> advisories::Feed {
+    advisories::Feed {
+        ecosystem: Ecosystem::Npm,
+        state: advisories::FeedState::Stale,
+        source: "https://feeds.example/npm/all.zip".into(),
+        revision: None,
+        published_at: None,
+        checked_at: None,
+        databases: Vec::new(),
     }
 }
 
@@ -552,6 +586,16 @@ fn valid_calls() -> Vec<Case> {
                 },
             )),
         ),
+        valid(
+            &advisories::Query {
+                packages: vec![package()],
+            },
+            Ok(advisories::Reply {
+                feeds: Vec::new(),
+                packages: vec![advisories::Match::default()],
+            }),
+        ),
+        valid(&advisories::Refresh {}, Ok(vec![feed()])),
         valid(
             &rpc::WebsocketHealth(App {
                 app_id: "chat".into(),
