@@ -5,7 +5,7 @@ type Labels = Record<string, string>;
 const metrics = ["container_cpu_usage_seconds_total", "container_memory_working_set_bytes"];
 
 /// What is wrong with the series `kept` of one Node's cAdvisor: a metric without the Node, the `instance` or the Docker
-/// container with the ID `container`, or a group that is none of these kinds. Each metric is on its own, so one cannot stand in for another.
+/// container with the ID `container`, or a group that is none of these kinds and no Process inside an Instance. Each metric is on its own, so one cannot stand in for another.
 export function cadvisorGaps(kept: Labels[], instance: number, container: string): string[] {
   const kinds: [string, RegExp][] = [
     ["the Node", /^\/$/],
@@ -17,14 +17,17 @@ export function cadvisorGaps(kept: Labels[], instance: number, container: string
     return kinds.filter(([, id]) => [...ids].filter((found) => id.test(found)).length !== 1).map(([kind]) => `${metric} of ${kind}`);
   });
   const whole = /^\/(lxc\.payload\.[^/]+|(system\.slice\/docker-|docker\/)[0-9a-f]{64}(\.scope)?)?$/;
-  const other = new Set(kept.flatMap(({ id }) => (id === undefined || whole.test(id) ? [] : [`unexpected ${id}`])));
+  // Of an Orbit Process inside an Instance only these two metrics are there.
+  const process = /^\/lxc\.payload\.[^/]+\/system\.slice\/orbit-process-[0-9]+-[a-z0-9-]+\.service$/;
+  const known = ({ __name__, id }: Labels) => id === undefined || whole.test(id) || (process.test(id) && metrics.includes(__name__ ?? ""));
+  const other = new Set(kept.flatMap((labels) => (known(labels) ? [] : [`unexpected ${labels.id}`])));
   return [...missing, ...other];
 }
 
 /// The CPU and memory of whole Instances by the ID in the container's name, as docs/concepts/metrics.mdx reads them. `by` names more
 /// labels to keep apart. An Instance that moves is one line without `node`.
 export function byInstance(kind: "cpu" | "memory", ids: number[], by: string[] = []) {
-  const payload = `id=~"/lxc[.]payload[.].+"`;
+  const payload = `id=~"/lxc[.]payload[.][^/]+"`;
   const value = kind === "cpu" ? `rate(${metrics[0]}{${payload}}[5m])` : `${metrics[1]}{${payload}}`;
   const name = String.raw`"orbit_instance", "$1", "id", "/lxc\\.payload\\.[^/_]+_instance-([0-9]+)(?:-[0-9a-f]+)?"`;
   return `sum by (${[...by, "orbit_instance"].join(", ")}) (label_replace(${value}, ${name})) and on (orbit_instance) (${ids

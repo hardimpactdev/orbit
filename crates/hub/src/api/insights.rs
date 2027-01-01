@@ -42,6 +42,7 @@ use crate::{
 };
 
 pub(crate) mod ci;
+mod processes;
 mod pull_requests;
 pub(crate) mod routes;
 pub(crate) mod runs;
@@ -54,6 +55,7 @@ pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:routes", "/insights/routes", routes::show);
     route.get("insights:activity", "/insights/activity", runs::activity);
     route.get("insights:schedules", "/insights/schedules", runs::schedules);
+    route.get("insights:processes", "/insights/processes", processes::show);
     let pull_requests = pull_requests::show;
     route.get(
         "insights:pull-requests",

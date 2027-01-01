@@ -2,7 +2,7 @@
 //!
 //! One look ([`look`]) asks systemd once on the machine and once in each Instance that is awake, and Docker once. An Instance that
 //! sleeps is frozen or stopped: the look sees that from its cgroup and leaves it alone. What a look did not see is not known, so
-//! it is neither reported nor shown.
+//! it is neither reported nor shown. What each Process uses is read from its own cgroup ([`usage`]).
 //!
 //! Measured with systemd 259: 100 units on one machine take 0.3 s and a quarter of a second of processor time in all, and each
 //! Instance that is awake takes 60 ms and 45 ms.
@@ -11,6 +11,7 @@
 
 mod ledger;
 mod units;
+mod usage;
 
 use std::{
     collections::BTreeMap,
@@ -38,6 +39,7 @@ use crate::executor::{
     schedules::runs::{self, Caller},
 };
 use ledger::Ledger;
+use usage::Usage;
 
 /// How long one place may take to answer, and the whole look.
 const PLACE: Duration = Duration::from_secs(5);
@@ -69,6 +71,8 @@ struct Look {
 struct Guest {
     caller: Caller,
     life: String,
+    /// Its cgroup.
+    group: PathBuf,
 }
 
 /// The Instance containers under `cgroups` whose processes may run now. Reading this wakes nobody.
@@ -87,6 +91,7 @@ fn awake(settings: &Settings, cgroups: &Path, boot: &str) -> Vec<Guest> {
         (!frozen).then(|| Guest {
             caller,
             life: format!("{boot}/{inode}"),
+            group: group.path(),
         })
     };
     groups.flatten().filter_map(guest).collect()
@@ -174,6 +179,8 @@ fn container(prefix: &str, run: &orbit_docker::ContainerRun, changing: &[u64]) -
             } else {
                 run.exit_code.try_into().ok()
             },
+            cpu_millis: None,
+            memory_bytes: None,
         },
         life: run.id.clone(),
     })
@@ -197,7 +204,7 @@ fn add(seen: &mut BTreeMap<Key, Seen>, found: impl IntoIterator<Item = Seen>) {
 }
 
 /// Looks at every Process of this machine. A place that does not answer in time is left out, and so is what is in it.
-fn look(settings: &Settings) -> Look {
+fn look(settings: &Settings, usage: &mut Usage) -> Look {
     let deadline = Instant::now() + LOOK;
     let (at, prefix) = (Utc::now(), settings.prefix.as_str());
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
@@ -221,7 +228,8 @@ fn look(settings: &Settings) -> Look {
             Err(error) => tracing::warn!(%error, "could not look at the Docker Processes"),
         }
     }
-    let guests = awake(settings, Path::new("/sys/fs/cgroup"), boot);
+    let cgroups = Path::new("/sys/fs/cgroup");
+    let guests = awake(settings, cgroups, boot);
     let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE.min(guests.len()) {
@@ -252,7 +260,9 @@ fn look(settings: &Settings) -> Look {
         &mut seen,
         found.into_inner().unwrap_or_else(PoisonError::into_inner),
     );
-    Look { at, seen }
+    let mut look = Look { at, seen };
+    usage.add(cgroups, prefix, &guests, &mut look, Instant::now());
+    look
 }
 
 /// What the Hub was told, of which each report says only what changed.
@@ -372,7 +382,12 @@ pub fn withdraw(settings: &Settings) {
 pub async fn run(uplink: Uplink, settings: Settings, connected: watch::Receiver<(u64, bool)>) {
     withdraw(&settings);
     let files = Files::of(&settings);
-    run_with(uplink, files, connected, move || look(&settings)).await;
+    let usage = Mutex::new(Usage::default());
+    let look = move || {
+        let mut usage = usage.lock().unwrap_or_else(PoisonError::into_inner);
+        look(&settings, &mut usage)
+    };
+    run_with(uplink, files, connected, look).await;
 }
 
 async fn run_with(

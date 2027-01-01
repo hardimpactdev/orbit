@@ -103,6 +103,11 @@ test("a Node's cAdvisor counts only with CPU and memory of the Node, its Instanc
   expect(gaps([...series([cpu], groups.slice(0, 2)), ...series([memory], groups)])).toEqual([`${cpu} of the Docker container`]);
   const nested = `${groups[1]}/system.slice/docker-${container}.scope`;
   expect(gaps(series([cpu, memory], [...groups, nested]))).toEqual([`unexpected ${nested}`]);
+  // A Process of Orbit is there with CPU and memory alone, and no other service is.
+  const process = `${groups[1]}/system.slice/orbit-process-3-queue.service`;
+  expect(gaps(series([cpu, memory], [...groups, process]))).toEqual([]);
+  expect(gaps([...series([cpu, memory], groups), ...series(["container_spec_memory_limit_bytes"], [process])])).toEqual([`unexpected ${process}`]);
+  expect(gaps(series([cpu, memory], [...groups, `${groups[1]}/system.slice/web.service`]))).toEqual([`unexpected ${groups[1]}/system.slice/web.service`]);
   expect(gaps(series([cpu, memory], ["/", `${groups[1]}0`, groups[2]!]))).toEqual([`${cpu} of the Instance`, `${memory} of the Instance`]);
 });
 

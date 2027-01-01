@@ -654,6 +654,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
         "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of Processes over time, which holds only the Processes that the caller reaches.
+        "insights/processes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // And the read of pull requests over time, which holds only the repositories of the Projects that the caller reaches.
         "insights/pull-requests" if matches!(*method, Method::GET | Method::HEAD) => {
             Scope::Collection
@@ -921,6 +923,15 @@ pub async fn reached_schedules(
 ) -> db::Result<(bool, Vec<adb::Scheduled>)> {
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     Ok((fleet, adb::schedules(caller.node_id, fleet).await?))
+}
+
+/// The Processes that `caller` may read, as a list of them has, and whether that is all of them ([`adb::processes`]).
+pub async fn reached_processes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::ReachedProcess>)> {
+    let reader = process_reader(state, caller).await?;
+    Ok((reader.is_none(), adb::processes(reader).await?))
 }
 
 /// The Projects that `caller` reaches ([`allows_project`]), and whether that is all of them.

@@ -1,7 +1,7 @@
 //! Caller identity and access grants: the node at a WireGuard address, operator node records, and `node_access`.
 
 use chrono::{DateTime, Utc};
-use orbit_proto::dashboard::{Machine, Reach, routes::Route};
+use orbit_proto::dashboard::{Machine, Reach, processes::Process, routes::Route};
 
 use super::{Result, node_ids, sql, ts};
 use crate::node_id::NodeId;
@@ -218,6 +218,51 @@ pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<(Route, String)
         Ok((route, row.try_get(2)?))
     });
     routes.collect()
+}
+
+/// A Process for whoever may read it, with what it and its Instance or node are called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachedProcess {
+    pub process: Process,
+    pub name: String,
+    pub node: uuid::Uuid,
+    /// The name of its Instance, or of the node that owns it.
+    pub target_name: String,
+    /// The slug of the Instance's Project, or the name of the node.
+    pub place: String,
+}
+
+/// The Processes that node `reader` may read, or all of them without one: the same that a list has for it
+/// ([`super::processes::list_readable`]).
+pub async fn processes(reader: Option<NodeId>) -> Result<Vec<ReachedProcess>> {
+    let rows = sql(concat!(
+        "WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?1)
+         SELECT p.id, p.instance_id, p.created_at, p.name, n.id, COALESCE(i.name, n.name), COALESCE(j.slug, n.name)
+         FROM processes p JOIN nodes n ON n.id = p.node
+         LEFT JOIN instances i ON i.id = p.instance_id LEFT JOIN projects j ON j.id = i.project_id
+         WHERE ",
+        super::processes::readable!("?1"),
+        " ORDER BY p.id"
+    ))?
+    .bind(reader.map(|reader| reader.to_string()))
+    .select()
+    .await?;
+    let processes = rows.iter().map(|row| {
+        let node: String = row.try_get(4)?;
+        Ok(ReachedProcess {
+            process: Process {
+                id: row.try_get(0)?,
+                instance: row.try_get(1)?,
+                since: super::time(row, 2)?,
+            },
+            name: row.try_get(3)?,
+            node: uuid::Uuid::parse_str(&node)
+                .map_err(|_| laravel::Error::msg("the identity of a node is unreadable"))?,
+            target_name: row.try_get(5)?,
+            place: row.try_get(6)?,
+        })
+    });
+    processes.collect()
 }
 
 /// What a counted schedule is, for whoever may read it.

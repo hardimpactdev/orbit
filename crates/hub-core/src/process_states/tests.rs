@@ -16,6 +16,8 @@ fn saw(process: u64, state: State) -> Observed {
         since: Some(at(0)),
         restarts: 1,
         exit_code: None,
+        cpu_millis: None,
+        memory_bytes: None,
     }
 }
 

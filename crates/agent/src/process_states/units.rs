@@ -75,6 +75,8 @@ pub fn read<'a>(
                     (_, "2" | "3") => status.and_then(|signal| signal.checked_add(128)),
                     _ => None,
                 },
+                cpu_millis: None,
+                memory_bytes: None,
             },
             life: life.to_owned(),
         })

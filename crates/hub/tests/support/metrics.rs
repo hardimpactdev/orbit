@@ -35,6 +35,8 @@ use crate::{
     private_https::serve_https_with_certificate_pending,
 };
 
+#[path = "metrics_processes.rs"]
+mod processes;
 #[path = "metrics_routes.rs"]
 mod routes;
 #[path = "metrics_runs.rs"]

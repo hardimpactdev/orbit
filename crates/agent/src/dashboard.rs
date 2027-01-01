@@ -31,6 +31,7 @@ use tokio::{sync::Semaphore, time::Instant};
 
 mod kinds;
 mod machines;
+pub mod processes;
 pub mod routes;
 pub mod runs;
 
@@ -170,6 +171,9 @@ impl Counter {
             | Metric::CommandSeconds
             | Metric::ScheduleRuns
             | Metric::ScheduleRunSeconds
+            | Metric::ProcessRestarts
+            | Metric::ProcessCpu
+            | Metric::ProcessMemory
             | Metric::OpenPullRequests
             | Metric::PullRequests
             | Metric::OpenToMergeSeconds => return None,

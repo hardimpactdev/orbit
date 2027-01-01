@@ -1,12 +1,13 @@
 //! The configuration of Prometheus, with the rule on what it keeps of cAdvisor.
 //!
 //! cAdvisor matches cgroups by prefix only. On a node that hosts Instances it therefore reports every group inside them too, which
-//! is most of what it reports. Prometheus drops those while it reads a scrape. What it keeps, it keeps under the names and labels
-//! that cAdvisor gives it. A cAdvisor that reads no Instances has none of that, and keeps all it reports.
+//! is most of what it reports. Prometheus drops those while it reads a scrape, all but the units of Orbit's own Processes. What it
+//! keeps, it keeps under the names and labels that cAdvisor gives it. A cAdvisor that reads no Instances has none of that, and keeps
+//! all it reports.
 
 use std::net::SocketAddr;
 
-use orbit_extension::SCRAPE_SECONDS;
+use orbit_extension::{PROCESS_CPU, PROCESS_MEMORY, PROCESS_UNIT, SCRAPE_SECONDS};
 
 use crate::DISCOVERY_PATH;
 
@@ -33,7 +34,12 @@ fn kept() -> String {
     let node = "/;";
     let instance = r"/lxc\.payload\.[^/]+;";
     let docker = r"/[^;]*docker[-/][0-9a-f]{64}(?:\.scope)?;[^;]+";
-    format!("(?:{cgroups});(?:{node}|{instance}|{docker})|(?:{machine});;")
+    // Of what is inside an Instance only the service of a Process, and of that only what is read of it.
+    let (used, process) = (
+        format!("(?:{PROCESS_CPU}|{PROCESS_MEMORY})"),
+        format!(r"/lxc\.payload\.[^/]+{PROCESS_UNIT}[0-9]+-[a-z0-9-]+\.service;"),
+    );
+    format!("(?:{cgroups});(?:{node}|{instance}|{docker})|{used};{process}|(?:{machine});;")
 }
 
 /// `prometheus.yml` for the discovery feed of `hub`. Every target is in one of the two jobs: all but the exporters that read
