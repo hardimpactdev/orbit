@@ -25,6 +25,40 @@ const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const MOVED: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+/// A review comment is a thread card: the painted card of `id` has the corners of one.
+pub(crate) fn assert_card_corners(window: &gpui_kit::Window, id: &str) {
+    use gpui_kit::px;
+    use gpui_kit::test::TestWindowExt as _;
+
+    let scale = window.scale_factor();
+    let bounds = window
+        .find(gpui_kit::SharedString::from(id.to_owned()))
+        .bounds()
+        .scale(scale);
+    let near = |a: gpui_kit::ScaledPixels, b: gpui_kit::ScaledPixels| {
+        (a.as_f32() - b.as_f32()).abs() <= 1.0
+    };
+    let corners: Vec<_> = window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| {
+            near(quad.bounds.left(), bounds.left())
+                && near(quad.bounds.right(), bounds.right())
+                && near(quad.bounds.top(), bounds.top())
+                && near(quad.bounds.bottom(), bounds.bottom())
+        })
+        .map(|quad| quad.corner_radii)
+        .collect();
+    assert!(!corners.is_empty(), "{id} is painted");
+    for corner in corners {
+        assert_eq!(
+            corner,
+            gpui_kit::Corners::all(px(10.0)).scale(scale),
+            "{id}"
+        );
+    }
+}
+
 fn source() -> PullRequestDiffSource {
     PullRequestDiffSource {
         environment_id: "env-1".to_owned(),
@@ -697,6 +731,7 @@ fn thread_cards_render_with_their_reply_field_in_both_views(cx: &mut TestAppCont
     });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        assert_card_corners(window, "panel.diff.thread.added");
         assert!(window.find("panel.diff.thread.added").bounds().size.width > px(0.0));
         assert!(
             window
