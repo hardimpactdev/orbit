@@ -255,18 +255,13 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        let node = s.bus.agent().unwrap();
-        db::record_seal_key(SERVING_NODE, &node.seal_key(SERVING_NODE))
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
             .await
             .unwrap();
-        assert!(
-            crate::presence::test_seen(SERVING_NODE, "0.1.0", Utc::now())
-                .await
-                .unwrap()
-        );
+        build_node_online(&s).await;
         enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
-        let (task_off, _) = task(project, &format!("{BRANCH}-off"), SERVING_NODE).await;
+        let (task_off, _) = task(project, &format!("{BRANCH}-off"), BUILD_NODE).await;
         publication(task_off, 62, HEAD).await;
         github
             .lock()
@@ -1380,10 +1375,8 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
         let tasks = crate::extensions::registry().find("tasks").unwrap();
         assert_eq!(tasks.scheduled_work().len(), 8);
         task_reactions_run_once(&app, &s, &github, task).await;
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.ci_not_green"
-        );
+        // The `/fix` turn clears transient `tasks.pr_merge.ci_not_green` on the task.
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
         assert!(operations("tasks.pr_merge").await.is_empty());
         assert!(github.lock().unwrap().queued.is_empty());
 
