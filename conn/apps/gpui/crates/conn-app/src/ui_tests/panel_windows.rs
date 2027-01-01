@@ -1563,6 +1563,76 @@ fn a_press_that_content_keeps_closes_a_menu(cx: &mut TestAppContext) {
     assert!(!shown(cx, world.main, tab));
 }
 
+/// Opens the thread's "+" menu with its button, and returns where it is.
+fn open_threads_add_menu(world: &World, cx: &mut TestAppContext) -> Bounds<Pixels> {
+    world.click(cx, world.main, "right-panel-add-btn");
+    let menu = world.bounds(cx, world.main, "right-panel-add-menu");
+    menu.expect("the menu is open")
+}
+
+/// Database's connection button keeps its press. The thread's "+" menu beside it closes all the
+/// same, and the button opens its picker with that one press.
+#[gpui_kit::test]
+fn a_press_on_databases_picker_closes_the_threads_add_menu(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    world.select_tab(cx, RightPanelTab::Database);
+    let tabs = world.thread_tabs(cx);
+    let shown = |cx: &mut TestAppContext, id: &str| world.bounds(cx, world.main, id).is_some();
+
+    let menu = open_threads_add_menu(&world, cx);
+    let button = world
+        .bounds(cx, world.main, "db-connection-trigger")
+        .expect("the connection button");
+    let free_end = point(button.right() - px(4.0), button.center().y);
+    assert!(!menu.contains(&free_end), "the menu leaves its end free");
+    press_at(cx, world.main, free_end);
+    world.settle(cx);
+    assert!(!shown(cx, "right-panel-add-menu"), "the press closes it");
+    assert!(shown(cx, "db-connection-menu"), "and opens the picker");
+    press_at(cx, world.main, free_end);
+    world.settle(cx);
+    assert!(!shown(cx, "db-connection-menu"), "as without a menu");
+
+    // Its letters are only letters again.
+    world.press(cx, world.main, "m");
+    assert_eq!(world.thread_tabs(cx), tabs);
+}
+
+/// The Browser's new page keeps its presses too. The menu's own button and rows are not beside it:
+/// the button closes the menu without opening it again, its padding leaves it open, and a row opens
+/// one panel.
+#[gpui_kit::test]
+fn a_press_on_a_new_browser_page_closes_the_threads_add_menu(cx: &mut TestAppContext) {
+    let world = World::new(cx);
+    world.select_tab(cx, RightPanelTab::Browser);
+    let tabs = world.thread_tabs(cx).len();
+    let add = "right-panel-add-menu";
+    let shown = |cx: &mut TestAppContext| world.bounds(cx, world.main, add).is_some();
+
+    let menu = open_threads_add_menu(&world, cx);
+    let page = world
+        .bounds(cx, world.main, "browser-recent-page")
+        .expect("the new page");
+    let empty = point(page.center().x, page.bottom() - px(40.0));
+    assert!(!menu.contains(&empty));
+    press_at(cx, world.main, empty);
+    world.settle(cx);
+    assert!(!shown(cx), "the press closes it");
+
+    open_threads_add_menu(&world, cx);
+    world.click(cx, world.main, "right-panel-add-btn");
+    assert!(!shown(cx), "its button closes it");
+    let menu = open_threads_add_menu(&world, cx);
+    press_at(cx, world.main, menu.origin + point(px(2.0), px(20.0)));
+    world.settle(cx);
+    assert!(shown(cx), "a press on its padding is not beside it");
+    world.click(cx, world.main, "right-panel-add-Database");
+    assert!(!shown(cx), "a choice closes it");
+    let now = world.thread_tabs(cx);
+    assert_eq!(now.len(), tabs + 1, "and opens one panel");
+    assert!(now.contains(&PanelSurface::Kind(RightPanelTab::Database)));
+}
+
 /// Every row of the "+" menu can be reached in the smallest window, however many panels there are.
 #[gpui_kit::test]
 fn a_long_add_menu_scrolls_inside_the_smallest_window(cx: &mut TestAppContext) {

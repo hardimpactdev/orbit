@@ -1797,8 +1797,8 @@ fn a_press_on_a_live_screen_closes_an_open_menu(cx: &mut TestAppContext) {
         .expect("the window");
         render_frames(cx, window);
     };
-    // `tab` is the place of the Devices tab. Both menus open, or only the tab's.
-    let check = |cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str, menus: &[&str]| {
+    // `tab` is the place of the Devices tab.
+    let check = |cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str| {
         let before = studio.viewers();
         click_row(cx, window, "Open mini screen", MouseButton::Left);
         wait_until(cx, |cx| {
@@ -1819,9 +1819,9 @@ fn a_press_on_a_live_screen_closes_an_open_menu(cx: &mut TestAppContext) {
             presses() > start
         });
         settle(cx);
-        for menu in menus {
+        for menu in ["right-panel-add-menu", "panel-tab-menu"] {
             for button in [MouseButton::Left, MouseButton::Right] {
-                let (trigger, with) = match *menu {
+                let (trigger, with) = match menu {
                     "panel-tab-menu" => (tab, MouseButton::Right),
                     _ => ("right-panel-add-btn", MouseButton::Left),
                 };
@@ -1862,12 +1862,7 @@ fn a_press_on_a_live_screen_closes_an_open_menu(cx: &mut TestAppContext) {
     let (window, _) = cx
         .read(|cx| studio.app.read(cx).panel_window_for_test(&group))
         .expect("its window");
-    check(
-        cx,
-        window,
-        "right-panel-tab-1-",
-        &["right-panel-add-menu", "panel-tab-menu"],
-    );
+    check(cx, window, "right-panel-tab-1-");
 
     // The same Mac over the thread: its newest viewer has it.
     studio.select_tab(cx, RightPanelTab::Device);
@@ -1877,5 +1872,5 @@ fn a_press_on_a_live_screen_closes_an_open_menu(cx: &mut TestAppContext) {
         tabs.ids().position(|id| id == open).expect("its place")
     });
     let tab = format!("right-panel-tab-{place}-");
-    check(cx, studio.window, &tab, &["panel-tab-menu"]);
+    check(cx, studio.window, &tab);
 }

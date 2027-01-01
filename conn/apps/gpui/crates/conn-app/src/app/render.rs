@@ -454,6 +454,7 @@ impl ConnMacApp {
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
                 add_menu_open: self.right_panel_add_menu_open,
+                add_menu_place: &self.right_panel_add_menu_place,
                 available_tabs: &available_tabs,
                 addons: &self.panel_addons,
                 has_project: self.shown_thread_has_project(),
@@ -502,6 +503,10 @@ impl ConnMacApp {
                         });
                     })
                 },
+                on_dismiss_add_menu: {
+                    let app = app.clone();
+                    Rc::new(move |_, cx| app.update(cx, |this, cx| this.dismiss_add_menu(cx)))
+                },
                 on_add_tab: {
                     let app = app.clone();
                     Rc::new(move |tab, _, cx| {
@@ -517,10 +522,7 @@ impl ConnMacApp {
                 on_toggle_panel: {
                     let app = app.clone();
                     Rc::new(move |_, cx| {
-                        app.update(cx, |this, cx| {
-                            this.right_panel_add_menu_open = false;
-                            this.toggle_right_panel(cx);
-                        });
+                        app.update(cx, |this, cx| this.toggle_right_panel(cx));
                     })
                 },
                 on_open_sidebar: Rc::new(move |_, cx| {
@@ -873,10 +875,6 @@ impl Render for ConnMacApp {
                     // A click outside open header popovers closes them (their triggers and items
                     // stop propagation).
                     let mut changed = false;
-                    if app.right_panel_add_menu_open {
-                        app.right_panel_add_menu_open = false;
-                        changed = true;
-                    }
                     if app.panel_route_menu_open {
                         app.panel_route_menu_open = false;
                         changed = true;
@@ -1034,6 +1032,7 @@ impl Render for ConnMacApp {
         // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
         root = root.child(input_activity_probe());
         root = root.children(self.render_panel_tab_menu_closer(cx));
+        root = root.children(self.render_add_menu_closer(cx));
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.
