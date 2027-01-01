@@ -1521,7 +1521,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     sql("SELECT b.task_id FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
-                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4)))
+                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4, ?5, ?6)))
                 OR b.slot_taken_at IS NOT NULL
             )
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
@@ -1531,6 +1531,8 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .bind(crate::dependencies::BLOCKED)
     .bind(INSTANCE_VM_LIMIT_REACHED)
+    .bind(crate::orchestrator::UNCONFIGURED)
+    .bind(crate::orchestrator::UNAVAILABLE)
     .select()
     .await?
     .iter()

@@ -711,3 +711,6 @@ async fn reassigning_a_linux_capacity_waiter_to_a_busy_owner_releases_its_node_r
     assert_eq!(woken(&fake), [93]);
     assert!(store::wake_requested(second).await.unwrap());
 }
+
+#[path = "orchestrator_tests.rs"]
+mod orchestrator;

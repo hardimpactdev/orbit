@@ -20,7 +20,8 @@ use orbit_hub_operations::task::{
 };
 
 use crate::{
-    database_error as db, model::TaskStatus, store::Row, store::sql, tasks, workflow::Reviewing,
+    database_error as db, model::TaskStatus, store::Row, store::sql, task_checks::UNCONFIGURED,
+    tasks, workflow::Reviewing,
 };
 
 /// One row of `task_published_revisions`.
@@ -249,6 +250,8 @@ fn stages(
         let state = match fact.status.as_str() {
             "passed" => State::Passed,
             "failed" | "refused" | "error" => State::Failed,
+            // Neither a pass nor a wait: `detail` has the warning.
+            UNCONFIGURED => State::NotApplicable,
             _ => State::Pending,
         };
         DeliveryStage {
@@ -810,6 +813,7 @@ mod tests {
             ("refused", State::Failed),
             ("error", State::Failed),
             ("unverified", State::Pending),
+            ("unconfigured", State::NotApplicable),
         ] {
             let s = stages(
                 &revision(),
@@ -820,6 +824,8 @@ mod tests {
                 Some(&check(status)),
             );
             assert_eq!(s.checks.state, state);
+            // The warning of an unconfigured check is its summary.
+            assert_eq!(s.checks.detail, Some(check(status).summary));
         }
         // A red GitHub check on the current head wins over a green Hub check.
         let red = PullState {
@@ -827,16 +833,18 @@ mod tests {
             failed_check: Some("ci / test".into()),
             ..open_pull()
         };
-        let s = stages(
-            &revision(),
-            true,
-            &auto(),
-            Some(&red),
-            None,
-            Some(&check("passed")),
-        );
-        assert_eq!(s.checks.state, State::Failed);
-        assert_eq!(s.checks.detail.as_deref(), Some("ci / test"));
+        for status in ["passed", "unconfigured"] {
+            let s = stages(
+                &revision(),
+                true,
+                &auto(),
+                Some(&red),
+                None,
+                Some(&check(status)),
+            );
+            assert_eq!(s.checks.state, State::Failed);
+            assert_eq!(s.checks.detail.as_deref(), Some("ci / test"));
+        }
 
         // A green rerun of that head passes, whatever the Hub's own check of a repeated delivery said.
         let recovered = PullState {
@@ -847,7 +855,7 @@ mod tests {
             let check = check(status);
             stages(&revision(), true, &auto(), Some(pull), None, Some(&check)).checks
         };
-        for status in ["passed", "refused"] {
+        for status in ["passed", "refused", "unconfigured"] {
             let shown = checks(&recovered, status);
             assert_eq!((shown.state, shown.detail), (State::Passed, None));
             assert_eq!(shown.at.as_deref(), Some("2026-12-20T11:00:00+00:00"));

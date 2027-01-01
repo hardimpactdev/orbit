@@ -346,6 +346,38 @@ pub(crate) async fn task_deliver(
     }))
 }
 
+/// Owner threads live on registered hosts only. Never route a configuration to an instance.
+pub(crate) async fn task_owner_thread(
+    state: &AppState,
+    mut call: rpc::TaskOwnerThread,
+) -> db::Result<rpc::TaskOwnerThreadReply> {
+    let retryable = |code: &str| rpc::TaskOwnerThreadReply::Retryable {
+        code: code.to_owned(),
+        message: String::new(),
+    };
+    let Some(env) = db::conn::node_env_by_environment(&call.environment_id).await? else {
+        return Ok(rpc::TaskOwnerThreadReply::Permanent {
+            code: rpc::ENVIRONMENT_MISSING.to_owned(),
+            message: String::new(),
+        });
+    };
+    let Some(callee) = Callee::find(state, &env.node).await? else {
+        return Ok(retryable(NODE_UNAVAILABLE));
+    };
+    call.instance_id = None;
+    let retry = crate::operations::call_retry_window(state, &callee.node).await?;
+    Ok(callee
+        .call(state, &call, PROMPT_TIMEOUT, retry)
+        .await
+        .unwrap_or_else(|error| {
+            let code = error.split(':').next().unwrap_or_default();
+            retryable(match code {
+                "rpc.unsupported" | "rpc.unknown" => code,
+                _ => "delivery_error",
+            })
+        }))
+}
+
 fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResult<()> {
     match answer {
         Ok(rpc::Answer::Ok(true)) => return Ok(()),

@@ -351,10 +351,39 @@ async fn free(task: i64) -> HostResult<bool> {
     })
 }
 
+pub(crate) async fn forget_spawn(id: i64) -> HostResult<()> {
+    sql("DELETE FROM task_owner_spawns WHERE task_id = ?1")?
+        .bind(id)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
 /// After `task`'s owner changed in the caller's transaction: if the new owner already holds another slot, a requested
 /// wake waits for that owner instead of holding a Linux node reservation; after commit, the Linux queue wakes when a
 /// reservation was released, and waiting wakes and starts whose owner holds no slot are looked at again.
 pub(crate) async fn changed(task: &Row, now: DateTime<Utc>) -> HostResult<()> {
+    let id = task.id;
+    let resume_start = if task.owner.is_some() && tasks::status_of(task)? == TaskStatus::Todo {
+        forget_spawn(id).await?;
+        if store::start_record(id)
+            .await?
+            .and_then(|b| b.waiting)
+            .is_some_and(|w| {
+                matches!(
+                    w.code.as_str(),
+                    crate::orchestrator::UNAVAILABLE | crate::orchestrator::UNCONFIGURED
+                )
+            })
+        {
+            store::clear_wait(id).await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let reopen_linux = if store::wake_requested(task.id).await?
         && store::teardown(task.id).await?.is_none()
         && let Some(holder) = holder(task, Asks::Wake).await?
@@ -369,6 +398,14 @@ pub(crate) async fn changed(task: &Row, now: DateTime<Utc>) -> HostResult<()> {
     laravel::db::after_commit(move || async move {
         if let Ok(host) = laravel::resolve::<dyn Host>().await {
             let host: Arc<dyn Host> = host.into();
+            if resume_start {
+                lifecycle::spawn_counted(lifecycle::resume_task(
+                    Arc::clone(&host),
+                    id,
+                    lifecycle::Claim::Wait,
+                ))
+                .await;
+            }
             if reopen_linux {
                 crate::queue::wake_linux(&host).await;
             }

@@ -15,7 +15,7 @@ An accepted delivery marks its objectives `checked`. This records implementer pr
 
 On each candidate check (`tasks.check`), Orbit verifies the clean checkout in the task Instance, runs the Project’s `task_check` if configured, then runs each `verify_command` once in position order. Checked objectives still run. Orbit skips note-only objectives. Objective commands start at the workspace root unless `directory` names a folder inside it. A symlink that leads outside the workspace fails verification.
 
-An ordinary nonzero exit from the Project check or an objective fails `tasks.check`. The remaining objective commands still run as long as the checkout stays clean on the same branch and commit. This applies even when `task_check` is null. A timeout, launch error, checkout drift or incomplete or inconsistent results prevent a pass. With only notes and no Project command, Orbit verifies the checkout and leaves the criteria for the reviewer.
+An ordinary nonzero exit from the Project check or an objective fails `tasks.check`. The remaining objective commands still run as long as the checkout stays clean on the same branch and commit. This applies even when `task_check` is null. A timeout, launch error, checkout drift or incomplete or inconsistent results prevent a pass. With only notes and no Project command, Orbit verifies the checkout and leaves the criteria for the reviewer. Without a Project command the result is [`unconfigured`](#checks-before-review), never a pass.
 
 ## Task lifecycle
 
@@ -270,6 +270,8 @@ Orbit verifies the delivered commit, branch and clean checkout in the task Insta
 
 A delivery advances only when the Project check and every objective command pass on its commit, whatever the receipt reports. An objective without a command needs its evidence alone. Missing, duplicate or unknown objective results prevent a pass.
 
+A Project without a `task_check` can still deliver. After a clean checkout and passing objective commands, Orbit records the check as `unconfigured` with no exit code. The task evidence, the `checks` stage of the delivery, the reviewer and the pull request then show “Warning — No Project check configured” and what was verified. The command set when Orbit ordered the check decides, so a later change of the setting does not rewrite a result.
+
 A failure returns to the implementer with its exit code and redacted output:
 
 | What failed | What the implementer gets |
@@ -386,7 +388,7 @@ A Project's `task_mode` ([`project:update`](/api/project/update)) is the mode of
 
 | `manual_gate` | When | Actions of [`task:step`](/api/task/step) |
 | --- | --- | --- |
-| `implement_finished` | The implementer's turn ended and its check settled, passed or failed. | `implement`, and `review` once the check passed. |
+| `implement_finished` | The implementer's turn ended and its check settled. | `implement`, and `review` once the check passed or is `unconfigured`. |
 | `review_finished` | The independent reviewer approved the commit or requested changes. | `implement`, and `publish` while the check covers the objectives. |
 | `post_publish_attention` | Red CI, a merge conflict or requested changes reached the published pull request. The task instance is woken first. | `implement`. |
 
