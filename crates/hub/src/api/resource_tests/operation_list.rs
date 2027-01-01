@@ -118,9 +118,10 @@ async fn past_as(
     took: Option<i64>,
 ) {
     db::sql(
-        "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+        "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at, end_recorded)
          VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3, json_object('password', ?4), ?5,
-             CASE ?5 WHEN 'failed' THEN 'synthetic.failed' END, ?6, ?7)",
+             CASE ?5 WHEN 'failed' THEN 'synthetic.failed' END, ?6, ?7,
+             CASE WHEN ?7 IS NOT NULL THEN (SELECT COALESCE(MAX(end_recorded), 0) + 1 FROM operations) END)",
     )
     .unwrap()
     .bind(id.to_string())
@@ -137,13 +138,43 @@ async fn past_as(
 
 /// Ends the running Operation `id` at `finished`.
 async fn succeed(id: Uuid, finished: DateTime<Utc>) {
-    db::sql("UPDATE operations SET status = 'succeeded', finished_at = ?2 WHERE id = ?1")
-        .unwrap()
-        .bind(id.to_string())
-        .bind(db::ts(finished))
-        .update()
-        .await
-        .unwrap();
+    let mut op = db::get_operation(id).await.unwrap().unwrap();
+    op.status = Status::Succeeded;
+    op.finished_at = Some(finished);
+    db::finish_operation(&op).await.unwrap();
+}
+
+/// Each way to record an end puts it after all that were recorded, whatever time it gives, and what has no end has no place.
+#[laravel::test(app = crate::app::testing)]
+async fn each_recorded_end_takes_the_next_place(app: Application) {
+    fleet(&app).await;
+    let [first, second, third] = [90, 80, 70].map(|age| Utc::now() - TimeDelta::seconds(age));
+    let running = start("sabre", "node.action", json!({})).await;
+    let restored = start("sabre", "node.action", json!({})).await;
+    let mut op = db::get_operation(running).await.unwrap().unwrap();
+    op.id = Uuid::new_v4();
+    op.status = Status::Succeeded;
+    op.finished_at = Some(third);
+    db::insert_operation(&op).await.unwrap();
+    succeed(running, second).await;
+    // It ends twice, and the first one counts.
+    for at in [first, third] {
+        db::mark_restored_operation_released(restored, at)
+            .await
+            .unwrap();
+    }
+    start("sabre", "node.action", json!({})).await;
+    let rows = db::sql("SELECT id, end_recorded FROM operations ORDER BY end_recorded").unwrap();
+    let rows = rows.select().await.unwrap();
+    let places: Vec<(String, Option<i64>)> = rows
+        .iter()
+        .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+        .collect();
+    assert_eq!(places.len(), 4);
+    assert_eq!(places[0].1, None);
+    for (at, id) in (1..).zip([op.id, running, restored]) {
+        assert_eq!(places[at], (id.to_string(), Some(at as i64)));
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -897,9 +928,9 @@ async fn pages_by_duration_of_a_quiet_node_read_no_ends_of_others(app: Applicati
         let ended = past("sabre", "node.action", "succeeded", 9000, Some(600_000)).await;
         db::sql(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
+             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at, end_recorded)
              SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = 'shark'), 'node.action',
-                 '{}', 'succeeded', '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00' FROM n",
+                 '{}', 'succeeded', '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00', i + 1 FROM n",
         )
         .unwrap()
         .statement()
@@ -958,11 +989,11 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
     fleet(&app).await;
     db::sql(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-         INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+         INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at, end_recorded)
          SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = iif(i % 50, 'shark', 'sabre')),
              'instance.deploy', json_object('instance_id', i % 500), iif(i % 20, 'succeeded', 'failed'),
              iif(i % 20, NULL, 'synthetic.' || (i % 7)), '2026-12-01 00:00:00+00:00',
-             strftime('%Y-%m-%d %H:%M:%f+00:00', 1796083200 + i % 9000, 'unixepoch') FROM n",
+             strftime('%Y-%m-%d %H:%M:%f+00:00', 1796083200 + i % 9000, 'unixepoch'), i FROM n",
     )
     .unwrap()
     .statement()
@@ -1153,8 +1184,8 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
     }
 }
 
-/// Ends are recorded in one order for all nodes. However many on others come before one that a limited reader finds, in the same
-/// tick of the clock too, its cursors hold only what it can read.
+/// Ends are recorded in one order for all nodes. However many on others come before one that a limited reader finds, at the
+/// same time too, its cursors hold only what it can read.
 #[laravel::test(app = crate::app::testing)]
 async fn a_cursor_tells_nothing_of_how_many_ended_on_other_nodes(app: Application) {
     fleet(&app).await;
@@ -1169,23 +1200,21 @@ async fn a_cursor_tells_nothing_of_how_many_ended_on_other_nodes(app: Applicatio
         for _ in 0..2 {
             running.push(past("sabre", "node.action", "running", 10, None).await);
         }
-        // SQLite keeps one time for a statement. The hidden ends come first.
-        db::sql(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 + ?2)
-             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
-             SELECT printf('%08x-0000-4000-8000-000000000000', i),
-                 (SELECT id FROM nodes WHERE name = iif(i <= ?1, 'shark', 'sabre')), 'node.action', '{}', 'succeeded',
-                 '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00' FROM n",
-        )
-        .unwrap()
-        .bind(hidden)
-        .bind(visible)
-        .statement()
-        .await
-        .unwrap();
+        // All give the same time, and the hidden ends are recorded first.
+        let created = (Utc::now() - TimeDelta::hours(1)).trunc_subsecs(3);
+        for at in 1..=hidden + visible {
+            let id = Uuid::from_u128(((at as u128) << 96) | 0x4000_8000_0000_0000_0000);
+            let node = if at <= hidden { "shark" } else { "sabre" };
+            past_as(id, node, "node.action", "running", created, None).await;
+            succeed(id, created + TimeDelta::milliseconds(1500)).await;
+        }
         let spread = "SELECT MAX(end_recorded) - MIN(end_recorded) FROM operations";
         let spread = db::sql(spread).unwrap().scalar::<i64>().await.unwrap();
-        assert_eq!(spread, Some(hidden + visible - 1), "{case}: one tick");
+        assert_eq!(
+            spread,
+            Some(hidden + visible - 1),
+            "{case}: one after the other"
+        );
 
         let ended: Vec<Uuid> = (hidden + 1..=hidden + visible)
             .map(|at| Uuid::from_u128(((at as u128) << 96) | 0x4000_8000_0000_0000_0000))
