@@ -35,7 +35,8 @@ const GAP_KEY_STEP_PX: f32 = 8.0;
 const GAP_FOCUS_LINE_PX: f32 = 2.0;
 
 /// Notes every pointer press, release, move and scroll in the window it is in, for the idle
-/// auto-reload clock.
+/// auto-reload clock. Keys are noted where the app gets them, for every window at once
+/// (`ConnMacApp::new`).
 pub(crate) fn input_activity_probe() -> impl gpui_kit::IntoElement {
     gpui_kit::canvas(
         |_, _, _| {},
@@ -810,7 +811,6 @@ impl Render for ConnMacApp {
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    conn_ui::activity::note_user_input();
                     if std::mem::take(&mut app.keystroke_consumed) {
                         return;
                     }

@@ -230,6 +230,34 @@ impl<'a> Orbit<'a> {
     }
 }
 
+#[tokio::test]
+async fn queue_reentry_moves_the_orbit_timeline_mark_only_for_live_membership() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let orbit = Orbit::new(&app, &github, Entry::Sweep).await;
+        orbit.admit().await;
+        orbit.evict(Some("MANUAL"), Some(HEAD));
+        orbit.dequeued(HEAD, "MANUAL").await;
+        let event = json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
+        orbit.deliver("pull_request", event.clone()).await;
+        assert_eq!(orbit.reason().await.unwrap(), MANUAL);
+        orbit.queued_unseen();
+        orbit.deliver("pull_request", event).await;
+        assert_eq!(orbit.reason().await.unwrap(), Value::Null);
+        let seen = db::sql("SELECT seen_event FROM task_queue_memberships WHERE pull_request = 61")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, "QE_61_2");
+        assert_eq!(orbit.count(), 1);
+        assert_eq!(orbit.held_against(HEAD).await, 0);
+    })
+    .await;
+}
+
 /// Clean work evicted because its predecessor failed goes back at once, whatever base GitHub last tested it with. When
 /// GitHub evicts it again and still calls it clean, that head and tip are done; another head or tip is not.
 #[tokio::test]

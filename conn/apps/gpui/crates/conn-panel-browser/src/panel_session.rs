@@ -281,6 +281,17 @@ impl PanelSessions {
         Self::with(cx, |hub| hub.recovered_observers.push(Box::new(observer)));
     }
 
+    /// The Conn before this one has exited: what it recorded last is the truth. This process read
+    /// the ledger when it started, and a pre-warmed one did that long ago. Call it before a panel
+    /// asks for its session.
+    pub fn reload_ledger(cx: &mut App) {
+        Self::with(cx, |hub| {
+            if let Some(path) = &hub.ledger_path {
+                hub.ledger = SessionLedger::load(path);
+            }
+        });
+    }
+
     /// Whether this process detached from the service for the next Conn.
     pub fn detaching(cx: &mut App) -> bool {
         Self::with(cx, |hub| hub.transport.detaching())

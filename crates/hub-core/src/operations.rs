@@ -178,7 +178,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_SPLIT_WORKER_CUTOVER
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
-        action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
+        action::INSTANCE_TASK_MERGE_BASE | action::INSTANCE_TASK_SYNC => Duration::from_mins(5),
         action::INSTANCE_REPLICA
         | action::BULK_FETCH
         | action::INSTANCE_TRANSFER_EXPORT
@@ -1284,7 +1284,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 17] = [
+pub const DURABLE: [&str; 18] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1304,6 +1304,7 @@ pub const DURABLE: [&str; 17] = [
     kinds::firewall::DENY,
     kinds::firewall::REMOVE,
     kinds::firewall::ACCESS,
+    kinds::firewall::UFW_RETIRE,
 ];
 
 /// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;

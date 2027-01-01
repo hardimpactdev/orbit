@@ -69,6 +69,8 @@ mod regions;
 mod render;
 mod right_panel;
 #[cfg(test)]
+mod two_copies_tests;
+#[cfg(test)]
 pub(crate) use self::orbit::project_sync_tests;
 #[cfg(test)]
 pub(crate) use right_panel::resolve_menu_shortcut_tab;
@@ -1234,6 +1236,8 @@ impl ConnMacApp {
         let this = cx.entity().downgrade();
         let main_window = window.window_handle();
         let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            // Before anything takes the key: a page, an editor or a binding, in any window.
+            conn_ui::activity::note_user_input();
             // Another window's keys are not for the thread that shows here.
             if window.window_handle() != main_window {
                 return;

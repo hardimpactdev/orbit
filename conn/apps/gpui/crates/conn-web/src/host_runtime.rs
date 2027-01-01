@@ -45,7 +45,9 @@
 //!   called after the runtime's lock is released.
 
 use crate::cdp::{CdpEventSink, CdpHandle, CdpReply};
-use crate::host_client::{DepartingHost, HostCommand, HostOptions, HostSession, LaunchError};
+use crate::host_client::{
+    DepartingHost, ExistingHost, HostCommand, HostOptions, HostSession, LaunchError,
+};
 use crate::ipc::{ProcessIncarnation, process_incarnation};
 use crate::proxy::{PageClient, PageHandle, PageRequest, ProxyError};
 use crate::{
@@ -202,9 +204,9 @@ pub fn socket_path_fits(dir: &Path) -> bool {
     dir.join(crate::ipc::SOCKET_FILE).as_os_str().len() <= MAX_SOCKET_PATH_BYTES
 }
 
-/// How [`HostRuntime::try_connect_existing_read_only`] reaches a running host: `Ok(None)` when no
-/// compatible host serves. It must never launch, replace or shut down a host.
-pub type ReadOnlyConnector = dyn FnOnce() -> Result<Option<HostSession>, LaunchError> + Send;
+/// How [`HostRuntime::try_connect_existing_read_only`] reaches a running host. It must never
+/// launch, replace or shut down a host.
+pub type ReadOnlyConnector = dyn FnOnce() -> Result<ExistingHost<HostSession>, LaunchError> + Send;
 
 /// The read-only connector for Conn's executable at `exe`: [`conn_mac_launch`], then
 /// [`HostSession::connect_existing`].
@@ -703,8 +705,8 @@ impl HostRuntime {
     }
 
     /// Connects read-only to a compatible host that already runs, through `connect`, and returns
-    /// the new session's generation, or `None` when no such host runs (the runtime stays as it
-    /// was). The connection is read-only before this returns: the host refuses its page
+    /// the new session's generation, or what is there instead (the runtime stays as it was). The
+    /// connection is read-only before this returns: the host refuses its page
     /// creation, controller attaches, shutdown and every mutation. Nothing is spawned, replaced
     /// or shut down, and dropping or quitting the session only closes its socket until
     /// [`HostRuntime::end_read_only_for_commit`]. Blocking: call it off the UI thread.
@@ -717,7 +719,7 @@ impl HostRuntime {
     pub fn try_connect_existing_read_only(
         &'static self,
         connect: Box<ReadOnlyConnector>,
-    ) -> Result<Option<u64>, WebError> {
+    ) -> Result<ExistingHost<u64>, WebError> {
         let previous = {
             let mut state = lock(&self.state);
             if state.quitting.is_some() || state.exclusive_on_idle.is_some() {
@@ -732,12 +734,15 @@ impl HostRuntime {
         };
         let connected = connect()
             .map_err(LaunchError::into_error)
-            .and_then(|session| {
-                let Some(session) = session else {
-                    return Ok(None);
+            .and_then(|found| {
+                let session = match found {
+                    ExistingHost::Attached(session) => session,
+                    ExistingHost::Absent => return Ok(ExistingHost::Absent),
+                    ExistingHost::OtherBuild => return Ok(ExistingHost::OtherBuild),
+                    ExistingHost::Busy(why) => return Ok(ExistingHost::Busy(why)),
                 };
                 match session.proxy().set_read_only(true) {
-                    Ok(()) => Ok(Some(session)),
+                    Ok(()) => Ok(ExistingHost::Attached(session)),
                     // Dropping the session only closes the socket.
                     Err(err) => Err(proxy_error(err)),
                 }
@@ -749,16 +754,24 @@ impl HostRuntime {
             return Err(WebError::NotRunning);
         }
         let result = match connected {
-            Ok(Some(session)) => {
+            Ok(ExistingHost::Attached(session)) => {
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 let live = Live::start(session, generation);
                 live.read_only.store(true, Ordering::Release);
                 state.phase = Phase::Running(live);
-                Ok(Some(generation))
+                Ok(ExistingHost::Attached(generation))
             }
-            Ok(None) => {
+            Ok(ExistingHost::Absent) => {
                 state.phase = previous;
-                Ok(None)
+                Ok(ExistingHost::Absent)
+            }
+            Ok(ExistingHost::OtherBuild) => {
+                state.phase = previous;
+                Ok(ExistingHost::OtherBuild)
+            }
+            Ok(ExistingHost::Busy(why)) => {
+                state.phase = previous;
+                Ok(ExistingHost::Busy(why))
             }
             Err(err) => {
                 state.phase = previous;
@@ -767,7 +780,7 @@ impl HostRuntime {
         };
         drop(state);
         self.changed.notify_all();
-        if let Ok(Some(generation)) = result
+        if let Ok(ExistingHost::Attached(generation)) = result
             && let Some(live) = self.live().filter(|live| live.generation == generation)
         {
             live.watch(self, generation);
@@ -2347,12 +2360,7 @@ impl HostView {
         if *focus == Some(focused) {
             return;
         }
-        if self
-            .sink
-            .client
-            .input(InputEvent::Focus { focused })
-            .is_ok()
-        {
+        if self.sink.client.set_focus(focused).is_ok() {
             *focus = Some(focused);
         }
     }
@@ -2368,13 +2376,10 @@ impl HostView {
     ///
     /// # Errors
     ///
-    /// The host's refusal (a read-only session: `NotController`), or a transport error.
-    pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, WebError> {
-        let epoch = self
-            .sink
-            .client
-            .promote_to_controller()
-            .map_err(proxy_error)?;
+    /// [`ReattachError::UnknownPage`] when the host answers that it no longer holds the page, else
+    /// its refusal (a read-only session: `NotController`) or a transport error.
+    pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, ReattachError> {
+        let epoch = self.sink.client.promote_to_controller()?;
         // The view is the page's controller now: dropping it closes the page, as for any
         // controller's view, unless it is detached.
         self.detach.store(false, Ordering::Release);
@@ -2966,6 +2971,10 @@ impl HostPageControl {
 #[cfg(any(test, feature = "test-support"))]
 #[path = "host_runtime_testing.rs"]
 pub mod testing;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "host_runtime_shared.rs"]
+pub mod shared_host;
 
 #[cfg(test)]
 #[path = "host_runtime_tests.rs"]

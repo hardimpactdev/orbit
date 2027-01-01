@@ -372,6 +372,18 @@ impl DatabasePanel {
         SharedStore::save_now(cx)
     }
 
+    /// Reads the saved state again, which another Conn wrote last: this one read it when its first
+    /// panel asked, and takes over only now. Its panels follow.
+    pub fn reload_saved(cx: &mut App) {
+        SharedStore::reload(cx);
+    }
+
+    /// Whether a menu or the connection form is open.
+    #[must_use]
+    pub fn overlay_open(&self) -> bool {
+        self.menu_open || self.editing.is_some()
+    }
+
     fn is_general(&self) -> bool {
         matches!(self.place, Some(PanelPlace::General(_)))
     }
@@ -634,6 +646,13 @@ impl DatabasePanel {
     #[doc(hidden)]
     pub fn end_queries_for_test(&mut self) {
         self.runs.clear();
+    }
+
+    /// Test helper: gives the SQL editor the keyboard.
+    #[doc(hidden)]
+    pub fn focus_sql_for_test(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sql_input
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// The editor's SQL for the chosen connection, if one is chosen.

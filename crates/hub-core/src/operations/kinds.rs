@@ -318,6 +318,9 @@ pub mod firewall {
     pub const ALLOW: &str = "firewall.allow";
     pub const DENY: &str = "firewall.deny";
     pub const REMOVE: &str = "firewall.remove";
-    /// A switch of the node's access. Its input names the `access` asked for. No route starts one yet.
+    /// A switch of the node's access. Its input names the `access` asked for.
     pub const ACCESS: &str = "firewall.access";
+    /// Orbit's own table decides on a shared host in place of `ufw`. Its input has the digest of the rules that are accepted to
+    /// stop applying.
+    pub const UFW_RETIRE: &str = "firewall.ufw_retire";
 }

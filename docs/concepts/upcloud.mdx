@@ -72,6 +72,12 @@ An unrestricted host allow (`any` or a zero-length prefix) can serve private tra
 
 Previews expire after ten minutes. A newer preview replaces the previous one. The Hub checks the host and provider again before accepting the preview. If either policy changes, preview again. `positions` lists one-based positions to keep, replace, add or remove. The complete chain ends in inbound drop and outbound accept, including when the existing filter is on. A final unconditional rule matching the current directional default can be omitted on readback.
 
+## Retire UFW on a selected Node
+
+[`node:ufw:retire`](/api/node/ufw-retire) changes the host from `coexist` to `enforce`, and the profile follows without a new preview. Before anything changes, the Hub reads the server and checks the profile twice: as it is, and in `enforce` mode with the allows that wait on the Node. It refuses with the profile's own code when either check fails, for example `upcloud.unsafe` when a waiting allow opens SSH. Selecting a profile for the Node is refused with `upcloud.host` until the retirement has ended.
+
+The profile changes in the same write that makes the waiting allows active, and its status is `pending` until the next check. That check needs the Node's first report in `enforce` mode, so it can show `upcloud.host` for up to three minutes. Scoped allows then sync as [above](#how-host-rules-sync), and unrestricted ones still need your approval. An undone retirement leaves the profile as it was.
+
 ## Check status and stop management
 
 `GET /upcloud/firewalls/{node}` returns the selection, last check, pending allows and ten latest change records. Times are Unix seconds. Orbit saves an encrypted snapshot before writing. Identical retries after a refusal reuse the snapshot and increment `attempts`. Responses omit provider comments. The Hub checks selected Nodes on startup, after host and settings changes and every three minutes.

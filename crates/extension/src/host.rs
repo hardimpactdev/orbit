@@ -1105,6 +1105,13 @@ pub trait Host: Transactions {
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
+    /// Fast-forward a clean task checkout to its proven published head before resuming work.
+    fn sync_task_head(
+        &self,
+        id: i64,
+        delivered: orbit_proto::instance_check::Commit,
+        published: orbit_proto::instance_check::Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Fetches the pinned default-branch commit into an active restricted Instance from its node.
     fn prepare_task_merge(
         &self,

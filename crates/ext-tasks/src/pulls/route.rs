@@ -68,11 +68,13 @@ pub(super) struct Target<'a> {
     pub number: u64,
     pub head: &'a Commit,
     pub repository: &'a Repository,
+    pub eviction: bool,
 }
 
 impl<'a> Target<'a> {
     fn of(red: &RedCi<'a>) -> Self {
         Self {
+            eviction: !matches!(red.checked, super::red_ci::Checked::Head),
             task: red.task,
             number: red.number,
             head: red.head,
@@ -152,6 +154,10 @@ impl<'a> Target<'a> {
     /// person or is given to the task. When GitHub refuses, or shows another head than the published one, nothing is
     /// recorded and a later read tries again. A managed draft is in no queue.
     async fn leave_queue(&self) -> HostResult<()> {
+        // GitHub already removed this entry. Any queued entry now belongs to a later cycle.
+        if self.eviction {
+            return Ok(());
+        }
         let pull = self.repository.pull(self.number).await?;
         if pull.state != "open" || pull.merged || pull.head.sha != self.head.as_str() {
             return Err(Refusal::conflict(
@@ -222,6 +228,7 @@ pub(crate) async fn leave_queue(host: &dyn Host, task: i64) -> HostResult<()> {
     };
     let repository = connected_repository(host, target.project).await?;
     Target {
+        eviction: false,
         task,
         number: published.number,
         head: &published.commit,
@@ -286,9 +293,9 @@ pub(super) async fn withdraw_question(task: i64) -> HostResult<bool> {
 /// left to [`route`]. Returns whether attention or retry state changed.
 pub(super) async fn refresh(
     host: &dyn Host,
-    target: Target<'_>,
+    mut target: Target<'_>,
     base_branch: &str,
-    evicted_group: Option<&Commit>,
+    eviction: Option<&super::reactive::EvictionCycle>,
     trigger: RefreshTrigger,
 ) -> HostResult<bool> {
     let group = tasks::find(target.task).await?;
@@ -304,13 +311,33 @@ pub(super) async fn refresh(
     // A green published head evicted for a red merge group is judged by that group's CI so a
     // merge-group attention or pending rerun is not cleared on the very next read.
     if ci.green
-        && let Some(evicted) = evicted_group
+        && let Some(evicted) = eviction.and_then(|e| e.group.as_ref())
     {
         ci = Ci::read(target.repository, base_branch, evicted.clone()).await?;
         using_evicted_group = true;
     }
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
+    let _eviction_guard = if using_evicted_group {
+        let Some(eviction) = eviction else {
+            return Ok(false);
+        };
+        let Some(guard) = super::reactive::lock_current_eviction(
+            host,
+            target.repository,
+            target.number,
+            target.head,
+            eviction,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        target.eviction = true;
+        Some(guard)
+    } else {
+        None
+    };
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
     let held = retry::held(target.pull()).await?;
@@ -406,9 +433,9 @@ pub(super) async fn route(
         }
     }
     let _lock = host.lock(TASKS, &red.task.to_string()).await?;
-    if !published(host, reviews, red).await? {
+    let Some(_eviction_guard) = published(host, reviews, red).await? else {
         return Ok(Route::Wait);
-    }
+    };
     if let Some(row) = retry::read(target.pull(), red.head)
         .await?
         .filter(Retry::open)
@@ -577,6 +604,9 @@ pub(super) async fn infrastructure(
             .map(|read| read.completed);
         // A claim is written and answered under this lock, so one still open here has lost its answer.
         let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(_eviction_guard) = published(&**host, &**reviews, red).await? else {
+            return Ok(false);
+        };
         let Some(row) = retry::read(target.pull(), red.head).await? else {
             return Ok(false);
         };
@@ -627,7 +657,10 @@ pub(super) async fn elsewhere(
     let evidence = attribution.evidence(red.repository, &Whose::ALL);
     let diagnostic_tails = attribution.diagnostic_tails(&Whose::ALL);
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
-    if !published(&**host, &**reviews, red).await? || blocked(&tasks::find(red.task).await?) {
+    let Some(eviction_guard) = published(&**host, &**reviews, red).await? else {
+        return Ok(());
+    };
+    if blocked(&tasks::find(red.task).await?) {
         return Ok(());
     }
     let row = retry::read(target.pull(), red.head).await?;
@@ -697,15 +730,18 @@ pub(super) async fn elsewhere(
     reviews
         .set_admission_refusal(red.task, Some(CI_RETRY.to_owned()))
         .await?;
+    drop(eviction_guard);
     // A webhook request may end before GitHub answers: the claim's own Operation outlives it and keeps the lock.
     let worker = Arc::clone(host);
     let (task, number) = (red.task, red.number);
     let (head, repository) = (red.head.clone(), red.repository.clone());
+    let eviction = red.eviction.clone();
     host.start_internal_operation(
         RETRY,
         lock,
         Box::pin(async move {
             let target = Target {
+                eviction: eviction.is_some(),
                 task,
                 number,
                 head: &head,
@@ -714,6 +750,24 @@ pub(super) async fn elsewhere(
             let outcome = worker
                 .github_rerun_failed_jobs(repository.project, repository_id, request)
                 .await;
+            // The rerun request can outlive its queue cycle too. Its answer must
+            // never reopen attention or leave a pending retry on the new entry.
+            let _eviction_guard = if let Some(eviction) = &eviction {
+                let Some(guard) = super::reactive::lock_current_eviction(
+                    &*worker,
+                    &repository,
+                    number,
+                    &head,
+                    eviction,
+                )
+                .await?
+                else {
+                    return retry::settle(target.pull(), head.as_str(), State::Cleared).await;
+                };
+                Some(guard)
+            } else {
+                None
+            };
             let headline = match outcome {
                 Ok(RerunOutcome::Accepted) => {
                     return retry::settle(target.pull(), head.as_str(), State::Pending).await;

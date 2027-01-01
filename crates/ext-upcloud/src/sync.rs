@@ -281,6 +281,23 @@ pub(super) async fn enqueue(node: Option<String>) -> HostResult<()> {
     Ok(())
 }
 
+/// Checks the profile of `node` as it is now, then as it will be once Orbit's table decides on the host with the waiting `allows`
+/// in it. Both go by one read of the provider. Nothing is written to it or to the host.
+pub(super) async fn ufw_retirement_ready(node: &str, allows: &[i64]) -> HostResult<()> {
+    let host = laravel::resolve::<dyn Host>().await.map_err(storage)?;
+    for s in store::selected(Some(node)).await.map_err(storage)? {
+        let _hold = host.lock(SLUG, &s.profile.uuid).await?;
+        let c = store::credentials().await?;
+        store::guard(&s, &c.generation).await?;
+        let plan = inspect(&s, &c).await?;
+        let next = s.profile.enforced();
+        let enforced = policy::project(&s.node, &s.profile, s.web_context, allows).await?;
+        let scope = enforced.scope(&next, s.approvals.as_ref())?;
+        enforced.compile(&next, &plan.inventory, &scope, store::staged(&s).await?)?;
+    }
+    Ok(())
+}
+
 // Called under the same VPN claim as selection. Keep the existing hub active
 // until every managed spoke can receive both the old and new source tuples.
 pub(super) async fn prepare_vpn(endpoint: Option<&str>, port: u16) -> HostResult<()> {
