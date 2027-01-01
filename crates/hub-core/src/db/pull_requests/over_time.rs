@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_extension::insights::RepositoryName;
 use orbit_proto::dashboard::Period;
 
 use super::SourceState;
@@ -17,8 +18,8 @@ pub struct Connected {
     pub name: String,
     /// As `owner/name`.
     pub repository: String,
-    /// The same as the Project has it. GitHub can have given the repository another name since.
-    pub named: String,
+    /// Every name that it had while the Hub read it for the Project, and when.
+    pub names: Vec<RepositoryName>,
     pub reading: Reading,
 }
 
@@ -49,7 +50,7 @@ pub async fn connected(projects: &[i64]) -> Result<Vec<Connected>> {
     let rows = sql(
         "SELECT p.id, p.slug, p.name, coalesce(s.repository, substr(p.repository_identity, 12)),
                 coalesce(s.connected_at, s.updated_at), coalesce(s.last_reconciled_at, r.last_reconciled_at), s.state,
-                s.withheld OR s.merge_queue_error IS NOT NULL, r.state, coalesce(substr(p.repository_identity, 12), '')
+                s.withheld OR s.merge_queue_error IS NOT NULL, r.state
          FROM json_each(?1) own JOIN projects p ON p.id = own.value
          LEFT JOIN pr_sources s ON s.project_id = p.id
          LEFT JOIN pr_unread r ON r.project_id = p.id
@@ -60,7 +61,38 @@ pub async fn connected(projects: &[i64]) -> Result<Vec<Connected>> {
     .bind(ids(projects)?)
     .select()
     .await?;
-    rows.iter().map(connected_row).collect()
+    let mut found = rows.iter().map(connected_row).collect::<Result<Vec<_>>>()?;
+    let mut names = names(projects).await?;
+    for one in &mut found {
+        one.names = names.remove(&one.project_id).unwrap_or_default();
+    }
+    Ok(found)
+}
+
+/// The names of the repositories that `projects` have now. Another repository can have had a name before or after.
+async fn names(projects: &[i64]) -> Result<BTreeMap<i64, Vec<RepositoryName>>> {
+    let rows = sql(
+        "SELECT n.project_id, n.name, iif(n.turn > 1, n.since, NULL), n.until
+         FROM (SELECT *, row_number() OVER turns AS turn, lead(since) OVER turns AS until FROM pr_source_names
+               WHERE project_id IN (SELECT value FROM json_each(?1))
+               WINDOW turns AS (PARTITION BY project_id, name ORDER BY since)) n
+         JOIN pr_sources s ON s.project_id = n.project_id AND s.repository_id = n.repository_id",
+    )?
+    .bind(ids(projects)?)
+    .select()
+    .await?;
+    let mut names: BTreeMap<i64, Vec<RepositoryName>> = BTreeMap::new();
+    for row in &rows {
+        names
+            .entry(row.try_get(0)?)
+            .or_default()
+            .push(RepositoryName {
+                name: row.try_get(1)?,
+                from: opt_time(row, 2)?,
+                until: opt_time(row, 3)?,
+            });
+    }
+    Ok(names)
 }
 
 fn connected_row(row: &Row) -> Result<Connected> {
@@ -83,7 +115,7 @@ fn connected_row(row: &Row) -> Result<Connected> {
         slug: row.try_get(1)?,
         name: row.try_get(2)?,
         repository: row.try_get(3)?,
-        named: row.try_get(9)?,
+        names: Vec::new(),
         reading,
     })
 }
@@ -247,6 +279,14 @@ mod tests {
                 [read.clone(), read.clone(), last.clone(), last, None, read]
             );
             assert_eq!(connected[4].repository, "acme/other5");
+            // 6 was renamed. Pull requests that no sync read since still have the first name of all.
+            let names = |one: &Connected| {
+                let names = one.names.iter().map(|one| one.name.to_lowercase());
+                names.collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(names(&connected[5]), ["acme/other6", "acme/p6", "r"].map(String::from).into());
+            assert_eq!(names(&connected[2]), ["acme/p3".to_owned()].into());
+            assert_eq!(names(&connected[4]), [].into());
             let left = sql("SELECT count(*) FROM pull_requests WHERE project_id = 5");
             assert_eq!(left.unwrap().scalar::<i64>().await.unwrap(), Some(0));
         }));

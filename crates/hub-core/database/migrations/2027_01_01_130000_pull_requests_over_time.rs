@@ -8,6 +8,8 @@ use laravel::db::Transaction;
 /// - `pr_sources.withheld`: whether GitHub left pull requests out of a full sync since the last complete one.
 /// - `pr_unread`: why nothing is stored of a Project's repository, with the last time that it was read completely. Either GitHub ended
 ///   the access, which purged it, or a rate limit met the first read. The next read that GitHub answers removes the row.
+/// - `pr_source_names`: which repository GitHub had under a name, since the read that first found it there. A task keeps the link that
+///   its pull request had when it was published. GitHub can have renamed the repository since, and given its name to another.
 ///
 /// Nobody recorded since when the existing sources are read, and neither the age of a Project nor what GitHub says of its pull
 /// requests tells. The oldest read that a stored row still has does: the Hub read the repository then. It can have begun before, and
@@ -15,6 +17,8 @@ use laravel::db::Transaction;
 ///
 /// A source can be left from a repository that its Project no longer has. It goes, unless it has the name of the present one, or was
 /// read completely since the Project last changed: GitHub then answered for the present one under a new name.
+///
+/// A pull request that no sync read again after a rename still has the former name of its repository.
 ///
 /// Additive only: a Hub rolled back to the previous release ignores all of it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -38,6 +42,22 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             state TEXT NOT NULL CHECK (state IN ('refused', 'rate_limited')),
             last_reconciled_at TEXT
         )",
+        "CREATE TABLE pr_source_names (
+            project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+            name TEXT NOT NULL COLLATE NOCASE,
+            since TEXT NOT NULL,
+            repository_id INTEGER NOT NULL,
+            PRIMARY KEY (project_id, name, since)
+        ) WITHOUT ROWID",
+        "INSERT INTO pr_source_names (project_id, name, since, repository_id)
+         SELECT s.project_id, n.name, s.connected_at, s.repository_id FROM pr_sources s
+         JOIN (SELECT project_id, repository_id, repository AS name FROM pr_sources
+               UNION SELECT project_id, repository_id, repository FROM pull_requests
+               UNION SELECT s.project_id, s.repository_id, substr(p.repository_identity, 12)
+                     FROM pr_sources s JOIN projects p ON p.id = s.project_id) n
+           ON n.project_id = s.project_id AND n.repository_id = s.repository_id
+         WHERE s.repository_id > 0
+         ON CONFLICT DO NOTHING",
         "CREATE INDEX pull_requests_opened ON pull_requests (project_id, created_at)",
         "CREATE INDEX pull_requests_ended
          ON pull_requests (project_id, coalesce(merged_at, closed_at, updated_at))

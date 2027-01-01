@@ -41,7 +41,7 @@
       "    %%> - GitHub forgets when a pull request that was opened again had been closed. It counts as open all along",
       "    G->>D: Read the times of the merged pull requests that tasks published",
       "    %%> - first publication, latest ready for review, latest admission to the merge queue and merge, as in `task-insights`",
-      "    %%> - only of pull requests in the repository that the Project has now, by their link",
+      "    %%> - only of pull requests in the repository that the Project has now. Their link tells, by the repository that had its name when the task published: one that GitHub renamed keeps its tasks, and another one that got its former name has none of them",
       "    %%> - with Tasks off the source is `unavailable` with `disabled`, and the three medians are gaps",
       "    Note over G: Mark what nobody can know, and never as zero",
       "    %%> - before a repository was connected: `not_connected`. Its first read stores every open pull request and only the last ones that ended. What was open is known from that moment on",

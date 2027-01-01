@@ -69,6 +69,15 @@ async fn connect(id: i64, since: DateTime<Utc>, last: Option<DateTime<Utc>>) {
     .statement()
     .await
     .unwrap();
+    db::sql(
+        "INSERT INTO pr_source_names (project_id, name, since, repository_id)
+         SELECT project_id, repository, connected_at, repository_id FROM pr_sources WHERE project_id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .statement()
+    .await
+    .unwrap();
 }
 
 /// A connected Project whose repository was there long before and was just read.

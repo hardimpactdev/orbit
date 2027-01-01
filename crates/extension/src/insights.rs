@@ -340,6 +340,17 @@ pub struct PullRequestWaits {
     pub queue: Option<i64>,
 }
 
+/// A name that a repository had on GitHub, as `owner/name`. Another repository can have it at other times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryName {
+    /// In any case, as GitHub takes it.
+    pub name: String,
+    /// When it took the name over from another one. None when no other is known to have had it before.
+    pub from: Option<DateTime<Utc>>,
+    /// When another one took it over.
+    pub until: Option<DateTime<Utc>>,
+}
+
 /// A connected repository whose pull requests count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedRepository {
@@ -347,9 +358,8 @@ pub struct ConnectedRepository {
     pub project: i64,
     /// Since when. What was merged before does not count.
     pub since: DateTime<Utc>,
-    /// Its `owner/name` as GitHub has it, and as the Project does: GitHub can have renamed it. A Project can have had another
-    /// repository, whose pull requests do not count.
-    pub names: [String; 2],
+    /// Every name that it had. A Project can have had another repository, whose pull requests do not count.
+    pub names: Vec<RepositoryName>,
 }
 
 /// Tasks' part of the read of pull requests over time.

@@ -249,9 +249,32 @@ pub async fn upsert_source(source: &PrSource, identity: &str) -> Result<bool> {
             return Ok(false);
         }
         store_source(source).await?;
+        for name in [
+            &*source.repository,
+            identity.trim_start_matches("github.com/"),
+        ] {
+            record_name(source, name).await?;
+        }
         Ok(true)
     })
     .await
+}
+
+/// Records that GitHub has the repository of `source` under `name`, unless it was the last one that had it. The ID is what stays when
+/// GitHub renames it. A source without one was not answered yet.
+async fn record_name(source: &PrSource, name: &str) -> Result<()> {
+    sql("INSERT INTO pr_source_names (project_id, name, since, repository_id)
+         SELECT ?1, ?2, ?3, ?4 WHERE ?4 > 0 AND ?4 IS NOT (
+             SELECT repository_id FROM pr_source_names WHERE project_id = ?1 AND name = ?2 ORDER BY since DESC LIMIT 1
+         )
+         ON CONFLICT DO UPDATE SET repository_id = excluded.repository_id")?
+    .bind(source.project_id)
+    .bind(name)
+    .bind(ts(source.updated_at))
+    .bind(source.repository_id)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 async fn store_source(source: &PrSource) -> Result<()> {

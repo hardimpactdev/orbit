@@ -91,6 +91,7 @@ sequenceDiagram
     %%> - the safety sync fills rows stored before these facts existed and catches missed events
     G->>D: Upsert rows & learn what changed<br/>a count or a queue position alone included
     %%> - the first read of a repository records since when it is connected. Another repository, one whose access had ended, or one that the Project read in another way meanwhile, starts again
+    %%> - every name under which GitHub answered is kept with the repository ID and the time, as a renamed repository is still the same one
     %%> - a full sync is complete, and sets the time of the last good read, only when GitHub left no pull request out of the open or the ended ones. Otherwise the source stays incomplete until one is
     Note over G: Evict the cached views the change can alter<br/>for a hinted PR even when its row stayed the same
     %%> Views:

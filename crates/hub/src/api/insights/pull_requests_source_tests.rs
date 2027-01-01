@@ -189,6 +189,13 @@ async fn a_late_read_brings_no_replaced_repository_back(app: Application) {
     let followed = told(&app, "shop").await;
     assert_eq!(followed["series"], renamed["series"]);
     assert_eq!(followed["projects"], renamed["projects"]);
+    // So is the task that published there under the former name.
+    assert_eq!(medians(&renamed, "current"), minutes);
+    assert_eq!(medians(&followed, "current"), minutes);
+    assert_eq!(
+        minutes,
+        [60_000.0, 120_000.0, 180_000.0].map(|one| json!(one))
+    );
 
     // What happens while the App does not read it is not known when it does again.
     change(json!({"source_access": "gh_cli"})).await;
@@ -210,11 +217,76 @@ async fn a_late_read_brings_no_replaced_repository_back(app: Application) {
     );
 }
 
+/// A link names the repository that had the name when the task published it. GitHub gives a name that became free to another one,
+/// which can have a pull request with the same number.
+#[laravel::test(app = crate::app::testing)]
+async fn a_link_counts_for_the_repository_that_had_its_name_then(app: Application) {
+    use db::pull_requests::{PrSource, purge_project, upsert_source};
+
+    let s = state(&app).await;
+    db::extensions::set("tasks", true).await.unwrap();
+    let now = Utc::now();
+    let ago = |minutes| now - TimeDelta::minutes(minutes);
+    let shop = project("shop", None).await;
+    let follow = async |name: &str| {
+        let body = json!({"repository_url": format!("https://github.com/acme/{name}")});
+        let (status, answer) = call(&s, Method::PATCH, "/api/v1/projects/shop", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    };
+    // What GitHub answers at `at` for the name that the Project has, `named`.
+    let sync = async |named: &str, name: &str, repository_id, at| {
+        let source = PrSource {
+            repository_id,
+            ..read_of(shop, &format!("acme/{name}"), at)
+        };
+        let named = format!("github.com/acme/{named}");
+        assert!(upsert_source(&source, &named).await.unwrap());
+    };
+    let shown = async || medians(&told(&app, "shop").await, "current");
+    let minutes = |all: [i64; 3]| all.map(|one| json!((one * 60_000) as f64));
+    let none = [(); 3].map(|()| Value::Null);
+
+    // Renamed twice, and the Project follows each time. The task published under the first name.
+    sync("shop", "shop", 7, ago(300)).await;
+    task(shop, 5, ago(200), [3, 4, 5]).await;
+    for (named, name, at) in [("shop", "second", 190), ("second", "third", 180)] {
+        sync(named, name, 7, ago(at)).await;
+        assert_eq!(shown().await, minutes([3, 4, 5]), "{name}");
+        follow(name).await;
+        assert_eq!(shown().await, minutes([3, 4, 5]), "{name}");
+    }
+
+    // GitHub takes the access away and gives it back. What a task published before, and merged since, is of this repository.
+    purge_project(shop).await.unwrap();
+    sync("third", "third", 7, ago(150)).await;
+    assert_eq!(shown().await, none);
+    task(shop, 6, ago(140), [200, 6, 7]).await;
+    assert_eq!(shown().await, minutes([200, 6, 7]));
+
+    // Another repository has the first name now, and the Project takes that one. Its number 8 ends the task that had published number
+    // 8 of the former one under this name. What is published from now on is its own.
+    follow("shop").await;
+    sync("shop", "shop", 8, ago(100)).await;
+    task(shop, 8, ago(90), [8, 8, 8]).await;
+    assert_eq!(shown().await, none);
+    task(shop, 9, ago(10), [1, 2, 3]).await;
+    assert_eq!(shown().await, minutes([1, 2, 3]));
+
+    // Back to the former one. It still has its links under the first name from then, and none of the other's.
+    follow("third").await;
+    sync("third", "third", 7, ago(8)).await;
+    assert_eq!(shown().await, none);
+    task(shop, 10, ago(5), [200, 1, 1]).await;
+    task(shop, 11, ago(5), [1, 1, 1]).await;
+    assert_eq!(shown().await, minutes([200, 1, 1]));
+}
+
 /// Takes a new database back to before the migration that the next test is about.
 const UNDO: &[&str] = &[
     "DROP INDEX pull_requests_opened",
     "DROP INDEX pull_requests_ended",
     "DROP TABLE pr_unread",
+    "DROP TABLE pr_source_names",
     "ALTER TABLE pr_sources DROP COLUMN connected_at",
     "ALTER TABLE pr_sources DROP COLUMN withheld",
     "DELETE FROM migrations WHERE migration = '2027_01_01_130000_pull_requests_over_time'",

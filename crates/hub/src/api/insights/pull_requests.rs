@@ -492,10 +492,7 @@ async fn task_medians(
         Some(ConnectedRepository {
             project: one.connected.project_id,
             since: one.since().ok()?,
-            names: [
-                one.connected.repository.clone(),
-                one.connected.named.clone(),
-            ],
+            names: one.connected.names.clone(),
         })
     });
     let known: Vec<_> = known.collect();

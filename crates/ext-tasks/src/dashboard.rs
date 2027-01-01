@@ -123,17 +123,20 @@ async fn cancelled(window: &Range<DateTime<Utc>>, limit: usize) -> store::Result
 }
 
 /// The times between the steps of each merged pull request, as `task-insights` takes them: one that is missing or goes back is none.
-/// A merge ends a task by the number of its pull request, so the link tells whether that was one of this repository.
+/// A merge ends a task by the number of its pull request, so the link tells whether that was one of this repository: it
+/// names the one that had the name when the task published.
 async fn waits(
     repositories: &[ConnectedRepository],
     windows: [Window; 2],
 ) -> store::Result<[PullRequestWaits; 2]> {
-    let link = |name: &String| format!("https://github.com/{name}/pull/");
     let repositories: Vec<_> = repositories
         .iter()
-        .map(|one| {
-            let [name, named] = one.names.each_ref().map(link);
-            (one.project, store::ts(one.since), name, named)
+        .flat_map(|one| {
+            one.names.iter().map(|name| {
+                let link = format!("https://github.com/{}/pull/", name.name);
+                let [from, until] = [name.from, name.until].map(|at| at.map(store::ts));
+                (one.project, store::ts(one.since), link, from, until)
+            })
         })
         .collect();
     let windows: Vec<_> = windows
@@ -142,7 +145,8 @@ async fn waits(
         .collect();
     let rows = store::sql(
         "WITH own AS MATERIALIZED (
-                  SELECT value ->> 0 AS id, value ->> 1 AS since, value ->> 2 AS name, value ->> 3 AS named FROM json_each(?1)),
+                  SELECT value ->> 0 AS id, value ->> 1 AS since, value ->> 2 AS link, value ->> 3 AS named, value ->> 4 AS unnamed
+                  FROM json_each(?1)),
               spans AS (SELECT key AS at, value ->> 0 AS start, value ->> 1 AS until FROM json_each(?2)),
               merged AS (
                   SELECT w.at, unixepoch(p.published_at, 'subsec') AS published, unixepoch(p.pr_ready_at, 'subsec') AS ready,
@@ -151,8 +155,9 @@ async fn waits(
                        ON t.parent_id IS NULL AND t.merged_at >= w.start AND t.merged_at < w.until
                   CROSS JOIN own o ON o.id = t.project_id AND t.merged_at >= o.since
                   CROSS JOIN task_publications p ON p.task_id = t.id
-                       AND (instr(lower(p.pull_request ->> 'url'), lower(o.name)) = 1
-                            OR instr(lower(p.pull_request ->> 'url'), lower(o.named)) = 1)
+                       AND instr(lower(p.pull_request ->> 'url'), lower(o.link)) = 1
+                       AND (o.named IS NULL OR coalesce(p.published_at, p.pr_ready_at, p.pr_enqueued_at) >= o.named)
+                       AND (o.unnamed IS NULL OR coalesce(p.published_at, p.pr_ready_at, p.pr_enqueued_at) < o.unnamed)
               )
          SELECT at, json_group_array(CAST(round((ready - published) * 1000) AS INTEGER)) FILTER (WHERE ready >= published),
                 json_group_array(CAST(round((enqueued - ready) * 1000) AS INTEGER)) FILTER (WHERE enqueued >= ready),
