@@ -85,12 +85,32 @@ fn a_report_that_comes_late_or_twice_changes_nothing() {
         "a look that found nothing new is a look"
     );
 
-    // The agent started again, and its clock was set back. Once the last look is old, the new run counts.
-    let restarted = report(Uuid::new_v4(), 1, None, 0, &[saw(1, State::Running)], &[]);
-    assert!(take(restarted.clone(), 130));
-    assert_eq!(state(1, 131).0, Some(State::Failed));
-    assert!(take(restarted, 400));
-    assert_eq!(state(1, 401).0, Some(State::Running));
+    // An old report says nothing new, also once the last look does not count any more.
+    let old = report(Uuid::new_v4(), 1, None, 0, &[saw(1, State::Running)], &[]);
+    for now in [130, 400] {
+        assert!(take(old.clone(), now));
+    }
+    assert_eq!(state(1, 131), (Some(State::Failed), Some(120)));
+    assert_eq!(state(1, 401), (None, Some(120)));
+    // Nor does it to a Hub that holds nothing: what it saw is as old as it was.
+    let fresh = ProcessStates::default();
+    assert!(fresh.take(NODE, old, at(400)).ok);
+    assert_eq!(fresh.last(NODE, (None, 1), at(401)), (None, Some(at(0))));
+    // A new agent goes on from either, since it looked later. A clock that is ahead does not keep what it saw any longer.
+    for states in [&states, &fresh] {
+        let next = report(
+            Uuid::new_v4(),
+            1,
+            None,
+            4000,
+            &[saw(1, State::Running)],
+            &[],
+        );
+        assert!(states.take(NODE, next, at(410)).ok);
+        let of = |now: i64| states.last(NODE, (None, 1), at(now));
+        assert_eq!(of(411), (Some(saw(1, State::Running)), Some(at(410))));
+        assert_eq!(of(410 + 150).0, None);
+    }
 }
 
 #[test]
@@ -122,9 +142,13 @@ async fn a_node_reports_over_the_bus_and_only_a_report_is_taken(app: laravel::Ap
     };
     let run = Uuid::new_v4();
     let text = |report: &Report| serde_json::to_vec(report).unwrap();
-    let first = report(run, 1, None, 0, &[saw(1, State::Running)], &[]);
+    let at_now = |report| Report {
+        looked_at: Utc::now(),
+        ..report
+    };
+    let first = at_now(report(run, 1, None, 0, &[saw(1, State::Running)], &[]));
     assert_eq!(ask(text(&first)).await.unwrap(), r#"{"ok":true}"#);
-    let unknown = report(run, 9, Some(8), 0, &[], &[]);
+    let unknown = at_now(report(run, 9, Some(8), 0, &[], &[]));
     assert_eq!(ask(text(&unknown)).await.unwrap(), r#"{"ok":false}"#);
     let many: Vec<u64> = (0..=MAX_PROCESSES as u64).collect();
     let flood = report(run, 2, Some(1), 0, &[], &many);

@@ -223,7 +223,7 @@ Keeping intent separate from observation makes it clear when a Process crashed v
 
 ### Observed states
 
-Once a minute each Linux node asks systemd and Docker about all of its Processes, and systemd in each awake Instance about the ones there. A look changes nothing: it starts no Process and wakes no Instance.
+Once a minute each Linux node asks systemd and Docker about all of its Processes, and systemd in each awake Instance about the ones there. A look changes nothing: it starts no Process, wakes no Instance and leaves a stopped Docker alone.
 
 | `observed.state` | systemd | Docker |
 | --- | --- | --- |

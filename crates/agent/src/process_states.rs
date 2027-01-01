@@ -32,6 +32,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::executor::{
+    firewall,
     processes::{self, docker},
     roles::Settings,
     schedules::runs::{self, Caller},
@@ -121,13 +122,24 @@ fn ask_machine(prefix: &str) -> Result<String, String> {
     String::from_utf8(done.stdout).map_err(|error| error.to_string())
 }
 
-fn ask_docker(prefix: &str) -> Result<Vec<orbit_docker::ContainerRun>, String> {
+fn list_docker(prefix: &str) -> Result<Vec<orbit_docker::ContainerRun>, String> {
     let labels = BTreeMap::from([(docker::MANAGED.to_owned(), "true".to_owned())]);
     orbit_docker::reconcile::within(PLACE, async |client| {
         let wanted = |name: &str| processes::process_of(prefix, name).is_some();
         client.runs(&labels, wanted).await
     })
     .map_err(|failure| failure.to_string())
+}
+
+/// The containers of a running daemon, and none of one that is stopped. `list` connects to the daemon, which would start it.
+fn ask_docker(
+    serves: impl FnOnce() -> std::io::Result<bool>,
+    list: impl FnOnce() -> Result<Vec<orbit_docker::ContainerRun>, String>,
+) -> Result<Vec<orbit_docker::ContainerRun>, String> {
+    if !serves().map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
+    }
+    list()
 }
 
 /// What `run` is of Docker's own account. A container that an order changes now (`changing`) did not fail.
@@ -195,7 +207,8 @@ fn look(settings: &Settings) -> Look {
     }
     if docker::present() {
         let mut changing = processes::changing();
-        match ask_docker(prefix) {
+        let serves = || firewall::docker_serves(Path::new("/proc"), Instant::now() + PLACE);
+        match ask_docker(serves, || list_docker(prefix)) {
             Ok(runs) => {
                 changing.extend(processes::changing());
                 let found = runs

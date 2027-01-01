@@ -30,14 +30,12 @@ pub fn read<'a>(
     life: &'a str,
     text: &'a str,
 ) -> impl Iterator<Item = Seen> + 'a {
-    let mut blocks = text.split("\n\n");
-    let enabled: Vec<&str> = blocks
-        .next()
-        .unwrap_or_default()
+    // Without an enabled unit the first part is an empty line, and no part of its own.
+    let enabled: Vec<&str> = text
         .lines()
         .filter_map(|line| line.strip_prefix("Enabled="))
         .collect();
-    blocks.filter_map(move |block| {
+    text.split("\n\n").filter_map(move |block| {
         let fields: BTreeMap<&str, &str> = block
             .lines()
             .filter_map(|line| line.split_once('='))

@@ -32,8 +32,6 @@ struct Look {
     run: Uuid,
     seq: u64,
     looked_at: DateTime<Utc>,
-    /// On the Hub's clock.
-    received_at: DateTime<Utc>,
     seen: BTreeMap<Key, Observed>,
     /// When a Process that is not in [`Self::seen`] was there last.
     gone: BTreeMap<Key, DateTime<Utc>>,
@@ -44,20 +42,16 @@ struct Look {
 pub struct ProcessStates(Arc<RwLock<HashMap<String, Look>>>);
 
 impl ProcessStates {
-    /// Takes `report` of `node`, which came at `now`. One that is older than the last, or the same again, changes nothing.
+    /// Takes `report` of `node`, which came at `now`. One that saw nothing newer than the last changes nothing, whoever sent it.
     fn take(&self, node: &str, report: Report, now: DateTime<Utc>) -> Reply {
         let mut looks = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let held = looks.get_mut(node);
-        if let Some(held) = &held {
-            let late = if held.run == report.run {
-                report.seq <= held.seq
-            } else {
-                // Of an earlier run of the agent. Without a fresh look to protect, the node's clock may have been set back.
-                report.looked_at < held.looked_at && now - held.received_at < FRESH
-            };
-            if late {
-                return Reply { ok: true };
-            }
+        // A clock that is ahead makes nothing count for longer.
+        let looked_at = report.looked_at.min(now);
+        if let Some(held) = &held
+            && (looked_at <= held.looked_at || held.run == report.run && report.seq <= held.seq)
+        {
+            return Reply { ok: true };
         }
         let full = report.after.is_none();
         let continues = |held: &&mut Look| held.run == report.run && Some(held.seq) == report.after;
@@ -87,15 +81,14 @@ impl ProcessStates {
             gone.remove(&observed.key());
             seen.insert(observed.key(), observed);
         }
-        gone.retain(|_, at| report.looked_at - *at < REMEMBERED);
+        gone.retain(|_, at| looked_at - *at < REMEMBERED);
         while gone.len() > MAX_PROCESSES {
             gone.pop_first();
         }
         let look = Look {
             run: report.run,
             seq: report.seq,
-            looked_at: report.looked_at,
-            received_at: now,
+            looked_at,
             seen,
             gone,
         };
@@ -116,7 +109,7 @@ impl ProcessStates {
         };
         match look.seen.get(&key) {
             Some(seen) => {
-                let fresh = now - look.received_at < FRESH;
+                let fresh = now - look.looked_at < FRESH;
                 (fresh.then(|| seen.clone()), Some(look.looked_at))
             }
             None => (None, look.gone.get(&key).copied()),

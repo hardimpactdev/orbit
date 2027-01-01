@@ -138,6 +138,72 @@ fn a_container_runs_crashed_restarts_or_is_changed_by_orbit() {
     assert_eq!(of(&parked, &[]), None);
 }
 
+/// systemd (PID 1) listens for a stopped daemon, and a connection would start it with its containers.
+#[test]
+fn a_look_never_connects_to_the_socket_of_a_stopped_docker() {
+    let proc = tempfile::tempdir().unwrap();
+    let hold = |pid: &str| {
+        let fd = proc.path().join(pid).join("fd");
+        fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink("socket:[70]", fd.join("3")).unwrap();
+    };
+    fs::create_dir(proc.path().join("net")).unwrap();
+    let listening = "Num RefCount Protocol Flags Type St Inode Path\n\
+                     0: 00000002 00000000 00010000 0001 01 70 /run/docker.sock\n";
+    fs::write(proc.path().join("net/unix"), listening).unwrap();
+    let ask = |found: Option<ContainerRun>| {
+        let serves = || firewall::docker_serves(proc.path(), Instant::now() + PLACE);
+        ask_docker(serves, || {
+            Ok(vec![found.expect("a connection would start Docker")])
+        })
+    };
+    hold("1");
+    assert_eq!(ask(None), Ok(Vec::new()));
+    // The daemon that systemd started holds the same socket.
+    hold("60");
+    assert_eq!(ask(Some(ContainerRun::default())).unwrap().len(), 1);
+}
+
+/// Nothing is enabled where Orbit stopped the only Process, or all of them.
+#[test]
+fn a_place_where_every_process_is_stopped_keeps_them_all() {
+    // The script's own first part is an empty line then, which each of these begins with.
+    let unit = |id| unit(id, ("inactive", "dead"), 0, (1, 0));
+    let text = unit(1) + &unit(2);
+    let look = |text: &str, seconds: i64| {
+        let mut seen = BTreeMap::new();
+        add(&mut seen, units::read("orbit", None, "boot", text));
+        Look {
+            at: at(seconds),
+            seen,
+        }
+    };
+    let mut ledger = Ledger::default();
+    for (seconds, restarts) in [(0, 0), (200, 3)] {
+        let before = saw(seconds, "boot", &[observed(1, State::Running, restarts)]);
+        ledger.count(&before, NOW + seconds);
+    }
+    let stopped = look(&text, 260);
+    ledger.count(&stopped, NOW + 260);
+    let report = Told::new().report(&stopped);
+    let states = report.changed.iter().map(|one| (one.process, one.state));
+    assert_eq!(
+        states.collect::<Vec<_>>(),
+        [(1, State::Stopped), (2, State::Stopped)]
+    );
+    let shown = ledger.render(&stopped, NOW + 260);
+    assert!(
+        shown.contains("orbit_process_up{process=\"1\"} 0\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("orbit_process_restarts_total{process=\"1\"} 3\n"),
+        "{shown}"
+    );
+    let removed = look(&unit(2), 320);
+    assert!(!ledger.render(&removed, NOW + 320).contains("process=\"1\""));
+}
+
 #[test]
 fn an_order_marks_the_process_it_changes_while_it_runs() {
     let held = processes::Change::of("process.restart", &json!({"process_id": 900_001}));
@@ -417,6 +483,7 @@ fn a_look_at_the_units_of_this_machine() {
     let found = look(&s);
     let (took, used) = (began.elapsed(), usage() - used);
     systemctl(&[&["disable", "--now"][..], &all].concat());
+    let none_enabled = look(&s);
     for id in 1..=count {
         fs::remove_file(path(id)).unwrap();
     }
@@ -439,4 +506,6 @@ fn a_look_at_the_units_of_this_machine() {
     let back = &found.seen[&(None, killed)].observed;
     assert_eq!((back.state, back.restarts), (State::Running, 1));
     assert!(back.since.is_some());
+    let stopped = |id: u64| none_enabled.seen[&(None, id)].observed.state == State::Stopped;
+    assert!((1..=count).all(stopped));
 }
