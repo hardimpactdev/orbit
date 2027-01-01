@@ -15,7 +15,7 @@ curl -s -o output.bin "$HUB/api/v1/projects/acme/documents/12/download"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-download` when `documents` is enabled (subject to MCP's 2 MiB buffered response cap).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-download` when `documents` is enabled (subject to MCP's 4 MiB buffered response cap).
 
 ## Error codes
 
