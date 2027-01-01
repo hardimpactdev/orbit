@@ -34,10 +34,6 @@ pub mod validation;
 pub use orbit_hub_shared_operations;
 pub use state::{AppState, Config, EffectiveBroker, Serving};
 pub mod access;
-#[cfg(test)]
-mod agent_transport {
-    mod tests;
-}
 pub mod bootstrap;
 pub mod broker_probe;
 pub mod bulk;

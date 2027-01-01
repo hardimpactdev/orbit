@@ -29,10 +29,11 @@ use tokio::time::{sleep, timeout};
 use crate::db::node_wire::{Phase, test_legacy};
 use crate::live_bus::LiveBus;
 use crate::nats_auth::tests::{Live, keys};
-use crate::node_id::NodeId;
 use crate::operations::{self, JobResult, Resumed, kind};
 use crate::presence::{Presence, Transport};
-use crate::{AppState, bus, bus_link, db, nats_auth, node_wire};
+use crate::{AppState, bus, bus_link, db, nats_auth};
+use orbit_hub_core::node_id::NodeId;
+use orbit_hub_core::{bus_access::Access, node_wire};
 
 const NODE: &str = "beast";
 const ADDRESS: &str = "10.44.0.50";
@@ -60,12 +61,12 @@ impl Hub {
             nats_keys: Arc::new(keys()),
             bus: Arc::new(bus::Bus::new(nats.clone(), PREFIX)),
             bus_link: Arc::default(),
-            bus_access: Arc::new(crate::bus_access::Access::new(None)),
+            bus_access: Arc::new(Access::new(None)),
             wires: Arc::default(),
             presence: Presence::default(),
             locks: Default::default(),
             operation_runs: Default::default(),
-            ..(*crate::testing::state(app).await).clone()
+            ..(*crate::api::tests::state(app).await).clone()
         };
         let receipts = state.bus.setup().await.unwrap();
         let mut hub = Self {
@@ -148,7 +149,7 @@ impl Node {
         // The answer needs the Hub's records, which only its own tasks reach.
         let (asks, mut asked) = mpsc::unbounded_channel::<Asked>();
         let (state, direct) = (
-            (*crate::testing::state(app).await).clone(),
+            (*crate::api::tests::state(app).await).clone(),
             format!("quic://{}", bus.direct),
         );
         let told = Arc::clone(&certified);
@@ -182,7 +183,7 @@ impl Node {
         let routes = Router::new().route(CERTIFY_PATH, route);
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         // A bus that runs hears of the node. One that starts later gets it with the rest.
-        let records = crate::testing::state(app).await;
+        let records = crate::api::tests::state(app).await;
         bus_link::sync(&records).await.unwrap();
         let hub_key = db::hub_key::public_key().await.unwrap();
         Self {
@@ -251,7 +252,7 @@ async fn a_bus(app: &Application) -> LiveBus {
     let (node, address, now) = ("bus-holder", "10.44.0.200", Utc::now());
     db::insert_node(node, node, &[], now).await.unwrap();
     db::access::set_address(node, Some(address)).await.unwrap();
-    let state = (*crate::testing::state(app).await).clone();
+    let state = (*crate::api::tests::state(app).await).clone();
     let mut bus = LiveBus::down(&state, address).await;
     db::set_role(node, orbit_proto::BUS_ROLE, "active", now)
         .await
@@ -390,13 +391,13 @@ fn is_closed(client: &async_nats::Client) -> bool {
 /// The whole move of an agent under its node's name that knows the Hub's origin already. It stores its identity and starts again
 /// while the Hub cannot finish its part. Neither that start nor the next, nor another Hub, brings it on the bus before the name is
 /// gone. Once it moved, it starts on the bus without NATS.
-#[laravel::test(app = crate::testing::testing)]
+#[laravel::test(app = crate::app::testing)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_the_bus(
     app: Application,
 ) {
     let live = Live::boot().await;
-    let mut state = (*crate::testing::state(&app).await).clone();
+    let mut state = (*crate::api::tests::state(&app).await).clone();
     state.subject_prefix = PREFIX.into();
     let bus = LiveBus::serving(&state).await;
     let node = Node::new(&app, &bus, true).await;
@@ -475,7 +476,7 @@ async fn live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_
 }
 
 /// The Hub never sent this node an order. Its admission makes the consumer, whose own zeros let the agent leave.
-#[laravel::test(app = crate::testing::testing)]
+#[laravel::test(app = crate::app::testing)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word(app: Application) {
     let live = Live::boot().await;
@@ -493,7 +494,7 @@ async fn live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word(app: Appli
 }
 
 /// JetStream takes no consumer for a while. The node gets in all the same, and the consumer comes once it can.
-#[laravel::test(app = crate::testing::testing)]
+#[laravel::test(app = crate::app::testing)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_an_admission_does_not_wait_for_the_consumer_that_it_asks_for(app: Application) {
     let live = Live::boot().await;
@@ -521,7 +522,7 @@ async fn ping(state: &AppState, id: &str) -> JobResult {
 
 /// The Hub stops before its order is delivered, while the order runs, and before it read the receipt. Each time the next one sends
 /// the order again, and the last gets what the one run did. The agent is on the bus all the while, and leaves NATS after all of it.
-#[laravel::test(app = crate::testing::testing)]
+#[laravel::test(app = crate::app::testing)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_a_restarted_hub_gets_the_result_of_an_order_that_an_agent_finishes_as_it_leaves(
     app: Application,
@@ -591,7 +592,9 @@ async fn live_nats_a_restarted_hub_gets_the_result_of_an_order_that_an_agent_fin
 
     // The last Hub goes on with the Operation itself.
     let hub = Hub::start(&app, &live, Some(&bus)).await;
-    operations::resume(&hub.state, resumable).await.unwrap();
+    orbit_hub_core::operations::resume(&hub.state, resumable)
+        .await
+        .unwrap();
     let ended = operations::wait_settled(&hub.state, op.id, SOON).await;
     let ended = ended.unwrap();
     assert_eq!(ended.status, db::Status::Succeeded, "{ended:?}");

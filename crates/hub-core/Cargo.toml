@@ -63,8 +63,6 @@ test-fixtures = []
 [dev-dependencies]
 # What a strict node checks of a snapshot, so a derived one is one it takes.
 orbit-firewall = { path = "../firewall" }
-# The agent's own way between NATS and the message bus, against the Hub's records, callout and receipts.
-orbit-agent = { path = "../agent" }
 # A real bus server in the tests' own process.
 orbit-bus = { path = "../orbit-bus" }
 tracing-subscriber.workspace = true

@@ -1331,7 +1331,7 @@ AGENT_BUS_PROOF_LABEL = "agent bus proof"
 AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
                           ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "hub_calls", "hub_calls_tests",
                            "test_bus", "transport", "transport_tests", "ways", "ways_tests")} | {
-                              "crates/hub-core/src/agent_transport/tests.rs"} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
+                              "crates/hub/src/core_tests/core_agent_transport.rs"} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
 
 
 @dataclass(frozen=True)
@@ -1419,13 +1419,14 @@ AGENT_BUS_PROOF_SUITES = {
         target=AGENT_BINARY),
     # The agent's library against the Hub's own records, callout and receipts.
     "agent and Hub": BusSuite(
-        ("agent_transport::tests::live_nats_",),
-        ("agent_transport::tests::live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_the_bus",
-         "agent_transport::tests::live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word",
-         "agent_transport::tests::live_nats_an_admission_does_not_wait_for_the_consumer_that_it_asks_for",
-         "agent_transport::tests::"
+        ("core_tests::core_agent_transport::live_nats_",),
+        ("core_tests::core_agent_transport::"
+         "live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_the_bus",
+         "core_tests::core_agent_transport::live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word",
+         "core_tests::core_agent_transport::live_nats_an_admission_does_not_wait_for_the_consumer_that_it_asks_for",
+         "core_tests::core_agent_transport::"
          "live_nats_a_restarted_hub_gets_the_result_of_an_order_that_an_agent_finishes_as_it_leaves"),
-        package="orbit-hub-core", nats=True),
+        package="orbit-hub", target=("--bin", "orbit-hub"), nats=True),
     "uplink": bus_suite(
         "uplink", "model_access_over_the_bus_follows_notices_reconnects_and_another_hub",
         "a_credential_request_over_the_bus_gets_the_hubs_decision",

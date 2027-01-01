@@ -2701,7 +2701,8 @@ esac
             "agent ways": suite("orbit-agent", binary, "ways::tests::live_nats_", limit, "--ignored"),
             "agent start": suite("orbit-agent", binary, "ways::tests::the_bus_hears_", "ways::tests::an_agent_under_",
                                  limit),
-            "agent and Hub": suite("orbit-hub-core", library, "agent_transport::tests::live_nats_", limit, "--ignored"),
+            "agent and Hub": suite("orbit-hub", ["--bin", "orbit-hub"],
+                                   "core_tests::core_agent_transport::live_nats_", limit, "--ignored"),
             "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
             "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
                                           "executor::database::", "executor::bus::",
@@ -2754,7 +2755,8 @@ esac
                 self.assertEqual((bool(step.needs), step.kind), (server is None, "tool"))
 
     def test_the_agent_bus_proof_names_tests_that_exist(self):
-        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub-core": "hub-core"}
+        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub": "hub",
+                  "orbit-hub-core": "hub-core"}
         for name, suite in check.AGENT_BUS_PROOF_SUITES.items():
             src = check.ROOT / "crates" / crates[suite.package] / "src"
             for module in (m.removesuffix("::tests::") for m in suite.modules if m.endswith("::tests::")):

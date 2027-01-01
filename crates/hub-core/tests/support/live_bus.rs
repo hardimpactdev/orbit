@@ -107,10 +107,7 @@ impl LiveBus {
     }
 
     /// The Hub of `state` finds it too, as one that started again does.
-    #[allow(
-        dead_code,
-        reason = "orbit-hub-core alone starts a second Hub beside a bus"
-    )]
+    #[allow(dead_code, reason = "orbit-hub alone starts a second Hub beside a bus")]
     pub fn found_by(&self, state: &AppState) {
         let (address, endpoint) = &self.recorded;
         state.bus_link.listens(address, endpoint.clone());
