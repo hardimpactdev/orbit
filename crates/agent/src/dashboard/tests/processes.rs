@@ -18,6 +18,23 @@ pub(super) fn evaluate(
     t: i64,
 ) -> Option<Vec<(String, String, f64)>> {
     let number = |text: &str| text.parse::<i64>().unwrap();
+    // What is found in each short span, added up.
+    if let Some(each) = expression.strip_prefix("sum_over_time((max by") {
+        let (each, rest) = each.rsplit_once(")[").unwrap();
+        let (length, step) = rest.strip_suffix("ms])")?.split_once("ms:")?;
+        let (length, step) = (number(length), number(step));
+        let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+        for tick in (t - length).div_euclid(step) + 1..=t.div_euclid(step) {
+            for (_, place, count) in evaluate(world, &format!("max by{each}"), tick * step)? {
+                *sums.entry(place).or_default() += count;
+            }
+        }
+        let sums = sums.into_iter();
+        return Some(
+            sums.map(|(place, sum)| ("process, node".into(), place, sum))
+                .collect(),
+        );
+    }
     let highest = |samples: &[(i64, f64)]| samples.iter().map(|one| one.1).reduce(f64::max);
     // What one function finds in the samples of a series.
     let apply = |expression: &str, samples: &[(i64, f64)]| -> Option<f64> {
@@ -64,30 +81,33 @@ pub(super) fn evaluate(
             Some(part) => {
                 let (own, label) = part.split_once(", \"process\", \"$1\", \"").unwrap();
                 let (label, rest) = label.split_once("\", \"").unwrap();
-                assert_eq!(rest, ".*orbit-process-([0-9]+)-[^/]+\")");
-                (own, Some(label))
+                // Prometheus matches all of a value.
+                let pattern = rest.strip_suffix("\")").unwrap();
+                (
+                    own,
+                    Some((label, Regex::new(&format!("^(?:{pattern})$")).unwrap())),
+                )
             }
         };
         for (series, samples) in world.select(selector.find(own).unwrap().as_str()) {
             let Some(value) = apply(own, samples) else {
                 continue;
             };
-            let whose = match named {
+            let whose = match &named {
                 None => label(series, labels),
-                Some(name) => {
+                Some((name, pattern)) => {
                     let name = label(series, name);
-                    let (_, rest) = name.rsplit_once("orbit-process-").unwrap();
-                    rest.split_once('-').unwrap().0.to_owned()
+                    pattern.captures(&name).expect("an ID")[1].to_owned()
                 }
             };
             let place = format!("{whose}\n{}", label(series, "node"));
-            let held = found
-                .entry(place)
-                .or_insert(if by == "sum" { 0.0 } else { value });
-            *held = if by == "sum" {
-                *held + value
-            } else {
-                held.max(value)
+            let held = found.entry(place).or_insert(match by {
+                "max" => value,
+                _ => 0.0,
+            });
+            *held = match by {
+                "max" => held.max(value),
+                _ => *held + value,
             };
         }
     }
@@ -441,6 +461,16 @@ async fn successors(backend: Backend) {
         values(&reply, 1),
         some([[0.0, 1.0], [0.5, 0.5], [1000.0, 3000.0]])
     );
+    // Ten scrapes of the hour had the old container and fifty the new one.
+    for level in [&one(&reply, 1).cpu, &one(&reply, 1).memory] {
+        for window in [&level.compared.previous, &level.compared.current] {
+            assert_eq!(why(window), [], "{window:?}");
+        }
+    }
+    assert_eq!(leaders(&reply.cpu)[0], 1);
+    let hour = bucket(&reply.cpu[0].series, "2026-12-29T20:00:00Z");
+    assert!(near(hour.0, 0.5));
+    assert_eq!((hour.1, hour.2), (Coverage::Complete, vec![]));
     assert_eq!(values(&reply, 2)[0], [Some(0.0), Some(2.0)]);
     assert_eq!(one(&reply, 2).restarts.current.coverage, Coverage::Complete);
     let fresh = values(&reply, 4);
@@ -455,6 +485,85 @@ async fn successors(backend: Backend) {
         "the removed one is in no total"
     );
     assert!(reply.series[0].change.is_some());
+}
+
+/// Two containers of a Process that are there at once are one scrape, so they do not hide that half an hour has none. cAdvisor says
+/// when it measured, which moves by seconds around the full minute and takes nothing away.
+async fn overlaps(backend: Backend) {
+    let mut fleet = Fleet::new(&[("2026-12-30T01:00:00Z", "2026-12-30T02:30:00Z")]);
+    for (at, time) in fleet.world.scrapes.iter_mut().enumerate() {
+        *time += if at % 2 == 0 { -14 } else { -20 };
+    }
+    let fleet = fleet
+        .with(&cache(1, "a1"))
+        .measured(&cache(1, "b2"))
+        .with(&cache(2, "c3"));
+    let source = backend.store(fleet.world).await;
+    let of = [process(1, None), process(2, None)];
+    let reply = asked(&source, &ask(Period::Day, of)).await;
+    let rows = reply.cpu.iter().chain(&reply.memory);
+    for row in rows.map(|row| &row.series) {
+        for (hour, why) in [
+            ("2026-12-29T23:00:00Z", &[][..]),
+            ("2026-12-30T02:00:00Z", &[Reason::MissedScrapes]),
+            ("2026-12-30T03:00:00Z", &[]),
+        ] {
+            let (value, _, reasons) = bucket(row, hour);
+            assert_eq!((value.is_some(), &*reasons), (true, why), "{hour}");
+        }
+    }
+    assert_eq!((reply.cpu.len(), reply.memory.len()), (2, 2));
+}
+
+/// A name can look like the start of another Process. The ID is the first one, of a container as of a unit.
+async fn names(backend: Backend) {
+    let named = |runs: Runs, own: &str, name: &str| Runs {
+        group: runs.group.replace(own, name),
+        ..runs
+    };
+    let late = ("2026-12-29T20:00:00Z", "2027-02-01T00:00:00Z");
+    let fleet = Fleet::new(&[])
+        .with(&Runs {
+            cpu: 0.5,
+            memory: 5000.0,
+            ..named(cache(1, "a1"), "-1-cache", "-1-orbit-process-2-worker")
+        })
+        .with(&Runs {
+            there: late,
+            ..cache(2, "b2")
+        })
+        .with(&Runs {
+            cpu: 0.75,
+            memory: 7000.0,
+            ..named(queue(42, 3), "-3-queue", "-3-orbit-process-4-worker")
+        })
+        .with(&Runs {
+            there: late,
+            ..queue(42, 4)
+        });
+    let source = backend.store(fleet.world).await;
+    let of = [(1, None), (2, None), (3, Some(42)), (4, Some(42))];
+    let of = of.map(|(id, instance)| process(id, instance));
+    let reply = asked(&source, &ask(Period::Day, of)).await;
+    for (id, cpu, memory, why_not) in [
+        (1, 0.5, 5000.0, &[][..]),
+        (2, 0.25, 1000.0, &[Reason::Absent]),
+        (3, 0.75, 7000.0, &[]),
+        (4, 0.25, 1000.0, &[Reason::Absent]),
+    ] {
+        let found = values(&reply, id);
+        assert_eq!(
+            (found[1][1], found[2][1]),
+            (Some(cpu), Some(memory)),
+            "{id}"
+        );
+        let one = one(&reply, id);
+        assert_eq!(why(&one.cpu.compared.current), why_not, "{id}");
+        assert_eq!(why(&one.memory.compared.current), why_not, "{id}");
+    }
+    assert_eq!(leaders(&reply.cpu), [3, 1, 2, 4]);
+    assert_eq!(leaders(&reply.memory), [3, 1, 2, 4]);
+    assert_eq!(listed(&reply), [3, 1, 2, 4]);
 }
 
 /// What nobody measured is a gap that says why, and never zero.
@@ -577,6 +686,16 @@ async fn a_process_goes_on_and_has_nothing_of_a_removed_one() {
 }
 
 #[tokio::test]
+async fn a_process_has_all_scrapes_of_its_containers_and_each_once() {
+    overlaps(Backend::StandIn).await;
+}
+
+#[tokio::test]
+async fn a_process_is_told_by_the_first_id_in_its_name() {
+    names(Backend::StandIn).await;
+}
+
+#[tokio::test]
 async fn processes_that_nobody_measured_are_gaps() {
     gaps(Backend::StandIn).await;
     begins(Backend::StandIn).await;
@@ -587,7 +706,14 @@ async fn processes_that_nobody_measured_are_gaps() {
 #[ignore = "runs a real Prometheus"]
 async fn processes_are_the_same_from_a_real_prometheus() {
     let real = Backend::Prometheus;
-    futures::join!(totals(real), successors(real), gaps(real), begins(real));
+    futures::join!(
+        totals(real),
+        successors(real),
+        overlaps(real),
+        names(real),
+        gaps(real),
+        begins(real)
+    );
 }
 
 /// At most fifty are listed, with all who lead in restarts, CPU or memory. All are in the total, and however many there are, the node
@@ -650,7 +776,11 @@ async fn one_query_about_processes_that_fails_takes_only_its_own_numbers() {
             [true, true, false],
             [true, true, false],
         ),
-        ("last_over_time(", [false, true, true], [false, true, true]),
+        (
+            "last_over_time(orbit_process",
+            [false, true, true],
+            [false, true, true],
+        ),
         // Without the looks nobody knows whether an Instance slept.
         (
             "count_over_time(orbit_process",

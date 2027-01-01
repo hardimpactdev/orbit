@@ -40,6 +40,8 @@ const MAX_SERIES: usize = 4000;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// How long the spans are whose mean CPU is taken, in milliseconds.
 const MEAN: i64 = 5 * SCRAPE;
+/// How long the spans are whose scrapes are counted. In one in which a container took over, at most one of three is lost.
+const COUNTED: i64 = 3 * SCRAPE;
 
 /// What one machine has of a Process, or of a job, at the end of each hour in milliseconds.
 struct Line {
@@ -175,10 +177,18 @@ fn selectors(query: &Query, name: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The highest that `of` finds in the series `name`, by Process and machine.
+///
+/// The ID is the first one in the name of a container or a unit: what follows is the name of the Process, which can look the same.
 fn by_process(query: &Query, name: &str, of: impl Fn(&str) -> String) -> String {
     let parts = selectors(query, name).into_iter().map(|(label, series)| {
+        let unit = format!("/[^/]+{PROCESS_UNIT}");
+        let start = if label == "id" {
+            &*unit
+        } else {
+            "orbit-process-"
+        };
         format!(
-            "label_replace({}, \"process\", \"$1\", \"{label}\", \".*orbit-process-([0-9]+)-[^/]+\")",
+            "label_replace({}, \"process\", \"$1\", \"{label}\", \"{start}([0-9]+)-.+\")",
             of(&series)
         )
     });
@@ -316,10 +326,13 @@ async fn levels(prometheus: &Prometheus<'_>, query: &Query, name: &str) -> Resul
             format!("max_over_time(rate({series}[{range}ms])[{length}ms:{MEAN}ms])")
         })
     };
+    // A Process can have had several containers, one after the other or for a while at once. So the scrapes of each short span are
+    // those of the one that has most, and the spans add up.
     let scrapes = |length: i64| {
-        by_process(query, name, |series| {
-            format!("count_over_time({series}[{length}ms])")
-        })
+        let span = by_process(query, name, |series| {
+            format!("count_over_time({series}[{COUNTED}ms])")
+        });
+        format!("sum_over_time(({span})[{length}ms:{COUNTED}ms])")
     };
     let (highest, scrapes) = try_join!(
         hourly(prometheus, query, "process", highest),

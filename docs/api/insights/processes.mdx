@@ -142,12 +142,12 @@ This caller reaches a Process in an Instance, and one with the same name in an I
 | `ref`, `name` | The Process. Several can have the same name. |
 | `target`, `target_name`, `place` | The Instance or node that has it, its name, and the slug of the Instance's Project or the name of the node. |
 | `restarts` | How often systemd or Docker started it again after it ended by itself, with an error or without. A start, stop, restart, update or deploy by Orbit is not in it, as [no counter](/concepts/metrics#processes) tells these apart by Process. |
-| `process_cpu` | A share of one core: `1` is one core that is always busy, and more than `1` is more than one core. Each value is the highest mean of five minutes in the bucket. |
+| `process_cpu` | A share of one core: `1` is one core that is always busy, and more than `1` is more than one core. Each value is the highest mean of five minutes in the bucket. Around a restart or a new container this mean is an estimate that is mostly too low: nobody measures between the last scrape of the old run and the first of the new one, and each container has a mean of its own. `coverage` does not show that. |
 | `process_memory` | Bytes in use that cannot be reclaimed easily, the highest of each bucket. |
 | `at` | The start of the hour that the highest value of the current window is in, or `null` without one. |
 | `change` | Windows compare when at least 95% of the hours of both have a number and lack no scrapes. An hour in which a Process was away for a part counts. The change is between those hours. |
 
-A Process keeps its numbers when it restarts, when its container or Instance is replaced, and when it gets another name. A removed Process is not listed, and its numbers are in no total. A new one with the same name has none of them.
+A Process keeps its numbers when it restarts, when its container or Instance is replaced, and when it gets another name. In an hour in which its container was replaced, the scrapes of both count, and those that had both count once. A removed Process is not listed, and its numbers are in no total. A new one with the same name has none of them.
 
 CPU and memory come from [cAdvisor](/concepts/metrics#container-metrics), for Docker Processes and for those inside Instances. Those inside Instances begin with the release that added this read, once Prometheus [has the rule](/concepts/metrics#apply-it-to-a-node) that keeps them. Nobody measures the systemd Processes that a node itself owns over time: they have restarts only. A program that Orbit does not manage is not here.
 
