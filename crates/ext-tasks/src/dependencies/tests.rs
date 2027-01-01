@@ -31,7 +31,8 @@ async fn backlog(project_id: i64) -> i64 {
     project(project_id).await;
     let created = tasks::create(
         None,
-        &json!({"project_id": project_id, "title": "Work", "brief": READY, "objectives": command()}),
+        &json!({"project_id": project_id, "title": "Work", "brief": READY, "objectives": command(),
+                "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()}}),
     )
     .await
     .unwrap();
@@ -675,7 +676,15 @@ async fn a_blocker_deleted_with_its_project_stays_gone_when_a_new_task_takes_its
 async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
+    let draft = |title| {
+        json!({
+            "project_id": 1,
+            "title": title,
+            "brief": READY,
+            "objectives": command(),
+            "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()},
+        })
+    };
     let first = tasks::create(None, &draft("First")).await.unwrap()["id"]
         .as_i64()
         .unwrap();
@@ -740,7 +749,15 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
 async fn queued_task_edit_restart_promotes_only_requested_clean_drafts_once(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
+    let draft = |title| {
+        json!({
+            "project_id": 1,
+            "title": title,
+            "brief": READY,
+            "objectives": command(),
+            "owner": {"environment_id": "env", "thread_id": uuid::Uuid::new_v4().to_string()},
+        })
+    };
     let ordinary = tasks::create(None, &draft("Ordinary")).await.unwrap();
     let mut requested = Vec::new();
     for title in ["Pending", "Changes", "Invalid"] {

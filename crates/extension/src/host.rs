@@ -1087,6 +1087,24 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Creates or replays an idle owner thread on a registered host Conn Server.
+    fn task_owner_thread(
+        &self,
+        call: orbit_proto::rpc::TaskOwnerThread,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskOwnerThreadReply>>;
+    /// Whether a host Conn Server has registered this environment.
+    fn host_conn_environment_exists<'a>(
+        &'a self,
+        environment_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+    /// Files an owner thread in the caller's transaction.
+    fn file_owner_thread<'a>(
+        &'a self,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        project_id: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Sends one task event to the Conn Server that serves its environment, on a node or in a running Instance. Never
     /// starts an Instance. A node that is unknown, offline or too old answers
     /// [`orbit_proto::rpc::TaskDeliverReply::Retryable`].

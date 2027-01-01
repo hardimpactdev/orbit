@@ -1,0 +1,28 @@
+sequenceDiagram
+  %% command: task-orchestrator:show
+  %% kind: tasks.orchestrator
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Hub<br/>tasks extension
+  participant D as Database<br/>Hub settings
+  C->>G: task-orchestrator:show or task-orchestrator:update<br/>GET or PATCH /api/v1/task-orchestrator
+  alt Hub access denied
+    G--xC: 403 Forbidden
+  else tasks disabled
+    G--xC: 409 extension.disabled
+  else GET
+    G->>D: Read the Hub selection
+    G-->>C: 200 OK · selection or null
+  else PATCH
+    G->>D: Validate registered host and model selection or clear
+    alt invalid input
+      G--xC: 422 validation_failed
+    else valid
+      G->>D: Save or clear the selection and release orchestrator waits
+      G-)G: After commit resume requested starts in ready order
+      G-->>C: 200 OK · selection or null
+    end
+  end

@@ -522,6 +522,8 @@
               "api/task/model-set",
               "api/task-models/show",
               "api/task-models/update",
+              "api/task-orchestrator/show",
+              "api/task-orchestrator/update",
               "api/task/destroy",
               "api/task/start",
               "api/task/turn",
