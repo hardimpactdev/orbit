@@ -162,6 +162,10 @@ struct GitHub {
     target_reads: usize,
     /// The queue events of each pull request, oldest first, as `QueueTarget` answers them.
     timeline: HashMap<u64, Vec<Value>>,
+    /// Explicit draft timeline events (`ConvertToDraftEvent` / `ReadyForReviewEvent`) for `DraftOrigin`.
+    draft_events: HashMap<u64, Vec<Value>>,
+    /// Pull requests opened directly as drafts (empty `DraftOrigin` timeline rather than simulated human redraft).
+    opened_as_draft: std::collections::HashSet<u64>,
     /// Pauses this `QueueTarget` read, counted from one, while a test changes GitHub or the Hub.
     pause_target: Option<(
         usize,
@@ -887,15 +891,45 @@ async fn graphql(
         return queue_target(&github, &body["variables"]).await;
     }
     let mut github = github.lock().unwrap();
+    if query.contains("query DraftOrigin") {
+        let number = pr_number(&body["variables"]["id"]);
+        let is_draft = github
+            .pulls
+            .get(&number)
+            .and_then(|pr| pr["draft"].as_bool())
+            .unwrap_or(false);
+        let nodes = if let Some(events) = github.draft_events.get(&number) {
+            events.last().cloned().into_iter().collect::<Vec<_>>()
+        } else if is_draft && !github.opened_as_draft.contains(&number) {
+            // Existing fixtures create ready PRs via `pull_json` and mutate `pull["draft"] = true`
+            // directly to simulate a human redraft.
+            vec![json!({"__typename": "ConvertToDraftEvent", "actor": {"__typename": "User"}})]
+        } else {
+            Vec::new()
+        };
+        return Json(json!({"data": {"node": {
+            "isDraft": is_draft,
+            "timelineItems": {"nodes": nodes}
+        }}}));
+    }
     let draft = query.contains("convertPullRequestToDraft");
     if draft || query.contains("markPullRequestReadyForReview") {
         let number = pr_number(&body["variables"]["id"]);
         github.ready_calls += usize::from(!draft);
-        let pull = github.pulls.get_mut(&number).unwrap();
-        assert_ne!(pull["draft"], draft);
-        pull["draft"] = json!(draft);
+        let (head, is_draft) = {
+            let pull = github.pulls.get_mut(&number).unwrap();
+            assert_ne!(pull["draft"], draft);
+            pull["draft"] = json!(draft);
+            (pull["head"]["sha"].clone(), draft)
+        };
+        let event = if is_draft {
+            json!({"__typename": "ConvertToDraftEvent", "actor": {"__typename": "Bot", "databaseId": 18}})
+        } else {
+            json!({"__typename": "ReadyForReviewEvent"})
+        };
+        github.draft_events.entry(number).or_default().push(event);
         return Json(
-            json!({"data":{"change":{"pullRequest":{"headRefOid":pull["head"]["sha"],"isDraft":draft}}}}),
+            json!({"data":{"change":{"pullRequest":{"headRefOid":head,"isDraft":is_draft}}}}),
         );
     }
     if query.contains("query QueueEntry") {

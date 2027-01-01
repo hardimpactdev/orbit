@@ -843,3 +843,94 @@ async fn closes_a_pull_request_and_reports_githubs_refusal() {
         Err(Error::Http(StatusCode::NOT_FOUND))
     );
 }
+
+#[tokio::test]
+async fn draft_origin_distinguishes_bot_drafts_from_external_redrafts() {
+    let reply = std::sync::Arc::new(std::sync::Mutex::new(json!({})));
+    let answered = std::sync::Arc::clone(&reply);
+    let mock = Server::start(Router::new().route(
+        "/graphql",
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                app_headers(&headers);
+                assert_eq!(body["variables"], json!({"id": "PR_42"}));
+                let query = body["query"].as_str().unwrap();
+                assert!(query.contains("CONVERT_TO_DRAFT_EVENT"));
+                assert!(query.contains("READY_FOR_REVIEW_EVENT"));
+                Json(answered.lock().unwrap().clone())
+            },
+        ),
+    ))
+    .await;
+    let client = mock.client("");
+    let pull = PullRequest {
+        number: 42,
+        node_id: "PR_42".into(),
+        user: Actor {
+            id: 18,
+            login: "orbit[bot]".into(),
+            kind: "Bot".into(),
+        },
+        head: Branch {
+            sha: HEAD.into(),
+            name: "task-42".into(),
+            repo: None,
+        },
+        base: Branch {
+            sha: HEAD.into(),
+            name: "main".into(),
+            repo: None,
+        },
+        state: "open".into(),
+        draft: true,
+        merged: false,
+        merged_at: None,
+        merge_commit_sha: None,
+        mergeable: Some(true),
+        changed_files: None,
+    };
+
+    let cases = [
+        (
+            json!({"data": {"node": {"isDraft": false, "timelineItems": {"nodes": []}}}}),
+            Ok(DraftOrigin::Ready),
+        ),
+        (
+            json!({"data": {"node": {"isDraft": true, "timelineItems": {"nodes": []}}}}),
+            Ok(DraftOrigin::OpenedAsDraft),
+        ),
+        (
+            json!({"data": {"node": {"isDraft": true, "timelineItems": {"nodes": [
+                {"__typename": "ConvertToDraftEvent", "actor": {"__typename": "Bot", "databaseId": 331_678_173}}
+            ]}}}}),
+            Ok(DraftOrigin::ConvertedByBot(331_678_173)),
+        ),
+        (
+            json!({"data": {"node": {"isDraft": true, "timelineItems": {"nodes": [
+                {"__typename": "ConvertToDraftEvent", "actor": {"__typename": "User"}}
+            ]}}}}),
+            Ok(DraftOrigin::External),
+        ),
+        (
+            json!({"data": {"node": {"isDraft": true, "timelineItems": {"nodes": [
+                {"__typename": "ConvertToDraftEvent", "actor": null}
+            ]}}}}),
+            Ok(DraftOrigin::External),
+        ),
+        (
+            json!({"data": {"node": {"isDraft": true, "timelineItems": {"nodes": [
+                {"__typename": "ReadyForReviewEvent"}
+            ]}}}}),
+            Ok(DraftOrigin::External),
+        ),
+        (
+            json!({"errors": [{"message": "rate limited"}]}),
+            Err(Error::GraphQl),
+        ),
+        (json!({"data": {"node": null}}), Err(Error::Response)),
+    ];
+    for (payload, expected) in cases {
+        *reply.lock().unwrap() = payload;
+        assert_eq!(client.draft_origin(&pull).await, expected);
+    }
+}
