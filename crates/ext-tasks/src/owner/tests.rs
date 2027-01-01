@@ -7,7 +7,13 @@ use laravel::Application;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::workflow::wake_tests::{Fake, HEAD, app, fake};
+use crate::{
+    maintenance::settings,
+    model::{AttentionReason, HoldReason},
+    problem,
+    workflow::wake_tests::{BASE, Fake, HEAD, app, fake},
+};
+use uuid::Uuid;
 
 const READY: &str = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
 
@@ -184,8 +190,6 @@ async fn the_owner_is_a_whole_pair_and_can_be_bound_later(_app: Application) {
 
 #[laravel::test(app = app)]
 async fn a_new_task_takes_its_projects_mode_and_manual_is_the_default(_app: Application) {
-    use crate::maintenance::settings;
-
     let manual = create(json!({})).await;
     assert_eq!(tasks::show(manual).await.unwrap()["mode"], "manual");
     assert_eq!(settings::show(1).await.unwrap()["task_mode"], "manual");
@@ -710,6 +714,431 @@ async fn reassigning_a_linux_capacity_waiter_to_a_busy_owner_releases_its_node_r
     assert!(crate::queue::linux_epoch().await > before);
     assert_eq!(woken(&fake), [93]);
     assert!(store::wake_requested(second).await.unwrap());
+}
+
+async fn publish_pr(task: i64, number: u64) {
+    sql("INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(
+            json!({
+                "number": number,
+                "url": format!("https://github.com/acme/shop/pull/{number}"),
+                "commit": HEAD
+            })
+            .to_string(),
+        )
+        .bind(store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn an_unmerged_published_pr_on_auto_merge_on_blocks_new_todo_start_but_allows_wakes(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    project().await;
+    settings::update(1, json!({"auto_merge": "on"}).as_object().unwrap())
+        .await
+        .unwrap();
+    let first = create(json!({"owner": thread("a")})).await;
+    let sibling = create(json!({"owner": thread("a")})).await;
+    running(first, 91).await;
+    running(sibling, 92).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 92).await;
+    run(
+        "UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1",
+        first,
+    )
+    .await;
+    publish_pr(first, 7).await;
+
+    let second = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    let other = create(json!({"owner": thread("b"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(second).await, BUSY);
+    assert_eq!(
+        holder(&tasks::find(second).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        holder(&tasks::find(sibling).await.unwrap(), Asks::Wake)
+            .await
+            .unwrap(),
+        None,
+        "an open published PR never blocks another parked task from waking"
+    );
+    assert_eq!(
+        fake.clone_calls(),
+        1,
+        "only the other owner's task claims a slot"
+    );
+    assert_ne!(waits(other).await, BUSY);
+
+    // Completing the merged PR frees the owner's slot and starts the waiting `todo` task.
+    sql("UPDATE tasks SET merge_commit_sha = ?2, merged_at = created_at, status = 'completed', ended_at = created_at WHERE id = ?1")
+        .unwrap()
+        .bind(first)
+        .bind(HEAD)
+        .statement()
+        .await
+        .unwrap();
+    let owner = tasks::find(first).await.unwrap().owner.unwrap();
+    merged(&fake.host(), &owner).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 2);
+    assert_ne!(waits(second).await, BUSY);
+}
+
+#[laravel::test(app = app)]
+async fn disabling_auto_merge_releases_waiting_for_review_pr_from_holding_owners_slot(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    project().await;
+    settings::update(1, json!({"auto_merge": "on"}).as_object().unwrap())
+        .await
+        .unwrap();
+    let first = create(json!({"owner": thread("a")})).await;
+    running(first, 91).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    run(
+        "UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1",
+        first,
+    )
+    .await;
+    publish_pr(first, 8).await;
+
+    let second = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(second).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
+
+    settings::update(1, json!({"auto_merge": "off"}).as_object().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        holder(&tasks::find(second).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        None
+    );
+    resume_free(&fake.host()).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(waits(second).await, BUSY);
+}
+
+#[laravel::test(app = app)]
+async fn a_completed_auto_merge_off_task_with_published_pr_never_holds_owners_slot(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let first = create(json!({"owner": thread("a")})).await;
+    publish_pr(first, 9).await;
+    run(
+        "UPDATE tasks SET status = 'completed', ended_at = created_at, merged_at = NULL WHERE id = ?1",
+        first,
+    )
+    .await;
+
+    let second = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(
+        holder(&tasks::find(second).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(waits(second).await, BUSY);
+}
+
+#[laravel::test(app = app)]
+async fn a_parked_published_pr_with_attention_conflict_or_unparked_gate_blocks_new_todo_start(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let first = create(json!({"owner": thread("a")})).await;
+    let sibling = create(json!({"owner": thread("a")})).await;
+    running(first, 91).await;
+    running(sibling, 92).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 92).await;
+    run(
+        "UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1",
+        first,
+    )
+    .await;
+    publish_pr(first, 10).await;
+
+    // 1. Non-owner `needs_attention` on a published PR holds the slot against new `todo` starts.
+    crate::flag_attention(first, AttentionReason::CheckFailed, Some("CI failed"))
+        .await
+        .unwrap();
+    let second = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(second).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
+    assert_eq!(
+        holder(&tasks::find(sibling).await.unwrap(), Asks::Wake)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Owner-unreachable attention alone does not hold the slot.
+    run(
+        "UPDATE tasks SET attention_reason = 'owner_thread_missing' WHERE id = ?1",
+        first,
+    )
+    .await;
+    assert_eq!(
+        holder(&tasks::find(second).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Restoring `check_failed` and clearing attention via `clear_attention` resumes the waiting `todo` task.
+    crate::flag_attention(first, AttentionReason::CheckFailed, Some("CI failed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        holder(&tasks::find(second).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    crate::clear_attention(first).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    assert_ne!(waits(second).await, BUSY);
+
+    // Park `second` out of the way by completing it so we can test conflicts and gates cleanly.
+    run(
+        "UPDATE tasks SET status = 'completed', ended_at = created_at WHERE id = ?1",
+        second,
+    )
+    .await;
+
+    // 2. Active conflict round holds the slot until completed.
+    sql("INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id, source, request_id, created_at)
+         VALUES (?1, 10, ?2, ?3, 'main', ?4, 'event', ?4, ?5)")
+        .unwrap()
+        .bind(first)
+        .bind(HEAD)
+        .bind(BASE)
+        .bind(Uuid::new_v4().to_string())
+        .bind(store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let third = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(third).await, BUSY);
+    assert_eq!(fake.clone_calls(), 1);
+    run(
+        "UPDATE task_conflict_rounds SET completed_at = created_at WHERE task_id = ?1",
+        first,
+    )
+    .await;
+    assert_eq!(
+        holder(&tasks::find(third).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 3. Conflict `merge_hold` holds the slot even without a `task_instances` row; settling to `None` resumes `todo`.
+    problem::settle(
+        first,
+        problem::Decision::Conflict,
+        Some(HoldReason::ConflictInstance),
+    )
+    .await
+    .unwrap();
+    run("DELETE FROM task_instances WHERE task_id = ?1", first).await;
+    assert_eq!(
+        holder(&tasks::find(third).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    problem::settle(first, problem::Decision::Conflict, None)
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 2);
+    assert_ne!(waits(third).await, BUSY);
+
+    run(
+        "UPDATE tasks SET status = 'completed', ended_at = created_at WHERE id = ?1",
+        third,
+    )
+    .await;
+
+    // 4. An unparked `post_publish_attention` gate (e.g. idle auto-park) holds the slot, while explicit `task:park`
+    // (`parked_by_user: true`) releases it.
+    let unparked_gate = json!({
+        "gate": {
+            "kind": "post_publish_attention",
+            "since": "2026-01-01T00:00:00Z",
+            "idle_since": "2026-01-01T00:00:00Z"
+        }
+    })
+    .to_string();
+    sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(first)
+        .bind(unparked_gate)
+        .statement()
+        .await
+        .unwrap();
+    let fourth = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(fourth).await, BUSY);
+    assert_eq!(fake.clone_calls(), 2);
+
+    let parked_gate = json!({
+        "gate": {
+            "kind": "post_publish_attention",
+            "since": "2026-01-01T00:00:00Z",
+            "idle_since": "2026-01-01T00:00:00Z",
+            "parked_by_user": true
+        }
+    })
+    .to_string();
+    sql("UPDATE task_workflows SET state = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(first)
+        .bind(parked_gate)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(
+        holder(&tasks::find(fourth).await.unwrap(), Asks::Start)
+            .await
+            .unwrap(),
+        None
+    );
+    resume_free(&fake.host()).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 3);
+    assert_ne!(waits(fourth).await, BUSY);
+}
+
+#[laravel::test(app = app)]
+async fn published_pr_wake_takes_priority_over_older_unpublished_wake_and_todo_on_linux(
+    _app: Application,
+) {
+    let fake = fake("asleep").await;
+    let active = create(json!({"owner": thread("a")})).await;
+    let unpublished = create(json!({"owner": thread("a")})).await;
+    let published = create(json!({"owner": thread("a")})).await;
+    running(active, 90).await;
+    running(unpublished, 91).await;
+    running(published, 92).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 91).await;
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 92).await;
+    publish_pr(published, 11).await;
+    crate::flag_attention(published, AttentionReason::CheckFailed, Some("CI failed"))
+        .await
+        .unwrap();
+
+    let queued_todo = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(queued_todo).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
+
+    // Unpublished task requested its wake earlier than the published PR.
+    run(
+        "UPDATE task_instances SET wake_requested_at = '2026-01-01 00:00:01+00:00' WHERE task_id = ?1",
+        unpublished,
+    )
+    .await;
+    run(
+        "UPDATE task_instances SET wake_requested_at = '2026-01-01 00:00:02+00:00' WHERE task_id = ?1",
+        published,
+    )
+    .await;
+    crate::wake::drain_linux(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), Vec::<i64>::new());
+    assert_eq!(
+        tasks::show(unpublished).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+    assert_eq!(
+        tasks::show(published).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+
+    // Once `active` parks, the published PR wakes ahead of both the older unpublished wake and `queued_todo`.
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 90).await;
+    resume_free(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    lifecycle::starts_settled().await;
+    assert_eq!(woken(&fake), [92]);
+    assert!(!store::wake_requested(published).await.unwrap());
+    assert!(store::wake_requested(unpublished).await.unwrap());
+    assert_eq!(
+        tasks::show(unpublished).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+    assert_eq!(waits(queued_todo).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
+}
+
+#[laravel::test(app = app)]
+async fn published_pr_wake_takes_priority_over_older_unpublished_wake_on_mac(_app: Application) {
+    let fake = fake("asleep").await;
+    let active = create(json!({"owner": thread("a")})).await;
+    running(active, 90).await;
+    let (unpublished, published) = two_sleepers(&fake, Platform::Mac).await;
+    publish_pr(published, 12).await;
+    crate::flag_attention(published, AttentionReason::CheckFailed, Some("CI failed"))
+        .await
+        .unwrap();
+
+    let queued_todo = create(json!({"owner": thread("a"), "status": "todo"})).await;
+    settled(&fake).await;
+    assert_eq!(waits(queued_todo).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
+
+    run(
+        "UPDATE task_instances SET wake_requested_at = '2026-01-01 00:00:01+00:00' WHERE task_id = ?1",
+        unpublished,
+    )
+    .await;
+    run(
+        "UPDATE task_instances SET wake_requested_at = '2026-01-01 00:00:02+00:00' WHERE task_id = ?1",
+        published,
+    )
+    .await;
+    crate::wake::drain_mac(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    assert_eq!(woken(&fake), Vec::<i64>::new());
+
+    // Once `active` parks, the published PR wins the Mac wake deterministically over the older unpublished wake.
+    run("UPDATE instances SET power = 'asleep' WHERE id = ?1", 90).await;
+    resume_free(&fake.host()).await.unwrap();
+    quiet(&fake).await;
+    lifecycle::starts_settled().await;
+    assert_eq!(woken(&fake), [92]);
+    assert!(!store::wake_requested(published).await.unwrap());
+    assert!(store::wake_requested(unpublished).await.unwrap());
+    assert_eq!(
+        tasks::show(unpublished).await.unwrap()["wake_waiting"]["code"],
+        BUSY
+    );
+    assert_eq!(waits(queued_todo).await, BUSY);
+    assert_eq!(fake.clone_calls(), 0);
 }
 
 #[path = "orchestrator_tests.rs"]

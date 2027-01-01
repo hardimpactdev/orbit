@@ -176,7 +176,7 @@ pub(crate) async fn record_prior_reviewer(
 /// Retain the publication that ended a round, including a checked successor
 /// that needs new pins before it can finish review.
 pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) -> HostResult<()> {
-    store::sql(
+    let updated = store::sql(
         "UPDATE task_conflict_rounds SET published = ?4, completed_at = ?5
          WHERE task_id = ?1 AND head = ?2 AND base = ?3 AND completed_at IS NULL",
     )?
@@ -185,9 +185,12 @@ pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) 
     .bind(round.base.as_str())
     .bind(published.as_str())
     .bind(store::ts(Utc::now()))
-    .statement()
+    .update()
     .await
     .map_err(database_error)?;
+    if updated > 0 {
+        crate::owner::resume_after_commit().await?;
+    }
     Ok(())
 }
 

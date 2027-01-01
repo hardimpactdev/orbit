@@ -476,6 +476,7 @@ pub(crate) async fn observe_head(task: i64, head: &Commit) -> HostResult<()> {
     tasks::transaction(async {
         if store::observe_head(task, head.as_str()).await? {
             workflow::changed(task).await?;
+            crate::owner::resume_after_commit().await?;
         }
         Ok(())
     })
@@ -495,6 +496,9 @@ pub(crate) async fn settle(
         };
         if changed {
             workflow::changed(task).await?;
+            if hold.is_none() {
+                crate::owner::resume_after_commit().await?;
+            }
         }
         Ok(())
     })

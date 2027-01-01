@@ -8,7 +8,7 @@
 //! start that gives up its [`Claim`] without an Instance. The Hub's start resumes every requested start, which asks again.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -130,19 +130,47 @@ pub(crate) async fn claim(task: i64) -> Claim {
     Claim { claims, task }
 }
 
-/// Whether open task `t` holds a slot: `?1` are the [`Claims`], and `?2` counts a wake that was only asked for.
+/// Whether open task `t` holds its owner's slot: `?1` are the [`Claims`], and `?2` is true for a new `todo` start
+/// (`Asks::Start`), which must also wait behind any pending wake or open published pull request that still needs
+/// attention or awaits merge under `auto_merge = 'on'`.
 macro_rules! holds_slot {
     () => {
-        "FROM tasks t JOIN task_instances b ON b.task_id = t.id
+        "FROM tasks t LEFT JOIN task_instances b ON b.task_id = t.id
          LEFT JOIN instances i ON i.id = b.instance_id
          WHERE t.parent_id IS NULL AND t.ended_at IS NULL
-           AND CASE WHEN t.id IN (SELECT value FROM json_each(?1)) THEN 1
-                    WHEN b.instance_id IS NULL
-                    THEN b.active_owner IS NOT NULL AND b.start_requested_at IS NOT NULL
-                         AND (b.waiting_code IS NULL OR b.slot_taken_at IS NOT NULL)
-                    ELSE i.power <> 'asleep' OR EXISTS (SELECT 1 FROM operations o
-                             WHERE o.id = b.wake_operation_id AND o.status IN ('queued', 'running'))
-                         OR (?2 AND b.wake_requested_at IS NOT NULL) END "
+           AND (
+             CASE WHEN t.id IN (SELECT value FROM json_each(?1)) THEN 1
+                  WHEN b.instance_id IS NULL
+                  THEN b.active_owner IS NOT NULL AND b.start_requested_at IS NOT NULL
+                       AND (b.waiting_code IS NULL OR b.slot_taken_at IS NOT NULL)
+                  ELSE i.power <> 'asleep' OR EXISTS (SELECT 1 FROM operations o
+                           WHERE o.id = b.wake_operation_id AND o.status IN ('queued', 'running')) END
+             OR (?2 AND (
+               b.wake_requested_at IS NOT NULL
+               OR (
+                 EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = t.id)
+                 AND (
+                   (t.status = 'waiting_for_review' AND t.merged_at IS NULL
+                    AND EXISTS (SELECT 1 FROM task_project_settings s
+                                WHERE s.project_id = t.project_id AND s.auto_merge = 'on'))
+                   OR (t.attention_reason IS NOT NULL
+                       AND t.attention_reason NOT IN (
+                           'owner_thread_missing', 'owner_thread_archived', 'owner_environment_missing'
+                       ))
+                   OR EXISTS (SELECT 1 FROM task_conflict_rounds r
+                              WHERE r.task_id = t.id AND r.completed_at IS NULL)
+                   OR t.merge_hold IN (
+                       'conflict_instance', 'conflict_host', 'conflict_conversation',
+                       'conflict_moved', 'conflict_no_base', 'conflict_repeated', 'conflict_refused'
+                   )
+                   OR EXISTS (SELECT 1 FROM task_workflows w
+                              WHERE w.task_id = t.id
+                                AND json_extract(w.state, '$.gate.kind') = 'post_publish_attention'
+                                AND COALESCE(json_extract(w.state, '$.gate.parked_by_user'), 0) = 0)
+                 )
+               )
+             ))
+           ) "
     };
 }
 
@@ -195,7 +223,7 @@ pub(crate) async fn check_slot(task: &Row) -> HostResult<()> {
 
 fn message(holder: i64) -> String {
     format!(
-        "The task's owner already runs task #{holder}. This start goes on once that task parks or ends."
+        "The task's owner is still handling task #{holder}. This start goes on once that task parks, resolves its open pull request, or ends."
     )
 }
 
@@ -279,8 +307,28 @@ pub(crate) async fn released(host: &Arc<dyn Host>, task: i64) {
     }
 }
 
+/// Schedules [`resume_free`] once the caller's transaction commits, when the Hub host is available.
+pub(crate) async fn resume_after_commit() -> HostResult<()> {
+    laravel::db::after_commit(|| async {
+        if let Ok(host) = laravel::resolve::<dyn Host>().await {
+            let host: Arc<dyn Host> = host.into();
+            if let Err(error) = resume_free(&host).await {
+                tracing::warn!(
+                    code = error.code,
+                    "Could not resume the waiting tasks of a freed owner"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
 async fn resume_waiting(host: Arc<dyn Host>, drained: Option<Platform>) -> HostResult<()> {
     let mut linux = false;
+    let mut linux_owners = HashSet::new();
+    let mut mac_wakes = Vec::new();
     for (id, mac) in store::requested_wakes().await? {
         let platform = if mac { Platform::Mac } else { Platform::Linux };
         let waiting_busy = store::wake_waiting_code(id).await?.as_deref() == Some(BUSY);
@@ -296,14 +344,29 @@ async fn resume_waiting(host: Arc<dyn Host>, drained: Option<Platform>) -> HostR
             && holder(&task, Asks::Wake).await?.is_none()
         {
             if mac {
-                wake::start(id).await;
+                // If an earlier higher-priority Linux wake for the same owner is being drained now, let `drain_linux`
+                // try it first; its pass always follows up with `resume_beside(_, Platform::Linux)` for this Mac wake.
+                if task
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| linux_owners.contains(owner))
+                {
+                    continue;
+                }
+                mac_wakes.push(id);
             } else {
                 linux = true;
+                if let Some(owner) = task.owner {
+                    linux_owners.insert(owner);
+                }
             }
         }
     }
+    if !mac_wakes.is_empty() {
+        wake::start_many(mac_wakes).await;
+    }
     if linux {
-        // One signal: the Linux queue admits its wakes in request order.
+        // One signal: the Linux queue admits its wakes in priority and request order.
         crate::queue::wake_linux(&host).await;
     }
     let waiting: Vec<i64> = sql(

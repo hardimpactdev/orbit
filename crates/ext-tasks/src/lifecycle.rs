@@ -647,6 +647,7 @@ pub(crate) async fn park(
         Box::pin(async move {
             let instance = crate::park::asked(&worker, id).await?;
             tasks::transaction(workflow::gate::record_park(id, reason.as_deref())).await?;
+            crate::owner::resume_free(&worker).await?;
             OperationOutput::new(ParkOutcome {
                 task_id: id,
                 instance_id: instance,

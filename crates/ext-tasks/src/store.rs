@@ -1377,10 +1377,13 @@ fn safety_wake_end(end: &str) -> Result<SafetyWake> {
     }
 }
 
-/// Waiting wakes in request order. Mac VMs belong to the shared VM drain.
+/// Waiting wakes with published pull requests prioritized ahead of unpublished tasks, then oldest request first.
+/// Mac VMs belong to the shared VM drain.
 pub(crate) async fn requested_wakes() -> Result<Vec<(i64, bool)>> {
-    sql("SELECT task_id, host IS NOT NULL FROM task_instances
-         WHERE wake_requested_at IS NOT NULL ORDER BY wake_requested_at, task_id")?
+    sql("SELECT b.task_id, b.host IS NOT NULL FROM task_instances b
+         WHERE b.wake_requested_at IS NOT NULL
+         ORDER BY EXISTS (SELECT 1 FROM task_publications p WHERE p.task_id = b.task_id) DESC,
+                  b.wake_requested_at, b.task_id")?
     .select()
     .await?
     .iter()

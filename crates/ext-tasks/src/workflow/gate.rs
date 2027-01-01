@@ -39,6 +39,9 @@ pub(super) struct Gate {
     /// The task instance still has to wake for this gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake: bool,
+    /// The caller explicitly parked this gate via `task:park` to release its owner's slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked_by_user: bool,
     /// The failure, conflict or request that reached the published pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
@@ -132,6 +135,7 @@ impl Gate {
             since: now,
             idle_since: now,
             wake: false,
+            parked_by_user: false,
             detail: None,
             candidate,
             diff,
@@ -571,6 +575,7 @@ pub(crate) async fn touch(task: i64) -> HostResult<()> {
         {
             gate.idle_since = Utc::now();
             gate.wake = false;
+            gate.parked_by_user = false;
             store::save(task, &workflow).await?;
         }
         Ok(())
@@ -1178,13 +1183,23 @@ pub(crate) async fn park_target(
     Ok(facts)
 }
 
-/// Records that the caller parked the task.
+/// Records that the caller parked the task and marks its current gate explicitly parked so it releases its owner's slot
+/// until woken again.
 pub(crate) async fn record_park(task: i64, reason: Option<&str>) -> HostResult<()> {
-    let gate = store::workflow(task)
-        .await?
-        .and_then(|workflow| workflow.gate);
+    let mut workflow = store::workflow(task).await?;
+    let gate_kind = workflow
+        .as_ref()
+        .and_then(|workflow| workflow.gate.as_ref())
+        .map(|gate| gate.kind);
+    if let Some(workflow) = &mut workflow
+        && let Some(gate) = &mut workflow.gate
+        && !gate.parked_by_user
+    {
+        gate.parked_by_user = true;
+        store::save(task, workflow).await?;
+    }
     let subject = Subject {
-        gate: gate.as_ref().map(|gate| gate.kind),
+        gate: gate_kind,
         reason,
         ..Subject::default()
     };
