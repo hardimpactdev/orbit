@@ -1259,16 +1259,19 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertFalse(result.server or result.server_release)
         self.assertEqual(heavy(result), {"conn-checks"})
         self.assertFalse(result.gpui or result.core or result.hub_api)
-        # Fixtures and the API checker run the Hub API contract; a fixture conn-orbit's tests
-        # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
-        for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-hub-api.sh"):
+        # Fixtures and the API checker run the Hub API contract; a fixture conn-core crates' tests
+        # read (their production clients' contract tests) runs only those packages' checks, not their users'.
+        for path, expected_core in (
+            ("contracts/conn-profiles.json", {"conn-orbit"}),
+            ("contracts/realtime-auth.json", {"conn-orbit", "conn-ffi"}),
+            ("contracts/check-hub-api.sh", set()),
+        ):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.hub_api)
                 self.assertFalse(result.contracts or result.server or result.ios or result.gpui)
-                fixture = path.endswith(".json")
-                self.assertEqual(result.core, {"conn-orbit"} if fixture else set())
-                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if fixture else {"conn-checks"})
+                self.assertEqual(result.core, expected_core)
+                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if expected_core else {"conn-checks"})
         # A fixture a contract crate's tests read adds the contracts job.
         result = select("contracts/conn-me.json")
         self.assertTrue(result.hub_api and result.contracts)
@@ -1486,7 +1489,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue(session_fixture.gpui and "conn-orbit" in session_fixture.core)
         self.assertIn("conn-gpui", session_fixture.jobs())
         realtime_fixture = select("contracts/realtime-auth.json")
-        self.assertEqual(realtime_fixture.core, {"conn-orbit"})
+        self.assertEqual(realtime_fixture.core, {"conn-orbit", "conn-ffi"})
         self.assertFalse(realtime_fixture.gpui or realtime_fixture.ios)
         self.assertIn("conn-gpui", realtime_fixture.jobs())
         orbit_realtime = select("conn/crates/conn-orbit/src/realtime.rs")
