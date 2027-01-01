@@ -1660,6 +1660,10 @@ async fn a_cleanup_retry_ends_a_task_still_at_work_instead_of_holding_it(_app: A
     retries::tick_at(&host, later()).await.unwrap();
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
     })
     .await;
     let task = tasks::find(group.id).await.unwrap();
@@ -1700,6 +1704,10 @@ async fn the_end_of_a_hold_runs_a_failed_cleanup_of_a_task_still_at_work(_app: A
     crate::merged::after_hold(group.id).await.unwrap();
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
     })
     .await;
     let task = tasks::find(group.id).await.unwrap();

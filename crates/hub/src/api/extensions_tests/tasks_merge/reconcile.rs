@@ -443,7 +443,7 @@ async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;
-        github.lock().unwrap().failing_ci = true;
+        github.lock().unwrap().known.insert(HEAD, "pending");
 
         // GitHub has not computed mergeability: nothing starts, and no timer reads it again.
         tick().await;
@@ -767,6 +767,7 @@ async fn task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unme
         assert_eq!(archived_at, None);
 
         // The merged delivery arrives late, twice: the ended task is left alone.
+        github.lock().unwrap().pull_fails = false;
         let payload = json!({
             "action": "closed", "repository": {"full_name": "acme/probe-project"},
             "pull_request": {"number": 61, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE},

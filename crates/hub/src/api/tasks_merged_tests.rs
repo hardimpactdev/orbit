@@ -189,20 +189,9 @@ async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
     serde_json::from_str(&response.text()).unwrap()
 }
 
-/// A Hub with Tasks, the Project `shop` on GitHub through the App with `auto_merge` enabled, and an online node.
+/// A Hub with Tasks, the Project `shop` on GitHub through the App, and an online node.
 async fn hub(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
-    db::sql(
-        "INSERT INTO task_project_settings (project_id, auto_merge, maintenance, updated_at)
-         VALUES (?1, 'on', 'off', ?2)
-         ON CONFLICT (project_id) DO UPDATE SET auto_merge = 'on', updated_at = excluded.updated_at",
-    )
-    .unwrap()
-    .bind(project)
-    .bind(db::ts(Utc::now()))
-    .statement()
-    .await
-    .unwrap();
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     node(&s, NODE, "linux", true).await;
     (s, project)

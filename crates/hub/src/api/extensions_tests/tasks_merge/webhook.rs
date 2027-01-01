@@ -1267,6 +1267,7 @@ async fn tasks_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = feedback_task(&s, &github).await;
+        github.lock().unwrap().known.insert(HEAD, "pending");
         let command = format!("/fix {REQUEST}");
         let trusted = conversation(61, 91, &command);
         assert_eq!(deliver(&s, "issue_comment", &trusted, false).await.0, StatusCode::UNAUTHORIZED);
@@ -1364,7 +1365,7 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = feedback_task(&s, &github).await;
-        github.lock().unwrap().failing_ci = true;
+        github.lock().unwrap().known.insert(HEAD, "pending");
         // One schedule for the pull request reconciliation, observation, maintenance and idle gates alike.
         let tasks = crate::extensions::registry().find("tasks").unwrap();
         assert_eq!(tasks.scheduled_work().len(), 8);

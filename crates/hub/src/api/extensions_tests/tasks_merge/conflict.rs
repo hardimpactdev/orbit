@@ -58,7 +58,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        github.lock().unwrap().failing_ci = true;
+        github.lock().unwrap().known.insert(HEAD, "pending");
         let conflicted = {
             let mut github = github.lock().unwrap();
             let pull = github.pulls.get_mut(&61).unwrap();
@@ -147,7 +147,7 @@ async fn resolve_conflicts_waits_for_finish_on_an_interactive_task_then_starts_t
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
         {
             let mut gh = github.lock().unwrap();
-            gh.failing_ci = true;
+            gh.known.insert(HEAD, "pending");
             gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
         }
         let interactive = |state: Value| async move {
@@ -690,6 +690,12 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         // Green CI completes the round. The next request asks about the new head.
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
+        for op in operations("tasks.pr_merge").await {
+            assert_eq!(
+                settled(&app, op.id, task).await.status,
+                db::Status::Succeeded
+            );
+        }
         assert_eq!(github.lock().unwrap().ready_calls,1);
         assert_eq!(
             github.lock().unwrap().pulls[&61]["body"],
@@ -699,7 +705,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();
         assert_eq!(rounds, 1);
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(github.lock().unwrap().queued, vec![61]);
         // Only the first failed publication and the approved draft parked: the retry and the completed round started no
         // sleep.
         assert_eq!((sleeps(), operations("instance.sleep").await.len()), (2, 2));
@@ -716,7 +722,7 @@ async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_ho
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
-        github.lock().unwrap().failing_ci = true;
+        github.lock().unwrap().known.insert(HEAD, "pending");
         let conflict_reads = |requests: &[String]| {
             requests
                 .iter()
