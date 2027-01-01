@@ -214,6 +214,17 @@ pub async fn get_project(slug: &str) -> Result<Option<Project>> {
         .transpose()
 }
 
+/// The ID of the Project that `name` is the slug of, or else the ID.
+pub async fn named(name: &str) -> Result<Option<i64>> {
+    sql(
+        "SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE OR CAST(id AS TEXT) = ?1
+         ORDER BY slug = ?1 COLLATE NOCASE DESC LIMIT 1",
+    )?
+    .bind(name)
+    .scalar()
+    .await
+}
+
 pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
     sql("SELECT id FROM projects
          WHERE source_access = 'github_app' AND repository_identity = ?1 COLLATE NOCASE

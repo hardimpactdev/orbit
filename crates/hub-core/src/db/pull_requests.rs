@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Result, opt_time, sql, time, ts};
 
+pub mod over_time;
+
 /// Health state of one tracked PR source repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,7 +229,8 @@ fn source_row(r: &Row) -> Result<PrSource> {
 
 /// Upserts a tracked PR source. If `repository_id` changed (project retargeted), old PR rows for the
 /// previous repository ID under this project are immediately purged so stale client PRs never leak. Only
-/// [`set_merge_queue_error`] changes what is recorded about the merge queue of the same repository.
+/// [`set_merge_queue_error`] changes what is recorded about the merge queue of the same repository. The source is connected since
+/// its first read of that repository, which also ends a recorded refusal.
 pub async fn upsert_source(source: &PrSource) -> Result<()> {
     sql("DELETE FROM pull_requests WHERE project_id = ?1 AND repository_id != ?2")?
         .bind(source.project_id)
@@ -236,14 +239,16 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
         .await?;
     sql("INSERT INTO pr_sources (
             project_id, installation_id, repository_id, repository, state,
-            retry_after, last_reconciled_at, degraded_reason, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            retry_after, last_reconciled_at, degraded_reason, updated_at, connected_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
         ON CONFLICT (project_id) DO UPDATE SET
             installation_id = excluded.installation_id,
             merge_queue_error = CASE WHEN pr_sources.repository_id = excluded.repository_id
                 THEN pr_sources.merge_queue_error END,
             merge_queue_refused_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
                 THEN pr_sources.merge_queue_refused_at END,
+            connected_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
+                THEN COALESCE(pr_sources.connected_at, excluded.connected_at) ELSE excluded.connected_at END,
             repository_id = excluded.repository_id,
             repository = excluded.repository,
             state = excluded.state,
@@ -262,6 +267,10 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
     .bind(ts(source.updated_at))
     .statement()
     .await?;
+    sql("DELETE FROM pr_refusals WHERE project_id = ?1")?
+        .bind(source.project_id)
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -367,8 +376,16 @@ pub async fn queue_place(project_id: i64, number: i64) -> Result<QueueColumns> {
     row.map_or(Ok((None, None)), |row| queue_columns(&row, 0))
 }
 
-/// Immediately purges a project's PR source and all projected pull requests (e.g., on uninstall or repo removal).
+/// Immediately purges a project's PR source and all projected pull requests, because GitHub ended the access to them (e.g., on
+/// uninstall or repo removal). That it did, and when they were last read completely, stays recorded until the next read.
 pub async fn purge_project(project_id: i64) -> Result<u64> {
+    sql("INSERT INTO pr_refusals (project_id, last_reconciled_at)
+         SELECT p.id, s.last_reconciled_at FROM projects p LEFT JOIN pr_sources s ON s.project_id = p.id WHERE p.id = ?1
+         ON CONFLICT (project_id) DO UPDATE SET
+            last_reconciled_at = COALESCE(excluded.last_reconciled_at, pr_refusals.last_reconciled_at)")?
+    .bind(project_id)
+    .statement()
+    .await?;
     sql("DELETE FROM pr_sources WHERE project_id = ?1")?
         .bind(project_id)
         .delete()

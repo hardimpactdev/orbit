@@ -41,6 +41,7 @@ use crate::{
     db::{self, FinishedFilter, Status, deployments::ProductionFilter},
 };
 
+mod pull_requests;
 pub(crate) mod routes;
 pub(crate) mod runs;
 
@@ -52,6 +53,12 @@ pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:routes", "/insights/routes", routes::show);
     route.get("insights:activity", "/insights/activity", runs::activity);
     route.get("insights:schedules", "/insights/schedules", runs::schedules);
+    let pull_requests = pull_requests::show;
+    route.get(
+        "insights:pull-requests",
+        "/insights/pull-requests",
+        pull_requests,
+    );
 }
 
 #[derive(Deserialize)]
@@ -170,7 +177,7 @@ enum Availability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct SourceState {
     status: Availability,
-    /// Why nothing is available.
+    /// Why nothing is available, or for GitHub also why not all is.
     reason: Option<Gap>,
     /// How new what it says is.
     observed_at: Option<DateTime<Utc>>,
@@ -213,11 +220,12 @@ impl SourceState {
     }
 }
 
-/// One group of a metric. Its numbers are estimates, as Prometheus extrapolates between scrapes.
+/// One group of a metric.
 #[derive(Debug, Serialize)]
 struct SeriesView {
     metric: orbit_extension::dashboard::Metric,
     group: String,
+    /// Whether the numbers are Prometheus', which extrapolates between scrapes, and not those of the Hub's own records.
     estimated: bool,
     current: Span,
     previous: Span,

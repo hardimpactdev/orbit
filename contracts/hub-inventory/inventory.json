@@ -33,6 +33,7 @@
     "contracts/insights-routes.json": ["insights-routes"],
     "contracts/insights-activity.json": ["insights-activity"],
     "contracts/insights-schedules.json": ["insights-schedules"],
+    "contracts/insights-pull-requests.json": ["insights-pull-requests"],
     "contracts/realtime-auth.json": ["realtime-auth"],
     "contracts/tool-discovery.json": ["tool-preferences", "tool-preferences-set", "tool-preferences-reset", "tool-search"],
     "contracts/hub-shared-operations/tests/instance-wake.json": ["instance-wake"],

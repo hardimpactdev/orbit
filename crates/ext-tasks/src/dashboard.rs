@@ -1,4 +1,5 @@
-//! Tasks' part of the Hub's Dashboard read: the tasks that need a person, and the last ones that were cancelled.
+//! Tasks' part of the Hub's Dashboard read: the tasks that need a person, and the last ones that were cancelled. Of the read of pull
+//! requests over time: where the time of those that tasks published went.
 //!
 //! Both are named without their briefs, messages and results. Each read takes one row more than it shows, from an
 //! index that it names: the planner would rather go through every top-level task and sort.
@@ -10,7 +11,10 @@ use futures::future::BoxFuture;
 use laravel::db::Row;
 use orbit_extension::{
     Host,
-    insights::{Gap, Item, Items, Reference, TaskItemsSource},
+    dashboard::{Window, nearest_rank},
+    insights::{
+        Gap, Item, Items, PullRequestWaits, PullRequestWaitsSource, Reference, TaskItemsSource,
+    },
 };
 
 use crate::{
@@ -42,6 +46,21 @@ impl TaskItemsSource for Source {
         Box::pin(async move {
             enabled(host).await?;
             let found = cancelled(&window, limit).await;
+            found.map_err(|error| unread(&error))
+        })
+    }
+}
+
+impl PullRequestWaitsSource for Source {
+    fn waits<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        projects: &'a [(i64, DateTime<Utc>)],
+        windows: [Window; 2],
+    ) -> BoxFuture<'a, Result<[PullRequestWaits; 2], Gap>> {
+        Box::pin(async move {
+            enabled(host).await?;
+            let found = waits(projects, windows).await;
             found.map_err(|error| unread(&error))
         })
     }
@@ -100,6 +119,61 @@ async fn cancelled(window: &Range<DateTime<Utc>>, limit: usize) -> store::Result
     .select()
     .await?;
     items(&rows, limit, |_| Ok(None))
+}
+
+/// The times between the steps of each merged pull request, as `task-insights` takes them: one that is missing or goes back is none.
+async fn waits(
+    projects: &[(i64, DateTime<Utc>)],
+    windows: [Window; 2],
+) -> store::Result<[PullRequestWaits; 2]> {
+    let projects: Vec<_> = projects
+        .iter()
+        .map(|(id, since)| (id, store::ts(*since)))
+        .collect();
+    let windows: Vec<_> = windows
+        .iter()
+        .map(|one| (store::ts(one.start), store::ts(one.end)))
+        .collect();
+    let rows = store::sql(
+        "WITH own AS MATERIALIZED (SELECT value ->> 0 AS id, value ->> 1 AS since FROM json_each(?1)),
+              spans AS (SELECT key AS at, value ->> 0 AS start, value ->> 1 AS until FROM json_each(?2)),
+              merged AS (
+                  SELECT w.at, unixepoch(p.published_at, 'subsec') AS published, unixepoch(p.pr_ready_at, 'subsec') AS ready,
+                         unixepoch(p.pr_enqueued_at, 'subsec') AS enqueued, unixepoch(t.merged_at, 'subsec') AS merged
+                  FROM spans w CROSS JOIN tasks t INDEXED BY tasks_group_merged
+                       ON t.parent_id IS NULL AND t.merged_at >= w.start AND t.merged_at < w.until
+                  CROSS JOIN own o ON o.id = t.project_id AND t.merged_at >= o.since
+                  CROSS JOIN task_publications p ON p.task_id = t.id
+              )
+         SELECT at, json_group_array(CAST(round((ready - published) * 1000) AS INTEGER)) FILTER (WHERE ready >= published),
+                json_group_array(CAST(round((enqueued - ready) * 1000) AS INTEGER)) FILTER (WHERE enqueued >= ready),
+                json_group_array(CAST(round((merged - enqueued) * 1000) AS INTEGER)) FILTER (WHERE merged >= enqueued)
+         FROM merged GROUP BY at",
+    )?
+    .bind(json(&projects)?)
+    .bind(json(&windows)?)
+    .select()
+    .await?;
+    let mut waits = [PullRequestWaits::default(); 2];
+    for row in &rows {
+        let median = |at| -> store::Result<Option<i64>> {
+            let mut times: Vec<i64> = serde_json::from_str(&row.try_get::<String>(at)?)
+                .map_err(|error| laravel::Error::msg(error.to_string()))?;
+            times.sort_unstable();
+            Ok(nearest_rank(&times, 50))
+        };
+        // A window is named by its place.
+        waits[usize::from(row.try_get::<i64>(0)? == 1)] = PullRequestWaits {
+            review: median(1)?,
+            ready_to_enqueue: median(2)?,
+            queue: median(3)?,
+        };
+    }
+    Ok(waits)
+}
+
+fn json(value: &impl serde::Serialize) -> store::Result<String> {
+    Ok(serde_json::to_string(value).map_err(|error| laravel::Error::msg(error.to_string()))?)
 }
 
 fn items(
