@@ -41,6 +41,7 @@ pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;
+pub mod job_reruns;
 pub(crate) mod kept_access;
 pub(crate) mod listener_history;
 pub mod nats_user;

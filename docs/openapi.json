@@ -14088,47 +14088,6 @@
                               }
                             },
                             {
-                              "runner_id": 24,
-                              "name": "sabre",
-                              "registered": true,
-                              "jobs": {
-                                "current": {
-                                  "value": 39.0,
-                                  "coverage": "incomplete",
-                                  "reasons": [
-                                    "refused"
-                                  ]
-                                },
-                                "previous": {
-                                  "value": 48.0,
-                                  "coverage": "complete",
-                                  "reasons": []
-                                },
-                                "change": {
-                                  "difference": -7.8107,
-                                  "ratio": -0.1627
-                                }
-                              },
-                              "work": {
-                                "current": {
-                                  "value": 0.2876,
-                                  "coverage": "incomplete",
-                                  "reasons": [
-                                    "refused"
-                                  ]
-                                },
-                                "previous": {
-                                  "value": 0.3391,
-                                  "coverage": "complete",
-                                  "reasons": []
-                                },
-                                "change": {
-                                  "difference": -0.0515,
-                                  "ratio": -0.1519
-                                }
-                              }
-                            },
-                            {
                               "runner_id": 40,
                               "name": "orbit-linux-beast-2",
                               "registered": true,
@@ -14166,6 +14125,47 @@
                                 "change": {
                                   "difference": 0.0,
                                   "ratio": null
+                                }
+                              }
+                            },
+                            {
+                              "runner_id": 57,
+                              "name": "orbit-linux-shark-1",
+                              "registered": null,
+                              "jobs": {
+                                "current": {
+                                  "value": 39.0,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 48.0,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": -7.8107,
+                                  "ratio": -0.1627
+                                }
+                              },
+                              "work": {
+                                "current": {
+                                  "value": 0.2876,
+                                  "coverage": "incomplete",
+                                  "reasons": [
+                                    "refused"
+                                  ]
+                                },
+                                "previous": {
+                                  "value": 0.3391,
+                                  "coverage": "complete",
+                                  "reasons": []
+                                },
+                                "change": {
+                                  "difference": -0.0515,
+                                  "ratio": -0.1519
                                 }
                               }
                             }
@@ -28721,7 +28721,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Lists the GitHub Actions jobs that the Hub observed in the repositories the caller reaches, newest first by creation, from the Hub's own records. A job that was run again is one job with its latest attempt. `meta.repositories` says for each repository when the Hub last read all of it, so an empty list never has to stand for a refusal. GitHub is not asked.",
+        "description": "Lists the GitHub Actions jobs that the Hub observed in the repositories the caller reaches, newest first by creation, from the Hub's own records. A job that was run again is one job with its latest attempt. When nothing tells which job of a run that was, all of them stay. `meta.repositories` says for each repository when the Hub last read all of it, so an empty list never has to stand for a refusal. GitHub is not asked.",
         "parameters": [
           {
             "name": "limit",
@@ -55955,7 +55955,7 @@
               "unknown",
               "rate_limited"
             ],
-            "description": "`current`: the last read was answered. `rate_limited`: GitHub's rate limit applies. `unknown`: GitHub refused the Hub, or it was never read."
+            "description": "`current`: the Hub reads all there is. `rate_limited`: GitHub's rate limit applied. `unknown`: GitHub refused the Hub, or it was never read. A refusal stands until the Hub has read all it missed, also when GitHub answers again before that."
           },
           "observed_at": {
             "type": [
@@ -55970,7 +55970,7 @@
               "string",
               "null"
             ],
-            "description": "Why GitHub does not answer now, such as `github.rate_limited`. Null while the state is `current`, and before the first read."
+            "description": "Why GitHub last refused since `observed_at`, such as `github.rate_limited`. Null while the state is `current`, and before the first read."
           },
           "retry_at": {
             "type": [
@@ -55978,7 +55978,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the Hub asks again after a rate limit."
+            "description": "When the Hub asks again after a rate limit. Null once GitHub answers."
           }
         }
       },
@@ -56217,7 +56217,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether GitHub hosts these runners. `false` for your own. Null when the jobs do not tell."
+            "description": "Whether GitHub hosts these runners. `false` for your own. Null when neither the jobs nor the listings that speak of them tell, or when they differ between repositories."
           },
           "jobs": {
             "$ref": "#/components/schemas/InsightsTimeline",
@@ -56259,8 +56259,11 @@
             "description": "What it was last called."
           },
           "registered": {
-            "type": "boolean",
-            "description": "Whether GitHub listed it in the last good read of the inventory."
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether GitHub still listed it when the inventory was last read: `false` once GitHub removed it. Null while no listing that speaks of it has told, as before the first good read."
           },
           "jobs": {
             "$ref": "#/components/schemas/InsightsCompared",

@@ -975,7 +975,8 @@ async fn stored_rows_hold_no_payload_or_credential_material() {
             "runner_name",
             "conclusion",
             "read_at",
-            "name"
+            "name",
+            "replaced"
         ]
     );
     let mut text = String::new();
@@ -1208,6 +1209,44 @@ async fn an_outage_longer_than_discovery_leaves_a_gap_and_a_shorter_one_none() {
     assert_eq!(gap.started_at, second);
     assert_eq!(gap.ended_at, second + TimeDelta::hours(6));
     assert_eq!(gap.refusal_code.as_deref(), Some("github.not_found"));
+}
+
+/// A hint for one head succeeds minutes after a refusal. Only the next scheduled pass covers the time, with the requests it
+/// always makes.
+#[laravel::test(app = testing)]
+async fn a_refusal_stands_until_a_reconciliation_covers_it() {
+    let h = Harness::new(Limits::default()).await;
+    let run = || finished(vec![completed_job(700, "success")], "success");
+    h.world().put(70, 1, run());
+    let first = h.now();
+    h.reconcile().await;
+    let pass = async |minute| {
+        h.advance_to(first + TimeDelta::minutes(minute));
+        let before = h.sent().len();
+        h.reconcile().await;
+        h.sent().len() - before
+    };
+    let usual = pass(2).await;
+    let good = h.now();
+
+    h.world()
+        .fault("actions/runs", client::response().status(404));
+    pass(5).await;
+    // The head has a run that the Hub did not know yet.
+    h.world().put(71, 1, run());
+    h.advance_to(first + TimeDelta::minutes(6));
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    let source = h.source().await;
+    assert_eq!(source.state, SourceState::Current, "GitHub answers");
+    assert_eq!(source.last_reconciled_at, Some(good));
+    assert!(source.last_refused_at.is_some());
+
+    assert_eq!(pass(10).await, usual, "no further request");
+    let source = h.source().await;
+    assert_eq!(source.last_reconciled_at, Some(h.now()));
+    assert_eq!(source.last_refused_at, None, "covered");
+    assert_eq!(store::gaps().await.unwrap(), []);
 }
 
 #[laravel::test(app = testing)]

@@ -60,13 +60,22 @@ pub struct RepositoryView<'a> {
 impl Observed {
     fn view(&self) -> RepositoryView<'_> {
         let source = &self.source;
-        let refused = source.state != adb::SourceState::Current;
+        // That GitHub answered for one run or head since does not say what else happened: the refusal stands until all is read.
+        let code = source.last_refusal_code.as_deref();
+        let code = code.filter(|_| source.last_refused_at.is_some());
+        let state = match (source.state, code) {
+            (adb::SourceState::Current, Some(code)) if code.ends_with("rate_limited") => {
+                adb::SourceState::RateLimited
+            }
+            (adb::SourceState::Current, Some(_)) => adb::SourceState::Unknown,
+            (state, _) => state,
+        };
         RepositoryView {
             repository_id: source.repository_id,
             repository: self.name.as_deref(),
-            state: source.state.as_str(),
+            state: state.as_str(),
             observed_at: source.last_reconciled_at,
-            refusal_code: source.last_refusal_code.as_deref().filter(|_| refused),
+            refusal_code: code,
             retry_at: source.retry_after,
         }
     }

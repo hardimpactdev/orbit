@@ -630,6 +630,292 @@ async fn a_limited_reader_gets_sums_of_its_own_repositories_only(app: Applicatio
     }
 }
 
+/// `job` as it was stored before names were kept.
+fn unnamed(job: adb::Job) -> adb::Job {
+    adb::Job { name: None, ..job }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_retry_of_one_job_keeps_the_others_in_the_sums(app: Application) {
+    observed(&app).await;
+    reconciled(50 * DAY, 60).await;
+    let job = |id, hours| queued(id, "rust", "orbit-linux", hours * HOUR);
+    // One run from before names were kept, and one with two jobs of the same name.
+    for (run_id, legacy) in [(1, true), (2, false)] {
+        let ids = run_id * 10;
+        let stored = |job| if legacy { unnamed(job) } else { job };
+        let first = vec![
+            stored(ran(job(ids + 1, 9), 0, 60, BEAST, "success")),
+            stored(ran(job(ids + 2, 8), 0, 60, BEAST, "failure")),
+        ];
+        store((run_id, 1), "CI", false, first).await;
+        let retried = vec![ran(job(ids + 3, 7), 0, 60, BEAST, "success")];
+        store((run_id, 2), "CI", false, retried).await;
+    }
+    runners(&[31]).await;
+    let all = shown(&app, Period::Day).await;
+    assert_eq!(series(&all, "total")["current"]["value"], 4.0);
+    assert_eq!(series(&all, "failed")["current"]["value"], 0.0);
+    let ci = named(&all["workflows"], "CI");
+    assert_eq!(ci["jobs"]["current"]["value"], 4.0);
+    let kind = named(&all["runner_kinds"], "orbit-linux");
+    assert_eq!(kind["jobs"]["current"]["value"], 4.0);
+    let beast = named(&all["runners"], BEAST.1);
+    assert_eq!(
+        beast["jobs"]["current"]["value"], 6.0,
+        "it ran each of them"
+    );
+}
+
+/// GitHub can list a job that was not run again with the new attempt. The runner did that work once.
+#[laravel::test(app = crate::app::testing)]
+async fn a_job_that_an_attempt_carries_over_is_work_done_once(app: Application) {
+    observed(&app).await;
+    reconciled(50 * DAY, 60).await;
+    runners(&[31]).await;
+    let job = |id, name, hours| {
+        ran(
+            queued(id, name, "orbit-linux", hours * HOUR),
+            0,
+            60,
+            BEAST,
+            "success",
+        )
+    };
+    store((1, 1), "CI", false, vec![job(1, "a", 9), job(2, "b", 8)]).await;
+    store((1, 2), "CI", false, vec![job(11, "a", 9), job(12, "b", 7)]).await;
+    let all = shown(&app, Period::Day).await;
+    assert_eq!(series(&all, "total")["current"]["value"], 2.0);
+    let beast = named(&all["runners"], BEAST.1);
+    assert_eq!(beast["jobs"]["current"]["value"], 3.0);
+}
+
+/// Lets READER reach the observed repository through a Project.
+async fn limited() {
+    let now = Utc::now();
+    for (name, ip) in [("mini", "10.44.0.60"), ("shark", "10.44.0.61")] {
+        db::access::insert_operator_node(name, ip, "linux", now)
+            .await
+            .unwrap();
+    }
+    db::access::add_grant("mini", "shark", now).await.unwrap();
+    let project = orbit_hub_test_support::github::project(
+        "orbit",
+        "ORB",
+        "hardimpactdev/orbit",
+        "github_app",
+    );
+    let project = project.await.id;
+    db::sql("UPDATE projects SET node = (SELECT id FROM nodes WHERE name = 'shark') WHERE id = ?1")
+        .unwrap()
+        .bind(project)
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// GitHub answers a listing with the runners of `ids`, all with one label.
+async fn listing(listed: Listed, ids: &[i64], label: &str, minute: i64) {
+    let seen: Vec<ci_runners::Seen> = ids
+        .iter()
+        .map(|id| ci_runners::Seen {
+            id: *id,
+            name: format!("box-{id}"),
+            labels: vec![label.into()],
+            status: "online".into(),
+        })
+        .collect();
+    ci_runners::record(listed, &seen, true, end() + TimeDelta::minutes(minute))
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_listing_of_another_repository_or_organization_says_nothing_of_a_job(app: Application) {
+    observed(&app).await;
+    reconciled(50 * DAY, 60).await;
+    limited().await;
+    let job = ran(
+        queued(1, "build", "custom", HOUR),
+        5,
+        50,
+        (99, "box-99"),
+        "success",
+    );
+    store((1, 1), "CI", false, vec![job]).await;
+
+    let unrelated = [Listed::Repository(9001), Listed::Organization(77)];
+    let (alone, all) = (
+        seen_by(&app, READER, Period::Day).await,
+        shown(&app, Period::Day).await,
+    );
+    assert_eq!(
+        named(&alone["runner_kinds"], "custom")["hosted"],
+        Value::Null
+    );
+    assert_eq!(alone["runners"]["found"], json!([]));
+    // The same label, and even the same runner ID, elsewhere. Then they are gone again.
+    for (minute, ids) in [(1, &[99, 500][..]), (2, &[])] {
+        for listed in unrelated {
+            listing(listed, ids, "custom", minute).await;
+        }
+        assert_eq!(seen_by(&app, READER, Period::Day).await, alone, "{ids:?}");
+        let fleet = shown(&app, Period::Day).await;
+        let kind = |shown: &Value| named(&shown["runner_kinds"], "custom").clone();
+        assert_eq!(kind(&fleet), kind(&all), "{ids:?}");
+    }
+
+    // The organization's own listing takes Hub access, as the inventory does. The source's installation is 20.
+    listing(Listed::Organization(20), &[99, 7], "custom", 3).await;
+    assert_eq!(seen_by(&app, READER, Period::Day).await, alone);
+    let fleet = shown(&app, Period::Day).await;
+    assert_eq!(named(&fleet["runner_kinds"], "custom")["hosted"], false);
+    assert_eq!(named(&fleet["runners"], "box-99")["registered"], true);
+
+    // That of the repository speaks of its jobs to whoever reaches it.
+    listing(Listed::Repository(ORBIT), &[99, 8], "custom", 4).await;
+    let own = seen_by(&app, READER, Period::Day).await;
+    assert_eq!(named(&own["runner_kinds"], "custom")["hosted"], false);
+    let found = own["runners"]["found"].as_array().unwrap();
+    let ids: Vec<_> = found.iter().map(|one| &one["runner_id"]).collect();
+    assert_eq!(ids, [99, 8]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn whether_a_runner_is_registered_is_null_until_a_listing_tells(app: Application) {
+    observed(&app).await;
+    reconciled(50 * DAY, 60).await;
+    let job = ran(
+        queued(1, "build", "self-hosted", HOUR),
+        0,
+        1800,
+        (99, "box-99"),
+        "success",
+    );
+    store((1, 1), "CI", false, vec![job]).await;
+    let registered = async || {
+        let all = shown(&app, Period::Day).await;
+        let one = named(&all["runners"], "box-99");
+        assert!(one["work"]["current"]["value"].as_f64().unwrap() > 0.0);
+        assert_eq!(one["jobs"]["current"]["value"], 1.0);
+        one["registered"].clone()
+    };
+    assert_eq!(
+        registered().await,
+        Value::Null,
+        "the inventory was never read"
+    );
+    // Another listing of the same installation that lacks it does not tell of this one.
+    listing(Listed::Organization(20), &[7], "self-hosted", 1).await;
+    assert_eq!(registered().await, Value::Null);
+    listing(Listed::Repository(ORBIT), &[99], "self-hosted", 2).await;
+    assert_eq!(registered().await, true);
+    // A listing that GitHub refuses records nothing, so what was known last stays.
+    adb::mark_rate_limited(ORBIT, end(), "github.rate_limited", ago(30))
+        .await
+        .unwrap();
+    assert_eq!(registered().await, true);
+    listing(Listed::Repository(ORBIT), &[], "self-hosted", 3).await;
+    assert_eq!(registered().await, false, "GitHub removed it");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_read_of_one_head_after_a_refusal_closes_no_gap(app: Application) {
+    observed(&app).await;
+    // The last full read was ten minutes ago, the refusal five, and a webhook's read of one head succeeded after it.
+    reconciled(50 * DAY, 600).await;
+    adb::mark_unknown(ORBIT, "github.forbidden", ago(300))
+        .await
+        .unwrap();
+    store((1, 1), "CI", false, vec![]).await;
+    let all = shown(&app, Period::Day).await;
+    let total = &series(&all, "total")["current"];
+    assert_eq!(
+        total["values"][23],
+        Value::Null,
+        "nobody looked for other jobs"
+    );
+    assert_eq!(total["reasons"], json!(["refused"]));
+    assert_eq!(all["sources"]["github"]["status"], "partial");
+    assert_eq!(all["sources"]["github"]["observed_at"], json!(ago(600)));
+    assert_eq!(all["repositories"][0]["refusal_code"], "github.forbidden");
+
+    reconciled(1500, 10).await;
+    let all = shown(&app, Period::Day).await;
+    let total = &series(&all, "total")["current"];
+    assert_eq!(
+        (&total["values"][23], &total["coverage"]),
+        (&json!(0.0), &json!("complete"))
+    );
+    assert_eq!(all["repositories"][0]["refusal_code"], Value::Null);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn no_wait_at_all_in_a_refused_hour_is_not_known_to_be_the_longest(app: Application) {
+    observed(&app).await;
+    // Good until 08:42. One job began at once at 08:40, and one of another workflow waited.
+    reconciled(50 * DAY, 2 * HOUR).await;
+    let created = 2 * HOUR + 120;
+    let at_once = ran(
+        queued(1, "rust", "orbit-linux", created),
+        0,
+        60,
+        BEAST,
+        "success",
+    );
+    store((1, 1), "CI", false, vec![at_once]).await;
+    let docs = ran(
+        queued(2, "docs", "ubuntu-24.04", 10 * HOUR),
+        0,
+        60,
+        HOSTED,
+        "success",
+    );
+    store((2, 1), "Docs", false, vec![docs]).await;
+    let waits = async || {
+        let all = shown(&app, Period::Day).await;
+        [
+            series(&all, "longest").clone(),
+            named(&all["workflows"], "CI")["longest_wait"].clone(),
+            named(&all["runner_kinds"], "orbit-linux")["longest_wait"].clone(),
+        ]
+    };
+    adb::mark_rate_limited(ORBIT, end(), "github.rate_limited", ago(HOUR))
+        .await
+        .unwrap();
+    for wait in waits().await {
+        assert_eq!(wait["current"]["values"][21], Value::Null, "{wait:#}");
+        let gaps = wait["current"]["incomplete"].as_array().unwrap();
+        let gap = gaps.iter().find(|gap| gap["first"] == 21).unwrap();
+        assert_eq!(
+            (&gap["coverage"], &gap["reasons"]),
+            (&json!("gap"), &json!(["refused"]))
+        );
+        assert_eq!(wait["current"]["value"], Value::Null);
+    }
+    // In an hour that was observed it is zero.
+    let all = shown(&app, Period::Day).await;
+    assert_eq!(series(&all, "longest")["current"]["values"][13], 0.0);
+
+    let waited = ran(
+        queued(3, "nats", "orbit-linux", created),
+        7,
+        60,
+        BEAST,
+        "success",
+    );
+    store((3, 1), "CI", false, vec![waited]).await;
+    for wait in waits().await {
+        assert_eq!(wait["current"]["values"][21], 7.0);
+        assert_eq!(wait["current"]["value"], 7.0);
+        assert_eq!(wait["current"]["coverage"], "incomplete");
+    }
+    reconciled(3 * HOUR, 10).await;
+    for wait in waits().await {
+        assert_eq!(wait["current"]["coverage"], "complete");
+    }
+}
+
 const CI: &str = include_str!("../../../../../contracts/insights-ci.json");
 const JOBS: &str = include_str!("../../../../../contracts/ci-jobs.json");
 const INVENTORY: &str = include_str!("../../../../../contracts/ci-inventory.json");

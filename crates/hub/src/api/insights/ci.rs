@@ -28,7 +28,7 @@ use crate::{
     access::Caller,
     api::{ApiError, ApiResult},
     db::{
-        actions::{self as adb, SourceState as Reading, Status, TimedJob},
+        actions::{self as adb, Status, TimedJob},
         ci_runners::{self, Known, Listed},
     },
 };
@@ -113,7 +113,8 @@ struct Kind {
 struct Runner {
     runner_id: i64,
     name: String,
-    registered: bool,
+    /// `None` until a listing told.
+    registered: Option<bool>,
     jobs: Compared,
     work: Compared,
 }
@@ -153,7 +154,13 @@ pub(crate) async fn read(
             });
         }
     }
-    let known = ci_runners::known().await?;
+    // An organization's listing takes Hub access, as the inventory does, and a repository's that one reaches it.
+    let mut known = ci_runners::known().await?;
+    let repositories: HashSet<i64> = reached.ids().into_iter().collect();
+    known.retain(|one| match one.listed {
+        Listed::Organization(_) => reached.fleet,
+        Listed::Repository(id) => repositories.contains(&id),
+    });
     Ok(Seen {
         reached: &reached,
         period,
@@ -206,12 +213,11 @@ fn blind(reached: &Reached, gaps: &[adb::Gap], end: DateTime<Utc>) -> HashMap<i6
             },
             reason: reason(gap.refusal_code.is_some()),
         }));
-        let refused = source.state != Reading::Current;
+        // Only a reconciliation covers time, whatever else GitHub answered since it refused.
+        let refused = source.last_refused_at.is_some();
         let never = DateTime::<Utc>::MIN_UTC;
         let last = source.last_reconciled_at.unwrap_or(never);
         if last < end && (refused || end - last > LATE) {
-            let refused = refused && source.last_refusal_code.is_some()
-                || source.last_refused_at.is_some_and(|at| at >= last);
             unseen.push(Unseen {
                 window: Window { start: last, end },
                 reason: reason(refused),
@@ -358,9 +364,11 @@ impl Tally {
     }
 }
 
-/// Times have no zero to mistake: without one, either nothing took any, or that is not known.
+/// A time of zero in a span that was not all observed is as unknown as a count of zero there: something can have taken longer.
+/// Without any, either nothing took time, or that is not known.
 fn measured(value: Option<f64>, reasons: &BTreeSet<Reason>) -> Count {
     let mut reasons = reasons.clone();
+    let value = value.filter(|value| *value > 0.0 || reasons.is_empty());
     if value.is_none() && reasons.is_empty() {
         reasons.insert(Reason::NoEvents);
     }
@@ -526,6 +534,9 @@ impl Signs {
     }
 }
 
+/// By repository and labels.
+type Kinds = HashMap<(i64, Vec<String>), Signs>;
+
 /// What an answer is made of, beside the jobs.
 struct Seen<'a> {
     reached: &'a Reached,
@@ -533,6 +544,7 @@ struct Seen<'a> {
     end: DateTime<Utc>,
     windows: [Window; 2],
     blind: HashMap<i64, Vec<Unseen>>,
+    /// The runners of the listings that the caller may know of.
     known: Vec<Known>,
 }
 
@@ -603,6 +615,13 @@ impl Seen<'_> {
             ]
         };
         let signs = self.signs(jobs);
+        // Jobs of several repositories can ask for the same labels and get other runners. Then only what all of them tell holds.
+        let hosted = |labels: &Vec<String>| {
+            let all = signs.iter().filter(|((_, own), _)| own == labels);
+            let mut all = all.map(|(_, signs)| signs.hosted());
+            let first = all.next().flatten();
+            first.filter(|_| all.all(|other| other == first))
+        };
         let workflows = ranked(workflows, |(repository_id, name), group| Workflow {
             repository_id,
             repository: self.reached.name(repository_id).map(Into::into),
@@ -611,7 +630,7 @@ impl Seen<'_> {
         });
         let runner_kinds = ranked(kinds, |labels, group| Kind {
             name: labels.join(", "),
-            hosted: signs.get(&labels).copied().unwrap_or_default().hosted(),
+            hosted: hosted(&labels),
             labels,
             told: group.told(&clock),
         });
@@ -665,78 +684,89 @@ impl Seen<'_> {
         }
     }
 
-    /// Who hosts each kind of runner, by what the jobs and GitHub's listings say of it.
-    fn signs(&self, jobs: &[TimedJob]) -> HashMap<Vec<String>, Signs> {
-        let own: HashSet<i64> = self.known.iter().map(|one| one.id).collect();
-        let mut all: HashMap<Vec<String>, Signs> = HashMap::new();
+    /// The runners of the listings that speak of the jobs of `repository`: its own, and that of the organization whose installation
+    /// covers it. Another one can use the same labels for other machines.
+    fn listed(&self, repository: i64) -> impl Iterator<Item = &Known> {
+        let sources = self.reached.repositories.iter().map(|one| &one.source);
+        let installation = sources
+            .filter(|source| source.repository_id == repository)
+            .map(|source| source.installation_id)
+            .next();
+        self.known.iter().filter(move |one| match one.listed {
+            Listed::Repository(id) => id == repository,
+            Listed::Organization(id) => Some(id) == installation,
+        })
+    }
+
+    /// Who hosts the runners that the jobs of each repository ask for, by what the jobs and GitHub's listings say of it.
+    fn signs(&self, jobs: &[TimedJob]) -> Kinds {
+        let mut all = Kinds::new();
         for job in jobs {
-            let signs = all.entry(asked(job)).or_default();
+            let signs = all.entry((job.repository_id, asked(job))).or_default();
             let name = job.runner_name.as_deref();
             signs.github |= name.is_some_and(|name| name.starts_with(HOSTED_NAME));
-            signs.own |= job.runner_id.is_some_and(|id| own.contains(&id));
+            signs.own |= !signs.own
+                && job
+                    .runner_id
+                    .is_some_and(|id| self.listed(job.repository_id).any(|one| one.id == id));
         }
-        for (labels, signs) in &mut all {
-            let has = |own: &[String], label: &String| {
-                own.iter().any(|one| one.eq_ignore_ascii_case(label))
-            };
+        for ((repository, labels), signs) in &mut all {
+            let has =
+                |own: &[String], label: &str| own.iter().any(|one| one.eq_ignore_ascii_case(label));
             signs.github |= !labels.is_empty() && labels.iter().all(|label| standard(label));
-            signs.own |= has(labels, &"self-hosted".to_owned())
+            signs.own |= has(labels, "self-hosted")
                 || !labels.is_empty()
                     && self
-                        .known
-                        .iter()
+                        .listed(*repository)
                         .any(|one| labels.iter().all(|label| has(&one.labels, label)));
         }
         all
     }
 
-    fn runners(
-        &self,
-        jobs: &[TimedJob],
-        signs: &HashMap<Vec<String>, Signs>,
-        clock: &Clock,
-    ) -> List<Runner> {
+    fn runners(&self, jobs: &[TimedJob], signs: &Kinds, clock: &Clock) -> List<Runner> {
         struct Worker {
             name: String,
-            registered: bool,
+            registered: Option<bool>,
             jobs: Tally,
             ran: Vec<Window>,
+            /// The run and start of each job.
+            began: HashSet<(i64, DateTime<Utc>)>,
         }
-        let ids: BTreeSet<i64> = self.known.iter().map(|one| one.id).collect();
         let worker = |name: &str, registered| Worker {
             name: name.to_owned(),
             registered,
             jobs: Tally::new(clock),
             ran: Vec::new(),
+            began: HashSet::new(),
         };
+        // One that did nothing did not work, and is told too.
         let mut workers: BTreeMap<i64, Worker> = BTreeMap::new();
-        // One that did nothing did not work, and is told too. Whoever reaches only some repositories hears of their runners only.
-        let repositories: HashSet<i64> = self.reached.ids().into_iter().collect();
         for one in self.known.iter().filter(|one| one.registered) {
-            let told = match one.listed {
-                Listed::Organization(_) => self.reached.fleet,
-                Listed::Repository(id) => repositories.contains(&id),
-            };
-            if told {
-                workers.insert(one.id, worker(&one.name, true));
-            }
+            workers.insert(one.id, worker(&one.name, Some(true)));
         }
         // The newest job comes first, so a renamed runner has its last name.
         for job in jobs {
             let (Some(id), Some(name)) = (job.runner_id, job.runner_name.as_deref()) else {
                 continue;
             };
-            let own = ids.contains(&id)
+            // Registered in one listing, if in any. One that no listing ever had can have gone before the first, or not be told yet.
+            let listed = self.listed(job.repository_id).filter(|one| one.id == id);
+            let registered = listed.map(|one| one.registered).max();
+            let kind = (job.repository_id, asked(job));
+            let own = registered.is_some()
                 || !name.starts_with(HOSTED_NAME)
-                    && signs.get(&asked(job)).and_then(|one| one.hosted()) == Some(false);
+                    && signs.get(&kind).and_then(|one| one.hosted()) == Some(false);
             if !own {
                 continue;
             }
-            let registered = self.known.iter().any(|one| one.id == id && one.registered);
-            let worker = workers
-                .entry(id)
-                .or_insert_with(|| worker(name, registered));
-            if self.kept(job)
+            let worker = workers.entry(id).or_insert_with(|| worker(name, None));
+            worker.registered = worker.registered.max(registered);
+            // A later attempt of a run can list a job that it did not run again. A runner begins one job at a time, so one of the
+            // same run with the same start is the same.
+            let began = job.started_at.map(|at| (job.run_id, at));
+            let again = began.is_some_and(|began| !worker.began.insert(began));
+            if !again
+                && self.kept(job)
                 && let Some(at) = clock.place(job.created_at)
             {
                 worker.jobs.add(at);
@@ -759,7 +789,7 @@ impl Seen<'_> {
                 let worked = [&work.current, &work.previous];
                 let worked = worked.iter().any(|one| one.value.unwrap_or(0.0) > 0.0);
                 let counted = worker.jobs.sum(0) + worker.jobs.sum(1) > 0;
-                (worker.registered || worked || counted).then(|| Runner {
+                (worker.registered == Some(true) || worked || counted).then(|| Runner {
                     runner_id,
                     name: worker.name,
                     registered: worker.registered,
@@ -770,7 +800,8 @@ impl Seen<'_> {
             .collect();
         let share = |one: &Runner| one.work.current.value.unwrap_or(-1.0);
         found.sort_by(|one, other| {
-            let registered = other.registered.cmp(&one.registered);
+            let registered = |one: &Runner| one.registered == Some(true);
+            let registered = registered(other).cmp(&registered(one));
             let worked = share(other).total_cmp(&share(one));
             registered
                 .then(worked)

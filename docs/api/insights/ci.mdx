@@ -421,21 +421,6 @@ Here GitHub's rate limit has applied since shortly after 10:05, so the last hour
           }
         },
         {
-          "runner_id": 24,
-          "name": "sabre",
-          "registered": true,
-          "jobs": {
-            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
-            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": -7.8107, "ratio": -0.1627}
-          },
-          "work": {
-            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
-            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
-            "change": {"difference": -0.0515, "ratio": -0.1519}
-          }
-        },
-        {
           "runner_id": 40,
           "name": "orbit-linux-beast-2",
           "registered": true,
@@ -448,6 +433,21 @@ Here GitHub's rate limit has applied since shortly after 10:05, so the last hour
             "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
             "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
             "change": {"difference": 0.0, "ratio": null}
+          }
+        },
+        {
+          "runner_id": 57,
+          "name": "orbit-linux-shark-1",
+          "registered": null,
+          "jobs": {
+            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": -7.8107, "ratio": -0.1627}
+          },
+          "work": {
+            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
+            "change": {"difference": -0.0515, "ratio": -0.1519}
           }
         }
       ],
@@ -472,16 +472,16 @@ Here GitHub's rate limit has applied since shortly after 10:05, so the last hour
 | --- | --- |
 | `series` | `ci_jobs` in the groups `total`, `failed`, `cancelled` and `skipped`, and `ci_job_wait_seconds` with the `longest` wait. They are exact, so `estimated` is `false`. A caller that reaches no observed repository gets none. |
 | `workflows.found` | At most 50 workflows with a job in either window: those with most failures in the current one first, of these the one with the longest wait, then the one with most jobs. |
-| `runner_kinds.found` | At most 50 kinds of runner in the same order. A kind is the set of labels a job asks for. A job without labels is in none. `hosted` is `true` for runners that GitHub hosts, `false` for your own, and `null` when the jobs do not tell. |
+| `runner_kinds.found` | At most 50 kinds of runner in the same order. A kind is the set of labels a job asks for. A job without labels is in none. `hosted` is `true` for runners that GitHub hosts, `false` for your own, and `null` when neither the jobs nor GitHub's listings tell. |
 | `jobs`, `failed`, `longest_wait` | For one workflow or kind, over time like `series`: `values` has one number for each bucket, and `value` the whole window. |
 | `failed` | Jobs that ended in `failure`, `timed_out` or `startup_failure`. A cancelled or skipped job counts in `jobs` and is no failure. |
 | `longest_wait` | Seconds from the creation of a job to its start. A job that still waits has waited until `end`, or until the Hub last read it while GitHub does not answer. A job that was skipped, or cancelled before a runner took it, has no wait. |
 | `usual_duration` | The median of the seconds one job took from start to end, of the jobs that succeeded. |
-| `runners.found` | At most 50 of your own runners: those registered now first, of these the one that worked most. `runner_id` is the `id` in [`ci:inventory`](/api/github/ci-inventory), which has the state and the node. |
-| `work` | The share of the observed time in which the runner ran a job, from `0` to `1`. Every attempt counts. Jobs in repositories that the Hub does not observe, or the caller does not reach, are not in it. |
+| `runners.found` | At most 50 of your own runners: those registered now first, of these the one that worked most. `registered` is `false` once GitHub removed a runner, and `null` while no listing has told, such as before the first good read of the inventory. `runner_id` is the `id` in [`ci:inventory`](/api/github/ci-inventory), which has the state and the node. |
+| `work` | The share of the observed time in which the runner ran a job, from `0` to `1`. Every attempt counts, and a job that an attempt only lists again counts once. Jobs in repositories that the Hub does not observe, or the caller does not reach, are not in it. |
 | `change` | Counts compare when at least 95% of the time of both windows is complete, by the average of the complete buckets. `work` needs 95% of both windows observed. Waits and durations compare only between two complete windows. |
 
-A job that was run again is one job with its latest attempt. The Hub recognizes it by its name within the run. For a job that it read before it kept names, any later attempt of the run replaces it.
+A job that was run again is one job with its latest attempt. GitHub does not say which job an attempt ran again, so the Hub takes the facts of both: the name within the run, whether the job was only listed again with the times it had, and which jobs had failed or were skipped after a failure. Each job of an attempt stands for one earlier job at most. When the facts do not tell which, as when two jobs of one name failed and one was retried, all of them stay.
 
 ## What is not known
 
@@ -494,9 +494,11 @@ What was not observed is `null`, never `0`. `coverage` says how much of a span a
 | `too_large` | The windows have more than 100,000 jobs, and this is the time before the newest of them. |
 | `no_events` | No job waited or succeeded, so nothing took any time. |
 
-A bucket that was only partly observed keeps the jobs the Hub knows and is `incomplete`. When it knows none there, the number is `null`.
+A bucket that was only partly observed keeps the jobs the Hub knows and is `incomplete`. When it knows none there, the number is `null`, and so is a longest wait of zero.
 
-`repositories` has the state of each repository. `observed_at` is the time of the last good read, `refusal_code` says why GitHub does not answer now, and `retry_at` when the Hub asks again after a rate limit. `sources.github` sums them up, with the oldest `observed_at`. Once GitHub answers again, the Hub reads what it missed in the last 24 hours, and the gap closes. A longer one stays for the part before that.
+The listings of [`ci:inventory`](/api/github/ci-inventory) tell `hosted` and `registered` only for the jobs they speak of: a repository's listing for its own jobs, and an organization's for the repositories its installation covers. The listing of an organization takes Hub access, so without it a runner of the organization can have `registered: null`.
+
+`repositories` has the state of each repository. `observed_at` is the time of the last good read, `refusal_code` says why GitHub refused since then, and `retry_at` when the Hub asks again after a rate limit. A refusal stands until the Hub has read all it missed, also when GitHub answers for a single commit before that. `sources.github` sums them up, with the oldest `observed_at`. Once GitHub answers again, the Hub reads what it missed in the last 24 hours, and the gap closes. A longer one stays for the part before that.
 
 The Hub keeps a finished run for 30 days. So `30d` has no previous window to compare with.
 

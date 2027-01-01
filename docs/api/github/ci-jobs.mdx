@@ -140,13 +140,13 @@ Every parameter is optional, and filters combine.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-jobs`.
 - **Scope**: With Hub access it lists the jobs of every observed repository. Any other caller gets the repositories of the Projects on its own node and on the nodes it has a grant to.
 - **Order and pages**: Newest first by `created_at`. `meta.more` says whether older jobs match, and `meta.next_cursor` leads to them. Jobs that arrive while you page neither repeat nor hide one.
-- **Attempts**: A job that was run again is one job with its latest attempt, and `run_attempt` says which. The Hub recognizes it by its name within the run. For a job that it read before it kept names, any later attempt of the run replaces it.
+- **Attempts**: A job that was run again is one job with its latest attempt, and `run_attempt` says which. GitHub does not say which job an attempt ran again, so the Hub takes the facts of both: the name within the run, whether the job was only listed again with the times it had, and which jobs had failed or were skipped after a failure. Each job of an attempt stands for one earlier job at most. When the facts do not tell which, as when two jobs of one name failed and one was retried, all of them stay.
 - **Names**: `name` is the job's name as GitHub shows it. It is `null` for a job that the Hub read before it kept names.
 - **Execution**: Reads the Hub's own records only. GitHub is not asked.
 
 ## When GitHub does not answer
 
-`meta.repositories` names every repository the list is about, also one without a job in it. `observed_at` is the time of the last good read. While `state` is `rate_limited` or `unknown`, jobs that changed since then are not in the list or are shown as they were: `refusal_code` says why, `retry_at` when the Hub asks again after a rate limit, and `read_at` when it last read a job.
+`meta.repositories` names every repository the list is about, also one without a job in it. `observed_at` is the time of the last good read, which covers everything in the repository. A refusal stands until the next one, also when GitHub answers for a single commit before that. While `state` is `rate_limited` or `unknown`, jobs that changed since then are not in the list or are shown as they were: `refusal_code` says why, `retry_at` when the Hub asks again after a rate limit, and `read_at` when it last read a job.
 
 ## Flow
 

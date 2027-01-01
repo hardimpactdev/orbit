@@ -166,7 +166,11 @@ async fn each_filter_narrows_the_list_and_another_is_refused(app: Application) {
         ORBIT,
         1,
         "CI",
-        vec![named(1, 50), ended(named(2, 40), "failure", 5)],
+        // Two jobs with the same name, of which only the one that failed is run again below.
+        vec![
+            ended(named(1, 50), "success", 7),
+            ended(named(2, 40), "failure", 5),
+        ],
     )
     .await;
     // Older than the Hub keeps: it is not in the list, also when asked for.
@@ -188,16 +192,19 @@ async fn each_filter_narrows_the_list_and_another_is_refused(app: Application) {
             .to_string()
     };
     for (query, expected) in [
-        (String::new(), vec![5, 4, 3]),
+        (String::new(), vec![5, 4, 3, 1]),
         ("?state=queued".into(), vec![4]),
-        ("?state=completed&result=success".into(), vec![5, 3]),
+        ("?state=completed&result=success".into(), vec![5, 3, 1]),
         ("?result=failure".into(), vec![]),
         ("?repository=Acme/Shop".into(), vec![4]),
         ("?workflow=Deploy%20to%20prod".into(), vec![3]),
         ("?runner=runner-5".into(), vec![5]),
         (format!("?created_from={}", time(25)), vec![5, 4]),
-        (format!("?created_before={}", time(25)), vec![3]),
-        ("?created_from=2020-01-01T00:00:00Z".into(), vec![5, 4, 3]),
+        (format!("?created_before={}", time(25)), vec![3, 1]),
+        (
+            "?created_from=2020-01-01T00:00:00Z".into(),
+            vec![5, 4, 3, 1],
+        ),
     ] {
         assert_eq!(ids(&page(&app, &query).await), expected, "{query}");
     }
@@ -248,6 +255,41 @@ async fn a_refusal_is_told_with_the_last_good_read_and_never_as_no_jobs(app: App
     assert_eq!(shop["state"], "unknown");
     assert_eq!(shop["observed_at"], Value::Null);
     assert_eq!(shop["refusal_code"], Value::Null);
+}
+
+/// A webhook makes the Hub read one head commit. That GitHub answers this does not say what else happened since the refusal.
+#[laravel::test(app = testing)]
+async fn a_read_of_one_head_does_not_take_a_refusal_back(app: Application) {
+    state(&app).await;
+    sources().await;
+    store(ORBIT, 1, "CI", vec![]).await;
+    let good = adb::source(ORBIT).await.unwrap().unwrap();
+    let good = good.last_reconciled_at.unwrap();
+    for (code, told) in [
+        ("github.secondary_rate_limited", "rate_limited"),
+        ("github.forbidden", "unknown"),
+    ] {
+        let now = Utc::now();
+        if told == "rate_limited" {
+            adb::mark_rate_limited(ORBIT, now, code, now).await.unwrap();
+        } else {
+            adb::mark_unknown(ORBIT, code, now).await.unwrap();
+        }
+        adb::record(ORBIT, &[], &adb::Progress::default(), Utc::now())
+            .await
+            .unwrap();
+        let body = page(&app, "").await;
+        let orbit = &body["meta"]["repositories"][1];
+        assert_eq!(orbit["observed_at"], json!(good));
+        assert_eq!(orbit["refusal_code"], code);
+        assert_eq!(orbit["state"], told);
+        assert_eq!(orbit["retry_at"], Value::Null, "GitHub answers again");
+    }
+    store(ORBIT, 2, "CI", vec![]).await;
+    let body = page(&app, "").await;
+    let orbit = &body["meta"]["repositories"][1];
+    assert_eq!(orbit["state"], "current", "all of it was read");
+    assert_eq!(orbit["refusal_code"], Value::Null);
 }
 
 #[laravel::test(app = testing)]

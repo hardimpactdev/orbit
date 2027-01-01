@@ -25,9 +25,9 @@ sequenceDiagram
     end
     G->>D: Read one page of jobs, newest first by creation, then by job ID<br/>ci_actions_jobs · ci_actions_attempts
     %%> - created in the last 30 days, which is as long as the Hub keeps a finished run. An earlier `created_from` finds no more
-    %%> - a job that was run again is one job with its latest attempt: a job is left out when a later attempt of its run has one of the same name. One without a name is left out when its run has any later attempt with jobs
+    %%> - a job that was run again is one job with its latest attempt: a job is left out once it is marked as run again (see `ci/actions-observe`). When nothing tells which job of a run that was, all of them stay
     %%> - the page begins after the place in the cursor, so jobs that arrive meanwhile neither repeat nor hide one
     G-->>C: 200 OK<br/>data · meta.next_cursor · meta.more · meta.repositories
-    %%> - `meta.repositories` has the state of each repository and the time of its last good read, also when GitHub refuses now. GitHub is not asked
+    %%> - `meta.repositories` has the state of each repository and the time of its last good read, and a refusal since then, also when GitHub answered for a single run or head after it. GitHub is not asked
     %%> - a job that the Hub read before it kept names has `name: null`
   end

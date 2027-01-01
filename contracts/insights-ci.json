@@ -405,21 +405,6 @@
           }
         },
         {
-          "runner_id": 24,
-          "name": "sabre",
-          "registered": true,
-          "jobs": {
-            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
-            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": -7.8107, "ratio": -0.1627}
-          },
-          "work": {
-            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
-            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
-            "change": {"difference": -0.0515, "ratio": -0.1519}
-          }
-        },
-        {
           "runner_id": 40,
           "name": "orbit-linux-beast-2",
           "registered": true,
@@ -432,6 +417,21 @@
             "current": {"value": 0.0, "coverage": "incomplete", "reasons": ["refused"]},
             "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
             "change": {"difference": 0.0, "ratio": null}
+          }
+        },
+        {
+          "runner_id": 57,
+          "name": "orbit-linux-shark-1",
+          "registered": null,
+          "jobs": {
+            "current": {"value": 39.0, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 48.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": -7.8107, "ratio": -0.1627}
+          },
+          "work": {
+            "current": {"value": 0.2876, "coverage": "incomplete", "reasons": ["refused"]},
+            "previous": {"value": 0.3391, "coverage": "complete", "reasons": []},
+            "change": {"difference": -0.0515, "ratio": -0.1519}
           }
         }
       ],
