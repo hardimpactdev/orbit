@@ -1,0 +1,14 @@
+---
+title: "acme:zone:list"
+sidebarTitle: "acme:zone:list"
+openapi: "/openapi.json GET /api/v1/acme/zones"
+description: "List the DNS zones in which the Hub may prove names."
+---
+
+Lists the public DNS zones set with [`acme:zone:set`](/api/acme/zone-set), by name. Each has its `zone`, `provider` and `updated_at`, and never its token.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Hub access. |

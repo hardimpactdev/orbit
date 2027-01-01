@@ -109,7 +109,17 @@ fn probe(address: &str, access: Option<Access>) -> Probe {
         address: address.into(),
         allowed_sources: Vec::new(),
         access,
+        trust: Trust::Fleet,
+        leaf_sha256: None,
     }
+}
+
+/// The clients of a node whose Fleet Root CA is `fleet`, in a world whose one public authority is `public`.
+fn clients(fleet: &Pki, public: &Pki) -> Clients {
+    let root = CertificateDer::from_pem_slice(public.root.as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root).unwrap();
+    Clients::new(&fleet.root, &roots.roots).unwrap()
 }
 
 async fn run(
@@ -118,10 +128,10 @@ async fn run(
     access: Option<Access>,
 ) -> Result<ProbeReport, ActionError> {
     let address = site(pki, policy).await;
-    let client = connector(&pki.root).unwrap();
+    let clients = Clients::new(&pki.root, &[]).unwrap();
     all(
         vec![probe(&address, access)],
-        &client,
+        &clients,
         Duration::from_secs(2),
     )
     .await
@@ -214,11 +224,11 @@ async fn a_certificate_from_another_root_fails_the_probe() {
     let served = pki();
     let other = pki();
     let address = site(&served, Policy::Admit).await;
-    let client = connector(&other.root).unwrap();
+    let clients = Clients::new(&other.root, &[]).unwrap();
     for access in [None, Some(Access::Allowed), Some(Access::Denied)] {
         let error = all(
             vec![probe(&address, access)],
-            &client,
+            &clients,
             Duration::from_millis(600),
         )
         .await
@@ -235,7 +245,35 @@ async fn a_certificate_from_another_root_fails_the_probe() {
             "{error}"
         );
     }
-    assert!(connector("not a certificate").is_err());
+    assert!(Clients::new("not a certificate", &[]).is_err());
+}
+
+/// A node's own authority signs private names too, so only the public authorities may prove a public certificate.
+#[tokio::test]
+async fn a_public_certificate_is_proved_without_the_fleet_root_and_by_its_leaf() {
+    let (fleet, public) = (pki(), pki());
+    let clients = clients(&fleet, &public);
+    let check = async |served: &Pki, trust: Trust, leaf: Option<&Pki>| {
+        let address = site(served, Policy::Admit).await;
+        let probe = Probe {
+            trust,
+            leaf_sha256: leaf.map(|pki| orbit_proto::pki::sha256_hex(&pki.leaf)),
+            ..probe(&address, None)
+        };
+        all(vec![probe], &clients, Duration::from_millis(600)).await
+    };
+    let report = check(&public, Trust::Public, Some(&public)).await.unwrap();
+    assert!(report.public_certificates);
+    check(&fleet, Trust::Fleet, None).await.unwrap();
+    for (served, trust) in [(&fleet, Trust::Public), (&public, Trust::Fleet)] {
+        let error = check(served, trust, None).await.unwrap_err();
+        assert_eq!(error.code(), "route.probe_failed", "{error}");
+    }
+    // The certificate before a renewal is as trusted, and does not prove the new one.
+    let error = check(&public, Trust::Public, Some(&fleet))
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("another certificate"), "{error}");
 }
 
 #[tokio::test]
@@ -257,4 +295,25 @@ fn the_decision_reads_the_status_and_the_policy_marker() {
     );
     assert!(decide(b"").is_err());
     assert!(decide(b"SSH-2.0-OpenSSH\r\n\r\n").is_err());
+}
+
+/// A member that never served anything has no CA yet: the Hub asks it what it can before it prepares it as a Router. What it says
+/// of a site needs one all the same.
+#[test]
+fn an_agent_without_a_ca_says_what_it_can_and_proves_nothing() {
+    let ctx = crate::executor::tests::ctx();
+    assert!(ctx.roles.effective().pki.is_none());
+    let ask = |probes: Vec<Probe>| {
+        super::super::probe_cluster(&ctx, &serde_json::json!({ "probes": probes }))
+    };
+    let report: ProbeReport = serde_json::from_value(ask(Vec::new()).unwrap()).unwrap();
+    assert_eq!(report.probed, 0);
+    assert!(report.direct_client_policy && report.public_certificates);
+    for trust in [Trust::Fleet, Trust::Public] {
+        let site = Probe {
+            trust,
+            ..probe("127.0.0.1:1", None)
+        };
+        assert_eq!(ask(vec![site]).unwrap_err().code(), "pki.no_caddy");
+    }
 }

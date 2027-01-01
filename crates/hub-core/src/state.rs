@@ -520,6 +520,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Where the Hub orders public certificates for private Routes.
+    pub acme: Arc<crate::acme::Endpoints>,
     #[cfg(any(test, feature = "test-fixtures"))]
     pub task_git_remote: Option<std::path::PathBuf>,
     pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
@@ -669,6 +671,7 @@ impl AppState {
             hub_url: config.hub_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            acme: Arc::default(),
             #[cfg(any(test, feature = "test-fixtures"))]
             task_git_remote: None,
             release_alert_webhook: config.release_alert_webhook.clone(),
@@ -750,6 +753,12 @@ impl AppState {
             hub_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
+            acme: Arc::new(crate::acme::Endpoints {
+                directory: "http://127.0.0.1:1/directory".into(),
+                cloudflare: "http://127.0.0.1:1".into(),
+                propagation: std::time::Duration::ZERO,
+                poll: std::time::Duration::from_millis(20),
+            }),
             task_git_remote: None,
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
