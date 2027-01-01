@@ -654,7 +654,8 @@ async fn checks(
             actions::base_job(&github, &sha, name)
                 .or_else(|| Some((workflow, job_id(&github, name)?)))
         } else if sha == GROUP || extra_commit {
-            actions::group_job_for(&github, &sha, name).map(|job| (workflow, job))
+            actions::group_job_for(&github, &sha, name)
+                .map(|job| (actions::group_workflow_run(&github, &sha, name), job))
         } else {
             actions::head_job(&github, name).map(|job| (workflow, job))
         };

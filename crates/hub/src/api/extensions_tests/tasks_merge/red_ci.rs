@@ -1058,7 +1058,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
 
         // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
         // longer applies, so the head waits for this cycle's reason and is never queued in between.
-        let group2 = "9999999999999999999999999999999999999999";
+        let group2 = "5555555555555555555555555555555555555555";
         {
             let mut gh = github.lock().unwrap();
             gh.queued.retain(|&pr| pr != 63);
@@ -4803,26 +4803,32 @@ async fn queue_reentry_during_eviction_ci_never_withdraws_or_records_a_retry() {
 
 #[tokio::test]
 async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group() {
-    let group2 = "9999999999999999999999999999999999999999";
+    let group2 = "5555555555555555555555555555555555555555";
     let github = MockGitHub::default();
-    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = feedback_group(&s, &github).await[0].0;
-        // Cycle 0: checks_requested saw GROUP, then dequeue arrived while GROUP destruction was delayed.
+        // Cycle 0: PR 61 is queued and checks_requested saw GROUP, then dequeue arrived while GROUP destruction was delayed.
+        github.lock().unwrap().queued.push(61);
         let requested_g1 = json!({"action":"checks_requested", "merge_group":{
             "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
             "head_sha":GROUP,"head_commit":{"timestamp":"2026-12-31T18:00:00Z"}}});
         deliver_signed(&s, "merge_group", &requested_g1).await;
+        rounds_settled(&app, &[task]).await;
+        github.lock().unwrap().queued.clear();
         evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
         // Manual re-entry clears cycle 0, retires GROUP, and advances queue_cycle.
         github.lock().unwrap().queued.push(61);
         let enqueued =
             json!({"action":"enqueued","pull_request":{"number":61,"head":{"sha":HEAD}}});
         accepted(&s, "pull_request", &enqueued, "ignored").await;
+        rounds_settled(&app, &[task]).await;
         // Cycle 1: evicted again bare before group2's destruction arrives.
         github.lock().unwrap().queued.clear();
         evict(&s, false).await;
+        rounds_settled(&app, &[task]).await;
         {
             let mut gh = github.lock().unwrap();
             gh.actions.clear();
@@ -4848,8 +4854,10 @@ async fn delayed_old_merge_group_destruction_cannot_replace_newer_eviction_group
             "head_ref":"refs/heads/gh-readonly-queue/main/pr-61-0123","base_ref":"refs/heads/main",
             "head_sha":group2,"head_commit":{"timestamp":"2026-12-31T18:05:00Z"}}});
         deliver_signed(&s, "merge_group", &destroyed_g2).await;
+        rounds_settled(&app, &[task]).await;
         // Another replay of GROUP after group2 still cannot overwrite group2.
         deliver_signed(&s, "merge_group", &destroyed_g1).await;
+        rounds_settled(&app, &[task]).await;
 
         let stored = db::sql(
             "SELECT dequeued_group_sha, queue_cycle FROM task_pull_state WHERE pull_request = 61",
