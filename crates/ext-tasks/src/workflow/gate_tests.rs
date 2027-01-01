@@ -152,17 +152,14 @@ async fn unconfigured_reviewed(fake: &Arc<Fake>, task: i64, n: u8, verdict: &Val
     answer(task, verdict).await;
 }
 
-async fn published_now(fake: &Arc<Fake>, task: i64, head: &Commit) {
+async fn published_now(fake: &Fake, task: i64, head: &Commit) {
     for _ in 0..400 {
         if publish::already_published(task, head).await.unwrap()
             && !should_publish(task).await.unwrap()
+            && fake.task_locks.load(std::sync::atomic::Ordering::SeqCst) == 0
         {
-            let _lock = fake.host().lock(SLUG, &task.to_string()).await.unwrap();
             park::settled().await;
             return;
-        }
-        for (id, _, _) in fake.operation_inputs() {
-            fake.settle(id).await;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

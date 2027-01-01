@@ -2721,15 +2721,12 @@ async fn queue_fixup(
     );
     let published = base.clone();
     let mut next = queue(group, Role::Implementer, None, &instruction).await?;
-    let draft = workflow
-        .review
-        .draft
-        .take()
-        .filter(|_| workflow.uses_managed_draft(group));
+    let uses_draft = workflow.uses_managed_draft(group);
+    let draft = workflow.review.draft.take().filter(|_| uses_draft);
     next.review.restore = match draft {
         Some(draft) if !draft.ready => None,
         Some(draft) => Some(draft.head),
-        None if next.uses_managed_draft(group) && publish::ready_publication(group.id).await? => {
+        None if uses_draft && publish::ready_publication(group.id).await? => {
             Some(published.clone())
         }
         None => None,
@@ -4884,37 +4881,48 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
     {
         return Ok(false);
     }
-    if red.is_none() && matches!(&workflow.step, Step::Approved(commit) if commit == head) {
-        return Ok(false);
-    }
+    let objectives = crate::objective::require(group.objectives.as_deref())?;
     let (handoff, verdict) = store::verdict_at(task, head, draft.rejection).await?;
-    if verdict.commit() != head
-        || verdict
-            .validate_objectives(crate::objective::require(group.objectives.as_deref())?)
-            .is_err()
-    {
+    if verdict.commit() != head || verdict.validate_objectives(objectives).is_err() {
         return Err(stale_check());
     }
-    if red.is_none() && verdict.findings().is_empty() {
+    let stepped = workflow.stepped(&group);
+    let overridden = stepped
+        && !verdict.findings().is_empty()
+        && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+        && crate::interventions::overrides_review(task, head, &carry::digest(objectives)?).await?;
+    if red.is_none() && (overridden || verdict.findings().is_empty()) {
+        if matches!(workflow.step, Step::Approved(_)) {
+            if stepped
+                && matches!(&workflow.step, Step::Approved(commit) if commit == head)
+                && let Some(pending) = feedback::next(task).await?
+            {
+                complete_merge_round(task, &mut workflow, head).await?;
+                workflow.review.draft = Some(draft);
+                Box::pin(queue_fixup(&group, head.clone(), pending, &mut workflow)).await?;
+                store::save(task, &workflow).await?;
+                changed(task).await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         complete_merge_round(task, &mut workflow, head).await?;
         workflow.review.draft = Some(draft);
         apply_review(task, &mut workflow, verdict, None).await?;
-        if workflow.stepped(&group)
+        if stepped
             && matches!(&workflow.step, Step::Approved(commit) if commit == head)
             && let Some(pending) = feedback::next(task).await?
         {
             Box::pin(queue_fixup(&group, head.clone(), pending, &mut workflow)).await?;
         }
     } else {
-        let stepped = workflow.stepped(&group);
-        let already_approved = matches!(&workflow.step, Step::Approved(commit) if commit == head);
-        let rejected = !already_approved && !verdict.findings().is_empty();
-        let approved = already_approved || verdict.findings().is_empty();
+        let rejected = !overridden && !verdict.findings().is_empty();
+        let approved = overridden || verdict.findings().is_empty();
         let source = FeedbackSource::Checks(head.clone());
         if !(stepped && rejected) && feedback::completed(task, &source).await?.is_some() {
             return Ok(false);
         }
-        if !already_approved {
+        if !overridden {
             close_or_reconcile(&mut workflow.review.history, handoff, &verdict);
         }
         let mut brief = red.unwrap_or_default().to_owned();
