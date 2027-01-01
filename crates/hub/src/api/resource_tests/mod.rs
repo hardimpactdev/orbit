@@ -6,6 +6,7 @@ pub(super) mod mailpit;
 mod node_access;
 mod node_settings;
 mod nodes;
+mod operation_list;
 mod processes;
 mod route_publication;
 mod schedules;

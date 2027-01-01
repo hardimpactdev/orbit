@@ -1359,6 +1359,23 @@ async fn operation_list_filters_and_pages(app: Application) {
     };
     let earlier = [json!(legacy), removed["data"]["id"].clone()];
     assert_eq!(of("node=d").await, earlier);
+    let row = async |id: &Value| -> Value {
+        let (_, page) = call(&state, Method::GET, "/api/v1/operations", None).await;
+        let rows = page["data"].as_array().unwrap();
+        rows.iter().find(|row| row["id"] == *id).unwrap().clone()
+    };
+    // The node that is gone keeps its ID, and its name only where it always was.
+    let gone = row(&earlier[1]).await;
+    assert_eq!(gone["node"], "d");
+    assert_eq!(gone["target"]["type"], "node");
+    assert!(
+        gone["target"]["id"]
+            .as_str()
+            .unwrap()
+            .parse::<uuid::Uuid>()
+            .is_ok()
+    );
+    assert_eq!(gone["target"]["name"], Value::Null);
     db::insert_node("d", "h", &[], Utc::now()).await.unwrap();
     assert!(of("node=d").await.is_empty());
     let own = crate::operations::record("d", "node.converge", json!({}))
@@ -1368,6 +1385,11 @@ async fn operation_list_filters_and_pages(app: Application) {
         .await
         .unwrap();
     assert_eq!(of("node=d").await, [json!(own.id)]);
+    assert_eq!(row(&earlier[1]).await, gone);
+    let id = db::node_ids::find("d").await.unwrap().unwrap().to_string();
+    assert_ne!(gone["target"]["id"], id);
+    let live = json!({"type": "node", "id": id, "name": "d"});
+    assert_eq!(row(&json!(own.id)).await["target"], live);
     assert_eq!(of("node=*").await, [json!(many.id)]);
     let all = of("").await;
     for id in earlier.iter().chain(&[json!(own.id), json!(many.id)]) {

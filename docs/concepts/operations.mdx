@@ -266,11 +266,15 @@ UI clients such as Conn's Orbit Panel can subscribe to `orbit.events.>` over NAT
 
 ### Listing and filtering history
 
-Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. Each row is a compact summary (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leaves out `input`, `result`, and `progress` so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the Operation's compact public `input`, `progress`, and `result`. You can filter by:
+Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. It holds the Operations on the nodes that you reach. Each row is a compact summary (`id`, `node`, `kind`, `status`, `target`, `step`, `error`, `error_code`, `created_at`, `finished_at`, and `poll_after_seconds`) that leaves out `input`, `result`, and `progress` so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the Operation's compact public `input`, `progress`, and `result`. You can filter by:
 
 - `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).
-- `status` — filter to `running`, `succeeded`, `failed`, or `cancelled`.
+- `status` — filter to `queued`, `running`, `succeeded`, `failed`, or `cancelled`.
+- `target_type` and `target_id` — show what was done to one record, such as an Instance.
+- `error_code` — show what failed with one code.
+- `finished_from` and `finished_before` — show what finished in a span.
+- `sort=-duration` — put the longest first, after those that still run.
 - `limit` (`1` to `200`, default `50`) and `cursor` — walk through pages using `meta.next_cursor`.
 
 ## Next steps
