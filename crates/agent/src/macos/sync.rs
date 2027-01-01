@@ -342,7 +342,10 @@ mod tests {
         // pass it off as checked now.
         let later = now + chrono::Duration::minutes(30);
         let partial = host::FullToolScan {
-            items: vec![tool("ghostty", "cask", "1.3.0")],
+            items: vec![
+                tool("ripgrep", "formula", "14.1.0"),
+                tool("ghostty", "cask", "1.3.0"),
+            ],
             observed_managers: vec!["brew".into(), "brew-cask".into()],
             tool_updates: BTreeMap::from([(
                 "brew".into(),
