@@ -32351,7 +32351,6 @@
         "tags": [
           "Routes"
         ],
-        "x-orbit-http-only": true,
         "description": "Stores a token with which the Hub writes DNS-01 challenge records in this zone, in place of an earlier one. The Hub first checks that the token reaches this zone and no other. It is stored encrypted, never returned and never sent to a node. HTTP only, so the token stays out of MCP transcripts.",
         "parameters": [
           {
