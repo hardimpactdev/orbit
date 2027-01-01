@@ -150,6 +150,9 @@ test(
         // The Node looks once a minute. A crash between two looks is a restart of its own, and the one above by Orbit is none.
         await until("the Node to see the worker", 130, () => show(id).observed.state === "running");
         expect(show(id).observed).toMatchObject({ restarts: 0, exit_code: null, unknown: null });
+        // Its memory is known at once, and its CPU from the next look on.
+        expect(show(id).observed.memory_bytes).toBeGreaterThan(0);
+        await until("the CPU of the worker", 130, () => typeof show(id).observed.cpu === "number");
         exec(w, node, ["kill", "-KILL", String(restarted.pid)]);
         await until("the Node to see the crash", 130, () => show(id).observed.restarts === 1);
         expect(show(id)).toMatchObject({ desired_state: "running", runtime_status: "active", observed: { state: "running", unknown: null } });

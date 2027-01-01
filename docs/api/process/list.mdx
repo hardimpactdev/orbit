@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/processes"
 description: "List the Processes of a node or Instance."
 ---
 
-Use `process:list` to see an owner's Processes with what Orbit intends for each and whether it runs. It reads only what the Hub holds: it contacts no node and starts no Operation.
+Use `process:list` to see an owner's Processes with what Orbit intends for each, whether it runs, and the CPU and memory it uses now. [`insights:processes`](/api/insights/processes) has them over time. It reads only what the Hub holds: it contacts no node and starts no Operation.
 
 ## Query parameters
 
@@ -42,7 +42,7 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 `desired_state` and `runtime_status` say what Orbit wants and what its last action left behind. `observed` says what the Process does now. Each Linux node looks at its Processes once a minute, including those inside Instances, so a change shows up to a minute late.
 
 ```json
-{"state": "failed", "since": "2027-01-01T10:02:11Z", "restarts": 0, "exit_code": 137, "observed_at": "2027-01-01T10:02:40Z", "unknown": null}
+{"state": "failed", "since": "2027-01-01T10:02:11Z", "restarts": 0, "exit_code": 137, "cpu": null, "memory_bytes": null, "observed_at": "2027-01-01T10:02:40Z", "unknown": null}
 ```
 
 | Field | Description |
@@ -51,10 +51,12 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 | `since` | When the Process entered this state, or `null`. |
 | `restarts` | How often systemd or Docker started it again by itself since Orbit started it last. It begins at zero when the node, the Instance or the container starts anew. |
 | `exit_code` | How it ended last, while it does not run. A signal counts as 128 plus its number, so `137` is `SIGKILL`. |
+| `cpu` | The CPU time it used in the minute before the last look, as a share of one core: `0.25` is a quarter of one core, and more than `1` is more than one core. |
+| `memory_bytes` | The memory in use that cannot be reclaimed easily, in bytes. |
 | `observed_at` | When the node saw the Process last, or `null`. |
 | `unknown` | Why the state is not known, or `null` when it is. |
 
-A state that was not seen in the last two and a half minutes is not known, and `state`, `since`, `restarts` and `exit_code` are then `null`:
+A state that was not seen in the last two and a half minutes is not known, and `state`, `since`, `restarts`, `exit_code`, `cpu` and `memory_bytes` are then `null`:
 
 | `unknown` | Meaning |
 | --- | --- |
@@ -63,13 +65,15 @@ A state that was not seen in the last two and a half minutes is not known, and `
 | `instance_asleep` | The Instance that the Process is in sleeps. Looking never wakes it. |
 | `not_seen` | The last look did not find the Process or could not look where it is, the Hub started less than a minute ago, or the clock of the node is minutes behind. |
 
+`cpu` and `memory_bytes` can also be `null` while `state` is known: when the Process does not run, and when the node's `orbit-agent` is from before it read them. `cpu` needs two looks at the same run, so it follows about a minute after the Process or the agent started. Nothing of them is ever `0` because it was not measured.
+
 ## Flow
 
 <div className="flow-at" data-chart="process/list"></div>
 
 <Accordion title="Changes from Orbit">
 - Added query validation (`404 not_found`, `422 validation.failed`, `500 internal`); made `target_type` and `target_id` optional so callers can list the whole fleet or filter by `node`.
-- Added cursor pagination (`limit`, `cursor`, `meta.next_cursor`) and omitted `cpu` and `memory_bytes` fields.
+- Added cursor pagination (`limit`, `cursor`, `meta.next_cursor`) and moved `cpu` and `memory_bytes` into `observed`.
 - Removed the PHP and Rust handler contrast and used plain `orbit-hub` naming.
 - Noted `[REDACTED]` environment secret redaction, both `systemd` and `docker` runtimes, and inclusion of units installed by `process.install_instance_definitions`.
 </Accordion>

@@ -24,18 +24,22 @@ pub(super) fn testing_routes() -> Application {
     let builder = crate::app::testing_builder(move |state| {
         let known = Arc::clone(&known);
         let agent = Agent::new(move |kind, params| {
-            let questions = [KIND, rpc::kind::METRICS_RUNS, rpc::kind::METRICS_DATABASES];
-            if !questions.contains(&kind) {
+            let (runs, processes) = (rpc::kind::METRICS_RUNS, rpc::kind::METRICS_PROCESSES);
+            let databases = rpc::kind::METRICS_DATABASES;
+            if ![KIND, runs, processes, databases].contains(&kind) {
                 return Ok(json!({}));
             }
             if !known.load(Ordering::Relaxed) {
                 let refused = "no such call synthetic-hunter2";
                 return Err(orbit_proto::ActionError::coded("rpc.unknown", refused));
             }
-            if kind == rpc::kind::METRICS_RUNS {
+            if kind == runs {
                 return Ok(super::runs::told(params));
             }
-            if kind == rpc::kind::METRICS_DATABASES {
+            if kind == processes {
+                return Ok(super::processes::told(params));
+            }
+            if kind == databases {
                 return Ok(super::databases::told(params));
             }
             let query: Query = serde_json::from_value(params.clone()).unwrap();

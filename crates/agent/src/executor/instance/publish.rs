@@ -183,7 +183,7 @@ impl<'c> Sender<'c> {
         let mut reader = tokio::fs::File::open(bundle)
             .await
             .map_err(|e| format!("open the bundle: {e}"))?;
-        let js = async_nats::jetstream::new(link.nats()?.clone());
+        let js = async_nats::jetstream::new(link.nats()?);
         tokio::time::timeout(
             UPLOAD_TIMEOUT,
             object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),

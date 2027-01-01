@@ -70,7 +70,7 @@ test(
         const { sources, series, sites } = dashboard();
         expect(sources).toMatchObject({ metrics: { status: "unavailable", reason: "not_configured" }, visitors: { status: "unavailable", reason: "disabled" }, failed_operations: { status: "available" } });
         expect([sites, new Set(series.map((one: any) => one.current.value))]).toEqual([null, new Set([null])]);
-        for (const read of ["routes", "activity", "schedules", "databases"])
+        for (const read of ["routes", "activity", "schedules", "databases", "processes"])
           expect(ok("GET", `/insights/${read}?period=24h`).data.sources).toMatchObject({ metrics: { status: "unavailable", reason: "not_configured" } });
         // The counters count since the Hub started, also while Metrics was off.
         const counters = request(w, "/metrics/counters");
@@ -242,7 +242,7 @@ test(
         const median = seen.series.find((one: any) => one.metric === "operation_seconds" && one.group === "p50");
         expect(mean.current.value === null).toBe(median.current.value === null);
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
-        // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
+        // Whole Instances, their Processes, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
         const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);
         expect(cadvisorGaps(kept, instance.id, cadvisor()!.id)).toEqual([]);
         expect(query(`container_cpu_usage_seconds_total{node="${node}"}`).length).toBeGreaterThan(1);

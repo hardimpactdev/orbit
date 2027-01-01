@@ -49,6 +49,12 @@ pub struct Observed {
     /// How it ended last, while it does not run. A signal is 128 and its number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The CPU time that it used since the look before, in thousandths of one core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<u64>,
+    /// The memory in use that cannot be reclaimed easily.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 /// A Process and the Instance it is in.

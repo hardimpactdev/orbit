@@ -1,5 +1,6 @@
 //! Hub integration tests that combine core transport and resource routing.
 
+mod core_agent_transport;
 mod core_bus;
 mod core_bus_orders;
 mod core_bus_receipts;

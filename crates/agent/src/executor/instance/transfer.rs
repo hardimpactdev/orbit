@@ -338,7 +338,7 @@ fn send_export(to: &Departure<'_>, transfer: &str, file: &Path) -> Result<Value,
             let mut reader = tokio::fs::File::open(file)
                 .await
                 .map_err(|e| format!("open export: {e}"))?;
-            let js = async_nats::jetstream::new(link.nats()?.clone());
+            let js = async_nats::jetstream::new(link.nats()?);
             orbit_proto::object::write(&js, bucket, transfer, &mut reader, BYTE_LIMIT)
                 .await
                 .map(drop)

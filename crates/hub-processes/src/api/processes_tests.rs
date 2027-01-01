@@ -213,6 +213,14 @@ async fn look(s: &TestState, node: &str, seen: &[(Option<i64>, i64, &str)]) {
             json!({"process": process, "instance": instance, "state": state, "restarts": 2,
                    "since": "2026-12-31T10:00:00Z", "exit_code": (*state != "running").then_some(1)})
         })
+        // An agent leaves out what it could not read, as one from before it read any of it does.
+        .map(|mut one| {
+            if one["state"] == "running" {
+                one["cpu_millis"] = json!(1250);
+                one["memory_bytes"] = json!(4096);
+            }
+            one
+        })
         .collect();
     // Each look is the first of another run of the agent.
     let now = Utc::now();
@@ -259,7 +267,14 @@ async fn a_process_is_observed_or_says_why_it_is_not_known(app: Application) {
     let unknown = async |id: i64, why: &str| {
         let seen = observed(&s, id).await;
         assert_eq!(seen["unknown"], why, "{seen}");
-        for field in ["state", "since", "restarts", "exit_code"] {
+        for field in [
+            "state",
+            "since",
+            "restarts",
+            "exit_code",
+            "cpu",
+            "memory_bytes",
+        ] {
             assert_eq!(seen[field], Value::Null, "{field}: {seen}");
         }
         seen["observed_at"].clone()
@@ -277,6 +292,10 @@ async fn a_process_is_observed_or_says_why_it_is_not_known(app: Application) {
         (&json!(2), &Value::Null)
     );
     assert_eq!(seen["unknown"], Value::Null);
+    assert_eq!(
+        (&seen["cpu"], &seen["memory_bytes"]),
+        (&json!(1.25), &json!(4096))
+    );
     assert_eq!(observed(&s, queue).await["state"], "running");
 
     // The record of what Orbit wants and did last stays as it is.
@@ -284,6 +303,13 @@ async fn a_process_is_observed_or_says_why_it_is_not_known(app: Application) {
     let (_, one) = call(&s, Method::GET, &format!("{P}/{own}"), None).await;
     assert_eq!(one["data"]["observed"]["state"], "failed");
     assert_eq!(one["data"]["observed"]["exit_code"], 1);
+    for field in ["cpu", "memory_bytes"] {
+        assert_eq!(
+            one["data"]["observed"].get(field),
+            Some(&Value::Null),
+            "{field}"
+        );
+    }
     assert_eq!(one["data"]["desired_state"], "running");
     // A program that ends with an error because Orbit stopped it did not crash.
     let now = Utc::now();

@@ -38,7 +38,9 @@ use tokio_util::sync::CancellationToken;
 
 use admission::Admission;
 pub use admission::Report;
-pub use host::{connect, converge, dial, on_bus_event, read, read_order, reason, wait_for_socket};
+pub use host::{
+    connect, converge, dial, on_bus_event, on_connection, read, read_order, reason, wait_for_socket,
+};
 
 /// How long the relay waits when the node is short of what a new connection needs, such as file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);

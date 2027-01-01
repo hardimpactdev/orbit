@@ -38,5 +38,5 @@ One binary contains two modules:
 1. Downloads the release tarball and verifies its SHA-256 digest before unpacking.
 2. Builds the next versioned agent folder (`/opt/orbit-agent/<version>`) beside the running version.
 3. Journals the result and sends its receipt, then runs the swap from a transient systemd unit (`orbit-agent-install.service`).
-4. Flips `/opt/orbit-agent/current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active.
+4. Flips `/opt/orbit-agent/current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active. Over NATS that is a stored heartbeat or state report, on the message bus a state report that the Hub answered.
 5. Automatically flips `current` back to the previous version if any health check fails.

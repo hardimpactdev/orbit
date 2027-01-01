@@ -19,7 +19,7 @@ sequenceDiagram
     else Inconclusive check
       Note over N: Keep availability and target unknown
     end
-    %%> - Read each WireGuard peer's latest handshake and traffic, and the agent's own NATS connection state with its broker servers as scheme://host:port, never credentials.
+    %%> - Read each WireGuard peer's latest handshake and traffic, and the agent's own NATS connection state with its broker servers as scheme://host:port, never credentials. An agent that is on the message bus and left NATS reports no broker, which reads as unknown (`not_reported`).
     %%> - Every 30 seconds, ask hub.orbit of the private resolver and a fixed public name of the host resolver, one bounded query each. Read-only: resolver configuration is never changed.
     N->>B: Publish node state<br/>kernel · time · dns · wireguard · broker · dns_resolution · reboot flag
     %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.

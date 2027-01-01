@@ -192,7 +192,9 @@ async fn access_session(
     open: &OpenKey<'_>,
     warned: &mut bool,
 ) -> Result<()> {
-    match &uplink.0 {
+    // One session goes one way. The connection changes when the agent goes another, and that ends the session.
+    let uplink = &uplink.now();
+    match &uplink.way() {
         Way::Nats {
             client,
             prefix,

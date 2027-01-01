@@ -2,7 +2,7 @@
 //!
 //! One look ([`look`]) asks systemd once on the machine and once in each Instance that is awake, and Docker once. An Instance that
 //! sleeps is frozen or stopped: the look sees that from its cgroup and leaves it alone. What a look did not see is not known, so
-//! it is neither reported nor shown.
+//! it is neither reported nor shown. What each Process uses is read from its own cgroup ([`usage`]).
 //!
 //! Measured with systemd 259: 100 units on one machine take 0.3 s and a quarter of a second of processor time in all, and each
 //! Instance that is awake takes 60 ms and 45 ms.
@@ -11,6 +11,7 @@
 
 mod ledger;
 mod units;
+mod usage;
 
 use std::{
     collections::BTreeMap,
@@ -38,6 +39,7 @@ use crate::executor::{
     schedules::runs::{self, Caller},
 };
 use ledger::Ledger;
+use usage::Usage;
 
 /// How long one place may take to answer, and the whole look.
 const PLACE: Duration = Duration::from_secs(5);
@@ -48,6 +50,8 @@ const AT_ONCE: usize = 4;
 const MAX_OUTPUT: usize = 256 * 1024;
 /// How long the Hub may take to note a report.
 const REPLY: Duration = Duration::from_secs(10);
+/// The first pause before a report that the Hub did not take goes out again. It doubles, and the next look has the last word.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// A Process, and what its count of restarts belongs to: it begins anew with another boot, container or cgroup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +71,8 @@ struct Look {
 struct Guest {
     caller: Caller,
     life: String,
+    /// Its cgroup.
+    group: PathBuf,
 }
 
 /// The Instance containers under `cgroups` whose processes may run now. Reading this wakes nobody.
@@ -85,6 +91,7 @@ fn awake(settings: &Settings, cgroups: &Path, boot: &str) -> Vec<Guest> {
         (!frozen).then(|| Guest {
             caller,
             life: format!("{boot}/{inode}"),
+            group: group.path(),
         })
     };
     groups.flatten().filter_map(guest).collect()
@@ -172,6 +179,8 @@ fn container(prefix: &str, run: &orbit_docker::ContainerRun, changing: &[u64]) -
             } else {
                 run.exit_code.try_into().ok()
             },
+            cpu_millis: None,
+            memory_bytes: None,
         },
         life: run.id.clone(),
     })
@@ -195,7 +204,7 @@ fn add(seen: &mut BTreeMap<Key, Seen>, found: impl IntoIterator<Item = Seen>) {
 }
 
 /// Looks at every Process of this machine. A place that does not answer in time is left out, and so is what is in it.
-fn look(settings: &Settings) -> Look {
+fn look(settings: &Settings, usage: &mut Usage) -> Look {
     let deadline = Instant::now() + LOOK;
     let (at, prefix) = (Utc::now(), settings.prefix.as_str());
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
@@ -219,7 +228,8 @@ fn look(settings: &Settings) -> Look {
             Err(error) => tracing::warn!(%error, "could not look at the Docker Processes"),
         }
     }
-    let guests = awake(settings, Path::new("/sys/fs/cgroup"), boot);
+    let cgroups = Path::new("/sys/fs/cgroup");
+    let guests = awake(settings, cgroups, boot);
     let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE.min(guests.len()) {
@@ -250,7 +260,9 @@ fn look(settings: &Settings) -> Look {
         &mut seen,
         found.into_inner().unwrap_or_else(PoisonError::into_inner),
     );
-    Look { at, seen }
+    let mut look = Look { at, seen };
+    usage.add(cgroups, prefix, &guests, &mut look, Instant::now());
+    look
 }
 
 /// What the Hub was told, of which each report says only what changed.
@@ -365,11 +377,17 @@ pub fn withdraw(settings: &Settings) {
     }
 }
 
-/// Looks once a minute, and tells the Hub what changed, or everything once the node is connected again.
+/// Looks once a minute, and tells the Hub what changed, or everything once the node is connected again. `connected` is the node's
+/// connection with the Hub at its other end: another Hub knows nothing of what this one was told.
 pub async fn run(uplink: Uplink, settings: Settings, connected: watch::Receiver<(u64, bool)>) {
     withdraw(&settings);
     let files = Files::of(&settings);
-    run_with(uplink, files, connected, move || look(&settings)).await;
+    let usage = Mutex::new(Usage::default());
+    let look = move || {
+        let mut usage = usage.lock().unwrap_or_else(PoisonError::into_inner);
+        look(&settings, &mut usage)
+    };
+    run_with(uplink, files, connected, look).await;
 }
 
 async fn run_with(
@@ -384,6 +402,8 @@ async fn run_with(
     let mut told = Told::new();
     let mut ledger = None;
     let (mut last, mut connection) = (None, None);
+    // When the last look goes out again, and the pause after that.
+    let (mut retry, mut pause) = (None, RETRY);
     loop {
         let looked = tokio::select! {
             _ = interval.tick() => true,
@@ -393,6 +413,12 @@ async fn run_with(
                 }
                 false
             }
+            () = async {
+                match retry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => false,
         };
         if looked {
             let (look, files, held) = (look.clone(), files.clone(), ledger.take());
@@ -414,17 +440,40 @@ async fn run_with(
         }
         let (now, up) = *connected.borrow_and_update();
         let again = connection != Some(now);
-        if !up || !(looked || again) {
+        // Whatever it was, what goes out now is the newest. Without a connection nothing does, and the next one gets everything.
+        let retries = retry.is_some_and(|at| at <= tokio::time::Instant::now());
+        if !up {
+            retry = None;
             continue;
         }
+        if !(looked || again || retries) {
+            continue;
+        }
+        retry = None;
         if again {
             told.held = None;
+            pause = RETRY;
         }
         if let Some(look) = &last {
             connection = Some(now);
-            // The next look says it again.
-            if let Err(error) = told.tell(&uplink, look).await {
-                tracing::debug!(%error, "the Hub did not take the states of the Processes");
+            tokio::select! {
+                biased;
+                // The answer is lost with the connection. The next one gets everything, without waiting for it.
+                changed = connected.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    connected.mark_changed();
+                }
+                told = told.tell(&uplink, look) => match told {
+                    Ok(()) => pause = RETRY,
+                    // As while the Hub starts.
+                    Err(error) => {
+                        tracing::debug!(%error, again_in = ?pause, "the Hub did not take the states of the Processes");
+                        retry = Some(tokio::time::Instant::now() + pause);
+                        pause = (pause * 2).min(Duration::from_secs(EVERY_SECS));
+                    }
+                },
             }
         }
     }

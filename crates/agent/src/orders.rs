@@ -25,7 +25,7 @@ use crate::journal::{Answered, Journal, Recall, answer};
 
 /// The longest wait before the agent pulls from its durable consumer again after a failed pull, such as while the Hub
 /// has not made the consumer yet.
-const CONSUMER_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running concurrently per node.
 pub const ORDER_SLOTS: usize = stream::ORDER_SLOTS;
 /// Redelivery delay when JetStream should retry an order whose journal entry or receipt failed.

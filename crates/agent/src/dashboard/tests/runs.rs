@@ -810,21 +810,6 @@ async fn what_ran_is_the_same_from_a_real_prometheus() {
 /// One query that fails takes only its own numbers with it. What is left says so.
 #[tokio::test]
 async fn one_counter_that_cannot_be_read_takes_only_its_own_numbers() {
-    let broken = async |world: World, fails: &'static str| {
-        let (inner, _) = stand_in(world).await;
-        let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
-        let partly = get(async move |uri: axum::http::Uri, Params(p): Parameters| {
-            if p.get("query").is_some_and(|query| query.contains(fails)) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
-            }
-            let answer = client.get(format!("{inner}{uri}")).send().await.unwrap();
-            (StatusCode::OK, answer.bytes().await.unwrap().to_vec())
-        });
-        Source {
-            url: serve(Router::new().fallback(partly)).await,
-            _server: None,
-        }
-    };
     let unread = BTreeSet::from([Reason::Unavailable]);
     // What fails, which series are left, and whether the commands have their numbers, times, codes and callers.
     for (fails, series, parts, callers) in [
@@ -952,6 +937,7 @@ async fn first_scrapes(backend: Backend) {
         let total = &reply.series[0];
         assert_eq!(total.current.value, Some(23.0), "{name}");
         assert_eq!(total.current.reasons, why, "{name}");
+        assert!(total.change.is_some(), "{name}");
         let query = schedules(true, &[MINUTELY]);
         let reply = asked(&source, &Query { end, ..query }).await;
         for series in [&reply.series[0], &reply.series[2]] {

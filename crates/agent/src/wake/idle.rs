@@ -609,10 +609,7 @@ mod tests {
         };
         line.answer(ask::POWER, answer).await;
         let mut ctx = crate::executor::tests::ctx();
-        ctx.link = Some(crate::executor::Link {
-            uplink: line.uplink(),
-            runtime: tokio::runtime::Handle::current(),
-        });
+        ctx.link = Some(crate::executor::Link::new(line.uplink()));
         assert!(eligible(&ctx, 7, false).await);
         assert!(!eligible(&ctx, 8, false).await);
         let policy = default_sleep_policy(&ctx, 7).await;

@@ -175,6 +175,14 @@ sequenceDiagram
       %%> Refuses when:
       %%> - the node pinned another key: `hub_key.mismatch`; the pin stays, and only a new enrollment replaces it
       %%> - the key is not 32 bytes of unpadded base64url (`hub_key.invalid`), or the file cannot be written (`hub_key.save_failed`)
+      opt The order carries hub_url
+        Note over N: Keep the Hub's HTTP origin<br/>ORBIT_HUB_URL in agent.env
+        %%> What it does:
+        %%> - a Linux agent saves it in its environment file before anything else on the node changes, keeps every other line, and reports it as `agent.hub_url` only after that. Another origin than the one it keeps replaces that one
+        %%> - the running agent goes to the message bus with it, without a restart; this order still ends over the connection that brought it
+        %%> Refuses when:
+        %%> - it is no `http` or `https` origin (`hub_url.invalid`, which never repeats the value), or the file cannot be written (`hub_url.save_failed`); the node keeps and reports what it had
+      end
       Note over N: Turn unattended apt upgrades off<br/>host maintenance
       %%> What it does:
       %%> - runs first on every `node.converge` order, also on a node with no roles, so a background upgrade never changes a package under a role

@@ -15,6 +15,13 @@ impl Nats {
         Self::start_with("").await
     }
 
+    /// Kills the server.
+    #[allow(dead_code, reason = "the library's tests only drop it")]
+    pub fn stop(&self) {
+        let pid = rustix::process::Pid::from_child(&self.server);
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    }
+
     /// [`Self::start`] with `config` as its config file.
     pub async fn start_with(config: &str) -> Self {
         let binary = std::env::var("ORBIT_TEST_NATS_SERVER")

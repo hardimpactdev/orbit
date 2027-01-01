@@ -245,10 +245,7 @@ mod tests {
         };
         line.answer(ask::GITHUB_CREDENTIAL, answer).await;
         let mut ctx = crate::executor::tests::ctx();
-        ctx.link = Some(crate::executor::Link {
-            uplink: line.uplink(),
-            runtime: tokio::runtime::Handle::current(),
-        });
+        ctx.link = Some(crate::executor::Link::new(line.uplink()));
         let mut answers = Vec::new();
         for instance_id in 1..=5 {
             let request = wire::Request {

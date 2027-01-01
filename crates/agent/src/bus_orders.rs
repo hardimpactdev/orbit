@@ -20,7 +20,7 @@
 //!
 //! An order's parameters are in it in the clear, and may be secret. Nothing here logs one or puts one into a refusal.
 //!
-//! No shipped agent serves this yet: NATS brings the fleet's orders.
+//! The Linux agent serves this once it is on the bus. NATS brings a Mac's orders.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};

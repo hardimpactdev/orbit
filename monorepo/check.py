@@ -1471,7 +1471,8 @@ def add_fast_contract_checks(paths: list[str], steps: list[Step]) -> None:
 AGENT_BUS_PROOF_LABEL = "agent bus proof"
 AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
                           ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "hub_calls", "hub_calls_tests",
-                           "test_bus")} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
+                           "test_bus", "transport", "transport_tests", "ways", "ways_tests")} | {
+                              "crates/hub/src/core_tests/core_agent_transport.rs"} | {f"crates/ai-forwarder/src/{name}.rs" for name in ("uplink", "uplink_tests")}
 
 
 @dataclass(frozen=True)
@@ -1501,7 +1502,8 @@ AGENT_BUS_PROOF_SUITES = {
         "a_missing_malformed_or_changed_pin_connects_to_nothing",
         "no_secret_of_the_node_reaches_a_log_an_error_or_the_hub",
         "a_dialed_connection_is_a_new_one_beside_the_agents_own",
-        "the_shipped_agent_opens_no_bus_connection"),
+        "a_kept_certificate_opens_a_connection_for_a_question_alone",
+        "the_mac_agent_opens_no_bus_connection"),
     "bus_orders": bus_suite(
         "bus_orders", "a_running_order_is_joined_on_the_bus_that_the_connection_moved_to",
         "a_running_order_is_joined_and_outlives_its_call_and_its_connection",
@@ -1525,6 +1527,48 @@ AGENT_BUS_PROOF_SUITES = {
     "calls beside NATS": BusSuite(
         ("hub_calls::tests::live_nats_",), ("hub_calls::tests::live_nats_every_call_gets_the_same_answer_over_both",),
         nats=True),
+    "transport": bus_suite(
+        "transport", "the_bus_comes_first_and_without_it_the_agent_works_over_nats_and_moves_later",
+        "neither_way_is_an_error_and_a_node_that_may_not_ask_loses_no_time",
+        "an_origin_that_an_order_brings_takes_the_running_agent_to_the_bus",
+        "everything_on_the_line_goes_along_when_the_way_changes"),
+    "leaving NATS": BusSuite(
+        ("transport::tests::live_nats_",),
+        ("transport::tests::live_nats_each_queued_order_runs_once_and_then_the_connection_closes",
+         "transport::tests::live_nats_an_order_a_former_process_left_unacknowledged_is_finished_first",
+         "transport::tests::live_nats_a_restart_at_any_step_loses_and_repeats_nothing",
+         "transport::tests::live_nats_the_agent_stays_for_a_running_order_and_a_receipt_that_jetstream_forgot",
+         "transport::tests::live_nats_a_drain_waits_for_an_unreachable_server_and_goes_on_after_a_lost_session",
+         "transport::tests::live_nats_an_agent_on_nats_keeps_its_connection_until_it_leaves",
+         "transport::tests::live_nats_a_missing_consumer_keeps_nats_until_there_is_one_that_has_nothing_left",
+         "transport::tests::live_nats_only_a_consumer_that_reports_its_zeros_has_nothing_left",
+         "transport::tests::live_nats_no_parameter_reaches_the_log"),
+        nats=True),
+    "agent ways": BusSuite(
+        ("ways::tests::live_nats_", "process_states::tests::live_nats_"),
+        ("ways::tests::live_nats_an_installed_agent_learns_the_origin_and_moves_to_the_bus_while_it_runs",
+         "ways::tests::live_nats_an_agent_that_starts_on_the_bus_needs_no_nats_and_drains_it_later",
+         "ways::tests::live_nats_a_rolled_back_broker_takes_a_draining_agent_back_without_a_restart",
+         "ways::tests::live_nats_the_settings_an_agent_follows_come_over_the_bus_once_it_is_there",
+         "ways::tests::live_nats_a_report_that_nats_did_not_store_proves_no_health_whoever_sent_it",
+         "ways::tests::live_nats_an_update_is_confirmed_after_a_failed_bus_attempt_or_rolled_back",
+         "process_states::tests::live_nats_the_hub_gets_everything_over_the_bus_once_the_agent_is_there"),
+        target=AGENT_BINARY, nats=True),
+    "agent start": BusSuite(
+        ("ways::tests::the_bus_hears_", "ways::tests::an_agent_under_"),
+        ("ways::tests::the_bus_hears_nothing_of_a_node_before_its_firewall_is_restored",
+         "ways::tests::an_agent_under_its_legacy_name_stays_off_the_bus"),
+        target=AGENT_BINARY),
+    # The agent's library against the Hub's own records, callout and receipts.
+    "agent and Hub": BusSuite(
+        ("core_tests::core_agent_transport::live_nats_",),
+        ("core_tests::core_agent_transport::"
+         "live_nats_an_agent_finishes_its_move_to_the_identity_before_it_gets_on_the_bus",
+         "core_tests::core_agent_transport::live_nats_a_fresh_node_leaves_nats_on_its_consumers_own_word",
+         "core_tests::core_agent_transport::live_nats_an_admission_does_not_wait_for_the_consumer_that_it_asks_for",
+         "core_tests::core_agent_transport::"
+         "live_nats_a_restarted_hub_gets_the_result_of_an_order_that_an_agent_finishes_as_it_leaves"),
+        package="orbit-hub", target=("--bin", "orbit-hub"), nats=True),
     "uplink": bus_suite(
         "uplink", "model_access_over_the_bus_follows_notices_reconnects_and_another_hub",
         "a_credential_request_over_the_bus_gets_the_hubs_decision",
@@ -1555,10 +1599,12 @@ AGENT_BUS_PROOF_SUITES = {
         # The modules of the macOS forwarder and of its role end in the same words.
         target=AGENT_BINARY, skip=("mac_ai_forwarder::", "executor::roles::")),
     "agent reports": BusSuite(
-        ("observer::state::", "schedule_reports::"),
+        ("observer::state::", "schedule_reports::", "process_states::"),
         ("observer::state::tests::state_goes_over_the_bus_whole_at_each_connect_above_all_that_came_before",
          "observer::state::tests::seq_is_monotonic_within_one_boot",
-         "schedule_reports::tests::an_unconfirmed_run_goes_over_the_bus_again_and_counts_once"),
+         "schedule_reports::tests::an_unconfirmed_run_goes_over_the_bus_again_and_counts_once",
+         "process_states::tests::an_answer_lost_with_its_connection_holds_up_no_report_over_the_next_one",
+         "process_states::tests::a_report_that_the_hub_did_not_take_goes_out_again_before_the_next_look"),
         target=AGENT_BINARY),
     "agent firewall": BusSuite(
         ("executor::firewall::confirm::",),
@@ -1566,9 +1612,10 @@ AGENT_BUS_PROOF_SUITES = {
         target=AGENT_BINARY),
     # What the Hub itself makes of the agent's reports.
     "hub state": BusSuite(
-        ("presence::tests::a_node_",),
+        ("presence::tests::a_node_", "bus_link::tests::a_node_is_certified_"),
         ("presence::tests::a_node_that_reconnects_to_the_bus_is_taken_at_its_word_again",
-         "presence::tests::a_node_reports_over_the_bus_and_its_former_put_never_comes_back"),
+         "presence::tests::a_node_reports_over_the_bus_and_its_former_put_never_comes_back",
+         "bus_link::tests::a_node_is_certified_only_once_its_agent_moved_to_the_identity"),
         package="orbit-hub-core"),
 }
 

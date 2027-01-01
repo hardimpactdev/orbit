@@ -2683,12 +2683,12 @@ async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
         db::access::set_address("first", Some("10.44.0.41"))
             .await
             .unwrap();
+        // A node on the bus finished its move, so NATS has it as its identity too.
+        db::node_wire::test_moved("first").await;
+        let id = identity("first").await;
         let agent = bus.join(&s, "first").await;
         let mut notices = agent
-            .subscribe(&format!(
-                "node.{}.notice.model-access",
-                identity("first").await
-            ))
+            .subscribe(&format!("node.{id}.notice.model-access"))
             .await
             .unwrap();
         let mut heard = async || {
@@ -2708,14 +2708,15 @@ async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
         // What the Hub told until now is out of the way first.
         s.nats.flush().await.unwrap();
         let mut switched = client.subscribe(activation_changed(prefix)).await.unwrap();
-        let mut answers = client.subscribe("_INBOX.first.>").await.unwrap();
+        let inbox = orbit_proto::subject::inbox(&id);
+        let mut answers = client.subscribe(format!("{inbox}.>")).await.unwrap();
         client.flush().await.unwrap();
         let mut forwards = async || {
             tokio::time::timeout(LIMIT, switched.next())
                 .await
                 .unwrap()
                 .unwrap();
-            let (ask, reply) = (activation_subject(prefix, "first"), "_INBOX.first.active");
+            let (ask, reply) = (activation_subject(prefix, &id), format!("{inbox}.active"));
             client
                 .publish_with_reply(ask, reply, "".into())
                 .await

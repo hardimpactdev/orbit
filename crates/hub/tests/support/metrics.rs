@@ -37,6 +37,8 @@ use crate::{
 
 #[path = "metrics_databases.rs"]
 mod databases;
+#[path = "metrics_processes.rs"]
+mod processes;
 #[path = "metrics_routes.rs"]
 mod routes;
 #[path = "metrics_runs.rs"]

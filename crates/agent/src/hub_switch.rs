@@ -16,7 +16,8 @@
 //! confirmation dials the new broker. A confirmed switch also keeps deciding the URL itself until the next switch.
 //! A running daemon moves its broker connection live, and only when the broker changed
 //! ([`crate::executor::hub_switch::Broker`]). The message bus has no part in a switch: its address comes with the node's
-//! certificate.
+//! certificate. So an agent on the bus needs no broker to be healthy: it goes on while the broker is away, and a rollback at
+//! the deadline does not end it ([`crate::ways::watch_switch`]).
 //!
 //! The Hub's orders and the deadline's [`watch`] change one state, so each takes its turn ([`exclusive`]).
 //!

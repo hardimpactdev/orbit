@@ -22,7 +22,7 @@ use orbit_extension::{
 };
 use orbit_proto::dashboard::{
     Access, Query, Reach, Reason, Reply, Scope, databases as databases_insight,
-    routes as routes_insight, runs,
+    processes as processes_insight, routes as routes_insight, runs,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -2010,6 +2010,18 @@ impl<S: Resources> Host for HubHost<S> {
             let fault = databases_insight::Reply::fault;
             let answer = metrics_answer(&self.state, node_id, query, fault).await?;
             Ok(answer.unwrap_or_else(|reason| databases_insight::Reply::gap(query, reason)))
+        })
+    }
+
+    fn metrics_processes<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a processes_insight::Query,
+    ) -> BoxFuture<'a, HostResult<processes_insight::Reply>> {
+        Box::pin(async move {
+            let fault = processes_insight::Reply::fault;
+            let answer = metrics_answer(&self.state, node_id, query, fault).await?;
+            Ok(answer.unwrap_or_else(|reason| processes_insight::Reply::gap(query, reason)))
         })
     }
 

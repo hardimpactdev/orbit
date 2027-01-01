@@ -446,7 +446,7 @@ async fn read_longest(
 }
 
 /// The hours of `run`, a week at a time. Prometheus works on one query after the other, and on several at once.
-fn weeks(run: Run) -> Vec<Run> {
+pub(super) fn weeks(run: Run) -> Vec<Run> {
     let (mut weeks, mut first) = (Vec::new(), run.first);
     while first <= run.last {
         let last = (first + TimeDelta::days(7) - HOUR).min(run.last);

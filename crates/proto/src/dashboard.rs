@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod databases;
+pub mod processes;
 pub mod routes;
 pub mod runs;
 
@@ -121,6 +122,13 @@ pub enum Metric {
     DatabaseConnections,
     /// Queries that took [`databases::SLOW_SECONDS`] or longer, as the database servers count them.
     SlowQueries,
+    /// How often systemd or Docker started Processes again after they ended by themselves. Only an answer about Processes has this and
+    /// the next two ([`processes`]).
+    ProcessRestarts,
+    /// The CPU time of a Process as a share of one core: the highest mean of five minutes.
+    ProcessCpu,
+    /// The bytes of memory that a Process uses and that cannot be reclaimed easily: the highest.
+    ProcessMemory,
     /// Pull requests that are open where a span ends. Only an answer about pull requests has this and the next two, which the Hub
     /// counts itself and no node is asked for.
     OpenPullRequests,
@@ -153,6 +161,8 @@ impl Metric {
             Self::ScheduleRunSeconds => &["longest"],
             Self::DatabaseConnections => &[databases::USED],
             Self::SlowQueries => &[routes::TOTAL],
+            Self::ProcessRestarts => &[routes::TOTAL],
+            Self::ProcessCpu | Self::ProcessMemory => &["highest"],
             Self::OpenPullRequests => &["open"],
             Self::PullRequests => &["opened", "merged"],
         }
@@ -441,6 +451,17 @@ impl Count {
         )
     }
 
+    /// The highest of `parts`. One that is a gap adds its reasons and no zero.
+    #[must_use]
+    pub fn highest<'a>(parts: impl Iterator<Item = &'a Self>) -> Self {
+        let (mut value, mut reasons) = (None, BTreeSet::new());
+        for part in parts {
+            value = value.into_iter().chain(part.value).reduce(f64::max);
+            reasons.extend(&part.reasons);
+        }
+        Self::new(value, reasons)
+    }
+
     /// The mean over the span that `parts` make up, each by its length. One that is a gap adds its reasons and no zero.
     #[must_use]
     pub fn mean(parts: &[(Window, Self)]) -> Self {
@@ -528,6 +549,22 @@ impl Change {
         current: &[(Window, Count)],
     ) -> Option<Self> {
         let estimate = |buckets| Count::mean(&comparable(buckets)?.0).value;
+        Some(Self::of(estimate(previous)?, estimate(current)?))
+    }
+
+    /// The change between the highest of the complete ones of the parts of two windows.
+    #[must_use]
+    pub fn between_highest(
+        previous: &[(Window, Count)],
+        current: &[(Window, Count)],
+    ) -> Option<Self> {
+        let estimate = |parts| {
+            let (complete, _) = comparable(parts)?;
+            complete
+                .iter()
+                .filter_map(|(_, one)| one.value)
+                .reduce(f64::max)
+        };
         Some(Self::of(estimate(previous)?, estimate(current)?))
     }
 

@@ -29,7 +29,7 @@ const MAX_SERIES: usize = 3000;
 /// The most bytes of one answer of Prometheus: a number for each hour of a month and each Route.
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// How many scrapes of an hour may be missing. The counters go on meanwhile, so the hour is taken for complete.
-const MISSING: i64 = 5;
+pub(super) const MISSING: i64 = 5;
 
 /// Answers `query` from the Prometheus at `url` within `budget`.
 pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {

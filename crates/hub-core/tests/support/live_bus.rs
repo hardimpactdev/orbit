@@ -53,6 +53,8 @@ async fn config(lifetime: TimeDelta) -> Config {
 pub struct LiveBus {
     bus: Option<Bus>,
     config: Config,
+    /// Its address in the records, and where the Hub dials for that.
+    recorded: (String, Endpoint),
     /// Where everybody but the Hub reaches the bus.
     pub direct: SocketAddr,
     /// The port where the bus itself listens, another one after each start. 0 while it is down.
@@ -76,9 +78,11 @@ impl LiveBus {
         };
         let for_hub = cable(&hub).await;
         let direct = cable(&Arc::new(AtomicBool::new(true))).await;
-        state.bus_link.listens(address, endpoint(for_hub));
+        let recorded = (address.to_owned(), endpoint(for_hub));
+        state.bus_link.listens(&recorded.0, recorded.1.clone());
         Self {
             bus: None,
+            recorded,
             config: config(TimeDelta::days(1)).await,
             direct,
             port,
@@ -100,6 +104,13 @@ impl LiveBus {
         laravel::task::spawn(bus_link::follow(state.clone()));
         eventually(async || bus_link::usable(state).await.is_some()).await;
         live
+    }
+
+    /// The Hub of `state` finds it too, as one that started again does.
+    #[allow(dead_code, reason = "orbit-hub alone starts a second Hub beside a bus")]
+    pub fn found_by(&self, state: &AppState) {
+        let (address, endpoint) = &self.recorded;
+        state.bus_link.listens(address, endpoint.clone());
     }
 
     /// Gives the bus a new certificate that ends after `lifetime`, for its next start.

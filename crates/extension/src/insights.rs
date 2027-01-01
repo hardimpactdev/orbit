@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     Host,
-    dashboard::{Query, Reply, Window, databases, routes, runs},
+    dashboard::{Query, Reply, Window, databases, processes, routes, runs},
 };
 
 /// How many named items a list of the Dashboard has.
@@ -142,6 +142,8 @@ pub enum Reference {
     DatabaseServer(i64),
     /// A database on one, by the ID of its connection.
     Database(i64),
+    /// A Process, by its ID.
+    Process(i64),
 }
 
 /// One named record, without its bodies.
@@ -214,6 +216,16 @@ pub trait MetricsSource: Send + Sync + 'static {
         host: &'a dyn Host,
         query: &'a databases::Query,
     ) -> BoxFuture<'a, Result<databases::Reply, Gap>>;
+
+    /// As [`Self::answer`], about some Processes over time.
+    ///
+    /// # Errors
+    /// A [`Gap`] when that node cannot be asked at all.
+    fn processes<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a processes::Query,
+    ) -> BoxFuture<'a, Result<processes::Reply, Gap>>;
 }
 
 /// The distinct visitors of a site in one window. Each number is the provider's own: a visitor who comes back counts once in

@@ -66,6 +66,7 @@ const LATER: Uuid = Uuid::from_u128(0xe2);
 mod databases;
 mod kinds;
 mod machines;
+mod processes;
 mod projects;
 mod reach;
 mod routes;
@@ -493,6 +494,9 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
     if let Some(found) = runs::evaluate(world, expression, t) {
         return found;
     }
+    if let Some(found) = processes::evaluate(world, expression, t) {
+        return found;
+    }
     if let Some(found) = routes::evaluate(world, expression, t) {
         return found;
     }
@@ -603,6 +607,23 @@ impl Backend {
             },
             Self::Prometheus => prometheus(&world).await,
         }
+    }
+}
+
+/// The stand-in with the samples of `world`, which fails every query that has `fails` in it.
+async fn broken(world: World, fails: &'static str) -> Source {
+    let (inner, _) = stand_in(world).await;
+    let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
+    let partly = get(async move |uri: axum::http::Uri, Params(p): Parameters| {
+        if p.get("query").is_some_and(|query| query.contains(fails)) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+        }
+        let answer = client.get(format!("{inner}{uri}")).send().await.unwrap();
+        (StatusCode::OK, answer.bytes().await.unwrap().to_vec())
+    });
+    Source {
+        url: serve(Router::new().fallback(partly)).await,
+        _server: None,
     }
 }
 

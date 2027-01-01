@@ -13,7 +13,7 @@
 //! that restarts is back on the bus also while the Hub's HTTP is away. It is checked like an answer that just came, and
 //! what fails that is as good as none.
 //!
-//! No shipped agent starts this yet: NATS serves the fleet.
+//! The Linux agent starts this and moves to it ([`crate::transport`]). On a Mac NATS still serves the agent.
 
 use std::io;
 use std::net::IpAddr;
@@ -29,6 +29,7 @@ use orbit_bus_client::proto::{Endpoint, Principal};
 use orbit_bus_client::{Client, Config, Credentials, link::Tuning, tls};
 use orbit_proto::identity::is_node_id;
 use orbit_proto::node_key::{CERTIFY_PATH, Certified, Certify, NodeKey};
+use orbit_proto::{ActionError, hub_url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -69,10 +70,67 @@ impl Default for Pace {
     }
 }
 
+/// The Hub's HTTP origin that this node keeps, in the one way that [`hub_url::parse`] writes it; none until the node was told one.
+/// Nobody ever guesses it. Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct HubOrigin(Arc<watch::Sender<Option<String>>>);
+
+impl HubOrigin {
+    /// What the node's settings hold. A text that is no origin counts as none, so that the agent starts all the same and the next
+    /// order can bring a good one.
+    #[must_use]
+    pub fn read(text: Option<&str>) -> Self {
+        let text = text.filter(|text| !text.is_empty());
+        let origin = text.and_then(|text| {
+            hub_url::parse(text)
+                .inspect_err(|why| tracing::error!("{} {why}; it is ignored", hub_url::VAR))
+                .ok()
+        });
+        Self(Arc::new(watch::Sender::new(origin)))
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    /// Keeps the origin that an order which configures the node carries in `params`, once `save` stored it. Another origin than the
+    /// one before takes its place, and whoever asks the Hub goes there from then on. An order without one changes nothing.
+    ///
+    /// # Errors
+    /// `hub_url.invalid` for what is no origin. An error from `save` changes nothing either.
+    pub fn keep_ordered(
+        &self,
+        params: &serde_json::Value,
+        save: impl FnOnce(&str) -> Result<(), ActionError>,
+    ) -> Result<(), ActionError> {
+        let text = match params.get(hub_url::PARAM) {
+            None | Some(serde_json::Value::Null) => return Ok(()),
+            // Another type is as malformed as another text.
+            Some(text) => text.as_str().unwrap_or_default(),
+        };
+        let origin = hub_url::parse(text).map_err(|why| {
+            ActionError::coded("hub_url.invalid", format_args!("the Hub's origin {why}"))
+        })?;
+        // Two orders never save at once: what the node keeps and what it says it keeps are the same.
+        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _saving = SAVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.get().as_ref() == Some(&origin) {
+            return Ok(());
+        }
+        save(&origin)?;
+        self.0.send_replace(Some(origin));
+        tracing::info!("keeping the Hub's HTTP origin");
+        Ok(())
+    }
+}
+
 /// Who the agent is and whom it asks.
 pub struct Settings {
-    /// The Hub's base URL.
-    pub hub: String,
+    /// Where the Hub's HTTP is. While the node keeps none, it asks nobody and connects to nothing.
+    pub hub: HubOrigin,
     /// The node's own address in the WireGuard network, by which the Hub knows who asks. None leaves it to the system.
     pub address: Option<IpAddr>,
     /// The node's identity (`nodes.id`), never its name.
@@ -99,6 +157,8 @@ struct Shown {
 pub struct Bus {
     /// The node's identity.
     node: String,
+    hub: HubOrigin,
+    hub_key: HubKey,
     client: watch::Receiver<Option<Shown>>,
     _keeper: AbortOnDropHandle<()>,
 }
@@ -120,17 +180,30 @@ impl Bus {
             .build()
             .context("make the HTTP client that asks for the bus certificate")?;
         let node = settings.node.clone();
-        let keeper = Keeper {
-            url: format!("{}{CERTIFY_PATH}", settings.hub.trim_end_matches('/')),
-            http,
-            settings,
-        };
+        let (hub, hub_key) = (settings.hub.clone(), settings.hub_key.clone());
+        let keeper = Keeper { http, settings };
         let (shown, client) = watch::channel(None);
         Ok(Self {
             node,
+            hub,
+            hub_key,
             client,
             _keeper: AbortOnDropHandle::new(tokio::spawn(keeper.keep(shown))),
         })
+    }
+
+    /// Whether the node knows where to ask for a certificate and whose answer counts. Without that it cannot get on the bus.
+    #[must_use]
+    pub fn can_ask(&self) -> bool {
+        self.hub.get().is_some() && self.hub_key.get().is_some()
+    }
+
+    /// The client while it is connected.
+    #[must_use]
+    pub fn here(&self) -> Option<Client> {
+        let client = self.client.borrow().as_ref()?.client.clone();
+        let connected = client.status().borrow().connected.is_some();
+        connected.then_some(client)
     }
 
     /// The client, once the node has a certificate. It stays the same one for as long as this lives, through every renewal and
@@ -167,6 +240,27 @@ impl Bus {
             })
         })
     }
+}
+
+/// Opens a connection with the answer that an earlier run kept in the agent's folder `state`, for a question that comes before the
+/// agent has its own connection ([`Bus`]). It asks the Hub for no certificate, and does nothing until someone dials.
+#[must_use]
+pub fn dial_kept(state: &Path, node: &str, key: NodeKey, hub_key: HubKey) -> Dial {
+    let (folder, node, key) = (state.join(FOLDER), node.to_owned(), Arc::new(key));
+    Arc::new(move || {
+        let config = (|| {
+            let hub = hub_key.get().ok_or(UNPINNED)?;
+            let held = load(&folder).map_err(|error| format!("{error:#}"))?;
+            let held = held.ok_or("the node kept no certificate for the message bus")?;
+            held.check(&hub, &node, &key, now())
+        })();
+        let node = node.clone();
+        Box::pin(async move {
+            let client = Client::start(config?)?;
+            client.connected().await;
+            Ok(Uplink::over_bus(client, &node))
+        })
+    })
 }
 
 /// An answer of the Hub with the question it answers and the key it certifies.
@@ -269,28 +363,41 @@ struct Envelope {
 struct Keeper {
     settings: Settings,
     http: reqwest::Client,
-    /// Where to ask.
-    url: String,
 }
 
 impl Keeper {
     /// Never ends.
     async fn keep(self, shown: watch::Sender<Option<Shown>>) {
         let pace = self.settings.pace;
+        let mut origin = self.settings.hub.0.subscribe();
+        // This holds the sender.
+        let _ = origin.wait_for(Option::is_some).await;
         let mut renew_at = self.restore(&shown);
         let mut pause = pace.first_pause;
         loop {
             let client = client_of(&shown);
             if let Some(client) = &client {
-                until_needed(client, renew_at, pace).await;
+                tokio::select! {
+                    () = until_needed(client, renew_at, pace) => {}
+                    // The next certificate comes from there, and may name another bus.
+                    _ = origin.changed() => {}
+                }
             }
+            origin.mark_unchanged();
             match self.renew(&shown).await {
                 Ok(next) => renew_at = next,
                 Err(error) => {
                     tracing::warn!(%error, "the node got no certificate for the message bus");
                 }
             }
-            sleep(pause).await;
+            tokio::select! {
+                () = sleep(pause) => {}
+                _ = origin.changed() => {
+                    origin.mark_changed();
+                    pause = pace.first_pause;
+                    continue;
+                }
+            }
             let over = client_of(&shown).is_some_and(|client| there(&client)) && now() < renew_at;
             pause = if over {
                 pace.first_pause
@@ -356,13 +463,19 @@ impl Keeper {
         } = &self.settings;
         // Nobody could tell the Hub's answer from another one.
         hub_key.get().ok_or(UNPINNED)?;
+        let hub = self
+            .settings
+            .hub
+            .get()
+            .ok_or("the node keeps no origin of the Hub")?;
+        let url = format!("{hub}{CERTIFY_PATH}");
         let own = rcgen::KeyPair::generate().map_err(|error| format!("make a key: {error}"))?;
         let request = Certify::sign(key, node, &own.public_key_pem(), now());
         let unanswered = |error: reqwest::Error| {
             let error = anyhow::Error::from(error.without_url());
             format!("the Hub did not answer: {error:#}")
         };
-        let answer = self.http.post(&self.url).json(&request).send().await;
+        let answer = self.http.post(&url).json(&request).send().await;
         let answer = answer.map_err(unanswered)?;
         let status = answer.status();
         if !status.is_success() {
