@@ -2828,7 +2828,7 @@ mod tests {
         assert!(order.params.get("hub_url").is_none());
     }
 
-    /// `reconcile_mac` brings a Mac the origin in one order. A Mac of this release is asked for nothing, and one that
+    /// `reconcile_mac` brings a Mac the origin in one order. A Mac whose agent takes none is asked for nothing, and one that
     /// reports the origin starts no other converge.
     #[laravel::test(app = with_hub_url)]
     async fn a_mac_gets_the_hub_url_in_one_order_once_its_agent_takes_it(app: Application) {
