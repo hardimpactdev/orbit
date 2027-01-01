@@ -4,12 +4,13 @@
 pub(crate) mod card;
 pub(crate) mod summary;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
-use orbit_extension::{NodeFacts, Refusal};
+use orbit_extension::{NodeFacts, Refusal, TaskName};
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance::{INSTANCE_AGENT_UPGRADE_REQUIRED, INSTANCE_VM_LIMIT_REACHED};
 
@@ -115,6 +116,27 @@ pub(crate) struct Row {
 /// Only historical subtasks lack a Project number.
 pub(crate) fn task_key(code: &str, number: Option<i64>) -> String {
     number.map_or_else(|| code.to_owned(), |number| format!("{code}-{number}"))
+}
+
+/// What the numbered tasks among `ids` are called, in one query.
+pub(crate) async fn names(ids: &[i64]) -> Result<HashMap<i64, TaskName>> {
+    sql(
+        "SELECT t.id, p.code, t.number, t.title, t.created_at FROM tasks t JOIN projects p ON p.id = t.project_id
+         WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.number IS NOT NULL",
+    )?
+    .bind(id_list(ids))
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        let name = TaskName {
+            identifier: task_key(&row.try_get::<String>(1)?, row.try_get(2)?),
+            title: row.try_get(3)?,
+            created_at: parse_time(&row.try_get::<String>(4)?)?,
+        };
+        Ok((row.try_get(0)?, name))
+    })
+    .collect()
 }
 
 impl Row {

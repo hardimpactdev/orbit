@@ -13,8 +13,8 @@ use orbit_hub_operations::{
 };
 use orbit_hub_shared_operations::{
     Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
-    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
-    operation_show as show,
+    Response, Schema, TaskTarget, conn_environment_session as session, conn_me,
+    instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -342,7 +342,11 @@ fn agrees<T: DeserializeOwned>(name: &str, sample: &Value) {
 fn derived_schemas_agree_with_the_wire_types() {
     let fixture: Value = serde_json::from_str(SESSION_FIXTURE).expect("fixture");
     agrees::<HeldSession>("ConnHeldSession", &fixture["held"]["answer"]["data"]);
-    agrees::<OperationRecord>("Operation", &fixture["succeeded"]["answer"]["data"]);
+    let task = json!({ "type": "task", "id": 1684, "name": "ABC-12", "title": "t" });
+    agrees::<TaskTarget>("TaskTarget", &task);
+    let mut about_a_task = fixture["succeeded"]["answer"]["data"].clone();
+    about_a_task["target"] = task;
+    agrees::<OperationRecord>("Operation", &about_a_task);
     let refusal = json!({ "error": { "code": "c", "message": "m", "details": { "k": 1 } } });
     agrees::<ErrorBody>("ErrorResponse", &refusal);
     let me: Value = serde_json::from_str(include_str!("../../conn-me.json")).expect("conn-me.json");
@@ -365,6 +369,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "OperationEnvelope",
             "Operation",
             "OperationStatus",
+            "TaskTarget",
             "ErrorResponse",
             "ConnMe",
             "InstanceResolution",

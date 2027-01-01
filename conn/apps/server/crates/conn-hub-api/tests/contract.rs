@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use conn_hub_api::ops::CONTRACT_OPERATION_IDS;
 use orbit_hub_shared_operations::{
     Access, Body, ConnMe, ErrorBody, HeldSession, Location, Operation, OperationRecord,
-    OperationStatus, Parameter, ProgressPhase, Schema, TokenType,
+    OperationStatus, Parameter, ProgressPhase, Schema, TaskTarget, TaskTargetKind, TokenType,
     conn_environment_session as session, conn_me, instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
@@ -492,6 +492,16 @@ fn token_types() -> Vec<Value> {
     wire(&all)
 }
 
+fn task_target_kinds() -> Vec<Value> {
+    let all = [TaskTargetKind::Task];
+    for value in all {
+        match value {
+            TaskTargetKind::Task => {}
+        }
+    }
+    wire(&all)
+}
+
 fn operation_statuses() -> Vec<Value> {
     use OperationStatus::{Cancelled, Failed, Queued, Running, Succeeded};
     let all = [Queued, Running, Succeeded, Failed, Cancelled];
@@ -532,10 +542,12 @@ fn published_session_schemas_match_the_rust_wire_types() {
         },
     );
 
-    // Operation: the 202's and operation-show's `data`, with one reported phase.
+    // Operation: the 202's and operation-show's `data`, with one reported phase and the task it is about.
     let phase = json!({"phase": "hold", "state": "done", "seconds": 0.5});
     let mut operation = data("succeeded");
     operation["progress"] = json!([phase]);
+    let task = json!({"type": "task", "id": 1684, "name": "ABC-12", "title": "t"});
+    operation["target"] = task.clone();
     check_object(
         &doc,
         "Operation",
@@ -561,6 +573,20 @@ fn published_session_schemas_match_the_rust_wire_types() {
         &progress["items"],
         &phase,
         &accepts::<ProgressPhase>,
+    );
+    check_object(
+        &doc,
+        "TaskTarget",
+        &reference("schemas", "TaskTarget"),
+        &task,
+        &accepts::<TaskTarget>,
+    );
+    check_enum(
+        &doc,
+        "TaskTarget.type",
+        &component(&doc, "schemas", "TaskTarget")["properties"]["type"],
+        &task_target_kinds(),
+        &|value| accepts::<TaskTargetKind>(value),
     );
     // A phase state is the node's label: published as an open string, read as any label.
     let state = &progress["items"]["properties"]["state"];

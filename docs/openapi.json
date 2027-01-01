@@ -36773,6 +36773,10 @@
               },
               "description": "One phase of a whole action, as the node reported it."
             }
+          },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "Shown by `operation:show` when the Operation is about a task, and absent for every other."
           }
         },
         "description": "An Operation as the Hub shows it, with its redacted public input."
@@ -36881,9 +36885,46 @@
               "string",
               "null"
             ],
-            "description": "What the record is called now: a Route's domain, a Tool's package, a firewall rule's label. Null when it was deleted or has no name here, as with a task or several nodes."
+            "description": "What the record is called now: a Route's domain, a Tool's package, a firewall rule's label. A task's identifier, such as `ABC-12`. Null when it was deleted or has no name here, as with several nodes. Also null for a task that has no number of its own or that the caller may not read, and while the `tasks` extension is off."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title of a task that has a `name`. Absent for every other target."
           }
         }
+      },
+      "TaskTarget": {
+        "type": "object",
+        "required": [
+          "type",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "task"
+            ],
+            "description": "The kind of target."
+          },
+          "id": {
+            "type": "integer",
+            "description": "The number that `task:show` takes."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task's identifier, its Project's code and its own number, such as `ABC-12`. Null when the task was deleted or has no number of its own, when the caller may not read it, or while the `tasks` extension is off."
+          },
+          "title": {
+            "type": "string",
+            "description": "The task's title. Absent when `name` is null."
+          }
+        },
+        "description": "A task that an Operation or an Activity record is about."
       },
       "OperationListMeta": {
         "type": "object",
@@ -39693,6 +39734,10 @@
             ],
             "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
           },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "The task that `target_id` names. Absent when `target_type` is not `task`."
+          },
           "operation_id": {
             "type": [
               "string",
@@ -39804,6 +39849,10 @@
               "null"
             ],
             "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
+          },
+          "target": {
+            "$ref": "#/components/schemas/TaskTarget",
+            "description": "The task that `target_id` names. Absent when `target_type` is not `task`."
           },
           "operation_id": {
             "type": [

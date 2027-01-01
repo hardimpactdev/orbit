@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use orbit_hub_shared_operations::{
-    NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, operation_show,
+    NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, TaskTarget, operation_show,
 };
 
 use super::{
@@ -199,14 +199,19 @@ fn view_at(op: Operation, now: DateTime<Utc>) -> Value {
 /// None today: every stored Operation fits the shared record. The `Result` keeps the caller's signature.
 pub fn accepted_record(op: Operation) -> ApiResult<OperationRecord> {
     let input = public_input(&op);
-    Ok(operation_record(op, input, None, Utc::now()))
+    Ok(operation_record(op, input, None, None, Utc::now()))
 }
 
 /// The Operation as `operation:show` shows it (`gw:operation_show.rs:299-405`): the shared [`OperationRecord`] with
-/// compact scalar-only [`public_input`], [`poll_after_seconds`], and the stored `progress` phases.
-fn summary_at(op: Operation, progress: Vec<ProgressPhase>, now: DateTime<Utc>) -> OperationRecord {
+/// compact scalar-only [`public_input`], [`poll_after_seconds`], the stored `progress` phases, and the task it is about.
+fn summary_at(
+    op: Operation,
+    progress: Vec<ProgressPhase>,
+    target: Option<TaskTarget>,
+    now: DateTime<Utc>,
+) -> OperationRecord {
     let input = compact_input(public_input(&op));
-    operation_record(op, input, Some(progress), now)
+    operation_record(op, input, Some(progress), target, now)
 }
 
 /// The shared wire record of `op` with its public `input` view. `input` and the stored `result` keep whatever JSON
@@ -215,6 +220,7 @@ fn operation_record(
     mut op: Operation,
     input: Value,
     progress: Option<Vec<ProgressPhase>>,
+    target: Option<TaskTarget>,
     now: DateTime<Utc>,
 ) -> OperationRecord {
     if let Some(result) = &mut op.result {
@@ -239,6 +245,7 @@ fn operation_record(
         created_at: timestamp(op.created_at),
         finished_at: op.finished_at.map(timestamp),
         progress,
+        target,
     }
 }
 
@@ -365,6 +372,7 @@ async fn list(
     rows.truncate(limit);
     let next = rows.last().filter(|_| more);
     let next = next.map(|last| encode_cursor(&order.position(last)));
+    name_tasks(&state, &caller, &mut rows).await?;
     let (total, capped) = operation_list::total(&filter).await?;
     let items: Vec<Value> = rows.into_iter().map(|one| row(one.operation)).collect();
     let mut answer = page(items, next);
@@ -373,8 +381,35 @@ async fn list(
     Ok(answer)
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult<Response> {
-    let record = record(&id).await?;
+/// Gives each task that `rows` are about the identifier and title that `caller` may see.
+async fn name_tasks(
+    state: &crate::AppState,
+    caller: &Caller,
+    rows: &mut [operation_list::Listed],
+) -> ApiResult<()> {
+    let (mut targets, mut records) = (Vec::new(), Vec::new());
+    for operation in rows.iter_mut().map(|row| &mut row.operation) {
+        if operation.target.kind == "task"
+            && let Some(id) = operation.target.id.as_i64()
+        {
+            records.push((id, operation.created_at));
+            targets.push(&mut operation.target);
+        }
+    }
+    let tasks = crate::extensions::task_targets(state, caller, &records).await?;
+    for (target, task) in targets.into_iter().zip(tasks) {
+        target.name = task.name;
+        target.title = task.title;
+    }
+    Ok(())
+}
+
+async fn show(
+    state: Inject<crate::AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let record = record(&state, &caller, &id).await?;
     Ok(defined_answer(
         &operation_show::OPERATION,
         200,
@@ -406,11 +441,19 @@ async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiRe
     ))
 }
 
-/// The Operation as `operation:show` shows it, with its compact input, backoff, and progress.
-async fn record(id: &str) -> ApiResult<OperationRecord> {
+/// The Operation as `operation:show` shows it, with its compact input, backoff, progress, and the task it is about.
+async fn record(state: &crate::AppState, caller: &Caller, id: &str) -> ApiResult<OperationRecord> {
     let op = find(id).await?;
     let progress = crate::operations::progress::list(op.id).await?;
-    Ok(summary_at(op, progress, Utc::now()))
+    let task = operation_list::task(op.id).await?;
+    let task = task.map(|task| (task, op.created_at));
+    let target = crate::extensions::task_targets(state, caller, task.as_slice()).await?;
+    Ok(summary_at(
+        op,
+        progress,
+        target.into_iter().next(),
+        Utc::now(),
+    ))
 }
 
 async fn find(id: &str) -> ApiResult<Operation> {

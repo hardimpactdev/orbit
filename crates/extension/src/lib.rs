@@ -32,11 +32,13 @@ pub mod live;
 mod rotation;
 mod transaction;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{ffi::OsString, fmt};
 
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use laravel::{
     container::Registrar,
@@ -106,6 +108,17 @@ pub struct AnnotationRootThread {
     pub task_id: i64,
     /// The conversation row (`task_agent_conversations`), the annotation's attempt.
     pub attempt_id: i64,
+}
+
+/// What people call a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskName {
+    /// Its Project's code and its own number, such as `ABC-12`.
+    pub identifier: String,
+    /// Its title.
+    pub title: String,
+    /// When it was created. A record from before then is about another task, which had the same ID and is gone.
+    pub created_at: DateTime<Utc>,
 }
 
 pub use api::{Api, Operation, Recorded, ToolInput};
@@ -571,6 +584,15 @@ pub trait Extension: Send + Sync + 'static {
         _instance_id: i64,
     ) -> BoxFuture<'_, HostResult<Option<AnnotationRootThread>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// What the tasks `ids` are called, by ID, in one query. A task that is gone or has no number of its own has no entry.
+    /// It never grants access: the caller checks that its reader may read tasks.
+    fn task_names<'a>(
+        &'a self,
+        _ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<HashMap<i64, TaskName>>> {
+        Box::pin(async { Ok(HashMap::new()) })
     }
 
     /// The Conn Servers with these environment IDs may answer again: their node connected, or their Instance woke. Sent
