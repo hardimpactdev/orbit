@@ -1,0 +1,92 @@
+sequenceDiagram
+  %% command: route:certificate:set
+  %% kind: route.certificate_set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane D icon=cloud pill=DNS tone=purple
+  %% lane CA icon=cloud pill=issuer tone=amber
+  %% lane A icon=workflow pill=target tone=green
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Hub<br/>orbit-hub
+  participant D as Public DNS zone<br/>Cloudflare API
+  participant CA as Let's Encrypt<br/>ACME
+  participant A as Answering node<br/>orbit-agent · Caddy
+  C->>GW: route:certificate:set<br/>PUT /api/v1/routes/{route}/certificate
+  %%> Request:
+  %%> - `issuer`: `lets_encrypt` for a publicly trusted certificate, or `orbit` for the node CA that every private Route has by default
+  %%> - MCP: `tools/call route-certificate-set`
+  Note over GW: Check the Route, its zone and the nodes<br/>publication stays private
+  %%> Requirements:
+  %%> - WireGuard peer identity and Hub access (`403`) and a valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - `issuer` is `lets_encrypt` or `orbit`, with no other field (`422 validation.failed`), and the Route exists (`404 not_found`) and is `active` (`409 route.target_conflict`)
+  %%> - the Route is a private custom proxy that no service or role manages (`409 route.certificate_unsupported`, `409 route.extension_managed`, `409 route.target_conflict`)
+  %%> - for `lets_encrypt`, an authorized DNS zone covers the domain (`409 acme.zone_missing`)
+  %%> - the serving node and the node that answers clients are online (`409 route.executor_unavailable`), no Cluster change is under way (`409 cluster.router_busy`), and no other Operation holds the Route (`409 operation.target_busy`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over GW: Start Operation<br/>route.certificate_set · status: running
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
+    Note over GW: Find the node that answers clients
+    %%> What it does:
+    %%> - it is the Router of an active Cluster in `router` mode, and otherwise the serving node
+    alt issuer is lets_encrypt
+      GW->>A: cluster.router_probe without a probe
+      %%> What it does:
+      %%> - asks whether the node can present and prove a public certificate
+      %%> Failure:
+      %%> - `route.certificate_unsupported` when its Orbit Agent cannot: nothing is ordered
+      opt no stored certificate for the domain, or it is due for renewal
+        GW->>CA: New order for the one domain
+        CA-->>GW: dns-01 challenge
+        GW->>D: Create TXT _acme-challenge.{domain}
+        %%> What it does:
+        %%> - removes a record that an interrupted order left at exactly that name, then creates one. It reads and changes no other record, and the DNS token never leaves the Hub
+        %%> Failure:
+        %%> - `acme.dns_failed`: the Route serves as before
+        GW->>CA: Challenge ready, then finalize
+        %%> What it does:
+        %%> - sends a certificate request for a new key that the Hub made
+        CA-->>GW: Certificate chain
+        GW->>D: Delete the TXT record
+        %%> What it does:
+        %%> - also when the order failed
+        Note over GW: Check and store the certificate
+        %%> What it does:
+        %%> - its key, its one domain and its dates have to match. The key is stored encrypted with `APP_KEY`
+        %%> Failure:
+        %%> - `acme.order_failed` or `acme.certificate_invalid`: the Route serves as before
+      end
+    end
+    Note over GW: Record the issuer
+    GW->>A: Send the configuration
+    %%> What it does:
+    %%> - to a serving node, `route.caddy_converge` with its Routes. To a Router, `cluster.caddy_configure` with its proxies. Both are sealed to the node
+    %%> - Caddy presents the certificate for this domain only. Who may visit, the upstream and every other site stay as they are
+    %%> - a Router still checks the serving node against the Fleet Root CA
+    GW->>A: cluster.router_probe of the domain
+    %%> What it does:
+    %%> - the node opens TLS to its own WireGuard address on port 443. A public certificate has to be the one that was sent and chain to a public root, and never to the Fleet Root CA
+    alt the node serves and proves it
+      A-->>GW: Proved
+      Note over GW: Record where it is served<br/>status: succeeded
+    else a step fails
+      A--xGW: Error or timeout
+      GW->>A: Send the earlier configuration
+      Note over GW: Restore the earlier issuer<br/>status: failed
+      %%> Result:
+      %%> - Caddy keeps its earlier configuration when it refuses one. The issued certificate stays stored, so another attempt orders none
+    end
+  end
+  loop while the issuer is lets_encrypt
+    Note over GW: Renew when a third of the lifetime is left<br/>route.certificate_renew
+    %%> What it does:
+    %%> - starts an Operation with the same steps. The node serves the earlier certificate until the new one is proved
+    %%> - the Hub also starts one when another node answers clients after a Cluster change, to send the stored certificate there
+    %%> - a node that is offline gets it when it is back. A failed attempt shows its `error_code` on the Route and is made again after 6 hours
+  end

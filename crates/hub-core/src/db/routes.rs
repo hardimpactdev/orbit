@@ -45,6 +45,9 @@ pub struct Route {
     /// Per-Route purge token (encrypted with `APP_KEY`); never shown in Route views.
     #[serde(skip)]
     pub edge_cache_purge_token: Option<Encrypted<String>>,
+    /// The publicly trusted certificate that clients of this private Route get. None: one from the node's authority, or ACME
+    /// on the node for a public Route. Boxed: Routes lie on the stack of deeply nested jobs, and few have one.
+    pub certificate: Option<Box<super::certificates::Shown>>,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -70,6 +73,7 @@ fn row(r: &Row) -> Result<Route> {
         edge_cache_purge_on_deploy: r.try_get::<i64>(14)? != 0,
         edge_cache_purge_token: r.try_get::<Option<Encrypted<String>>>(15)?,
         fleet_mailpit: r.try_get::<i64>(16)? != 0,
+        certificate: super::certificates::shown(r, 17)?.map(Box::new),
     })
 }
 
@@ -218,7 +222,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
+            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit, rc.not_before, rc.not_after, (SELECT name FROM nodes WHERE id = rc.served_by), rc.error_code, rc.retry_at FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id LEFT JOIN route_certificates rc ON rc.route_id = routes.id AND rc.enabled = 1 ",
             $($tail)+
         )
     };

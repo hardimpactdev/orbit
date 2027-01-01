@@ -1052,11 +1052,13 @@ async fn cluster_router_proxies_only_its_member_names_under_the_imported_root() 
                     domain: "shop.prod".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
                     route: None,
+                    certificate: None,
                 },
                 Proxy {
                     domain: "local.orbit".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
                     route: None,
+                    certificate: None,
                 },
             ],
             direct_clients: vec![],
@@ -1325,6 +1327,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                     domain: "shop-alt.prod".into(),
                     upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
                     route: None,
+                    certificate: None,
                 }],
                 direct_clients: vec![],
             }),
@@ -1520,6 +1523,7 @@ async fn a_router_brings_a_site_only_visitors_from_its_own_networks() {
         domain: domain.into(),
         upstream: format!("{lan}:{}", holder.caddy.base().https_port),
         route: None,
+        certificate: None,
     };
     router
         .caddy
@@ -1621,4 +1625,147 @@ async fn a_router_brings_a_site_only_visitors_from_its_own_networks() {
         "",
         "the former Router"
     );
+}
+
+/// A public authority stand-in.
+struct PublicAuthority {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    root: String,
+}
+
+impl PublicAuthority {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let root = params.self_signed(&key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(params, key);
+        Self { issuer, root }
+    }
+
+    /// A certificate for `domain` as the Hub sends it, and the SHA-256 of its leaf.
+    fn issue(&self, domain: &str) -> (orbit_proto::pki::PublicCertificate, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![domain.into()])
+            .unwrap()
+            .signed_by(&key, &self.issuer)
+            .unwrap();
+        let certificate = orbit_proto::pki::PublicCertificate {
+            chain: leaf.pem(),
+            key: key.serialize_pem().into(),
+        };
+        (certificate, orbit_proto::pki::sha256_hex(leaf.der()))
+    }
+}
+
+/// The SHA-256 of the leaf that `domain` presents on `port` and the body of its answer, when its certificate chains to
+/// `root` and names the domain.
+async fn presented(port: u16, domain: &str, root: &str) -> Option<(String, String)> {
+    #[expect(clippy::disallowed_methods, reason = "loopback test HTTP client")]
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(root.as_bytes()).unwrap()])
+        .tls_info(true)
+        .resolve(domain, ([127, 0, 0, 1], port).into())
+        .timeout(SETTLE)
+        .build()
+        .unwrap();
+    let answer = client
+        .get(format!("https://{domain}:{port}/"))
+        .send()
+        .await
+        .ok()?;
+    let leaf = answer
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()?
+        .peer_certificate()
+        .map(orbit_proto::pki::sha256_hex)?;
+    Some((leaf, answer.text().await.ok()?))
+}
+
+/// [`presented`] once the last change settled on what `wanted` accepts.
+async fn settles(port: u16, domain: &str, root: &str, wanted: impl Fn(&str) -> bool) -> String {
+    let settled = async {
+        loop {
+            if let Some((leaf, body)) = presented(port, domain, root).await
+                && wanted(&leaf)
+            {
+                return (leaf, body);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let (leaf, body) = tokio::time::timeout(SETTLE, settled)
+        .await
+        .unwrap_or_else(|_| panic!("{domain} never presented the certificate"));
+    assert_eq!(body, "tool");
+    leaf
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_private_site_presents_its_public_certificate_until_it_is_taken_back() {
+    #[expect(deprecated, reason = "Use the same provider as the agent")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let live = Live::start().await;
+    let (domain, public) = ("tool.example.com", PublicAuthority::new());
+    let (tool, other) = (backend("tool").await, backend("other").await);
+    let https = live.caddy.base().https_port;
+    let sites = |certificate: Option<&orbit_proto::pki::PublicCertificate>| {
+        let mut site = custom(1, domain, tool);
+        site.certificate = certificate.cloned();
+        vec![site, custom(2, "other.orbit", other)]
+    };
+    live.caddy.reconcile(sites(None), &[]).await.unwrap();
+    let authority = live.caddy.admin().authority(build::AUTHORITY);
+    let fleet = authority.await.unwrap().root_certificate;
+    settles(https, domain, &fleet, |_| true).await;
+    assert!(presented(https, domain, &public.root).await.is_none());
+    let untouched = live.caddy.admin().route("route-2").await.unwrap();
+
+    // The first certificate, and the one of its renewal.
+    for _ in 0..2 {
+        let (certificate, leaf) = public.issue(domain);
+        live.caddy
+            .reconcile(sites(Some(&certificate)), &[])
+            .await
+            .unwrap();
+        settles(https, domain, &public.root, |got| got == leaf).await;
+        assert!(presented(https, domain, &fleet).await.is_none());
+    }
+    assert_eq!(
+        live.caddy.admin().route("route-2").await.unwrap(),
+        untouched
+    );
+    serves(live.http, "other.orbit", 200, "other").await;
+
+    // Caddy refuses a key of another certificate, and the site keeps what it presents.
+    let served = settles(https, domain, &public.root, |_| true).await;
+    let (mut broken, _) = public.issue(domain);
+    broken.key = public.issue(domain).0.key;
+    let error = live
+        .caddy
+        .reconcile(sites(Some(&broken)), &[])
+        .await
+        .unwrap_err();
+    assert!(!error.contains("PRIVATE KEY"), "{error}");
+    settles(https, domain, &public.root, |got| got == served).await;
+
+    // Only root and Caddy's own user read the key on the node, and Caddy's log has none of it.
+    use std::os::unix::fs::PermissionsExt as _;
+    for path in ["agent/caddy.json", "home/caddy/autosave.json"] {
+        let path = live.path().join(path);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("PRIVATE KEY")
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+    let log = live.log.0.lock().unwrap().join("\n");
+    assert!(!log.contains("PRIVATE KEY"), "{log}");
+
+    live.caddy.reconcile(sites(None), &[]).await.unwrap();
+    settles(https, domain, &fleet, |_| true).await;
 }

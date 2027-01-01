@@ -27,6 +27,7 @@ Set or change a Cluster's Router with [`cluster:router:set`](/api/cluster/router
 - **Failure recovery:** If the probe or the DNS publication fails, the change fails, and Orbit keeps the previous Router selection and private DNS answers. Orbit never moves the Cluster to another Router or mode on its own.
 - **Dead routers:** Withdrawing a previous or deactivated router is best-effort, so a router that is gone never blocks the change. The Operation result reports a failed withdrawal, and Orbit [finishes it later](#a-router-that-missed-its-configuration). A Cluster left in `activating` or `deactivating` recovers with a forced [`cluster:router:unset`](/api/cluster/router-unset), which leaves it inactive without a router.
 - **Certificates:** A router obtains certificates only for the names it serves, never on demand.
+- **Public certificates:** The router presents the [public certificate](/concepts/certificates#public-certificates-for-private-routes) of a private Route and still checks the member against the Fleet Root CA. When clients reach another node after a Cluster change, the certificate follows within seconds. A change that puts a router before a member that presents such a certificate itself is refused with `409 cluster.public_certificate` until the Route's issuer is `orbit` again.
 - **No Caddyfiles or `openssl` CLI:** All TLS certificates are issued in-process under the Fleet Root CA and loaded into Caddy via its JSON `admin.sock` API.
 
 ## A router that missed its configuration

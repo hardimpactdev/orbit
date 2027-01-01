@@ -372,8 +372,12 @@
               "api/route/create",
               "api/route/update",
               "api/route/target-set",
+              "api/route/certificate-set",
               "api/route/destroy",
-              "api/route/converge"
+              "api/route/converge",
+              "api/acme/zone-list",
+              "api/acme/zone-set",
+              "api/acme/zone-remove"
             ]
           },
           {

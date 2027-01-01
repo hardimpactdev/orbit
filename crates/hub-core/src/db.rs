@@ -23,6 +23,7 @@ pub mod annotations;
 pub mod broker;
 pub mod bus_access;
 pub mod capacity;
+pub mod certificates;
 pub mod clusters;
 pub mod conn;
 pub mod counters;

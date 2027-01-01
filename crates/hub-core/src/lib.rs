@@ -34,6 +34,7 @@ pub mod validation;
 pub use orbit_hub_shared_operations;
 pub use state::{AppState, Config, EffectiveBroker, Serving};
 pub mod access;
+pub mod acme;
 pub mod bootstrap;
 pub mod broker_probe;
 pub mod bulk;

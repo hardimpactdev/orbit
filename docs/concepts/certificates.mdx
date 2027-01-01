@@ -3,7 +3,7 @@ title: "Private certificates"
 description: "How Orbit signs the HTTPS certificates of private Routes with one Fleet Root CA and a certificate authority per node, and how Instances, browsers and devices trust them."
 ---
 
-Every private Route (a domain under the Hub's private suffix, default `.orbit`) and Reverb's listener for Instances (`reverb.orbit:8443`) serve HTTPS with a certificate that chains to one **Fleet Root CA**. Trust that one root on a device, and every private site on every node opens without a warning. Inside an Instance, `curl https://<private route>` works without `-k`, because each Instance image already trusts the root.
+Every private Route (a domain under the Hub's private suffix, default `.orbit`, unless it has a [public certificate](#public-certificates-for-private-routes)) and Reverb's listener for Instances (`reverb.orbit:8443`) serve HTTPS with a certificate that chains to one **Fleet Root CA**. Trust that one root on a device, and every private site on every node opens without a warning. Inside an Instance, `curl https://<private route>` works without `-k`, because each Instance image already trusts the root.
 
 ## How the chain is built
 
@@ -42,6 +42,33 @@ A [`node:converge`](/api/node/converge) also issues a new node CA when any of th
 A new root or private suffix also changes the node's Instance images and site names, so only a converge moves a node to them. The automatic renewal skips such a node and logs that it needs a converge.
 
 The node reloads its web proxy with the new CA, and site certificates issued from then on chain through it.
+
+## Public certificates for private Routes
+
+A device trusts a private site only after you add the Fleet Root CA to it. Some clients offer no way to do that, such as a hosted service's OAuth client that runs on a device in the fleet. For those, give a private Route on a domain you own a certificate from Let's Encrypt with [`route:certificate:set`](/api/route/certificate-set):
+
+```sh
+curl -X PUT -H "Content-Type: application/json" \
+  -d '{"issuer": "lets_encrypt"}' https://hub.example/api/v1/routes/4/certificate
+```
+
+The Route stays private. Its name still leads only to WireGuard addresses, no port opens, and its upstream and visitors stay the same. The one thing that becomes public is the name itself: Let's Encrypt, like every public authority, lists each certificate in public logs.
+
+Only a custom proxy Route can have one, and every other Route keeps its certificate from the node CA.
+
+### Authorize the DNS zone
+
+Let's Encrypt cannot reach the site, so the Hub proves the name with a temporary TXT record at `_acme-challenge.<domain>` in the public zone. It needs a token for that zone, which you store once with [`acme:zone:set`](/api/acme/zone-set). The zone has to be hosted at Cloudflare.
+
+Create a token with **Zone Read** and **DNS Edit** for that one zone. The Hub refuses a token that reaches any other zone. It keeps the token encrypted with `APP_KEY`, sends it only to Cloudflare, and creates and deletes no record but its own challenges.
+
+### Who presents it
+
+The Hub orders the certificate and sends it, sealed, to the node that answers clients: the [Router](/concepts/clusters) of an active Cluster, or else the node that serves the Route. That node then opens a connection to itself, as a client would, and accepts only this certificate under a public authority. The Operation succeeds after that proof. If a step fails, clients keep the certificate they had.
+
+### Renewal of public certificates
+
+The Hub renews a public certificate when a third of its lifetime is left, in an Operation of its own (`route.certificate_renew`). Clients keep the current certificate until the new one is proved. [`route:show`](/api/route/show) has the end and the renewal date in `certificate`. After a failed attempt it also has an `error_code`, and the Hub tries again after 6 hours. When the node is offline, the renewal waits until it is back.
 
 ## Trust inside Instances
 

@@ -377,6 +377,28 @@ async fn skip_with_receipt(
     Ok(reply.into_response())
 }
 
+/// Refuses `router` as the one that answers for `members` while it would come before a node that presents a public certificate to
+/// its clients itself, or would begin to present one that another Router brought so far. A Router checks each member against the
+/// Fleet Root CA, which did not sign that certificate. Any other change is fine: the certificate follows the node that answers.
+async fn refuse_public_certificates(
+    cluster: Option<&Cluster>,
+    members: &[String],
+    router: &str,
+) -> ApiResult<()> {
+    for (route, owner) in db::certificates::owners().await? {
+        let answers = cluster.map_or(Some(owner.as_str()), |cluster| cluster.answering(&owner));
+        if members.contains(&owner) && (answers == Some(owner.as_str())) != (owner == router) {
+            return Err(ApiError::conflict(
+                "cluster.public_certificate",
+                format!(
+                    "Set the certificate issuer of Route {route} back to orbit before {router} becomes the Router for it."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn direct_mode_active() -> ApiError {
     ApiError::conflict(
         "cluster.direct_mode_active",
@@ -502,11 +524,12 @@ async fn start_router(
     }
     let id = cluster.id;
     let params = json!({"cluster_id": id, "node": node});
+    let router = matches!(change, jobs::Change::Set | jobs::Change::Activate).then_some(&*node);
     let op = admit(
         state,
         claim,
         &cluster,
-        &node,
+        (&node, router),
         change.kind(),
         params,
         receipt,
@@ -519,14 +542,15 @@ async fn start_router(
     Ok(super::accepted(op))
 }
 
-type Held = (Claim, Claim);
+type Held = (Claim, Claim, db::certificates::Follow);
 
-/// Records a Cluster-wide Operation on `node` once every member is free, holding the Cluster and its members.
+/// Records a Cluster-wide Operation on `node` once every member is free, holding the Cluster and its members. `router` is the one
+/// that the members' clients come through afterwards, when the change brings one.
 async fn admit(
     state: &AppState,
     claim: Claim,
     cluster: &Cluster,
-    node: &str,
+    (node, router): (&str, Option<&str>),
     kind: &str,
     params: Value,
     receipt: Option<Extension<ClusterKey>>,
@@ -549,6 +573,14 @@ async fn admit(
                 "A member's private Route publication is in progress.",
             ));
         }
+        if let Some(router) = router {
+            Box::pin(refuse_public_certificates(
+                Some(cluster),
+                &cluster.nodes,
+                router,
+            ))
+            .await?;
+        }
         let op = operations::record(node, kind, params.clone()).await?;
         if let Some(Extension(key)) = receipt {
             key.save(&json!({"data": super::operations::view(op.clone())}))
@@ -557,7 +589,7 @@ async fn admit(
         Ok(op)
     })
     .await?;
-    Ok((op, (claim, nodes)))
+    Ok((op, (claim, nodes, db::certificates::Follow)))
 }
 
 /// `cluster:mode:set`: selects `direct` explicitly, or leaves it for an explicitly named Router. Never inferred from
@@ -673,11 +705,12 @@ async fn mode_set(
         "mode": match &target { jobs::Target::Direct => "direct", jobs::Target::Router(_) => "router" },
         "router": match &target { jobs::Target::Router(r) => Some(r.clone()), jobs::Target::Direct => None },
     });
+    let router = matches!(target, jobs::Target::Router(_)).then_some(&*node);
     let (op, held) = admit(
         &state,
         claim,
         &cluster,
-        &node,
+        (&node, router),
         jobs::MODE_SET,
         params,
         receipt,
@@ -837,6 +870,10 @@ async fn start_membership(
                 "A Cluster or private Route change is in progress.",
             ));
         }
+        if matches!(change, jobs::MembershipChange::Add) {
+            let members = std::slice::from_ref(&node);
+            Box::pin(refuse_public_certificates(None, members, &router)).await?;
+        }
         if !clusters::node_private_routes(&node).await?.is_empty() {
             let member = super::nodes::find_node(&node).await?;
             super::require_online_at_request(state, &member, || {
@@ -859,7 +896,7 @@ async fn start_membership(
     operations::run_held(
         state,
         op.clone(),
-        (held, router_claim),
+        (held, router_claim, db::certificates::Follow),
         move |state| async move {
             match change {
                 jobs::MembershipChange::Add => jobs::node_add_job(state, id, router, node).await,

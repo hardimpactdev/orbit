@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 use chrono::{DateTime, Utc};
 use orbit_proto::{
     action,
-    cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy},
+    cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy, Trust},
+    pki::PublicCertificate,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +102,8 @@ struct Plan {
     routes: Vec<(String, String)>,
     /// The ID of each of them, by its domain, and of the private Routes on other nodes.
     ids: BTreeMap<String, i64>,
+    /// The public certificate that the clients of some of them get, by domain.
+    certificates: BTreeMap<String, PublicCertificate>,
     /// Earlier LAN addresses of members whose LAN change the Cluster has not converged on yet, by member. Only a live
     /// change of an active Router ([`Plan::load_live`]) keeps admitting them until that member's refresh succeeds; a
     /// full Router apply converges every member and leaves them out.
@@ -148,6 +151,7 @@ impl Plan {
             nodes,
             routes,
             ids: clusters::private_route_ids().await.map_err(db_error)?,
+            certificates: Box::pin(public_certificates()).await?,
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),
@@ -420,12 +424,27 @@ impl Plan {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
                     route: self.ids.get(domain).copied(),
+                    certificate: self.certificates.get(domain).cloned(),
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
-            probes.push(probe(domain, &listener, &[]));
+            probes.push(self.client_probe(domain, &listener));
         }
         Ok((proxies, probes))
+    }
+
+    /// The probe of what clients of `domain` get at `listener`. While the node that answers them changes, that can be either
+    /// certificate of a Route with a public one.
+    fn client_probe(&self, domain: &str, listener: &str) -> Probe {
+        let trust = if self.certificates.contains_key(domain) {
+            Trust::Either
+        } else {
+            Trust::Fleet
+        };
+        Probe {
+            trust,
+            ..probe(domain, listener, &[])
+        }
     }
 
     /// The direct-client policy of each private site `owner` serves.
@@ -480,7 +499,7 @@ impl Plan {
         for (domain, _) in self.routes.iter().filter(|(_, node)| node == owner) {
             probes.push(Probe {
                 access: Some(access),
-                ..probe(domain, &listener, &[])
+                ..self.client_probe(domain, &listener)
             });
         }
         Ok(probes)
@@ -492,6 +511,15 @@ impl Plan {
         owners.dedup();
         owners
     }
+}
+
+/// The public certificates that clients of private Routes get, by domain.
+async fn public_certificates() -> Result<BTreeMap<String, PublicCertificate>, JobError> {
+    let stored = db::certificates::enabled().await.map_err(db_error)?;
+    Ok(stored
+        .iter()
+        .map(|stored| (stored.hostname.clone(), stored.public()))
+        .collect())
 }
 
 /// The client-facing HTTPS port of a Cluster Router.
@@ -516,6 +544,8 @@ fn probe(domain: &str, address: &str, allowed_sources: &[std::net::IpAddr]) -> P
         address: address.to_owned(),
         allowed_sources: allowed_sources.to_vec(),
         access: None,
+        trust: Trust::Fleet,
+        leaf_sha256: None,
     }
 }
 
@@ -3326,6 +3356,7 @@ mod tests {
                 .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
                 .collect(),
             ids: BTreeMap::new(),
+            certificates: BTreeMap::new(),
             obsolete: BTreeMap::new(),
             applied: BTreeMap::new(),
             router_obsolete: Vec::new(),

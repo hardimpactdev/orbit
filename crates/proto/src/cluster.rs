@@ -81,6 +81,10 @@ pub struct Proxy {
     /// The Route of the domain, for which the Router counts the requests. Absent in older configurations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<i64>,
+    /// What the Router presents to clients for the domain in place of a certificate from its own authority. The member's
+    /// certificate is checked against the Fleet Root CA all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<crate::pki::PublicCertificate>,
 }
 
 /// Whether a site that proxies to `host` goes to a private production name. Its Caddy then sends that name as Host and TLS
@@ -188,6 +192,32 @@ pub struct Probe {
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Access>,
+    /// Which authorities the site's certificate may chain to.
+    #[serde(default, skip_serializing_if = "Trust::is_fleet")]
+    pub trust: Trust,
+    /// SHA-256 of the DER of the one leaf the site has to present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_sha256: Option<String>,
+}
+
+/// The authorities a [`Probe`] trusts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// The Fleet Root CA alone.
+    #[default]
+    Fleet,
+    /// The public authorities that browsers trust, and never the Fleet Root CA.
+    Public,
+    /// Either: a site that is to present a public certificate, while the node that answers for it changes.
+    Either,
+}
+
+impl Trust {
+    #[must_use]
+    pub fn is_fleet(&self) -> bool {
+        *self == Self::Fleet
+    }
 }
 
 /// A direct-client policy decision for one HTTPS request.
@@ -213,6 +243,10 @@ pub struct ProbeReport {
     /// omit it, so it reads as `false` and Hub refuses direct-HTTPS mode by capability, never by version.
     #[serde(default)]
     pub direct_client_policy: bool,
+    /// The Orbit Agent presents a [`PublicCertificate`](crate::pki::PublicCertificate) and verifies [`Probe::trust`] and
+    /// [`Probe::leaf_sha256`]. Older Orbit Agents omit it, so it reads as `false`.
+    #[serde(default)]
+    pub public_certificates: bool,
 }
 
 #[cfg(test)]
@@ -225,6 +259,7 @@ mod tests {
             domain: domain.into(),
             upstream: "10.0.0.4:8443".into(),
             route: None,
+            certificate: None,
         };
         assert_eq!(proxy("shop.prod").upstream_name(), "shop.prod");
         assert_eq!(proxy("*.prod").upstream_name(), "{http.request.host}");
@@ -283,5 +318,6 @@ mod tests {
     fn an_older_agent_report_lacks_the_direct_client_capability() {
         let old: ProbeReport = serde_json::from_value(serde_json::json!({"probed": 2})).unwrap();
         assert!(!old.direct_client_policy);
+        assert!(!old.public_certificates);
     }
 }
