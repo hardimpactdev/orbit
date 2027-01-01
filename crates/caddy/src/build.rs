@@ -26,6 +26,9 @@ use super::state::{Authority, Listener, MetricsListener, State};
 pub const SITES: &str = "orbit";
 /// Loopback HTTP for private sites when Caddy runs behind another web server on the same host.
 pub const LOOPBACK_HTTP: &str = "orbit_http";
+/// The one handler that every site on [`SITES`] and [`LOOPBACK_HTTP`] consists of, with all others inside it. So its count is that of
+/// the site's requests, with the code that the visitor got.
+pub const SITE_HANDLER: &str = "subroute";
 /// Reverb's listener for Instances (websocket role).
 pub const WEBSOCKET: &str = "websocket";
 /// The scraper-only HTTP listener for Caddy and FrankenPHP.

@@ -356,6 +356,48 @@ fn caddy_counts_requests_per_host_and_writes_no_access_log() {
     assert_eq!(dials(inner), vec!["10.0.3.7:8080"]);
 }
 
+/// The requests to a Route are counted by this handler, so a site has it once, whatever else it does.
+#[test]
+fn every_site_consists_of_one_counted_handler() {
+    let mut st = state(&[
+        json!({"id": 1, "domain": "shop.orbit", "publication": "private",
+            "upstream": "http://10.0.3.7:8080", "instance_id": 7}),
+        json!({"id": 2, "domain": "shop.example", "publication": "public", "upstream": "https://shop.prod",
+            "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"}}),
+    ]);
+    st.clusters.insert(
+        1,
+        orbit_proto::cluster::Config {
+            member_sources: vec!["10.0.0.8".into()],
+            router_sources: vec!["10.44.0.0/24".into()],
+            proxies: vec![orbit_proto::cluster::Proxy {
+                domain: "feature-a.shop.test".into(),
+                upstream: "10.0.0.4:443".into(),
+            }],
+            direct_clients: vec![],
+        },
+    );
+    let base = Base {
+        authority: fleet_authority().authority,
+        ..base(8480, 8443)
+    };
+    let config = json_of(&config(&base, &st));
+    let servers = &config["apps"]["http"]["servers"];
+    let mut sites = 0;
+    for server in [SITES, LOOPBACK_HTTP] {
+        for route in servers[server]["routes"].as_array().unwrap() {
+            let [handler] = &route["handle"].as_array().unwrap()[..] else {
+                panic!("{route}")
+            };
+            assert_eq!(handler["handler"], SITE_HANDLER);
+            let inside = handler["routes"].to_string();
+            assert!(!inside.contains(&format!("\"{SITE_HANDLER}\"")), "{route}");
+            sites += 1;
+        }
+    }
+    assert_eq!(sites, 4, "three sites, and the private one on loopback too");
+}
+
 #[test]
 fn the_websocket_role_adds_its_listener() {
     let websocket = Websocket {

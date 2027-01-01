@@ -649,6 +649,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         }
         // The Dashboard holds only what the caller reaches: the handler resolves that once for all of its sources.
         "insights/dashboard" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // So does the read of the requests to Routes, which holds only the Routes that the caller reaches.
+        "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -882,6 +884,15 @@ pub async fn reached_nodes(
     }
     let reach = adb::reach(caller.node_id, false).await?;
     Ok(Some(reach.machines.iter().map(|one| one.id).collect()))
+}
+
+/// The Routes whose requests `caller` may read, and whether that is all of them ([`adb::routes`]).
+pub async fn reached_routes(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<orbit_proto::dashboard::routes::Route>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::routes(caller.node_id, fleet).await?))
 }
 
 /// Whether `caller` is the node `serving` or holds a grant to it.

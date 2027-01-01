@@ -526,6 +526,67 @@ async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
     assert_eq!(watch.last_visit(["a.orbit"]), Some(4_000));
 }
 
+/// What the requests to Routes are read from: the handler of a site counts each request once with the code that the visitor got, a host
+/// without a Route is nowhere, and each change of a Route starts all counters again and says when.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_sites_handler_counts_each_request_once_until_the_configuration_changes() {
+    let live = Live::start().await;
+    let a = backend("a").await;
+    let gone = custom(2, "gone.orbit", 1);
+    let sites = vec![dev(1, "a.orbit", a), gone.clone()];
+    live.caddy.reconcile(sites, &[]).await.unwrap();
+    let read = async || live.caddy.admin().metrics().await.unwrap();
+    let sum = |text: &str, name: &str, labels: &[&str]| -> f64 {
+        let lines = text.lines().filter(|line| {
+            line.starts_with(&format!("{name}{{")) && labels.iter().all(|one| line.contains(one))
+        });
+        let values = lines.map(|line| line.rsplit_once(' ').unwrap().1);
+        values.map(|value| value.parse::<f64>().unwrap()).sum()
+    };
+    let handler = format!("handler=\"{}\"", crate::build::SITE_HANDLER);
+    let (requests, durations) = (
+        "caddy_http_requests_total",
+        "caddy_http_request_duration_seconds_count",
+    );
+    assert_eq!(answer(live.http, "a.orbit", |s, _| s == 200).await.0, 200);
+    let before = read().await;
+    for _ in 0..3 {
+        assert_eq!(answer(live.http, "a.orbit", |s, _| s == 200).await.0, 200);
+    }
+    assert_eq!(
+        answer(live.http, "gone.orbit", |s, _| s == 502).await.0,
+        502
+    );
+    answer(live.http, "invented.example", |_, _| true).await;
+    let after = read().await;
+    let own = ["host=\"a.orbit\"", &handler];
+    assert_eq!(
+        sum(&after, requests, &own) - sum(&before, requests, &own),
+        3.0
+    );
+    assert_eq!(
+        sum(&after, durations, &own) - sum(&before, durations, &own),
+        3.0
+    );
+    let failed = ["host=\"gone.orbit\"", &handler, "code=\"502\""];
+    assert_eq!(sum(&after, durations, &failed), 1.0);
+    assert!(!after.contains("invented"), "{after}");
+
+    let loaded = |text: &str| {
+        let mut lines = text.lines();
+        let line =
+            lines.find(|line| line.starts_with("caddy_config_last_reload_success_timestamp"));
+        line.unwrap().rsplit_once(' ').unwrap().1.to_owned()
+    };
+    assert_eq!(loaded(&before), loaded(&after));
+    let moved = dev(1, "a.orbit", backend("b").await);
+    live.caddy.reconcile(vec![moved, gone], &[]).await.unwrap();
+    let again = read().await;
+    assert_ne!(loaded(&after), loaded(&again));
+    assert_eq!(sum(&again, requests, &["host=\"gone.orbit\""]), 0.0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_restarted_caddy_resumes_its_routes() {

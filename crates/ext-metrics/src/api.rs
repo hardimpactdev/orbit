@@ -14,8 +14,8 @@ use axum::{
 use futures::future::try_join_all;
 use laravel::container::Inject;
 use orbit_extension::{
-    CadvisorReads, Caller, EVENT_COUNTERS_JOB, FORWARDED_PEER_HEADER, Host, HostResult, Refusal,
-    task_insights::TaskInsights,
+    CADDY_JOB, CadvisorReads, Caller, EVENT_COUNTERS_JOB, FORWARDED_PEER_HEADER, Host, HostResult,
+    Refusal, task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -393,7 +393,7 @@ fn web_target_groups(
     eligible: &[i64],
 ) -> Vec<TargetGroup> {
     let mut groups = vec![TargetGroup::direct_web(
-        "caddy",
+        CADDY_JOB,
         node,
         address,
         "/metrics".into(),

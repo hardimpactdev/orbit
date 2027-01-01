@@ -1,0 +1,195 @@
+---
+title: "insights:routes"
+sidebarTitle: "insights:routes"
+openapi: "/openapi.json GET /api/v1/insights/routes"
+description: "Read the requests to Routes and their failed answers over time, and by domain."
+---
+
+Reads how many requests your Routes got in a period and how many of them failed, next to the period before, and the domains behind them. An answer is failed when its code is 500 or more.
+
+```bash
+curl -s "$HUB/api/v1/insights/routes?period=24h"
+```
+
+This answer is for a caller that reaches three Routes. One of them is on a Mac, where nothing counts requests.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "partial", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "series": [
+      {
+        "metric": "requests",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [31.0, 0.0, 14.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 52.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 18.0, 0.0],
+          "value": 181.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes", "reset"],
+          "incomplete": [
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+          ]
+        },
+        "previous": {
+          "values": [0.0, 30.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 25.0, 0.0, 0.0],
+          "value": 118.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "change": {"difference": 63.0637, "ratio": 0.5344}
+      },
+      {
+        "metric": "requests",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 4.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes", "reset"],
+          "incomplete": [
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+          ]
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "incomplete",
+          "reasons": ["missed_scrapes"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+        },
+        "change": {"difference": 3.0014, "ratio": 3.0014}
+      }
+    ],
+    "domains": {
+      "found": [
+        {
+          "ref": {"type": "route", "id": 31},
+          "name": "feature-a.shop.test",
+          "requests": {
+            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "previous": {"value": 18.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 22.0281, "ratio": 1.2238}
+          },
+          "failed": {
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 2.0021, "ratio": 2.0021}
+          }
+        },
+        {
+          "ref": {"type": "route", "id": 12},
+          "name": "shop.example",
+          "requests": {
+            "current": {"value": 141.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 100.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 41.0, "ratio": 0.41}
+          },
+          "failed": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 1.0, "ratio": null}
+          }
+        },
+        {
+          "ref": {"type": "route", "id": 40},
+          "name": "preview.shop.test",
+          "requests": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "change": null
+          },
+          "failed": {
+            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "change": null
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-routes`.
+- **Scope**: With Hub access it is the `fleet`, all Routes. For any other caller it is `granted`: the Routes of the Instances it can read, which takes a grant to the Instance's node and to its worker's, and the other Routes on its own node and on the nodes it has a grant to. The Hub decides this before anything is counted, so `series`, `domains` and `more` speak of no other Route. A caller that reaches none gets empty lists.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior).
+- **Execution**: Reads only. The Hub asks the Metrics node one question, and the node makes the same number of queries for any number of Routes. Nothing is stored.
+
+## What is counted
+
+A request can pass several machines, and Caddy on each of them counts it, once for every handler. Orbit chooses one machine and one handler, so each request counts once.
+
+| Route | Counted on |
+| --- | --- |
+| Public | Its own node, usually the one with the `ingress` role. |
+| Private, in an active Cluster with a Router | The Router. |
+| Any other private Route | Its own node. |
+
+- **The machine is the one a visitor reaches first.** When a Router cannot reach the node behind it, the visitor gets an error that only the Router saw. It counts as a failure of the Route. If the Router counted nothing in an hour, the Route's own node stands for that hour. In `direct` mode, a failure on a former Router that still forwards is in neither number.
+- **The handler is `subroute`,** on Caddy's listeners for sites. Every site of a node consists of exactly one. An answer from the edge cache counts, and the request that Varnish makes for it does not.
+- **A Route behind another Route is left out.** A published domain often forwards to a private `.prod` name, which is a Route too, and tracking Routes forward to the analytics Route. Each such request counts for the Route in front. Requests made directly to the name behind it are in no number. A caller that reaches only the Route behind gets that one, with all its requests.
+- **Only Routes count.** A request for a host that is no Route is in no number, and its text is nowhere.
+- **A Route that moved keeps its numbers.** Before it came to its node, the machine that counted most requests in an hour stands for it. In the hour of the move both machines count.
+- **A Route starts when it was added.** Earlier requests to the same domain belonged to another Route. The hour in which it was added counts as a whole. A Route that takes another domain has the numbers of that domain.
+- **A long connection is one request,** such as a WebSocket with the code `101`. It counts when it ends.
+
+A request that never reached Caddy is in neither number. A Mac, and a node without the [Caddy listener for Metrics](/concepts/metrics#scrape-paths), counts nothing.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `series` | The metric `requests` in two groups over all Routes of the scope: `total`, and `failed` for answers with a code from 500. A request belongs to the minute of the scrape that first shows it, which can be a minute late. |
+| `domains.found` | At most 50 Routes: those with most failures in the current window first, then those with most requests, then by domain. `name` is the domain and `ref` the Route, which [`route:show`](/api/route/show) reads. A Route without requests is there with `0`, and one that was not measured is last with `null`. |
+| `domains.more` | Whether the caller reaches more Routes. The sums in `series` have those too. |
+| `domains.reasons` | Why the requests, the failures or both could not be read. When only the failures could not, the domains are there with their requests. |
+| `change` | Compares the average per observed minute of the two windows, times their length. It is there when at least 95% of the minutes of each were observed. For one domain, the time before its Route was added is not observed. In `series`, a Route that did not exist yet had no requests, and a machine that was never scraped in either window does not prevent a comparison. |
+
+## What is not known
+
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+
+| Reason | Meaning |
+| --- | --- |
+| `missed_scrapes` | Prometheus lacks scrapes of the machine. Requests from that time are in no number. |
+| `reset` | Caddy on the machine began to count again. It does so whenever its configuration changes, which is with every change of a Route there. Requests after the last scrape and before the new start are missing, at most those of one minute each time, and so are connections that were still open. Everything before and after counts. |
+| `moved` | A Router came in front of the Route within the hour. What the Route's own node counted before that in the same hour is missing. |
+| `absent` | The Route was not there yet. |
+| `pending` | The bucket began less than a minute ago. |
+| `timed_out`, `too_large`, `unavailable` | The read failed, or the caller reaches more than 1000 Routes. |
+
+`sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
+
+Prometheus keeps 32 days, so `30d` has hardly any previous window to compare with.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/routes"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |
