@@ -1,6 +1,6 @@
 //! What the extensions tell the Hub's Dashboard read (`GET /api/v1/insights/dashboard`), each about its own records. Metrics tells
-//! the reads of the requests to Routes, of the commands and of the runs of schedules (`GET /api/v1/insights/{routes,activity,schedules}`)
-//! too.
+//! the reads of the requests to Routes, of the commands, of the runs of schedules and of the database servers
+//! (`GET /api/v1/insights/{routes,activity,schedules,databases}`) too.
 //!
 //! The Hub resolves once what the caller reaches and asks every source the same [`Query`], so all of them have one time anchor
 //! and one scope. A source that has nothing to say answers with a [`Gap`]: never with a zero, and never with the text of an
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     Host,
-    dashboard::{Query, Reply, routes, runs},
+    dashboard::{Query, Reply, databases, routes, runs},
 };
 
 /// How many named items a list of the Dashboard has.
@@ -135,6 +135,10 @@ pub enum Reference {
     Schedule(Uuid),
     /// A Project schedule whose runs the Hub starts, by its ID.
     ProjectSchedule(Uuid),
+    /// A managed database server, by its ID.
+    DatabaseServer(i64),
+    /// A database on one, by the ID of its connection.
+    Database(i64),
 }
 
 /// One named record, without its bodies.
@@ -197,6 +201,16 @@ pub trait MetricsSource: Send + Sync + 'static {
         host: &'a dyn Host,
         query: &'a runs::Query,
     ) -> BoxFuture<'a, Result<runs::Reply, Gap>>;
+
+    /// As [`Self::answer`], about the connections and slow queries of the database servers.
+    ///
+    /// # Errors
+    /// A [`Gap`] when that node cannot be asked at all.
+    fn databases<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a databases::Query,
+    ) -> BoxFuture<'a, Result<databases::Reply, Gap>>;
 }
 
 /// The distinct visitors of a site in one window. Each number is the provider's own: a visitor who comes back counts once in

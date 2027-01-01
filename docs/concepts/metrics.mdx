@@ -28,6 +28,19 @@ On each Linux node with that Caddy listener, `orbit-agent` counts the requests t
 
 `caddy_http_requests_total` counts something else. It knows hosts and not Routes, has a request once for each machine and handler that it passes, and starts at zero whenever Caddy's configuration changes.
 
+### Database servers
+
+Each Linux node measures its managed [database servers](/concepts/databases#measuring) once a minute and publishes them through the host exporter. `server` and `database` are the IDs of the Hub's records.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `orbit_database_connections` | `server` | Connections beside the one of the measurement. |
+| `orbit_database_connections_max` | `server` | How many connections the server takes. |
+| `orbit_database_slow_queries_total` | `server`, `database` | Queries that took a second or longer. The series without `database` has those in databases that Orbit does not record, and all of a Valkey server. Add up both for a whole server. |
+| `orbit_database_size_bytes` | `server`, `database` | The size on disk, read once an hour. |
+
+A server has no series in a minute in which it was not measured. [`insights:databases`](/api/insights/databases) reads them over time.
+
 ### Collection settings
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.

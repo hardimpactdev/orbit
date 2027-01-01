@@ -4,13 +4,13 @@
 //! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
 //!
 //! The Hub's Dashboard read asks about all that its caller reaches, which it resolved for its other sources too ([`Source`]). So do
-//! its reads of the requests to Routes and of what ran.
+//! its reads of the requests to Routes, of what ran and of the database servers.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Caller, Host, HostResult, NodeFacts, Refusal,
-    dashboard::{Period, Query, Reply, Scope, routes, runs},
+    dashboard::{Period, Query, Reply, Scope, databases, routes, runs},
     insights::{Gap, MetricsSource},
     task_insights::MetricsNode,
 };
@@ -106,6 +106,17 @@ impl MetricsSource for Source {
         Box::pin(asked(host, async move {
             let node = placed(host).await??;
             host.metrics_runs(&node.id, query).await
+        }))
+    }
+
+    fn databases<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        query: &'a databases::Query,
+    ) -> BoxFuture<'a, Result<databases::Reply, Gap>> {
+        Box::pin(asked(host, async move {
+            let node = placed(host).await??;
+            host.metrics_databases(&node.id, query).await
         }))
     }
 }

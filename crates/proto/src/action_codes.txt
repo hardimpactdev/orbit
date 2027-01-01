@@ -797,6 +797,7 @@ metrics.cadvisor_converge
 metrics.cadvisor_not_ready
 metrics.cadvisor_remove
 metrics.dashboard
+metrics.databases
 metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge

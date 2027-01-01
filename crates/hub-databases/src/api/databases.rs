@@ -21,7 +21,7 @@ mod transfer_tests;
 use std::time::Duration;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
@@ -40,6 +40,7 @@ use super::{
 use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
+    access::{self, Caller},
     db::{
         self,
         databases::{
@@ -48,6 +49,7 @@ use crate::{
         },
         instances as idb, projects as pdb,
     },
+    measured,
     operations::{self, JobResult},
     secret,
 };
@@ -430,9 +432,11 @@ async fn server_view(s: Server) -> crate::db::Result<Value> {
 }
 
 async fn find_server(slug: &str) -> ApiResult<Server> {
-    ddb::get_server(slug)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("database server {slug} not found")))
+    ddb::get_server(slug).await?.ok_or_else(|| no_server(slug))
+}
+
+fn no_server(slug: &str) -> ApiError {
+    ApiError::not_found(format!("database server {slug} not found"))
 }
 
 /// The node exists, holds an active database role and is online.
@@ -956,11 +960,16 @@ async fn server_show(Path(slug): Path<String>) -> ApiResult {
 
 async fn view(d: Database) -> crate::db::Result<Value> {
     let server = ddb::get_server_by_id(d.server_id).await?;
+    view_on(d, server.as_ref()).await
+}
+
+/// `d` on its `server`.
+async fn view_on(d: Database, server: Option<&Server>) -> crate::db::Result<Value> {
     let users = ddb::list_users(d.id).await?;
     let mut v = json!(d);
-    v["server"] = json!(server.as_ref().map(|s| &s.slug));
-    v["node"] = json!(server.as_ref().map(|s| &s.node));
-    v["port"] = json!(server.as_ref().map(|s| s.port));
+    v["server"] = json!(server.map(|s| &s.slug));
+    v["node"] = json!(server.map(|s| &s.node));
+    v["port"] = json!(server.map(|s| s.port));
     v["has_password"] = json!(!d.password.is_empty());
     v["users"] = json!(users);
     v["users_count"] = json!(users.len());
@@ -1692,15 +1701,26 @@ struct DatabaseListQuery {
     cursor: Option<String>,
 }
 
-async fn list(query: Result<Query<DatabaseListQuery>, QueryRejection>) -> ApiResult {
+/// The databases that the caller reaches: those on its own node and on the nodes that it has a grant to, or all of them with Hub access.
+/// A server that it does not reach is none to it.
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<DatabaseListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
+    let nodes = access::reached_nodes(&state, &caller).await?;
     let server_id = match &q.server {
-        Some(slug) => Some(find_server(slug).await?.id),
+        Some(slug) => {
+            let found = ddb::reached_server(slug, nodes.as_deref()).await?;
+            Some(found.ok_or_else(|| no_server(slug))?)
+        }
         None => None,
     };
-    let mut items = ddb::list_databases(server_id, after.as_deref(), limit + 1).await?;
+    let (nodes, after) = (nodes.as_deref(), after.as_deref());
+    let mut items = ddb::list_reached_databases(server_id, nodes, after, limit + 1).await?;
     let next = if items.len() > limit {
         items.truncate(limit);
         items.last().map(|d| encode_cursor(&d.slug))
@@ -1709,7 +1729,11 @@ async fn list(query: Result<Query<DatabaseListQuery>, QueryRejection>) -> ApiRes
     };
     let mut views = Vec::with_capacity(items.len());
     for d in items {
-        views.push(view(d).await?);
+        let server = ddb::get_server_by_id(d.server_id).await?;
+        let size = measured::size(&state, server.as_ref(), &d);
+        let mut row = view_on(d, server.as_ref()).await?;
+        row["size"] = json!(size);
+        views.push(row);
     }
     let items = views;
     Ok(page(items, next))

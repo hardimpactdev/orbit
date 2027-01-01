@@ -6765,6 +6765,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             remote_control_terminal: None,
             remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
+            database_sizes: None,
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),

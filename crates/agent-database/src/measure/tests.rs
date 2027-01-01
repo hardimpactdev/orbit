@@ -1,0 +1,566 @@
+use std::net::TcpListener;
+
+use orbit_docker::reconcile as docker;
+use orbit_docker::{ContainerMeta, Spec};
+use serde_json::json;
+use sqlx::AssertSqlSafe;
+
+use super::*;
+use crate::proof::{self, Throwaway, init_server, inspect, restart};
+use crate::server as database;
+use crate::{Settings, create};
+
+fn sums(times: &[f64]) -> Sums {
+    Sums {
+        calls: times.len() as i64,
+        total: times.iter().sum(),
+        squares: times.iter().map(|time| time * time).sum(),
+        longest: times.iter().copied().fold(0.0, f64::max),
+    }
+}
+
+fn slow_in(before: &[f64], since: &[f64]) -> u64 {
+    sums(&[before, since].concat()).slow_since(&sums(before))
+}
+
+/// PostgreSQL keeps only sums of a statement. One call is known from these, and so are a few slow ones among many quick ones.
+#[test]
+fn slow_calls_follow_from_the_sums_of_a_statement() {
+    let quick = vec![2.0; 5000];
+    let with_quick = |slow: &[f64]| [&quick[..], slow].concat();
+    for (name, before, since, slow) in [
+        ("none", vec![1500.0], vec![], 0),
+        ("a slow one", vec![], vec![1500.0], 1),
+        ("exactly a second", vec![], vec![1000.0], 1),
+        ("just below", vec![], vec![999.9], 0),
+        ("another slow one", vec![1500.0, 2000.0], vec![1200.0], 1),
+        ("a quick one after a slow one", vec![1500.0], vec![20.0], 0),
+        ("five slow ones", vec![1500.0], vec![1400.0; 5], 5),
+        ("many quick ones together", vec![1500.0], vec![400.0; 30], 0),
+        (
+            "one among quick ones",
+            with_quick(&[]),
+            with_quick(&[1500.0]),
+            1,
+        ),
+        // Many quick ones hide a few slow ones in the sums, and no number is made up for these.
+        (
+            "slow ones that the sums hide",
+            with_quick(&[3000.0]),
+            with_quick(&[1500.0; 3]),
+            0,
+        ),
+        // The sums hide it. The longest call so far does not.
+        (
+            "the longest so far among middling ones",
+            vec![1100.0],
+            [vec![900.0; 40], vec![1900.0]].concat(),
+            1,
+        ),
+    ] {
+        assert_eq!(slow_in(&before, &since), slow, "{name}");
+    }
+}
+
+fn statement(database: &str, times: &[f64], since: Option<f64>) -> Statement {
+    (database.into(), sums(times), since)
+}
+
+/// A statement that the last look did not see was never slow before, or is new. Without a look before nothing is new.
+#[test]
+fn a_statement_counts_from_the_look_that_saw_it_last() {
+    let at = |statements: &[(&str, &[f64])]| Seen::Pgsql {
+        at: 100.0,
+        statements: statements
+            .iter()
+            .map(|(id, times)| ((*id).to_owned(), sums(times)))
+            .collect(),
+    };
+    let new = |own: Statement, seen: Option<&Seen>| {
+        let found = pg_new(BTreeMap::from([("1:5:t:9".into(), own)]), seen, 160.0);
+        found.new.get("shop").copied().unwrap_or(0)
+    };
+    let own = at(&[("1:5:t:9", &[1500.0])]);
+    let other = at(&[("1:5:t:8", &[1500.0])]);
+    for (name, times, since, seen, slow) in [
+        ("first look", vec![1500.0], Some(50.0), None, 0),
+        ("nothing new", vec![1500.0], Some(50.0), Some(&own), 0),
+        ("one more", vec![1500.0, 1600.0], Some(50.0), Some(&own), 1),
+        (
+            "a new statement",
+            vec![1500.0, 1600.0],
+            Some(120.0),
+            Some(&other),
+            2,
+        ),
+        (
+            "never slow before",
+            [vec![300.0; 900], vec![1500.0]].concat(),
+            Some(50.0),
+            Some(&other),
+            1,
+        ),
+        (
+            "reset since",
+            vec![1500.0, 1600.0],
+            Some(120.0),
+            Some(&own),
+            2,
+        ),
+        (
+            "a server before version 17",
+            vec![1500.0, 1600.0],
+            None,
+            Some(&own),
+            1,
+        ),
+    ] {
+        let found = new(statement("shop", &times, since), seen);
+        assert_eq!(found, slow, "{name}");
+    }
+}
+
+#[test]
+fn mysql_counts_what_each_database_has_more_than_before() {
+    let of = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        all.iter().map(|(name, n)| ((*name).into(), *n)).collect()
+    };
+    let seen = Seen::Mysql {
+        databases: of(&[("shop", 4), ("blog", 7)]),
+    };
+    assert_eq!(my_new(of(&[("shop", 4)]), None).new, of(&[]));
+    let now = of(&[("shop", 6), ("blog", 7), ("new", 1)]);
+    assert_eq!(my_new(now, Some(&seen)).new, of(&[("shop", 2), ("new", 1)]));
+    // It started again meanwhile.
+    let now = of(&[("blog", 2)]);
+    assert_eq!(my_new(now, Some(&seen)).new, of(&[("blog", 2)]));
+}
+
+/// Valkey numbers what it logs, and drops the oldest when its log is full.
+#[test]
+fn valkey_counts_the_entries_since_the_last_look_and_knows_when_some_are_gone() {
+    let seen = |last| Seen::Redis {
+        run: "a".into(),
+        last,
+    };
+    let (slow, quick) = (1_500_000, 20_000);
+    for (name, entries, run, before, count, lost, last) in [
+        ("first look", vec![(3, slow)], "a", None, 0, false, 3),
+        ("nothing new", vec![(3, slow)], "a", Some(3), 0, false, 3),
+        (
+            "one slow",
+            vec![(5, slow), (4, quick), (3, slow)],
+            "a",
+            Some(3),
+            1,
+            false,
+            5,
+        ),
+        ("exactly", vec![(4, 1_000_000)], "a", Some(3), 1, false, 4),
+        (
+            "some are gone",
+            vec![(9, slow), (8, quick)],
+            "a",
+            Some(3),
+            1,
+            true,
+            9,
+        ),
+        ("the log was emptied", vec![], "a", Some(3), 0, false, 3),
+        ("another run", vec![(0, slow)], "b", Some(3), 1, false, 0),
+    ] {
+        let found = redis_new(&entries, run.into(), before.map(seen).as_ref());
+        let sum: u64 = found.new.values().sum();
+        assert_eq!((sum, found.lost), (count, lost), "{name}");
+        let Seen::Redis { last: newest, .. } = found.seen else {
+            panic!("{found:?}")
+        };
+        assert_eq!(newest, last, "{name}");
+    }
+}
+
+fn target(driver: Driver, address: Ipv4Addr, port: u16, password: &str) -> Target {
+    Target {
+        driver,
+        address,
+        port,
+        password: Zeroizing::new(password.to_owned()),
+    }
+}
+
+/// A server that takes the connection and says nothing ends the look in a few seconds, with one connection and no second try.
+#[tokio::test]
+async fn a_server_that_says_nothing_is_asked_once() {
+    for driver in [Driver::Pgsql, Driver::Mysql, Driver::Redis] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = std::thread::spawn(move || {
+            let held = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            listener.set_nonblocking(true).unwrap();
+            drop(held);
+            listener.accept().is_ok()
+        });
+        let (began, silent) = (
+            Instant::now(),
+            target(driver, Ipv4Addr::LOCALHOST, port, "synthetic"),
+        );
+        assert_eq!(
+            look(&silent, None, Vec::new()).await,
+            Err(Fault::TimedOut),
+            "{driver:?}"
+        );
+        assert!(began.elapsed() < Duration::from_secs(5), "{driver:?}");
+        assert!(!taken.join().unwrap(), "{driver:?} was asked again");
+    }
+}
+
+// ---- real servers ----
+
+/// Words that no measurement may have.
+const SECRETS: [&str; 3] = ["hunter2", "syntheticowner", "synthetic-owner-password"];
+
+fn keeps_secrets(look: &Look) {
+    let seen = look.slow.as_ref().map(|slow| json!(slow.seen).to_string());
+    let all = format!("{look:?} {}", seen.unwrap_or_default());
+    for secret in SECRETS {
+        assert!(!all.contains(secret), "{secret}: {all}");
+    }
+}
+
+/// A server of `driver` on its own, with the database `shop` of `syntheticowner`, and what Orbit logs in with.
+struct Real {
+    server: Throwaway,
+    target: Target,
+    _state: tempfile::TempDir,
+}
+
+impl Real {
+    fn start(driver: Driver) -> Self {
+        let address = std::env::var("ORBIT_PROOF_ADDRESS").expect("the address of a Docker host");
+        let address: Ipv4Addr = address.parse().unwrap();
+        let prefix = format!("orbit-look-{}", uuid::Uuid::new_v4().simple());
+        let state = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            prefix: &prefix,
+            state: state.path().to_str().unwrap(),
+            ..crate::test_settings()
+        };
+        let server = proof::server(&settings, driver, address);
+        let password = uuid::Uuid::new_v4().simple().to_string();
+        let port = server.0.port;
+        if driver == Driver::Redis {
+            crate::valkey::server_create(settings.state, &server.0, &[address], &password, &[])
+                .unwrap();
+        } else {
+            init_server(&server.0, address, &password);
+            let shop = json!({
+                "driver": driver.as_str(), "address": address, "port": port, "root_password": password,
+                "database": "shop", "username": SECRETS[1], "password": SECRETS[2],
+            });
+            create(&settings, &shop).unwrap();
+        }
+        Self {
+            target: target(driver, address, port, &password),
+            server,
+            _state: state,
+        }
+    }
+
+    fn look(&self, seen: Option<&Seen>, sizes: &[&str]) -> Result<Look, Fault> {
+        let sizes = sizes.iter().map(|name| (*name).to_owned()).collect();
+        let look = session::block_on(look(&self.target, seen, sizes)).unwrap();
+        look.iter().for_each(keeps_secrets);
+        look
+    }
+
+    /// The slow queries since `seen`, by database, which is then the newest look.
+    fn slow(&self, seen: &mut Seen) -> BTreeMap<String, u64> {
+        let slow = self.look(Some(seen), &[]).unwrap().slow.unwrap();
+        assert!(!slow.lost);
+        *seen = slow.seen;
+        slow.new
+    }
+
+    fn docker(&self, act: impl AsyncFnOnce(orbit_docker::Client, &str)) {
+        let id = inspect(&self.server.0).id;
+        docker::run(Duration::from_secs(60), async |client| {
+            act(client, &id).await;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn stopped(&self) {
+        self.docker(async |client, id| {
+            client.stop(id).await.unwrap();
+        });
+        let began = Instant::now();
+        assert_eq!(self.look(None, &["shop"]), Err(Fault::Refused));
+        assert!(began.elapsed() < Duration::from_secs(4));
+        assert_ne!(
+            inspect(&self.server.0).status,
+            "running",
+            "a look starts nothing"
+        );
+    }
+}
+
+fn shop(count: u64) -> BTreeMap<String, u64> {
+    BTreeMap::from([("shop".to_owned(), count)])
+}
+
+fn unchanged(before: &ContainerMeta, after: &ContainerMeta) {
+    assert_eq!((&before.id, &before.status), (&after.id, &after.status));
+}
+
+/// Needs Docker. `ORBIT_PROOF_ADDRESS` is a private address of this machine, such as the one of Docker's bridge.
+#[test]
+#[ignore = "runs a real PostgreSQL in Docker"]
+fn a_real_postgresql_tells_its_connections_slow_queries_and_sizes() {
+    let real = Real::start(Driver::Pgsql);
+    let (address, port) = (real.target.address, real.target.port);
+    let owner = session::pg_options(address, port, SECRETS[1], SECRETS[2], "shop", None);
+    let container = inspect(&real.server.0);
+    let before = real.look(None, &["shop", "gone"]).unwrap();
+    assert_eq!((before.connections, before.limit), (0, 100));
+    let first = before.slow.unwrap();
+    assert!(first.new.is_empty() && first.by_database, "{first:?}");
+    let mut seen = first.seen;
+
+    session::block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(session::pg_connect(&owner).await.unwrap());
+        }
+        let now = look(&real.target, Some(&seen), Vec::new()).await.unwrap();
+        assert_eq!(now.connections, 3);
+        let size: i64 = sqlx::query_scalar("SELECT pg_database_size('shop')")
+            .fetch_one(&mut held[0])
+            .await
+            .unwrap();
+        assert_eq!(before.sizes["shop"], u64::try_from(size).ok());
+        assert_eq!(before.sizes["gone"], None);
+    })
+    .unwrap();
+
+    let run = |sql: &str, times: &[f64]| {
+        session::block_on(async {
+            let mut connection = session::pg_connect(&owner).await.unwrap();
+            for seconds in times {
+                let query = sqlx::query(AssertSqlSafe(sql.to_owned())).bind(seconds);
+                query.execute(&mut connection).await.unwrap();
+            }
+            connection.close().await.unwrap();
+        })
+        .unwrap();
+    };
+    run("SELECT pg_sleep($1) /* hunter2 */", &[1.5]);
+    assert_eq!(real.slow(&mut seen), shop(1));
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    // The same statement, now mostly quick.
+    let mixed = [vec![0.001; 40], vec![1.1; 2]].concat();
+    run("SELECT pg_sleep($1) /* hunter2 */", &mixed);
+    assert_eq!(real.slow(&mut seen), shop(2));
+    run("SELECT pg_sleep($1), 'hunter2'", &[0.9]);
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    unchanged(&container, &inspect(&real.server.0));
+
+    // What a server was asked about by Orbit is no query of anybody: even a slow look would not count.
+    let kept = restart_keeps(&real, &mut seen);
+    assert_eq!(kept, BTreeMap::new());
+
+    // As many connections as it takes, those for administrators included.
+    session::block_on(async {
+        let admin = session::Admin::new(address, port, &real.target.password);
+        let options = admin.pg_options("postgres", None);
+        let mut held = Vec::new();
+        while let Ok(one) = session::pg_connect(&options).await {
+            held.push(one);
+        }
+        assert_eq!(held.len(), 100);
+        let full = look(&real.target, Some(&seen), vec!["shop".into()]).await;
+        assert_eq!(full, Err(Fault::Refused));
+    })
+    .unwrap();
+    real.stopped();
+}
+
+/// A restart by a person loses no count, and counts nothing again.
+fn restart_keeps(real: &Real, seen: &mut Seen) -> BTreeMap<String, u64> {
+    restart(&real.server.0, real.target.address);
+    real.slow(seen)
+}
+
+/// A server from before this release has no `pg_stat_statements`. It tells the rest, Orbit's next converge leaves it running as it is,
+/// and it counts once a person followed the documented steps.
+#[test]
+#[ignore = "runs a real PostgreSQL in Docker"]
+fn a_real_postgresql_from_before_is_left_as_it_is_until_a_person_restarts_it() {
+    let real = Real::start(Driver::Pgsql);
+    let (server, address) = (&real.server.0, real.target.address);
+    let former = ["postgres", "-c", "wal_level=logical"].map(str::to_owned);
+    docker::run(Duration::from_secs(60), async |client| {
+        let new = client.inspect(&server.container).await?.unwrap();
+        client.stop(&new.id).await?;
+        client.remove(&new).await?;
+        let spec = Spec {
+            command: Some(former.to_vec()),
+            ..database::spec(server, &[address])
+        };
+        let id = client.create(&server.container, spec).await?;
+        client.start(&id).await.map(drop)
+    })
+    .unwrap();
+    let at = SocketAddr::from((address, server.port));
+    database::ready(Driver::Pgsql, at).unwrap();
+    let admin = session::Admin::new(address, server.port, &real.target.password);
+    let run = |sql: &'static str| {
+        session::block_on(async {
+            let mut connection = admin.pg_connect("postgres", None).await.unwrap();
+            sqlx::raw_sql(sql).execute(&mut connection).await.unwrap();
+        })
+        .unwrap();
+    };
+    run("DROP EXTENSION pg_stat_statements");
+
+    let container = inspect(server);
+    let (changed, _) = init_server(server, address, &real.target.password);
+    assert!(!changed);
+    unchanged(&container, &inspect(server));
+    let untold = real.look(None, &["shop"]).unwrap();
+    assert_eq!((untold.limit, untold.slow), (100, None));
+    assert!(untold.sizes["shop"] > Some(1_000_000));
+
+    // docs/concepts/databases.mdx, "Slow queries of an older server".
+    run("ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'");
+    run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
+    assert_eq!(
+        real.look(None, &[]).unwrap().slow,
+        None,
+        "before the restart"
+    );
+    restart(server, address);
+    let mut seen = real.look(None, &[]).unwrap().slow.unwrap().seen;
+    run("SELECT pg_sleep(1.2)");
+    assert_eq!(
+        real.slow(&mut seen),
+        BTreeMap::from([("postgres".to_owned(), 1)])
+    );
+}
+
+#[test]
+#[ignore = "runs a real MySQL in Docker"]
+fn a_real_mysql_tells_its_connections_slow_queries_and_sizes() {
+    let real = Real::start(Driver::Mysql);
+    let (address, port) = (real.target.address, real.target.port);
+    let owner = session::my_options(address, port, SECRETS[1], SECRETS[2], "shop");
+    let container = inspect(&real.server.0);
+    let run = |sql: &[&str]| {
+        session::block_on(async {
+            let mut connection = session::my_connect(&owner).await.unwrap();
+            for sql in sql {
+                let query = sqlx::raw_sql(AssertSqlSafe((*sql).to_owned()));
+                query.execute(&mut connection).await.unwrap();
+            }
+            connection.close().await.unwrap();
+        })
+        .unwrap();
+    };
+    run(&[
+        "CREATE TABLE items (id INT PRIMARY KEY)",
+        "INSERT INTO items VALUES (1)",
+    ]);
+    let before = real.look(None, &["shop", "gone"]).unwrap();
+    assert_eq!((before.connections, before.limit), (0, 151));
+    // The one table has a file of seven pages of 16 KiB, as the server makes it.
+    assert_eq!(before.sizes["shop"], Some(114_688));
+    assert_eq!(before.sizes["gone"], None);
+    let first = before.slow.unwrap();
+    assert!(first.new.is_empty() && first.by_database, "{first:?}");
+    let mut seen = first.seen;
+
+    session::block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(session::my_connect(&owner).await.unwrap());
+        }
+        let now = look(&real.target, Some(&seen), Vec::new()).await.unwrap();
+        assert_eq!(now.connections, 3);
+    })
+    .unwrap();
+
+    run(&["SELECT SLEEP(1.5) /* hunter2 */"]);
+    assert_eq!(real.slow(&mut seen), shop(1));
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    run(&[
+        "SELECT SLEEP(0.01)",
+        "SELECT SLEEP(1.1)",
+        "SELECT SLEEP(0.9), 'hunter2'",
+        "SELECT SLEEP(1.01)",
+    ]);
+    assert_eq!(real.slow(&mut seen), shop(2));
+    unchanged(&container, &inspect(&real.server.0));
+    assert_eq!(restart_keeps(&real, &mut seen), BTreeMap::new());
+    run(&["SELECT SLEEP(1.2)"]);
+    assert_eq!(real.slow(&mut seen), shop(1));
+    real.stopped();
+}
+
+#[test]
+#[ignore = "runs a real Valkey in Docker"]
+fn a_real_valkey_tells_its_connections_and_slow_commands() {
+    let real = Real::start(Driver::Redis);
+    let at = SocketAddr::from((real.target.address, real.target.port));
+    let login = || Client::authenticate(at, "default", &real.target.password).unwrap();
+    let container = inspect(&real.server.0);
+    let mut seen = {
+        let before = real.look(None, &["0"]).unwrap();
+        assert_eq!((before.connections, before.limit), (0, 10_000));
+        assert!(before.sizes.is_empty());
+        let first = before.slow.unwrap();
+        assert!(first.new.is_empty() && !first.by_database, "{first:?}");
+        first.seen
+    };
+    let mut held = [login(), login(), login()];
+    assert_eq!(real.look(None, &[]).unwrap().connections, 3);
+    let mut busy = |milliseconds: u32| {
+        // The server's own time stands still within a script.
+        let wait = format!(
+            "local till = os.clock() + {milliseconds} / 1000 repeat until os.clock() > till return 'hunter2'"
+        );
+        let done = held[0].command(&["EVAL", &wait, "0"]).unwrap();
+        assert_eq!(done.as_str(), Some("hunter2"));
+    };
+    let one = BTreeMap::from([(String::new(), 1)]);
+    busy(1500);
+    assert_eq!(real.slow(&mut seen), one);
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    busy(200);
+    busy(1100);
+    assert_eq!(real.slow(&mut seen), one);
+    unchanged(&container, &inspect(&real.server.0));
+
+    // A log that is full drops what was there first, and one that is off has nothing.
+    let mut admin = login();
+    let mut set = |name: &str, value: &str| {
+        let done = admin.command(&["CONFIG", "SET", name, value]).unwrap();
+        assert_eq!(done, Resp::Ok);
+    };
+    set("slowlog-max-len", "1");
+    busy(50);
+    busy(50);
+    assert!(real.look(Some(&seen), &[]).unwrap().slow.unwrap().lost);
+    for off in ["-1", "1000001"] {
+        set("slowlog-log-slower-than", off);
+        assert_eq!(real.look(Some(&seen), &[]).unwrap().slow, None, "{off}");
+    }
+    set("slowlog-log-slower-than", "10000");
+    // It takes no client beyond its limit, also none from Orbit.
+    set("maxclients", "4");
+    assert_eq!(real.look(Some(&seen), &[]), Err(Fault::Refused));
+    drop((held, admin));
+    restart(&real.server.0, real.target.address);
+    assert_eq!(real.slow(&mut seen), BTreeMap::new());
+    real.stopped();
+}

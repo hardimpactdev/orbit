@@ -29,6 +29,7 @@ use orbit_proto::{
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 use tokio::{sync::Semaphore, time::Instant};
 
+pub mod databases;
 mod kinds;
 mod machines;
 pub mod routes;
@@ -169,7 +170,9 @@ impl Counter {
             | Metric::Commands
             | Metric::CommandSeconds
             | Metric::ScheduleRuns
-            | Metric::ScheduleRunSeconds => return None,
+            | Metric::ScheduleRunSeconds
+            | Metric::DatabaseConnections
+            | Metric::SlowQueries => return None,
         })
     }
 

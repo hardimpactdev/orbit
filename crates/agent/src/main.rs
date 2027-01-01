@@ -14,6 +14,8 @@
 #[cfg(target_os = "linux")]
 mod ai_forwarder;
 mod cli;
+#[cfg(target_os = "linux")]
+mod database_metrics;
 #[cfg(unix)]
 mod egress_policy;
 #[cfg(target_os = "linux")]
@@ -797,6 +799,11 @@ async fn serve() -> anyhow::Result<()> {
         })
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
+    let database_metrics = tokio::spawn(database_metrics::run(
+        uplink.clone(),
+        ctx.roles.clone(),
+        std::sync::Arc::clone(&seal),
+    ));
     let route_looks = tokio::spawn(std::sync::Arc::clone(&route_requests).run(ctx.roles.clone()));
     // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
     let host_conn_server_registration = {
@@ -913,6 +920,9 @@ async fn serve() -> anyhow::Result<()> {
     route_looks.abort();
     let _ = route_looks.await;
     route_requests.withdraw();
+    database_metrics.abort();
+    let _ = database_metrics.await;
+    database_metrics::withdraw(&shutdown_roles);
     websocket_apps.abort();
     let _ = websocket_apps.await;
     observer::websocket_apps::withdraw(&shutdown_roles).context("withdraw Reverb credentials")?;

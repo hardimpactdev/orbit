@@ -41,6 +41,8 @@ pub const INSTANCES: &str = "instances";
 /// One [`crate::firewall::confirm::Request`]. It proves that the node still reaches the Hub only over a connection that the
 /// node opened after it loaded the table.
 pub const FIREWALL_CONFIRM: &str = "firewall-confirm";
+/// The database servers that the node measures ([`crate::database_servers::Servers`]).
+pub const DATABASE_SERVERS: &str = "database-servers";
 /// What a Mac's settings should be ([`crate::managed`]).
 pub const MANAGED: &str = "managed";
 /// Whether the node forwards model requests.
@@ -100,7 +102,7 @@ impl Chat {
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.
-pub const NODE_ENDPOINTS: [(&str, &[&str]); 15] = [
+pub const NODE_ENDPOINTS: [(&str, &[&str]); 16] = [
     ("progress", &[PROGRESS]),
     ("receipts", &[RECEIPT]),
     ("conn_observations", &[CHAT]),
@@ -113,6 +115,7 @@ pub const NODE_ENDPOINTS: [(&str, &[&str]); 15] = [
     ("conn_inventory", &[CONN_INVENTORY]),
     ("instance_inventory", &[INSTANCES]),
     ("firewall_confirm", &[FIREWALL_CONFIRM]),
+    ("database_servers", &[DATABASE_SERVERS]),
     ("managed", &[MANAGED]),
     ("model_forwarding", &[MODEL_FORWARDING]),
     ("model_access", &[MODEL_ACCESS]),

@@ -81,15 +81,27 @@ pub fn postgres(
                     .pg_connect("postgres", Some(ADMIN_TIMEOUT))
                     .await
                     .map_err(|_| "database.server_login_failed: PostgreSQL admin login failed")?;
-                sqlx::query_scalar("SHOW server_version")
+                let version = sqlx::query_scalar("SHOW server_version")
                     .fetch_one(&mut conn)
                     .await
-                    .map_err(|_| "database.query_failed: reading PostgreSQL version failed")
+                    .map_err(|_| "database.query_failed: reading PostgreSQL version failed")?;
+                count_statements(&mut conn).await;
+                Ok::<_, &str>(version)
             })??;
             check_version(server, &version)
         },
     )?;
     Ok((changed, version))
+}
+
+/// Has a server that loaded `pg_stat_statements` tell what that counts. One that did not is left as it is. A server works as well
+/// without it, so a failure stops nothing.
+async fn count_statements(conn: &mut sqlx::PgConnection) {
+    let create = "DO $$ BEGIN IF current_setting('shared_preload_libraries') ~ 'pg_stat_statements' \
+        THEN CREATE EXTENSION IF NOT EXISTS pg_stat_statements; END IF; END $$";
+    if sqlx::raw_sql(create).execute(conn).await.is_err() {
+        tracing::warn!("a PostgreSQL server cannot tell its slow queries");
+    }
 }
 
 pub fn mysql(

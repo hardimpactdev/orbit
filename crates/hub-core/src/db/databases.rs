@@ -796,14 +796,37 @@ pub async fn list_databases(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Database>> {
+    list_reached_databases(server_id, None, after, limit).await
+}
+
+/// The server called `slug`, by its ID, when it is on one of `nodes`. Without any it may be on every one.
+pub async fn reached_server(slug: &str, nodes: Option<&[uuid::Uuid]>) -> Result<Option<i64>> {
+    sql("SELECT id FROM database_servers WHERE slug = ?1
+         AND (?2 IS NULL OR node IN (SELECT value FROM json_each(?2)))")?
+    .bind(slug)
+    .bind(nodes.map(|nodes| serde_json::json!(nodes).to_string()))
+    .scalar()
+    .await
+}
+
+/// As [`list_databases`], of those whose server is on one of `nodes`. Without any it may be on every one.
+pub async fn list_reached_databases(
+    server_id: Option<i64>,
+    nodes: Option<&[uuid::Uuid]>,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Database>> {
     sql(
         "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, acl_rules, test_database, test_processes
          FROM database_connections
-         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3",
+         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2)
+           AND (?4 IS NULL OR server_id IN (SELECT id FROM database_servers WHERE node IN (SELECT value FROM json_each(?4))))
+         ORDER BY slug LIMIT ?3",
     )?
     .bind(server_id)
     .bind(after)
     .bind(limit as i64)
+    .bind(nodes.map(|nodes| serde_json::json!(nodes).to_string()))
     .select()
     .await?
     .iter()

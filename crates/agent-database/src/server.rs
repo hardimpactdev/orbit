@@ -32,6 +32,16 @@ const VALKEY_IMAGE: &str =
 /// The release tag [`VALKEY_IMAGE`] runs.
 const VALKEY_TAG: &str = "8.1";
 
+/// PostgreSQL's. Only what it loads at its start can count its statements. A container that was made with another command keeps that:
+/// a converge compares the image and the labels, and restarts no server for this.
+const POSTGRES_COMMAND: &[&str] = &[
+    "postgres",
+    "-c",
+    "wal_level=logical",
+    "-c",
+    "shared_preload_libraries=pg_stat_statements",
+];
+
 /// Valkey's managed server command (`DatabaseServerProcess::valkeyData`).
 const VALKEY_COMMAND: &[&str] = &[
     "valkey-server",
@@ -128,7 +138,7 @@ impl Driver {
 
     pub const fn command(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Pgsql => Some(&["postgres", "-c", "wal_level=logical"]),
+            Self::Pgsql => Some(POSTGRES_COMMAND),
             Self::Mysql => None,
             Self::Redis => Some(VALKEY_COMMAND),
         }
@@ -409,7 +419,7 @@ fn mount(server: &Server) -> Mount {
     }
 }
 
-fn spec(server: &Server, binds: &[Ipv4Addr]) -> Spec {
+pub(crate) fn spec(server: &Server, binds: &[Ipv4Addr]) -> Spec {
     let binds: BTreeSet<_> = binds.iter().copied().collect();
     let mut labels = container_labels(server);
     let layout = binds
@@ -943,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_postgres_starts_with_logical_wal() {
+    fn managed_postgres_starts_with_logical_wal_and_counts_statements() {
         let server = server("orbit-test", Driver::Pgsql, "test-db", 5432);
         let body = spec(&server, &[Ipv4Addr::LOCALHOST]);
         assert_eq!(
@@ -951,7 +961,9 @@ mod tests {
             Some(vec![
                 "postgres".into(),
                 "-c".into(),
-                "wal_level=logical".into()
+                "wal_level=logical".into(),
+                "-c".into(),
+                "shared_preload_libraries=pg_stat_statements".into(),
             ])
         );
     }

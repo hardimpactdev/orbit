@@ -228,7 +228,7 @@ pub struct List<T> {
 
 impl<T> List<T> {
     /// A list that could not be read, because of `reason`.
-    fn gap(reason: Option<Reason>) -> Self {
+    pub(super) fn gap(reason: Option<Reason>) -> Self {
         Self {
             found: Vec::new(),
             more: false,
@@ -238,7 +238,7 @@ impl<T> List<T> {
 }
 
 impl<T: Listed> List<T> {
-    fn counts(&self) -> Vec<&Count> {
+    pub(super) fn counts(&self) -> Vec<&Count> {
         let all = self.found.iter().flat_map(|one| {
             let both = one.numbers().into_iter();
             let both = both.flat_map(|(_, both)| both.counts());
@@ -247,7 +247,7 @@ impl<T: Listed> List<T> {
         all.collect()
     }
 
-    fn sound(&self) -> bool {
+    pub(super) fn sound(&self) -> bool {
         let names: BTreeSet<_> = self.found.iter().map(Listed::name).collect();
         names.len() == self.found.len()
             && (!self.more || self.found.len() == MAX_LISTED)

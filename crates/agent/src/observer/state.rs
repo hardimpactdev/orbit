@@ -187,6 +187,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         remote_control_terminal: None,
         remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
+        database_sizes: crate::database_metrics::sizes(&s.state),
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
         lan_addresses: Vec::new(),

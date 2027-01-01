@@ -931,6 +931,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
         remote_control_terminal: None,
         remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
+        database_sizes: None,
         running_vm_templates: Vec::new(),
         vm_template_clis: None,
         lan_addresses: Vec::new(),

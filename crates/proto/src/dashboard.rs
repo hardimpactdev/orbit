@@ -16,6 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod databases;
 pub mod routes;
 pub mod runs;
 
@@ -115,6 +116,11 @@ pub enum Metric {
     /// The longest of those runs, in seconds: no run took longer. It is exact where a schedule ran once in an hour. Otherwise it is
     /// the upper bound of the histogram's bucket, or the time of all its runs in the hour when that is less.
     ScheduleRunSeconds,
+    /// The share of the connections it takes that a database server used, from 0 to 1. Only an answer about these has this and the
+    /// next one ([`databases`]).
+    DatabaseConnections,
+    /// Queries that took [`databases::SLOW_SECONDS`] or longer, as the database servers count them.
+    SlowQueries,
 }
 
 impl Metric {
@@ -137,6 +143,8 @@ impl Metric {
             Self::Requests => &[routes::TOTAL, routes::FAILED],
             Self::Commands | Self::ScheduleRuns => runs::GROUPS,
             Self::ScheduleRunSeconds => &["longest"],
+            Self::DatabaseConnections => &[databases::USED],
+            Self::SlowQueries => &[routes::TOTAL],
         }
     }
 }
@@ -364,6 +372,8 @@ pub enum Reason {
     Pending,
     /// Nothing finished in the span, so there is no time that it took.
     NoEvents,
+    /// The database server was measured, and does not tell this. Nothing is missing: no answer could have it.
+    NotTold,
     /// The answer took too long.
     TimedOut,
     /// There was more to read than one answer may take.

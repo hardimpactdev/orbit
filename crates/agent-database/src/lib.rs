@@ -16,6 +16,7 @@ mod destroy;
 mod dump;
 pub mod import;
 mod init;
+pub mod measure;
 mod mysql;
 mod privilege;
 #[cfg(test)]

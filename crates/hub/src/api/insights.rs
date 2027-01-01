@@ -41,6 +41,7 @@ use crate::{
     db::{self, FinishedFilter, Status, deployments::ProductionFilter},
 };
 
+pub(crate) mod databases;
 pub(crate) mod routes;
 pub(crate) mod runs;
 
@@ -52,6 +53,7 @@ pub(crate) fn routes(route: &mut Api<'_>) {
     route.get("insights:routes", "/insights/routes", routes::show);
     route.get("insights:activity", "/insights/activity", runs::activity);
     route.get("insights:schedules", "/insights/schedules", runs::schedules);
+    route.get("insights:databases", "/insights/databases", databases::show);
 }
 
 #[derive(Deserialize)]
@@ -644,8 +646,9 @@ fn metrics_state(reply: &Result<Reply, Gap>) -> SourceState {
 
 /// Whether `one` has a value, and whether that is all of it.
 fn number(one: &Count) -> (bool, bool) {
-    // That nothing finished, so that nothing took any time, is all there is to know.
-    let nothing = one.reasons.iter().eq([&Reason::NoEvents]);
+    // That nothing finished, so that nothing took any time, is all there is to know. So is that a server does not tell it.
+    let all = [Reason::NoEvents, Reason::NotTold];
+    let nothing = all.iter().any(|only| one.reasons.iter().eq([only]));
     let whole = one.coverage == Coverage::Complete || nothing;
     (one.value.is_some() || nothing, whole)
 }

@@ -23,21 +23,28 @@ sequenceDiagram
   alt refused
     G--xC: Error reply<br/>403 · 404 · 422
     %%> Failure:
-    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `422` (`validation.failed`), or `404` (`not_found`) when `server` does not exist
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `422` (`validation.failed`), or `404` (`not_found`) when `server` does not exist or the caller does not reach it
   else valid
+    %% deviation: lists only what the caller reaches, decided before the page is cut — a grant to one node tells nothing of the others
+    G->>D: Resolve the nodes that the caller reaches<br/>node_access
+    %%> What it does:
+    %%> - with Hub access these are all. Any other caller reaches its own node and the nodes it has a grant to, and the databases whose server is on one of these
     opt server filter supplied
       G->>D: Resolve server by slug<br/>database_servers
       %%> What it does:
-      %%> - looks up the requested `server` slug; returns `404 not_found` when unknown
+      %%> - looks up the requested `server` slug; returns `404 not_found` when unknown or not reached
     end
     %% deviation: returns server, node, port, users, users_count, and has_password directly without Process LAN-host derivation — matches built SQLite schema
     G->>D: Read databases by slug<br/>database_connections · users
     %%> What it does:
-    %%> - reads up to `limit + 1` databases ordered by `slug` after `cursor` to compute `meta.next_cursor`
+    %%> - reads up to `limit + 1` of the reached databases ordered by `slug` after `cursor` to compute `meta.next_cursor`
     %%> - loads each row's `server`, `node`, `port`, and `users`/`users_count`; makes no node contact
     D-->>G: Database rows and user counts<br/>has_password · no secrets
     %%> Returns:
     %%> - connection metadata, `has_password`, `users`, and `users_count`; passwords are never returned
+    G->>G: Add the size of each database<br/>from the newest report of its node
+    %%> What it does:
+    %%> - the agent of the node reads each size once an hour (`insights/databases`) and reports it with the time. Without one the size is null with its reason: `pending`, `not_told` for Valkey, or `unavailable` when the agent does not measure it or never reported
     G-->>C: 200 OK<br/>data · meta.next_cursor
     %%> Returns:
     %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page)

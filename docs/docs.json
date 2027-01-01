@@ -437,6 +437,7 @@
               "api/insights/routes",
               "api/insights/activity",
               "api/insights/schedules",
+              "api/insights/databases",
               "api/deployment/list"
             ]
           },
