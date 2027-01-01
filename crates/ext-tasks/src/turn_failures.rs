@@ -289,6 +289,24 @@ pub(crate) async fn undecided(
     stored(&row).map(Some)
 }
 
+/// Whether Orbit gave run `run` of `task` up, rather than Conn reporting how it ended: the run can still go on there.
+pub(crate) async fn given_up(task: i64, run: &str) -> HostResult<bool> {
+    let reason = sql("SELECT reason FROM task_turn_failures WHERE task_id = ?1 AND run_id = ?2")?
+        .bind(task)
+        .bind(run)
+        .scalar::<String>()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(reason.is_some_and(|reason| {
+        matches!(
+            TurnFailureReason::parse(&reason),
+            TurnFailureReason::Stalled
+                | TurnFailureReason::Unconfirmed
+                | TurnFailureReason::InstanceUnavailable
+        )
+    }))
+}
+
 /// The failure and its time in a row of `reason, error_class, error_code, failed_at`.
 fn stored(row: &Row) -> HostResult<(TurnFailure, DateTime<Utc>)> {
     let failure = || -> laravel::Result<(TurnFailure, String)> {

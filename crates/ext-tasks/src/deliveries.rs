@@ -5,6 +5,10 @@
 //! in between. So no step of the workflow names an event, and a change that rolls back tells nothing. The owner's other
 //! open tasks are compared too, as their place in the queue or chain moves with this one.
 //!
+//! An accepted agent turn is such a change: the owner is told the turn (`activeAgent`), and its Conn Server attaches it as
+//! a subagent and wakes the owner when it ends. So an event about the end of a turn that was attached is sent without a
+//! wake ([`Facts::ended_run`]).
+//!
 //! [`dispatch`] sends the rows. `merged` and `cancelled` are a task's last event: nothing follows them.
 
 mod dispatch;
@@ -83,7 +87,7 @@ pub(crate) fn observe(task: i64) -> BoxFuture<'static, HostResult<()>> {
                 .as_ref()
                 .map(|told| told.owner.clone())
                 .filter(|owner| Some(owner) != row.owner.as_ref());
-            tell(&row, before).await?;
+            Box::pin(tell(&row, before)).await?;
             for owner in [earlier.as_ref(), row.owner.as_ref()].into_iter().flatten() {
                 observe_others(owner, task).await?;
             }
@@ -108,7 +112,7 @@ async fn observe_others(owner: &Owner, task: i64) -> HostResult<()> {
     .map(|row| row.try_get(0).map_err(store::Error::from))
     .collect::<store::Result<_>>()?;
     for other in others {
-        tell(&tasks::find(other).await?, told(other).await?).await?;
+        Box::pin(tell(&tasks::find(other).await?, told(other).await?)).await?;
     }
     Ok(())
 }
@@ -119,10 +123,13 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     if told.as_ref().map_or(ended, |told| told.ended) {
         return Ok(());
     }
-    let facts = Facts::read(task).await?;
+    let mut facts = Facts::read(task).await?;
     let same = told
         .as_ref()
         .is_some_and(|told| Some(&told.owner) == task.owner.as_ref());
+    if same {
+        facts.follow(told.as_ref().and_then(|told| told.seen.as_ref()));
+    }
     let kind = if same {
         facts.event(told.as_ref().and_then(|told| told.seen.as_ref()))
     } else {
@@ -132,6 +139,7 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
                 task,
                 TaskEventKind::OwnerUnbound,
                 facts.unbound(),
+                None,
             )
             .await?;
         }
@@ -148,12 +156,15 @@ async fn tell(task: &Row, told: Option<Told>) -> HostResult<()> {
     let Some(kind) = kind else {
         return Ok(());
     };
-    enqueue(owner, task, kind, facts.told(kind)).await?;
+    enqueue(owner, task, kind, facts.told(kind), facts.ended_run(kind)).await?;
     let seen = serde_json::to_string(facts.seen())
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
     sql(
         "INSERT INTO task_delivery_states (task_id, environment_id, thread_id, seen, ended) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (task_id) DO UPDATE SET environment_id = excluded.environment_id,
+         ON CONFLICT (task_id) DO UPDATE SET
+             attached_run = CASE WHEN environment_id = excluded.environment_id AND thread_id = excluded.thread_id
+                 THEN attached_run END,
+             environment_id = excluded.environment_id,
              thread_id = excluded.thread_id, seen = excluded.seen, ended = excluded.ended",
     )?
     .bind(task.id)
@@ -173,8 +184,9 @@ async fn enqueue(
     row: &Row,
     kind: TaskEventKind,
     task: DeliveredTask,
+    ended_run: Option<&str>,
 ) -> HostResult<()> {
-    enqueue_at(owner, row, kind, task, Utc::now()).await
+    enqueue_at(owner, row, kind, task, ended_run, Utc::now()).await
 }
 
 async fn enqueue_at(
@@ -182,6 +194,7 @@ async fn enqueue_at(
     row: &Row,
     kind: TaskEventKind,
     task: DeliveredTask,
+    ended_run: Option<&str>,
     created_at: DateTime<Utc>,
 ) -> HostResult<()> {
     // A node_offline wake replaces a pending stall here, before the sender can discard it.
@@ -207,8 +220,8 @@ async fn enqueue_at(
     let now = Utc::now();
     sql(
         "INSERT INTO task_deliveries
-             (task_id, environment_id, thread_id, kind, task, next_attempt_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)",
+             (task_id, environment_id, thread_id, kind, task, ended_run, next_attempt_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7, ?6)",
     )?
     .bind(task.task_id)
     .bind(&owner.environment_id)
@@ -217,6 +230,7 @@ async fn enqueue_at(
     .bind(text)
     .bind(store::ts(now))
     .bind(store::ts(created_at))
+    .bind(ended_run)
     .statement()
     .await
     .map_err(store::Error::from)?;
@@ -233,8 +247,8 @@ async fn enqueue_at(
 pub(crate) async fn deleting(task: &Row) -> HostResult<()> {
     let told = told(task.id).await?;
     if let Some(owner) = told.map(|told| told.owner).as_ref().or(task.owner.as_ref()) {
-        let facts = Facts::read(task).await?;
-        enqueue(owner, task, TaskEventKind::OwnerUnbound, facts.unbound()).await?;
+        let task_left = Box::pin(Facts::read(task)).await?.unbound();
+        enqueue(owner, task, TaskEventKind::OwnerUnbound, task_left, None).await?;
     }
     Ok(())
 }
@@ -358,7 +372,7 @@ async fn long_turn(task: i64, now: DateTime<Utc>, limit: Duration) -> HostResult
         elapsed.as_secs() / 60,
         event.stage
     ));
-    enqueue_at(owner, &row, TaskEventKind::TurnStalled, event, now).await
+    enqueue_at(owner, &row, TaskEventKind::TurnStalled, event, None, now).await
 }
 
 #[cfg(test)]

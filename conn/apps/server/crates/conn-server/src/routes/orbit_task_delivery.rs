@@ -1,6 +1,7 @@
 //! `POST /api/orbit/tasks/deliver`: one event of an Orbit task for the thread that owns it. It
 //! keeps the thread's `orbitTasks` and pull request links current, wakes the thread when the
-//! event asks for it, and settles it when its last task chain has merged.
+//! event asks for it, attaches the agent turn that runs now as a subagent, and settles the thread
+//! when its last task chain has merged.
 
 use axum::{
     Json,
@@ -10,8 +11,8 @@ use axum::{
 };
 use conn_contract::{ThreadOrbitTask, from_json};
 use conn_engine::{
-    Engine, EngineError, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
-    OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
+    Engine, EngineError, OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget,
+    OrbitTaskChange, OrbitTaskSync, OrbitWakeOutcome, orbit_wake_id,
 };
 use conn_source_control::registry::{
     parse_change_request_url,
@@ -24,6 +25,8 @@ use crate::AppState;
 
 /// The longest event key and kind, in bytes.
 const MAX_EVENT_BYTES: usize = 200;
+/// The longest field of an agent turn, in bytes: above an id or a role, and a task's title.
+const MAX_AGENT_BYTES: usize = 2_000;
 /// The most characters of the Hub's summary one wake carries.
 const MAX_SUMMARY_CHARS: usize = 4_000;
 
@@ -64,6 +67,8 @@ struct Task {
     pull_request: Option<PullRequest>,
     next_task_key: Option<String>,
     summary: Option<String>,
+    /// The agent turn that runs now. A Hub from before subagent attachment sends none.
+    active_agent: Option<OrbitAgentTurn>,
     updated_at: String,
 }
 
@@ -122,11 +127,17 @@ pub(super) async fn deliver(
     } else {
         false
     };
+    // After the wake, so a thread without a run has the wake's to hold the subagent.
+    let attached = request.attach(&state, &sync).await?;
     if synced.settles {
         // Also on a repeat: the first attempt may have stopped after its message.
         request.settle(&state, engine).await;
     }
-    Ok(Json(json!({"posted": posted, "synced": true})))
+    let mut answer = json!({"posted": posted, "synced": true});
+    if let Some(attached) = attached {
+        answer["attached"] = json!(attached);
+    }
+    Ok(Json(answer))
 }
 
 impl Delivery {
@@ -136,6 +147,44 @@ impl Delivery {
             .all(|text| !text.is_empty() && text.len() <= MAX_EVENT_BYTES)
             && i64::try_from(self.sequence).is_ok_and(|sequence| sequence > 0)
             && conn_support::time::utc_nanos_from_iso(&self.task.updated_at).is_some()
+            && self.task.active_agent.as_ref().is_none_or(|turn| {
+                [
+                    &turn.environment_id,
+                    &turn.thread_id,
+                    &turn.run_id,
+                    &turn.role,
+                    &turn.title,
+                ]
+                .iter()
+                .all(|text| !text.is_empty() && text.len() <= MAX_AGENT_BYTES)
+            })
+    }
+
+    /// Makes the agent turn that runs now a subagent of the thread. Answers whether its end wakes
+    /// the thread from here, which the Hub then leaves to Conn; `None` when the event names no
+    /// turn, or the task is no longer the thread's. A repeat changes nothing.
+    async fn attach(
+        &self,
+        state: &AppState,
+        sync: &OrbitTaskSync,
+    ) -> Result<Option<bool>, Response> {
+        let Some(turn) = &self.task.active_agent else {
+            return Ok(None);
+        };
+        let (OrbitTaskChange::Upsert(_), Some(mcp)) = (&sync.change, &state.deps.mcp) else {
+            return Ok(Some(false));
+        };
+        let attached = mcp
+            .attach_orbit_agent(&self.thread_id, sync, turn)
+            .await
+            .map_err(|error| failed(&error))?;
+        if !attached {
+            eprintln!(
+                "conn-server: orbit task {}: its {} turn is no subagent of its owner thread",
+                self.task.task_id, turn.role
+            );
+        }
+        Ok(Some(attached))
     }
 
     fn wake_id(&self) -> String {

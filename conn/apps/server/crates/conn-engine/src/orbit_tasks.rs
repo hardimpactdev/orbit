@@ -9,6 +9,9 @@
 //! removed stays removed, also after the command's receipt expired.
 //! `orbit_task_wake_deliveries` keeps which events woke the thread, so a retry never wakes it
 //! again, also after the message's receipt expired.
+//!
+//! A turn of a task's agent is an ordinary remote task of the owner thread ([`attach_agent`]),
+//! whose row id names the turn. Every removal of the task releases those rows.
 
 use conn_contract::ThreadOrbitTask;
 use conn_source_control_core::registry::thread_keys::ThreadPullRequestKey;
@@ -17,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{
-    CommandError, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject, settle,
-    thread_pull_request_link,
+    CommandError, Effect, Outcome, decode, finish_run, is_live, live_thread, patch_thread, reject,
+    settle, thread_pull_request_link,
 };
 use crate::store::{StoreResult, Tx, err};
+use crate::{families, membership};
 
 pub(crate) const FIELD: &str = "orbitTasks";
 /// The internal command: never a contract command, so no client can dispatch it.
@@ -35,6 +39,9 @@ pub(crate) const COMPLETION: &str = "orbitCompletion";
 const DELIVERY: &str = "orbitDelivery";
 /// The field that holds a wake's event key, next to [`DELIVERY`].
 const WAKE_EVENT: &str = "orbitWakeEvent";
+/// The field that makes a remote task request the attachment of an [`OrbitAgentTurn`], next to
+/// [`DELIVERY`].
+pub(crate) const AGENT_TURN: &str = "orbitAgentTurn";
 /// Why [`admit`] refuses a write. Never recorded, and never shown to a caller.
 pub(crate) const SUPERSEDED: &str = "\u{0}orbit delivery superseded";
 pub(crate) const DELIVERED: &str = "\u{0}orbit wake delivered";
@@ -42,6 +49,7 @@ pub(crate) const DELIVERED: &str = "\u{0}orbit wake delivered";
 const MAX_SHOWN: usize = 100;
 
 const WAKE: &str = "orbit-task-wake";
+const AGENT: &str = "orbit-task-agent";
 const SETTLE: &str = "orbit-task-settle";
 
 const PENDING: &str = "pending";
@@ -182,6 +190,77 @@ struct Version {
     sequence: i64,
     updated_at: String,
     is_terminal: bool,
+}
+
+/// The agent turn of a task that runs now, in its task instance's environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitAgentTurn {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    pub role: String,
+    pub title: String,
+}
+
+/// What every turn of task `task_id`'s agents has its row id start with.
+fn agent_turns(task_id: i64) -> String {
+    families::task_node_id(&format!("{AGENT}:{task_id}:"))
+}
+
+/// Whether `row` is a turn of an Orbit task's agent, not a follow-up sent to its thread.
+pub(crate) fn is_agent_turn(row: &Value) -> bool {
+    row["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(&families::task_node_id(&format!("{AGENT}:"))))
+}
+
+impl OrbitAgentTurn {
+    /// Names the turn within its owner thread, so the thread has one task for it however often
+    /// it is told.
+    fn key(&self, task_id: i64) -> String {
+        format!(
+            "{AGENT}:{task_id}:{}:{}:{}",
+            self.environment_id, self.thread_id, self.run_id
+        )
+    }
+
+    fn runs_in(&self, row: &Value) -> bool {
+        row["remoteChild"]["environmentId"] == self.environment_id.as_str()
+            && row["remoteChild"]["threadId"] == self.thread_id.as_str()
+    }
+
+    /// The task among `rows` whose end wakes, or woke, the thread for this turn: its own, or one
+    /// an agent attached to the same run. An open one without a run follows the newest.
+    fn followed<'a>(&self, rows: &'a [Value]) -> Option<&'a Value> {
+        rows.iter().find(|row| {
+            let run = &row["remoteChild"]["runId"];
+            row["origin"] == "app_owned"
+                && self.runs_in(row)
+                && row["detachedAt"].is_null()
+                && (*run == self.run_id.as_str() || (run.is_null() && row["result"].is_null()))
+        })
+    }
+
+    /// The command that attaches the turn as delivery `sync` tells it. `label` names the
+    /// environment.
+    pub(crate) fn command(&self, thread_id: &str, sync: &OrbitTaskSync, label: &str) -> Value {
+        json!({
+            "type": "delegated_task.remote.request",
+            "commandId": format!("{AGENT}-attach:{}", conn_support::uuid_v4()),
+            "threadId": thread_id, "parentThreadId": thread_id,
+            "task": format!("Orbit task agent turn ({}): {}", self.role, self.title),
+            "title": self.title,
+            // The driver runs there, and the Hub does not name its model.
+            "driver": "remote", "modelSelection": {"instanceId": "remote", "model": "remote"},
+            "remoteChild": {
+                "environmentId": self.environment_id, "threadId": self.thread_id,
+                "label": label, "title": self.title, "runId": self.run_id,
+            },
+            "completionWake": "always",
+            AGENT_TURN: self, DELIVERY: sync,
+        })
+    }
 }
 
 /// A thread after [`OrbitTaskSync`].
@@ -376,6 +455,13 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .map_err(err)?;
         cancel_stale_wakes(tx, &thread_id, sync.task_id)?;
     }
+    let effects = if sync.is_removal()
+        && record(tx.sql(), &thread_id, sync.task_id)?.is_some_and(|(stored, _)| stored == version)
+    {
+        release_agents(tx, &thread_id, &sync)?
+    } else {
+        vec![]
+    };
     let shown = shown(tx.sql(), &thread_id)?;
     if thread[FIELD].as_array().map_or(&[][..], Vec::as_slice) != shown {
         // `updatedAt` stays: a task that moves on is no activity in the thread.
@@ -403,7 +489,80 @@ pub(crate) fn sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
         };
         record_completion(tx, &thread, &completion, end.wake, &version)?;
     }
+    Ok(effects)
+}
+
+/// Attaches an [`OrbitAgentTurn`] to its owner thread: a remote task, as `attach_subagent` records
+/// one, under the thread's active run, else its latest. The thread may be idle, as Orbit starts
+/// turns on its own. It writes nothing when the thread has the turn's task, when a newer delivery
+/// is recorded, or when the turn's end could not wake the thread: it is archived, settled or has
+/// no run yet. [`followed_turn`] then says which.
+pub(crate) fn attach_agent(tx: &mut Tx<'_>, mut command: Value) -> Outcome {
+    let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
+    let sync: OrbitTaskSync = decode(command[DELIVERY].clone())?;
+    let turn: OrbitAgentTurn = decode(command[AGENT_TURN].clone())?;
+    let thread = live_thread(tx, &thread_id)?;
+    let current = record(tx.sql(), &thread_id, sync.task_id)?
+        .is_some_and(|(stored, removed)| !removed && Some(stored) == sync.version());
+    let key = turn.key(sync.task_id);
+    let rows = tx.entities(&thread_id, "subagents")?;
+    if !current
+        || turn.followed(&rows).is_some()
+        // Let go before, when the thread lost the task during this turn.
+        || rows.iter().any(|row| row["id"] == families::task_node_id(&key).as_str())
+        || !thread["archivedAt"].is_null()
+        || crate::is_settled(&thread)
+    {
+        return Ok(vec![]);
+    }
+    let Some(run) =
+        families::follow_up_owner_run(tx, &thread_id)?.filter(|run| run["rootNodeId"].is_string())
+    else {
+        return Ok(vec![]);
+    };
+    command["parentNodeId"] = run["rootNodeId"].clone();
+    families::record_remote(tx, &command, &key, &thread, &run)?;
     Ok(vec![])
+}
+
+/// The id of the thread's task that follows `turn`, or `None` when its end wakes nobody here.
+pub(crate) fn followed_turn(rows: &[Value], turn: &OrbitAgentTurn) -> Option<String> {
+    turn.followed(rows)?["id"].as_str().map(str::to_owned)
+}
+
+/// The thread no longer owns the task: it stops following the task's agents, with the follow-ups
+/// it sent them, and no wake of theirs reaches it. Their work is not stopped and their
+/// environment is not called: another owner may follow it, and the task instance may sleep.
+fn release_agents(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    sync: &OrbitTaskSync,
+) -> StoreResult<Vec<Effect>> {
+    let turns = agent_turns(sync.task_id);
+    let agents: Vec<(Value, Value)> = tx
+        .entities(thread_id, "subagents")?
+        .iter()
+        .filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with(&turns)))
+        .map(|row| {
+            let remote = &row["remoteChild"];
+            (remote["environmentId"].clone(), remote["threadId"].clone())
+        })
+        .collect();
+    if agents.is_empty() {
+        return Ok(vec![]);
+    }
+    let note = match sync.change {
+        OrbitTaskChange::Ended => {
+            "The Orbit task ended, so this thread no longer follows its agent."
+        }
+        _ => "This thread no longer owns the Orbit task, so it no longer follows its agent.",
+    };
+    membership::release(tx, thread_id, note, None, |row| {
+        agents.iter().any(|(environment, thread)| {
+            row["remoteChild"]["environmentId"] == *environment
+                && row["remoteChild"]["threadId"] == *thread
+        })
+    })
 }
 
 pub(crate) fn link_command(

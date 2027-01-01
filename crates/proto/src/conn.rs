@@ -812,8 +812,24 @@ pub struct DeliveredTask {
     pub pull_request: Option<DeliveredPullRequest>,
     pub next_task_key: Option<String>,
     pub summary: Option<String>,
+    /// The agent turn that runs now. Conn Server attaches it to the owner thread as a subagent. An older Hub leaves it
+    /// out, and an older agent or Conn Server drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent: Option<DeliveredAgent>,
     /// RFC 3339 in UTC with nine fraction digits.
     pub updated_at: String,
+}
+
+/// The task agent's turn that runs now: the run and thread on the task instance's own Conn Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredAgent {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    /// `implementer` or `reviewer`.
+    pub role: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +964,24 @@ mod tests {
         });
         let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        // An older Hub names no agent, and a task without a running turn sends none.
+        assert_eq!(delivery.task.active_agent, None);
+
+        let mut wire = wire;
+        wire["eventKind"] = "state_changed".into();
+        wire["wake"] = false.into();
+        wire["task"]["activeAgent"] = serde_json::json!({
+            "environmentId": "env-2", "threadId": "t2", "runId": "run:t2:1", "role": "reviewer",
+            "title": "Reviewer agent · Fix the menu"});
+        let delivery: TaskDelivery = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            delivery.task.active_agent.as_ref().unwrap().run_id,
+            "run:t2:1"
+        );
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        wire["task"]["activeAgent"] = serde_json::Value::Null;
+        let delivery: TaskDelivery = serde_json::from_value(wire).unwrap();
+        assert_eq!(delivery.task.active_agent, None);
     }
 
     #[test]

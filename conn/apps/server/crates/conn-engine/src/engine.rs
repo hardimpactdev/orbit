@@ -1798,6 +1798,10 @@ impl Inner {
             Some(crate::link_requests::record as commands::Handler)
         } else if command_type == "delegated_task.remote.attach_parent" {
             Some(crate::families::attach_remote_parent as commands::Handler)
+        } else if command_type == "delegated_task.remote.request"
+            && !command[crate::orbit_tasks::AGENT_TURN].is_null()
+        {
+            Some(crate::orbit_tasks::attach_agent as commands::Handler)
         } else if command_type == "delegated_task.remote.request" {
             Some(crate::families::remote_request as commands::Handler)
         } else if command_type == "delegated_task.remote.complete" {
@@ -3396,6 +3400,28 @@ impl Engine for SqliteEngine {
                 }
                 Err(error) => Err(dispatch_refusal(&message, error)),
             }
+        })
+    }
+
+    fn attach_orbit_agent(
+        &self,
+        thread_id: &str,
+        sync: &crate::OrbitTaskSync,
+        turn: &crate::OrbitAgentTurn,
+        label: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        let command = turn.command(thread_id, sync, label);
+        let (thread_id, turn) = (thread_id.to_owned(), turn.clone());
+        Box::pin(async move {
+            match self.inner.dispatch_value(command).await {
+                Ok(_) => {}
+                Err(DispatchError::Rejected(why)) if why == crate::orbit_tasks::SUPERSEDED => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            let rows = self.subagent_rows(&thread_id).await?;
+            Ok(crate::orbit_tasks::followed_turn(&rows, &turn))
         })
     }
 

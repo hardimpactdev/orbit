@@ -292,7 +292,9 @@ async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<
          EXISTS (SELECT 1 FROM task_deliveries n WHERE n.state = 'pending'
              AND n.environment_id = d.environment_id AND n.thread_id = d.thread_id
              AND n.task_id = d.task_id AND n.sequence > d.sequence
-             AND (n.kind = d.kind OR n.kind IN ('merged', 'cancelled', 'owner_unbound')))
+             AND (n.kind = d.kind OR n.kind IN ('merged', 'cancelled', 'owner_unbound'))),
+         EXISTS (SELECT 1 FROM task_delivery_states s WHERE s.task_id = d.task_id
+             AND s.environment_id = d.environment_id AND s.thread_id = d.thread_id AND s.attached_run = d.ended_run)
          FROM task_deliveries d WHERE state = 'pending' AND environment_id = ?1 AND thread_id = ?2
          ORDER BY sequence LIMIT 1")?
     .bind(&owner.environment_id)
@@ -312,6 +314,9 @@ async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<
             serde_json::from_str(&row.try_get::<String>(2)?).map_err(invalid)?;
         let event_kind: orbit_proto::conn::TaskEventKind =
             serde_json::from_value(serde_json::Value::String(kind)).map_err(invalid)?;
+        // The rows go in order, so the answer about the turn came before the event about its end, and a retry reads the
+        // same one.
+        let told_by_conn: bool = row.try_get(6)?;
         let event = TaskDelivery {
             environment_id: owner.environment_id.clone(),
             thread_id: owner.thread_id.clone(),
@@ -324,7 +329,7 @@ async fn first(owner: &Owner) -> HostResult<Option<(TaskDelivery, u32, DateTime<
             sequence: u64::try_from(sequence)
                 .map_err(|error| laravel::Error::msg(error.to_string()))?,
             event_kind,
-            wake: event_kind.wakes(),
+            wake: event_kind.wakes() && !told_by_conn,
             task,
         };
         Ok((
@@ -370,6 +375,22 @@ async fn settle(
         }
     };
     let gone = tasks::transaction(async {
+        if let TaskDeliverReply::Delivered { attached, .. } = reply
+            && let Some(agent) = &event.task.active_agent
+        {
+            // Also when a newer event replaced this one on its way: Conn has the subagent.
+            sql(
+                "UPDATE task_delivery_states SET attached_run = ?4
+                 WHERE task_id = ?1 AND environment_id = ?2 AND thread_id = ?3",
+            )?
+            .bind(task)
+            .bind(&owner.environment_id)
+            .bind(&owner.thread_id)
+            .bind(attached.then_some(agent.run_id.as_str()))
+            .statement()
+            .await
+            .map_err(store::Error::from)?;
+        }
         let settled = sql("UPDATE task_deliveries SET state = ?2, attempts = ?3, next_attempt_at = ?4, last_error = ?5, updated_at = ?6
              WHERE sequence = ?1 AND state = 'pending'")?
         .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
@@ -387,7 +408,7 @@ async fn settle(
             return Ok(false);
         }
         match reply {
-            TaskDeliverReply::Delivered { posted, synced } => {
+            TaskDeliverReply::Delivered { posted, synced, .. } => {
                 // Any answer proves that the environment is back. An archived thread still takes the silent events, so
                 // only a wake proves that it is.
                 let over: &[AttentionReason] = match (posted, synced) {

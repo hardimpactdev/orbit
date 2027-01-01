@@ -363,29 +363,44 @@ pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
     Ok(effects)
 }
 
-/// `child_id` leaves `parent_id`: each open task of it there ends `interrupted` with `note`, no
-/// finished task still owes a wake, and the parent's queued wakes for it are cancelled. The
-/// child's runs are not touched. The caller rewrites the child's lineage in the same write, so
-/// a run that ends later finds no parent to wake.
+/// `child_id` leaves `parent_id` ([`release`]): its tasks there end, and its runs go on. The
+/// caller rewrites the child's lineage in the same write, so a run that ends later finds no
+/// parent to wake.
 fn detach(
     tx: &mut Tx<'_>,
     child_id: &str,
     parent_id: &str,
     note: &str,
 ) -> StoreResult<Vec<Effect>> {
-    let now = tx.now().to_owned();
-    let mut task_ids: Vec<Value> = vec![];
     let last_run = tx
         .entities(child_id, "runs")?
         .iter()
         .filter_map(|run| run["ordinal"].as_u64())
         .max()
         .unwrap_or(0);
+    let note = format!("{note} Its work continues there.");
+    release(tx, parent_id, &note, Some((child_id, last_run)), |row| {
+        row["childThreadId"] == child_id && !row["remoteChild"].is_object()
+    })
+}
+
+/// `parent_id` stops tracking those of its tasks that are `ours`: each open one ends
+/// `interrupted` with `note`, no finished one still owes a wake, and the parent's queued wakes
+/// for them are cancelled. The threads they run in are not touched: a remote task owes its
+/// thread there no stop either, so nothing calls that environment. `child` is the local thread
+/// they all run in, and its last run.
+pub(crate) fn release(
+    tx: &mut Tx<'_>,
+    parent_id: &str,
+    note: &str,
+    child: Option<(&str, u64)>,
+    ours: impl Fn(&Value) -> bool,
+) -> StoreResult<Vec<Effect>> {
+    let now = tx.now().to_owned();
+    let mut task_ids: Vec<Value> = vec![];
+    let mut effects = vec![];
     for mut row in tx.entities(parent_id, "subagents")? {
-        if row["origin"] != "app_owned"
-            || row["childThreadId"] != child_id
-            || row["remoteChild"].is_object()
-        {
+        if row["origin"] != "app_owned" || !ours(&row) {
             continue;
         }
         task_ids.push(row["id"].clone());
@@ -398,7 +413,9 @@ fn detach(
             continue;
         }
         row["detachedAt"] = json!(now);
-        row["detachedRunOrdinal"] = json!(last_run);
+        if let Some((_, last_run)) = child {
+            row["detachedRunOrdinal"] = json!(last_run);
+        }
         let node_id = row["id"].as_str().unwrap_or_default().to_owned();
         let run = row["runId"].as_str().map(str::to_owned);
         row["completionDelivery"] = json!({
@@ -408,8 +425,14 @@ fn detach(
         row["updatedAt"] = json!(now);
         if open {
             row["status"] = json!("interrupted");
-            row["result"] = json!(format!("{note} Its work continues there."));
+            row["result"] = json!(note);
             row["completedAt"] = json!(now);
+        }
+        if row["remoteChild"].is_object() {
+            row["remoteChild"]["stoppedThere"] = json!(true);
+            effects.extend(families::cancel_remote_request_wakes(
+                tx, parent_id, &node_id,
+            )?);
         }
         let draft = |event_type, payload| {
             Draft::new(parent_id, event_type, payload)
@@ -437,8 +460,7 @@ fn detach(
             tx.append(draft("turn-item.updated", item))?;
         }
     }
-    // A queued wake for this child only: a finished task's result, or one of its questions.
-    let mut effects = vec![];
+    // A queued wake for these tasks only: a finished one's result, or a question of the child.
     for run in tx.entities_where(parent_id, "runs", "status", "queued")? {
         let Some(message) = run["userMessageId"]
             .as_str()
@@ -452,7 +474,8 @@ fn detach(
             .as_array()
             .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|id| task_ids.contains(id)));
         let question_for_child = message["notification"]["source"]["kind"] == "delegated_task"
-            && message["notification"]["source"]["childThreadId"] == child_id;
+            && child
+                .is_some_and(|(id, _)| message["notification"]["source"]["childThreadId"] == id);
         if completion_for_child || question_for_child {
             effects.extend(families::cancel_wake_run(tx, parent_id, &run)?);
         }

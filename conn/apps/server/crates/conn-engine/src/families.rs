@@ -1469,7 +1469,7 @@ fn stale_remote_request_wake(tx: &Tx<'_>, parent_id: &str, message: &Value) -> S
 }
 
 /// Cancels the parent's queued wakes for the requests of its remote task `task_id`.
-fn cancel_remote_request_wakes(
+pub(crate) fn cancel_remote_request_wakes(
     tx: &mut Tx<'_>,
     parent_id: &str,
     task_id: &str,
@@ -1638,8 +1638,14 @@ pub(crate) fn stop_children(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<Vec
     let mut stopped: Vec<String> = vec![];
     for mut row in tx.entities(thread_id, "subagents")? {
         // A task in a linked environment ends here; its follower then stops it there. One
-        // with its result keeps it, but its thread there may run follow-up work.
+        // with its result keeps it, but its thread there may run follow-up work. An Orbit
+        // agent's later turns are tasks of their own, and a released task runs for another owner.
         if row["origin"] == "app_owned" && row["remoteChild"].is_object() {
+            if row["detachedAt"].is_string()
+                || (row["result"].is_string() && crate::orbit_tasks::is_agent_turn(&row))
+            {
+                continue;
+            }
             if row["result"].is_string() {
                 effects.push(owe_remote_stop(tx, thread_id, row)?);
             } else {
@@ -1965,17 +1971,35 @@ pub(crate) fn remote_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let Some(parent_run) = run.filter(|run| bound && !run["rootNodeId"].is_null()) else {
         return reject(format!("Parent run {parent_run_id} is not active."));
     };
-    let node_id = task_node_id(&command_id);
+    record_remote(tx, &c, &command_id, &parent, &parent_run)?;
+    Ok(vec![])
+}
+
+/// Writes the node, row and turn item of the remote task `key` that `c` asks for, under
+/// `parent_run` of `parent`.
+pub(crate) fn record_remote(
+    tx: &mut Tx<'_>,
+    c: &Value,
+    key: &str,
+    parent: &Value,
+    parent_run: &Value,
+) -> StoreResult<()> {
+    let command_id = c["commandId"].as_str().unwrap_or_default();
+    let parent_id = parent["id"].as_str().unwrap_or_default();
+    let parent_run_id = parent_run["id"].as_str().unwrap_or_default();
+    let task = c["task"].as_str().unwrap_or_default().trim();
+    let remote = &c["remoteChild"];
+    let node_id = task_node_id(key);
     let now = tx.now().to_owned();
     let model = commands::normalize_model_selection(&c["modelSelection"]);
     let title = c["title"].as_str().map(str::to_owned);
     let driver = c["driver"].clone();
     let instance = model["instanceId"].as_str().map(str::to_owned);
     let draft = |event_type, payload| {
-        Draft::new(&parent_id, event_type, payload)
-            .run(Some(&parent_run_id))
+        Draft::new(parent_id, event_type, payload)
+            .run(Some(parent_run_id))
             .node(Some(&node_id))
-            .command(Some(&command_id))
+            .command(Some(command_id))
             .provider_instance(instance.as_deref())
     };
     tx.append(draft(
@@ -2005,18 +2029,18 @@ pub(crate) fn remote_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
     tx.append(draft(
         "turn-item.updated",
         json!({
-            "id": format!("turn-item:delegated-task:{command_id}"), "threadId": parent_id,
+            "id": format!("turn-item:delegated-task:{key}"), "threadId": parent_id,
             "runId": parent_run_id, "nodeId": node_id,
             "providerThreadId": parent_run["providerThreadId"], "providerTurnId": null,
             "nativeItemRef": null, "parentItemId": null, "ordinal": 0, "status": "running",
-            "title": title.unwrap_or_else(|| child_title(None, &task, parent_title)),
+            "title": title.unwrap_or_else(|| child_title(None, task, parent_title)),
             "startedAt": now, "completedAt": null, "updatedAt": now, "type": "subagent",
             "subagentId": node_id, "origin": "app_owned", "driver": driver,
             "providerInstanceId": model["instanceId"], "childThreadId": null,
             "remoteChild": remote, "prompt": task, "result": null,
         }),
     ))?;
-    Ok(vec![])
+    Ok(())
 }
 
 fn remote_task_row(tx: &Tx<'_>, c: &Value) -> Result<(String, Value), CommandError> {

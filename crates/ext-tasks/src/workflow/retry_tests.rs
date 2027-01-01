@@ -795,6 +795,29 @@ async fn a_spent_stall_resend_wakes_on_permanent_refusal(_app: Application) {
     assert!(wakes[0].event_key.ends_with(":turn_failed"));
 }
 
+/// The owner follows the run as a subagent, but Conn never reports an end of a run that hangs.
+#[laravel::test(app = app)]
+async fn a_stalled_attached_run_still_wakes_its_owner_from_the_hub(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    observe_owner(&fake, task).await;
+    let (agent, _) = active_turn(task).await;
+    fail_active_turn(
+        task,
+        agent,
+        "The turn stalled.",
+        StallRecovery::None,
+        Found::Ended(TurnFailureReason::Stalled),
+    )
+    .await
+    .unwrap();
+    crate::deliveries::settled().await;
+    let events = fake.deliveries.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].wake && events[0].event_key.ends_with(":turn_failed"));
+}
+
 #[laravel::test(app = app)]
 async fn manual_start_takes_over_a_start_retry_while_provisioning(_app: Application) {
     let task = waiting_start().await;

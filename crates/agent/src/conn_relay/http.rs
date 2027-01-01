@@ -325,7 +325,12 @@ impl Session {
         };
         match (status, reply["reason"].as_str()) {
             (StatusCode::OK, _) => match (reply["posted"].as_bool(), reply["synced"].as_bool()) {
-                (Some(posted), Some(synced)) => TaskDeliverReply::Delivered { posted, synced },
+                (Some(posted), Some(synced)) => TaskDeliverReply::Delivered {
+                    posted,
+                    synced,
+                    // A Conn Server from before subagent attachment leaves it out: it attached nothing.
+                    attached: reply["attached"].as_bool().unwrap_or(false),
+                },
                 _ => retryable(TASK_UNAVAILABLE),
             },
             (StatusCode::NOT_FOUND, Some("thread_not_found")) => {

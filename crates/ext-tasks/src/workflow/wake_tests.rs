@@ -1069,11 +1069,13 @@ impl Host for Fake {
         event: orbit_proto::conn::TaskDelivery,
     ) -> BoxFuture<'_, HostResult<rpc::TaskDeliverReply>> {
         let posted = event.wake;
+        let attached = event.task.active_agent.is_some();
         self.deliveries.lock().unwrap().push(event);
         let reply = self.delivery_replies.lock().unwrap().pop_front();
         let reply = reply.unwrap_or(rpc::TaskDeliverReply::Delivered {
             posted,
             synced: true,
+            attached,
         });
         let gate = self.delivery_gate.lock().unwrap().take();
         Box::pin(async move {

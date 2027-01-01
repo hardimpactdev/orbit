@@ -1789,6 +1789,272 @@ mod tasks {
             "intervening user run 3 must prevent auto-settle after cross-provider promotion to run 4"
         );
     }
+
+    /// The task instance's Conn Server: one agent thread, whose runs end as `ended` lets them.
+    struct TaskInstance {
+        calls: Mutex<Vec<String>>,
+        ended: tokio::sync::Semaphore,
+    }
+
+    impl TaskInstance {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::default(),
+                ended: tokio::sync::Semaphore::new(0),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl conn_mcp::Peers for TaskInstance {
+        fn list(&self) -> conn_engine::BoxFuture<'_, Result<Vec<Value>, String>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn get(
+            &self,
+            environment_id: &str,
+        ) -> conn_engine::BoxFuture<'_, Result<Option<conn_mcp::LinkInfo>, String>> {
+            let known = environment_id == "env-task";
+            Box::pin(async move {
+                Ok(known.then(|| conn_mcp::LinkInfo {
+                    label: "Task copy".into(),
+                    access: "full-access".into(),
+                    expired: false,
+                }))
+            })
+        }
+
+        fn call(
+            &self,
+            call: conn_mcp::PeerCall,
+        ) -> conn_engine::BoxFuture<'_, Result<Value, conn_mcp::PeerFailure>> {
+            self.calls.lock().unwrap().push(call.tool.clone());
+            Box::pin(async move {
+                let run = call.arguments.get("runId").cloned();
+                Ok(match call.tool.as_str() {
+                    "conn_thread_wait" => {
+                        self.ended.acquire().await.unwrap().forget();
+                        json!({"threadId": "agent", "runId": run, "status": "completed",
+                            "timedOut": false, "resultRun": {"runId": run, "status": "completed"}})
+                    }
+                    "conn_thread_read" => {
+                        let items = [1, 2].map(|n| {
+                            json!({"itemId": format!("i{n}"), "type": "assistant_message",
+                                "runId": format!("run:agent:{n}"), "text": format!("Summary of turn {n}.")})
+                        });
+                        json!({"thread": {"threadId": "agent"}, "recentRuns": [],
+                            "hasMore": false, "items": items})
+                    }
+                    tool => panic!("unexpected call {tool}"),
+                })
+            })
+        }
+    }
+
+    impl Rig {
+        fn with_instance(mut self, instance: &Arc<TaskInstance>) -> Self {
+            self.state.deps.engine = self.state.engine.clone();
+            let listen = "127.0.0.1:4711".parse().unwrap();
+            let mut config = crate::routes::mcp::config(&self.state.deps, listen).unwrap();
+            config.peers = Some(instance.clone());
+            self.state.deps.mcp = Some(conn_mcp::McpService::new(config));
+            self
+        }
+
+        /// The event `key` while the agent works at its run `run`.
+        fn turn_event(&self, key: &str, kind: &str, wake: bool, sequence: u64, run: u32) -> Value {
+            let mut event = sequenced(self.event(key, kind, wake), sequence);
+            event["task"]["gate"] = Value::Null;
+            event["task"]["pullRequest"] = Value::Null;
+            event["task"]["activeAgent"] = json!({
+                "environmentId": "env-task", "threadId": "agent", "runId": format!("run:agent:{run}"),
+                "role": "implementer", "title": "Implementer agent · Fix the menu"
+            });
+            event
+        }
+
+        async fn subagents(&self) -> Vec<Value> {
+            self.engine().subagent_rows("t1").await.unwrap()
+        }
+
+        /// How many messages that woke the thread hold `text`.
+        async fn heard(&self, text: &str) -> usize {
+            self.messages()
+                .await
+                .iter()
+                .filter(|m| m["text"].as_str().is_some_and(|t| t.contains(text)))
+                .count()
+        }
+
+        async fn until_heard(&self, text: &str) {
+            for _ in 0..500 {
+                if self.heard(text).await > 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{text:?} woke nobody: {}", self.projection().await);
+        }
+
+        async fn until_idle(&self) {
+            for _ in 0..500 {
+                let runs = self.projection().await["runs"].clone();
+                if runs
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|run| run["status"] == "completed")
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("still at work: {}", self.projection().await);
+        }
+    }
+
+    fn attached(posted: bool, attached: bool) -> (u16, Value) {
+        (
+            200,
+            json!({"posted": posted, "synced": true, "attached": attached}),
+        )
+    }
+
+    /// A brand-new owner gets its wake first, whose run holds the subagent. Later turns are
+    /// attached to the idle thread, and each one's end wakes it once.
+    #[tokio::test]
+    async fn orbit_agent_turns_become_subagents_of_an_idle_owner_and_wake_it_once() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        let ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+        assert_eq!(rig.deliver(&ready).await, attached(true, true));
+        assert_eq!(rig.deliver(&ready).await, attached(false, true));
+        let rows = rig.subagents().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["runId"], "run:t1:1");
+        assert_eq!(rows[0]["completionWake"], "always");
+        assert_eq!(rows[0]["remoteChild"]["label"], "Task copy");
+        rig.until_idle().await;
+
+        instance.ended.add_permits(1);
+        rig.until_heard("Summary of turn 1.").await;
+        rig.until_idle().await;
+
+        // The Hub starts a correction while the owner is idle, and tells it without a wake.
+        let correction = rig.turn_event("turn:2", "state_changed", false, 2, 2);
+        let runs = rig.projection().await["runs"].as_array().unwrap().len();
+        for _ in 0..2 {
+            assert_eq!(rig.deliver(&correction).await, attached(false, true));
+        }
+        // The first turn's event comes once more, late.
+        rig.deliver(&ready).await;
+        assert_eq!(rig.subagents().await.len(), 2);
+        assert_eq!(
+            rig.projection().await["runs"].as_array().unwrap().len(),
+            runs,
+            "attaching wakes nobody"
+        );
+        instance.ended.add_permits(1);
+        rig.until_heard("Summary of turn 2.").await;
+        rig.until_idle().await;
+        for n in 1..=2 {
+            assert_eq!(rig.heard(&format!("Summary of turn {n}.")).await, 1);
+        }
+        let calls = instance.calls();
+        assert!(
+            calls
+                .iter()
+                .all(|tool| ["conn_thread_read", "conn_thread_wait"].contains(&tool.as_str())),
+            "{calls:?}"
+        );
+    }
+
+    /// The server restarts in the middle of a turn.
+    #[tokio::test]
+    async fn an_orbit_agent_turn_is_followed_over_a_restart() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        let ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+        assert_eq!(rig.deliver(&ready).await, attached(true, true));
+        rig.until_idle().await;
+        let mcp = rig.state.deps.mcp.clone().unwrap();
+        mcp.stop_remote_tasks().await;
+        rig.engine().shutdown().await;
+        drop((mcp, rig.state));
+
+        let rig = Rig::open(rig.dir, false).await.with_instance(&instance);
+        rig.state.deps.mcp.as_ref().unwrap().start_remote_tasks();
+        instance.ended.add_permits(1);
+        rig.until_heard("Summary of turn 1.").await;
+        rig.until_idle().await;
+        assert_eq!(rig.heard("Summary of turn 1.").await, 1);
+        assert_eq!(rig.subagents().await[0]["status"], "completed");
+    }
+
+    /// The task leaves the thread, or is cancelled, during a turn.
+    #[tokio::test]
+    async fn a_removed_task_lets_its_orbit_agent_go_without_a_call_or_a_wake() {
+        for (kind, wake) in [("owner_unbound", false), ("cancelled", true)] {
+            let instance = TaskInstance::new();
+            let rig = Rig::new().await.with_instance(&instance);
+            let ready = rig.turn_event("ready:1", "instance_ready", true, 1, 1);
+            assert_eq!(rig.deliver(&ready).await, attached(true, true));
+            rig.until_idle().await;
+            for _ in 0..500 {
+                if instance
+                    .calls()
+                    .iter()
+                    .any(|tool| tool == "conn_thread_wait")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let calls = instance.calls();
+            let mut over = sequenced(rig.event("over:1", kind, wake), 2);
+            over["task"]["pullRequest"] = Value::Null;
+            assert_eq!(rig.deliver(&over).await, answer(wake));
+            let row = &rig.subagents().await[0];
+            assert_eq!(row["status"], "interrupted", "{kind}");
+            let open = rig.engine().open_remote_tasks(10).await.unwrap();
+            assert!(open.is_empty(), "{kind}");
+            // Nothing the run does now reaches the thread, and no late event brings it back.
+            instance.ended.add_permits(1);
+            rig.deliver(&ready).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(rig.heard("Summary of turn 1.").await, 0, "{kind}");
+            assert_eq!(rig.subagents().await.len(), 1);
+            assert_eq!(instance.calls(), calls, "{kind}");
+        }
+    }
+
+    /// The Hub wakes the thread itself when Conn cannot follow the turn.
+    #[tokio::test]
+    async fn an_orbit_agent_that_cannot_be_followed_is_answered_as_not_attached() {
+        let instance = TaskInstance::new();
+        let rig = Rig::new().await.with_instance(&instance);
+        // Nothing ran in the thread yet, and a silent event starts nothing.
+        let silent = rig.turn_event("turn:1", "state_changed", false, 1, 1);
+        assert_eq!(rig.deliver(&silent).await, attached(false, false));
+        let mut unknown = rig.turn_event("ready:1", "instance_ready", true, 2, 1);
+        unknown["task"]["activeAgent"]["environmentId"] = json!("env-gone");
+        assert_eq!(rig.deliver(&unknown).await, attached(true, false));
+        assert!(rig.subagents().await.is_empty());
+        // The next event about the same turn finds a run to hold it.
+        let again = rig.turn_event("turn:2", "state_changed", false, 3, 1);
+        assert_eq!(rig.deliver(&again).await, attached(false, true));
+
+        let mut invalid = rig.turn_event("turn:3", "state_changed", false, 4, 1);
+        invalid["task"]["activeAgent"]["runId"] = json!("");
+        assert_eq!(
+            rig.deliver(&invalid).await,
+            (400, json!({"reason": "invalid_event"}))
+        );
+    }
 }
 
 #[path = "orbit_owner_thread_tests.rs"]

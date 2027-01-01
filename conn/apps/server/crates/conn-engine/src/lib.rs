@@ -110,8 +110,8 @@ pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
 };
 pub use orbit_tasks::{
-    OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange, OrbitTaskSync,
-    OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id, scoped_id,
+    OrbitAgentTurn, OrbitChainEnd, OrbitCompletion, OrbitSettleTarget, OrbitTaskChange,
+    OrbitTaskSync, OrbitTasksSynced, OrbitWakeOutcome, orbit_wake_id, scoped_id,
 };
 pub use restart::RestartPolicy;
 pub use retention::{
@@ -1053,6 +1053,21 @@ pub trait Engine: Send + Sync {
         _event_key: &str,
     ) -> BoxFuture<'_, Result<OrbitWakeOutcome, EngineError<DispatchCommandError>>> {
         unsupported("Orbit task wakes")
+    }
+
+    /// Attaches the agent turn that delivery `sync` names as a remote task of the thread, once per
+    /// thread and turn. Answers the task that follows the turn, for the caller to follow, or
+    /// `None` when the turn's end wakes nobody here. `label` names the turn's environment.
+    fn attach_orbit_agent(
+        &self,
+        _thread_id: &str,
+        _sync: &OrbitTaskSync,
+        _turn: &OrbitAgentTurn,
+        _label: &str,
+    ) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Err(
+            "Orbit tasks are not supported.".into()
+        )))
     }
 
     /// Bound completions whose after-run watchers must be restored on restart.

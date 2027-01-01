@@ -10,6 +10,9 @@
 //! send returns ([`follow_up`]). Cancelling a task, or a Stop of its parent, stops its thread
 //! there; the follower carries a stop that could not be sent at once, across restarts.
 //!
+//! An Orbit task's agent turns are such tasks too: the Hub names each one in a delivery, and
+//! [`McpService::attach_orbit_agent`] records and follows it without a call there.
+//!
 //! One follower runs per open task, at most [`MAX_FOLLOWERS`]. It waits on the thread there in
 //! 45 s steps (the forwarder's cap) and races each step against the task ending here.
 
@@ -55,7 +58,8 @@ const NO_REPLY: &str = "(The thread in the linked environment ended without a re
 /// Which tasks have a follower, and whether one was asked to look again.
 #[derive(Debug)]
 pub(crate) struct Followers {
-    running: std::sync::Mutex<HashMap<String, bool>>,
+    /// By parent and task: two owners of one Orbit task can have a task of the same id.
+    running: std::sync::Mutex<HashMap<(String, String), bool>>,
     /// A task was left out because [`MAX_FOLLOWERS`] ran: scan again when one ends.
     rescan: AtomicBool,
     /// Set at shutdown: followers stop where they are, and no new one starts.
@@ -261,12 +265,13 @@ impl McpService {
     /// `followOne`: a follower for the task, at most one. Asked again while it runs, it looks
     /// once more before it ends, so a Stop here is not missed.
     pub fn follow_remote_task(self: &Arc<Self>, parent: &str, task: &str) {
+        let key = (parent.to_owned(), task.to_owned());
         {
             let mut running = crate::lock(&self.remote.running);
             if *self.remote.stop.borrow() {
                 return;
             }
-            if let Some(again) = running.get_mut(task) {
+            if let Some(again) = running.get_mut(&key) {
                 *again = true;
                 return;
             }
@@ -274,21 +279,21 @@ impl McpService {
                 self.remote.rescan.store(true, Ordering::Relaxed);
                 return;
             }
-            running.insert(task.to_owned(), false);
+            running.insert(key.clone(), false);
         }
-        let (service, parent, task) = (self.clone(), parent.to_owned(), task.to_owned());
+        let service = self.clone();
         tokio::spawn(async move {
             let mut stop = service.remote.stop.subscribe();
             let followed = async {
                 loop {
-                    service.follow(&parent, &task).await;
+                    service.follow(&key.0, &key.1).await;
                     // Checked and released under one lock, so a request between them is not
                     // lost.
                     let mut running = crate::lock(&service.remote.running);
-                    match running.get_mut(&task) {
+                    match running.get_mut(&key) {
                         Some(again) if *again => *again = false,
                         _ => {
-                            running.remove(&task);
+                            running.remove(&key);
                             break;
                         }
                     }
@@ -299,13 +304,41 @@ impl McpService {
                 _ = stop.wait_for(|stop| *stop) => true,
             };
             if stopped {
-                crate::lock(&service.remote.running).remove(&task);
+                crate::lock(&service.remote.running).remove(&key);
             }
             service.remote.ended.notify_waiters();
             if !stopped && service.remote.rescan.swap(false, Ordering::Relaxed) {
                 service.scan_remote_tasks().await;
             }
         });
+    }
+
+    /// Attaches the agent turn `turn` that the Hub's delivery `sync` names to its owner thread
+    /// `parent`, and follows it: its end wakes the thread as any remote task's does. `false` when
+    /// it would wake nobody, so the Hub has to: this server reaches no such environment, or the
+    /// engine refused it ([`conn_engine::Engine::attach_orbit_agent`]). The thread there is not
+    /// told: Orbit started it, and a thread delegated from another one is none of its agents.
+    pub async fn attach_orbit_agent(
+        self: &Arc<Self>,
+        parent: &str,
+        sync: &conn_engine::OrbitTaskSync,
+        turn: &conn_engine::OrbitAgentTurn,
+    ) -> Result<bool, String> {
+        let Some(peers) = self.links() else {
+            return Ok(false);
+        };
+        let Some(link) = peers.get(&turn.environment_id).await? else {
+            return Ok(false);
+        };
+        let task = self
+            .config
+            .engine
+            .attach_orbit_agent(parent, sync, turn, &link.label)
+            .await?;
+        if let Some(task) = &task {
+            self.follow_remote_task(parent, task);
+        }
+        Ok(task.is_some())
     }
 
     /// The parent thread's projection, or `None` when it is gone.

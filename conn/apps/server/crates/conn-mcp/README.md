@@ -307,6 +307,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   cancel, stops the thread there, and the follower carries an unsent stop across restarts.
   A forwarded `conn_thread_send` that started or queued a run on a finished task's thread is a
   follow-up: a new task here, whose `taskId` the send returns (`RemoteDelegation.followUp`).
+  An Orbit task's agent turns are followed the same way for the thread that owns the task
+  (`McpService::attach_orbit_agent`, from [`/api/orbit/tasks/deliver`](../../docs/orbit-sidecar.md#6-task-delivery)).
   At most 1,024 followers run at once.
 
 `tools.implemented` is the served set. `agent_texts_name_only_known_unserved_tools` checks

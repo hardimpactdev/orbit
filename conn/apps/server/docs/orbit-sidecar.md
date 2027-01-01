@@ -415,7 +415,14 @@ both again. Optional fields can be left out or null.
   "chainTotal":2,"chainComplete":false,"needsAttention":false,"attentionReason":null,
   "taskInstanceEnvironmentId":"env-2","taskInstanceProjectId":"project:697001a97dde0d09",
   "branch":"menu","commit":"abc123","pullRequest":{"number":7,"url":"https://github.com/acme/app/pull/7","head":"abc123"},
-  "nextTaskKey":"ACME-4","summary":"The review approved the change.","updatedAt":"2026-01-01T00:00:00Z"}}
+  "nextTaskKey":"ACME-4","summary":"The review approved the change.","activeAgent":null,
+  "updatedAt":"2026-01-01T00:00:00Z"}}
+```
+
+`task.activeAgent` names the agent turn that runs now. Each of its fields is a nonempty text of at most 2,000 bytes:
+
+```json
+{"environmentId":"env-2","threadId":"t9","runId":"run:t9:3","role":"implementer","title":"Implementer agent · Fix the menu"}
 ```
 
 - The engine keeps one record per thread and task, also after `owner_unbound`, `merged` or `cancelled` removed the
@@ -436,6 +443,23 @@ both again. Optional fields can be left out or null.
   as long as the thread exists, so an event posts once per thread, also after the command's receipt expired. Two events
   for one thread, also of different tasks, therefore need different keys. The message leaves out `branch` and `taskId`:
   Orbit's branch names hold the numeric task id.
+- `activeAgent` becomes a remote subagent of the thread, like one of `attach_subagent`: a `delegated_task.remote.request`
+  with `completionWake: "always"`, which `follow_remote_task` follows. Its end, a question or an approval wakes the
+  thread once, a `conn_thread_send` that starts another run there is a tracked follow-up, and a Stop of the thread with
+  its subagents stops the running turn. A turn that ended before owes no stop, because each later turn has its own row.
+  - `orbit-task-agent:{taskId}:{environmentId}:{threadId}:{runId}` names the turn in the row's id, so a repeat adds no
+    second row, also after the command's receipt expired. A run that another open or finished subagent of the thread
+    covers adds none either. Only the newest recorded delivery of a task attaches its turn.
+  - The turn is attached after the event's wake, under the thread's active run, else its latest one.
+  - The agent's thread gets no call and no `delegatedFrom`: Orbit started it, and its events must stay those of an
+    undelegated thread. Conn never wakes a sleeping Instance to follow it.
+  - The answer's `attached` is `true` when the end of that turn wakes, or woke, the thread from here. The Hub then sends
+    `review_finished` and `turn_failed` about it without a `wake`. It is `false` when the thread has no run yet, is
+    archived or settled, or let this turn go before, and when this server knows no such environment. An event without
+    `activeAgent`, and a dropped one, answer no `attached`.
+- `owner_unbound`, `merged` and `cancelled` let the task's subagents go in the write that removes the task, with the
+  follow-ups sent to their threads. Open rows end `interrupted`, queued wakes about them are cancelled, and a later Stop
+  of the thread passes over them. Their threads are neither stopped nor called.
 - `merged` with `chainComplete` settles a thread that owns no other task, once the turn of its wake completes. Without
   `wake` it waits for the last turn still open at the event, or settles an idle thread at once. The event's first
   delivery records that choice and its end, so a repeat never settles later work.
@@ -446,8 +470,9 @@ both again. Optional fields can be left out or null.
 | --- | --- | --- |
 | 200 | `{"posted":true,"synced":true}` | The engine accepted the message. |
 | 200 | `{"posted":false,"synced":true}` | No wake was asked for, or the engine already accepted it. |
+| 200 | `{"posted":…,"synced":true,"attached":true}` | The event names an `activeAgent`, which is a subagent of the thread. `false`: it is none. |
 | 200 | `{"posted":false,"synced":false}` | A newer delivery is recorded and one of the two removed the task, so this one was dropped. |
-| 400 | `{"reason":"invalid_event"}` | `eventKey` or `eventKind` is empty or longer than 200 bytes, `sequence` is 0 or above 2^63-1, or `updatedAt` is not RFC 3339 with at most nine fraction digits. |
+| 400 | `{"reason":"invalid_event"}` | `eventKey` or `eventKind` is empty or longer than 200 bytes, `sequence` is 0 or above 2^63-1, `updatedAt` is not RFC 3339 with at most nine fraction digits, or a field of `activeAgent` is empty or too long. |
 | 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. Do not retry. |
 | 409 | `{"reason":"environment_mismatch"}` | The delivery names another Conn Server. |
 | 409 | `{"reason":"thread_archived"}` | The task was synced, but an archived thread takes no new wake. |

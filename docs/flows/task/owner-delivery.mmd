@@ -19,7 +19,7 @@ sequenceDiagram
     %%> What it does:
     %%> - Retries reuse the UUID across restarts. A different host environment or an archived thread needs a new UUID. Only registered host Conn Servers qualify.
     %%> - Recheck the attempt and owner together. An explicit task:update wins and waits on tasks.owner_busy if needed. Never overwrite it.
-    %%> - The manual instance_ready wake asks the owner to read task:show, inspect the task instance via conn_thread_read, rely on Hub push deliveries instead of polling monitors or provider-native timers, and apply the owner triage rules.
+    %%> - The manual instance_ready wake tells the owner that Conn attaches each agent turn as a subagent. The owner steers a turn with conn_thread_send, advances the task with task:step, starts no polling monitors or provider-native timers, and applies the owner triage rules.
   end
   G->>D: Change a task and record what its owner is told<br/>one transaction
   %%> What it does:
@@ -27,6 +27,9 @@ sequenceDiagram
   %%> - an event keeps its own copy of the task, a number that rises over the whole Hub and is never given again, and a key made of the task, that number and the event. A retry sends all of them again
   %%> - events that wake the thread: `instance_ready`, `implement_finished`, `review_finished`, `post_publish_attention`, `turn_stalled`, `turn_failed`, `needs_attention`, `merge_held`, `pr_published` for each published commit, `start_failed`, `check_failed`, `publish_failed`, `merged` and `cancelled`
   %%> - silent events: `state_changed` for any other change, such as the status, attention, queue or chain position, and `owner_unbound`
+  %%> - `activeAgent` names the agent turn that runs now: `environmentId`, `threadId`, `runId`, `role` and `title`. An event carries it from the commit that accepts the turn until the turn is decided, also while its work settles after the run ended. `owner_unbound`, `merged` and `cancelled` never do. Accepting an implementer, correction or reviewer turn is a change of its own, told by a silent `state_changed`
+  %%> - one side wakes for each end of a turn. Conn wakes the owner when a turn it attached ends, fails or waits on a question or an approval. So `review_finished` and `turn_failed` go out with `wake: false` when Conn confirmed that turn as a subagent of this owner. Otherwise they wake, as with a Conn Server or Orbit Agent from before `activeAgent`
+  %%> - a run the Hub gave up (`stalled`, `unconfirmed`, `instance_unavailable`) still wakes with `turn_failed`: Conn may never report its end. Every other event is the Hub's own outcome and wakes, `implement_finished` after the check also when Conn told the end of the turn
   %%> - the Hub sends `turn_failed`, `needs_attention` and `merge_held` as `state_changed` with `wake: true` so older agents can read them. The event key keeps the original kind. The summary and attention reason travel unchanged
   %%> - suppress only the failure wake while an automatic retry, a durable start or wake request, or an active manual recovery covers it. Discard stale failure wakes and wake once if recovery ends with the failure still present
   %%> - a claimed stall resend has spent its retry. A permanent refusal wakes the owner immediately. Merge holds, gates, publication and instance readiness still notify the owner during retries
@@ -60,10 +63,23 @@ sequenceDiagram
   %%> What it does:
   %%> - an environment is served by a node's own Conn Server or by the one of a running Instance. A delivery never starts an Instance
   T->>F: POST /api/orbit/tasks/deliver<br/>orbit-agent-conn-prompt session
+  opt the event names an activeAgent
+    F->>F: Attach the turn to the owner thread as a remote subagent<br/>delegated_task.remote.request · completionWake always
+    %%> What it does:
+    %%> - `orbit-task-agent:{taskId}:{environmentId}:{threadId}:{runId}` names the turn in its owner thread, so a retry adds no second subagent. A late event does not attach its turn either. A run the thread follows already, as after `attach_subagent`, keeps that one
+    %%> - the wake of the same event goes first, so a new thread has a run. The active run holds the subagent, else the latest one
+    %%> - the remote task follower waits for the run and wakes the owner once with its final summary, also after a restart. Nothing calls the agent's thread to attach it, and nothing wakes a sleeping task instance
+    %%> - `attached: false` when the turn's end would wake nobody: the thread has no run yet, is archived or settled, or let this turn go before, or its Conn Server cannot reach the environment
+  end
+  opt the event is owner_unbound, merged or cancelled
+    F->>F: Stop following the task's agents<br/>no wake · no stop · no call to the task instance
+    %%> What it does:
+    %%> - this covers the follow-ups the thread sent them and the wakes that still wait. The agents go on, for the next owner or until the Hub ends them
+  end
   alt delivered
-    F-->>T: 200 · posted · synced
+    F-->>T: 200 · posted · synced · attached
     T-->>G: Delivered
-    G->>D: Mark the event delivered<br/>kept for 7 days
+    G->>D: Mark the event delivered<br/>kept for 7 days · note the attached run
     %%> What it does:
     %%> - a thread that takes a wake again clears the attention about it. For a missing thread, any event it takes does
   else the node or Instance is away, or Conn Server fails

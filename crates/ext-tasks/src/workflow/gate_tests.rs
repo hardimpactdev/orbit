@@ -2331,3 +2331,122 @@ async fn unbinding_at_a_review_gate_refuses_implement_step(_app: Application) {
     );
     assert_eq!(gate_of(task).await, "review_finished");
 }
+
+/// An event the owner was sent: the kind its key keeps, the wake bit, and the role, thread and run of the turn it names.
+type Told = (String, bool, Option<(String, String, String)>);
+
+/// The events the owner was sent since the last look.
+async fn owner_events(fake: &Fake) -> Vec<Told> {
+    crate::deliveries::settled().await;
+    std::mem::take(&mut *fake.deliveries.lock().unwrap())
+        .into_iter()
+        .map(|event| {
+            let kind = event.event_key.rsplit_once(':').unwrap().1.to_owned();
+            let agent = event.task.active_agent;
+            (
+                kind,
+                event.wake,
+                agent.map(|agent| {
+                    assert_eq!(agent.environment_id, "env");
+                    (agent.role, agent.thread_id, agent.run_id)
+                }),
+            )
+        })
+        .collect()
+}
+
+/// The turns the real dispatch has accepted: the implementer, the reviewer and the correction are each told once and
+/// silently, the review gate does not wake again for the turn Conn reports, and a failed check still does.
+#[laravel::test(app = app)]
+async fn every_accepted_turn_of_a_manual_task_reaches_its_owner_once(_app: Application) {
+    let task = manual().await;
+    owned_by_a_thread(task).await;
+    let fake = fake("awake").await;
+    owner_events(&fake).await;
+    let turns = |events: &[Told]| {
+        let mut runs: Vec<_> = events.iter().filter_map(|event| event.2.clone()).collect();
+        runs.dedup();
+        runs
+    };
+
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let events = owner_events(&fake).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| event.0 == "state_changed" && !event.1),
+        "{events:?}"
+    );
+    let implementer = turns(&events);
+    assert_eq!(implementer.len(), 1, "{events:?}");
+    assert_eq!(implementer[0].0, "implementer");
+
+    answer(task, &delivery_of(&sha(1))).await;
+    assert!(run_check(task).await.is_none());
+    publish::schedule(fake.host(), task);
+    published_now(&fake, task, &sha(1)).await;
+    let events = owner_events(&fake).await;
+    let reviewer = turns(&events);
+    assert_eq!(reviewer.len(), 1, "{events:?}");
+    assert_eq!(reviewer[0].0, "reviewer");
+    assert!(reviewer[0].1.starts_with(orbit_proto::rpc::REVIEW_THREAD));
+    for (kind, wake, _) in &events {
+        assert_eq!(*wake, kind == "pr_published", "{events:?}");
+    }
+
+    answer(task, &changes_on(&sha(1), "Rename the helper.")).await;
+    assert!(
+        !tasks::transaction(return_findings(task, &sha(1), None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(gate_of(task).await, "review_finished");
+    let events = owner_events(&fake).await;
+    assert_eq!(
+        events.last().unwrap(),
+        &("review_finished".to_owned(), false, None)
+    );
+    assert!(
+        events.iter().all(|event| !event.1 && event.2.is_none()),
+        "{events:?}"
+    );
+
+    step(&fake, task, json!({"action": "implement"}))
+        .await
+        .unwrap();
+    let events = owner_events(&fake).await;
+    assert!(events.iter().all(|event| !event.1), "{events:?}");
+    let correction = turns(&events);
+    assert_eq!(correction.len(), 1, "{events:?}");
+    assert_eq!(correction[0].1, implementer[0].1, "the same conversation");
+    assert_ne!(correction[0].2, implementer[0].2, "another run");
+
+    // A run that failed in Conn is told from there; the Hub only syncs the state.
+    let Some((agent, run)) =
+        store::workflow(task)
+            .await
+            .unwrap()
+            .and_then(|workflow| match workflow.step {
+                Step::Agent(ActiveAgent {
+                    id,
+                    turn: Turn::Accepted { run_id, .. },
+                    ..
+                }) => Some((id, run_id)),
+                _ => None,
+            })
+    else {
+        panic!("the correction runs")
+    };
+    assert_eq!(run, correction[0].2);
+    let failure = TurnFailure::only(TurnFailureReason::Fatal);
+    assert!(
+        failed_turn::end_run(task, &failure, None, Utc::now(), Utc::now())
+            .await
+            .unwrap(),
+        "agent {agent} stopped"
+    );
+    assert_eq!(
+        owner_events(&fake).await,
+        [("turn_failed".to_owned(), false, None)]
+    );
+}

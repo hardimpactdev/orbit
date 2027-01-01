@@ -650,7 +650,14 @@ pub struct TaskDeliver {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskDeliverReply {
     /// Conn Server took the event. `posted`: it woke the thread now. `synced` false: a newer event superseded it.
-    Delivered { posted: bool, synced: bool },
+    /// `attached`: the event's [`crate::conn::DeliveredTask::active_agent`] is a subagent of the thread, so Conn Server
+    /// wakes the thread when that turn ends. An agent or Conn Server from before it never says so.
+    Delivered {
+        posted: bool,
+        synced: bool,
+        #[serde(default)]
+        attached: bool,
+    },
     /// The same event fails again however often it is sent.
     Permanent { code: String, message: String },
     /// Conn Server could not be reached or failed: send the same event again.
