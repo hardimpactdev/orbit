@@ -379,6 +379,8 @@ pub(crate) struct Paused {
     /// Whether that check had no Project command to run.
     pub check_unconfigured: bool,
     pub approved: Option<bool>,
+    /// The redacted failure, conflict or request recorded for a published pull request gate.
+    pub detail: Option<String>,
 }
 
 /// An agent turn that Conn accepted and whose run goes on. One that ended and waits for its thread to settle is no such turn.
@@ -392,7 +394,7 @@ pub(crate) struct RunningTurn {
 /// Where the workflow of a task stands, for its owner.
 #[derive(Debug, Default)]
 pub(crate) struct Standing {
-    pub gate: Option<Paused>,
+    pub gate: Option<Box<Paused>>,
     /// The commit in check, in review, approved or decided on.
     pub commit: Option<Commit>,
     pub turn: Option<RunningTurn>,
@@ -440,12 +442,15 @@ pub(crate) async fn standing(task: i64) -> HostResult<Standing> {
             .and_then(|gate| gate.candidate.as_ref())
             .or(held)
             .cloned(),
-        gate: gate.map(|gate| Paused {
-            kind: gate.kind,
-            since: gate.since,
-            check_clean: gate.check.as_ref().map(CheckOutcome::clean),
-            check_unconfigured: gate.check.as_ref().is_some_and(CheckOutcome::unconfigured),
-            approved: gate.review.as_ref().map(|review| review.approved),
+        gate: gate.map(|gate| {
+            Box::new(Paused {
+                kind: gate.kind,
+                since: gate.since,
+                check_clean: gate.check.as_ref().map(CheckOutcome::clean),
+                check_unconfigured: gate.check.as_ref().is_some_and(CheckOutcome::unconfigured),
+                approved: gate.review.as_ref().map(|review| review.approved),
+                detail: gate.detail.clone(),
+            })
         }),
         turn,
     })
