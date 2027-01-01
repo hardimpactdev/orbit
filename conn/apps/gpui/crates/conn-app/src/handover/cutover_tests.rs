@@ -447,6 +447,7 @@ fn handover_offer_and_started_tolerate_missing_fields() {
     )
     .expect("binding");
     assert!(!binding.focused && !binding.visible);
+    assert!(binding.typed, "unsaid: it may hold text");
     assert_eq!(
         binding.owner,
         PageOwner::Panel {

@@ -278,7 +278,7 @@ fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
         cx.read(|cx| {
             (
                 page.read(cx).current_url(),
-                page.read(cx).has_unsaved_work(),
+                page.read(cx).has_unsaved_work(cx),
             )
         })
     };
@@ -903,7 +903,7 @@ fn a_profile_shows_only_its_own_addon_pages_without_a_thread(cx: &mut TestAppCon
         nick.read(cx, nick.settings(8));
         let back = live_radar(cx, &nick).expect("mounted");
         assert_eq!(back.entity_id(), theirs.entity_id());
-        assert!(cx.read(|cx| back.read(cx).has_unsaved_work()));
+        assert!(cx.read(|cx| back.read(cx).has_unsaved_work(cx)));
         assert!(!page_opens_a_tab(cx, &nick, &mine, "https://seven.test/"));
         assert!(page_opens_a_tab(cx, &nick, &back, "https://eight.test/"));
 
@@ -994,7 +994,7 @@ fn profiles_share_no_panel_session_without_a_thread(cx: &mut TestAppContext) {
             assert_eq!(now.entity_id(), page.entity_id());
             let (session, unsent) = cx.read(|cx| {
                 let page = now.read(cx);
-                (page.session_id(), page.has_unsaved_work())
+                (page.session_id(), page.has_unsaved_work(cx))
             });
             assert_eq!((session, unsent), (Some(known.0), holds), "{urls:?}");
             for known in [&of_seven, &of_eight] {
@@ -1061,7 +1061,7 @@ fn a_pull_request_draft_holds_its_page(cx: &mut TestAppContext) {
         app.select_thread(THREAD, cx);
     });
     assert_eq!(route_of(cx, &page), "/#/pull-requests/app/7");
-    assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+    assert!(cx.read(|cx| page.read(cx).has_unsaved_work(cx)));
     assert_eq!(hub.writes(), writes + 3, "only nick wrote");
 
     // Its next document has no text any more.
@@ -1110,7 +1110,7 @@ fn a_remote_close_spares_a_pull_request_draft(cx: &mut TestAppContext) {
             if draft {
                 let still = mission_control(cx, &studio, &owner);
                 assert_eq!(still.entity_id(), page.entity_id(), "{case}");
-                assert!(cx.read(|cx| still.read(cx).has_unsaved_work()), "{case}");
+                assert!(cx.read(|cx| still.read(cx).has_unsaved_work(cx)), "{case}");
             }
             let kinds = |tabs: &ThreadTabs| -> Vec<_> {
                 tabs.tabs.iter().map(|tab| tab.kind.name()).collect()
@@ -1392,7 +1392,7 @@ fn legacy_pr_tab_restore_moves_an_untouched_live_page(cx: &mut TestAppContext) {
         assert_eq!(place(cx, &studio, &owner), Destination::route(route));
         assert_eq!(route_of(cx, &page) == route, !typed, "{case}");
         assert_eq!(
-            cx.read(|cx| page.read(cx).has_unsaved_work()),
+            cx.read(|cx| page.read(cx).has_unsaved_work(cx)),
             typed,
             "{case}"
         );
@@ -1720,7 +1720,7 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         takes_over(cx, &page, &format!("{ORBIT_URL}/#/pull-requests/app/7"));
         studio.hear(cx);
         assert_eq!(route_of(cx, &page), at, "the document is not sent anywhere");
-        assert!(cx.read(|cx| page.read(cx).has_unsaved_work()));
+        assert!(cx.read(|cx| page.read(cx).has_unsaved_work(cx)));
         assert!(
             studio.tabs(cx, &owner).contains(&addon(ORBIT)),
             "closed: {closed}"

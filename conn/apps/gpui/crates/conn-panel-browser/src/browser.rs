@@ -1371,6 +1371,7 @@ impl BrowserPanel {
         // A new document has no focused field yet; its watcher reports one once the bridge is in.
         self.inline_logins.reset();
         let by_itself = self.page_use.document_started();
+        self.forget_text();
         self.leaving = None;
         if let Some(url) = self.moved_to.take().filter(|_| by_itself) {
             // The form went without the user, on a timer or a sign-out.
@@ -2474,7 +2475,7 @@ impl BrowserPanel {
         if self.leaving.is_none() && same_address(&normalize_url(url), &self.current_url()) {
             self.page_use.follow();
             self.moved_to = None;
-        } else if self.page_use.is_unsaved() {
+        } else if self.has_unsaved_text() {
             self.page_use.stay_behind();
             self.moved_to = Some(normalize_url(url));
         } else {
@@ -2533,11 +2534,24 @@ impl BrowserPanel {
     #[must_use]
     pub fn has_unsaved_text(&self) -> bool {
         self.page_use.is_unsaved()
+            || self
+                .handover_page()
+                .is_some_and(|page| crate::handover_queue::may_hold_text(page.page))
     }
 
-    /// The page that was taken over ([`Self::take_over`]) holds text typed into it before.
-    pub fn typed_before(&mut self) {
-        self.page_use.typed_before();
+    /// Whether the page holds typed text now, for GO: what the queue still gets is its own to tell.
+    #[must_use]
+    pub fn holds_text(&self) -> bool {
+        self.page_use.is_unsaved()
+            || self
+                .handover_page()
+                .is_some_and(|page| crate::handover_queue::holds_text(page.page))
+    }
+
+    fn forget_text(&self) {
+        if let Some(page) = self.handover_page() {
+            crate::handover_queue::forget_text(page.page);
+        }
     }
 
     /// Stands in for typing into the page, which a test has no view for.
@@ -2640,6 +2654,7 @@ impl BrowserPanel {
             }
             Navigation::Restore => PageUse::default(),
         };
+        self.forget_text();
         self.moved_to = None;
         self.leaving = self.view.borrow().as_ref().map(BrowserView::url);
         self.url = target;

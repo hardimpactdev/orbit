@@ -587,7 +587,7 @@ impl ConnMacApp {
         match surface {
             PanelSurface::Kind(RightPanelTab::Addon(id)) => panel
                 .web_page_of(owner, id)
-                .and_then(|host| web_work(host.read(cx)))
+                .and_then(|host| web_work(host, cx))
                 .or_else(|| {
                     // What it had before a restart, and did not show since.
                     let scope = self.tab_sync.page_scope();

@@ -721,6 +721,11 @@ impl ConnMacApp {
     /// The old process is gone: every window takes over its pages. A page whose panel no window
     /// has is let go: it shows nowhere else.
     fn mount_carried_pages(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(pages) = &self.panel_windows.carried {
+            // Of every page, one of a thread's panel included.
+            let typed = pages.bindings.iter().filter(|binding| binding.typed);
+            conn_panel_browser::handover_queue::note_text(typed.map(|binding| binding.page));
+        }
         self.hand_out_carried_pages(cx);
         let Some(pages) = self.panel_windows.carried.take() else {
             return;

@@ -1291,7 +1291,7 @@ impl RightPanel {
                 .is_some_and(|browser| browser.read(cx).has_unsaved_text()),
             PanelSurface::Kind(tab) => surface_addon_id(tab).is_some_and(|id| {
                 self.addon_host_of(owner, id)
-                    .is_some_and(|host| host.read(cx).has_unsaved_work())
+                    .is_some_and(|host| host.read(cx).has_unsaved_work(cx))
             }),
             // Closing these only closes a view.
             PanelSurface::File(_) | PanelSurface::OrbitDocument(_) => false,

@@ -760,7 +760,7 @@ impl ConnMacApp {
 
     /// The handover was called off: this app takes clicks and writes again (what changed while it
     /// had handed over, too), and stays.
-    fn go_on(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn go_on(&mut self, cx: &mut Context<'_, Self>) {
         handover::take_clicks_again();
         handover::set_handed_over(false);
         self.announce_panel_groups();

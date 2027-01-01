@@ -115,10 +115,15 @@ pub(crate) struct HandoverPageBinding {
     /// The page shows in the right panel or in its window (observed before READY).
     #[serde(default)]
     pub(crate) visible: bool,
-    /// Text was typed into it, of a Browser in a window. The ledger of sessions tells it of a web
-    /// panel.
-    #[serde(default)]
+    /// It holds text that was typed into it. The copy that takes the page over cannot see that.
+    #[serde(default = "may_be_typed")]
     pub(crate) typed: bool,
+}
+
+/// A copy that does not say whether a page holds text leaves it open. Then it does: an agent that is
+/// refused to close the page loses nothing, and text that is closed is lost.
+fn may_be_typed() -> bool {
+    true
 }
 
 /// `offer.json`.

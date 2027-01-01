@@ -761,6 +761,73 @@ fn the_pages_of_another_profile_change_over_too(cx: &mut TestAppContext) {
     assert_eq!(stage.host.pages(), 2);
 }
 
+/// A web panel without a bridge has no session that could remember its text. It is typed into before
+/// the update, and neither it nor its group closes for an agent after it, by the ids from before.
+#[gpui_kit::test]
+fn the_text_of_a_panel_without_a_bridge_changes_over(cx: &mut TestAppContext) {
+    let register = |copy: &mut Copy| {
+        let rows = json!([{"id": "plain", "name": "Plain", "driver": "orbit",
+                           "url": "https://plain.test/"}]);
+        let fetch = crate::orbit_sync::tests::panel_fetch(1, 2, rows);
+        copy.update(|app, _, cx| app.apply_orbit_profile_fetch_for_test(fetch, cx));
+        copy.turn();
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stage = Stage::new(&temp);
+    let mut old = Old::start(cx, &stage);
+    register(&mut old);
+    let group = old.open(RightPanelTab::Addon("plain".to_owned()));
+    old.until("its page", |old| old.pages().len() == 1);
+    let window = old.window(&group);
+    let plain = window.panels[0].clone();
+    let page = PageId(old.pages()[0].1);
+    let focused = window.view.clone();
+    old.cx
+        .update_window(window.handle, |_, handle, cx| {
+            handle.activate_window();
+            let page = focused.read(cx).web_page_for_test(&plain);
+            page.expect("its page")
+                .update(cx, |page, cx| page.focus_page(handle, cx));
+        })
+        .expect("its window");
+    old.turn();
+    old.press(&group);
+    // A Browser beside it shows, with nothing in it.
+    let target = WindowTarget::Group(group.clone());
+    old.update(|app, _, cx| app.open_in_window(RightPanelTab::Browser, &target, cx));
+    old.turn();
+    old.page_of_panel(&group, 1);
+    let pages = old.pages();
+    assert_eq!(pages.len(), 2);
+
+    let channel = old.prewarm();
+    let (ids, asked) = (pages, group);
+    let new = launch(&stage, &channel, register, move |new| {
+        new.until("its pages", |new| new.pages().len() == 2);
+        assert_eq!(new.pages(), ids);
+        [plain.as_str(), asked.as_str()].map(|id| {
+            let frame = json!({
+                "requestId": "r", "threadId": "t", "panel": "addon", "focusWindow": false,
+                "groupAction": {"kind": "close", "id": id},
+            });
+            let frame = conn_contract::from_json(frame).expect("a request");
+            let reply =
+                new.update(|app, _, cx| app.dispatch_group_action_for_test(frame, None, cx));
+            let answer = new.cx.foreground_executor().block_test(reply);
+            let answer = answer.expect("an answer").response.panel;
+            let names = |error: String| error.contains(plain.as_str()) && error.contains("typed");
+            (answer.error.is_some_and(names), new.pages() == ids)
+        })
+    });
+    old.ready();
+    old.click();
+    assert!(old.finish(|_| {}), "the new copy took over");
+    let kept = new.join().expect("the new copy").expect("it took over");
+    assert_eq!(kept, [(true, true); 2], "refused by name, every page there");
+    assert_eq!(stage.host.typed(page), old.typed);
+    assert_eq!(stage.host.controller(page), Some(NEW));
+}
+
 /// An agent's call never ends, so the update gives up before it seals a page: what was typed
 /// meanwhile reaches the old page, once and in order.
 #[gpui_kit::test]

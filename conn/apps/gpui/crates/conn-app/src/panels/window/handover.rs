@@ -49,8 +49,6 @@ struct CarriedPage {
     page: u64,
     /// It had its window's keyboard.
     focused: bool,
-    /// It holds typed text.
-    typed: bool,
     /// Its newest Observer frame.
     image: Option<Arc<RenderImage>>,
 }
@@ -60,7 +58,6 @@ pub(super) struct LeftPage {
     pub(super) host: ProcessIncarnation,
     pub(super) page: PageId,
     pub(super) focused: bool,
-    pub(super) typed: bool,
 }
 
 /// What a window holds that an update by itself would cut off.
@@ -85,9 +82,14 @@ impl Page {
         }
     }
 
-    /// Whether a Browser's page holds typed text.
-    fn has_text(&self, cx: &App) -> bool {
-        matches!(self, Self::Browser(page) if page.read(cx).has_unsaved_text())
+    fn holds_text(&self, cx: &App) -> bool {
+        match self {
+            Self::Browser(page) => page.read(cx).holds_text(),
+            Self::Web { host, .. } => host.read(cx).holds_text(cx),
+            #[cfg(feature = "panel-database")]
+            Self::Database(_) => false,
+            Self::Device(_) => false,
+        }
     }
 
     fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
@@ -158,7 +160,7 @@ impl PanelWindow {
                 page: live.page.0,
                 focused: visible && page.has_keyboard(window, cx),
                 visible,
-                typed: page.has_text(cx),
+                typed: page.holds_text(cx),
             };
             Some((binding, live))
         };
@@ -281,7 +283,6 @@ impl PanelWindow {
                     panel: panel.clone(),
                     page: binding.page,
                     focused: binding.focused,
-                    typed: binding.typed,
                     image,
                 },
             );
@@ -357,7 +358,6 @@ impl PanelWindow {
             host: carried.host?,
             page: PageId(page.page),
             focused: page.focused,
-            typed: page.typed,
         })
     }
 

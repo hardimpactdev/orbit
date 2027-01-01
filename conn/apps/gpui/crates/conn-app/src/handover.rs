@@ -1147,6 +1147,7 @@ impl TestHandover {
         TEST_INCOMING.with(|incoming| incoming.set(false));
         TEST_PREWARM.with(|prewarm| prewarm.set(false));
         TEST_PANEL_SUBSCRIPTIONS.with(|count| count.set(0));
+        conn_panel_browser::handover_queue::forget_texts_for_test();
         let flags = flags();
         flags.taken_over.store(false, Ordering::Release);
         flags.handed_over.store(false, Ordering::Release);

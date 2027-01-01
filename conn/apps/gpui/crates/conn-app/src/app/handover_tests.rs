@@ -1797,6 +1797,130 @@ mod windows {
         assert_eq!(listed(&mut new).0, []);
     }
 
+    /// Panel `id` or its group holds text: an agent closes neither, hears which panel it is, and every
+    /// page stays.
+    fn keeps_its_text(copy: &mut Copy<'_>, group: &WindowGroupId, id: &WindowPanelId, case: &str) {
+        let pages = copy.pages();
+        for target in [id.as_str(), group.as_str()] {
+            let close = serde_json::json!({"kind": "close", "id": target});
+            let answer = agent_asks(copy, &close);
+            let error = answer.response.panel.error;
+            let error = error.unwrap_or_else(|| panic!("{case}: {target} closed"));
+            assert!(
+                error.contains(id.as_str()) && error.contains("typed"),
+                "{case}: {error}"
+            );
+            assert_eq!(copy.pages(), pages, "{case}");
+        }
+    }
+
+    /// The first edit of a page is made while it changes over, in the window of the new copy, and
+    /// nothing after it. Whichever copy ends up with the page knows that it holds text. Keys that
+    /// change no text say nothing, and a page that got none can be closed.
+    #[gpui_kit::test]
+    fn a_first_edit_during_a_handover_keeps_its_page_open(
+        old_cx: &mut TestAppContext,
+        new_cx: &mut TestAppContext,
+    ) {
+        let closes = |copy: &mut Copy<'_>, group: &WindowGroupId, case: &str| {
+            let close = serde_json::json!({"kind": "close", "id": group.as_str()});
+            let answer = agent_asks(copy, &close);
+            let window_closed = true;
+            let closed = conn_contract::source::PanelGroupAnswer::Closed { window_closed };
+            assert_eq!(answer.group_answer, Some(closed), "{case}");
+        };
+        for (key, edits) in [
+            ("cmd-v", true),
+            ("b", true),
+            ("backspace", true),
+            ("cmd-c", false),
+            ("left", false),
+        ] {
+            let world = World::new();
+            let mut old = Copy::outgoing(old_cx, world.dir());
+            let (clean, _) = old.open(11, (81, frame(100.0)));
+            let (edited, panel) = old.open(21, (82, frame(200.0)));
+            let (window, view) = old.window(&edited);
+            old.cx
+                .update_window(window, |_, window, cx| {
+                    window.activate_window();
+                    let page = view.read(cx).browser_for_test(&panel).expect("its page");
+                    page.update(cx, |page, cx| page.focus_page(window, cx));
+                })
+                .expect("its window");
+            old.cx.run_until_parked();
+            old.offer(&world.channel);
+            let go = old.go(&world.channel);
+            drop(old);
+
+            let mut new = Copy::incoming(new_cx, world.dir(), &world.channel);
+            new.observe(&Arc::default());
+            new.reveal(&go, &world.channel);
+            let (window, view) = new.window(&edited);
+            let exiting = handover::hold_lock(&world.channel, handover::OUTGOING_LOCK).ok();
+            new.commit(&world.channel);
+            assert!(handover::outgoing_alive(), "it is slow to exit");
+            new.cx
+                .update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(view.read(cx).stand_in_focused_for_test(window));
+                    let mut keystroke = gpui_kit::Keystroke::parse(key).expect("a key");
+                    // As macOS sends a letter.
+                    keystroke.key_char = (key.len() == 1).then(|| key.to_owned());
+                    let event = gpui_kit::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    let event = gpui_kit::InputEvent::to_platform_input(event);
+                    window.dispatch_event(event, cx);
+                })
+                .expect("its window");
+            new.wait(Duration::from_millis(50));
+            drop(exiting);
+            new.wait(Duration::from_millis(100));
+            assert!(!handover::outgoing_alive());
+            new.draw();
+            new.wait(Duration::from_millis(100));
+            let case = format!("{key} in the new copy");
+            closes(&mut new, &clean, &case);
+            if edits {
+                keeps_its_text(&mut new, &edited, &panel, &case);
+            } else {
+                closes(&mut new, &edited, &case);
+            }
+        }
+
+        // The same paste, and the handover is called off: the old copy delivers it.
+        struct Back;
+        impl cutover::OutgoingPages for Back {
+            fn take_back(&self) -> bool {
+                true
+            }
+            fn deliver(&self, _: &[handover_queue::QueuedRecord]) -> bool {
+                true
+            }
+            fn finalize(&self, _: u64) {}
+        }
+        let world = World::new();
+        let mut old = Copy::outgoing(old_cx, world.dir());
+        let (clean, _) = old.open(11, (81, frame(100.0)));
+        let (edited, panel) = old.open(21, (82, frame(200.0)));
+        old.offer(&world.channel);
+        old.go(&world.channel);
+        let paste = QueuedInput::Edit {
+            command: handover_queue::proto_edit_command(conn_web::EditCommand::Paste),
+        };
+        handover_queue::append(&world.channel, 7, PageId(21), &paste).expect("queued");
+        // Agents may call again before the pages are back.
+        old.update(|app, _, cx| app.go_on(cx));
+        keeps_its_text(&mut old, &edited, &panel, "on its way back");
+        assert!(cutover::give_back(&world.channel, &Back, 7, handover::POLL));
+        old.update(|app, _, cx| app.fail_handover(cx));
+        keeps_its_text(&mut old, &edited, &panel, "back in the old copy");
+        closes(&mut old, &clean, "back in the old copy");
+    }
+
     /// After GO the old copy announces no windows any more, on no server, and does again once the
     /// handover is called off.
     #[gpui_kit::test]

@@ -218,7 +218,7 @@ impl Page {
     fn work(&self, cx: &App) -> Option<&'static str> {
         match self {
             Self::Browser(page) => page.read(cx).has_unsaved_text().then_some(TYPED_TEXT),
-            Self::Web { host, .. } => web_work(host.read(cx)),
+            Self::Web { host, .. } => web_work(host, cx),
             #[cfg(feature = "panel-database")]
             Self::Database(page) => page.read(cx).work_in_general(cx).map(database_work),
             Self::Device(_) => None,
@@ -267,11 +267,12 @@ fn device_view(shown: bool) -> DeviceView {
 }
 
 /// What closing the web page of `host` would lose or cut off.
-pub(crate) fn web_work(host: &WebPanelHost) -> Option<&'static str> {
+pub(crate) fn web_work(host: &Entity<WebPanelHost>, cx: &App) -> Option<&'static str> {
+    let host = host.read(cx);
     if host.busy() {
         Some(RUNNING_CALL)
     } else {
-        host.has_unsaved_work().then_some(TYPED_TEXT)
+        host.has_unsaved_work(cx).then_some(TYPED_TEXT)
     }
 }
 
@@ -928,9 +929,6 @@ impl PanelWindow {
             };
             browser.update(cx, |browser, cx| {
                 browser.take_over(left.host, left.page, url, left.focused, cx);
-                if left.typed {
-                    browser.typed_before();
-                }
             });
         }
         Page::Browser(browser)
