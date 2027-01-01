@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Compared, Count, Metric, Period, Reason, Series, Window};
+use super::{Compared, Count, Metric, Period, Reason, Series, Window, misfit};
 
 /// The most Routes of a question. One that reaches more is not asked, and its answer is [`Reason::TooLarge`].
 pub const MAX_ROUTES: usize = 1000;
@@ -151,42 +151,30 @@ impl Reply {
     #[must_use]
     pub fn fault(&self, query: &Query) -> Option<Reason> {
         let expected = Self::gap(query, Reason::Unavailable);
-        let size = |reply: &Self| {
-            let buckets = reply.series.iter();
-            let buckets = buckets.map(|one| one.buckets.len() + one.earlier.len());
-            (reply.series.len(), buckets.sum::<usize>())
-        };
-        let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
         let Domains {
             found,
             more,
             reasons,
         } = &self.domains;
-        if series > most_series || buckets > most_buckets || found.len() > MAX_DOMAINS {
+        if found.len() > MAX_DOMAINS {
             return Some(Reason::TooLarge);
         }
         let same = (self.period, self.current, self.previous)
-            == (expected.period, expected.current, expected.previous)
-            && self
-                .series
-                .iter()
-                .map(Series::shape)
-                .eq(expected.series.iter().map(Series::shape));
+            == (expected.period, expected.current, expected.previous);
         let reached: BTreeSet<_> = query.routes.iter().map(|one| one.id).collect();
         let own: BTreeSet<_> = found.iter().map(|one| one.id).collect();
         // Every Route is listed while there is room, unless the requests could not be read at all.
         let all =
             found.len() == reached.len().min(MAX_DOMAINS) && *more == (reached.len() > MAX_DOMAINS);
         let none = found.is_empty() && !more && !reasons.is_empty();
-        let sound = self.series.iter().all(Series::sound)
-            && own.len() == found.len()
+        let sound = own.len() == found.len()
             && own.is_subset(&reached)
             && (all || none)
             && (reasons.is_empty() || !reached.is_empty())
             && found.iter().all(|one| {
                 one.requests.sound(Metric::Requests) && one.failed.sound(Metric::Requests)
             });
-        (!same || !sound).then_some(Reason::Unavailable)
+        misfit(&self.series, &expected.series).or((!same || !sound).then_some(Reason::Unavailable))
     }
 }
 

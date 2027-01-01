@@ -24,7 +24,7 @@ pub(super) const TIMES: [Probe; 7] = [
     Probe::LastHour,
 ];
 
-/// The label that the Hub gives to every kind after the first ones.
+/// The label that the Hub gives to every kind, command, caller or schedule after the first ones.
 const OTHER: &str = "other";
 
 /// The times of one window.
@@ -193,7 +193,12 @@ impl Counted {
             p50: time(&|times| times.quantile(kind, 0.5)),
             p95: time(&|times| times.quantile(kind, 0.95)),
         });
-        let (found, more) = first(found);
+        let (found, more) = first(found.collect(), MAX_KINDS, |one| Rank {
+            name: one.kind.clone(),
+            finished: &one.finished,
+            failed: &one.failed,
+            slowest: Some(&one.p95),
+        });
         let unread = [
             numbers.err(),
             times.as_ref().and_then(|all| all.as_ref().err().copied()),
@@ -223,30 +228,45 @@ impl Counted {
     }
 }
 
-/// The first of the kinds in `all` of which anything finished, and whether there are more. Those with most failures in the current
-/// window come first, then the ones with the highest 95th percentile, then those that finished most often, and then the name decides.
-/// What the Hub counts as `other` is no kind of its own and comes last.
-fn first(all: impl Iterator<Item = KindResults>) -> (Vec<KindResults>, bool) {
+/// What decides the place of one in a list.
+pub(super) struct Rank<'a> {
+    pub(super) name: String,
+    pub(super) finished: &'a Compared,
+    pub(super) failed: &'a Compared,
+    /// The time that says how slow it was, if it has any.
+    pub(super) slowest: Option<&'a Compared>,
+}
+
+/// The first `most` of those in `all` of which anything finished, and whether there are more. Those with most failures in the
+/// current window come first, then the slowest, then those that finished most often, and then the name decides. What the Hub counts
+/// as `other` is no name of its own and comes last.
+pub(super) fn first<T>(
+    mut all: Vec<T>,
+    most: usize,
+    rank: impl Fn(&T) -> Rank<'_>,
+) -> (Vec<T>, bool) {
     let known = |both: &Compared| {
         let values = [both.current.value, both.previous.value];
         values.into_iter().flatten().any(|value| value > 0.0)
     };
-    let mut found: Vec<_> = all
-        .filter(|one| known(&one.finished) || known(&one.p95))
-        .collect();
-    // The estimates of the same number of failures differ in their fractions.
-    let failures = |one: &KindResults| one.failed.current.value.unwrap_or(0.0).round();
-    let slowest = |one: &KindResults| one.p95.current.value.unwrap_or(-1.0);
-    let finished = |one: &KindResults| one.finished.current.value.unwrap_or(0.0);
-    found.sort_by(|one, other| {
-        let order = (one.kind == OTHER).cmp(&(other.kind == OTHER));
-        order
-            .then(failures(other).total_cmp(&failures(one)))
-            .then(slowest(other).total_cmp(&slowest(one)))
-            .then(finished(other).total_cmp(&finished(one)))
-            .then_with(|| one.kind.cmp(&other.kind))
+    all.retain(|one| {
+        let rank = rank(one);
+        known(rank.finished) || rank.slowest.is_some_and(known)
     });
-    let more = found.len() > MAX_KINDS;
-    found.truncate(MAX_KINDS);
-    (found, more)
+    let value = |both: &Compared, unknown| both.current.value.unwrap_or(unknown);
+    all.sort_by(|one, other| {
+        let (one, other) = (rank(one), rank(other));
+        let slowest = |rank: &Rank| rank.slowest.map_or(-1.0, |time| value(time, -1.0));
+        // The estimates of the same number of failures differ in their fractions.
+        let failures = |rank: &Rank| value(rank.failed, 0.0).round();
+        let order = (one.name == OTHER).cmp(&(other.name == OTHER));
+        order
+            .then(failures(&other).total_cmp(&failures(&one)))
+            .then(slowest(&other).total_cmp(&slowest(&one)))
+            .then(value(other.finished, 0.0).total_cmp(&value(one.finished, 0.0)))
+            .then_with(|| one.name.cmp(&other.name))
+    });
+    let more = all.len() > most;
+    all.truncate(most);
+    (all, more)
 }

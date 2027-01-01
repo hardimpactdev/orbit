@@ -11,25 +11,28 @@ use super::*;
 const PATH: &str = "/api/v1/insights/routes";
 const KIND: &str = rpc::kind::METRICS_ROUTES;
 /// The reader, who runs nothing.
-const READER: &str = "reader";
-const READER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 20);
+pub(super) const READER: &str = "reader";
+pub(super) const READER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 20);
 
 /// Whether the agent of [`testing_routes`] knows the question.
-struct Knows(Arc<AtomicBool>);
+pub(super) struct Knows(pub(super) Arc<AtomicBool>);
 
 /// An agent that counted as many requests for each Route as its ID, or one from before the question.
-fn testing_routes() -> Application {
+pub(super) fn testing_routes() -> Application {
     let knows = Arc::new(AtomicBool::new(true));
     let known = Arc::clone(&knows);
     let builder = crate::app::testing_builder(move |state| {
         let known = Arc::clone(&known);
         let agent = Agent::new(move |kind, params| {
-            if kind != KIND {
+            if ![KIND, rpc::kind::METRICS_RUNS].contains(&kind) {
                 return Ok(json!({}));
             }
             if !known.load(Ordering::Relaxed) {
-                let refused = "no call metrics.routes synthetic-hunter2";
+                let refused = "no such call synthetic-hunter2";
                 return Err(orbit_proto::ActionError::coded("rpc.unknown", refused));
+            }
+            if kind != KIND {
+                return Ok(super::runs::told(params));
             }
             let query: Query = serde_json::from_value(params.clone()).unwrap();
             Ok(serde_json::to_value(told(&query)).unwrap())
@@ -65,7 +68,7 @@ fn told(query: &Query) -> Reply {
     })
 }
 
-async fn place_metrics() {
+pub(super) async fn place_metrics() {
     db::sql(
         "INSERT INTO metrics_stack (id, node, domain, deployment, readiness)
          VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'synthetic', 'ready')",
@@ -99,7 +102,7 @@ async fn add_route(
     id
 }
 
-async fn grant(node: &str) {
+pub(super) async fn grant(node: &str) {
     let granted = db::access::add_grant(READER, node, Utc::now()).await;
     assert!(granted.unwrap(), "{node}");
 }

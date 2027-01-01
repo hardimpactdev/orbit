@@ -20,8 +20,8 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
-    BranchRules, CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueError, QueueState,
-    Refresh, RepositoryClient, RequiredCheck, Ruleset,
+    BranchRules, CheckRun, CommitStatus, DraftOrigin, DraftState, Error, PullRequest, QueueError,
+    QueueState, Refresh, RepositoryClient, RequiredCheck, Ruleset,
 };
 
 mod attribution;
@@ -502,21 +502,39 @@ impl Repository {
         if !self.looks_like_app(pull) {
             return Ok(Author::Other);
         }
-        let bot = if let Some(&bot) = self.bot.get() {
-            bot
-        } else {
-            let bot = self
-                .github
-                .app_bot(&self.app_slug)
-                .await
-                .map_err(github_error)?;
-            *self.bot.get_or_init(|| bot.id)
-        };
+        let bot = self.app_bot_id().await?;
         Ok(if bot == pull.user.id {
             Author::App
         } else {
             Author::Other
         })
+    }
+
+    /// The Project's GitHub App bot account ID, cached per connection.
+    async fn app_bot_id(&self) -> HostResult<u64> {
+        if let Some(&bot) = self.bot.get() {
+            return Ok(bot);
+        }
+        let bot = self
+            .github
+            .app_bot(&self.app_slug)
+            .await
+            .map_err(github_error)?;
+        Ok(*self.bot.get_or_init(|| bot.id))
+    }
+
+    /// Whether an open, App-authored draft pull request is owned by Orbit's App bot rather than converted to draft
+    /// by a person or another actor on GitHub.
+    pub(super) async fn bot_owned_draft(&self, pull: &PullRequest) -> HostResult<bool> {
+        if !pull.draft || self.author(pull).await? != Author::App {
+            return Ok(false);
+        }
+        let bot_id = self.app_bot_id().await?;
+        match self.github.draft_origin(pull).await.map_err(github_error)? {
+            DraftOrigin::ConvertedByBot(id) => Ok(id == bot_id),
+            DraftOrigin::OpenedAsDraft => Ok(true),
+            DraftOrigin::External | DraftOrigin::Ready => Ok(false),
+        }
     }
 
     /// Whether the author's type and login are the App bot's, before its ID is checked.

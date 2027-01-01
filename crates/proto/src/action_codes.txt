@@ -803,6 +803,7 @@ metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
 metrics.routes
+metrics.runs
 metrics.task_facts
 metrics.task_facts_failed
 metrics.task_report

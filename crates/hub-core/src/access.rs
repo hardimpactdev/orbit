@@ -652,6 +652,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "insights/dashboard" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
         // So does the read of the requests to Routes, which holds only the Routes that the caller reaches.
         "insights/routes" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // And the read of the runs of schedules, which holds only the schedules that the caller reaches.
+        "insights/schedules" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // Nobody else may list all commands (`activity:list`), and a part of their counts would tell of the rest.
+        "insights/activity" => Scope::Hub,
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
@@ -900,6 +904,15 @@ pub async fn reached_routes(
 ) -> db::Result<(bool, Vec<(orbit_proto::dashboard::routes::Route, String)>)> {
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     Ok((fleet, adb::routes(caller.node_id, fleet).await?))
+}
+
+/// The counted schedules whose runs `caller` may read, and whether that is all of them ([`adb::schedules`]).
+pub async fn reached_schedules(
+    state: &AppState,
+    caller: &Caller,
+) -> db::Result<(bool, Vec<adb::Scheduled>)> {
+    let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
+    Ok((fleet, adb::schedules(caller.node_id, fleet).await?))
 }
 
 /// Whether `caller` is the node `serving` or holds a grant to it.

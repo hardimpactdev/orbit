@@ -31,8 +31,6 @@ async fn the_bus_takes_everything_a_node_may_tell_or_ask_the_hub_over_nats(app: 
     let mut endpoints = BTreeSet::new();
     for subject in &publish {
         match subject.strip_prefix("alt.agent.a.") {
-            // An order's result. Over the bus it is the answer to the order, which the Hub sends.
-            Some("receipts") => {}
             Some(endpoint) => {
                 assert!(ask::for_endpoint(endpoint).is_some(), "{subject}");
                 endpoints.insert(endpoint);

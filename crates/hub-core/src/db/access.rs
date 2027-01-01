@@ -220,6 +220,68 @@ pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<(Route, String)
     routes.collect()
 }
 
+/// What a counted schedule is, for whoever may read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scheduled {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub target: ScheduleTarget,
+    /// The slug of the Project, or the name of the node.
+    pub place: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleTarget {
+    Node(uuid::Uuid),
+    Instance(i64),
+    /// The Hub starts its runs itself.
+    Project(i64),
+}
+
+/// The schedules whose runs node `consumer` may read, of those that have counters of their own: all of the `fleet`, or else those of
+/// the Instances that it has a grant to read, and those on itself and on the nodes that it has a grant to. Who reads the runs of a
+/// Project schedule needs Hub access, so only the fleet has these.
+pub async fn schedules(consumer: NodeId, fleet: bool) -> Result<Vec<Scheduled>> {
+    let rows = sql(
+        "WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?1),
+              counted AS (SELECT label_1 AS id FROM counter_labels WHERE family = 'schedule')
+         SELECT s.id, s.name, s.node, s.instance_id, NULL, COALESCE(n.name, p.slug)
+         FROM schedules s JOIN counted c ON c.id = s.id LEFT JOIN nodes n ON n.id = s.node
+         LEFT JOIN instances i ON i.id = s.instance_id LEFT JOIN projects p ON p.id = i.project_id
+         WHERE ?2
+            OR s.node = ?1 OR s.node IN granted
+            OR (i.node IN granted AND (i.worker_node IS NULL OR i.worker_node IN granted))
+         UNION ALL
+         SELECT s.id, s.name, NULL, NULL, p.id, p.slug
+         FROM project_schedules s JOIN counted c ON c.id = s.id JOIN projects p ON p.id = s.project_id
+         WHERE ?2
+         ORDER BY 1",
+    )?
+    .bind(consumer.to_string())
+    .bind(fleet)
+    .select()
+    .await?;
+    let id = |text: String| {
+        uuid::Uuid::parse_str(&text)
+            .map_err(|_| laravel::Error::msg("the identity of a schedule is unreadable"))
+    };
+    let schedules = rows.iter().map(|row| {
+        let target = match (row.try_get(2)?, row.try_get(3)?, row.try_get(4)?) {
+            (Some(node), ..) => ScheduleTarget::Node(id(node)?),
+            (_, Some(instance), _) => ScheduleTarget::Instance(instance),
+            (.., Some(project)) => ScheduleTarget::Project(project),
+            _ => return Err(laravel::Error::msg("a schedule has no target")),
+        };
+        Ok(Scheduled {
+            id: id(row.try_get(0)?)?,
+            name: row.try_get(1)?,
+            target,
+            place: row.try_get(5)?,
+        })
+    });
+    schedules.collect()
+}
+
 /// [`holds_grant`] for the nodes called `consumer` and `serving` now.
 pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
     match (

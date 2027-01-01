@@ -91,6 +91,24 @@ pub enum DraftState {
     Ready,
 }
 
+/// Who put a pull request into its current draft state, read from GitHub's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "callers must decide every draft origin explicitly"
+)]
+pub enum DraftOrigin {
+    /// The pull request is not a draft on GitHub.
+    Ready,
+    /// The latest draft transition on GitHub was `ConvertToDraftEvent` by a GitHub App bot with this account ID.
+    ConvertedByBot(u64),
+    /// The pull request is a draft with no `ConvertToDraftEvent` or `ReadyForReviewEvent` on its timeline
+    /// (it has been a draft since it was opened).
+    OpenedAsDraft,
+    /// The latest draft transition was by a person, deleted account, or non-bot actor (or was unreadable).
+    External,
+}
+
 /// A client for one repository. The caller supplies the installation token minted by the Hub's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Clone)]
@@ -964,6 +982,88 @@ impl RepositoryClient {
             return Err(Error::Response);
         }
         Ok(())
+    }
+
+    /// Reads who put `pull` into its current draft state from GitHub's timeline.
+    ///
+    /// # Errors
+    /// Returns an error if GitHub refuses the query or returns a missing/unusable payload.
+    pub async fn draft_origin(&self, pull: &PullRequest) -> Result<DraftOrigin> {
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<Node>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Node {
+            is_draft: bool,
+            timeline_items: Timeline,
+        }
+        #[derive(Deserialize)]
+        struct Timeline {
+            nodes: Vec<Option<Event>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum Event {
+            #[serde(rename = "ConvertToDraftEvent")]
+            ConvertToDraft { actor: Option<Actor> },
+            #[serde(rename = "ReadyForReviewEvent")]
+            ReadyForReview {},
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum Actor {
+            Bot {
+                #[serde(rename = "databaseId")]
+                database_id: Option<u64>,
+            },
+            #[serde(other)]
+            Other,
+        }
+        let body = QueueRequest {
+            query: "query DraftOrigin($id: ID!) {
+                node(id: $id) { ... on PullRequest {
+                    isDraft
+                    timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT]) {
+                        nodes {
+                            __typename
+                            ... on ConvertToDraftEvent {
+                                actor { __typename ... on Bot { databaseId } }
+                            }
+                        }
+                    }
+                } }
+            }",
+            variables: QueueVariables { id: &pull.node_id },
+        };
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
+        let (_, reply): (_, GraphQlReply<Data>) = self.read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        let node = reply
+            .data
+            .and_then(|data| data.node)
+            .ok_or(Error::Response)?;
+        if !node.is_draft {
+            return Ok(DraftOrigin::Ready);
+        }
+        match node.timeline_items.nodes.last() {
+            None => Ok(DraftOrigin::OpenedAsDraft),
+            Some(Some(Event::ConvertToDraft {
+                actor:
+                    Some(Actor::Bot {
+                        database_id: Some(id),
+                    }),
+            })) => Ok(DraftOrigin::ConvertedByBot(*id)),
+            Some(_) => Ok(DraftOrigin::External),
+        }
     }
 
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.

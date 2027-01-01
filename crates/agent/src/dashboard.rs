@@ -32,6 +32,7 @@ use tokio::{sync::Semaphore, time::Instant};
 mod kinds;
 mod machines;
 pub mod routes;
+pub mod runs;
 
 /// The milliseconds between two scrapes.
 const SCRAPE: i64 = SCRAPE_SECONDS * 1000;
@@ -162,7 +163,13 @@ impl Counter {
             Metric::OperationSeconds => Self::Durations,
             Metric::Tokens => Self::Tokens,
             Metric::UnattributedTokens => Self::UnattributedTokens,
-            Metric::Cpu | Metric::Memory | Metric::Requests => return None,
+            Metric::Cpu
+            | Metric::Memory
+            | Metric::Requests
+            | Metric::Commands
+            | Metric::CommandSeconds
+            | Metric::ScheduleRuns
+            | Metric::ScheduleRunSeconds => return None,
         })
     }
 

@@ -435,6 +435,8 @@
             "pages": [
               "api/insights/dashboard",
               "api/insights/routes",
+              "api/insights/activity",
+              "api/insights/schedules",
               "api/deployment/list"
             ]
           },

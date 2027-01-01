@@ -1,0 +1,191 @@
+---
+title: "insights:schedules"
+sidebarTitle: "insights:schedules"
+openapi: "/openapi.json GET /api/v1/insights/schedules"
+description: "Read the runs of schedules, their failures and the longest run over time, by schedule."
+---
+
+Reads how many runs of your [Schedules](/concepts/schedules) ended in a period, how many of them failed and how long the longest took, next to the period before. Below that it names the schedules behind the numbers.
+
+```bash
+curl -s "$HUB/api/v1/insights/schedules?period=24h"
+```
+
+This caller reaches one Schedule that runs every minute in an Instance, and one that runs once a day on a node.
+
+```json
+{
+  "data": {
+    "period": "24h",
+    "scope": "granted",
+    "start": "2026-12-29T11:00:00Z",
+    "end": "2026-12-30T10:42:05Z",
+    "step_seconds": 3600,
+    "buckets": 24,
+    "last_partial": true,
+    "previous": {"start": "2026-12-28T11:00:00Z", "end": "2026-12-29T10:42:05Z"},
+    "sources": {"metrics": {"status": "available", "reason": null, "observed_at": "2026-12-30T10:41:48Z"}},
+    "series": [
+      {
+        "metric": "schedule_runs",
+        "group": "total",
+        "estimated": true,
+        "current": {
+          "values": [60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 61.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 42.0],
+          "value": 1423.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 61.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 42.0],
+          "value": 1423.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 0, "ratio": 0.0}
+      },
+      {
+        "metric": "schedule_runs",
+        "group": "failed",
+        "estimated": true,
+        "current": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 1.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+          "value": 0.0,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 1, "ratio": null}
+      },
+      {
+        "metric": "schedule_run_seconds",
+        "group": "longest",
+        "estimated": true,
+        "current": {
+          "values": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 702.5, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+          "value": 702.5,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "previous": {
+          "values": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 640.25, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+          "value": 640.25,
+          "coverage": "complete",
+          "reasons": [],
+          "incomplete": []
+        },
+        "change": {"difference": 62.25, "ratio": 0.0972}
+      }
+    ],
+    "schedules": {
+      "found": [
+        {
+          "ref": {"type": "schedule", "id": "6f1d3c52-8a0e-4b7d-9c41-2e5a7b90d318"},
+          "name": "queue-check",
+          "target": {"type": "instance", "id": 42},
+          "place": "shop",
+          "path": null,
+          "finished": {
+            "current": {"value": 1422.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 1422.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": 0.0}
+          },
+          "failed": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 1, "ratio": null}
+          },
+          "longest": {
+            "current": {"value": 5.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 5.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": 0.0}
+          }
+        },
+        {
+          "ref": {"type": "schedule", "id": "c2a94b06-51de-4f3a-8e77-0d1b6c3f9a24"},
+          "name": "nightly-backup",
+          "target": {"type": "node", "id": "5f0c2f3e-6d5b-4a55-9b52-0c7d5c1f7a10"},
+          "place": "app-1",
+          "path": null,
+          "finished": {
+            "current": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": 0.0}
+          },
+          "failed": {
+            "current": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "previous": {"value": 0.0, "coverage": "complete", "reasons": []},
+            "change": {"difference": 0, "ratio": null}
+          },
+          "longest": {
+            "current": {"value": 702.5, "coverage": "complete", "reasons": []},
+            "previous": {"value": 640.25, "coverage": "complete", "reasons": []},
+            "change": {"difference": 62.25, "ratio": 0.0972}
+          }
+        }
+      ],
+      "more": false,
+      "reasons": []
+    }
+  }
+}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). A caller without access to any node gets `403`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `insights-schedules`.
+- **Scope**: With Hub access it is the `fleet`, with the runs that the Hub starts itself for an `operation`, a `task` or a `workflow`. For any other caller it is `granted`: the Schedules of the Instances it can read, which takes a grant to the Instance's node and to its worker's, and those on its own node and on the nodes it has a grant to. The Hub decides this before anything is counted, so `series`, `schedules` and `more` speak of no other schedule.
+- **Time**: `start`, `end`, `previous` and the buckets are those of [`insights:dashboard`](/api/insights/dashboard#behavior). A run counts when it ends.
+- **Execution**: Reads only. The Hub asks the Metrics node one question, and the node makes the same number of queries for any number of schedules. Nothing is stored.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `series` | `schedule_runs` in the groups `total` and `failed`, and `schedule_run_seconds` with the `longest` run. A caller that reaches no schedule with a counted run gets none. |
+| `schedules.found` | At most 50 schedules: those with most failures in the current window first, of these the one with the longest run, then the most frequent. |
+| `ref`, `target`, `place` | The schedule, what has it, and the name of that node or the slug of that Project. `path` is its own read, which needs Hub access and is `null` without it. |
+| `longest` | The seconds of the longest run. It is exact when the schedule ran once in the hour, and `0` for a run that ended in the second in which it began. Otherwise no run took longer: it is the upper step of the histogram that the run is in, or the time of all runs of that hour together when that is less. A run without a known start has no time, and one that ended in an hour without a number is not in it. |
+| `change` | Counts compare when at least 95% of the hours of both windows are complete and the counter was there all the time. The longest runs compare only between two complete windows. Nothing compares across a restored database. |
+
+A deleted schedule is not listed. Its runs stay in the `series` of the `fleet`, so the list need not add up to them. The first 128 schedules that ran are counted apart. Later ones are in the `series` of the `fleet` only. See [Event counters](/concepts/metrics#event-counters) for which runs count.
+
+## What is not known
+
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+
+| Reason | Meaning |
+| --- | --- |
+| `missed_scrapes` | Prometheus lacks a scrape of the counters. They go on meanwhile, so a short gap costs no number. Counts are read where an hour ends: when no scrape came for more than five minutes around that, the hours beside it are `null` although a part of them was measured, and so is the first hour of a new Metrics node. |
+| `absent` | The counter was not there when the span began. The Hub adds it with the first count, so what is there is complete from then on. |
+| `no_events` | Nothing finished, so nothing took any time. |
+| `restored` | The Hub's database was restored, and the counters began again. What was counted between the last full hour and that moment is missing. |
+| `pending` | The hour has just begun, and no scrape took place in it yet. |
+| `timed_out`, `too_large`, `unavailable` | These numbers could not be read. The others stay. |
+
+`sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.
+
+The counters began on 31 December 2026, and Prometheus keeps 32 days. So `30d` has hardly any previous window to compare with.
+
+## Flow
+
+<div className="flow-at" data-chart="insights/schedules"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to any node. |
+| `422` | `validation.failed` | `period` is missing or is not `24h`, `7d` or `30d`, or there is another parameter. |
+| `500` | `internal` | Internal database error. |

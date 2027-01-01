@@ -11,6 +11,10 @@
 pub const STATE: &str = "state";
 /// One [`crate::Progress`] of a running order. The result repeats it, so nothing depends on this one.
 pub const PROGRESS: &str = "progress";
+/// One [`crate::Receipt`] of an order from the bus that ends the node's own agent: a `node.remove` that worked. The result of every
+/// order is the answer to it, but this one's only other copy goes with the agent. So the agent ends only once the Hub said that it
+/// stored the receipt, and nothing else, no refusal either, means that it did. The same receipt may come again.
+pub const RECEIPT: &str = "receipt";
 /// One [`Chat`]. It is answered once every extension took it; until then the node sends it again, and
 /// nothing later of the same Instance. A node keeps no list of what happened: it tells what is true of each chat now, all of
 /// it again on each connection and to each run of the Hub, so the Hub may miss the end of a run that another one followed.
@@ -98,8 +102,9 @@ impl Chat {
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.
-pub const NODE_ENDPOINTS: [(&str, &[&str]); 15] = [
+pub const NODE_ENDPOINTS: [(&str, &[&str]); 16] = [
     ("progress", &[PROGRESS]),
+    ("receipts", &[RECEIPT]),
     ("conn_observations", &[CHAT]),
     ("schedule_runs", &[SCHEDULE_RUN]),
     ("process_states", &[PROCESS_STATES]),

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
 use async_nats::jetstream::{self, AckKind};
-use orbit_agent::bus_orders::BusOrders;
+use orbit_agent::bus_orders::{self, BusOrders};
 use orbit_agent::hub_calls::{Log, Logs, serve_calls, serve_logs};
 use orbit_ai_forwarder::{bus_connection, bus_reach};
 use orbit_bus_client::Error;
@@ -117,7 +117,7 @@ struct World {
     seal: Arc<SealKey>,
     nats: OrderConsumer<MacOrderHandler, Receipts>,
     /// The order service, which a test may replace.
-    orders: Option<Serving>,
+    orders: Option<bus_orders::Serving>,
     _calls: Serving,
     /// Everything that any thread of the agent logged.
     log: Arc<Mutex<Vec<u8>>>,

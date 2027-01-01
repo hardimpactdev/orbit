@@ -342,7 +342,9 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          INSERT INTO websocket_unattached_listeners (instance_id, side, listener_node)
              SELECT instance_id, 'worker', listener_node FROM websocket_app_targets;
          INSERT INTO wireguard_address_waits (address, node, revision, former_node)
-             SELECT '10.44.0.9', a.id, 7, b.id FROM nodes a, nodes b WHERE a.name = 'n1' AND b.name = 'n2';",
+             SELECT '10.44.0.9', a.id, 7, b.id FROM nodes a, nodes b WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO order_transports (order_id, node, transport, kind, receipt)
+             SELECT 'left', id, 'bus', 'node.remove', '{\"ok\":true}' FROM nodes WHERE name = 'n1';",
     )
     .unwrap();
     let rows = |db: &Connection| {
@@ -354,7 +356,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
              UNION ALL SELECT listener_node || ' ' || side FROM websocket_unattached_listeners
-             UNION ALL SELECT node || ' ' || former_node || ' ' || address || ' ' || revision FROM wireguard_address_waits",
+             UNION ALL SELECT node || ' ' || former_node || ' ' || address || ' ' || revision FROM wireguard_address_waits
+             UNION ALL SELECT node || ' ' || order_id || ' ' || receipt FROM order_transports WHERE receipt IS NOT NULL",
         )
     };
     let sound = |db: &Connection| {
@@ -373,6 +376,7 @@ fn what_builds_on_the_identities_survives_the_way_back() {
         "web",
         "n1 worker",
         "n1 n2 10.44.0.9 7",
+        "n1 left {\"ok\":true}",
     ];
     assert_eq!(rows(&db), named);
     sound(&db);

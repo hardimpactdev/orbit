@@ -147,6 +147,8 @@ A run counts when the Hub learns that it ended. A run on a node counts for its S
 
 A run without a known start counts without a duration.
 
+[`insights:activity`](/api/insights/activity) reads the commands over time, by command and by caller. [`insights:schedules`](/api/insights/schedules) reads the runs.
+
 The first 128 commands and the first 128 schedules have their own series, and later ones share `other`. The first 512 pairs of command and caller and the first 256 pairs of command and error code do too. In a later pair, only the caller or the code becomes `other`, so the total of the command stays right. No label holds what a request sent: a request to an unknown path does not count, and a value that does not look like a command, code, node or ID counts as `other`.
 
 The series of a Project or a schedule stay when it is destroyed, and no later one gets its ID.

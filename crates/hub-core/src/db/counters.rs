@@ -30,7 +30,7 @@ use orbit_extension::counters::{
     EndedTask, EventCounters, ModelLabel, OPERATION_BOUNDS, ReviewVerdict, SCHEDULE_BOUNDS, Series,
     TaskResult, TokenCounts, bound_label,
 };
-use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleRunTrigger};
+use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleRunTrigger, metrics::is_label};
 
 use super::{
     Operation, Result, Status, activities::NewActivity, json_list, schedules::run_status, sql,
@@ -48,7 +48,7 @@ pub const CALLERS: i64 = 512;
 /// How many pairs of a command and its error code keep series of their own.
 pub const CODES: i64 = 256;
 /// How many schedules keep series of their own.
-pub const SCHEDULES: i64 = 128;
+pub const SCHEDULES: i64 = orbit_proto::dashboard::runs::MAX_SCHEDULES as i64;
 /// The label that every later value shares, and every one that does not look like the constant or ID it should be.
 pub const OTHER: &str = "other";
 /// The `caller` of what the Hub does itself.
@@ -153,14 +153,6 @@ async fn add(hits: &[Cell<'_>]) -> Result<()> {
     .statement()
     .await?;
     Ok(())
-}
-
-/// Whether `label` looks like the constant or model ID it should be, and not like free text.
-fn is_label(label: &str) -> bool {
-    (1..=100).contains(&label.len())
-        && label
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+[]".contains(&c))
 }
 
 /// Whether `label` looks like a command or an error code: lowercase words with `:` or `.` between them, or one word without

@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% command: insights:activity
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=metrics tone=amber
+  %% lane P icon=server pill=counters tone=green
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant A as Metrics node<br/>orbit-agent
+  participant P as Prometheus · 19090
+  C->>G: GET /api/v1/insights/activity<br/>period = 24h · 7d · 30d, by = command · caller with a name
+  %%> - `by` and `name` narrow the series to one command or caller. The lists stay
+  %%> - MCP: `tools/call insights-activity`
+  alt Unknown peer, forbidden origin or no Hub access
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+    %%> Hub access is what `activity:list` needs. The numbers are about every node, so nobody else gets a part of them
+  else Another period, by without a name, a name that no command or caller can have, or another parameter
+    G--xC: 422 validation.failed
+  else Admitted
+    G->>D: Find the node that Metrics is placed on
+    alt Metrics is off or not placed, or its node does not answer in time or does not know the question
+      Note over G: The source is unavailable with its reason, and every number is a gap<br/>disabled · not_configured · timed_out · unavailable
+      %%> An agent that is older than the question refuses it. That is no error of the read
+    else The node is asked
+      G->>A: metrics.runs with the name, the end and the period
+      %%> The question changes nothing on the node
+      A->>P: Read how the counters were scraped in both windows, and in which epoch
+      A->>P: Read commands by status and the histogram of their times at the end of each hour
+      %%> With `by=caller` no times are read, as nobody counts them by caller
+      par At the start and the end of each window, by name
+        A->>P: Read commands and their times by command, and commands by caller
+      and Of the current window
+        A->>P: Read failures by command and code, and by command and caller
+      end
+      %%> - one query for each counter and time has all names. At most 4000 series each, 8 MiB for an answer and 10 seconds for everything
+      A->>A: Take what each counter stood at as a span began from what it stood at as it ended, and compare the windows
+      %%> - within an epoch no counter goes back, so a short gap costs no number. The number is then `incomplete` with `missed_scrapes`. When no scrape came for more than five minutes around the end of an hour, the hours beside it have no number, although a part of them was measured. Neither has the first hour of a new Metrics node
+      %%> - a counter that was not there as the span began stood at zero, when something was scraped then. The number is `incomplete` with `absent`
+      %%> - without a scrape within the hour in progress its numbers are gaps: `pending`, or `missed_scrapes` when one was due
+      %%> - after a restore each epoch counts for itself, and nothing compares
+      %%> - counts compare when at least 95% of the hours of both windows are complete, and times only between complete windows
+      opt One counter cannot be read
+        Note over A: Only its own numbers are gaps with the reason. The others stay
+      end
+      A->>A: List the commands and the callers, those with most failures first, then the slowest, then the most frequent
+      %%> At most 50 each, and five codes for a command. `other` comes last
+      A-->>G: The series, the lists and the newest scrape
+      %%> The Hub checks that the answer fits the question. It calculates nothing
+    end
+    G-->>C: 200 OK<br/>sources · series · commands · callers
+  end

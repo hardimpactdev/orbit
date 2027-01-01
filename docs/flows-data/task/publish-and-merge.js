@@ -109,6 +109,7 @@
       "          %%> - Start the next queued request once in arrival order before considering Ready.",
       "          G->>GH: Mark Ready only on the same live mergeable head with no holds · verify head again",
       "          %%> - Unknown mergeability allows CI and review to progress. Wait for a live positive answer before marking Ready. A human conversion back to draft stays on hold.",
+      "          %%> - An unmanaged App-authored draft whose GitHub timeline proves it was opened as a draft or last converted to draft by Orbit's App bot (not a person or external actor) self-heals to Ready under the same approval, hold, mergeability and CI gates, clearing any stale `redrafted` hold and continuing directly into merge admission or `auto_merge: off` completion.",
       "          %%> - Ready also runs with auto_merge off; once Ready, an `auto_merge: off` task transitions directly to `completed` and queues asynchronous Instance removal.",
       "        end",
       "      end",
