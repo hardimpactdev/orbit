@@ -251,6 +251,13 @@ mod tests {
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
         // The later columns of the same tables, so that all come back in their order.
+        run("DROP TRIGGER operations_ended_insert").await;
+        run("DROP TRIGGER operations_ended_update").await;
+        run("DROP INDEX operations_end_recorded").await;
+        run("DROP INDEX operations_node_end_recorded").await;
+        run("ALTER TABLE operations DROP COLUMN end_recorded").await;
+        run("DELETE FROM migrations WHERE migration = '2027_01_01_160000_operation_end_order'")
+            .await;
         run("DROP INDEX operations_duration").await;
         run("DROP INDEX operations_target").await;
         run("DROP INDEX operations_error").await;

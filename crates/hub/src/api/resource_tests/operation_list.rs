@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use laravel::Application;
+use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -636,6 +637,13 @@ async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(
         for took in [600_000, 60_000, 50_000] {
             all.push(past("sabre", "node.action", "succeeded", 9000, Some(took)).await);
         }
+        // The longest ended before the order of ends was recorded.
+        db::sql("UPDATE operations SET end_recorded = NULL WHERE id = ?1")
+            .unwrap()
+            .bind(all[3].to_string())
+            .update()
+            .await
+            .unwrap();
         let mut ending = Vec::new();
         for id in &all[..3] {
             let mut op = db::get_operation(*id).await.unwrap().unwrap();
@@ -659,6 +667,63 @@ async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(
             cursor = format!("&cursor={next}");
         }
         assert_eq!(found, all, "limit {limit}");
+    }
+}
+
+/// However many wait behind busy nodes, the cursor stays as short as it was, and a reader reaches what ended, by HTTP and by MCP.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn pages_by_duration_pass_a_long_backlog(app: Application) {
+    fleet(&app).await;
+    let ended = past("sabre", "node.action", "succeeded", 9000, Some(600_000)).await;
+    db::sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+         INSERT INTO operations (id, node, kind, params, status, created_at)
+         SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = 'sabre'), 'node.action',
+             '{}', iif(i % 10, 'queued', 'running'), ?1 FROM n",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now() - TimeDelta::seconds(90)))
+    .statement()
+    .await
+    .unwrap();
+    let mut all: Vec<Uuid> = (1..=1000_u128)
+        .rev()
+        .map(|at| Uuid::from_u128((at << 96) | 0x4000_8000_0000_0000_0000))
+        .collect();
+    all.push(ended);
+
+    for reader in ["hub", "mini", "mcp"] {
+        let (mut found, mut lengths) = (Vec::new(), Vec::new());
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.iter().map(|cursor| format!("&cursor={cursor}"));
+            let uri = format!("?sort=-duration&limit=200{}", query.collect::<String>());
+            let body = match reader {
+                "hub" => read(&app, SERVING_IP, &uri).await,
+                "mini" => read(&app, MINI, &uri).await,
+                _ => {
+                    let mut input = json!({"sort": "-duration", "limit": 200});
+                    if let Some(cursor) = &cursor {
+                        input["cursor"] = json!(cursor);
+                    }
+                    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "operation-list", "arguments": input}});
+                    let reply = app.post("/mcp").with_ip(SERVING_IP).json(call).await;
+                    let reply: Value = serde_json::from_str(&reply.text()).unwrap();
+                    let result = &reply["result"];
+                    assert_ne!(result["isError"], true, "{result}");
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+                }
+            };
+            found.extend(ids(&body));
+            cursor = body["meta"]["next_cursor"].as_str().map(str::to_owned);
+            let Some(next) = &cursor else {
+                break;
+            };
+            lengths.push(next.len());
+        }
+        assert_eq!(found, all, "{reader}");
+        assert_eq!(lengths, [lengths[0]; 5], "{reader}");
     }
 }
 
@@ -909,7 +974,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
         ),
         (
             Filter::default(),
-            Order::longest(),
+            Order::longest(None).await.unwrap(),
             "operations_duration (duration_ms>?",
             "SCAN operations USING COVERING INDEX operations_duration",
         ),
@@ -919,7 +984,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
                 kind: Some("instance.deploy"),
                 ..Filter::default()
             },
-            Order::longest(),
+            Order::longest(some().as_deref()).await.unwrap(),
             "operations_duration (duration_ms>?",
             "operations_node_accepted (node=?",
         ),
@@ -1032,26 +1097,27 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
             let last = found.last().unwrap().to_string();
             match held[..] {
                 [id] if sort.is_empty() => assert_eq!(id, last),
-                ["longest", _, running, id] if !sort.is_empty() => {
-                    assert_eq!(id, last);
-                    let running: Vec<Uuid> =
-                        running.split(',').map(|id| id.parse().unwrap()).collect();
-                    assert_eq!(running, found);
-                }
+                ["longest", _, id] if !sort.is_empty() => assert_eq!(id, last),
                 _ => panic!("{sort}: {held:?}"),
             }
             cursor = format!("&cursor={next}");
         }
         assert_eq!(found, own, "{sort}");
     }
+    // An end that it does not see changes nothing of its cursor, and one that it sees does.
+    let mut cursors = Vec::new();
+    for node in ["sabre", "shark", "sabre"] {
+        past(node, "node.action", "succeeded", 10, Some(1500)).await;
+        let body = read(&app, MINI, "?limit=1&sort=-duration").await;
+        cursors.push(body["meta"]["next_cursor"].clone());
+    }
+    assert_eq!(cursors[0], cursors[1]);
+    assert_ne!(cursors[1], cursors[2]);
     // One that it was not shown is no place in its list, and neither is a cursor from before.
     for place in [hidden.to_string(), Uuid::new_v4().to_string(), "3".into()] {
         for (sort, place) in [
             ("", place.clone()),
-            (
-                "&sort=-duration",
-                format!("longest|{}||{place}", db::ts(Utc::now())),
-            ),
+            ("&sort=-duration", format!("longest|1|{place}")),
         ] {
             let cursor: String = place.bytes().map(|byte| format!("{byte:02x}")).collect();
             let uri = format!("/api/v1/operations?limit=1{sort}&cursor={cursor}");

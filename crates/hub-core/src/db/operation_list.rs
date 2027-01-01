@@ -77,6 +77,7 @@ pub struct Listed {
     /// As stored: it sorts as text.
     finished_at: Option<String>,
     duration_ms: Option<i64>,
+    end_recorded: Option<i64>,
 }
 
 /// What the record of a target is called, by its ID. One that was made after the Operation ended is another that got its number.
@@ -123,7 +124,7 @@ const COLUMNS: &str = concat!(
     " END,
      (SELECT phase FROM operation_progress p WHERE p.operation_id = operations.id
       ORDER BY p.state = 'running' DESC, p.updated_at DESC, p.position DESC LIMIT 1),
-     error, error_code, created_at, finished_at"
+     error, error_code, created_at, finished_at, end_recorded"
 );
 
 /// Which Operations are listed. Every given filter must hold.
@@ -147,14 +148,11 @@ pub enum Order {
     Newest(Option<i64>),
     /// The last one to finish first, and by ID when several finished at once. For a [`Filter::window`].
     Finished(Option<FinishedPlace>),
-    /// The longest first, and by ID when several took equally long. Before them comes what had not ended at `as_of`, the newest
-    /// first, so that one which ends while somebody reads on stays where it was.
-    ///
-    /// An end is recorded after the time it gives, so one from before `as_of` can show up later. `running` are those that the
-    /// pages before showed without an end: they are not shown again.
+    /// The longest first, and by ID when several took equally long. Before them comes what had no recorded end when the first page
+    /// was read, the newest first, so that one which ends while somebody reads on stays where it was. `recorded` is the last end
+    /// that was recorded then, in the order of `end_recorded`: the time that an end gives is from before it is recorded.
     Longest {
-        as_of: String,
-        running: Vec<Uuid>,
+        recorded: i64,
         after: Option<LongestPlace>,
     },
 }
@@ -167,38 +165,33 @@ pub enum LongestPlace {
 }
 
 impl Order {
-    /// The start of [`Order::Longest`].
-    pub fn longest() -> Self {
-        Self::Longest {
-            as_of: ts(Utc::now()),
-            running: Vec::new(),
+    /// The start of [`Order::Longest`] for the Operations on `nodes`. It tells nothing of ends on others.
+    pub async fn longest(nodes: Option<&[String]>) -> Result<Self> {
+        let last = match nodes {
+            None => sql("SELECT MAX(end_recorded) FROM operations INDEXED BY operations_end_recorded")?,
+            Some(nodes) => sql("SELECT MAX((SELECT MAX(end_recorded) FROM operations INDEXED BY operations_node_end_recorded
+                     WHERE node = n.value)) FROM json_each(?1) n")?
+                .bind(json_list(nodes)?),
+        };
+        let recorded = last.scalar::<Option<i64>>().await?.flatten().unwrap_or(0);
+        Ok(Self::Longest {
+            recorded,
             after: None,
-        }
+        })
     }
 
-    /// What a cursor holds to go on after the page of `rows`, if it has any. It names rows that were shown: a rowid would tell how
-    /// many others there are.
-    pub fn position(&self, rows: &[Listed]) -> Option<String> {
-        let row = rows.last()?;
-        Some(match self {
+    /// What a cursor holds to go on after `row`. It names the row: the rowid would tell how many others there are.
+    pub fn position(&self, row: &Listed) -> String {
+        match self {
             Self::Newest(_) => row.operation.id.to_string(),
             Self::Finished(_) => row.finished_place().position(),
-            Self::Longest { as_of, running, .. } => {
-                let running: Vec<String> = running
-                    .iter()
-                    .copied()
-                    .chain(without_end(rows))
-                    .map(|id| id.simple().to_string())
-                    .collect();
-                let running = running.join(",");
-                match row.duration_ms {
-                    Some(ms) if row.finished_at.as_ref().is_some_and(|at| at <= as_of) => {
-                        format!("longest|{as_of}|{running}|{ms}|{}", row.operation.id)
-                    }
-                    _ => format!("longest|{as_of}|{running}|{}", row.operation.id),
+            Self::Longest { recorded, .. } => match row.duration_ms {
+                Some(ms) if row.end_recorded.is_none_or(|end| end <= *recorded) => {
+                    format!("longest|{recorded}|{ms}|{}", row.operation.id)
                 }
-            }
-        })
+                _ => format!("longest|{recorded}|{}", row.operation.id),
+            },
+        }
     }
 
     /// [`Order::Newest`] after the `position` of a cursor, if that is an Operation on `nodes`.
@@ -212,13 +205,8 @@ impl Order {
         let held = position
             .strip_prefix("longest|")
             .and_then(|held| held.split_once('|'))
-            .filter(|(as_of, _)| super::parse_time(as_of).is_ok())
-            .and_then(|(as_of, held)| Some((as_of, held.split_once('|')?)));
-        let Some((as_of, (running, place))) = held else {
-            return Ok(None);
-        };
-        let running = running.split(',').filter(|id| !id.is_empty());
-        let Ok(running) = running.map(str::parse).collect() else {
+            .and_then(|(recorded, place)| Some((recorded.parse().ok()?, place)));
+        let Some((recorded, place)) = held else {
             return Ok(None);
         };
         let after = match place.split_once('|') {
@@ -236,18 +224,10 @@ impl Order {
             }
         };
         Ok(after.map(|after| Self::Longest {
-            as_of: as_of.to_owned(),
-            running,
+            recorded,
             after: Some(after),
         }))
     }
-}
-
-/// Those of `rows` that had no end when they were read.
-fn without_end(rows: &[Listed]) -> impl Iterator<Item = Uuid> {
-    rows.iter()
-        .filter(|row| row.duration_ms.is_none())
-        .map(|row| row.operation.id)
 }
 
 /// The rowid of Operation `id`, if it is on `nodes`.
@@ -470,20 +450,15 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             }
             search.rows(index, &lanes, ENDED, limit).await
         }
-        Order::Longest {
-            as_of,
-            running,
-            after,
-        } => {
+        Order::Longest { recorded, after } => {
             let mut rows = Vec::new();
             if !matches!(after, Some(LongestPlace::Ended { .. })) {
                 let mut open = Search::matching(f, false);
                 open.on(nodes)?;
-                let at = open.text(as_of);
+                let recorded = open.number(*recorded);
                 open.conditions.push(format!(
                     "rowid IN (SELECT rowid FROM operations INDEXED BY operations_duration WHERE duration_ms IS NULL
-                     UNION ALL SELECT rowid FROM operations INDEXED BY operations_finished
-                     WHERE status IN ('succeeded', 'failed', 'cancelled') AND finished_at > {at})"
+                     UNION ALL SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {recorded})"
                 ));
                 if let Some(LongestPlace::Open { rowid }) = after {
                     let rowid = open.number(*rowid);
@@ -494,20 +469,11 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             if rows.len() < limit {
                 let mut ended = Search::matching(f, false);
                 ended.on(nodes)?;
-                let at = ended.text(as_of);
-                ended
-                    .conditions
-                    .push(format!("duration_ms IS NOT NULL AND finished_at <= {at}"));
-                let shown: Vec<String> = running
-                    .iter()
-                    .copied()
-                    .chain(without_end(&rows))
-                    .map(|id| id.to_string())
-                    .collect();
-                let shown = ended.text(json_list(&shown)?);
-                ended
-                    .conditions
-                    .push(format!("id NOT IN (SELECT value FROM json_each({shown}))"));
+                let recorded = ended.number(*recorded);
+                ended.conditions.push(format!(
+                    "duration_ms IS NOT NULL AND rowid NOT IN
+                     (SELECT rowid FROM operations INDEXED BY operations_end_recorded WHERE end_recorded > {recorded})"
+                ));
                 if let Some(LongestPlace::Ended { duration_ms, id }) = after {
                     let (ms, id) = (ended.number(*duration_ms), ended.text(id));
                     ended.conditions.push(format!(
@@ -561,6 +527,7 @@ fn listed(r: &Row) -> Result<Listed> {
         rowid: r.try_get(0)?,
         finished_at: r.try_get(1)?,
         duration_ms: r.try_get(2)?,
+        end_recorded: r.try_get(15)?,
         operation: OperationSummary {
             id: id.parse().unwrap_or_default(),
             node: r.try_get(4)?,

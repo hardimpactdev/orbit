@@ -336,7 +336,7 @@ impl ListQuery {
         let cursor = self.cursor.as_deref();
         let nodes = filter.nodes.as_deref();
         let order = match (self.sort.as_deref(), &filter.window, cursor) {
-            (Some("-duration"), _, None) => Some(Order::longest()),
+            (Some("-duration"), _, None) => Some(Order::longest(nodes).await?),
             (Some("-duration"), _, Some(cursor)) => {
                 Order::longest_after(&decode_cursor(cursor)?, nodes).await?
             }
@@ -370,8 +370,8 @@ async fn list(
     let mut rows = operation_list::list(&filter, &order, limit + 1).await?;
     let more = rows.len() > limit;
     rows.truncate(limit);
-    let next = order.position(&rows).filter(|_| more);
-    let next = next.map(|position| encode_cursor(&position));
+    let next = rows.last().filter(|_| more);
+    let next = next.map(|last| encode_cursor(&order.position(last)));
     name_tasks(&state, &caller, &mut rows).await?;
     let (total, capped) = operation_list::total(&filter).await?;
     let items: Vec<Value> = rows.into_iter().map(|one| row(one.operation)).collect();
