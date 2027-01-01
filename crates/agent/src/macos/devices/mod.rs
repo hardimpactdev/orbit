@@ -654,7 +654,7 @@ impl Supervisor {
             saved.owner = Some(user.uid);
             saved.running = None;
             self.save(&saved)?;
-            let started = free_port().and_then(|engine_port| {
+            let started = self.host.engine_port().and_then(|engine_port| {
                 let job = Job::Start {
                     tools: tools.clone(),
                     engine_port,
@@ -730,12 +730,15 @@ impl Supervisor {
 
 /// A loopback port nobody uses now. If another process takes it first, the engine stays unhealthy and gets a new one.
 fn free_port() -> io::Result<u16> {
+    Ok(free_listener()?.local_addr()?.port())
+}
+
+/// Listens on a free loopback port that is not the device relay's.
+fn free_listener() -> io::Result<TcpListener> {
     loop {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-            .local_addr()?
-            .port();
-        if port != device_relay::PORT {
-            return Ok(port);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        if listener.local_addr()?.port() != device_relay::PORT {
+            return Ok(listener);
         }
     }
 }
