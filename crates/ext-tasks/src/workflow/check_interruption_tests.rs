@@ -49,14 +49,36 @@ fn recorded_order(fake: &Fake, id: Uuid) -> Option<Value> {
         .and_then(|(_, _, input)| input.get("order_operation").cloned())
 }
 
-/// Holds the next check in flight until the returned gate is notified.
-fn gate_next_check(fake: &Fake) -> Arc<tokio::sync::Notify> {
-    let gate = Arc::new(tokio::sync::Notify::new());
+/// A check held inside `instance_check` until released, so tests wait for it to enter before interrupting or inspecting.
+struct GatedCheck {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl GatedCheck {
+    /// Waits until the gated check has entered `instance_check` and recorded its call.
+    async fn wait_entered(&self, fake: &Fake) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("the gated check enters instance_check");
+        *fake.check_entered.lock().unwrap() = None;
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// Holds the next check in flight until released, notifying once it has entered `instance_check`.
+fn gate_next_check(fake: &Fake) -> GatedCheck {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fake.check_entered.lock().unwrap() = Some(Arc::clone(&entered));
     fake.check_gates
         .lock()
         .unwrap()
-        .push_back(Some(Arc::clone(&gate)));
-    gate
+        .push_back(Some(Arc::clone(&release)));
+    GatedCheck { entered, release }
 }
 
 async fn attention(task: i64) -> Option<AttentionReason> {
@@ -79,13 +101,10 @@ async fn an_interrupted_check_restarts_on_reconcile_without_flagging(_app: Appli
     );
     checking(&group, interrupted).await;
     // The restarted check stays in flight while the test looks.
-    let gate = Arc::new(tokio::sync::Notify::new());
-    fake.check_gates
-        .lock()
-        .unwrap()
-        .push_back(Some(Arc::clone(&gate)));
+    let gate = gate_next_check(&fake);
 
     reconcile(&host).await.unwrap();
+    gate.wait_entered(&fake).await;
 
     let operations = fake.check_operations();
     assert_eq!(operations.len(), 2, "{operations:?}");
@@ -104,7 +123,7 @@ async fn an_interrupted_check_restarts_on_reconcile_without_flagging(_app: Appli
     );
 
     // The restarted check ends as any check does.
-    gate.notify_one();
+    gate.release();
     let facts = fake.settle(restarted).await.unwrap();
     assert_eq!(facts.status, OperationStatus::Succeeded);
     assert_eq!(fake.check_operations().len(), 2);
@@ -162,17 +181,22 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     crate::workflow::review_guard_tests::deliver(group.id, "delivery", &commit(HEAD)).await;
 
     // A new check sends its own Operation's next order.
-    let _first_gate = gate_next_check(&fake);
+    let first_gate = gate_next_check(&fake);
     let pending = pending_check(group.id).await.unwrap().unwrap();
-    crate::check::start(&host, group.id, pending).await.unwrap();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
+    first_gate.wait_entered(&fake).await;
     let [first] = <[Uuid; 1]>::try_from(fake.check_operations()).unwrap();
     assert_eq!(order_operations(&fake), [None]);
     assert_eq!(recorded_order(&fake, first), None);
 
     // A restart cuts it off while the node runs it: the recovered check sends its order again.
     fake.interrupt(first).await;
-    let _second_gate = gate_next_check(&fake);
+    let second_gate = gate_next_check(&fake);
     reconcile(&host).await.unwrap();
+    second_gate.wait_entered(&fake).await;
     let second = *fake.check_operations().last().unwrap();
     assert_ne!(second, first);
     assert_eq!(order_operations(&fake), [None, Some(first)]);
@@ -186,12 +210,12 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     reconcile(&host).await.unwrap();
     let third = *fake.check_operations().last().unwrap();
     assert_eq!(fake.check_operations(), [first, second, third]);
-    assert_eq!(order_operations(&fake), [None, Some(first), Some(first)]);
     assert_eq!(recorded_order(&fake, third), Some(json!(first.to_string())));
     assert_eq!(attention(group.id).await, None);
 
     // Only the last check settles: one kept result, and the reviewer is asked once.
     let facts = fake.settle(third).await.unwrap();
+    assert_eq!(order_operations(&fake), [None, Some(first), Some(first)]);
     assert_eq!(
         facts.status,
         OperationStatus::Succeeded,
@@ -266,16 +290,21 @@ async fn recovered_after_an_edit(
         json!([{"id": "b", "evidence": "Ran it."}, {"id": "a", "evidence": "Ran it."}]);
     crate::workflow::review_guard_tests::deliver_receipt(group.id, "delivery", &receipt).await;
 
-    let _first_gate = gate_next_check(fake);
+    let first_gate = gate_next_check(fake);
     let pending = pending_check(group.id).await.unwrap().unwrap();
-    crate::check::start(&host, group.id, pending).await.unwrap();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
+    first_gate.wait_entered(fake).await;
     let first = *fake.check_operations().last().unwrap();
     crate::check::set_command(group.project_id, &json!(after))
         .await
         .unwrap();
     fake.interrupt(first).await;
-    let _second_gate = gate_next_check(fake);
+    let second_gate = gate_next_check(fake);
     reconcile(&host).await.unwrap();
+    second_gate.wait_entered(fake).await;
     let second = *fake.check_operations().last().unwrap();
     fake.interrupt(second).await;
     // Only the last recovery lives long enough to get the node's answer.
@@ -283,8 +312,8 @@ async fn recovered_after_an_edit(
     reconcile(&host).await.unwrap();
     let third = *fake.check_operations().last().unwrap();
     assert_eq!(fake.check_operations(), [first, second, third]);
-    assert_eq!(order_operations(fake), [None, Some(first), Some(first)]);
     let facts = fake.settle(third).await.unwrap();
+    assert_eq!(order_operations(fake), [None, Some(first), Some(first)]);
     for (_, kind, input) in fake.operation_inputs() {
         assert!(
             !input.to_string().contains("private"),
@@ -387,18 +416,23 @@ async fn a_recovered_check_that_cannot_repeat_its_removed_command_is_an_error(_a
         Some(AttentionReason::CheckFailed)
     );
 
+    // The failed check schedules a background park; wait for it to finish and wake back up before retrying.
+    rested(&fake).await;
     fake.check_results
         .lock()
         .unwrap()
         .push_back(Ok(clean_answer()));
     assert!(!prepare_start(group.id).await.unwrap());
     let pending = pending_check(group.id).await.unwrap().unwrap();
-    crate::check::start(&fake.host(), group.id, pending)
-        .await
-        .unwrap();
-    assert_eq!(order_operations(&fake).last(), Some(&None), "a new order");
+    let host = fake.host();
+    {
+        let _lock = host.lock(SLUG, &group.id.to_string()).await.unwrap();
+        crate::check::start(&host, group.id, pending).await.unwrap();
+    }
     let again = *fake.check_operations().last().unwrap();
+    assert_ne!(again, facts.id);
     fake.settle(again).await.unwrap();
+    assert_eq!(order_operations(&fake).last(), Some(&None), "a new order");
     let rows = task_checks::list(group.id, None).await.unwrap();
     assert_eq!(rows[1]["status"], "unconfigured");
 }
@@ -481,8 +515,9 @@ async fn a_restart_during_a_setup_recovery_backoff_runs_the_pending_check_withou
     assert!(check_start_pending(group.id).await.unwrap());
 
     // The check stays in flight, so its own result does not move the task on.
-    let _gate = gate_next_check(&fake);
+    let gate = gate_next_check(&fake);
     reconcile(&host).await.unwrap();
+    gate.wait_entered(&fake).await;
     assert_eq!(fake.check_operations().len(), 1, "the pending check runs");
     assert_eq!(attention(group.id).await, None, "no check_failed flag");
     let workflow = store::workflow(group.id).await.unwrap().unwrap();

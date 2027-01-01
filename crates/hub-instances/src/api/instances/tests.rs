@@ -2446,6 +2446,7 @@ fn applied_report(
         firewall: None,
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
     }
 }
 

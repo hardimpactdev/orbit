@@ -1170,6 +1170,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         tool_names: Default::default(),
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
@@ -1287,6 +1288,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         tool_names: Default::default(),
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
@@ -1412,6 +1414,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         tool_names: Default::default(),
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
@@ -1685,6 +1688,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         tool_names: Default::default(),
         tool_updates: Default::default(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {

@@ -2442,6 +2442,15 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
     );
     checked(task, "delivery-2", &head2).await;
     review(task, "review-2", &approval_of(&head2)).await;
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
+    super::published(task, &head2).await.unwrap();
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
     assert_eq!(
         record_feedback(task, red(&head2, "Merge queue failure 2"))
             .await
@@ -3050,9 +3059,25 @@ async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_ap
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
     assert_eq!(prompt.matches("merge group failed").count(), 1, "{prompt}");
+    assert!(publication(task).await.unwrap().unwrap().preserve_body);
     publish(task, &sha(2)).await;
     assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(1)));
     approve(2).await;
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
+    ready(task, &sha(2)).await.unwrap();
+    assert!(
+        !store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .preserve_pr_body
+    );
 
     let change = feedback(FeedbackSource::Review(5), "Handle an empty cart.");
     assert_eq!(

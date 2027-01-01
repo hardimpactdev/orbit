@@ -251,6 +251,9 @@ async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: A
 #[laravel::test(app = app)]
 async fn task_review_boundary_interactive_correction_republishes_it(_app: Application) {
     let group = interactive_published().await;
+    let mut prior = store::workflow(group.id).await.unwrap().unwrap();
+    prior.preserve_pr_body = true;
+    store::save(group.id, &prior).await.unwrap();
     let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     let bind = |id: &str| AcceptedTaskTurn {
         environment_id: "env".into(),
@@ -283,6 +286,7 @@ async fn task_review_boundary_interactive_correction_republishes_it(_app: Applic
     // No subtask: the round's implementer turn went on the task itself, with the requested change.
     no_subtasks(group.id).await;
     let workflow = top_level_round(group.id, "correction:1", HEAD).await;
+    assert!(!workflow.preserve_pr_body);
     assert!(turn_accepted(&workflow), "{:?}", workflow.step);
     assert_eq!(turns(&fake), 1);
     let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();

@@ -479,6 +479,14 @@ impl Review {
         }
     }
 
+    pub(crate) fn still_blocking(&self) -> BTreeMap<FindingId, String> {
+        self.outcomes()
+            .iter()
+            .filter(|outcome| outcome.outcome == Resolution::StillBlocking)
+            .map(|outcome| (outcome.id, outcome.evidence.clone()))
+            .collect()
+    }
+
     /// The review without the IDs the Hub gave to findings that came without any. Those have no condition.
     pub(crate) fn without_hub_ids(mut self) -> Self {
         if let Self::ChangesRequested {

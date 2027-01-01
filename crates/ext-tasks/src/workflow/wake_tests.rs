@@ -1386,7 +1386,9 @@ impl Host for Fake {
             if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
-            *self.pull_text.lock().unwrap() = review.body;
+            if review.pull_request.is_none() || !review.preserve_body {
+                *self.pull_text.lock().unwrap() = review.body;
+            }
             Ok(PublishedPullRequest {
                 pull_request: TaskPullRequest {
                     number: 7,
