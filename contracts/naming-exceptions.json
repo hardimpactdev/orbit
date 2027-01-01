@@ -248,10 +248,7 @@
     "files": {
       "conn/apps/server/crates/conn-server/src/auth.rs": {"Gateway": 6, "ORBIT_GATEWAY_REGISTRATION_LABEL": 2},
       "contracts/hub-inventory/callers.md": {"station": 1},
-      "crates/agent-tools/src/agent_install/mod.rs": {"technician": 1},
       "crates/agent/src/executor/converge.rs": {"station": 1},
-      "crates/agent/src/executor/providers/rollout.rs": {"station": 1},
-      "crates/agent/src/executor/providers/tests/rollout.rs": {"7-station-4ca9442a0171": 1},
       "crates/agent/src/macos/app_install.rs": {"station": 3},
       "crates/agent/src/macos/app_scan.rs": {"Station": 1},
       "crates/hub-core/src/bootstrap.rs": {"GATEWAY": 2, "gateway": 1},
@@ -279,7 +276,6 @@
       "crates/hub/src/app.rs": {"factory_": 1, "factory_ci_places": 3, "factory_dependency_merges": 1, "factory_first_ci": 3, "factory_main_repairs": 3, "factory_maintenance_rounds": 1, "factory_project_observations": 1, "factory_project_settings": 4, "factory_pull_state": 3, "gateway": 9, "gateway_": 1, "gateway_fleet_rollout": 1, "gateway_release": 2, "gateway_release_automation": 3, "gateway_releases": 2, "gateway_sha": 1, "gateway_url": 2, "last_rolled_out_gateway_sha": 1, "technician_": 1, "technician_slot": 1},
       "crates/hub/src/core_tests/core_nats_websockets.rs": {"gateway": 1},
       "crates/hub/src/core_tests/fixtures/hub-sqlite-0.4.0.sql": {"technician_slot": 1},
-      "crates/hub/src/hub_release/agent_assets.rs": {"technician": 1},
       "crates/hub/src/hub_release/app_delivery/tests.rs": {"commander": 8, "station": 11},
       "crates/hub/src/hub_release/automation.rs": {"agent-station": 1, "commander": 1, "darwin-technician": 1},
       "crates/hub/src/hub_release/candidate.rs": {"gateway_sha": 2, "technician_slot": 2},
