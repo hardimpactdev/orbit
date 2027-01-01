@@ -454,6 +454,7 @@ pub(crate) async fn changed(task: &Row, now: DateTime<Utc>) -> HostResult<()> {
         let released = store::wake_waiting_code(task.id).await?.as_deref()
             == Some(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED);
         store::defer_wake(task.id, BUSY, &busy(holder).message, now).await?;
+        crate::workflow::gate::note_wake_waiting(task.id).await?;
         released
     } else {
         false

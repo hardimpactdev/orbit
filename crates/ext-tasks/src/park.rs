@@ -7,7 +7,7 @@
 //! waiting: a publication or republication that ends ([`crate::publish::schedule`]), the end of a wake
 //! ([`crate::wake`]), a merge round refused because its base was already tried, and once per open task at Hub
 //! start. A step that is still running ends at one of these. A manual task that waits at a gate parks once it has been
-//! idle for ten minutes, on the scheduler's tick ([`idle_gates`]), or at once when its caller asks ([`asked`]).
+//! idle for ten minutes (thirty minutes at `post_publish_attention`), on the scheduler's tick ([`idle_gates`]), or at once when its caller asks ([`asked`]).
 //!
 //! Core stops a Mac VM. On Linux, freeze-only `instance.sleep` freezes the container or leaves it running, so the
 //! agents' Conn threads survive for the next round. A sleep that does not happen (the memory does not fit in swap, an
@@ -260,6 +260,13 @@ async fn finish(
     }
     let released = tasks::transaction(async {
         let released = store::release_parked_slot(task, instance).await?;
+        if host
+            .instance(instance)
+            .await?
+            .is_some_and(|facts| facts.power == "asleep")
+        {
+            workflow::gate::note_wake_waiting(task).await?;
+        }
         workflow::changed(task).await?;
         Ok(released)
     })

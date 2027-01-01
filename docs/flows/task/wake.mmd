@@ -76,6 +76,7 @@ sequenceDiagram
       G--xC: 409 instance.task_capacity_reached<br/>no wake recorded · retries unchanged
       %%> What it does:
       %%> - the refusal never sets `wake_waiting`, and leaves the one of a step that already waits as it was
+      %%> - when the task is paused at a manual gate with no wake already queued, the refusal points the caller to `task:step`, which records the step and queues a durable wake
       %%> - repeat the request when capacity returns. Automatic work stays pending without blocking wakes or starts on other Macs (see `task/park-and-wake`)
     else capacity available
       G->>D: Record tasks.wake and map request_id to the task and instance_id<br/>claim the pinned Mac's slot in the same transaction

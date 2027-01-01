@@ -832,6 +832,7 @@ async fn feedback_during_a_held_sleep_waits_behind_an_older_deferred_wake(_app: 
     let group = task_with_instance().await;
     published(&group).await;
     let older = another().await;
+    published(&tasks::find(older).await.unwrap()).await;
     let fake = fake("awake").await;
     *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
         if facts.id == OTHER {

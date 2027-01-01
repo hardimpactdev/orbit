@@ -42,6 +42,8 @@ pub(super) struct Seen {
     task: DeliveredTask,
     instance: Option<i64>,
     gate_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    gate_woken_at: Option<DateTime<Utc>>,
     attention_since: Option<DateTime<Utc>>,
     #[serde(default)]
     attention_retried: bool,
@@ -56,6 +58,7 @@ pub(super) struct Seen {
 pub(super) struct Facts {
     seen: Seen,
     updated_at: String,
+    instance_asleep: bool,
     gate: Option<Box<Paused>>,
     attention: Option<AttentionReason>,
     hold_explanation: Option<&'static str>,
@@ -112,11 +115,13 @@ impl Facts {
             summary: None,
             updated_at: String::new(),
         };
+        let instance_asleep = instance.as_ref().is_some_and(|instance| instance.asleep);
         Ok(Self {
             seen: Seen {
                 task,
                 instance: instance.map(|instance| instance.id),
                 gate_since: gate.as_ref().map(|gate| gate.since),
+                gate_woken_at: gate.as_ref().and_then(|gate| gate.woken_at),
                 attention_since: row.attention.as_ref().map(|attention| attention.since),
                 attention_retried: attention_retried(row).await?,
                 hold_reason: hold.map(|(hold, _)| hold.reason.clone()),
@@ -124,6 +129,7 @@ impl Facts {
                 hold_head: hold.and_then(|(hold, _)| hold.head.clone()),
             },
             updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
+            instance_asleep,
             gate,
             attention: row.attention.as_ref().map(|attention| attention.reason),
             hold_explanation: hold.map(|(_, explanation)| explanation),
@@ -167,7 +173,9 @@ impl Facts {
         }
         if let Some(gate) = &self.gate
             && before.is_none_or(|before| {
-                before.gate_since != now.gate_since || before.task.gate != now.task.gate
+                before.gate_since != now.gate_since
+                    || before.task.gate != now.task.gate
+                    || (now.gate_woken_at.is_some() && before.gate_woken_at != now.gate_woken_at)
             })
         {
             return Some(gate_event(gate.kind));
@@ -213,6 +221,24 @@ impl Facts {
     fn summary(&self, kind: TaskEventKind) -> String {
         let task = &self.seen.task;
         let gate = self.gate.as_ref();
+        let wake_ready = !self.instance_asleep && gate.is_some_and(|gate| gate.woken_at.is_some());
+        let with_gate_state = |base: String| {
+            if wake_ready {
+                format!("{base} Its task instance is now awake and ready for task:step.")
+            } else if kind == TaskEventKind::PostPublishAttention && self.instance_asleep {
+                if gate.is_some_and(|gate| gate.wake) {
+                    format!(
+                        "{base} Its task instance is asleep; Orbit is waking it and will notify you once awake if capacity defers the wake."
+                    )
+                } else {
+                    format!(
+                        "{base} Its task instance is asleep; submit task:step directly to record the next step and queue its wake."
+                    )
+                }
+            } else {
+                base
+            }
+        };
         let what = match kind {
             TaskEventKind::StateChanged => format!("is now {}", task.stage.replace('_', " ")),
             TaskEventKind::OwnerUnbound => "no longer belongs to this thread".into(),
@@ -221,25 +247,33 @@ impl Facts {
             TaskEventKind::ImplementFinished
                 if gate.is_some_and(|gate| gate.check_unconfigured) =>
             {
-                format!("was implemented. {}", task_checks::UNCONFIGURED_WARNING)
+                return with_gate_state(format!(
+                    "{} was implemented. {}.",
+                    task.task_key,
+                    task_checks::UNCONFIGURED_WARNING
+                ));
             }
-            TaskEventKind::ImplementFinished => match gate.and_then(|gate| gate.check_clean) {
-                Some(true) => "was implemented, and the Project check passed".into(),
-                Some(false) => "was implemented, but the Project check did not pass".into(),
-                None => "waits for its next implementer turn".into(),
-            },
+            TaskEventKind::ImplementFinished => {
+                let what = match gate.and_then(|gate| gate.check_clean) {
+                    Some(true) => "was implemented, and the Project check passed",
+                    Some(false) => "was implemented, but the Project check did not pass",
+                    None => "waits for its next implementer turn",
+                };
+                return with_gate_state(format!("{} {what}.", task.task_key));
+            }
             TaskEventKind::ReviewFinished => {
-                if gate.and_then(|gate| gate.approved) == Some(true) {
-                    "was reviewed, and the commit is approved".into()
+                let what = if gate.and_then(|gate| gate.approved) == Some(true) {
+                    "was reviewed, and the commit is approved"
                 } else {
-                    "was reviewed, and the reviewer asks for changes".into()
-                }
+                    "was reviewed, and the reviewer asks for changes"
+                };
+                return with_gate_state(format!("{} {what}.", task.task_key));
             }
             TaskEventKind::PostPublishAttention => {
-                return post_publish_summary(
+                return with_gate_state(post_publish_summary(
                     &task.task_key,
                     gate.and_then(|gate| gate.detail.as_deref()),
-                );
+                ));
             }
             // The watchdog writes this one: only it knows the turn.
             TaskEventKind::TurnStalled => "has an inactive agent turn".into(),
@@ -668,13 +702,15 @@ struct Instance {
     branch: Option<String>,
     mac: bool,
     awake: bool,
+    asleep: bool,
 }
 
 impl Instance {
     async fn of(task: i64) -> store::Result<Option<Self>> {
         sql("SELECT b.instance_id, c.environment_id, i.branch,
                  EXISTS (SELECT 1 FROM instance_vm_templates v WHERE v.instance_id = b.instance_id),
-                 i.id IS NOT NULL AND i.power = 'awake' AND i.status = 'active'
+                 i.id IS NOT NULL AND i.power = 'awake' AND i.status = 'active',
+                 i.id IS NOT NULL AND i.power = 'asleep' AND i.status = 'active'
              FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
              LEFT JOIN conn_environments c ON c.instance_id = b.instance_id
              WHERE b.task_id = ?1 AND b.instance_id IS NOT NULL")?
@@ -688,6 +724,7 @@ impl Instance {
                 branch: row.try_get(2)?,
                 mac: row.try_get(3)?,
                 awake: row.try_get(4)?,
+                asleep: row.try_get(5)?,
             })
         })
         .transpose()
