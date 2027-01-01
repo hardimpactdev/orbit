@@ -314,6 +314,14 @@ impl Old {
             .expect("its window");
     }
 
+    /// `page` took every key that was pressed, once and in order. A key reaches the host on a thread
+    /// of the host's own, so this waits until as many are there as were pressed, then compares all.
+    fn all_keys_reached(&mut self, host: &SharedHost, page: PageId) {
+        let typed = self.typed.clone();
+        self.until("the last key", |_| host.typed(page).len() >= typed.len());
+        assert_eq!(host.typed(page), typed, "every key once, in order");
+    }
+
     /// Warms the installed update, as the update check does. Returns its channel.
     fn prewarm(&mut self) -> PathBuf {
         let (main, app) = (self.main, self.app.clone());
@@ -503,9 +511,8 @@ fn two_copies_hand_a_window_and_its_text_over(cx: &mut TestAppContext) {
         old.finish(|old| old.press(&group)),
         "the new copy took over"
     );
-    let typed = old.typed.clone();
     assert_eq!(new.join().expect("the new copy"), Some(pages));
-    assert_eq!(stage.host.typed(page), typed, "every key once, in order");
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(NEW));
     assert_eq!(stage.host.navigations(page), [] as [String; 0]);
     assert_eq!(stage.host.pages(), 1, "no page was made again");
@@ -550,11 +557,7 @@ fn a_browser_host_that_cannot_be_asked_costs_no_page(cx: &mut TestAppContext) {
             old.press(&group);
             old.turn();
         }
-        assert_eq!(
-            stage.host.typed(page),
-            old.typed,
-            "every key once, in order"
-        );
+        old.all_keys_reached(&stage.host, page);
         assert_eq!(stage.host.pages(), 1);
     }
 }
@@ -589,7 +592,7 @@ fn an_update_with_another_browser_asks_before_it_restarts(cx: &mut TestAppContex
     old.press(&group);
     old.turn();
     assert_eq!(stage.host.controller(page), Some(OLD));
-    assert_eq!(stage.host.typed(page), old.typed);
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.pages(), 1);
 }
 
@@ -757,7 +760,7 @@ fn the_pages_of_another_profile_change_over_too(cx: &mut TestAppContext) {
         assert_eq!(stage.host.controller(page), Some(NEW));
         assert_eq!(stage.host.navigations(page), [] as [String; 0]);
     }
-    assert_eq!(stage.host.typed(first), old.typed, "with its text");
+    old.all_keys_reached(&stage.host, first);
     assert_eq!(stage.host.pages(), 2);
 }
 
@@ -824,7 +827,7 @@ fn the_text_of_a_panel_without_a_bridge_changes_over(cx: &mut TestAppContext) {
     assert!(old.finish(|_| {}), "the new copy took over");
     let kept = new.join().expect("the new copy").expect("it took over");
     assert_eq!(kept, [(true, true); 2], "refused by name, every page there");
-    assert_eq!(stage.host.typed(page), old.typed);
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(NEW));
 }
 
@@ -855,11 +858,7 @@ fn keys_typed_before_the_update_gives_up_come_back(cx: &mut TestAppContext) {
     assert!(old.typed.len() > 10, "a while: {}", old.typed);
     old.press(&group);
     old.turn();
-    assert_eq!(
-        stage.host.typed(page),
-        old.typed,
-        "every key once, in order"
-    );
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(OLD));
     assert_eq!(new.join().expect("the new copy"), None);
     drop(busy);
@@ -912,11 +911,7 @@ fn keys_typed_while_the_pages_come_back_keep_their_order(cx: &mut TestAppContext
     assert!(worked, "the windows did not wait for the host");
     old.press(&typing);
     old.turn();
-    assert_eq!(
-        stage.host.typed(page),
-        old.typed,
-        "every key once, in order"
-    );
+    old.all_keys_reached(&stage.host, page);
     assert_eq!(stage.host.controller(page), Some(OLD));
     assert_eq!(stage.host.controller(refused), Some(OLD));
     assert_eq!(stage.host.focused(refused), Some(true));
@@ -1009,7 +1004,7 @@ fn typing_in_a_panel_window_keeps_a_ready_update_waiting(cx: &mut TestAppContext
         conn_ui::activity::pass_for_test(AUTO_RELOAD_IDLE - moment);
         assert!(!reloads(&mut old), "and the whole time has not passed");
     }
-    assert!(!stage.host.typed(page).is_empty(), "the page took its keys");
+    old.until("the page's key", |_| !stage.host.typed(page).is_empty());
     conn_ui::activity::pass_for_test(moment * 2);
     assert!(reloads(&mut old), "ten seconds after the last key");
     TEST_FOREGROUND.set(None);
