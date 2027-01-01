@@ -138,7 +138,7 @@ enum Counter {
     KindDurations,
     /// All times of a kind together, in seconds. It is a part of the histogram of [`Self::KindDurations`].
     KindSums,
-    /// How many times of a kind there are, likewise.
+    /// How many times of a kind there are, likewise. The last bucket says the same, so only its scrapes are read.
     KindCounts,
 }
 
@@ -469,10 +469,35 @@ impl Probe {
         let of = |counter: Counter| (selector(counter, query), counter.labels().join(", "));
         let scrapes = |by: &str, series: &str| Due::of(length).expression(by, series);
         match self {
-            // With a reset such a window has no value at all, and [`Self::Resets`] says that there was one.
+            // All hours of a window in one number, each as [`count`] has it: none after a reset, and none with a hole. The parts of
+            // a histogram go back together, so its count tells that for every bucket.
             Self::Increase(counter) if counter.at_once() => {
                 let (series, group) = of(counter);
-                format!("sum by ({group}) (increase({series}[{range}ms])) * {length} / {range}")
+                let (counts, _) = of(Counter::KindCounts);
+                let increase = |length: i64| {
+                    let range = length + SCRAPE;
+                    let whole = match length / SCRAPE {
+                        0 => String::new(),
+                        minutes => {
+                            let seen = Self::Minutes.expression(query, length);
+                            format!(" and on () {seen} >= {minutes}")
+                        }
+                    };
+                    format!(
+                        "increase({series}[{range}ms]) unless ignoring (le) resets({counts}[{range}ms]) > 0{whole}"
+                    )
+                };
+                let hour = HOUR.num_milliseconds();
+                let last = last_hour(length);
+                // The hours before the last one end at multiples of an hour, as the steps of a subquery do.
+                format!(
+                    "sum by ({group}) (label_replace(sum_over_time(({})[{}ms:{hour}ms] offset {last}ms) * {hour} / {}, \"span\", \"hours\", \"\", \"\") or ({}) * {last} / {})",
+                    increase(hour),
+                    length - last,
+                    hour + SCRAPE,
+                    increase(last),
+                    last + SCRAPE
+                )
             }
             // After a reset `increase` takes all that a counter stands at for new.
             Self::Increase(counter) => {
@@ -498,8 +523,7 @@ impl Probe {
             Self::Scrapes => scrapes("sum", &epoch),
             Self::Sources => format!("count by (epoch) (count_over_time({epoch}[{range}ms]))"),
             Self::LastHour => {
-                let hour = HOUR.num_milliseconds();
-                let range = (length - 1) % hour + 1 + SCRAPE;
+                let range = last_hour(length) + SCRAPE;
                 format!("sum(count_over_time({epoch}[{range}ms]))")
             }
             Self::Minutes => {
@@ -507,6 +531,11 @@ impl Probe {
             }
         }
     }
+}
+
+/// How much of a window of `length` milliseconds is in the hour that it ends in.
+const fn last_hour(length: i64) -> i64 {
+    (length - 1) % HOUR.num_milliseconds() + 1
 }
 
 /// The scrapes that must be there for a span to be observed up to its end, whatever second of the minute they take place at.

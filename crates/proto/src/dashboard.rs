@@ -765,7 +765,7 @@ pub struct KindResults {
     pub finished: Compared,
     /// Those with the status `failed`.
     pub failed: Compared,
-    /// The median of [`Metric::OperationSeconds`]. A window that is not completely observed has none.
+    /// The median of [`Metric::OperationSeconds`], of what was observed in the window.
     pub p50: Compared,
     /// The 95th percentile, likewise.
     pub p95: Compared,
@@ -838,10 +838,6 @@ impl OperationKinds {
                 *one == refused
             }
         };
-        let quantile = |one: &Compared| {
-            let whole = |count: &Count| count.value.is_none() || count.complete().is_some();
-            time(one) && whole(&one.current) && whole(&one.previous)
-        };
         names.len() == self.found.len()
             && (!self.more || self.found.len() == MAX_KINDS)
             && (Self::reached(query) || (self.found.is_empty() && self.reasons.is_empty()))
@@ -850,8 +846,8 @@ impl OperationKinds {
             && self.found.iter().all(|one| {
                 let numbers = [&one.finished, &one.failed];
                 numbers.iter().all(|both| both.sound(Metric::Operations))
-                    && quantile(&one.p50)
-                    && quantile(&one.p95)
+                    && time(&one.p50)
+                    && time(&one.p95)
             })
     }
 }
@@ -1266,7 +1262,7 @@ mod tests {
         assert_eq!(reply.operation_kinds, None);
     }
 
-    /// An answer has each kind once and no more than fit. Its times are the whole fleet's, and only of windows that were observed.
+    /// An answer has each kind once and no more than fit. Its times are the whole fleet's, and compare only complete windows.
     #[test]
     fn an_answer_gives_times_by_kind_to_the_whole_fleet_only() {
         let whole = |value| Count::new(Some(value), BTreeSet::new());
@@ -1325,17 +1321,27 @@ mod tests {
         twice.found[1].kind = twice.found[0].kind.clone();
         assert_eq!(fault(&fleet, twice), wrong);
 
-        // A mean can be known in part, and a quantile cannot.
+        // Each time can be known in part. Then it compares with nothing.
         let short = Compared {
-            previous: Count::new(Some(1.0), BTreeSet::from([Reason::UnknownStart])),
+            previous: Count::new(Some(1.0), BTreeSet::from([Reason::MissedScrapes])),
             change: None,
             ..both(4.0)
         };
-        let mut partly = of(1, false, both(4.0));
-        partly.mean = short.clone();
-        assert_eq!(fault(&fleet, partly.clone()), None);
-        partly.found[0].p95 = short;
-        assert_eq!(fault(&fleet, partly), wrong);
+        assert_eq!(fault(&fleet, of(1, false, short.clone())), None);
+        let compared = Compared {
+            change: both(4.0).change,
+            ..short
+        };
+        let places: [fn(&mut OperationKinds) -> &mut Compared; 3] = [
+            |kinds| &mut kinds.mean,
+            |kinds| &mut kinds.found[0].p50,
+            |kinds| &mut kinds.found[0].p95,
+        ];
+        for place in places {
+            let mut kinds = of(1, false, both(4.0));
+            *place(&mut kinds) = compared.clone();
+            assert_eq!(fault(&fleet, kinds), wrong);
+        }
 
         // What a part may not have is not missing. The numbers beside it can be.
         let mut reply = Reply::build(&part, None, |_, _, _| whole(1.0));
