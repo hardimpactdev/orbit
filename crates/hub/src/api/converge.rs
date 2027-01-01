@@ -718,6 +718,7 @@ mod tests {
                 tool_names: BTreeMap::new(),
                 tool_updates: BTreeMap::new(),
                 tool_updates_checked_at: None,
+                packages: Default::default(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,

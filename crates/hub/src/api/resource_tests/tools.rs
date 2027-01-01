@@ -77,6 +77,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,

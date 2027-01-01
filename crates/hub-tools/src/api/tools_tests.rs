@@ -80,6 +80,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             tool_names: BTreeMap::new(),
             tool_updates: BTreeMap::new(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -115,6 +116,21 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
         },
         now,
     );
+}
+
+/// What an agent reports as installed when a Mac has exactly the packages of `tools`.
+fn packages(
+    tools: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let versions = |tools: &BTreeMap<String, String>| {
+        let all = tools.iter();
+        all.map(|(name, version)| (name.clone(), vec![version.clone()]))
+            .collect()
+    };
+    tools
+        .iter()
+        .map(|(manager, tools)| (manager.clone(), versions(tools)))
+        .collect()
 }
 
 async fn post(state: &TestState, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -1404,7 +1420,16 @@ fn with_tool_agent() -> Application {
             Ok(match kind {
                 orbit_proto::rpc::kind::TOOL_SCAN => json!({"managers": [
                     {"manager": "apt", "scan_state": "complete", "scope": "system",
-                     "packages": {"jq": "1.7.1-3"}},
+                     "release": "Ubuntu 26.04",
+                     "packages": [
+                        {"name": "jq", "version": "1.7.1-3", "installed": [
+                            {"version": "1.7.1-3", "architecture": "amd64", "provenance": [{"origin": "http://archive.ubuntu.com/ubuntu", "channel": "resolute/main"}],
+                             "candidate": {"version": "1.8.1-1", "checked_at": "2027-01-01T06:00:00Z"}},
+                            {"version": "1.6-1", "architecture": "i386"}]},
+                        {"name": "ripgrep", "version": "14.1.1-1", "installed": [
+                            {"version": "14.1.1-1", "architecture": "amd64",
+                             "candidate": {"version": "15.0.0-1", "checked_at": "2027-01-01T06:00:00Z"}}]},
+                     ]},
                     {"manager": "brew", "scan_state": "not_observed"},
                 ]}),
                 action::TOOL_MANAGER_LIST => {
@@ -1437,14 +1462,47 @@ async fn scan_and_manager_list_answer_what_the_agent_reports(app: Application) {
     online_node(&agent, "broken", &[]).await;
     let get = async |uri: &str| call(&state, Method::GET, uri, None).await;
 
+    let managed = tdb::insert(
+        &tdb::NewTool {
+            node: "n1",
+            manager: "apt",
+            package: "ripgrep",
+            desired_version: Some("14.1.1-1"),
+            version_constraint: None,
+            apt_repository_id: None,
+            release: None,
+            status: "installed",
+            installed_version: Some("14.1.1-1"),
+            owned: true,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tdb::set_pinned(managed.id, true).await.unwrap();
+    let before = tdb::get(managed.id).await.unwrap().unwrap();
+
     let (status, scan) = get("/api/v1/tool-inventory?node=n1").await;
     assert_eq!(status, StatusCode::OK, "{scan}");
+    let installed = json!([
+        {"version": "1.7.1-3", "architecture": "amd64", "release": "Ubuntu 26.04",
+         "provenance": [{"origin": "http://archive.ubuntu.com/ubuntu", "channel": "resolute/main"}],
+         "candidate": {"version": "1.8.1-1", "checked_at": "2027-01-01T06:00:00Z"}},
+        {"version": "1.6-1", "architecture": "i386", "release": "Ubuntu 26.04"},
+    ]);
+    assert_eq!(scan["data"]["node"], "n1");
+    let apt = &scan["data"]["managers"][0];
     assert_eq!(
-        scan["data"],
-        json!({"node": "n1", "managers": [
-            {"manager": "apt", "scan_state": "complete", "scope": "system", "packages": {"jq": "1.7.1-3"}},
-            {"manager": "brew", "scan_state": "not_observed"},
-        ]})
+        (&apt["manager"], &apt["scan_state"], &apt["scope"]),
+        (&json!("apt"), &json!("complete"), &json!("system"))
+    );
+    assert_eq!(
+        apt["packages"][0],
+        json!({"name": "jq", "version": "1.7.1-3", "installed": installed})
+    );
+    assert_eq!(
+        scan["data"]["managers"][1],
+        json!({"manager": "brew", "scan_state": "not_observed"})
     );
     let (status, managers) = get("/api/v1/tool-managers?node=n1").await;
     assert_eq!(status, StatusCode::OK, "{managers}");
@@ -1452,6 +1510,75 @@ async fn scan_and_manager_list_answer_what_the_agent_reports(app: Application) {
         managers["data"],
         json!({"node": "n1", "managers": [{"manager": "apt", "writable": true}]})
     );
+
+    // Scanned again, and read through each view: one record for the package, which is no Tool.
+    let (_, scan) = get("/api/v1/tool-inventory?node=n1").await;
+    let (status, observed) = get("/api/v1/tools?node=n1&observed=true").await;
+    assert_eq!(status, StatusCode::OK, "{observed}");
+    let rows = observed["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "the agent, ripgrep and jq once: {observed}");
+    let jq = rows.iter().find(|row| row["package"] == "jq").unwrap();
+    assert_eq!(
+        (
+            &jq["managed"],
+            &jq["owned"],
+            &jq["pinned"],
+            &jq["status"],
+            &jq["failed_operation"]
+        ),
+        (
+            &json!(false),
+            &json!(false),
+            &json!(false),
+            &json!("observed"),
+            &Value::Null
+        )
+    );
+    assert_eq!(
+        (&jq["installed_version"], &jq["available_version"]),
+        (&json!("1.7.1-3"), &json!("1.8.1-1"))
+    );
+    assert_eq!(
+        jq["observation"],
+        json!({"observed_at": scan["data"]["observed_at"], "installed": installed})
+    );
+    let uri = format!("/api/v1/tools/{}", jq["id"]);
+    let (status, mut shown) = get(&uri).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["data"].as_object_mut().unwrap().remove("processes"),
+        Some(json!([]))
+    );
+    assert_eq!(shown["data"], *jq);
+
+    // Without `observed` only Tools are listed. The scan changed nothing of the pinned one but what was seen.
+    let (_, tools) = get("/api/v1/tools?node=n1").await;
+    let tools = tools["data"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().all(|tool| tool["managed"] == true));
+    let after = tdb::get(managed.id).await.unwrap().unwrap();
+    assert_eq!(after.available_version.as_deref(), Some("15.0.0-1"));
+    assert_eq!(
+        after,
+        tdb::Tool {
+            available_version: after.available_version.clone(),
+            updates_checked_at: after.updates_checked_at,
+            observation: after.observation.clone(),
+            ..before
+        }
+    );
+
+    // No write takes the observed package for a Tool.
+    for (method, path, body) in [
+        (Method::PATCH, uri.clone(), Some(json!({"pinned": true}))),
+        (Method::POST, format!("{uri}/update"), Some(json!({}))),
+        (Method::DELETE, uri.clone(), None),
+    ] {
+        let (status, refused) = call(&state, method, &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("only observed"), "{refused}");
+    }
 
     for (path, code) in [
         ("tool-inventory", "tool.scan_failed"),
@@ -1467,12 +1594,13 @@ async fn scan_and_manager_list_answer_what_the_agent_reports(app: Application) {
     let orders = [
         ("n1", "tool.scan"),
         ("n1", "tool.manager_list"),
+        ("n1", "tool.scan"),
         ("broken", "tool.scan"),
         ("broken", "tool.manager_list"),
     ]
     .map(|(node, kind)| (node.to_owned(), kind.to_owned(), json!({})));
     assert_eq!(sent(&agent), orders);
-    // Both are reads: they register no Tool and record no Operation.
+    // They register no Tool and record no Operation.
     assert!(tdb::find("n1", "apt", "jq").await.unwrap().is_none());
     assert_eq!(crate::api::tests::operation_count().await, 0);
 }
@@ -2606,6 +2734,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
                 orbit_proto::state::ToolUpdateState {
                     available_version: Some("5.11.0".to_owned()),
                     needs_quit: true,
+                    ..Default::default()
                 },
             )]),
         ),
@@ -2614,6 +2743,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &updates,
             Some(checked_at),
@@ -2641,9 +2771,17 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     // A no-op periodic check advances updates_checked_at without reporting a visible change.
     let later = checked_at + chrono::Duration::minutes(30);
     assert!(
-        !tdb::refresh_macos_observed("mac1", &observed, &names, &updates, Some(later), later)
-            .await
-            .unwrap()
+        !tdb::refresh_macos_observed(
+            "mac1",
+            &observed,
+            &packages(&observed),
+            &names,
+            &updates,
+            Some(later),
+            later
+        )
+        .await
+        .unwrap()
     );
 
     // Omitting a manager (`mas`) from tool_updates preserves its last-known update availability.
@@ -2652,6 +2790,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         !tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &brew_only,
             Some(later + chrono::Duration::minutes(5)),
@@ -2675,6 +2814,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &observed,
+            &packages(&observed),
             &names,
             &all_clean,
             Some(later + chrono::Duration::minutes(10)),
@@ -2700,6 +2840,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         tdb::refresh_macos_observed(
             "mac1",
             &upgraded_observed,
+            &packages(&upgraded_observed),
             &names,
             &updates,
             Some(later + chrono::Duration::minutes(12)),
@@ -2714,8 +2855,26 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert_eq!(screens["installed_version"], "5.11.0");
     assert!(screens["available_version"].is_null());
     assert_eq!(screens["needs_quit"], false);
-    // Unadopted `gh` must stay out of managed tools.
+    // Unadopted `gh` must stay out of managed tools. It is only observed, and once.
     assert!(!rows.iter().any(|r| r["package"] == "gh"));
+    let (_, list) = call(
+        &state,
+        Method::GET,
+        "/api/v1/tools?node=mac1&observed=true",
+        None,
+    )
+    .await;
+    let gh: Vec<_> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["package"] == "gh")
+        .collect();
+    assert_eq!(gh.len(), 1);
+    assert_eq!(
+        (&gh[0]["managed"], &gh[0]["installed_version"]),
+        (&json!(false), &json!("2.68.0"))
+    );
     // Failed install of 1091189122 is unowned and stays excluded from managed inventory.
     let inv = orbit_hub_core::managed::inventory("mac1").await.unwrap();
     let pkgs: Vec<(&str, &str)> = inv
@@ -2764,7 +2923,13 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
     tdb::set_failed(tool.id, "update", "tool.update_failed", now)
         .await
         .unwrap();
-    let mut expected = tdb::get(tool.id).await.unwrap().unwrap();
+    // What the node says of the package is kept beside the Tool, whatever state the Tool is in.
+    let current = async || {
+        let mut tool = tdb::get(tool.id).await.unwrap().unwrap();
+        let seen = tool.observation.take();
+        (tool, seen)
+    };
+    let mut expected = current().await.0;
 
     // The observed version matches the cached offer, but only brew checked for updates.
     let observed = BTreeMap::from([(
@@ -2776,14 +2941,22 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
         BTreeMap::from([(package.into(), "Screens".into())]),
     )]);
     let refresh = async |tools, updates, at| {
-        tdb::refresh_macos_observed("mac1", tools, &names, updates, Some(at), at)
-            .await
-            .unwrap()
+        tdb::refresh_macos_observed(
+            "mac1",
+            tools,
+            &packages(tools),
+            &names,
+            updates,
+            Some(at),
+            at,
+        )
+        .await
+        .unwrap()
     };
     let brew_only = BTreeMap::from([("brew".into(), BTreeMap::new())]);
     let later = now + chrono::Duration::minutes(5);
     assert!(!refresh(&observed, &brew_only, later).await);
-    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+    assert_eq!(current().await.0, expected);
 
     let updates = BTreeMap::from([(
         "mas".into(),
@@ -2792,23 +2965,36 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
             orbit_proto::state::ToolUpdateState {
                 available_version: Some("5.10.10".into()),
                 needs_quit: false,
+                ..Default::default()
             },
         )]),
     )]);
     let missing = BTreeMap::from([("mas".into(), BTreeMap::new())]);
     assert!(!refresh(&missing, &updates, later).await);
-    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+    assert_eq!(current().await.0, expected);
 
     let checked = later + chrono::Duration::minutes(5);
     assert!(refresh(&observed, &updates, checked).await);
+    let seen = current().await.1.unwrap();
+    assert_eq!(seen.installed[0].version, "5.10.9");
+    let candidate = seen.installed[0]
+        .candidate
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (candidate.version.as_str(), candidate.checked_at),
+        ("5.10.10", Some(checked))
+    );
     expected.available_version = Some("5.10.10".into());
     expected.updates_checked_at = Some(checked);
-    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+    assert_eq!(current().await.0, expected);
 
     let repeated = checked + chrono::Duration::minutes(5);
     assert!(!refresh(&observed, &updates, repeated).await);
     expected.updates_checked_at = Some(repeated);
-    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+    assert_eq!(current().await.0, expected);
 
     let all_clean = BTreeMap::from([
         ("brew".into(), BTreeMap::new()),
@@ -2818,7 +3004,7 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
     assert!(refresh(&observed, &all_clean, clean).await);
     expected.available_version = None;
     expected.updates_checked_at = Some(clean);
-    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+    assert_eq!(current().await.0, expected);
 
     // Only owned update failures are eligible for the new offer.
     for (operation, owned) in [("install", true), ("remove", true), ("update", false)] {
@@ -2828,13 +3014,13 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
         if !owned {
             tdb::relinquish(tool.id).await.unwrap();
         }
-        let before = tdb::get(tool.id).await.unwrap().unwrap();
+        let before = current().await.0;
         let next = clean + chrono::Duration::minutes(5);
         assert!(
             !refresh(&observed, &updates, next).await,
             "{operation}, owned={owned}"
         );
-        assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), before);
+        assert_eq!(current().await.0, before);
     }
 }
 

@@ -42,6 +42,7 @@ pub mod lan_controller;
 pub mod lane;
 #[cfg(unix)]
 pub mod orders;
+pub mod package_evidence;
 pub mod pins;
 pub mod provider_cli;
 pub mod remote_control_terminal;

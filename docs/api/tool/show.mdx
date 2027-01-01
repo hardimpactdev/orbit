@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/tools/{tool}"
 description: "Show one Tool and the Processes that run it."
 ---
 
-Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Hub's records and contacts no node.
+Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Hub's records and contacts no node. It also shows a package that was only observed (`managed: false`), which [`tool:pin`](/api/tool/pin), [`tool:update`](/api/tool/update) and [`tool:remove`](/api/tool/remove) refuse with `404 not_found`.
 
 ```sh
 curl https://hub.example/api/v1/tools/7

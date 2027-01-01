@@ -452,6 +452,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             tool_names: Default::default(),
             tool_updates: Default::default(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
             roles: ["app-dev", "database", "websocket", "vpn"]
                 .map(|r| (r.to_owned(), in_sync.clone()))
                 .into(),

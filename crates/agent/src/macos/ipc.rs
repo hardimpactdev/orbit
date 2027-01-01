@@ -1667,9 +1667,11 @@ mod tests {
                         orbit_proto::state::ToolUpdateState {
                             available_version: Some("14.1.1".into()),
                             needs_quit: false,
+                            ..Default::default()
                         },
                     )]),
                 )]),
+                ..Default::default()
             },
             vec![],
             host::ScanMode::WithOutdated,

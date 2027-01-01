@@ -6801,6 +6801,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             firewall: None,
             tool_updates: Default::default(),
             tool_updates_checked_at: None,
+            packages: Default::default(),
         },
         chrono::Utc::now(),
     );

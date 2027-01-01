@@ -2708,6 +2708,7 @@ async fn conn_server_prune(standalone: bool) {
                 tool_names: BTreeMap::new(),
                 tool_updates: BTreeMap::new(),
                 tool_updates_checked_at: None,
+                packages: Default::default(),
                 roles: BTreeMap::new(),
                 tools: BTreeMap::new(),
                 settings: "s".into(),

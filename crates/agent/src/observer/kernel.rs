@@ -21,36 +21,41 @@ const BUDGET: Duration = Duration::from_secs(4);
 const RETRY: chrono::Duration = chrono::Duration::minutes(15);
 const MAX_FILE: usize = 64 * 1024 * 1024;
 
-struct Cached {
-    stamps: Vec<(i64, i64)>,
-    sampled: DateTime<Utc>,
-    expires: DateTime<Utc>,
-    facts: KernelObservation,
+/// Facts derived from files, good while the files' change times are the same and until `expires`.
+pub(super) struct Cached<T> {
+    pub(super) stamps: Vec<(i64, i64)>,
+    pub(super) sampled: DateTime<Utc>,
+    pub(super) expires: DateTime<Utc>,
+    pub(super) facts: T,
 }
 
-impl Cached {
+impl<T> Cached<T> {
+    pub(super) fn current(&self, stamps: &[(i64, i64)], now: DateTime<Utc>) -> Option<&T> {
+        (self.stamps == stamps && (self.sampled..self.expires).contains(&now))
+            .then_some(&self.facts)
+    }
+}
+
+impl Cached<KernelObservation> {
     fn reuse(
         &self,
         running: Option<&str>,
         stamps: &[(i64, i64)],
         now: DateTime<Utc>,
     ) -> Option<KernelObservation> {
-        if self.facts.running_release.as_deref() != running
-            || self.stamps != stamps
-            || !(self.sampled..self.expires).contains(&now)
-        {
-            return None;
-        }
+        let facts = self
+            .current(stamps, now)
+            .filter(|facts| facts.running_release.as_deref() == running)?;
         Some(KernelObservation {
             observed_at: Some(timestamp(now)),
-            ..self.facts.clone()
+            ..facts.clone()
         })
     }
 }
 
 /// Read the active release independently, even on guests without a kernel package.
 pub(super) fn observe() -> Option<KernelObservation> {
-    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    static CACHE: Mutex<Option<Cached<KernelObservation>>> = Mutex::new(None);
     let running = fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -105,20 +110,32 @@ fn timestamp(now: DateTime<Utc>) -> String {
 // APT replaces lists atomically. Also watch in-place edits to the security
 // lists and sources, without retaining repository names in the cache.
 fn stamps() -> Option<Vec<(i64, i64)>> {
+    stamps_of(
+        &[
+            DPKG_STATUS,
+            "/etc/os-release",
+            security::KEYRING,
+            "/etc/apt/sources.list",
+        ],
+        &[security::LISTS, "/etc/apt/sources.list.d"],
+        |dir, name| dir != security::LISTS || name.contains("-security_"),
+    )
+}
+
+/// The change times of `files`, of `dirs` and of the entries of `dirs` that `watched` names. None for a folder too large
+/// to watch.
+pub(super) fn stamps_of(
+    files: &[&str],
+    dirs: &[&str],
+    watched: impl Fn(&str, &str) -> bool,
+) -> Option<Vec<(i64, i64)>> {
     let stamp = |path: &Path| {
         fs::metadata(path)
             .map(|m| (m.ctime(), m.ctime_nsec()))
             .unwrap_or_default()
     };
-    let mut stamps = [
-        DPKG_STATUS,
-        "/etc/os-release",
-        security::KEYRING,
-        "/etc/apt/sources.list",
-    ]
-    .map(|path| stamp(Path::new(path)))
-    .to_vec();
-    for dir in [security::LISTS, "/etc/apt/sources.list.d"] {
+    let mut stamps: Vec<_> = files.iter().map(|path| stamp(Path::new(path))).collect();
+    for dir in dirs {
         stamps.push(stamp(Path::new(dir)));
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -128,8 +145,7 @@ fn stamps() -> Option<Vec<(i64, i64)>> {
                 return None;
             }
             let entry = entry.ok()?;
-            if dir != security::LISTS || entry.file_name().to_string_lossy().contains("-security_")
-            {
+            if watched(dir, &entry.file_name().to_string_lossy()) {
                 stamps.push(stamp(&entry.path()));
             }
         }
@@ -273,6 +289,7 @@ fn newest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observer::packages::candidates;
 
     #[test]
     fn cached_checks_keep_their_time_and_expire_on_input_changes() {
@@ -293,6 +310,22 @@ mod tests {
         assert_eq!(facts.security_checked_at, Some(timestamp(sampled)));
         assert!(cached.reuse(None, &[(1, 0), (2, 1)], now).is_none());
         assert!(cached.reuse(None, &cached.stamps, cached.expires).is_none());
+
+        // The package candidates follow the same rule: a later read of the same files leaves their check time alone.
+        let cached = Cached {
+            stamps: cached.stamps,
+            sampled,
+            expires: cached.expires,
+            facts: candidates::tests::captured(sampled),
+        };
+        let found = cached.current(&[(1, 0), (2, 0)], now).unwrap();
+        for (arch, version) in [("amd64", "1.0-2"), ("i386", "1.0-1")] {
+            let candidate = found.candidate("libfoo", arch, "1.0-1").unwrap().unwrap();
+            assert_eq!(candidate.version, version, "{arch}");
+            assert_eq!(candidate.checked_at, Some(sampled), "{arch}");
+        }
+        assert!(cached.current(&[(1, 0), (2, 1)], now).is_none());
+        assert!(cached.current(&cached.stamps, cached.expires).is_none());
     }
 
     #[test]

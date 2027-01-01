@@ -143,6 +143,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         tool_names: BTreeMap::new(),
         tool_updates: BTreeMap::new(),
         tool_updates_checked_at: None,
+        packages: Default::default(),
         settings: key.mark(&format!("{s:?}")),
         reserved: crate::executor::tools::reserved(s)
             .into_iter()

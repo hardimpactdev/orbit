@@ -272,7 +272,8 @@ pub struct ToolScanReply {
     pub managers: Vec<ManagerScan>,
 }
 
-/// One manager's scan: `complete` with its observed package facts, or `not_observed` when its scope is absent.
+/// One manager's scan: `complete` with every package it has, `not_observed` when its scope is absent, or `incomplete` when
+/// its scope is there and could not be read or sent whole. Only a complete scan says what is not installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagerScan {
     pub manager: String,
@@ -287,6 +288,15 @@ pub struct ManagerScan {
 pub enum ScanState {
     Complete,
     NotObserved,
+    Incomplete,
+}
+
+impl ManagerScan {
+    /// Makes this scan `incomplete`: it then names its scope and no package.
+    pub fn fail(&mut self) {
+        self.scan_state = ScanState::Incomplete;
+        self.facts.retain(|fact, _| fact == "scope");
+    }
 }
 
 impl Call for ToolScan {
