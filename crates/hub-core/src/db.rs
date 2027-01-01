@@ -14,6 +14,15 @@ pub use operation_list::OperationSummary;
 use crate::node_id::NodeId;
 use crate::realtime::{self, Record};
 
+/// The `end_recorded` of an end that is recorded now, in SQL. Every statement that gives an Operation its `finished_at` sets it:
+/// an end without one counts as recorded before any page of [`operation_list::Order::Longest`] was read.
+macro_rules! next_end {
+    () => {
+        "(SELECT COALESCE(MAX(end_recorded), 0) + 1 FROM operations)"
+    };
+}
+pub(crate) use next_end;
+
 pub mod access;
 pub mod actions;
 pub mod activities;
@@ -1233,12 +1242,14 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
     let (node, input) = node_ids::store(op).await?;
-    let rowid = sql(
+    let rowid = sql(concat!(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code,
-                                 orders_pinned, listeners_kept)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)
+                                 orders_pinned, listeners_kept, end_recorded)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, CASE WHEN ?9 IS NOT NULL THEN ",
+        next_end!(),
+        " END)
          RETURNING rowid",
-    )?
+    ))?
     .bind(op.id.to_string())
     .bind(&node)
     .bind(&op.kind)
@@ -1342,9 +1353,13 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 
 /// Records an Operation's outcome in the caller's transaction.
 pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
-    let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6,
-                           listeners_kept = ?7
-                       WHERE id = ?1 AND status IN ('queued', 'running')")?
+    let updated = sql(concat!(
+        "UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6,
+             listeners_kept = ?7, end_recorded = CASE WHEN ?5 IS NOT NULL THEN ",
+        next_end!(),
+        " END
+         WHERE id = ?1 AND status IN ('queued', 'running')"
+    ))?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
         .bind(op.result.as_ref().map(|v| v.to_string()))
@@ -1784,11 +1799,15 @@ pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>
 /// held end here, as they do with every other Operation ([`finish_operation_in_tx`]).
 pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
-            .bind(id.to_string())
-            .bind(ts(now))
-            .update()
-            .await?;
+        sql(concat!(
+            "UPDATE operations SET finished_at = ?2, end_recorded = ",
+            next_end!(),
+            " WHERE id = ?1 AND finished_at IS NULL"
+        ))?
+        .bind(id.to_string())
+        .bind(ts(now))
+        .update()
+        .await?;
         held_paths::end(id).await
     })
     .await

@@ -5519,20 +5519,23 @@ async fn reconcile_interrupted_retained_operation(
     let settled_json = settled_result.to_string();
     let now = db::ts(chrono::Utc::now());
     let updated = db::transaction(async |_| {
-        let updated = db::sql(
+        let updated = db::sql(concat!(
             "UPDATE operations
              SET status = 'succeeded',
                  result = ?2,
                  error = NULL,
                  error_code = NULL,
-                 finished_at = COALESCE(finished_at, ?3)
+                 finished_at = COALESCE(finished_at, ?3),
+                 end_recorded = CASE WHEN finished_at IS NULL THEN ",
+            db::next_end!(),
+            " ELSE end_recorded END
              WHERE id = ?1
                AND kind = ?4
                AND status = 'failed'
                AND error_code = ?5
                AND error = ?6
                AND result IS NOT NULL",
-        )?
+        ))?
         .bind(operation_id.to_string())
         .bind(&settled_json)
         .bind(&now)

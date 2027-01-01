@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use laravel::Application;
+use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -30,6 +31,14 @@ async fn read(app: &Application, peer: Ipv4Addr, query: &str) -> Value {
         }
     }
     body
+}
+
+/// What `cursor` holds.
+fn held(cursor: &str) -> String {
+    let bytes = (0..cursor.len()).step_by(2);
+    bytes
+        .map(|at| char::from(u8::from_str_radix(&cursor[at..at + 2], 16).unwrap()))
+        .collect()
 }
 
 fn ids(body: &Value) -> Vec<Uuid> {
@@ -109,9 +118,10 @@ async fn past_as(
     took: Option<i64>,
 ) {
     db::sql(
-        "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+        "INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at, end_recorded)
          VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3, json_object('password', ?4), ?5,
-             CASE ?5 WHEN 'failed' THEN 'synthetic.failed' END, ?6, ?7)",
+             CASE ?5 WHEN 'failed' THEN 'synthetic.failed' END, ?6, ?7,
+             CASE WHEN ?7 IS NOT NULL THEN (SELECT COALESCE(MAX(end_recorded), 0) + 1 FROM operations) END)",
     )
     .unwrap()
     .bind(id.to_string())
@@ -128,13 +138,43 @@ async fn past_as(
 
 /// Ends the running Operation `id` at `finished`.
 async fn succeed(id: Uuid, finished: DateTime<Utc>) {
-    db::sql("UPDATE operations SET status = 'succeeded', finished_at = ?2 WHERE id = ?1")
-        .unwrap()
-        .bind(id.to_string())
-        .bind(db::ts(finished))
-        .update()
-        .await
-        .unwrap();
+    let mut op = db::get_operation(id).await.unwrap().unwrap();
+    op.status = Status::Succeeded;
+    op.finished_at = Some(finished);
+    db::finish_operation(&op).await.unwrap();
+}
+
+/// Each way to record an end puts it after all that were recorded, whatever time it gives, and what has no end has no place.
+#[laravel::test(app = crate::app::testing)]
+async fn each_recorded_end_takes_the_next_place(app: Application) {
+    fleet(&app).await;
+    let [first, second, third] = [90, 80, 70].map(|age| Utc::now() - TimeDelta::seconds(age));
+    let running = start("sabre", "node.action", json!({})).await;
+    let restored = start("sabre", "node.action", json!({})).await;
+    let mut op = db::get_operation(running).await.unwrap().unwrap();
+    op.id = Uuid::new_v4();
+    op.status = Status::Succeeded;
+    op.finished_at = Some(third);
+    db::insert_operation(&op).await.unwrap();
+    succeed(running, second).await;
+    // It ends twice, and the first one counts.
+    for at in [first, third] {
+        db::mark_restored_operation_released(restored, at)
+            .await
+            .unwrap();
+    }
+    start("sabre", "node.action", json!({})).await;
+    let rows = db::sql("SELECT id, end_recorded FROM operations ORDER BY end_recorded").unwrap();
+    let rows = rows.select().await.unwrap();
+    let places: Vec<(String, Option<i64>)> = rows
+        .iter()
+        .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+        .collect();
+    assert_eq!(places.len(), 4);
+    assert_eq!(places[0].1, None);
+    for (at, id) in (1..).zip([op.id, running, restored]) {
+        assert_eq!(places[at], (id.to_string(), Some(at as i64)));
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -616,6 +656,121 @@ async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
     assert_eq!(ids(&read(&app, SERVING_IP, &query).await), equal[3..]);
 }
 
+/// An end is recorded a moment after the time it gives. One that gives a time from before the first page, and is recorded after the
+/// page that showed it as running, is not shown again among those that ended.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(app: Application) {
+    fleet(&app).await;
+    for (reader, limit) in [SERVING_IP, MINI]
+        .into_iter()
+        .flat_map(|reader| (1..=5).map(move |limit| (reader, limit)))
+    {
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let mut all = Vec::new();
+        for age in [90, 80, 70] {
+            all.push(past("sabre", "node.action", "running", age, None).await);
+        }
+        all.reverse();
+        // What each that runs takes is between the first and the second of these.
+        for took in [600_000, 60_000, 50_000] {
+            all.push(past("sabre", "node.action", "succeeded", 9000, Some(took)).await);
+        }
+        // The longest ended before the order of ends was recorded.
+        db::sql("UPDATE operations SET end_recorded = NULL WHERE id = ?1")
+            .unwrap()
+            .bind(all[3].to_string())
+            .update()
+            .await
+            .unwrap();
+        let mut ending = Vec::new();
+        for id in &all[..3] {
+            let mut op = db::get_operation(*id).await.unwrap().unwrap();
+            operations::conclude(&mut op, Ok(Value::Null));
+            ending.push(op);
+        }
+
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let uri = format!("?sort=-duration&limit={limit}{cursor}");
+            let body = read(&app, reader, &uri).await;
+            found.extend(ids(&body));
+            // Others end on another node meanwhile.
+            past("shark", "node.action", "succeeded", 9000, Some(55_000)).await;
+            // One for each page, so that some are recorded while those that ended are read.
+            if let Some(at) = ending.iter().position(|op| found.contains(&op.id)) {
+                db::finish_operation(&ending.remove(at)).await.unwrap();
+            }
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+        }
+        assert_eq!(found, all, "{reader}, limit {limit}");
+    }
+}
+
+/// However many wait behind busy nodes, the cursor stays as short as it was, and a reader reaches what ended, by HTTP and by MCP.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn pages_by_duration_pass_a_long_backlog(app: Application) {
+    fleet(&app).await;
+    let ended = past("sabre", "node.action", "succeeded", 9000, Some(600_000)).await;
+    db::sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+         INSERT INTO operations (id, node, kind, params, status, created_at)
+         SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = 'sabre'), 'node.action',
+             '{}', iif(i % 10, 'queued', 'running'), ?1 FROM n",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now() - TimeDelta::seconds(90)))
+    .statement()
+    .await
+    .unwrap();
+    let mut all: Vec<Uuid> = (1..=1000_u128)
+        .rev()
+        .map(|at| Uuid::from_u128((at << 96) | 0x4000_8000_0000_0000_0000))
+        .collect();
+    all.push(ended);
+
+    for reader in ["hub", "mini", "mcp"] {
+        let (mut found, mut lengths) = (Vec::new(), Vec::new());
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.iter().map(|cursor| format!("&cursor={cursor}"));
+            let uri = format!("?sort=-duration&limit=200{}", query.collect::<String>());
+            let body = match reader {
+                "hub" => read(&app, SERVING_IP, &uri).await,
+                "mini" => read(&app, MINI, &uri).await,
+                _ => {
+                    let mut input = json!({"sort": "-duration", "limit": 200});
+                    if let Some(cursor) = &cursor {
+                        input["cursor"] = json!(cursor);
+                    }
+                    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "operation-list", "arguments": input}});
+                    let reply = app.post("/mcp").with_ip(SERVING_IP).json(call).await;
+                    let reply: Value = serde_json::from_str(&reply.text()).unwrap();
+                    let result = &reply["result"];
+                    assert_ne!(result["isError"], true, "{result}");
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+                }
+            };
+            found.extend(ids(&body));
+            cursor = body["meta"]["next_cursor"].as_str().map(str::to_owned);
+            let Some(next) = &cursor else {
+                break;
+            };
+            lengths.push(next.len());
+        }
+        assert_eq!(found, all, "{reader}");
+        assert_eq!(lengths, [lengths[0]; 5], "{reader}");
+    }
+}
+
 /// The cursor stands at each place once, and new Operations with IDs on both sides of every tie, and ends that took as long as what
 /// is still to be read, move nothing.
 #[laravel::test(app = crate::app::testing)]
@@ -745,17 +900,100 @@ async fn pages_by_duration_agree_with_the_list_on_parts_of_a_millisecond(app: Ap
     }
 }
 
+/// The steps by which SQLite answers `statement`.
+async fn plan(statement: &str) -> Vec<String> {
+    let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
+    let mut query = db::sql(Box::leak(explain)).unwrap();
+    for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
+        query = query.bind(None::<String>);
+    }
+    let steps = query.select().await.unwrap();
+    steps.iter().map(|row| row.try_get(3).unwrap()).collect()
+}
+
+/// A node on which little happens, in a fleet where much does: the pages of its reader look for the ends recorded after the first
+/// page on that node alone, and not through all that ended on others since its last one.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_of_a_quiet_node_read_no_ends_of_others(app: Application) {
+    fleet(&app).await;
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statements);
+    laravel::db::listen(move |query| seen.lock().unwrap().push(query.sql.clone()));
+    for (reader, filter) in [(MINI, ""), (SERVING_IP, "&node=sabre")] {
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let ended = past("sabre", "node.action", "succeeded", 9000, Some(600_000)).await;
+        db::sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+             INSERT INTO operations (id, node, kind, params, status, created_at, finished_at, end_recorded)
+             SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = 'shark'), 'node.action',
+                 '{}', 'succeeded', '2026-12-01 00:00:00.000+00:00', '2026-12-01 00:00:01.500+00:00', i + 1 FROM n",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        let mut all = vec![ended];
+        for age in [90, 80] {
+            all.push(past("sabre", "node.action", "running", age, None).await);
+        }
+        all.reverse();
+        let finished = Utc::now();
+
+        statements.lock().unwrap().clear();
+        let (mut found, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let uri = format!("?sort=-duration&limit=1{filter}{cursor}");
+            let body = read(&app, reader, &uri).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+            // The end of each that runs is recorded late.
+            let shown = found.last().unwrap();
+            if *shown != ended {
+                succeed(*shown, finished).await;
+            }
+        }
+        assert_eq!(found, all, "{reader}");
+
+        let searches = std::mem::take(&mut *statements.lock().unwrap());
+        for group in ["ORDER BY rowid DESC", "ORDER BY duration_ms DESC"] {
+            let searches: Vec<&String> = searches
+                .iter()
+                .filter(|one| one.contains("end_recorded >") && one.contains(group))
+                .collect();
+            assert!(!searches.is_empty(), "{reader}: {group}");
+            for search in searches {
+                let steps = plan(search).await;
+                let on_node = "operations_node_end_recorded (node=? AND end_recorded>?)";
+                assert!(
+                    steps.iter().any(|step| step.contains(on_node))
+                        && !steps
+                            .iter()
+                            .any(|step| step.contains(" operations_end_recorded")),
+                    "{reader}: {group}: {steps:#?}"
+                );
+            }
+        }
+    }
+}
+
 /// A long history is neither read nor counted to its end, and an index leads to each page and each count.
 #[laravel::test(app = crate::app::testing)]
 async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Application) {
     fleet(&app).await;
     db::sql(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-         INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at)
+         INSERT INTO operations (id, node, kind, params, status, error_code, created_at, finished_at, end_recorded)
          SELECT printf('%08x-0000-4000-8000-000000000000', i), (SELECT id FROM nodes WHERE name = iif(i % 50, 'shark', 'sabre')),
              'instance.deploy', json_object('instance_id', i % 500), iif(i % 20, 'succeeded', 'failed'),
              iif(i % 20, NULL, 'synthetic.' || (i % 7)), '2026-12-01 00:00:00+00:00',
-             strftime('%Y-%m-%d %H:%M:%f+00:00', 1796083200 + i % 9000, 'unixepoch') FROM n",
+             strftime('%Y-%m-%d %H:%M:%f+00:00', 1796083200 + i % 9000, 'unixepoch'), i FROM n",
     )
     .unwrap()
     .statement()
@@ -863,7 +1101,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
         ),
         (
             Filter::default(),
-            Order::longest(),
+            Order::longest(None).await.unwrap(),
             "operations_duration (duration_ms>?",
             "SCAN operations USING COVERING INDEX operations_duration",
         ),
@@ -873,7 +1111,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
                 kind: Some("instance.deploy"),
                 ..Filter::default()
             },
-            Order::longest(),
+            Order::longest(some().as_deref()).await.unwrap(),
             "operations_duration (duration_ms>?",
             "operations_node_accepted (node=?",
         ),
@@ -921,13 +1159,7 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
         for (statements, index) in [(&page, paged), (&count, counted)] {
             let mut plans = Vec::new();
             for statement in statements {
-                let explain = format!("EXPLAIN QUERY PLAN {statement}").into_boxed_str();
-                let mut query = db::sql(Box::leak(explain)).unwrap();
-                for _ in (1..=12).filter(|at| statement.contains(&format!("?{at}"))) {
-                    query = query.bind(None::<String>);
-                }
-                let plan = query.select().await.unwrap();
-                plans.extend(plan.iter().map(|row| row.try_get::<String>(3).unwrap()));
+                plans.extend(plan(statement).await);
             }
             assert!(
                 plans.iter().any(|step| step.contains(index)),
@@ -952,6 +1184,64 @@ async fn a_long_history_is_searched_by_index_and_counted_to_a_bound(app: Applica
     }
 }
 
+/// Ends are recorded in one order for all nodes. However many on others come before one that a limited reader finds, at the
+/// same time too, its cursors hold only what it can read.
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_tells_nothing_of_how_many_ended_on_other_nodes(app: Application) {
+    fleet(&app).await;
+    for (hidden, visible) in [(2, 1), (0, 1), (1, 1), (7, 1), (2, 2), (3, 0)] {
+        let case = format!("{hidden} hidden ends, {visible} visible");
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            running.push(past("sabre", "node.action", "running", 10, None).await);
+        }
+        // All give the same time, and the hidden ends are recorded first.
+        let created = (Utc::now() - TimeDelta::hours(1)).trunc_subsecs(3);
+        for at in 1..=hidden + visible {
+            let id = Uuid::from_u128(((at as u128) << 96) | 0x4000_8000_0000_0000_0000);
+            let node = if at <= hidden { "shark" } else { "sabre" };
+            past_as(id, node, "node.action", "running", created, None).await;
+            succeed(id, created + TimeDelta::milliseconds(1500)).await;
+        }
+        let spread = "SELECT MAX(end_recorded) - MIN(end_recorded) FROM operations";
+        let spread = db::sql(spread).unwrap().scalar::<i64>().await.unwrap();
+        assert_eq!(
+            spread,
+            Some(hidden + visible - 1),
+            "{case}: one after the other"
+        );
+
+        let ended: Vec<Uuid> = (hidden + 1..=hidden + visible)
+            .map(|at| Uuid::from_u128(((at as u128) << 96) | 0x4000_8000_0000_0000_0000))
+            .collect();
+        let last = ended.last().map(Uuid::to_string).unwrap_or_default();
+        let (mut found, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let body = read(&app, MINI, &format!("?limit=1&sort=-duration{cursor}")).await;
+            found.extend(ids(&body));
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            let shown = found.last().unwrap().to_string();
+            let mut holds = vec!["longest", &last];
+            if found.len() > running.len() {
+                holds.push("1500");
+            }
+            holds.push(&shown);
+            assert_eq!(held(next), holds.join("|"), "{case}");
+            cursor = format!("&cursor={next}");
+        }
+        let all: Vec<Uuid> = running.iter().chain(&ended).rev().copied().collect();
+        let (ended, running) = all.split_at(ended.len());
+        assert_eq!(found, [running, ended].concat(), "{case}");
+    }
+}
+
 /// Between the Operations that a limited reader finds are others. Its cursors name what it was shown, and never how many came
 /// between.
 #[laravel::test(app = crate::app::testing)]
@@ -966,12 +1256,6 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
         own.push(past("sabre", "node.action", "running", 10, None).await);
     }
     own.reverse();
-    let text = |cursor: &str| -> String {
-        let bytes = (0..cursor.len()).step_by(2);
-        bytes
-            .map(|at| char::from(u8::from_str_radix(&cursor[at..at + 2], 16).unwrap()))
-            .collect()
-    };
     for sort in ["", "&sort=-duration"] {
         let (mut found, mut cursor) = (Vec::new(), String::new());
         loop {
@@ -981,7 +1265,7 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
             let Some(next) = body["meta"]["next_cursor"].as_str() else {
                 break;
             };
-            let held = text(next);
+            let held = held(next);
             let held: Vec<&str> = held.split('|').collect();
             let last = found.last().unwrap().to_string();
             match held[..] {
@@ -993,13 +1277,29 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
         }
         assert_eq!(found, own, "{sort}");
     }
+    // An end that it does not see changes nothing of its cursor, and one that it sees does.
+    let mut cursors = Vec::new();
+    for node in ["sabre", "shark", "sabre"] {
+        past(node, "node.action", "succeeded", 10, Some(1500)).await;
+        let body = read(&app, MINI, "?limit=1&sort=-duration").await;
+        cursors.push(body["meta"]["next_cursor"].clone());
+    }
+    assert_eq!(cursors[0], cursors[1]);
+    assert_ne!(cursors[1], cursors[2]);
     // One that it was not shown is no place in its list, and neither is a cursor from before.
-    for place in [hidden.to_string(), Uuid::new_v4().to_string(), "3".into()] {
+    let hidden_end = past("shark", "node.action", "succeeded", 10, Some(1500)).await;
+    for place in [hidden, hidden_end, Uuid::new_v4()]
+        .map(|id| id.to_string())
+        .into_iter()
+        .chain(["3".into()])
+    {
         for (sort, place) in [
             ("", place.clone()),
+            ("&sort=-duration", format!("longest||{place}")),
+            ("&sort=-duration", format!("longest|{place}|{}", own[0])),
             (
                 "&sort=-duration",
-                format!("longest|{}|{place}", db::ts(Utc::now())),
+                format!("longest|{place}|1500|{}", own[0]),
             ),
         ] {
             let cursor: String = place.bytes().map(|byte| format!("{byte:02x}")).collect();
