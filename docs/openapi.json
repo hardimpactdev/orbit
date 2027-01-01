@@ -11898,7 +11898,7 @@
         "tags": [
           "Insights"
         ],
-        "description": "Returns the requests to all Routes that the caller reaches, and those with a failed answer, over one period and the period before it, with the numbers of at most 50 domains. An answer is failed when its code is 500 or more. Each request counts once, on the machine that a visitor reaches first. What was not measured is null and never zero.",
+        "description": "Returns the requests to all Routes that the caller reaches, and those with a failed answer, over one period and the period before it, with the numbers of at most 50 domains. An answer is failed when its code is 500 or more. Each machine counts the requests that reach it first, by Route, so each counts once. What was not measured is null and never zero.",
         "parameters": [
           {
             "name": "period",
@@ -11989,8 +11989,8 @@
                               "value": 181.0,
                               "coverage": "incomplete",
                               "reasons": [
-                                "missed_scrapes",
-                                "reset"
+                                "absent",
+                                "unknown_start"
                               ],
                               "incomplete": [
                                 {
@@ -11998,7 +11998,7 @@
                                   "last": 13,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 {
@@ -12006,8 +12006,8 @@
                                   "last": 14,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes",
-                                    "reset"
+                                    "absent",
+                                    "unknown_start"
                                   ]
                                 },
                                 {
@@ -12015,7 +12015,7 @@
                                   "last": 23,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 }
                               ]
@@ -12050,7 +12050,7 @@
                               "value": 118.0,
                               "coverage": "incomplete",
                               "reasons": [
-                                "missed_scrapes"
+                                "absent"
                               ],
                               "incomplete": [
                                 {
@@ -12058,14 +12058,14 @@
                                   "last": 23,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 }
                               ]
                             },
                             "change": {
-                              "difference": 63.0637,
-                              "ratio": 0.5344
+                              "difference": 70.9731,
+                              "ratio": 0.6015
                             }
                           },
                           {
@@ -12102,8 +12102,8 @@
                               "value": 4.0,
                               "coverage": "incomplete",
                               "reasons": [
-                                "missed_scrapes",
-                                "reset"
+                                "absent",
+                                "unknown_start"
                               ],
                               "incomplete": [
                                 {
@@ -12111,7 +12111,7 @@
                                   "last": 13,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 {
@@ -12119,8 +12119,8 @@
                                   "last": 14,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes",
-                                    "reset"
+                                    "absent",
+                                    "unknown_start"
                                   ]
                                 },
                                 {
@@ -12128,7 +12128,7 @@
                                   "last": 23,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 }
                               ]
@@ -12163,7 +12163,7 @@
                               "value": 1.0,
                               "coverage": "incomplete",
                               "reasons": [
-                                "missed_scrapes"
+                                "absent"
                               ],
                               "incomplete": [
                                 {
@@ -12171,14 +12171,14 @@
                                   "last": 23,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 }
                               ]
                             },
                             "change": {
-                              "difference": 3.0014,
-                              "ratio": 3.0014
+                              "difference": 3.1762,
+                              "ratio": 3.1762
                             }
                           }
                         ],
@@ -12195,7 +12195,8 @@
                                   "value": 40.0,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "reset"
+                                    "absent",
+                                    "unknown_start"
                                   ]
                                 },
                                 "previous": {
@@ -12204,8 +12205,8 @@
                                   "reasons": []
                                 },
                                 "change": {
-                                  "difference": 22.0281,
-                                  "ratio": 1.2238
+                                  "difference": 23.762,
+                                  "ratio": 1.3201
                                 }
                               },
                               "failed": {
@@ -12213,7 +12214,8 @@
                                   "value": 3.0,
                                   "coverage": "incomplete",
                                   "reasons": [
-                                    "reset"
+                                    "absent",
+                                    "unknown_start"
                                   ]
                                 },
                                 "previous": {
@@ -12222,8 +12224,8 @@
                                   "reasons": []
                                 },
                                 "change": {
-                                  "difference": 2.0021,
-                                  "ratio": 2.0021
+                                  "difference": 2.1322,
+                                  "ratio": 2.1322
                                 }
                               }
                             },
@@ -12277,14 +12279,14 @@
                                   "value": null,
                                   "coverage": "gap",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 "previous": {
                                   "value": null,
                                   "coverage": "gap",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 "change": null
@@ -12294,14 +12296,14 @@
                                   "value": null,
                                   "coverage": "gap",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 "previous": {
                                   "value": null,
                                   "coverage": "gap",
                                   "reasons": [
-                                    "missed_scrapes"
+                                    "absent"
                                   ]
                                 },
                                 "change": null
@@ -51184,7 +51186,7 @@
       },
       "InsightsReason": {
         "type": "string",
-        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach. For a Route, `reset` says that Caddy on its machine began again: at most the requests of the minute before are missing each time, with the connections that were open. `moved` says that a Router came in front of it in that hour, and what its own machine counted before that is missing.",
+        "description": "Why a span is not completely observed. `missed_scrapes`: Prometheus lacks scrapes. `absent`: the scrapes lack the series. `unknown_start` and `reset`: a counter began above zero or went back, and that balance is in no value. `moved`: a machine's exporter went to another port. `restored`: the counters started again after a restore. `pending`: the span has only begun. `no_events`: nothing finished, so nothing took any time. `timed_out`, `too_large` and `unavailable`: the read failed. `fleet_access_required`: it is known about the whole fleet only, which the caller does not reach.",
         "enum": [
           "missed_scrapes",
           "absent",
@@ -51306,7 +51308,7 @@
       },
       "InsightsChange": {
         "type": "object",
-        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or the counters were restored since the previous window began, and for quantiles unless both windows are complete. The requests to Routes compare by the average of their observed minutes, by the same limit.",
+        "description": "The current window compared with the previous one, by the average of the complete hours of each. Null when more than 5% of either is not complete or the counters were restored since the previous window began, and for quantiles unless both windows are complete.",
         "additionalProperties": false,
         "required": [
           "difference",
@@ -52404,7 +52406,7 @@
             "properties": {
               "found": {
                 "type": "array",
-                "description": "Those with most failures in the current window first, then those with most requests, then by domain. One that was not measured comes last.",
+                "description": "Those with most failures in the current window first, then those with most requests, then the older ones. One that was not measured comes last.",
                 "items": {
                   "$ref": "#/components/schemas/InsightsRoute"
                 },

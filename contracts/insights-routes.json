@@ -18,21 +18,21 @@
           "values": [31.0, 0.0, 14.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 52.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 18.0, 0.0],
           "value": 181.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes", "reset"],
+          "reasons": ["absent", "unknown_start"],
           "incomplete": [
-            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
-            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
-            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
           ]
         },
         "previous": {
           "values": [0.0, 30.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 25.0, 0.0, 0.0],
           "value": 118.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes"],
-          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
         },
-        "change": {"difference": 63.0637, "ratio": 0.5344}
+        "change": {"difference": 70.9731, "ratio": 0.6015}
       },
       {
         "metric": "requests",
@@ -42,21 +42,21 @@
           "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
           "value": 4.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes", "reset"],
+          "reasons": ["absent", "unknown_start"],
           "incomplete": [
-            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
-            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
-            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
           ]
         },
         "previous": {
           "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
           "value": 1.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes"],
-          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
         },
-        "change": {"difference": 3.0014, "ratio": 3.0014}
+        "change": {"difference": 3.1762, "ratio": 3.1762}
       }
     ],
     "domains": {
@@ -65,14 +65,14 @@
           "ref": {"type": "route", "id": 31},
           "name": "feature-a.shop.test",
           "requests": {
-            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
             "previous": {"value": 18.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": 22.0281, "ratio": 1.2238}
+            "change": {"difference": 23.762, "ratio": 1.3201}
           },
           "failed": {
-            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
             "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": 2.0021, "ratio": 2.0021}
+            "change": {"difference": 2.1322, "ratio": 2.1322}
           }
         },
         {
@@ -93,13 +93,13 @@
           "ref": {"type": "route", "id": 40},
           "name": "preview.shop.test",
           "requests": {
-            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
-            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
             "change": null
           },
           "failed": {
-            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
-            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
             "change": null
           }
         }

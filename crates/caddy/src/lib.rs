@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify};
 pub use build::Base;
 pub use client::Admin;
 pub use site::{Dial, Site};
-pub use state::{Authority, Listener, MetricsListener, State};
+pub use state::{Authority, Listener, MetricsListener, State, Visited};
 
 /// How a change reached Caddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

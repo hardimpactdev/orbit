@@ -34,21 +34,21 @@ This answer is for a caller that reaches three Routes. One of them is on a Mac, 
           "values": [31.0, 0.0, 14.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 52.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 18.0, 0.0],
           "value": 181.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes", "reset"],
+          "reasons": ["absent", "unknown_start"],
           "incomplete": [
-            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
-            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
-            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
           ]
         },
         "previous": {
           "values": [0.0, 30.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 25.0, 0.0, 0.0],
           "value": 118.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes"],
-          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
         },
-        "change": {"difference": 63.0637, "ratio": 0.5344}
+        "change": {"difference": 70.9731, "ratio": 0.6015}
       },
       {
         "metric": "requests",
@@ -58,21 +58,21 @@ This answer is for a caller that reaches three Routes. One of them is on a Mac, 
           "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
           "value": 4.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes", "reset"],
+          "reasons": ["absent", "unknown_start"],
           "incomplete": [
-            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["missed_scrapes"]},
-            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["missed_scrapes", "reset"]},
-            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}
+            {"first": 0, "last": 13, "coverage": "incomplete", "reasons": ["absent"]},
+            {"first": 14, "last": 14, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
+            {"first": 15, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}
           ]
         },
         "previous": {
           "values": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
           "value": 1.0,
           "coverage": "incomplete",
-          "reasons": ["missed_scrapes"],
-          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["missed_scrapes"]}]
+          "reasons": ["absent"],
+          "incomplete": [{"first": 0, "last": 23, "coverage": "incomplete", "reasons": ["absent"]}]
         },
-        "change": {"difference": 3.0014, "ratio": 3.0014}
+        "change": {"difference": 3.1762, "ratio": 3.1762}
       }
     ],
     "domains": {
@@ -81,14 +81,14 @@ This answer is for a caller that reaches three Routes. One of them is on a Mac, 
           "ref": {"type": "route", "id": 31},
           "name": "feature-a.shop.test",
           "requests": {
-            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "current": {"value": 40.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
             "previous": {"value": 18.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": 22.0281, "ratio": 1.2238}
+            "change": {"difference": 23.762, "ratio": 1.3201}
           },
           "failed": {
-            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["reset"]},
+            "current": {"value": 3.0, "coverage": "incomplete", "reasons": ["absent", "unknown_start"]},
             "previous": {"value": 1.0, "coverage": "complete", "reasons": []},
-            "change": {"difference": 2.0021, "ratio": 2.0021}
+            "change": {"difference": 2.1322, "ratio": 2.1322}
           }
         },
         {
@@ -109,13 +109,13 @@ This answer is for a caller that reaches three Routes. One of them is on a Mac, 
           "ref": {"type": "route", "id": 40},
           "name": "preview.shop.test",
           "requests": {
-            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
-            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
             "change": null
           },
           "failed": {
-            "current": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
-            "previous": {"value": null, "coverage": "gap", "reasons": ["missed_scrapes"]},
+            "current": {"value": null, "coverage": "gap", "reasons": ["absent"]},
+            "previous": {"value": null, "coverage": "gap", "reasons": ["absent"]},
             "change": null
           }
         }
@@ -137,45 +137,48 @@ This answer is for a caller that reaches three Routes. One of them is on a Mac, 
 
 ## What is counted
 
-A request can pass several machines, and Caddy on each of them counts it, once for every handler. Orbit chooses one machine and one handler, so each request counts once.
+Each machine counts the requests to its Routes as they happen, by the ID of the Route. This read adds them up.
 
-| Route | Counted on |
-| --- | --- |
-| Public | Its own node, usually the one with the `ingress` role. |
-| Private, in an active Cluster with a Router | The Router. |
-| Any other private Route | Its own node. |
-
-- **The machine is the one a visitor reaches first.** When a Router cannot reach the node behind it, the visitor gets an error that only the Router saw. It counts as a failure of the Route. If the Router counted nothing in an hour, the Route's own node stands for that hour. In `direct` mode, a failure on a former Router that still forwards is in neither number.
-- **The handler is `subroute`,** on Caddy's listeners for sites. Every site of a node consists of exactly one. An answer from the edge cache counts, and the request that Varnish makes for it does not.
-- **A Route behind another Route is left out.** A published domain often forwards to a private `.prod` name, which is a Route too, and tracking Routes forward to the analytics Route. Each such request counts for the Route in front. Requests made directly to the name behind it are in no number. A caller that reaches only the Route behind gets that one, with all its requests.
-- **Only Routes count.** A request for a host that is no Route is in no number, and its text is nowhere.
-- **A Route that moved keeps its numbers.** Before it came to its node, the machine that counted most requests in an hour stands for it. In the hour of the move both machines count.
-- **A Route starts when it was added.** Earlier requests to the same domain belonged to another Route. The hour in which it was added counts as a whole. A Route that takes another domain has the numbers of that domain.
+- **A request counts once, on the machine that a visitor reaches first.** A public Route counts on its own node, usually the one with the `ingress` role. A private Route in a Cluster with a [Router](/concepts/clusters) counts on the Router, and any other on its own node. When the Router cannot reach the node behind it, the visitor gets an error, and that counts as a failure of the Route.
+- **Numbers stay with the Route.** It keeps them when it is renamed, moves to another machine or gets another Router. A Route that takes the domain of another one gets none of its numbers.
+- **A Route that forwards to another one counts for both.** A published domain often forwards to a private `.prod` Route. That one has these requests and those made directly to it, so the two are in the sum twice. Requests that the edge cache answers count for the published domain only.
+- **A host that is no Route is in no number.**
 - **A long connection is one request,** such as a WebSocket with the code `101`. It counts when it ends.
 
-A request that never reached Caddy is in neither number. A Mac, and a node without the [Caddy listener for Metrics](/concepts/metrics#scrape-paths), counts nothing.
+The numbers are estimates:
+
+- Caddy starts to count again whenever its configuration changes, which is with every change of a Route on the machine. The requests since the last look are lost, at most those of one minute, with the connections that were still open.
+- A request can appear up to two minutes late, and up to four for a Route that is new on a machine.
+- While a Cluster gets its first Router or loses it, both machines count what goes through the Router, until private DNS answers have expired. That takes about half a minute.
+- After the Hub's database was restored from a backup, a new Route can get an ID that was used since that backup, with the numbers of that time.
+
+Nothing is counted for a request that never reached Caddy, on a Mac, and on a node without the [Caddy listener for Metrics](/concepts/metrics#scrape-paths).
+
+<Note>
+  A Router counts the Routes of other nodes once the Hub sent it their IDs, which takes an `orbit-agent` on the Router that has this read. The Hub sends them whenever a private Route in the Cluster is created, renamed, moved or removed. Until then these Routes are `null`.
+</Note>
 
 ## Numbers
 
 | Field | Meaning |
 | --- | --- |
-| `series` | The metric `requests` in two groups over all Routes of the scope: `total`, and `failed` for answers with a code from 500. A request belongs to the minute of the scrape that first shows it, which can be a minute late. |
-| `domains.found` | At most 50 Routes: those with most failures in the current window first, then those with most requests, then by domain. `name` is the domain and `ref` the Route, which [`route:show`](/api/route/show) reads. A Route without requests is there with `0`, and one that was not measured is last with `null`. |
+| `series` | The metric `requests` in two groups over all Routes of the scope: `total`, and `failed` for answers with a code from 500. |
+| `domains.found` | At most 50 Routes: those with most failures in the current window first, then those with most requests, then the older ones. `name` is the domain now and `ref` the Route, which [`route:show`](/api/route/show) reads. A Route without requests is there with `0`, and one that was not counted is last with `null`. |
 | `domains.more` | Whether the caller reaches more Routes. The sums in `series` have those too. |
-| `domains.reasons` | Why the requests, the failures or both could not be read. When only the failures could not, the domains are there with their requests. |
-| `change` | Compares the average per observed minute of the two windows, times their length. It is there when at least 95% of the minutes of each were observed. For one domain, the time before its Route was added is not observed. In `series`, a Route that did not exist yet had no requests, and a machine that was never scraped in either window does not prevent a comparison. |
+| `domains.reasons` | Why the Routes could not be read. |
+| `change` | Compares as on the [Dashboard](/api/insights/dashboard#numbers), by the average per complete hour. In `series`, a Route that did not exist yet had no requests, and one that was never counted in either window does not prevent a comparison. |
 
 ## What is not known
 
-What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets.
+What was not measured is `null`, never `0`. `coverage` says how much of a span a number covers, `reasons` why it is not all, and `incomplete` in which buckets. Up to five missing scrapes in an hour lose nothing, because the counters go on meanwhile.
 
 | Reason | Meaning |
 | --- | --- |
-| `missed_scrapes` | Prometheus lacks scrapes of the machine. Requests from that time are in no number. |
-| `reset` | Caddy on the machine began to count again. It does so whenever its configuration changes, which is with every change of a Route there. Requests after the last scrape and before the new start are missing, at most those of one minute each time, and so are connections that were still open. Everything before and after counts. |
-| `moved` | A Router came in front of the Route within the hour. What the Route's own node counted before that in the same hour is missing. |
-| `absent` | The Route was not there yet. |
-| `pending` | The bucket began less than a minute ago. |
+| `absent` | No machine had a counter for the Route, or only for a part of the hour: nothing counts there, the Route is new, or nothing was scraped. |
+| `missed_scrapes` | Prometheus lacks scrapes of the counter within the hour. |
+| `unknown_start` | The counter already stood above zero when it was first seen, such as after an outage. What it had then is in no number. |
+| `reset` | The machine lost its counts and began at zero. |
+| `pending` | The hour began, or the Route was added, less than five minutes ago. |
 | `timed_out`, `too_large`, `unavailable` | The read failed, or the caller reaches more than 1000 Routes. |
 
 `sources.metrics` has the state of the whole answer, as on the [Dashboard](/api/insights/dashboard#what-is-not-known). It is `unavailable` with a reason when Metrics is off, not set up or does not answer. That includes a Metrics node whose `orbit-agent` is older than this read: update the agent there.

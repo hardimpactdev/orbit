@@ -1,5 +1,5 @@
-//! The read of the requests to Routes: which Routes a reader gets, where the Hub says that their visitors arrive, and what is left when
-//! the Metrics node has no answer.
+//! The read of the requests to Routes: which Routes a reader gets, by an ID that no other Route ever has, and what is left when the
+//! Metrics node has no answer.
 
 use orbit_proto::dashboard::{
     Change as Difference, Compared, Count, Period,
@@ -115,44 +115,43 @@ fn listed(shown: &Value) -> Vec<(i64, String)> {
     named.collect()
 }
 
-/// A reader gets exactly the Routes that it may read, in the sums, in the list and in whether there are more, and the node is asked about
-/// no other. Each Route goes along with the machines that its visitors reach, the first one first.
+async fn expect_routes(app: &Application, ip: Ipv4Addr, expected: &[(i64, &str)]) -> Value {
+    let response = app.get(format!("{PATH}?period=24h")).with_ip(ip).await;
+    response.assert_ok();
+    let shown = response.json()["data"].clone();
+    crate::api::insights::tests::assert_fits("InsightsRoutes", &shown);
+    let named: Vec<_> = expected
+        .iter()
+        .map(|(id, name)| (*id, (*name).to_owned()))
+        .collect();
+    assert_eq!(listed(&shown), named);
+    // The node is asked about these and no other, by what never changes.
+    let asked = state(app).await.bus.agent().unwrap().runs().pop().unwrap();
+    assert_eq!((&*asked.kind, &*asked.node), (KIND, NODE));
+    let query: Query = serde_json::from_value(asked.params.clone()).unwrap();
+    let ids = query.routes.iter().map(|route| route.id);
+    assert!(ids.eq(expected.iter().map(|(id, _)| *id)));
+    for (_, name) in expected {
+        assert!(!asked.params.to_string().contains(name), "{name}");
+    }
+    shown
+}
+
+/// A reader gets exactly the Routes that it may read, in the sums, in the list and in whether there are more. One that forwards to
+/// another is there beside that, each with its own numbers.
 #[laravel::test(app = testing_routes)]
 async fn a_reader_gets_the_requests_to_the_routes_that_it_reaches(app: Application) {
     use orbit_hub_test_support::instance_on;
 
     seed_metrics_node(&app).await;
     place_metrics().await;
-    for (host, node) in [(12, "edge"), (13, "router"), (14, "app"), (15, "worker")] {
+    for (host, node) in [(12, "edge"), (14, "app"), (15, "worker")] {
         seed_node(&app, node, Ipv4Addr::new(10, 44, 0, host)).await;
     }
     seed_node(&app, READER, READER_IP).await;
-    let now = Utc::now();
-    let fields = db::clusters::Fields {
-        name: "shop".into(),
-        tld: Some("shop.test".into()),
-    };
-    let cluster = db::clusters::insert(&fields, now).await.unwrap();
-    for node in ["router", "app"] {
-        db::clusters::add_member(cluster, node, now).await.unwrap();
-    }
-    let routing = async |mode: &str| {
-        db::sql(
-            "UPDATE clusters SET state = 'active', router_status = 'active', routing_mode = ?2,
-                 router = (SELECT id FROM nodes WHERE name = 'router') WHERE id = ?1",
-        )
-        .unwrap()
-        .bind(cluster)
-        .bind(mode)
-        .statement()
-        .await
-        .unwrap();
-    };
-    routing("router").await;
-
     let active = db::instances::status::ACTIVE;
     let on = async |slug| instance_on("app", slug, "laravel-app", active).await;
-    let (production, feature, split) = (on("live").await, on("feature").await, on("split").await);
+    let (production, split) = (on("live").await, on("split").await);
     db::sql("UPDATE instances SET worker_node = (SELECT id FROM nodes WHERE name = 'worker') WHERE id = ?1")
         .unwrap()
         .bind(split)
@@ -162,101 +161,89 @@ async fn a_reader_gets_the_requests_to_the_routes_that_it_reaches(app: Applicati
     let live = Some("https://live.prod");
     let front = add_route("shop.example", "public", "edge", None, live).await;
     let behind = add_route("live.prod", "private", "app", Some(production), None).await;
-    let private = add_route("feature-a.shop.test", "private", "app", Some(feature), None).await;
     let parted = add_route("split.shop.test", "private", "app", Some(split), None).await;
     let tool = Some("http://127.0.0.1:3000");
     let own = add_route("tool.test", "private", READER, None, tool).await;
-    let near = add_route("status.shop.test", "private", "router", None, tool).await;
+    let (front, behind) = ((front, "shop.example"), (behind, "live.prod"));
+    let (parted, own) = ((parted, "split.shop.test"), (own, "tool.test"));
 
-    let state = state(&app).await;
-    let agent = state.bus.agent().unwrap();
-    let show = async |ip: Ipv4Addr| {
-        let response = app.get(format!("{PATH}?period=24h")).with_ip(ip).await;
-        response.assert_ok();
-        let shown = response.json()["data"].clone();
-        crate::api::insights::tests::assert_fits("InsightsRoutes", &shown);
-        let asked = agent.runs().pop().unwrap();
-        assert_eq!((&*asked.kind, &*asked.node), (KIND, NODE));
-        let query: Query = serde_json::from_value(asked.params).unwrap();
-        (shown, query)
-    };
-    let places = |query: &Query| -> Vec<(i64, Vec<String>)> {
-        let routes = query.routes.iter();
-        routes.map(|one| (one.id, one.places.clone())).collect()
-    };
-    let at = |names: &[&str]| {
-        names
-            .iter()
-            .map(|&name| name.to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    // Everything, but for the private name whose requests the public Route in front of it has.
-    let (all, asked) = show(SERVING_IP).await;
-    let expected = [
-        (front, at(&["edge"])),
-        (private, at(&["router", "app"])),
-        (parted, at(&["router", "app"])),
-        (own, at(&[READER])),
-        (near, at(&["router"])),
-    ];
-    assert_eq!(places(&asked), expected);
+    let all = expect_routes(&app, SERVING_IP, &[front, behind, parted, own]).await;
     assert_eq!(all["scope"], "fleet");
-    let sum = (front + private + parted + own + near) as f64;
+    let sum = (front.0 + behind.0 + parted.0 + own.0) as f64;
     assert_eq!(all["series"][0]["metric"], "requests");
     assert_eq!(all["series"][0]["group"], "total");
     assert_eq!(all["series"][0]["current"]["value"], sum);
     assert_eq!(all["series"][1]["group"], "failed");
     assert_eq!(all["series"][1]["current"]["values"], json!(vec![0.0; 24]));
     assert_eq!(all["sources"]["metrics"]["status"], "available");
-    assert_eq!(listed(&all)[0], (front, "shop.example".to_owned()));
     assert_eq!(
         all["domains"]["found"][0]["requests"]["current"],
-        json!({"value": front as f64, "coverage": "complete", "reasons": []})
+        json!({"value": front.0 as f64, "coverage": "complete", "reasons": []})
     );
-    // What a Route counts from is when it was added.
-    let record = db::routes::get(front).await.unwrap().unwrap();
-    assert_eq!(asked.routes[0].since, record.created_at);
 
-    // A node with a grant to one node gets what it can read there, and its own. It does not reach the Route in front of `live.prod`,
-    // so it gets that one, and nothing tells it that there is another. An Instance with a worker elsewhere needs a grant to both.
+    // With a grant to one node a reader gets what it can read there, and its own. An Instance with a worker elsewhere needs a grant to
+    // both, and nothing says that there is more.
     grant("app").await;
-    let (shown, asked) = show(READER_IP).await;
-    let reached = [
-        (behind, "live.prod"),
-        (private, "feature-a.shop.test"),
-        (own, "tool.test"),
-    ];
-    let reached = reached.map(|(id, name)| (id, name.to_owned()));
-    assert_eq!(listed(&shown), reached);
-    assert_eq!(asked.routes.len(), 3);
+    let shown = expect_routes(&app, READER_IP, &[behind, own]).await;
     assert_eq!(shown["scope"], "granted");
     assert_eq!(shown["domains"]["more"], false);
     assert_eq!(
         shown["series"][0]["current"]["value"],
-        (behind + private + own) as f64
+        (behind.0 + own.0) as f64
     );
-    for hidden in ["shop.example", "split.", "status.", "edge", "router"] {
+    for hidden in ["shop.example", "split", "edge"] {
         assert!(!shown.to_string().contains(hidden), "{hidden}: {shown}");
     }
     grant("worker").await;
     grant("edge").await;
-    let (shown, _) = show(READER_IP).await;
-    let ids: Vec<_> = listed(&shown).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(ids, [front, private, parted, own]);
-
-    // Without the Router, a visitor goes to the Route's own node.
-    routing("direct").await;
-    let (_, asked) = show(READER_IP).await;
-    assert!(places(&asked).contains(&(private, at(&["app"]))));
+    expect_routes(&app, READER_IP, &[front, behind, parted, own]).await;
 
     // Being the node of an Instance is no grant to read it.
-    db::access::add_grant("app", NODE, now).await.unwrap();
-    let (shown, asked) = show(Ipv4Addr::new(10, 44, 0, 14)).await;
-    assert_eq!((listed(&shown), asked.routes.len()), (Vec::new(), 0));
+    let granted = db::access::add_grant("app", NODE, Utc::now()).await;
+    assert!(granted.unwrap());
+    let shown = expect_routes(&app, Ipv4Addr::new(10, 44, 0, 14), &[]).await;
     assert_eq!(shown["series"], json!([]));
     let nothing = json!({"found": [], "more": false, "reasons": []});
     assert_eq!(shown["domains"], nothing);
+}
+
+/// A Route that takes the domain of another one stays itself, and one that is added later never gets the ID of one that is gone. So
+/// its reader is told nothing of what the domain had before (F1).
+#[laravel::test(app = testing_routes)]
+async fn a_domain_that_another_route_had_brings_none_of_its_requests(app: Application) {
+    seed_metrics_node(&app).await;
+    place_metrics().await;
+    for (host, node) in [(12, "edge"), (14, "app")] {
+        seed_node(&app, node, Ipv4Addr::new(10, 44, 0, host)).await;
+    }
+    seed_node(&app, READER, READER_IP).await;
+    grant("app").await;
+    let tool = Some("http://127.0.0.1:3000");
+    let now = Utc::now();
+    let mine = add_route("mine.test", "private", "app", None, tool).await;
+    let theirs = add_route("name.test", "private", "edge", None, tool).await;
+    db::routes::delete(theirs).await.unwrap();
+    let mut route = db::routes::get(mine).await.unwrap().unwrap();
+    route.domain = "name.test".into();
+    assert!(db::routes::update(&route, now).await.unwrap());
+    let shown = expect_routes(&app, READER_IP, &[(mine, "name.test")]).await;
+    assert_eq!(shown["series"][0]["current"]["value"], mine as f64);
+
+    let next = add_route("next.test", "private", "app", None, tool).await;
+    assert!(next > theirs, "the ID {theirs} was another Route's");
+    // Also when a Route goes with its node.
+    let last = add_route("last.test", "private", "edge", None, tool).await;
+    let gone = db::sql("DELETE FROM nodes WHERE name = 'edge'").unwrap();
+    gone.statement().await.unwrap();
+    assert!(db::routes::get(last).await.unwrap().is_none());
+    let again = add_route("last.test", "private", "app", None, tool).await;
+    assert!(again > last);
+    let expected = [
+        (mine, "name.test"),
+        (next, "next.test"),
+        (again, "last.test"),
+    ];
+    expect_routes(&app, READER_IP, &expected).await;
 }
 
 /// The list is cut after it was decided what the reader reaches, so others neither fill it nor make it say that there are more.

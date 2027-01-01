@@ -397,8 +397,6 @@ fn valid_calls() -> Vec<Case> {
     let routes = dashboard::routes::Query {
         routes: vec![dashboard::routes::Route {
             id: 7,
-            domain: "shop.example".into(),
-            places: vec!["edge".into()],
             since: counted.end,
         }],
         end: counted.end,

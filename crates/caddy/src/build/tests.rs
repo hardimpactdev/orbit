@@ -373,6 +373,7 @@ fn every_site_consists_of_one_counted_handler() {
             proxies: vec![orbit_proto::cluster::Proxy {
                 domain: "feature-a.shop.test".into(),
                 upstream: "10.0.0.4:443".into(),
+                route: None,
             }],
             direct_clients: vec![],
         },
@@ -694,6 +695,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
             proxies: vec![orbit_proto::cluster::Proxy {
                 domain: "shop-alt.prod".into(),
                 upstream: "10.0.0.4:8443".into(),
+                route: None,
             }],
             direct_clients: vec![],
         },
@@ -761,6 +763,7 @@ fn only_an_unrestricted_production_proxy_dials_the_cluster_member() {
     let proxy = |domain: &str| orbit_proto::cluster::Proxy {
         domain: domain.into(),
         upstream: "10.0.0.4:8443".into(),
+        route: None,
     };
     let cluster = orbit_proto::cluster::Config {
         proxies: vec![proxy("shop.prod"), proxy("*.wild.prod")],
@@ -901,6 +904,7 @@ fn a_router_only_obtains_certificates_for_the_names_it_serves() {
             proxies: vec![orbit_proto::cluster::Proxy {
                 domain: "shop.prod".into(),
                 upstream: "10.0.0.4:443".into(),
+                route: None,
             }],
             direct_clients: vec![],
         },
@@ -966,6 +970,7 @@ fn edge_cached_public_route_fronts_varnish_and_serves_origin_loopback() {
             proxies: vec![orbit_proto::cluster::Proxy {
                 domain: "nckrtl.prod".into(),
                 upstream: "10.0.0.10:8443".into(),
+                route: None,
             }],
             ..Default::default()
         },

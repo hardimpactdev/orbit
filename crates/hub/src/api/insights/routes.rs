@@ -1,7 +1,7 @@
 //! The requests to Routes and their failed answers over time (`GET /api/v1/insights/routes`).
 //!
-//! The Hub resolves which Routes the caller reaches and where a visitor of each arrives, and takes the time. The node that runs
-//! Metrics counts, as for the Dashboard. The Hub names the domains and adds nothing up.
+//! Every machine counts for itself, by Route. The Hub resolves which Routes the caller reaches and takes the time, and the node that runs
+//! Metrics adds up what the machines counted for these, as it does for the Dashboard. The Hub names them and adds nothing up.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -96,7 +96,12 @@ pub(crate) async fn read(
     period: Period,
     now: DateTime<Utc>,
 ) -> ApiResult<Requests> {
-    let (fleet, routes) = access::reached_routes(state, caller).await?;
+    let (fleet, reached) = access::reached_routes(state, caller).await?;
+    let named = reached.into_iter().map(|(route, domain)| {
+        let name = (route.id, domain);
+        (route, name)
+    });
+    let (routes, names): (Vec<_>, HashMap<_, _>) = named.unzip();
     let past = TimeDelta::nanoseconds(now.timestamp_subsec_nanos().into());
     let query = Query {
         routes,
@@ -109,8 +114,6 @@ pub(crate) async fn read(
     let reply = reply.unwrap_or_else(|gap| Reply::gap(&query, unanswered(gap)));
     let window = query.current();
     let parts = window.split(period.bucket());
-    let routes = query.routes.into_iter();
-    let names = routes.map(|route| (route.id, route.domain)).collect();
     Ok(Requests {
         period,
         scope: if fleet {

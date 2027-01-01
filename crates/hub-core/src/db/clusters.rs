@@ -352,6 +352,20 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
+/// The ID of each of [`private_routes`], by its domain.
+pub async fn private_route_ids(id: i64) -> Result<std::collections::BTreeMap<String, i64>> {
+    sql(
+        "SELECT r.domain, r.id FROM routes r JOIN cluster_nodes m ON m.node = r.node
+         WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
 /// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of, as the holder of the fleet
 /// Mailpit does around its membership change. Its firewall admits the Routers there until [`finish_departure`].
 pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {

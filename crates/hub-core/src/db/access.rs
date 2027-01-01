@@ -1,11 +1,7 @@
 //! Caller identity and access grants: the node at a WireGuard address, operator node records, and `node_access`.
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{
-    cluster::UpstreamUrl,
-    dashboard::{Machine, Reach, routes::Route},
-    ingress::RestrictedProxy,
-};
+use orbit_proto::dashboard::{Machine, Reach, routes::Route};
 
 use super::{Result, node_ids, sql, ts};
 use crate::node_id::NodeId;
@@ -199,22 +195,12 @@ pub async fn reach(consumer: NodeId, fleet: bool) -> Result<Reach> {
     })
 }
 
-/// The Routes whose requests node `consumer` may read, and where a visitor of each arrives: all of the `fleet`, or else those of the
-/// Instances that it has a grant to read, and the others on itself and on the nodes that it has a grant to.
-///
-/// A private Route of a Cluster with a Router is reached through that, and its own node comes after it. A Route that another one
-/// of these forwards to under its own name, such as the private name behind a published domain, is left out: each of its requests
-/// is one of the other Route already. That is decided among the Routes of the caller, so one who does not reach the other Route
-/// gets this one and learns nothing.
-pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<Route>> {
+/// The Routes whose requests node `consumer` may read, each with its domain: all of the `fleet`, or else those of the Instances that
+/// it has a grant to read, and the others on itself and on the nodes that it has a grant to.
+pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<(Route, String)>> {
     let rows = sql(
         "WITH granted AS (SELECT serving FROM node_access WHERE consumer = ?1)
-         SELECT r.id, r.domain, n.name, r.created_at, r.status, r.upstream, r.restricted_proxy,
-                CASE WHEN r.publication = 'private' THEN (
-                    SELECT q.name FROM cluster_nodes m JOIN clusters c ON c.id = m.cluster_id JOIN nodes q ON q.id = c.router
-                    WHERE m.node = r.node AND c.state = 'active' AND c.router_status = 'active' AND c.routing_mode = 'router'
-                ) END
-         FROM routes r JOIN nodes n ON n.id = r.node LEFT JOIN instances i ON i.id = r.instance_id
+         SELECT r.id, r.created_at, r.domain FROM routes r LEFT JOIN instances i ON i.id = r.instance_id
          WHERE ?2
             OR (r.instance_id IS NULL AND (r.node = ?1 OR r.node IN granted))
             OR (i.node IN granted AND (i.worker_node IS NULL OR i.worker_node IN granted))
@@ -224,43 +210,14 @@ pub async fn routes(consumer: NodeId, fleet: bool) -> Result<Vec<Route>> {
     .bind(fleet)
     .select()
     .await?;
-    let mut behind = std::collections::BTreeSet::new();
-    let mut routes = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let domain: String = row.try_get(1)?;
-        let node: String = row.try_get(2)?;
-        let status: String = row.try_get(4)?;
-        if status == "active"
-            && let Some(name) = forwards_to(row.try_get(5)?, row.try_get(6)?)?
-            && name != domain
-        {
-            behind.insert(name);
-        }
-        let mut places: Vec<String> = row.try_get::<Option<String>>(7)?.into_iter().collect();
-        if !places.contains(&node) {
-            places.push(node);
-        }
-        routes.push(Route {
+    let routes = rows.iter().map(|row| {
+        let route = Route {
             id: row.try_get(0)?,
-            domain,
-            places,
-            since: super::time(row, 3)?,
-        });
-    }
-    routes.retain(|route| !behind.contains(&route.domain));
-    Ok(routes)
-}
-
-/// The name that a proxy Route asks its upstream for in place of its own domain, if it does. Any other upstream is asked for the
-/// domain that the visitor wrote, which no second Route can have.
-fn forwards_to(upstream: Option<String>, restricted: Option<String>) -> Result<Option<String>> {
-    if let Some(policy) = restricted {
-        let policy: RestrictedProxy = serde_json::from_str(&policy)
-            .map_err(|_| laravel::Error::msg("the policy of a restricted Route is unreadable"))?;
-        return Ok(Some(policy.tls_server_name));
-    }
-    let upstream = upstream.and_then(|url| UpstreamUrl::parse(&url).ok());
-    Ok(upstream.and_then(|to| to.production_host().map(str::to_owned)))
+            since: super::time(row, 1)?,
+        };
+        Ok((route, row.try_get(2)?))
+    });
+    routes.collect()
 }
 
 /// [`holds_grant`] for the nodes called `consumer` and `serving` now.

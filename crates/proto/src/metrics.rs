@@ -14,8 +14,6 @@ pub const SCRAPE_SECONDS: i64 = 60;
 pub const EVENT_COUNTERS_JOB: &str = "event-counters";
 /// The Prometheus job that scrapes the `node_exporter` of every node.
 pub const NODE_EXPORTER_JOB: &str = "node_exporter";
-/// The Prometheus job that scrapes the Caddy of every node that serves Routes.
-pub const CADDY_JOB: &str = "caddy";
 /// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
 /// another, so both can run while one takes over.
 pub const NATIVE_CADVISOR_PORT: u16 = 19104;

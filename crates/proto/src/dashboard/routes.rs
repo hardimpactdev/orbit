@@ -2,7 +2,7 @@
 //! them failed, for all Routes that a caller reaches and for each domain.
 //!
 //! It has the clock, the buckets and the counts of the Dashboard's question, and the same node answers it. The Hub adds which
-//! Routes the caller reaches, and for each where a visitor arrives ([`Route::places`]). The node does all the arithmetic.
+//! Routes the caller reaches, and the node adds up what the machines counted for these.
 //!
 //! An answer is failed when its code is 500 or more.
 
@@ -29,13 +29,9 @@ pub const FAILED: &str = "failed";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
+    /// The machines count by it. No other Route ever has it.
     pub id: i64,
-    /// Its domain now. Caddy counts by it.
-    pub domain: String,
-    /// The names of the nodes that a request passes now, the one that a visitor reaches first at the front. Each of them counts
-    /// the request, so in each hour the first one that counted anything stands for all.
-    pub places: Vec<String>,
-    /// When the Hub added it. What its domain counted before was another Route's.
+    /// When the Hub added it. An hour before that misses nothing of it.
     pub since: DateTime<Utc>,
 }
 
@@ -43,8 +39,7 @@ pub struct Route {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
-    /// All that the caller reaches, each domain once. One that another of them forwards to is not here: that one counts its
-    /// requests.
+    /// All that the caller reaches.
     pub routes: Vec<Route>,
     /// Where the period ends, to the millisecond.
     pub end: DateTime<Utc>,
@@ -94,7 +89,7 @@ pub struct Reply {
     pub period: Period,
     pub current: Window,
     pub previous: Window,
-    /// The last scrape of a machine that serves one of the Routes, before the current window ends. `None` when there was none in
+    /// The last scrape of what was counted for one of the Routes, before the current window ends. `None` when there was none in
     /// the five minutes before.
     pub newest_scrape: Option<DateTime<Utc>>,
     /// [`Metric::Requests`] in all of its groups, over all Routes. Empty without any Route.
@@ -204,8 +199,6 @@ mod tests {
             routes: (1..=routes)
                 .map(|id| Route {
                     id,
-                    domain: format!("site-{id}.example"),
-                    places: vec!["edge".into()],
                     since: DateTime::UNIX_EPOCH,
                 })
                 .collect(),
@@ -285,18 +278,5 @@ mod tests {
         assert_eq!(gap.domains.reasons, BTreeSet::from([Reason::TimedOut]));
         assert!(gap.counts().all(|one| one.value.is_none()));
         assert!(reply(&some, 1..=2, false).fault(&none).is_some());
-    }
-
-    /// Most of a window is enough to compare it. What was observed stands for all.
-    #[test]
-    fn shares_compare_when_most_of_each_window_was_observed() {
-        let change = Change::between_shares((95.0, 0.95), (220.0, 1.0)).unwrap();
-        assert!((change.difference - 120.0).abs() < 1e-9);
-        assert_eq!(
-            Change::between_shares((95.0, 0.94), (220.0, 1.0)),
-            None,
-            "too little of the previous window"
-        );
-        assert_eq!(Change::between_shares((95.0, 1.0), (220.0, 0.5)), None);
     }
 }

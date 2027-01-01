@@ -1,18 +1,15 @@
-//! The requests to Routes, as the Caddy of each machine counts them. [`Fleet`] sends every request through the machines on its way,
-//! and each of them counts it until its configuration is loaded anew.
+//! The requests to Routes, from what the machines counted for each. [`Tallies`] has the counters of every machine, which begin at zero
+//! when a Route comes there, and go on until it left.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use orbit_proto::dashboard::routes::{self as wire, DomainRequests, MAX_ROUTES, Query, Route};
 
 use super::{super::routes::answer, *};
 
-const REQUESTS: &str = "caddy_http_requests_total";
-const DURATIONS: &str = "caddy_http_request_duration_seconds_count";
-const LOADED: &str = "caddy_config_last_reload_success_timestamp_seconds";
-
-/// What a query makes of one series and its samples.
-type Finding<'a> = dyn Fn(&str, &[(i64, f64)]) -> Option<f64> + 'a;
+const REQUESTS: &str = "orbit_route_requests_total";
+const FAILURES: &str = "orbit_route_failures_total";
+const START: &str = "2026-12-28T10:30:00Z";
 
 /// What the fixed queries about Routes find at `t`.
 pub(super) fn evaluate(
@@ -22,238 +19,177 @@ pub(super) fn evaluate(
 ) -> Option<Vec<(String, String, f64)>> {
     let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
-    let label = |series: &str, name: &str| {
-        let (_, rest) = series.split_once(&format!("{name}=\"")).unwrap();
-        rest.split('"').next().unwrap().to_owned()
+    let last =
+        |samples: &[(i64, f64)], t: i64, range: i64| Some(within(samples, t, range).last()?.1);
+    let least = |samples: &[(i64, f64)], t: i64, range: i64| {
+        let own = within(samples, t, range).iter().map(|(_, value)| *value);
+        own.reduce(f64::min)
     };
-    let last = |samples: &[(i64, f64)], t: i64| Some(within(samples, t, SCRAPE).last()?.1);
-    let sums = |labels: &str, selector: &str, of: &Finding| {
+    let sums = |selector: &str, of: &dyn Fn(&[(i64, f64)]) -> Option<f64>| {
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         for (series, samples) in world.select(selector) {
-            if let Some(value) = of(series, samples) {
-                let own: Vec<_> = labels.split(", ").map(|name| label(series, name)).collect();
-                *sums.entry(own.join("\n")).or_default() += value;
+            let (_, id) = series.split_once("route=\"").unwrap();
+            let id = id.split('"').next().unwrap();
+            if let Some(value) = of(samples) {
+                *sums.entry(id.to_owned()).or_default() += value;
             }
         }
         let sums = sums.into_iter();
-        sums.map(|(own, sum)| (labels.to_owned(), own, sum))
+        sums.map(|(id, sum)| ("route".to_owned(), id, sum))
             .collect::<Vec<_>>()
     };
-    let looks = |length: i64| {
-        let first = (t - length).div_euclid(SCRAPE) + 1;
-        (first..=t.div_euclid(SCRAPE)).map(|minute| minute * SCRAPE)
+    const GROWN: &str = "sum by (route) ((last_over_time(SERIES[Nms]) - (last_over_time(SERIES[Nms] offset Nms) or min_over_time(SERIES[Nms]))) unless resets(SERIES[Nms]) > 0)";
+    let (grown, positive) = match expression.strip_suffix(" > 0") {
+        Some(grown) if expression.starts_with("sum by (route)") => (grown, true),
+        _ => (expression, false),
     };
-    // When the Caddy that `series` is of loaded its configuration, as the scrape of that minute has it.
-    let loaded = |series: &str, selector: &str, t: i64| {
-        let own = label(series, "instance");
-        let all = world.select(selector).into_iter();
-        let mut all = all.filter(|(one, _)| label(one, "instance") == own);
-        all.find_map(|(_, samples)| last(samples, t))
-    };
-    if let Some(p) = form("sum by (LABEL) (last_over_time(SERIES[Nms]))") {
-        assert_eq!(number(&p[2]), SCRAPE);
-        return Some(sums(&p[0], &p[1], &|_, samples| last(samples, t)));
+    if let Some(p) = parts(grown, GROWN) {
+        let (length, near) = (number(&p[1]), number(&p[3]));
+        let mut found = sums(&p[0], &|samples| {
+            let now = last(samples, t, length)?;
+            let before = last(samples, t - length, near);
+            let before = before.or_else(|| least(samples, t, length))?;
+            (resets(within(samples, t, number(&p[8]))) == 0).then_some(now - before)
+        });
+        found.retain(|(_, _, grown)| !positive || *grown > 0.0);
+        return Some(found);
     }
-    if let Some(p) = form(
-        "sum by (LABEL) (sum_over_time((last_over_time(SERIES[Nms] offset Nms) and on (node, instance) (last_over_time(SERIES[Nms] offset Nms) unless last_over_time(SERIES[Nms]) == last_over_time(SERIES[Nms] offset Nms)))[Nms:Nms]))",
-    ) {
-        return Some(sums(&p[0], &p[1], &|series, samples| {
-            let found = looks(number(&p[12])).filter_map(|t| {
-                let before = loaded(series, &p[4], t - SCRAPE)?;
-                let value = last(samples, t - SCRAPE)?;
-                (loaded(series, &p[4], t) != Some(before)).then_some(value)
-            });
-            found.reduce(|a, b| a + b)
-        }));
+    if let Some(p) =
+        form("count_over_time((count by (route) (last_over_time(SERIES[Nms])))[Nms:Nms])")
+    {
+        let (range, length) = (number(&p[1]), number(&p[2]));
+        let first = (t - length).div_euclid(range) + 1;
+        let mut minutes: BTreeMap<String, f64> = BTreeMap::new();
+        for minute in first..=t.div_euclid(range) {
+            for (_, id, _) in sums(&p[0], &|samples| last(samples, minute * range, range)) {
+                *minutes.entry(id).or_default() += 1.0;
+            }
+        }
+        let minutes = minutes.into_iter();
+        return Some(
+            minutes
+                .map(|(id, count)| ("route".into(), id, count))
+                .collect(),
+        );
     }
-    if let Some(p) = form(
-        "sum by (LABEL) (sum_over_time((last_over_time(SERIES[Nms]) and on (node, instance) (last_over_time(SERIES[Nms]) unless last_over_time(SERIES[Nms] offset Nms)))[Nms:Nms]))",
-    ) {
-        return Some(sums(&p[0], &p[1], &|series, samples| {
-            let found = looks(number(&p[8])).filter_map(|t| {
-                loaded(series, &p[3], t)?;
-                let returned = loaded(series, &p[3], t - SCRAPE).is_none();
-                last(samples, t).filter(|_| returned)
-            });
-            found.reduce(|a, b| a + b)
-        }));
-    }
-    let scrapes = |p: &[String], began: bool| {
-        sums(&p[0], &p[1], &|_, samples| {
-            let both = looks(number(&p[6]))
-                .filter_map(|t| Some((last(samples, t)?, last(samples, t - SCRAPE)?)));
-            let count = both.filter(|(now, was)| !began || now != was).count();
-            (count > 0).then_some(count as f64)
+    let began = |p: &[String], above: f64| {
+        sums(&p[0], &|samples| {
+            let length = number(&p[1]);
+            let own = least(samples, t, length)?;
+            let new = last(samples, t - length, number(&p[3])).is_none();
+            (new && own >= above).then_some(1.0)
         })
     };
     if let Some(p) = form(
-        "sum by (LABEL) (count_over_time((last_over_time(SERIES[Nms]) and last_over_time(SERIES[Nms] offset Nms))[Nms:Nms]))",
+        "count by (route) (last_over_time(SERIES[Nms]) unless last_over_time(SERIES[Nms] offset Nms))",
     ) {
-        return Some(scrapes(&p, false));
+        return Some(began(&p, 0.0));
     }
     if let Some(p) = form(
-        "sum by (LABEL) (count_over_time((last_over_time(SERIES[Nms]) != last_over_time(SERIES[Nms] offset Nms))[Nms:Nms]))",
+        "count by (route) (min_over_time(SERIES[Nms]) > 0 unless last_over_time(SERIES[Nms] offset Nms))",
     ) {
-        return Some(scrapes(&p, true));
+        return Some(began(&p, 1.0));
     }
-    let p = form("max by (LABEL) (timestamp(SERIES))")?;
-    if !p[1].starts_with(LOADED) {
-        return None;
-    }
-    let newest = |_: &str, samples: &[(i64, f64)]| {
-        let (at, _) = within(samples, t, 300_000).last()?;
-        Some(*at as f64)
-    };
-    Some(sums(&p[0], &p[1], &newest))
+    let p = form("count by (route) (resets(SERIES[Nms]) > 0)")?;
+    Some(sums(&p[0], &|samples| {
+        (resets(within(samples, t, number(&p[1]))) > 0).then_some(1.0)
+    }))
 }
 
-/// One machine with a Caddy.
-#[derive(Clone)]
-struct Caddy {
-    /// When it loaded its configurations.
-    loads: Vec<i64>,
-    /// When it is not scraped.
-    down: Vec<std::ops::Range<i64>>,
+/// What one machine counted for one Route: when, how many, and how many of these failed.
+struct Tally {
+    there: Range<i64>,
+    counted: Vec<(i64, u64, u64)>,
 }
 
-/// The machines, and the requests that passed them.
+/// The counters of all machines by machine and Route, and the second of the minute at which each machine is scraped.
 #[derive(Default)]
-struct Fleet {
-    machines: BTreeMap<&'static str, Caddy>,
-    /// By machine, domain and code.
-    requests: BTreeMap<(&'static str, String, u16), Vec<i64>>,
-    /// Whether Caddy counts only the handler that matters, as it does since 2.11.9.
-    plain: bool,
+struct Tallies {
+    of: BTreeMap<(&'static str, i64), Tally>,
+    seconds: BTreeMap<&'static str, i64>,
+    down: Vec<(&'static str, Range<i64>)>,
 }
 
-impl Fleet {
-    /// The machines with these names, which run since before everything.
-    fn of(names: &[&'static str]) -> Self {
-        let caddy = Caddy {
-            loads: vec![at("2026-10-01T00:00:00Z")],
-            down: Vec::new(),
-        };
-        Self {
-            machines: names.iter().map(|name| (*name, caddy.clone())).collect(),
-            ..Self::default()
-        }
-    }
-
-    fn loads(mut self, machine: &str, time: &str) -> Self {
-        self.load(machine, at(time));
+impl Tallies {
+    /// `machine` has Route `id` from `from` on.
+    fn on(mut self, machine: &'static str, id: i64, from: &str) -> Self {
+        let there = at(from)..i64::MAX;
+        let counted = Vec::new();
+        self.of.insert((machine, id), Tally { there, counted });
         self
     }
 
-    fn load(&mut self, machine: &str, time: i64) {
-        self.machines.get_mut(machine).unwrap().loads.push(time);
-    }
-
-    fn down(mut self, machine: &str, from: &str, to: &str) -> Self {
-        let caddy = self.machines.get_mut(machine).unwrap();
-        caddy.down.push(at(from)..at(to));
+    /// The Route is gone there, and its counter ten minutes later.
+    fn left(mut self, machine: &'static str, id: i64, time: &str) -> Self {
+        self.of.get_mut(&(machine, id)).unwrap().there.end = at(time) + 600;
         self
     }
 
-    /// Sends `count` requests to `domain` in one second, through all of `way`.
-    fn sends(
-        mut self,
-        time: &str,
-        count: usize,
-        domain: &str,
-        way: &[&'static str],
-        code: u16,
-    ) -> Self {
-        self.send(at(time), count, domain, way, code);
+    fn counts(mut self, machine: &'static str, id: i64, time: &str, all: u64, failed: u64) -> Self {
+        let tally = self.of.get_mut(&(machine, id)).unwrap();
+        tally.counted.push((at(time), all, failed));
         self
     }
 
-    fn send(&mut self, time: i64, count: usize, domain: &str, way: &[&'static str], code: u16) {
-        for machine in way {
-            let place = (*machine, domain.to_owned(), code);
-            let own = self.requests.entry(place).or_default();
-            own.extend(std::iter::repeat_n(time, count));
-        }
+    fn scraped_at(mut self, machine: &'static str, second: i64) -> Self {
+        self.seconds.insert(machine, second);
+        self
+    }
+
+    fn down(mut self, machine: &'static str, from: &str, to: &str) -> Self {
+        self.down.push((machine, at(from)..at(to)));
+        self
     }
 
     /// What Prometheus has of it since `start`.
-    fn world(mut self, start: &str) -> World {
-        let mut world = World::new(start, |_| false);
-        for caddy in self.machines.values_mut() {
-            caddy.loads.sort_unstable();
-        }
-        let begun = |caddy: &Caddy, t: i64| {
-            let loads = caddy.loads.partition_point(|load| *load <= t);
-            caddy.loads[loads - 1]
-        };
-        let job = |machine: &str| {
-            let host = self.machines.keys().position(|name| *name == machine);
-            let host = host.unwrap() + 2;
-            format!("caddy\",instance=\"10.44.0.{host}:19101\",node=\"{machine}")
-        };
-        let up = |caddy: &Caddy, t: i64| !caddy.down.iter().any(|down| down.contains(&t));
-        for (machine, caddy) in &self.machines {
-            // The time has a fraction, as Caddy's has.
-            let loaded = |t| up(caddy, t).then(|| begun(caddy, t) as f64 + 0.25);
-            world = world.of(&job(machine), LOADED, "x=\"\"", loaded);
-        }
-        let mut totals: BTreeMap<(&str, String), Vec<i64>> = BTreeMap::new();
-        let counted = |caddy: &Caddy, times: &[i64], t: i64| {
-            let since = begun(caddy, t);
-            let all = times.partition_point(|one| *one <= t);
-            let count = all - times.partition_point(|one| *one < since).min(all);
-            (up(caddy, t) && count > 0).then_some(count as f64)
-        };
-        for ((machine, domain, code), mut times) in std::mem::take(&mut self.requests) {
-            times.sort_unstable();
-            let caddy = &self.machines[machine];
-            totals
-                .entry((machine, domain.clone()))
-                .or_default()
-                .extend(&times);
-            // No query asks for the others.
-            if self.plain && code < 500 {
-                continue;
+    fn world(self, start: &str) -> World {
+        let mut world = World::default();
+        for ((machine, id), mut tally) in self.of {
+            tally.counted.sort_unstable();
+            let second = self.seconds.get(machine).copied().unwrap_or(17);
+            let times = (at(start) + second..at(NOW) + 120).step_by(60);
+            let times = times.filter(|t| {
+                let mut down = self.down.iter();
+                tally.there.contains(t)
+                    && !down.any(|(name, down)| *name == machine && down.contains(t))
+            });
+            let (mut next, mut all, mut failed) = (0, 0, 0);
+            let (mut requests, mut failures) = (Vec::new(), Vec::new());
+            for t in times {
+                while let Some((_, more, broken)) = tally.counted.get(next).filter(|one| one.0 <= t)
+                {
+                    (all, failed, next) = (all + more, failed + broken, next + 1);
+                }
+                requests.push((t, all as f64));
+                failures.push((t, failed as f64));
             }
             let labels = format!(
-                "code=\"{code}\",handler=\"subroute\",host=\"{domain}\",method=\"GET\",server=\"orbit\""
+                "{{job=\"node_exporter\",instance=\"{machine}:9100\",node=\"{machine}\",route=\"{id}\"}}"
             );
-            world = world.of(&job(machine), DURATIONS, &labels, |t| {
-                counted(caddy, &times, t)
-            });
-        }
-        for ((machine, domain), mut times) in totals {
-            times.sort_unstable();
-            let caddy = &self.machines[machine];
-            // Caddy can count each handler that a request passes, and Varnish asks for it again on a listener of its own.
-            let handlers = [
-                ("subroute", "orbit"),
-                ("reverse_proxy", "orbit"),
-                ("reverse_proxy", "edge_cache_origin"),
-            ];
-            let handlers = &handlers[..if self.plain { 1 } else { 3 }];
-            for (handler, server) in handlers {
-                let labels = format!("handler=\"{handler}\",host=\"{domain}\",server=\"{server}\"");
-                world = world.of(&job(machine), REQUESTS, &labels, |t| {
-                    counted(caddy, &times, t)
-                });
-            }
+            world.series.push((format!("{REQUESTS}{labels}"), requests));
+            world.series.push((format!("{FAILURES}{labels}"), failures));
         }
         world
     }
 }
 
-fn route(id: i64, domain: &str, places: &[&str]) -> Route {
+fn route(id: i64) -> Route {
     Route {
         id,
-        domain: domain.into(),
-        places: places.iter().map(|&place| place.into()).collect(),
         since: DateTime::UNIX_EPOCH,
     }
 }
 
-fn ask(period: Period, routes: Vec<Route>) -> Query {
+fn added(id: i64, since: &str) -> Route {
+    Route {
+        id,
+        since: since.parse().unwrap(),
+    }
+}
+
+fn ask(period: Period, routes: impl IntoIterator<Item = Route>) -> Query {
     Query {
-        routes,
+        routes: routes.into_iter().collect(),
         end: NOW.parse().unwrap(),
         period,
     }
@@ -265,13 +201,28 @@ async fn asked(source: &Source, query: &Query) -> wire::Reply {
     reply
 }
 
+async fn day(
+    backend: Backend,
+    tallies: Tallies,
+    routes: impl IntoIterator<Item = Route>,
+) -> wire::Reply {
+    let source = backend.store(tallies.world(START)).await;
+    asked(&source, &ask(Period::Day, routes)).await
+}
+
 fn one(reply: &wire::Reply, id: i64) -> &DomainRequests {
     let found = reply.domains.found.iter().find(|one| one.id == id);
     found.unwrap()
 }
 
-fn values(both: &Compared) -> [Option<f64>; 2] {
-    [both.previous.value, both.current.value]
+/// The requests and failures of both windows of one Route.
+fn values(reply: &wire::Reply, id: i64) -> [[Option<f64>; 2]; 2] {
+    let one = one(reply, id);
+    [&one.requests, &one.failed].map(|both| [both.previous.value, both.current.value])
+}
+
+fn some(values: [[u32; 2]; 2]) -> [[Option<f64>; 2]; 2] {
+    values.map(|both| both.map(|value| Some(f64::from(value))))
 }
 
 fn reasons(count: &Count) -> Vec<Reason> {
@@ -287,369 +238,249 @@ fn rows(reply: &wire::Reply) -> [&Series; 2] {
     [total, failed]
 }
 
-const SHOP: &str = "shop.example";
-const PRIVATE: &str = "feature-a.shop.test";
+const LONG_AGO: &str = "2026-10-01T00:00:00Z";
 
-/// A public Route on the ingress node, a private one behind a Router, and one that nobody visits.
-fn published() -> Vec<Route> {
-    vec![
-        route(1, SHOP, &["edge"]),
-        route(2, PRIVATE, &["router", "app"]),
-        route(3, "quiet.test", &["app"]),
-    ]
-}
-
-/// However many machines and handlers a request passes, it is one. What failed on the way is a failure of the Route, also when the
-/// machine behind never saw it.
-async fn once(backend: Backend) {
-    let way = ["router", "app"];
-    let world = Fleet::of(&["edge", "router", "app"])
-        .sends("2026-12-29T09:10:30Z", 4, SHOP, &["edge"], 200)
-        .sends("2026-12-29T09:10:31Z", 10, PRIVATE, &way, 200)
-        .sends("2026-12-29T12:00:30Z", 20, SHOP, &["edge"], 200)
-        .sends("2026-12-30T10:20:30Z", 1, SHOP, &["edge"], 101)
-        .sends("2026-12-30T10:20:31Z", 3, SHOP, &["edge"], 404)
-        .sends("2026-12-30T10:20:32Z", 2, SHOP, &["edge"], 503)
-        .sends("2026-12-29T12:00:31Z", 20, PRIVATE, &way, 200)
-        .sends("2026-12-29T15:30:30Z", 1, PRIVATE, &way, 500)
-        // The machine behind is gone, so the Router answers.
-        .sends("2026-12-29T15:31:30Z", 5, PRIVATE, &["router"], 502)
-        // What Caddy has no Route for.
-        .sends("2026-12-29T15:31:30Z", 9, "_other", &["edge"], 200)
-        .sends(
-            "2026-12-29T15:31:30Z",
-            7,
-            "invented.example",
-            &["edge"],
-            500,
-        )
-        // A dot is no wildcard.
-        .sends("2026-12-29T15:31:30Z", 7, "shopxexample", &["edge"], 500)
-        .world("2026-12-28T10:30:00Z");
-    let source = backend.store(world).await;
-    let query = ask(Period::Day, published());
-    let reply = asked(&source, &query).await;
-
+/// The sums of every Route on every machine, over time and in both windows.
+async fn sums(backend: Backend) {
+    let tallies = Tallies::default()
+        .on("edge", 1, LONG_AGO)
+        .on("app", 2, LONG_AGO)
+        .on("app", 3, LONG_AGO)
+        .on("app", 9, LONG_AGO)
+        .counts("edge", 1, "2026-12-29T09:10:30Z", 4, 0)
+        .counts("edge", 1, "2026-12-29T12:00:30Z", 20, 0)
+        .counts("edge", 1, "2026-12-30T10:20:30Z", 6, 2)
+        .counts("app", 2, "2026-12-29T09:10:30Z", 10, 0)
+        .counts("app", 2, "2026-12-29T12:00:30Z", 20, 0)
+        .counts("app", 2, "2026-12-29T15:30:30Z", 6, 6)
+        // Nobody asked about this one.
+        .counts("app", 9, "2026-12-29T15:30:30Z", 99, 99);
+    let reply = day(backend, tallies, [1, 2, 3].map(route)).await;
     let [total, failed] = rows(&reply);
-    assert_eq!(total.current.value, Some(52.0));
-    assert_eq!(total.previous.value, Some(14.0));
-    assert_eq!(failed.current.value, Some(8.0));
-    assert_eq!(failed.previous.value, Some(0.0));
-    for series in [total, failed] {
-        assert_eq!(series.current.coverage, Coverage::Complete);
-        assert_eq!(series.previous.coverage, Coverage::Complete);
+    let windows = |series: &Series| [series.previous.value, series.current.value];
+    assert_eq!(windows(total), [Some(14.0), Some(52.0)]);
+    assert_eq!(windows(failed), [Some(0.0), Some(8.0)]);
+    for count in [&total.current, &total.previous, &failed.current] {
+        assert_eq!(count.coverage, Coverage::Complete, "{count:?}");
     }
     let change = total.change.unwrap();
     assert_eq!((change.difference, change.ratio), (38.0, Some(38.0 / 14.0)));
     assert_eq!(failed.change.unwrap().ratio, None);
     let hour = |series: &Series, start: &str| bucket(series, start).0;
     assert_eq!(hour(total, "2026-12-29T12:00:00Z"), Some(40.0));
-    assert_eq!(hour(total, "2026-12-29T15:00:00Z"), Some(6.0));
     assert_eq!(hour(failed, "2026-12-29T15:00:00Z"), Some(6.0));
     assert_eq!(hour(total, "2026-12-29T16:00:00Z"), Some(0.0));
     assert_eq!(hour(total, "2026-12-30T10:00:00Z"), Some(6.0));
     assert_eq!(total.earlier[22].value, Some(14.0));
-
-    // Those with most failures first.
+    // Those with most failures first. That nobody asked for one is known.
     let order: Vec<_> = reply.domains.found.iter().map(|one| one.id).collect();
     assert_eq!((order, reply.domains.more), (vec![2, 1, 3], false));
-    let numbers = |id| {
-        (
-            values(&one(&reply, id).requests),
-            values(&one(&reply, id).failed),
-        )
-    };
-    let some = |a, b| [Some(a), Some(b)];
-    assert_eq!(numbers(1), (some(4.0, 26.0), some(0.0, 2.0)));
-    assert_eq!(numbers(2), (some(10.0, 26.0), some(0.0, 6.0)));
-    // That nobody asked is known.
-    assert_eq!(numbers(3), (some(0.0, 0.0), some(0.0, 0.0)));
+    assert_eq!(values(&reply, 1), some([[4, 26], [0, 2]]));
+    assert_eq!(values(&reply, 2), some([[10, 26], [0, 6]]));
+    assert_eq!(values(&reply, 3), some([[0, 0], [0, 0]]));
     assert_eq!(
         reply.newest_scrape,
         Some("2026-12-30T10:41:17Z".parse().unwrap())
     );
-    // The unknown hosts change nothing, and the answer has no text of any host.
-    let text = serde_json::to_string(&reply).unwrap();
-    for host in ["invented", "other", "shop"] {
-        assert!(!text.contains(host), "{host}");
-    }
 }
 
-/// A Route keeps its numbers when it goes to another machine, also within an hour, and there and back.
+/// A Route that moved within the hour has both parts at once, with no other request before or after (F4). One whose Router changed
+/// keeps what the former one counted (F6), and machines that are scraped at other seconds around the end of an hour each count what
+/// they have once (F3).
 async fn moves(backend: Backend) {
-    let world = Fleet::of(&["a", "b", "router"])
-        // From `a` to `b` at 20 past 14, with requests on both in that hour.
-        .sends("2026-12-29T09:10:30Z", 5, "moved.test", &["a"], 200)
-        .sends("2026-12-29T13:10:30Z", 6, "moved.test", &["a"], 500)
-        .sends("2026-12-29T14:10:30Z", 7, "moved.test", &["a"], 500)
-        .loads("a", "2026-12-29T14:20:00Z")
-        .sends("2026-12-29T14:30:30Z", 8, "moved.test", &["b"], 200)
-        .sends("2026-12-29T20:10:30Z", 9, "moved.test", &["b"], 200)
-        // From `a` to `b` and back.
-        .sends("2026-12-29T12:10:30Z", 1, "returned.test", &["a"], 200)
-        .sends("2026-12-29T16:10:30Z", 2, "returned.test", &["a"], 200)
-        .sends("2026-12-29T16:40:30Z", 4, "returned.test", &["b"], 200)
-        .sends("2026-12-29T18:10:30Z", 8, "returned.test", &["b"], 200)
-        .sends("2026-12-29T19:10:30Z", 16, "returned.test", &["a"], 200)
-        // Behind one Router all the time.
-        .sends(
-            "2026-12-29T12:10:30Z",
-            3,
-            "behind.test",
-            &["router", "a"],
-            200,
-        )
-        .sends(
-            "2026-12-29T12:40:30Z",
-            3,
-            "behind.test",
-            &["router", "b"],
-            200,
-        )
-        .sends(
-            "2026-12-29T15:40:30Z",
-            3,
-            "behind.test",
-            &["router", "b"],
-            200,
-        )
-        // The Router came in front of `b` at 17.
-        .sends("2026-12-29T16:40:30Z", 2, "joined.test", &["b"], 200)
-        .sends("2026-12-29T17:05:30Z", 1, "joined.test", &["b"], 200)
-        .sends(
-            "2026-12-29T17:15:30Z",
-            5,
-            "joined.test",
-            &["router", "b"],
-            200,
-        )
-        .sends(
-            "2026-12-29T18:15:30Z",
-            5,
-            "joined.test",
-            &["router", "b"],
-            200,
-        )
-        .world("2026-12-28T10:30:00Z");
-    let source = backend.store(world).await;
-    let routes = vec![
-        route(1, "moved.test", &["b"]),
-        route(2, "returned.test", &["a"]),
-        route(3, "behind.test", &["router", "b"]),
-        route(4, "joined.test", &["router", "b"]),
-    ];
-    let reply = asked(&source, &ask(Period::Day, routes)).await;
-    let found = |id| &one(&reply, id).requests;
-    assert_eq!(values(found(1)), [Some(5.0), Some(30.0)]);
-    assert_eq!(values(&one(&reply, 1).failed), [Some(0.0), Some(13.0)]);
-    assert_eq!(values(found(2)), [Some(0.0), Some(31.0)]);
-    assert_eq!(values(found(3)), [Some(0.0), Some(9.0)]);
-    // `a` began again when the first Route left it.
-    assert_eq!(reasons(&found(2).current), [Reason::Reset]);
-    assert_eq!(reasons(&found(3).current), []);
-    // The one request before the Router cannot be told from those after it. That is said, and nothing counts twice.
-    assert_eq!(values(found(4)), [Some(0.0), Some(12.0)]);
-    assert_eq!(reasons(&found(4).current), [Reason::Moved]);
-    assert_eq!(rows(&reply)[0].current.value, Some(82.0));
+    let tallies = Tallies::default()
+        .on("a", 1, LONG_AGO)
+        .counts("a", 1, "2026-12-29T14:10:30Z", 7, 7)
+        .left("a", 1, "2026-12-29T14:20:00Z")
+        .on("b", 1, "2026-12-29T14:20:00Z")
+        .counts("b", 1, "2026-12-29T14:30:30Z", 8, 0)
+        .on("old", 2, LONG_AGO)
+        .counts("old", 2, "2026-12-29T09:10:30Z", 12, 2)
+        .counts("old", 2, "2026-12-29T13:10:30Z", 12, 2)
+        .left("old", 2, "2026-12-29T18:00:00Z")
+        .on("new", 2, "2026-12-29T18:00:00Z")
+        .counts("new", 2, "2026-12-29T20:10:30Z", 3, 0)
+        .scraped_at("old", 50)
+        .scraped_at("new", 10)
+        .on("old", 3, LONG_AGO)
+        .counts("old", 3, "2026-12-29T12:59:30Z", 1, 1)
+        .on("new", 4, LONG_AGO)
+        .counts("new", 4, "2026-12-29T12:59:30Z", 1, 1);
+    let reply = day(backend, tallies, [1, 2, 3, 4].map(route)).await;
+    assert_eq!(values(&reply, 1), some([[0, 15], [0, 7]]));
+    assert_eq!(values(&reply, 2), some([[12, 15], [2, 2]]));
+    assert_eq!(values(&reply, 3), some([[0, 1], [0, 1]]));
+    assert_eq!(values(&reply, 4), some([[0, 1], [0, 1]]));
+    let [total, failed] = rows(&reply);
+    let whole = |value| (Some(value), Coverage::Complete, vec![]);
+    assert_eq!(bucket(total, "2026-12-29T14:00:00Z"), whole(15.0));
+    assert_eq!(bucket(failed, "2026-12-29T14:00:00Z"), whole(7.0));
+    assert_eq!(
+        total.current.coverage,
+        Coverage::Complete,
+        "{:?}",
+        total.current
+    );
+    let change = one(&reply, 2).requests.change.unwrap();
+    assert_eq!(change.difference, 3.0);
+    // The request just before the hour is in the hour of the scrape that has it, and in no other.
+    assert_eq!(bucket(total, "2026-12-29T12:00:00Z"), whole(1.0));
+    assert_eq!(bucket(total, "2026-12-29T13:00:00Z"), whole(13.0));
 }
 
-/// Caddy forgets its counters with each change of its configuration. What it counts after that is all new, whatever it stood at
-/// before, and only what came between the last scrape and the change is lost.
-async fn beginnings_again(backend: Backend) {
-    let routes = || {
-        vec![
-            route(1, "busy.test", &["app"]),
-            route(2, "rare.test", &["app"]),
-            route(3, "other.test", &["edge"]),
-        ]
-    };
-    let world = Fleet::of(&["app", "edge"])
-        .sends("2026-12-29T12:10:30Z", 3, "busy.test", &["app"], 500)
-        .loads("app", "2026-12-29T12:20:20Z")
-        // More than before, in the same minute, so that the counter never goes down.
-        .sends("2026-12-29T12:20:40Z", 5, "busy.test", &["app"], 500)
-        // The same again: it was not there for a while, and has the number it had.
-        .loads("app", "2026-12-29T13:20:20Z")
-        .sends("2026-12-29T13:50:40Z", 5, "busy.test", &["app"], 500)
-        // The first request ever, after the change and before the scrape.
-        .loads("app", "2026-12-29T14:58:20Z")
-        .sends("2026-12-29T14:58:40Z", 1, "rare.test", &["app"], 200)
-        // Scraped at 17 past the minute and changed at 50 past: these two are in no scrape.
-        .sends("2026-12-29T16:30:30Z", 2, "busy.test", &["app"], 200)
-        .loads("app", "2026-12-29T16:30:50Z")
-        .sends("2026-12-29T16:31:30Z", 4, "busy.test", &["app"], 200)
-        .sends("2026-12-29T09:31:30Z", 2, "busy.test", &["app"], 200)
-        .world("2026-12-28T10:30:00Z");
-    let source = backend.store(world).await;
-    let reply = asked(&source, &ask(Period::Day, routes())).await;
-    let busy = one(&reply, 1);
-    assert_eq!(values(&busy.requests), [Some(2.0), Some(17.0)]);
-    assert_eq!(values(&busy.failed), [Some(0.0), Some(13.0)]);
-    assert_eq!(values(&one(&reply, 2).requests), [Some(0.0), Some(1.0)]);
-    // It is said for every Route of the machine, as nobody knows whom it lost, and for no other.
-    for id in [1, 2] {
-        assert_eq!(reasons(&one(&reply, id).requests.current), [Reason::Reset]);
-        assert_eq!(reasons(&one(&reply, id).requests.previous), []);
-    }
-    assert_eq!(reasons(&one(&reply, 3).requests.current), []);
-    let [total, _] = rows(&reply);
-    let is = |start, value, reasons: &[Reason]| {
-        let coverage = if reasons.is_empty() {
-            Coverage::Complete
-        } else {
-            Coverage::Incomplete
-        };
-        let expected = (Some(value), coverage, reasons.to_vec());
-        assert_eq!(bucket(total, start), expected, "{start}");
-    };
-    is("2026-12-29T12:00:00Z", 8.0, &[Reason::Reset]);
-    is("2026-12-29T13:00:00Z", 5.0, &[Reason::Reset]);
-    is("2026-12-29T14:00:00Z", 1.0, &[Reason::Reset]);
-    is("2026-12-29T15:00:00Z", 0.0, &[]);
-    is("2026-12-29T16:00:00Z", 4.0, &[Reason::Reset]);
-    // Four minutes of a day are little enough to compare it.
-    let change = busy.requests.change.unwrap();
-    assert!((change.difference - 15.0).abs() < 0.1, "{change:?}");
-
-    // A machine that begins again every ten minutes misses a tenth.
-    let mut fleet = Fleet::of(&["app", "edge"]);
-    let day = at("2026-12-29T11:00:00Z");
-    for load in (day..at(NOW)).step_by(600) {
-        fleet.load("app", load + 20);
-    }
-    fleet.send(day + 90, 3, "busy.test", &["app"], 200);
-    let source = backend.store(fleet.world("2026-12-28T10:30:00Z")).await;
-    let reply = asked(&source, &ask(Period::Day, routes())).await;
-    assert_eq!(values(&one(&reply, 1).requests), [Some(0.0), Some(3.0)]);
-    assert_eq!(one(&reply, 1).requests.change, None);
-    assert!(one(&reply, 3).requests.change.is_some());
-}
-
-/// What nobody observed is a gap that says why, and takes nothing from the others.
-async fn unobserved(backend: Backend) {
-    let world = Fleet::of(&["app", "edge"])
+/// What nobody counted is a gap that says why, and never zero.
+async fn gaps(backend: Backend) {
+    let tallies = Tallies::default()
+        // Nothing is scraped from 13 to half past 15, and for three minutes at 18. The counter goes on.
+        .on("app", 1, LONG_AGO)
         .down("app", "2026-12-29T13:00:00Z", "2026-12-29T15:30:00Z")
-        .sends("2026-12-29T12:10:30Z", 3, "site.test", &["app"], 200)
-        // Nobody saw these, though the counter goes on.
-        .sends("2026-12-29T14:10:30Z", 50, "site.test", &["app"], 200)
-        .sends("2026-12-29T15:40:30Z", 4, "site.test", &["app"], 200)
-        .sends("2026-12-29T18:10:30Z", 7, "new.test", &["edge"], 200)
-        .sends("2026-12-29T22:10:30Z", 2, "new.test", &["edge"], 200)
-        .world("2026-12-28T10:30:00Z");
-    let source = backend.store(world).await;
-    let since = Route {
-        since: "2026-12-29T20:30:00Z".parse().unwrap(),
-        ..route(2, "new.test", &["edge"])
-    };
-    let routes = vec![
-        route(1, "site.test", &["app"]),
-        since,
-        route(3, "mac.test", &["mac"]),
-    ];
-    let reply = asked(&source, &ask(Period::Day, routes)).await;
-    let site = one(&reply, 1);
-    assert_eq!(values(&site.requests), [Some(0.0), Some(7.0)]);
-    assert_eq!(reasons(&site.requests.current), [Reason::MissedScrapes]);
-    assert_eq!(site.requests.change, None, "a tenth of the day is missing");
-    // Its domain had seven requests before, which were another Route's.
-    let new = one(&reply, 2);
-    assert_eq!(values(&new.requests), [None, Some(2.0)]);
-    assert_eq!(reasons(&new.requests.previous), [Reason::Absent]);
-    assert_eq!(new.requests.change, None);
-    let mac = one(&reply, 3);
-    for both in [&mac.requests, &mac.failed] {
-        assert_eq!(values(both), [None, None]);
-        assert_eq!(reasons(&both.current), [Reason::MissedScrapes]);
-    }
+        .down("app", "2026-12-29T17:58:30Z", "2026-12-29T18:01:30Z")
+        .counts("app", 1, "2026-12-29T12:10:30Z", 3, 0)
+        .counts("app", 1, "2026-12-29T14:10:30Z", 50, 1)
+        .counts("app", 1, "2026-12-29T15:40:30Z", 4, 0)
+        .counts("app", 1, "2026-12-29T17:59:30Z", 2, 0)
+        // Added at half past 20.
+        .on("edge", 2, "2026-12-29T20:31:00Z")
+        .counts("edge", 2, "2026-12-29T20:31:30Z", 2, 0);
+    let routes = [route(1), added(2, "2026-12-29T20:30:00Z"), route(3)];
+    let source = backend.store(tallies.world(START)).await;
+    let reply = asked(&source, &ask(Period::Day, routes.clone())).await;
+    assert_eq!(values(&reply, 1), some([[0, 9], [0, 0]]));
+    let site = &one(&reply, 1).requests;
+    let missed = [Reason::Absent, Reason::UnknownStart];
+    assert_eq!(reasons(&site.current), missed);
+    assert_eq!(site.change, None, "a tenth of the day is missing");
+    assert_eq!(values(&reply, 2), [[None, Some(2.0)], [None, Some(0.0)]]);
+    assert_eq!(reasons(&one(&reply, 2).requests.previous), [Reason::Absent]);
+    // A machine that counts nothing.
+    assert_eq!(values(&reply, 3), [[None, None], [None, None]]);
+    assert_eq!(reasons(&one(&reply, 3).failed.current), [Reason::Absent]);
     let order: Vec<_> = reply.domains.found.iter().map(|one| one.id).collect();
     assert_eq!(order, [1, 2, 3], "what is not known is last");
 
-    // The outage by itself: a gap while nothing is scraped, and no zero.
-    let reply = asked(
-        &source,
-        &ask(Period::Day, vec![route(1, "site.test", &["app"])]),
-    )
-    .await;
+    let reply = asked(&source, &ask(Period::Day, routes.into_iter().take(2))).await;
     let [total, failed] = rows(&reply);
     for series in [total, failed] {
-        let gap = (None, Coverage::Gap, vec![Reason::MissedScrapes]);
+        let gap = (None, Coverage::Gap, vec![Reason::Absent]);
         assert_eq!(bucket(series, "2026-12-29T14:00:00Z"), gap);
     }
-    let part = (Some(4.0), Coverage::Incomplete, vec![Reason::MissedScrapes]);
-    assert_eq!(bucket(total, "2026-12-29T15:00:00Z"), part);
     let zero = (Some(0.0), Coverage::Complete, vec![]);
     assert_eq!(bucket(total, "2026-12-29T16:00:00Z"), zero);
+    // A few missing scrapes lose nothing, also around the end of an hour.
+    let (before, after) = ("2026-12-29T17:00:00Z", "2026-12-29T18:00:00Z");
+    assert_eq!(bucket(total, before), zero);
+    assert_eq!(
+        bucket(total, after),
+        (Some(2.0), Coverage::Complete, vec![])
+    );
+    // The hour in which a Route was added misses nothing.
+    let new = (Some(2.0), Coverage::Complete, vec![]);
+    assert_eq!(bucket(total, "2026-12-29T20:00:00Z"), new);
+}
+
+/// A Route that was added while nothing was scraped is not known, however well the hour was observed before (F5). A quiet one is zero.
+/// Counters that were lost say so.
+async fn unseen(backend: Backend) {
+    let tallies = Tallies::default()
+        .on("app", 1, "2026-12-30T10:26:00Z")
+        .on("app", 2, LONG_AGO)
+        .down("app", "2026-12-30T10:20:00Z", "2026-12-30T11:00:00Z")
+        .on("edge", 3, "2026-12-30T10:26:00Z")
+        .on("edge", 4, LONG_AGO)
+        .counts("edge", 4, "2026-12-29T12:10:30Z", 5, 5);
+    let mut world = tallies.world(START);
+    // The machine of Route 4 lost its ledger at 15, and counts from zero.
+    for (_, samples) in world
+        .series
+        .iter_mut()
+        .filter(|(name, _)| name.contains("route=\"4\""))
+    {
+        let lost = at("2026-12-29T15:00:00Z");
+        samples
+            .iter_mut()
+            .filter(|(t, _)| *t > lost)
+            .for_each(|(_, value)| *value = 0.0);
+    }
+    let source = backend.store(world).await;
+    let since = "2026-12-30T10:25:00Z";
+    let routes = [added(1, since), route(2), added(3, since), route(4)];
+    let reply = asked(&source, &ask(Period::Day, routes)).await;
+    assert_eq!(values(&reply, 1), [[None, None], [None, None]]);
+    assert_eq!(reasons(&one(&reply, 1).requests.current), [Reason::Absent]);
+    assert_eq!(values(&reply, 3), [[None, Some(0.0)], [None, Some(0.0)]]);
+    let quiet = &one(&reply, 2).requests.current;
+    assert_eq!(
+        (quiet.value, reasons(quiet)),
+        (Some(0.0), vec![Reason::MissedScrapes])
+    );
+    assert_eq!(values(&reply, 4), some([[0, 5], [0, 5]]));
+    assert_eq!(reasons(&one(&reply, 4).requests.current), [Reason::Reset]);
+
+    let reply = asked(&source, &ask(Period::Day, [added(1, since)])).await;
+    for series in rows(&reply) {
+        let gap = (None, Coverage::Gap, vec![Reason::Absent]);
+        assert_eq!(bucket(series, "2026-12-30T10:00:00Z"), gap);
+    }
 }
 
 #[tokio::test]
-async fn a_request_to_a_route_counts_once_on_all_its_machines_and_handlers() {
-    once(Backend::StandIn).await;
+async fn requests_to_routes_add_up_by_route() {
+    sums(Backend::StandIn).await;
 }
 
 #[tokio::test]
-async fn a_route_that_moved_keeps_its_requests() {
+async fn a_route_keeps_what_every_machine_counted_for_it() {
     moves(Backend::StandIn).await;
 }
 
 #[tokio::test]
-async fn requests_to_routes_survive_a_caddy_that_begins_again() {
-    beginnings_again(Backend::StandIn).await;
-}
-
-#[tokio::test]
-async fn requests_to_routes_that_nobody_observed_are_gaps() {
-    unobserved(Backend::StandIn).await;
+async fn requests_to_routes_that_nobody_counted_are_gaps() {
+    gaps(Backend::StandIn).await;
+    unseen(Backend::StandIn).await;
 }
 
 /// The scenarios find the same in the Prometheus in `ORBIT_TEST_PROMETHEUS`.
 #[tokio::test]
 #[ignore = "runs a real Prometheus"]
 async fn requests_to_routes_are_the_same_from_a_real_prometheus() {
-    futures::join!(
-        once(Backend::Prometheus),
-        moves(Backend::Prometheus),
-        beginnings_again(Backend::Prometheus),
-        unobserved(Backend::Prometheus)
-    );
+    let real = Backend::Prometheus;
+    futures::join!(sums(real), moves(real), gaps(real), unseen(real));
 }
 
-/// At most fifty domains are listed, by failures, then requests, then name. All are in the sums, and however many there are, the
-/// node asks as often.
+/// At most fifty are listed, by failures, then requests, then age. All are in the sums, and however many there are, the node asks as
+/// often.
 #[tokio::test]
-async fn fifty_of_51_domains_are_listed_and_all_are_counted() {
-    let domain = |id: i64| format!("site-{id}.test");
-    let mut fleet = Fleet::of(&["app"]);
-    let time = at("2026-12-30T08:10:30Z");
+async fn fifty_of_51_routes_are_listed_and_all_are_counted() {
+    let time = "2026-12-30T08:10:30Z";
+    let mut tallies = Tallies::default();
     for id in 1..=51 {
-        let all = usize::try_from(id).unwrap();
-        fleet.send(time, all, &domain(id), &["app"], 200);
+        let failed = match id {
+            7 => 2,
+            3 | 9 => 1,
+            _ => 0,
+        };
+        let all = u64::try_from(id).unwrap();
+        tallies = tallies
+            .on("app", id, LONG_AGO)
+            .counts("app", id, time, all, failed);
     }
-    fleet.send(time, 2, &domain(7), &["app"], 500);
-    fleet.send(time, 1, &domain(3), &["app"], 502);
-    fleet.send(time, 1, &domain(9), &["app"], 599);
-    let (url, queries) = stand_in(fleet.world("2026-12-28T10:30:00Z")).await;
+    let (url, queries) = stand_in(tallies.world(START)).await;
     let source = Source { url, _server: None };
-    let routes = (1..=51).map(|id| route(id, &domain(id), &["app"]));
-    let query = ask(Period::Day, routes.collect());
-    let reply = asked(&source, &query).await;
+    let reply = asked(&source, &ask(Period::Day, (1..=51).map(route))).await;
     let order: Vec<_> = reply.domains.found.iter().map(|one| one.id).collect();
     assert_eq!((order.len(), reply.domains.more), (50, true));
     assert_eq!(order[..5], [7, 9, 3, 51, 50]);
     assert!(!order.contains(&1), "the one with least is left out");
-    assert_eq!(rows(&reply)[0].current.value, Some(1330.0));
+    assert_eq!(rows(&reply)[0].current.value, Some(1326.0));
     let many = std::mem::take(&mut *queries.lock().unwrap()).len();
-    let few = ask(Period::Day, vec![route(1, &domain(1), &["app"])]);
-    let reply = asked(&source, &few).await;
-    assert_eq!((reply.domains.found.len(), reply.domains.more), (1, false));
+    let reply = asked(&source, &ask(Period::Day, [route(1)])).await;
     assert_eq!(rows(&reply)[0].current.value, Some(1.0));
     let asked = queries.lock().unwrap();
     assert_eq!(asked.len(), many);
-    // The question decides which series are read at all.
-    let counters = asked.iter().filter(|query| query.contains("caddy_http"));
-    assert!(counters.clone().count() > 2);
-    for query in counters {
-        assert!(query.contains("host=~\"site-1[.]test\""), "{query}");
-    }
+    assert!(
+        asked.iter().all(|query| query.contains("route=\"1\"")),
+        "{asked:?}"
+    );
 }
 
 /// However Prometheus fails, and however much is asked, the answer has every bucket and says why there is nothing in it.
@@ -659,68 +490,23 @@ async fn a_failing_prometheus_leaves_the_requests_to_routes_as_gaps() {
         url: "http://127.0.0.1:1".into(),
         _server: None,
     };
-    let reply = asked(&gone, &ask(Period::Week, published())).await;
+    let reply = asked(&gone, &ask(Period::Week, [route(1)])).await;
     assert_eq!(rows(&reply)[1].buckets.len(), 56);
     assert!(reply.counts().all(|one| one.value.is_none()));
     assert_eq!(reply.domains.reasons, BTreeSet::from([Reason::Unavailable]));
-    let routes = 0..=i64::try_from(MAX_ROUTES).unwrap();
-    let routes = routes.map(|id| route(id, &format!("site-{id}.test"), &["app"]));
-    let reply = asked(&gone, &ask(Period::Day, routes.collect())).await;
+    let many = 0..=i64::try_from(MAX_ROUTES).unwrap();
+    let reply = asked(&gone, &ask(Period::Day, many.map(route))).await;
     assert_eq!(reply.domains.reasons, BTreeSet::from([Reason::TooLarge]));
-    let reply = asked(&gone, &ask(Period::Day, Vec::new())).await;
+    let reply = asked(&gone, &ask(Period::Day, [])).await;
     assert_eq!((reply.series.len(), reply.counts().count()), (0, 0));
-    assert_eq!(reply.domains, wire::Domains::default());
-
-    // The failures alone cannot be read: the requests stay.
-    async fn refuse(
-        Params(p): Parameters,
-        State(url): State<String>,
-    ) -> Result<String, StatusCode> {
-        let asked = p.get("query").or_else(|| p.get("match[]")).unwrap();
-        if asked.contains(DURATIONS) {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let path = if p.contains_key("query") {
-            "query_range"
-        } else {
-            "series"
-        };
-        let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
-        let request = client.get(format!("{url}/api/v1/{path}")).query(&p);
-        Ok(request.send().await.unwrap().text().await.unwrap())
-    }
-    let fleet = Fleet::of(&["edge", "router", "app"]);
-    let fleet = fleet.sends("2026-12-30T08:10:30Z", 3, SHOP, &["edge"], 500);
-    let (url, _) = stand_in(fleet.world("2026-12-28T10:30:00Z")).await;
-    let router = Router::new()
-        .route("/api/v1/{*path}", get(refuse))
-        .with_state(url);
-    let source = Source {
-        url: serve(router).await,
-        _server: None,
-    };
-    let reply = asked(&source, &ask(Period::Day, published())).await;
-    let [total, failed] = rows(&reply);
-    assert_eq!(
-        (total.current.value, failed.current.value),
-        (Some(3.0), None)
-    );
-    assert_eq!(reasons(&failed.current), [Reason::Unavailable]);
-    assert_eq!(reply.domains.reasons, BTreeSet::from([Reason::Unavailable]));
-    assert_eq!(
-        (reply.domains.found.len(), reply.domains.found[0].id),
-        (3, 1)
-    );
 }
 
-/// A month of 90 domains on three machines that begin again thirty times a day, from a real Prometheus: every request is found once
-/// in every period, and well within the time that an answer may take.
+/// A month of 90 Routes on a real Prometheus: every request is found once in every period, and well within the time that an answer may
+/// take.
 #[tokio::test]
 #[ignore = "runs a real Prometheus"]
-async fn a_month_of_ninety_domains_is_read_in_time_from_a_real_prometheus() {
+async fn a_month_of_ninety_routes_is_read_in_time_from_a_real_prometheus() {
     let start = "2026-11-30T22:00:00Z";
-    let mut fleet = Fleet::of(&["edge", "router", "app"]);
-    fleet.plain = true;
     // The same numbers in every run.
     let mut seed = 7_u64;
     let mut dice = move |sides: u64| {
@@ -729,59 +515,48 @@ async fn a_month_of_ninety_domains_is_read_in_time_from_a_real_prometheus() {
             .wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) % sides
     };
-    let routes: Vec<_> = (0..90)
-        .map(|id| match id % 3 {
-            0 => route(id, &format!("site-{id}.example"), &["edge"]),
-            _ => route(id, &format!("feature-{id}.shop.test"), &["router", "app"]),
-        })
-        .collect();
-    let mut sent: Vec<(i64, usize, bool)> = Vec::new();
-    for minute in (at(start)..at(NOW) - 120).step_by(60) {
-        // Just after a scrape, so that nothing is lost.
-        for machine in ["edge", "router", "app"] {
-            if dice(48) == 0 {
-                fleet.load(machine, minute + 18);
-            }
-        }
-        for (id, route) in routes.iter().enumerate() {
+    let mut tallies = Tallies::default();
+    let mut sent = Vec::new();
+    for id in 1..=90 {
+        tallies = tallies.on("app", id, LONG_AGO);
+        for minute in (at(start)..at(NOW) - 120).step_by(60) {
             if dice(4) == 0 {
-                let count = 1 + dice(3) as usize;
-                let failed = dice(20) == 0;
-                let code = if failed { 502 } else { 200 };
-                let way: &[&str] = if id % 3 == 0 {
-                    &["edge"]
-                } else {
-                    &["router", "app"]
-                };
-                fleet.send(minute + 30, count, &route.domain, way, code);
-                sent.extend(std::iter::repeat_n((minute + 30, id, failed), count));
+                let (all, failed) = (1 + dice(3), u64::from(dice(20) == 0));
+                sent.push((minute + 10, id, all, failed));
+                let tally = tallies.of.get_mut(&("app", id)).unwrap();
+                tally.counted.push((minute + 10, all, failed));
             }
         }
     }
-    let source = Backend::Prometheus.store(fleet.world(start)).await;
+    let source = Backend::Prometheus.store(tallies.world(start)).await;
     for period in [Period::Month, Period::Week, Period::Day] {
-        let query = ask(period, routes.clone());
+        let query = ask(period, (1..=90).map(route));
         let began = std::time::Instant::now();
         let reply = answer(&source.url, &query, orbit_proto::dashboard::BUDGET).await;
         let took = began.elapsed();
-        println!("{period:?}: {} requests in {took:?}", sent.len());
+        println!("{period:?}: {took:?}");
         assert_eq!(reply.fault(&query), None);
         assert!(took < Duration::from_secs(5), "{period:?} took {took:?}");
         let window = query.current();
-        // A request counts in the minute of the scrape that has it, which begins up to a minute later.
-        let inside = |t: i64| {
-            let seen = (t + 43).div_euclid(60) * 60;
-            seen >= window.start.timestamp() && seen < window.end.timestamp()
+        let inside = |t: i64| t >= window.start.timestamp() && t < window.end.timestamp();
+        let own = |id: Option<i64>| {
+            let own = sent
+                .iter()
+                .filter(|(t, one, ..)| inside(*t) && id.is_none_or(|id| id == *one));
+            own.fold((0.0, 0.0), |sum, (_, _, all, failed)| {
+                (sum.0 + *all as f64, sum.1 + *failed as f64)
+            })
         };
-        let all = sent.iter().filter(|(t, ..)| inside(*t));
-        let failed = all.clone().filter(|(.., failed)| *failed).count();
-        let [total, broken] = rows(&reply);
-        assert_eq!(total.current.value, Some(all.clone().count() as f64));
-        assert_eq!(broken.current.value, Some(failed as f64));
+        let now =
+            |requests: &Count, failed: &Count| (requests.value.unwrap(), failed.value.unwrap());
+        let [total, failed] = rows(&reply);
+        assert_eq!(now(&total.current, &failed.current), own(None));
         assert_eq!((reply.domains.found.len(), reply.domains.more), (50, true));
         for one in &reply.domains.found {
-            let own = all.clone().filter(|(_, id, _)| *id as i64 == one.id);
-            assert_eq!(one.requests.current.value, Some(own.count() as f64));
+            assert_eq!(
+                now(&one.requests.current, &one.failed.current),
+                own(Some(one.id))
+            );
         }
     }
 }

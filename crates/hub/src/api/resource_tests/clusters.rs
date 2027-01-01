@@ -1541,6 +1541,9 @@ async fn cluster_moves_live_private_routes_and_restores_the_router_on_probe_fail
     let config = &steps[2].params["config"];
     assert_eq!(config["proxies"].as_array().unwrap().len(), 1);
     assert_eq!(config["proxies"][0]["domain"], "existing.prod");
+    // The Router counts what it forwards for the Route that the Hub names with it.
+    let existing = crate::db::routes::by_domain("existing.prod").await;
+    assert_eq!(config["proxies"][0]["route"], existing.unwrap().unwrap().id);
     assert!(
         !config["router_sources"]
             .as_array()
@@ -2059,7 +2062,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
     );
     assert_eq!(
         steps[2].params["config"]["proxies"],
-        json!([{"domain": "api.prod", "upstream": "192.168.6.32:8445"}])
+        json!([{"domain": "api.prod", "upstream": "192.168.6.32:8445", "route": 1}])
     );
     assert_eq!(probe_targets(steps[3]), expected_probes);
     assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.31");

@@ -339,12 +339,10 @@ pub enum Reason {
     Absent,
     /// A counter already stood above zero when it was first seen. That balance is in no value.
     UnknownStart,
-    /// A counter went back. What it stood at afterwards is in no value. For a Route the counters of its machine began again at
-    /// zero: what they stood at is counted, and what came between the last scrape and that is in no value.
+    /// A counter went back. What it stood at afterwards is in no value.
     Reset,
     /// The exporter of the machine went to another port. What passed between the last scrape of one and the first of the other
-    /// is in no value. For a Route another machine came in front of its own: what its own counted before that in the same hour is
-    /// in no value.
+    /// is in no value.
     Moved,
     /// The counters started again after a database restore, or come from another address.
     Restored,
@@ -480,13 +478,6 @@ impl Change {
         current: &[(Window, Count)],
     ) -> Option<Self> {
         let estimate = |buckets| Count::mean(&comparable(buckets)?.0).value;
-        Some(Self::of(estimate(previous)?, estimate(current)?))
-    }
-
-    /// The change between two sums, each of a share of its window, from 0 to 1. What was observed stands for all.
-    #[must_use]
-    pub fn between_shares(previous: (f64, f64), current: (f64, f64)) -> Option<Self> {
-        let estimate = |(sum, share): (f64, f64)| (share >= COMPARABLE).then(|| sum / share);
         Some(Self::of(estimate(previous)?, estimate(current)?))
     }
 

@@ -890,7 +890,7 @@ pub async fn reached_nodes(
 pub async fn reached_routes(
     state: &AppState,
     caller: &Caller,
-) -> db::Result<(bool, Vec<orbit_proto::dashboard::routes::Route>)> {
+) -> db::Result<(bool, Vec<(orbit_proto::dashboard::routes::Route, String)>)> {
     let fleet = admit(state, caller, &Scope::Hub).await?.is_ok();
     Ok((fleet, adb::routes(caller.node_id, fleet).await?))
 }
