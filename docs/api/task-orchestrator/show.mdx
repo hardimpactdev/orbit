@@ -1,0 +1,20 @@
+---
+title: "task-orchestrator:show"
+sidebarTitle: "task-orchestrator:show"
+openapi: "/openapi.json GET /api/v1/task-orchestrator"
+description: "Read the Hub setting for dedicated manual task owners."
+---
+
+Use `task-orchestrator-show` over MCP or send this request with Hub access and the tasks extension enabled.
+
+```bash
+curl -s "$HUB/api/v1/task-orchestrator"
+```
+
+The Hub returns `{"data":null}` when no host is configured. Otherwise `data` contains the host Conn Server's `environment_id`, the `provider_instance_id`, `model`, nullable `effort`, and `updated_at`.
+
+At slot claim, a manual task without an owner gets a dedicated thread on this host. A task waiting for blockers, capacity or a seed refresh can still take an explicit owner through [task:update](/api/task/update). Autopilot never creates a thread.
+
+## Flow
+
+<div className="flow-at" data-chart="task/task-orchestrator"></div>

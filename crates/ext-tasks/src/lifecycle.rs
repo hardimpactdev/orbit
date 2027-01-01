@@ -35,6 +35,8 @@ use crate::{
     wake, workflow,
 };
 
+mod owner_thread;
+
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
@@ -1478,6 +1480,9 @@ async fn provision(
     // A copy an interrupted or superseded attempt already made under the reserved name is recovered, not cloned again.
     let reserved = probe(&**host, &task, &binding, &target).await?;
     if let Reserved::Active(instance) = reserved {
+        if let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await? {
+            return Ok(wait);
+        }
         fenced(id, &attempt, async {
             if store::clear_wait(id).await? {
                 tasks::publish(tasks::UPDATED, id).await?;
@@ -1591,12 +1596,27 @@ async fn provision(
     } else {
         None
     };
+    // A read-only placement refusal goes through the same wait and failover paths as
+    // a refusal in the clone transaction. Core still makes the final capacity decision.
+    let mut placement_error = if runner.is_none() && task.mode.is_manual() && task.owner.is_none() {
+        host.check_linux_task_placement(project, &name, elsewhere.as_ref().map(|e| e.node.as_str()))
+            .await
+            .err()
+    } else {
+        None
+    };
+    if placement_error.is_none()
+        && let Some(wait) = owner_thread::ensure_owner(host, &task, &attempt).await?
+    {
+        return Ok(wait);
+    }
     let mut refused = Vec::new();
     let instance = loop {
-        // A stale attempt asks core for no copy.
         still_owns(id, &attempt).await?;
-        let cloned = host
-            .instance_clone(RestrictedClone {
+        let cloned = if let Some(error) = placement_error.take() {
+            Err(error)
+        } else {
+            host.instance_clone(RestrictedClone {
                 project,
                 name: name.clone(),
                 files: receipt_files(),
@@ -1604,7 +1624,8 @@ async fn provision(
                 preview: target.previews(),
                 elsewhere: elsewhere.clone(),
             })
-            .await;
+            .await
+        };
         let finished = match cloned {
             Ok(cloned) => {
                 fenced(id, &attempt, async {
@@ -2392,6 +2413,7 @@ pub(crate) async fn bind_base(
         if !dependencies::gate(id, task.project_id).await?.clear() {
             return Err(dependencies::blocked());
         }
+        owner_thread::require_owner(&task)?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::record_actual_base(id, base.commit.as_deref(), base.vm_template.as_deref()).await?;
         clear_start_failed(id).await?;
@@ -2442,6 +2464,7 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
     {
         return Err(unavailable());
     }
+    owner_thread::require_owner(&task)?;
     store::provisioned(id, prepared.instance, Utc::now()).await?;
     store::record_actual_base(id, Some(&prepared.base_commit), None).await?;
     workflow::queue_first_turn(id, None).await?;

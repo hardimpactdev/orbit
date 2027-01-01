@@ -338,7 +338,27 @@ async fn finish_on(
     crate::api::tests::finish_handoff(node, &envelope, &run, handoff, receipt).await;
 }
 
+async fn ensure_interactive_owner_env() {
+    let now = Utc::now();
+    db::insert_node("interactive-owner", "10.44.0.99", &[], now)
+        .await
+        .unwrap();
+    db::conn::upsert_node_env(
+        "interactive-owner",
+        "env-interactive",
+        "interactive-owner",
+        "https://interactive-owner.test",
+        "session",
+        None,
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+}
+
 async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
+    ensure_interactive_owner_env().await;
     let mut body = json!({
         "project_id": project,
         "title": "Interactive desktop tweak",
@@ -346,6 +366,10 @@ async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
         "mode": "manual",
         "brief": READY,
         "objectives":command(),
+        "owner": {
+            "environment_id": "env-interactive",
+            "thread_id": format!("thread-interactive-{}", Uuid::new_v4()),
+        },
     });
     body.as_object_mut()
         .unwrap()
@@ -548,6 +572,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
 
         // 2. Create interactive task via MCP `task-create`, in backlog, and move it to todo without its automatic
         // start: this fixture binds its copy itself.
+        ensure_interactive_owner_env().await;
         let (created_task, is_err) = tool(
             &s,
             "task-create",
@@ -559,6 +584,10 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
                 "runner": runner(MAC, TEMPLATE),
                 "brief": READY,
                 "objectives":command(),
+                "owner": {
+                    "environment_id": "env-interactive",
+                    "thread_id": "thread-interactive-e2e",
+                },
             }),
         )
         .await;

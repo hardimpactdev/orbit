@@ -70,6 +70,14 @@ fn thread_batch(environment: &str) -> Value {
 async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Application) {
     project().await;
     let fake = fake("awake").await;
+    tasks::transaction(crate::orchestrator::update(
+        &*fake,
+        &json!({
+            "environment_id":"host-a","provider_instance_id":"codex","model":"gpt-6.3-astra"
+        }),
+    ))
+    .await
+    .unwrap();
     // A web-serving Project starts an interactive task on a Linux copy.
     fake.serves_web
         .store(true, std::sync::atomic::Ordering::SeqCst);

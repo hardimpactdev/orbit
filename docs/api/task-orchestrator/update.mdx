@@ -1,0 +1,24 @@
+---
+title: "task-orchestrator:update"
+sidebarTitle: "task-orchestrator:update"
+openapi: "/openapi.json PATCH /api/v1/task-orchestrator"
+description: "Set or clear the host and model for new manual task owners."
+---
+
+Send the full selection with Hub access and the tasks extension enabled. The MCP tool `task-orchestrator-update` takes the same object.
+
+```bash
+curl -s -X PATCH "$HUB/api/v1/task-orchestrator" \
+  -H "Content-Type: application/json" \
+  -d '{"environment_id":"host-a","provider_instance_id":"codex","model":"astra","effort":"high"}'
+```
+
+Use a registered host Conn Server. An instance environment, invalid model family or unknown field returns `422 validation_failed`. The [task model rules](/api/task-models/update) apply. Omit effort or set it to null for the model default. The Hub resolves a family when it requests the thread.
+
+Send `{"environment_id":null}` to clear the setting. Existing owners stay bound. The response matches [task-orchestrator:show](/api/task-orchestrator/show).
+
+The Hub resumes waiting starts after commit. Without a setting, unowned manual tasks wait with `tasks.orchestrator_unconfigured`. An unreachable host gives `tasks.orchestrator_unavailable`. Both release the slot. Binding an owner resumes either wait. The Hub retries unavailable starts when the host returns, at startup and once a minute.
+
+## Flow
+
+<div className="flow-at" data-chart="task/task-orchestrator"></div>

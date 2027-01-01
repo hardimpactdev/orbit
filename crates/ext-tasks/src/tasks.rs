@@ -1454,8 +1454,21 @@ async fn update_task(mut task: Row, mut c: Changes) -> Result<i64, Refusal> {
         if task.owner != *owner && task.owner_unreachable() {
             store::clear(task.id, now).await?;
         }
+        // A pending owner RPC has not admitted a copy yet. Its fenced reply checks
+        // the winning owner's slot and parks the start if that owner is busy.
+        let claiming = current == TaskStatus::Todo
+            && task.owner.is_none()
+            && owner.is_some()
+            && store::sql("SELECT EXISTS (SELECT 1 FROM task_owner_spawns WHERE task_id = ?1)")?
+                .bind(task.id)
+                .scalar::<bool>()
+                .await
+                .map_err(crate::database_error)?
+                .unwrap_or(false);
         task.owner.clone_from(owner);
-        crate::owner::check_slot(&task).await?;
+        if !claiming {
+            crate::owner::check_slot(&task).await?;
+        }
         store::save(&task, now).await?;
         crate::owner::changed(&task, now).await?;
         if c.only_owner() {

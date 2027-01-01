@@ -256,3 +256,187 @@ async fn an_environment_that_was_removed_fails_for_good_and_one_that_is_away_wai
     })
     .await;
 }
+
+/// `task-orchestrator:show` and `task-orchestrator:update` work alike over HTTP and MCP, accept
+/// only registered host Conn Servers, and `HubHost::task_owner_thread` routes exclusively to that
+/// host node and files threads in `project_thread_filings`.
+#[tokio::test]
+async fn task_orchestrator_http_mcp_and_owner_thread_relay() {
+    const PATH: &str = "/api/v1/task-orchestrator";
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let app = crate::app::testing_mcp_with(move |state| {
+        let tx = tx.clone();
+        let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
+            if kind == orbit_proto::rpc::kind::TASK_OWNER_THREAD {
+                tx.send((node.to_owned(), params.clone())).unwrap();
+                return Ok(json!({
+                    "outcome": "created",
+                    "thread_id": "thread-spawned",
+                    "created": true,
+                }));
+            }
+            Ok(json!({}))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    });
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        let app_state = app.resolve::<crate::AppState>().await;
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        for method in [Method::GET, Method::PATCH] {
+            let response = s
+                .app
+                .request(method, PATH)
+                .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 250))
+                .json(json!({}))
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, initial) = call(&s, Method::GET, PATH, None).await;
+        assert_eq!((status, &initial["data"]), (StatusCode::OK, &Value::Null));
+
+        let now = chrono::Utc::now();
+        db::insert_node("host", "10.44.0.50", &[], now)
+            .await
+            .unwrap();
+        let seal = app_state.bus.agent().unwrap().seal_key("host");
+        db::record_seal_key("host", &seal).await.unwrap();
+        db::conn::upsert_node_env(
+            "host",
+            "env-host",
+            "host",
+            "https://host.test",
+            "session",
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let instance =
+            orbit_hub_test_support::instance_on("host", "demo", "generic", "active").await;
+        db::conn::reserve(instance, "host", "host.test", (8000, 8010), now)
+            .await
+            .unwrap()
+            .unwrap();
+        db::conn::set_environment_id(instance, "env-guest", now)
+            .await
+            .unwrap();
+
+        // Guest Conn Server environments are rejected; only registered host Conn Servers pass.
+        let guest = json!({
+            "environment_id": "env-guest",
+            "provider_instance_id": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+        });
+        let (status, rejected) = call(&s, Method::PATCH, PATH, Some(guest)).await;
+        assert_eq!(
+            (status, code(&rejected)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{rejected}"
+        );
+
+        let choice = json!({
+            "environment_id": "env-host",
+            "provider_instance_id": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+        });
+        let (status, saved) = call(&s, Method::PATCH, PATH, Some(choice.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["data"]["environment_id"], "env-host");
+        assert_eq!(saved["data"]["provider_instance_id"], "codex");
+        assert_eq!(saved["data"]["model"], "gpt-6.3-astra");
+        assert_eq!(saved["data"]["effort"], "high");
+        assert!(saved["data"]["updated_at"].is_string());
+
+        let (shown, err) = tool(&s, "task-orchestrator-show", json!({})).await;
+        assert!(!err, "{shown}");
+        assert_eq!(shown, saved);
+
+        let (cleared, err) = tool(
+            &s,
+            "task-orchestrator-update",
+            json!({"environment_id": null}),
+        )
+        .await;
+        assert!(!err, "{cleared}");
+        assert_eq!(cleared["data"], Value::Null);
+        let (updated, err) = tool(&s, "task-orchestrator-update", choice).await;
+        assert!(!err, "{updated}");
+        assert_eq!(updated["data"]["environment_id"], "env-host");
+
+        // Direct relay checks: non-host rejected permanently, offline host retryable, connected host succeeds.
+        let request_id = uuid::Uuid::new_v4();
+        let make_call = |env: &str| orbit_proto::rpc::TaskOwnerThread {
+            instance_id: u64::try_from(instance).ok(),
+            environment_id: env.to_owned(),
+            request_id,
+            title: "SHP-1 · Demo".to_owned(),
+            model: orbit_proto::rpc::TaskTurnModel {
+                instance_id: "codex".to_owned(),
+                model: "gpt-6.3-astra".to_owned(),
+                effort: Some("high".to_owned()),
+            },
+        };
+        let guest_reply = host
+            .task_owner_thread(make_call("env-guest"))
+            .await
+            .unwrap();
+        assert_eq!(
+            guest_reply,
+            orbit_proto::rpc::TaskOwnerThreadReply::Permanent {
+                code: orbit_proto::rpc::ENVIRONMENT_MISSING.to_owned(),
+                message: String::new(),
+            }
+        );
+        let offline_reply = host.task_owner_thread(make_call("env-host")).await.unwrap();
+        assert_eq!(
+            offline_reply,
+            orbit_proto::rpc::TaskOwnerThreadReply::Retryable {
+                code: "conn.node_unavailable".to_owned(),
+                message: String::new(),
+            }
+        );
+        assert!(rx.try_recv().is_err());
+
+        crate::presence::test_connect(&app_state, "host", ConnId::new("S2", 1), now).await;
+        let online_reply = host.task_owner_thread(make_call("env-host")).await.unwrap();
+        assert_eq!(
+            online_reply,
+            orbit_proto::rpc::TaskOwnerThreadReply::Created {
+                thread_id: "thread-spawned".to_owned(),
+                created: true,
+            }
+        );
+        let (node, params) = rx.try_recv().unwrap();
+        assert_eq!(node, "host");
+        assert!(params.get("instance_id").is_none() || params["instance_id"].is_null());
+        assert_eq!(params["environment_id"], "env-host");
+        assert_eq!(params["request_id"], request_id.to_string());
+        assert_eq!(params["title"], "SHP-1 · Demo");
+
+        host.file_owner_thread("env-host", "thread-spawned", project, now)
+            .await
+            .unwrap();
+        let filing = db::thread_filings::get("env-host", "thread-spawned")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(filing.project.id, project);
+
+        db::extensions::set("tasks", false).await.unwrap();
+        for (method, body) in [(Method::GET, None), (Method::PATCH, Some(json!({})))] {
+            let (status, reply) = call(&s, method, PATH, body).await;
+            assert_eq!(
+                (status, code(&reply)),
+                (StatusCode::CONFLICT, "extension.disabled"),
+                "{reply}"
+            );
+        }
+    })
+    .await;
+}

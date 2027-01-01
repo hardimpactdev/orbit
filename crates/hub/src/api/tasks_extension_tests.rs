@@ -1821,6 +1821,7 @@ async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
         .unwrap()
         .unwrap()
         .project_id;
+    on_autopilot(project).await;
     assert_eq!(project, ids + 1, "the resume test's own Project ID");
     (default, project)
 }
