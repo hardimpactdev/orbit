@@ -6,7 +6,7 @@
 //! - Dependencies: `GET /projects/{project}/dependencies` (`project:dependencies:show`) and
 //!   `GET /instances/{instance}/dependencies` (`instance:dependencies:show`); see [`dependencies`].
 //! - Public advisories: the Metrics node downloads them whole and matches locked packages in its copy; see [`advisories`].
-//! - The hourly observation of every Project with `maintenance` on ([`observe`]) and its weekly maintenance round
+//! - The hourly observation of every Project ([`observe`]), and the weekly maintenance round of each one with `maintenance` on
 //!   ([`routine`]).
 //! - Project settings: `auto_merge` and `maintenance`; see [`settings`].
 

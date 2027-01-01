@@ -932,6 +932,8 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
+    /// Every Project, by ID.
+    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>>;
     /// A Project by its stable ID.
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
     /// Returns the Hub's shared rate-limit-aware GitHub API service when available so extension

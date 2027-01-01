@@ -153,6 +153,9 @@ pub(super) struct ReviewScopes {
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) hub_access_checks: std::sync::atomic::AtomicUsize,
+    /// The Projects there are, each with what its default Instance has committed. Without that its node never answers.
+    pub(crate) sources:
+        Mutex<std::collections::BTreeMap<i64, Option<orbit_proto::dependencies::Inventory>>>,
     pub(crate) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -736,6 +739,17 @@ impl Host for Fake {
         unreachable!("project")
     }
 
+    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>> {
+        let ids: Vec<i64> = self.sources.lock().unwrap().keys().copied().collect();
+        Box::pin(async move {
+            let mut projects = Vec::new();
+            for id in ids {
+                projects.extend(self.project_by_id(id).await?);
+            }
+            Ok(projects)
+        })
+    }
+
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
         let missing = self.missing_projects.lock().unwrap().contains(&id);
         let serves_web = self.serves_web.load(std::sync::atomic::Ordering::SeqCst);
@@ -909,9 +923,18 @@ impl Host for Fake {
 
     fn instance_named<'a>(
         &'a self,
-        _project: i64,
+        project: i64,
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
+        if self.sources.lock().unwrap().contains_key(&project) {
+            return Box::pin(async move {
+                let facts = self.instance(project).await?;
+                Ok(facts.map(|facts| InstanceFacts {
+                    project_id: project,
+                    ..facts
+                }))
+            });
+        }
         let placed = self.placed.lock().unwrap();
         let copy = placed.as_ref().and_then(|placed| placed.copy.clone());
         Box::pin(async move { Ok(copy) })
@@ -947,7 +970,13 @@ impl Host for Fake {
         instance: &'a InstanceFacts,
         branch: &'a str,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
-        unreachable!("committed_dependencies")
+        let committed = self.sources.lock().unwrap()[&instance.project_id].clone();
+        Box::pin(async move {
+            match committed {
+                Some(inventory) => Ok(inventory),
+                None => std::future::pending().await,
+            }
+        })
     }
 
     /// No relay environment is current: `task:list` rows read Hub state without one.

@@ -1,77 +1,120 @@
-//! Collects maintenance findings. Each Project has one current snapshot for downstream work.
+//! Records what is known of the dependencies on each Project's default branch, also where nobody turned maintenance on. Each Project
+//! has one current observation for downstream work.
 
-use std::collections::BTreeSet;
+pub mod undo;
 
+use std::{collections::BTreeSet, time::Duration};
+
+use futures::{StreamExt as _, stream};
 use laravel::db::{Query, default_connection};
 use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
-use orbit_proto::dependencies::{Inventory, Package};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    advisories::Revisions,
     dependencies::{self, ProjectSource},
-    settings,
-    updates::{self, Update},
+    updates,
 };
 use crate::SLUG;
 
 const KIND: &str = "project.observe";
+/// How many Projects are read at once.
+const CONCURRENCY: usize = 4;
+/// How long the reads of one Project may take. They are of one node and a few small files, so more means that somebody is away or
+/// limits the rate.
+const PATIENCE: Duration = Duration::from_mins(2);
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Advisory {
-    #[serde(flatten)]
-    pub(super) package: Package,
+    /// Its package, by the place in the inventory of the same observation.
+    pub(super) package_index: usize,
     pub(super) id: String,
 }
 
 pub(crate) async fn tick() -> HostResult<()> {
-    let projects = settings::maintained_projects().await?;
-    if projects.is_empty() {
-        return Ok(());
-    }
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(database_error)?;
-    for project in projects {
-        if !host.extension_enabled(SLUG).await? {
-            break;
-        }
-        if let Err(error) = observe(&*host, project).await {
-            tracing::warn!(project, code = error.code, "Project observation failed");
-        }
-    }
+    observe_all(&*host, PATIENCE).await
+}
+
+async fn observe_all(host: &dyn Host, patience: Duration) -> HostResult<()> {
+    stream::iter(host.projects().await?)
+        .for_each_concurrent(CONCURRENCY, async |project| {
+            if let Err(error) = observe(host, &project, patience).await {
+                tracing::warn!(
+                    project = project.id,
+                    code = error.code,
+                    "Project observation failed"
+                );
+            }
+        })
+        .await;
     Ok(())
 }
 
-async fn observe(host: &dyn Host, id: i64) -> HostResult<()> {
-    let _hold = match host.try_lock(SLUG, &format!("observe:{id}")) {
+async fn observe(host: &dyn Host, project: &ProjectFacts, patience: Duration) -> HostResult<()> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let _hold = match host.try_lock(SLUG, &format!("observe:{}", project.id)) {
         Ok(hold) => hold,
         Err(error) if error.code == "extension.busy" => return Ok(()),
         Err(error) => return Err(error),
     };
-    let Some(project) = host.project_by_id(id).await? else {
-        return Ok(());
+    let scan_seq = next_scan().await?;
+    // Only the reads are cut off, never the transaction that records them.
+    let scanned = tokio::time::timeout(patience, scan(host, project))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Refusal::new(
+                504,
+                "dependencies.timed_out",
+                "The dependencies of the Project could not be read in time.",
+            ))
+        });
+    let recorded = match scanned {
+        Ok(observation) => {
+            let save = observation.save(host, project, scan_seq);
+            host.commit_project_operation(KIND, project.id, Box::pin(save))
+                .await
+        }
+        Err(error) => Err(error),
     };
-    let Some(repository) = &project.github_repository else {
-        return Ok(());
-    };
-    let observed = observe_source(host, &project, repository).await;
-    if observed.is_err() {
-        // The findings stay to be seen, but nothing confirms them any more.
-        sql("UPDATE task_project_observations SET evidence = NULL WHERE project_id = ?1")?
-            .bind(id)
-            .statement()
-            .await
-            .map_err(database_error)?;
+    if recorded.is_err() {
+        record_failure(project.id, scan_seq).await?;
     }
-    observed
+    recorded
 }
 
-async fn observe_source(
-    host: &dyn Host,
-    project: &ProjectFacts,
-    repository: &str,
-) -> HostResult<()> {
+/// The number of a scan that starts now. It is above that of every scan that started before, also on another Hub of this database.
+async fn next_scan() -> HostResult<i64> {
+    sql("UPDATE task_observation_scans SET last_seq = last_seq + 1 RETURNING last_seq")?
+        .scalar()
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| database_error(()))
+}
+
+/// The findings stay to be seen, but nothing confirms them any more.
+async fn record_failure(project: i64, scan_seq: i64) -> HostResult<()> {
+    sql(
+        "INSERT INTO task_project_observations (project_id, source, refreshed_at, scan_seq)
+         SELECT id, 'project', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2 FROM projects WHERE id = ?1
+         ON CONFLICT (project_id) WHERE instance_id IS NULL DO UPDATE SET
+            evidence = NULL,
+            refreshed_at = excluded.refreshed_at,
+            scan_seq = excluded.scan_seq
+         WHERE excluded.scan_seq > task_project_observations.scan_seq",
+    )?
+    .bind(project)
+    .bind(scan_seq)
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+async fn scan(host: &dyn Host, project: &ProjectFacts) -> HostResult<Observation> {
     let (source, inventory) = dependencies::default_branch(host, project).await?;
     let matches = dependencies::advisory_matches(host, &inventory).await?;
     // What a missing or stale feed leaves out would end a finding that still holds, so the last observation stays.
@@ -82,63 +125,42 @@ async fn observe_source(
             "An advisory feed is missing or out of date on the Metrics node.",
         )
     })?;
-    let updates = updates::known(&inventory.packages, &matches.packages);
-    let advisories = inventory
+    let updates = updates::known(&matches.packages);
+    let advisories: BTreeSet<_> = matches
         .packages
-        .iter()
-        .zip(matches.packages)
-        .flat_map(|(package, known)| {
-            known
-                .advisory_ids
-                .into_iter()
-                .flatten()
-                .map(move |id| Advisory {
-                    package: package.clone(),
-                    id,
-                })
+        .into_iter()
+        .enumerate()
+        .flat_map(|(package_index, known)| {
+            let ids = known.advisory_ids.into_iter().flatten();
+            ids.map(move |id| Advisory { package_index, id })
         })
         .collect();
-    let observation = Observation::new(
-        repository,
-        &source,
-        &inventory,
-        &updates,
-        &advisories,
-        &evidence,
-    )?;
-    host.commit_project_operation(KIND, project.id, Box::pin(observation.save(host, project)))
-        .await
+    Ok(Observation {
+        source,
+        inventory: encode(&inventory)?,
+        updates: encode(&updates)?,
+        advisories: encode(&advisories)?,
+        evidence: encode(&evidence)?,
+    })
 }
 
-struct Observation<'a> {
-    repository: &'a str,
-    source: &'a ProjectSource,
+struct Observation {
+    source: ProjectSource,
     inventory: String,
     updates: String,
     advisories: String,
     evidence: String,
 }
 
-impl<'a> Observation<'a> {
-    fn new(
-        repository: &'a str,
-        source: &'a ProjectSource,
-        inventory: &Inventory,
-        updates: &BTreeSet<Update>,
-        advisories: &BTreeSet<Advisory>,
-        evidence: &Revisions,
-    ) -> HostResult<Self> {
-        Ok(Self {
-            repository,
-            source,
-            inventory: encode(inventory)?,
-            updates: encode(updates)?,
-            advisories: encode(advisories)?,
-            evidence: encode(evidence)?,
-        })
-    }
-
-    async fn save(self, host: &dyn Host, project: &ProjectFacts) -> HostResult<bool> {
+impl Observation {
+    /// Records all of it, unless a scan that started later did so before. Answers whether there is anything new in it but the commit
+    /// and the evidence, which is an Operation.
+    async fn save(
+        self,
+        host: &dyn Host,
+        project: &ProjectFacts,
+        scan_seq: i64,
+    ) -> HostResult<bool> {
         // The switch or Project source may have changed while the reads were in flight.
         if !host.extension_enabled(SLUG).await?
             || !host
@@ -151,48 +173,51 @@ impl<'a> Observation<'a> {
         {
             return Ok(false);
         }
-        let changed = sql(
-                "INSERT INTO task_project_observations
-                    (project_id, repository, branch, commit_sha, inventory, pending_updates, pending_advisories)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM task_project_settings
-                 WHERE project_id = ?1 AND maintenance = 'on'
-                 ON CONFLICT (project_id) DO UPDATE SET
-                    repository = excluded.repository,
-                    branch = excluded.branch,
-                    commit_sha = excluded.commit_sha,
-                    inventory = excluded.inventory,
-                    pending_updates = excluded.pending_updates,
-                    pending_advisories = excluded.pending_advisories
-                 WHERE (repository, branch, inventory, pending_updates, pending_advisories)
-                    <> (excluded.repository, excluded.branch, excluded.inventory,
-                        excluded.pending_updates, excluded.pending_advisories)",
-            )?
-            .bind(project.id)
-            .bind(self.repository)
-            .bind(&self.source.branch)
-            .bind(&self.source.commit)
-            .bind(&self.inventory)
-            .bind(&self.updates)
-            .bind(&self.advisories)
-            .update()
-            .await
-            .map_err(database_error)?;
-        // Also findings that did not change are confirmed anew. That is no Operation.
-        sql(
-            "UPDATE task_project_observations SET evidence = ?7 WHERE project_id = ?1
-             AND (repository, branch, inventory, pending_updates, pending_advisories) = (?2, ?3, ?4, ?5, ?6)",
+        let known = sql(
+            "SELECT count(*) FROM task_project_observations WHERE project_id = ?1 AND instance_id IS NULL
+             AND (repository, branch, inventory, pending_updates, pending_advisories) IS (?2, ?3, ?4, ?5, ?6)",
         )?
         .bind(project.id)
-        .bind(self.repository)
+        .bind(&project.github_repository)
         .bind(&self.source.branch)
         .bind(&self.inventory)
         .bind(&self.updates)
         .bind(&self.advisories)
-        .bind(&self.evidence)
-        .statement()
+        .scalar::<i64>()
         .await
         .map_err(database_error)?;
-        Ok(changed != 0)
+        let saved = sql(
+            "INSERT INTO task_project_observations
+                (project_id, source, repository, branch, commit_sha, inventory, pending_updates, pending_advisories,
+                 evidence, observed_at, refreshed_at, scan_seq)
+             VALUES (?1, 'project', ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?9)
+             ON CONFLICT (project_id) WHERE instance_id IS NULL DO UPDATE SET
+                repository = excluded.repository,
+                branch = excluded.branch,
+                commit_sha = excluded.commit_sha,
+                inventory = excluded.inventory,
+                pending_updates = excluded.pending_updates,
+                pending_advisories = excluded.pending_advisories,
+                evidence = excluded.evidence,
+                observed_at = excluded.observed_at,
+                refreshed_at = excluded.refreshed_at,
+                scan_seq = excluded.scan_seq
+             WHERE excluded.scan_seq > task_project_observations.scan_seq",
+        )?
+        .bind(project.id)
+        .bind(&project.github_repository)
+        .bind(&self.source.branch)
+        .bind(&self.source.commit)
+        .bind(&self.inventory)
+        .bind(&self.updates)
+        .bind(&self.advisories)
+        .bind(&self.evidence)
+        .bind(scan_seq)
+        .update()
+        .await
+        .map_err(database_error)?;
+        Ok(saved != 0 && known == Some(0))
     }
 }
 
@@ -209,3 +234,6 @@ fn encode(value: &impl Serialize) -> HostResult<String> {
 fn database_error(_: impl Sized) -> Refusal {
     Refusal::new(500, "internal", "Could not access Project observations.")
 }
+
+#[cfg(test)]
+mod tests;

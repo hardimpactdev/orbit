@@ -480,7 +480,7 @@ Configure autonomy per Project with the Tasks settings on [`project:update`](/ap
 
 - **`auto_merge`:** Enables webhook-driven merging of task pull requests, and of trusted pull requests opened outside tasks, once required checks pass.
 - **`task_mode`:** The [mode](#manual-and-autopilot) of new tasks that name none, `manual` or `autopilot`.
-- **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
+- **`maintenance`:** Enables automated maintenance rounds. Orbit observes the dependencies of every Project, also with this off.
 
 ### Webhook-driven auto-merge and authorship guard
 
@@ -498,7 +498,8 @@ If GitHub refuses a direct merge, Hub holds that head until you push a new commi
 - **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/task/project-dependencies-show) and [`instance:dependencies:show`](/api/task/instance-dependencies-show).
 - **Private by design:** The node that runs [Metrics](/concepts/metrics#public-advisories) matches packages in public advisory feeds that it downloads whole. Orbit asks no registry or advisory service about a package, so package names and versions stay in the fleet. Dependency scanning therefore needs Metrics.
 - **Protected sources:** For a Project, Orbit reads the lockfiles that are committed in its `default` Instance, and asks nobody outside the fleet. Local edits there neither add nor end a finding. Only when that Instance is missing, offline or not on the default branch does Orbit read GitHub, and only for a repository that GitHub lists as public at that moment. It asks for that list without naming a repository.
-- **Maintenance rounds:** When `maintenance` is on, Tasks observes vulnerable and outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
+- **Observation:** Once an hour, Tasks reads the lockfiles on the default branch of every Project and records its vulnerable and outdated dependencies, whatever its `maintenance` setting. This starts no task and wakes no Instance. A Project that cannot be read does not hold up the others: its last findings stay, and no round starts from them until a scan succeeds.
+- **Maintenance rounds:** Only when `maintenance` is on, Tasks groups the observed updates into maintenance tasks once a week and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
 - **Known updates only:** An update is the newest stable release that a feed names as a fix, if it is above the locked version and no advisory affects it. A package without one is not reported as up to date.
 - **Outages change nothing:** While a feed is missing or stale, Tasks keeps the last observation, records no new one and starts no maintenance round. A round starts only after an observation with the copies that the Metrics node has now.
 

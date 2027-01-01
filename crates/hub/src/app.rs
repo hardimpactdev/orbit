@@ -2295,7 +2295,16 @@ mod tests {
                         (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't2b');
                      INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
                      INSERT INTO factory_dependency_merges VALUES (1, 11, 10, 0);
-                     INSERT INTO factory_project_observations VALUES (2, 'acme/policy', 'main', 'sha', '{}', '[]', '[]');
+                     INSERT INTO factory_project_observations VALUES (2, 'acme/policy', 'main', 'sha', '{}', '[]', '[]'),
+                        (1, 'acme/both', 'main', 'sha-1',
+                        '{"lockfiles":["Cargo.lock"],"packages":[
+                            {"ecosystem":"npm","name":"semver","version":"1.0.0"},
+                            {"ecosystem":"npm","name":"semver","version":"2.0.0"},
+                            {"ecosystem":"cargo","name":"semver","version":"1.0.0"}]}',
+                        '[{"ecosystem":"npm","name":"semver","version":"2.0.0","latest":"2.1.0"}]',
+                        '[{"ecosystem":"npm","name":"semver","version":"0.9.0","id":"GHSA-orphan"},
+                          {"ecosystem":"npm","name":"semver","version":"2.0.0","id":"GHSA-two"},
+                          {"ecosystem":"cargo","name":"semver","version":"1.0.0","id":"RUSTSEC-crate"}]');
                      INSERT INTO factory_maintenance_rounds VALUES (2, '2026-12-20', '[11]', NULL);
                      INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
                         VALUES ('n1', 1, 1, 'acme/both', 'orbit-ci-1');
@@ -2346,7 +2355,17 @@ mod tests {
                     || auto_merge || ' ' || maintenance FROM task_project_settings ORDER BY project_id",
                  &["1 claude codex on off", "2 - - off on", "3 codex claude off off"]),
                 ("SELECT task_id || ' ' || group_id FROM task_dependency_merges", &["11 10"]),
-                ("SELECT repository FROM task_project_observations", &["acme/policy"]),
+                ("SELECT repository FROM task_project_observations ORDER BY project_id", &["acme/both", "acme/policy"]),
+                ("SELECT project_id || ' ' || ifnull(instance_id, '-') || ' ' || source || ' ' || branch || ' ' || commit_sha
+                    || ' ' || scan_seq FROM task_project_observations ORDER BY project_id",
+                 &["1 - project main sha-1 0", "2 - project main sha 0"]),
+                ("SELECT (inventory ->> ('$.packages[' || (f.value ->> 'package_index') || '].ecosystem')) || ' '
+                    || (inventory ->> ('$.packages[' || (f.value ->> 'package_index') || '].version')) || ' ' || (f.value ->> 'latest')
+                  FROM task_project_observations, json_each(pending_updates) f", &["npm 2.0.0 2.1.0"]),
+                ("SELECT (inventory ->> ('$.packages[' || (f.value ->> 'package_index') || '].ecosystem')) || ' '
+                    || (inventory ->> ('$.packages[' || (f.value ->> 'package_index') || '].version')) || ' ' || (f.value ->> 'id')
+                  FROM task_project_observations, json_each(pending_advisories) f",
+                 &["npm 2.0.0 GHSA-two", "cargo 1.0.0 RUSTSEC-crate"]),
                 ("SELECT task_ids FROM task_maintenance_rounds", &["[11]"]),
                 ("SELECT runner FROM task_ci_places", &["orbit-ci-1"]),
                 ("SELECT deploy_release_id FROM tasks ORDER BY id", &["hub_release:4", "deployment:4"]),
@@ -2365,6 +2384,83 @@ mod tests {
                 .unwrap_err();
             assert!(refused.to_string().contains("hub_rename.in_progress"), "{refused}");
             db::ping().await.unwrap();
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The observations of the release before they belonged to a place stay as good as they were, and only say once which
+    /// package a finding is about.
+    #[test]
+    fn an_upgrade_keeps_observations_and_names_their_packages_by_place() {
+        let (dir, app) = scratch("observations-upgrade");
+        let path = dir.join("hub.db");
+        laravel::testing::__run(app.scope(async || {
+            leave_out(&["2027_01_01_960000_rebuild_project_observations"]).await.unwrap();
+            migrate().await.unwrap();
+            let hub = rusqlite::Connection::open(&path).unwrap();
+            hub.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            hub.execute_batch(
+                r#"INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
+                    (1, 'Good', 'good', 'GUD', 'generic', 'none', 't', 't'), (2, 'Failed', 'failed', 'FLD', 'generic', 'none', 't', 't');
+                 INSERT INTO task_project_observations VALUES
+                    (1, 'acme/good', 'main', 'sha-1',
+                     '{"lockfiles":[],"packages":[{"ecosystem":"npm","name":"a","version":"1.0.0"},{"ecosystem":"npm","name":"b","version":"1.0.0"},{"ecosystem":"npm","name":"b","version":"2.0.0"}],"registries":true}',
+                     '[{"ecosystem":"npm","name":"a","version":"1.0.0","latest":"1.1.0"},{"ecosystem":"npm","name":"b","version":"2.0.0","latest":"2.1.0"},{"ecosystem":"npm","name":"gone","version":"1.0.0","latest":"2.0.0"}]',
+                     '[{"ecosystem":"npm","name":"b","version":"1.0.0","id":"GHSA-1"},{"ecosystem":"npm","name":"b","version":"1.0.0","id":"GHSA-2"},{"ecosystem":"npm","name":"b","version":"3.0.0","id":"GHSA-3"}]',
+                     '{"npm":"revision"}'),
+                    (2, 'acme/failed', 'main', 'sha-2', '{"lockfiles":[],"packages":[]}', '[]', '[]', NULL);"#,
+            )
+            .unwrap();
+            to_present_names().await.unwrap();
+            migrate().await.unwrap();
+
+            let read = |query: &str| -> Vec<String> {
+                let mut rows = hub.prepare(query).unwrap();
+                let rows = rows.query_map([], |row| row.get(0)).unwrap();
+                rows.collect::<rusqlite::Result<_>>().unwrap()
+            };
+            // Written as an observation writes them, so the next one with the same findings finds nothing new.
+            assert_eq!(
+                read("SELECT pending_updates || pending_advisories || ifnull(evidence, '-') FROM task_project_observations ORDER BY project_id"),
+                [
+                    concat!(
+                        r#"[{"package_index":0,"latest":"1.1.0"},{"package_index":2,"latest":"2.1.0"}]"#,
+                        r#"[{"package_index":1,"id":"GHSA-1"},{"package_index":1,"id":"GHSA-2"}]"#,
+                        r#"{"npm":"revision"}"#
+                    ),
+                    "[][]-",
+                ]
+            );
+            assert_eq!(
+                read("SELECT project_id || ' ' || repository || ' ' || commit_sha || ' ' || source || ' ' || scan_seq
+                      FROM task_project_observations WHERE coalesce(instance_id, observed_at, refreshed_at, release_id) IS NULL
+                      ORDER BY project_id"),
+                ["1 acme/good sha-1 project 0", "2 acme/failed sha-2 project 0"]
+            );
+            // A Project has one row of its own, and another for each Instance.
+            let insert = |instance: Option<i64>| {
+                hub.execute(
+                    "INSERT INTO task_project_observations (project_id, instance_id, source) VALUES (1, ?1, 'instance')",
+                    [instance],
+                )
+            };
+            hub.execute_batch(
+                "INSERT INTO nodes (id, name, host, created_at) VALUES ('00000000-0000-4000-8000-000000000001', 'n1', '10.0.0.1', 't');
+                 INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at) VALUES
+                    (7, 1, '00000000-0000-4000-8000-000000000001', 'a', 'active', 't', 't'),
+                    (8, 1, '00000000-0000-4000-8000-000000000001', 'b', 'active', 't', 't');",
+            )
+            .unwrap();
+            insert(None).unwrap_err();
+            insert(Some(7)).unwrap();
+            insert(Some(7)).unwrap_err();
+            insert(Some(8)).unwrap();
+            hub.pragma_update(None, "foreign_keys", true).unwrap();
+            hub.execute("DELETE FROM instances WHERE id = 7", []).unwrap();
+            assert_eq!(read("SELECT ifnull(instance_id, 'project') || '' FROM task_project_observations WHERE project_id = 1"), ["project", "8"]);
+            hub.execute("DELETE FROM instances", []).unwrap();
+            hub.execute("DELETE FROM projects WHERE id = 1", []).unwrap();
+            assert_eq!(read("SELECT repository FROM task_project_observations"), ["acme/failed"]);
         }));
         std::fs::remove_dir_all(dir).unwrap();
     }

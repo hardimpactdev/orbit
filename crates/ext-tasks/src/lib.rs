@@ -194,6 +194,7 @@ use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registr
 use serde_json::{Map, Value, json};
 
 pub use brief_review::{BriefVerdict, VerdictSubmission, submit as submit_brief_verdict};
+pub use maintenance::observe::undo as project_observations;
 pub use model::{AttentionReason, TaskMode};
 pub use pulls::PullRequestReactions;
 

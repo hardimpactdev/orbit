@@ -6,25 +6,25 @@
 
 use std::collections::BTreeSet;
 
-use orbit_proto::{advisories::Match, dependencies::Package};
+use orbit_proto::advisories::Match;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Update {
-    #[serde(flatten)]
-    pub(super) package: Package,
+    /// Its package, by the place in the inventory of the same observation.
+    pub(super) package_index: usize,
     /// The newest release that the feeds name.
     pub(super) latest: String,
 }
 
-/// The known updates of `packages`, whose matches are in the same order.
-pub(super) fn known(packages: &[Package], matches: &[Match]) -> BTreeSet<Update> {
-    packages
+/// The known updates of an inventory's packages, whose matches are in the same order.
+pub(super) fn known(matches: &[Match]) -> BTreeSet<Update> {
+    matches
         .iter()
-        .zip(matches)
-        .filter_map(|(package, known)| {
+        .enumerate()
+        .filter_map(|(package_index, known)| {
             Some(Update {
-                package: package.clone(),
+                package_index,
                 latest: known.update.clone()?,
             })
         })
@@ -61,7 +61,7 @@ mod tests {
             package(Ecosystem::Npm, "@acme/tool", "1.3.0"),
         ];
         let public = Update {
-            package: packages[2].clone(),
+            package_index: 2,
             latest: "1.4.0".into(),
         };
 
@@ -69,15 +69,12 @@ mod tests {
         let now = Utc::now();
         let missing = answered(&store, &packages, now).await.unwrap();
         assert!(missing.evidence().is_none());
-        assert!(known(&packages, &missing.packages).is_empty());
+        assert!(known(&missing.packages).is_empty());
 
         store.refresh(now).await;
         let current = answered(&store, &packages, now).await.unwrap();
         assert!(current.evidence().is_some());
-        assert_eq!(
-            known(&packages, &current.packages),
-            BTreeSet::from([public])
-        );
+        assert_eq!(known(&current.packages), BTreeSet::from([public]));
         let found: Vec<_> = current
             .packages
             .iter()

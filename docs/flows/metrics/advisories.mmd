@@ -38,6 +38,9 @@ sequenceDiagram
     end
   end
   C->>H: The locked packages of a Project or an Instance
+  %%> - the hourly observation reads the default branch of every Project, whatever its `maintenance` setting. It wakes no Instance
+  %%> - it reads four Projects at a time and gives the reads of each two minutes, so one that is slow or away holds up no other
+  %%> - each scan takes the next number before it reads anything. Neither its findings nor its failure replace what a scan with a higher number recorded
   opt A Project
     H->>H: Have the node of its default Instance read the lockfiles that its checkout has committed
     %%> - the node reads them from its own mirror of the repository, also while the Instance sleeps, and otherwise from the running Instance
@@ -87,7 +90,9 @@ sequenceDiagram
     else The observation, and a feed is stale or missing
       Note over H: dependencies.advisories_stale<br/>The last observation stays, and is not confirmed any more
     else The observation, and every feed is current
-      H->>H: Record updates and advisories if they changed,<br/>and the revisions of the feeds that confirm them
+      H->>H: Record the commit, its packages, updates and advisories,<br/>and the revisions of the feeds that confirm them
+      %%> - all of it in one transaction. An update or advisory names its package by the place in the recorded packages
+      %%> - a `project.observe` Operation says that packages, updates or advisories changed. A new commit alone is no Operation
       %%> An update is the newest stable release that the feed names as a fix, if it is above the locked one and no advisory affects it. Without one, nothing says that the locked one is the latest
     end
   end

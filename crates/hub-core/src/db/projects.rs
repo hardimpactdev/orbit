@@ -191,6 +191,16 @@ pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
         .transpose()
 }
 
+/// Every Project, by ID.
+pub async fn get_projects() -> Result<Vec<Project>> {
+    sql(select_projects!("ORDER BY id"))?
+        .select()
+        .await?
+        .iter()
+        .map(project_row)
+        .collect()
+}
+
 /// The Projects of `ids` that exist, in one query.
 pub async fn get_projects_by_id(ids: &[i64]) -> Result<Vec<Project>> {
     sql(select_projects!(

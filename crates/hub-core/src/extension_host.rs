@@ -696,6 +696,8 @@ pub trait Resources: Send + Sync + 'static {
 
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
 
+    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>>;
+
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
 
     fn projects_by_id<'a>(&'a self, ids: &'a [i64])
@@ -1149,6 +1151,10 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>> {
         self.resources.project(slug)
+    }
+
+    fn projects(&self) -> BoxFuture<'_, HostResult<Vec<ProjectFacts>>> {
+        self.resources.projects()
     }
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {

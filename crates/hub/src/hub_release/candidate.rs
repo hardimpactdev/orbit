@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
+use orbit_ext_tasks::project_observations;
 use orbit_hub_core::{
     app::agent_slot_migration::RENAMES,
     db::{hub_names, node_ids, node_wire},
@@ -254,6 +255,10 @@ async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Resu
     let Some(upgrade) = batch(tx, hub_names::MIGRATION).await? else {
         return Ok(());
     };
+    let rebuilt = batch(tx, project_observations::MIGRATION).await? == Some(upgrade);
+    if rebuilt {
+        project_observations::undo(tx).await?;
+    }
     node_wire::undo(tx).await?;
     // A previous Hub that ran an earlier migration itself reads what that one made.
     let identified = batch(tx, node_ids::upgrade::MIGRATION).await? == Some(upgrade);
@@ -268,6 +273,7 @@ async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Resu
     }
     let undone = [
         Some(hub_names::MIGRATION),
+        rebuilt.then_some(project_observations::MIGRATION),
         identified.then_some(node_ids::upgrade::MIGRATION),
         renamed.then_some(hub_names::AGENT_SLOT),
     ];
@@ -499,7 +505,7 @@ mod tests {
     }
 
     /// The subjects that the upgrade only adds on top of the identities, read from the schemas with and without the
-    /// migrations that do.
+    /// migrations that do. The rebuilt observations are no addition: the way back takes all of them away.
     fn added() -> &'static BTreeSet<String> {
         static ADDED: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
             let subjects = |left_out: Vec<&'static str>| {
@@ -520,7 +526,7 @@ mod tests {
                     .collect::<BTreeSet<_>>()
             };
             let without = subjects(app::built_on_identities());
-            &subjects(Vec::new()) - &without
+            &subjects(vec![project_observations::MIGRATION]) - &without
         });
         &ADDED
     }
@@ -569,14 +575,20 @@ mod tests {
                     workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, technician_slot,
                     phase, created_at, updated_at)
                     VALUES ('mac', 'run', 'n1', 0, 'acme', 1, 2, 'acme/app', 3, 'set', 1, 'ci.yml', 'refs/heads/main',
-                        'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');"
+                        'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');
+                 INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                    VALUES (1, 'App', 'app', 'APP', 'generic', 'none', 't', 't');
+                 INSERT INTO task_project_observations VALUES (1, 'acme/app', 'main', 'sha',
+                    '{{\"packages\":[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"1.0.0\"}},{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"2.0.0\"}}]}}',
+                    '[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"2.0.0\",\"latest\":\"2.1.0\"}}]',
+                    '[{{\"ecosystem\":\"npm\",\"name\":\"a\",\"version\":\"1.0.0\",\"id\":\"GHSA-1\"}}]');"
             ),
         );
         launch(layout, database, operation, TARGET);
         Ok(())
     }
 
-    /// What the previous Hub reads of its fleet rollout, automation, releases and macOS assignments.
+    /// What the previous Hub reads of its fleet rollout, automation, releases, macOS assignments and Project observations.
     fn previous_reads(database: &Path) -> Vec<Vec<String>> {
         [
             "SELECT latest ->> '$.gateway_sha' || ' ' || (latest ->> '$.status') || ' ' || last_rolled_out_hub_sha
@@ -584,6 +596,8 @@ mod tests {
             "SELECT host_slot || ' ' || technician_slot || ' ' || phase FROM ci_scaleset_macos_assignments",
             "SELECT enabled || ' ' || revision FROM hub_release_automation WHERE id = 1",
             "SELECT id || ' ' || operation_id || ' ' || sha || ' ' || outcome FROM hub_releases ORDER BY id",
+            "SELECT repository || branch || commit_sha || inventory || pending_updates || pending_advisories
+             FROM task_project_observations",
         ]
         .map(|query| rows(database, query))
         .into()
