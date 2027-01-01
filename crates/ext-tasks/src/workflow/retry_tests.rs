@@ -231,9 +231,13 @@ async fn failed_cleanup(message: &str) -> (Arc<Fake>, i64) {
     .await;
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
-    assert_eq!(
-        tasks::status_of(&task).unwrap(),
-        TaskStatus::WaitingForReview
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(task.ended_at.is_some());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_some()
     );
 
     (fake, group.id)
@@ -241,7 +245,8 @@ async fn failed_cleanup(message: &str) -> (Arc<Fake>, i64) {
 
 async fn completed_cleanup(fake: &Fake, task: i64) {
     until(fake, || async {
-        tasks::find(task).await.unwrap().ended_at.is_some()
+        tasks_store::task_instance(task).await.unwrap().is_none()
+            && attention(&tasks::find(task).await.unwrap()).is_none()
     })
     .await;
     let ended = tasks::find(task).await.unwrap();
@@ -434,41 +439,78 @@ async fn node_return_retries_cleanup_during_the_final_backoff(_app: Application)
 async fn a_failed_retry_on_node_return_does_not_restart_budget_or_repeat_owner_wakes(
     _app: Application,
 ) {
-    let (fake, task) = failed_cleanup("Node dev is offline.").await;
+    let group = task_with_instance().await;
+    published(&group).await;
     let sibling = todo_task("Sibling").await;
     tasks_store::sql(
         "UPDATE tasks SET owner_environment_id = ?2, owner_thread_id = ?3 WHERE id IN (?1, ?4)",
     )
     .unwrap()
-    .bind(task)
+    .bind(group.id)
     .bind("env")
     .bind("thread-1")
     .bind(sibling)
     .statement()
     .await
     .unwrap();
+    let fake = fake("awake").await;
     tasks::transaction(async {
-        crate::deliveries::observe(task).await?;
+        crate::deliveries::observe(group.id).await?;
         crate::deliveries::observe(sibling).await
     })
     .await
     .unwrap();
     crate::deliveries::settled().await;
 
-    // Exhaust the automatic cleanup budget so the owner is notified once.
-    spend_cleanup_budget(task).await;
-    retries::tick_at(&fake.host(), later()).await.unwrap();
+    tasks_store::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "node.unavailable",
+        "Node dev is offline.",
+    ));
+    crate::merged::schedule(group.id).await;
+    until(&fake, || async {
+        retry(group.id, RetryKind::Cleanup).await.is_some()
+    })
+    .await;
     crate::deliveries::settled().await;
-    assert_eq!(rows(task).await, 0);
+    let task = group.id;
+    let merged_events = || {
+        fake.deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.task.task_id == task
+                    && event.event_kind == orbit_proto::conn::TaskEventKind::Merged
+            })
+            .count()
+    };
     let attention_wakes = || {
         fake.deliveries
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| event.wake && event.task.needs_attention)
+            .filter(|event| event.task.task_id == task && event.wake && event.task.needs_attention)
             .count()
     };
-    assert_eq!(attention_wakes(), 1);
+    // Completion already notified the owner once; async cleanup failure emits no duplicate wake.
+    assert_eq!(merged_events(), 1);
+    assert_eq!(attention_wakes(), 0);
+
+    // Exhaust the automatic cleanup budget: surfaces operator problem without waking the owner again.
+    spend_cleanup_budget(task).await;
+    retries::tick_at(&fake.host(), later()).await.unwrap();
+    crate::deliveries::settled().await;
+    assert_eq!(rows(task).await, 0);
+    assert_eq!(merged_events(), 1);
+    assert_eq!(attention_wakes(), 0);
 
     // Node returns while removal still fails: one attempt runs, leaves no retry row, keeps the
     // exhausted notice, and never emits a duplicate owner wake even when a sibling task changes.
@@ -499,7 +541,8 @@ async fn a_failed_retry_on_node_return_does_not_restart_budget_or_repeat_owner_w
     crate::deliveries::settled().await;
     assert_eq!(rows(task).await, 0);
     assert_eq!(cleanup_attempts(&fake), 2);
-    assert_eq!(attention_wakes(), 1);
+    assert_eq!(merged_events(), 1);
+    assert_eq!(attention_wakes(), 0);
 }
 
 #[laravel::test(app = app)]
@@ -520,11 +563,6 @@ async fn merged_again(fake: &Fake, group: &Row) {
     use orbit_extension::Extension as _;
 
     let before = fake.operations.lock().unwrap().len();
-    let lock = Arc::new(tokio::sync::Barrier::new(2));
-    fake.task_lock_barriers
-        .lock()
-        .unwrap()
-        .insert(group.id.to_string(), Arc::clone(&lock));
     crate::merged::PullRequests
         .merged(
             group.project_id,
@@ -536,16 +574,6 @@ async fn merged_again(fake: &Fake, group: &Row) {
         )
         .await
         .unwrap();
-    // The delivery counts even before its worker acquires the task lock.
-    let mut settled = crate::Tasks.background_settled();
-    assert!(futures::poll!(&mut settled).is_pending());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        lock.wait().await;
-        settled.await;
-    })
-    .await
-    .expect("the merge worker acquires the task lock and finishes");
-
     crate::merged::reconcile().await.unwrap();
     crate::merged::schedule(group.id).await;
     crate::Tasks.background_settled().await;
@@ -563,7 +591,7 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
         "node.unavailable",
         "Node dev is offline.",
     ));
-    // The first merged delivery, with no flag yet, runs the end.
+    // The first merged delivery, with no flag yet, completes the task and attempts cleanup once.
     crate::merged::PullRequests
         .merged(
             group.project_id,
@@ -581,26 +609,40 @@ async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: A
     .await;
     assert_eq!(cleanup_attempts(&fake), 1);
 
-    // A removal would succeed now, yet while the retry waits for its backoff nothing else runs the end.
+    // A removal would succeed now, yet while the retry waits for its backoff nothing else runs cleanup again.
     *fake.destroy_refusal.lock().unwrap() = None;
     merged_again(&fake, &group).await;
     assert_eq!(cleanup_attempts(&fake), 1);
     let task = tasks::find(group.id).await.unwrap();
-    assert!(task.ended_at.is_none());
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(task.ended_at.is_some());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
     assert_eq!(
         retry(group.id, RetryKind::Cleanup).await.unwrap().attempts,
         0
     );
 
-    // A spent budget drops the retry and keeps the flag: still nothing else runs the end.
+    // A spent budget drops the retry and keeps the flag: still nothing else runs cleanup again.
     spend_cleanup_budget(group.id).await;
     retries::tick_at(&host, later()).await.unwrap();
     assert_eq!(rows(group.id).await, 0);
     merged_again(&fake, &group).await;
     assert_eq!(cleanup_attempts(&fake), 1);
     let task = tasks::find(group.id).await.unwrap();
-    assert!(task.ended_at.is_none());
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(task.ended_at.is_some());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
 
     assert!(
@@ -1618,6 +1660,10 @@ async fn a_cleanup_retry_ends_a_task_still_at_work_instead_of_holding_it(_app: A
     retries::tick_at(&host, later()).await.unwrap();
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
     })
     .await;
     let task = tasks::find(group.id).await.unwrap();
@@ -1658,6 +1704,10 @@ async fn the_end_of_a_hold_runs_a_failed_cleanup_of_a_task_still_at_work(_app: A
     crate::merged::after_hold(group.id).await.unwrap();
     until(&fake, || async {
         tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
     })
     .await;
     let task = tasks::find(group.id).await.unwrap();

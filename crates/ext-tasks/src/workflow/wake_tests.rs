@@ -2411,6 +2411,22 @@ fn commit(text: &str) -> Commit {
     Commit::parse(text).unwrap()
 }
 
+/// Sets `auto_merge` (`"on"` or `"off"`) on `project` in `task_project_settings`.
+pub(super) async fn set_auto_merge(project: i64, value: &str) {
+    tasks_store::sql(
+        "INSERT INTO task_project_settings (project_id, auto_merge, maintenance, updated_at)
+         VALUES (?1, ?2, 'off', ?3)
+         ON CONFLICT (project_id) DO UPDATE SET auto_merge = excluded.auto_merge, updated_at = excluded.updated_at",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(value)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
 /// A top-level task with its task instance.
 pub(super) async fn task_with_instance() -> Row {
     tasks_store::sql(
@@ -2420,6 +2436,7 @@ pub(super) async fn task_with_instance() -> Row {
     .statement()
     .await
     .unwrap();
+    set_auto_merge(1, "on").await;
     let id = tasks_store::insert(
         &tasks_store::New {
             parent: None,
@@ -2938,6 +2955,7 @@ pub(super) async fn interactive_started() -> Row {
     .statement()
     .await
     .unwrap();
+    set_auto_merge(1, "on").await;
     let id = tasks_store::insert(
         &tasks_store::New {
             parent: None,

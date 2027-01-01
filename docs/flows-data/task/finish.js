@@ -57,7 +57,7 @@
       "      %%> What it does:",
       "      %%> - verifies the clean checkout at `candidate_commit`, runs `task_check` if configured and then the objective commands (see `task/check`), then hands the checked commit to an independent reviewer agent and the existing pull request and merge policy",
       "      %%> - the candidate is the latest turn's delivery receipt commit; once finishing, `task:turn` refuses `409 tasks.already_finishing`, so no later edit reaches the reviewed commit",
-      "      %%> - publication and merge follow the Project's policy unchanged (see `task/publish-and-merge`): the final approval publishes the task's one ready pull request and the task waits in `waiting_for_review`, and with `auto_merge` off a human merges; Finish never pushes, opens or merges on its own",
+      "      %%> - publication and merge follow the Project's policy unchanged (see `task/publish-and-merge`): the final approval publishes the task's one ready pull request; with `auto_merge` on the task waits in `waiting_for_review` until merge, and with `auto_merge` off the task completes immediately and tears down its Instance while a human merges; Finish never pushes, opens or merges on its own",
       "      %%> - a web task keeps its copy and private preview through check, review and an open pull request; they go only with the Instance, on `task:complete` or `task:cancel`",
       "      G-->>C: Operation succeeded<br/>task_id · candidate_commit · check_operation_id · already_finishing false",
       "    end",

@@ -717,7 +717,7 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
         .await
         .unwrap()
         .iter()
-        .filter(|b| !b.done())
+        .filter(|b| !b.resolved_for(1))
         .map(|b| b.id)
         .collect();
     assert_eq!(waiting, [middle]);

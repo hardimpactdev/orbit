@@ -1365,7 +1365,7 @@ pub(crate) fn observe(
     binding: Option<&TaskInstance>,
     wake: &WakeRecord,
 ) -> Observed {
-    if status.ended() {
+    if status.ended() && !(status == TaskStatus::Completed && binding.is_some()) {
         return Observed::unknown();
     }
     let Some((binding, id)) = binding.and_then(|b| b.instance_id.map(|id| (b, id))) else {

@@ -445,15 +445,17 @@ async fn approved_summaries_reuse_page_records(_app: Application) {
             let summary = page(reader, json!({"view":"summary","lane":"in_progress"})).await;
             store::QUERIES.with(|queries| {
                 let queries = queries.borrow();
-                for table in [
-                    "task_publications",
-                    "task_starts",
-                    "task_instances",
-                    "task_handoffs",
+                // `task_publications` is read once for page cards and once in the batched
+                // `task_dependencies` blocker check (`unresolved_blocker!`), never per row.
+                for (table, expected) in [
+                    ("task_publications", 2),
+                    ("task_starts", 1),
+                    ("task_instances", 1),
+                    ("task_handoffs", 1),
                 ] {
                     assert_eq!(
                         queries.iter().filter(|sql| sql.contains(table)).count(),
-                        1,
+                        expected,
                         "{table}"
                     );
                 }

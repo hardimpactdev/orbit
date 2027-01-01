@@ -566,6 +566,24 @@ async fn parked(app: &Application, instance: i64) {
     assert_eq!(sleep.input["freeze_only"], true);
 }
 
+/// Waits until `auto_merge: off` task `task` completes on ready PR publication and its task instance is removed.
+async fn completed_and_removed(app: &Application, s: &TestState, task: &Value, instance: i64) {
+    let state = app.resolve::<AppState>().await;
+    let mut releases = state.locks.releases(Some(Duration::from_secs(10)));
+    loop {
+        let shown = show(s, task).await;
+        let gone = crate::db::instances::get(instance).await.unwrap().is_none();
+        if shown["status"] == "completed" && shown["instance_id"].is_null() && gone {
+            assert_eq!(shown["merged_at"], Value::Null, "{shown}");
+            return;
+        }
+        assert!(
+            releases.next().await,
+            "the ready auto_merge: off task did not complete and remove its Instance: {shown}"
+        );
+    }
+}
+
 /// A test Hub on real NATS whose node answers from `git` and whose GitHub is `api`.
 fn publishing_app(nats: async_nats::Client, git: Arc<Git>, api: String) -> Application {
     crate::app::testing_mcp_with(move |state| {
@@ -706,9 +724,12 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
         for kind in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
             assert_eq!(last_op(kind).await.unwrap().status, db::Status::Succeeded);
         }
-        // Published and only waiting: the task parks, through the freeze-only sleep, and stays waiting for review.
-        parked(&app, i64::try_from(instance).unwrap()).await;
-        assert_eq!(show(&s, &task).await["status"], "waiting_for_review");
+        // `auto_merge: off` completes immediately once the ready pull request is published and removes its Instance.
+        completed_and_removed(&app, &s, &task, i64::try_from(instance).unwrap()).await;
+        assert_eq!(
+            last_op("tasks.complete").await.unwrap().status,
+            db::Status::Succeeded
+        );
 
         // A previously opened draft on the task branch is updated in place.
         let (adopted, instance, branch) =
@@ -725,11 +746,11 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
         let published = publication_result(&app, &s, &adopted).await;
         assert_eq!(published["pull_request"]["number"], 42, "{published}");
         assert_eq!(published["pull_request"]["commit"], git.candidate);
-        // Published and only waiting, it parks; nothing publishes the same commit again.
+        // Once promoted to ready on `auto_merge: off`, it completes and tears down; nothing publishes the same commit again.
         let synced = last_op("tasks.sync").await.unwrap().id;
-        parked(&app, i64::try_from(instance).unwrap()).await;
+        completed_and_removed(&app, &s, &adopted, i64::try_from(instance).unwrap()).await;
         assert_eq!(last_op("tasks.sync").await.unwrap().id, synced);
-        assert_eq!(show(&s, &adopted).await["status"], "waiting_for_review");
+        assert_eq!(show(&s, &adopted).await["status"], "completed");
         assert_eq!(show(&s, &adopted).await["pull_request"]["number"], 42);
 
         git.drift.store(true, Ordering::SeqCst);

@@ -23,7 +23,7 @@ sequenceDiagram
     %%> - a red check is only a reason to read the pull request: CI failure alone never starts a conflict round
     %%> - the event is untrusted until its signature checks (see `github/webhook`); a redelivered GUID, an event for a repository or Project no task uses, or one that names an unrelated pull request changes nothing
   else publication or ten-minute reconciliation
-    G->>GH: Refresh the task pull request even with auto_merge off
+    G->>GH: Refresh open draft and auto_merge: on pull requests
     %%> - After a sleeping publication retry, release the lock and refresh the published draft even if its reviewer still needs hosted evidence.
     %%> - Only an explicit conflict proceeds to a new round. An unknown answer waits for a later refresh.
   else Resolve conflicts on request

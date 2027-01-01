@@ -20,7 +20,13 @@ pub(super) fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
 
 pub(super) async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     let project = auto_merge_project(s).await;
-    let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+    if db::get_node(BUILD_NODE).await.unwrap().is_none() {
+        db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+    }
+    super::webhook::build_node_online(s).await;
+    let (task, _) = task(project, BRANCH, BUILD_NODE).await;
     publication(task, 61, HEAD).await;
     let mut pull = pull_json(61, BRANCH);
     pull["mergeable"] = json!(true);
@@ -865,6 +871,10 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
     app.scope(async || {
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
         managed_draft(task, HEAD, DraftReview::Received).await;
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
@@ -898,14 +908,23 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         assert_eq!(github.lock().unwrap().ready_calls, 0);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         tick().await;
-        tick().await;
-        assert_eq!(github.lock().unwrap().pulls[&61]["draft"], false);
-        // Keep a human's explicit conversion back to draft.
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
-        tick().await;
+        crate::extensions::settle_background().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            if body["data"]["status"] == "completed" {
+                assert_eq!(body["data"]["merged_at"], Value::Null, "{body}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto_merge: off task never completed after draft promotion: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let gh = github.lock().unwrap();
         assert_eq!(gh.ready_calls, 1);
-        assert_eq!(gh.pulls[&61]["draft"], true);
+        assert_eq!(gh.pulls[&61]["draft"], false);
         assert!(gh.enqueues.is_empty() && gh.merges.is_empty());
     })
     .await;
@@ -1977,6 +1996,16 @@ async fn orbit_queue_only_across_paths() {
         app.scope(async || {
             let orbit = Orbit::new(&app, &github, entry).await;
             for (name, change, code) in standing {
+                // Reactive entries complete ready `auto_merge: off` PRs immediately instead of parking with
+                // `tasks.pr_merge.auto_merge_off`.
+                if name == "auto_merge off"
+                    && matches!(
+                        entry,
+                        Entry::Published | Entry::Event | Entry::Sweep | Entry::Dependency
+                    )
+                {
+                    continue;
+                }
                 // A delivery for a repository no Project uses reaches nothing that could record a reason.
                 let unknown = entry == Entry::Event && name == "another repository in the Project";
                 orbit.apply(change).await;
@@ -2322,7 +2351,6 @@ async fn orbit_unread_policy_keeps_every_other_reason() {
         for (change, code) in [
             (NO_APPROVAL, "tasks.pr_merge.review_required"),
             (HELD, "tasks.pr_merge.manually_dequeued"),
-            (AUTO_MERGE_OFF, "tasks.pr_merge.auto_merge_off"),
             (NO_DEFAULT, "tasks.pr_merge.orbit_project"),
         ] {
             orbit.apply(change).await;
@@ -2580,6 +2608,7 @@ async fn orbit_shows_an_unread_policy_on_its_approved_draft() {
 
             github.lock().unwrap().rules = None;
             orbit.admit().await;
+            crate::extensions::settle_background().await;
             assert_eq!(cause(&orbit.s, task).await, Value::Null);
             let gh = github.lock().unwrap();
             assert_eq!(gh.ready_calls, 1);

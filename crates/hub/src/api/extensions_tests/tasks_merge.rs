@@ -1166,6 +1166,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
         }
         rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
         _ => panic!("unexpected order {kind}"),
     }
 }

@@ -108,13 +108,15 @@ pub struct LivePullRequest {
     pub queued: bool,
 }
 
-/// GitHub's live answer to whether a task pull request merged. A closed pull request is never taken for a merged one:
-/// only GitHub's own `merged` answer is.
+/// GitHub's live answer to whether a task pull request is open, draft, closed unmerged or merged. A closed pull request
+/// is never taken for a merged one: only GitHub's own `merged` answer is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PullRequestState {
-    /// Open and not merged.
+    /// Open, ready for review (not draft), and not merged.
     Open,
+    /// Open as a draft pull request, and not merged.
+    Draft,
     /// Closed without a merge.
     ClosedUnmerged,
     /// Merged.

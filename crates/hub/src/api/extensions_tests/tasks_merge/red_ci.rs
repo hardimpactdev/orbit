@@ -30,9 +30,12 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
         {
             Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
         }
-        rpc::kind::TASK_RECEIPT | rpc::kind::TASK_TURN | rpc::kind::TASK_METRICS => {
-            red_ci_node_order(kind, params)
-        }
+        rpc::kind::TASK_RECEIPT
+        | rpc::kind::TASK_TURN
+        | rpc::kind::TASK_METRICS
+        | rpc::kind::TASK_WORK
+        | rpc::kind::TASK_HISTORY
+        | action::INSTANCE_DESTROY => red_ci_node_order(kind, params),
         _ => Err(ActionError::coded(
             "fixture.refused",
             "The fixture runs no other order.",
@@ -2254,7 +2257,7 @@ async fn a_ready_head_in_a_conflict_round_shows_its_current_checks() {
                 assert_eq!(&shown_checks(&s, task).await, expected, "{mergeable}");
             }
         }
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert!(!github.lock().unwrap().queued.contains(&61));
     })
     .await;
 }

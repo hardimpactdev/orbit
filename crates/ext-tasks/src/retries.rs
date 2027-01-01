@@ -545,7 +545,7 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     tick_due(host, now, Kinds::NodeReturn).await
 }
 
-/// Retries failed merged-task cleanups whose Instance lives on `node`, under each task's lock.
+/// Retries failed completed-task cleanups whose Instance lives on `node`, under each task's lock.
 /// Waiting retries keep their remaining budget; exhausted cleanups get one direct attempt without inserting a retry
 /// row; busy tasks and in-flight attempts are left untouched.
 async fn retry_cleanups_on_node(
@@ -554,9 +554,11 @@ async fn retry_cleanups_on_node(
     now: DateTime<Utc>,
 ) -> HostResult<()> {
     let tasks = store::sql(
-        "SELECT id, project_id FROM tasks
-         WHERE parent_id IS NULL AND ended_at IS NULL AND merged_at IS NOT NULL
-           AND attention_reason = 'cleanup_failed' ORDER BY id",
+        "SELECT t.id, t.project_id FROM tasks t
+         JOIN task_instances b ON b.task_id = t.id
+         WHERE t.parent_id IS NULL AND t.attention_reason = 'cleanup_failed'
+           AND (t.status = 'completed' OR (t.ended_at IS NULL AND t.merged_at IS NOT NULL))
+         ORDER BY t.id",
     )?
     .select()
     .await
@@ -648,6 +650,13 @@ enum Verdict {
 async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
     let status = tasks::status_of(task)?;
     let reason = task.hold().map(|attention| attention.reason);
+    if kind == RetryKind::Cleanup {
+        let retry = reason == Some(AttentionReason::CleanupFailed)
+            && store::task_instance(task.id).await?.is_some()
+            && (status == TaskStatus::Completed
+                || (task.ended_at.is_none() && crate::merged::ready_to_complete(task).await?));
+        return Ok(if retry { Verdict::Retry } else { Verdict::Drop });
+    }
     if task.ended_at.is_some() || status.ended() {
         return Ok(Verdict::Drop);
     }
@@ -682,9 +691,7 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
         RetryKind::Publish => {
             workflow::publication_retry(task).await? && workflow::should_publish(task.id).await?
         }
-        RetryKind::Cleanup => {
-            reason == Some(AttentionReason::CleanupFailed) && task.merged_at.is_some()
-        }
+        RetryKind::Cleanup => unreachable!("handled above"),
         RetryKind::Probe => status.active(),
         RetryKind::TurnDispatch => {
             matches!(reason, None | Some(AttentionReason::TurnFailed))

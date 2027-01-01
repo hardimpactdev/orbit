@@ -773,7 +773,12 @@ async fn interactive_linux_merge_removes_the_copy_releases_the_annotator_and_end
         .unwrap();
     assert_eq!(owner().await, None);
     for _ in 0..600 {
-        if tasks::find(group.id).await.unwrap().ended_at.is_some() {
+        if tasks::find(group.id).await.unwrap().ended_at.is_some()
+            && tasks_store::task_instance(group.id)
+                .await
+                .unwrap()
+                .is_none()
+        {
             break;
         }
         settle(&fake).await;
