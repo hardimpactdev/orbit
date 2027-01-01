@@ -19287,11 +19287,8 @@ async fn pull_request_watch_waits_for_pending_approvals_and_questions() {
     }
 }
 
-async fn fail_first_provider_turn(
-    engine: &SqliteEngine,
-    provider: &FakeProvider,
-    class: &str,
-) -> Value {
+/// The provider reports the failed end of t1's first turn.
+async fn speak_first_turn_failure(engine: &SqliteEngine, provider: &FakeProvider, class: &str) {
     let terminal = json!({
         "type": "turn.terminal", "providerThreadId": provider_thread_of_t1(engine).await,
         "providerTurnId": "turn:run:t1:1", "runOrdinal": 1, "status": "failed",
@@ -19299,6 +19296,14 @@ async fn fail_first_provider_turn(
             "code": null, "retryable": false}, "threadDisposition": "reusable"
     });
     provider.speak([from_json(terminal).unwrap()]).await;
+}
+
+async fn fail_first_provider_turn(
+    engine: &SqliteEngine,
+    provider: &FakeProvider,
+    class: &str,
+) -> Value {
+    speak_first_turn_failure(engine, provider, class).await;
     let p = run_to_end(engine, "t1", "run:t1:1").await;
     assert_eq!(run_of(&p, "run:t1:1")["status"], "failed");
     p
@@ -19371,11 +19376,10 @@ async fn pull_request_watch_interruption_does_not_requeue() {
     assert_eq!(item_of(&p, "turn-item:pr-wake")["status"], "cancelled");
 }
 
-#[tokio::test]
-async fn pull_request_watch_stop_holds_failed_follow_up() {
-    let db = TempDb::new("pr-watch-stop-failure");
+/// A running turn that never confirms a Stop, with the unread `pr-wake` steer cancelled.
+async fn stuck_turn_with_unread_wake(db: &TempDb) -> (SqliteEngine, Arc<FakeProvider>) {
     let (engine, provider) = open_with(
-        &db,
+        db,
         FakeProvider::new("claudeAgent")
             .with_non_interrupting_steering()
             .leaving_steers_unread(),
@@ -19389,12 +19393,59 @@ async fn pull_request_watch_stop_holds_failed_follow_up() {
     let sync = pull_request_notice(&engine, "completed", "PR merged").await;
     engine.sync_pull_request_watch(sync).await.unwrap();
     unread_steer(&engine, &provider, "pr-wake", true).await;
-    dispatch(&engine, stop("t1", "stop")).await;
-    // A validation error alone would not have held this follow-up.
-    let p = fail_first_provider_turn(&engine, &provider, "validation_error").await;
-    let follow_up = run_for(&p, "pr-wake");
+    (engine, provider)
+}
+
+/// The first run failed, and the Stop holds its unread wake: a validation error alone would not.
+fn assert_failed_with_held_wake(p: &Value) {
+    assert_eq!(run_of(p, "run:t1:1")["status"], "failed");
+    let follow_up = run_for(p, "pr-wake");
     assert_eq!(follow_up["status"], "queued");
     assert_eq!(follow_up["queueHeld"], true);
+}
+
+/// The provider fails the turn while the Stop it got is still unanswered.
+#[tokio::test]
+async fn pull_request_watch_stop_holds_failed_follow_up() {
+    let db = TempDb::new("pr-watch-stop-failure");
+    let (engine, provider) = stuck_turn_with_unread_wake(&db).await;
+    let (entered, interrupting) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    *crate::lock(&provider.interrupt_gate) = Some((entered, held));
+    dispatch(&engine, stop("t1", "stop")).await;
+    interrupting.await.unwrap();
+    let p = fail_first_provider_turn(&engine, &provider, "validation_error").await;
+    assert_failed_with_held_wake(&p);
+    let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+    let settled = settled.notified();
+    release.send(()).unwrap();
+    settled.await;
+    assert_failed_with_held_wake(&projection(&engine, "t1").await);
+}
+
+/// The Stop reaches the engine after the provider's failure but before that end is stored. The
+/// provider's end decides; the Stop must not store `interrupted` ahead of it.
+#[tokio::test]
+async fn pull_request_watch_stop_waits_for_a_failure_being_stored() {
+    let db = TempDb::new("pr-watch-stop-storing-failure");
+    let (engine, provider) = stuck_turn_with_unread_wake(&db).await;
+    let live = engine.inner().live_thread("t1").unwrap();
+    let (paused, storing) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).terminal_pause = Some((paused, held));
+    speak_first_turn_failure(&engine, &provider, "validation_error").await;
+    storing.await.unwrap();
+    dispatch(&engine, stop("t1", "stop")).await;
+    while !live.has_stored_waiter() {
+        let p = projection(&engine, "t1").await;
+        assert_eq!(run_of(&p, "run:t1:1")["status"], "running");
+    }
+    let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+    let settled = settled.notified();
+    release.send(()).unwrap();
+    assert_failed_with_held_wake(&run_to_end(&engine, "t1", "run:t1:1").await);
+    settled.await;
+    assert_failed_with_held_wake(&projection(&engine, "t1").await);
 }
 
 #[tokio::test]
