@@ -149,8 +149,12 @@ pub enum Order {
     Finished(Option<FinishedPlace>),
     /// The longest first, and by ID when several took equally long. Before them comes what had not ended at `as_of`, the newest
     /// first, so that one which ends while somebody reads on stays where it was.
+    ///
+    /// An end is recorded after the time it gives, so one from before `as_of` can show up later. `running` are those that the
+    /// pages before showed without an end: they are not shown again.
     Longest {
         as_of: String,
+        running: Vec<Uuid>,
         after: Option<LongestPlace>,
     },
 }
@@ -167,22 +171,34 @@ impl Order {
     pub fn longest() -> Self {
         Self::Longest {
             as_of: ts(Utc::now()),
+            running: Vec::new(),
             after: None,
         }
     }
 
-    /// What a cursor holds to go on after `row`. It names the row: the rowid would tell how many others there are.
-    pub fn position(&self, row: &Listed) -> String {
-        match self {
+    /// What a cursor holds to go on after the page of `rows`, if it has any. It names rows that were shown: a rowid would tell how
+    /// many others there are.
+    pub fn position(&self, rows: &[Listed]) -> Option<String> {
+        let row = rows.last()?;
+        Some(match self {
             Self::Newest(_) => row.operation.id.to_string(),
             Self::Finished(_) => row.finished_place().position(),
-            Self::Longest { as_of, .. } => match row.duration_ms {
-                Some(ms) if row.finished_at.as_ref().is_some_and(|at| at <= as_of) => {
-                    format!("longest|{as_of}|{ms}|{}", row.operation.id)
+            Self::Longest { as_of, running, .. } => {
+                let running: Vec<String> = running
+                    .iter()
+                    .copied()
+                    .chain(without_end(rows))
+                    .map(|id| id.simple().to_string())
+                    .collect();
+                let running = running.join(",");
+                match row.duration_ms {
+                    Some(ms) if row.finished_at.as_ref().is_some_and(|at| at <= as_of) => {
+                        format!("longest|{as_of}|{running}|{ms}|{}", row.operation.id)
+                    }
+                    _ => format!("longest|{as_of}|{running}|{}", row.operation.id),
                 }
-                _ => format!("longest|{as_of}|{}", row.operation.id),
-            },
-        }
+            }
+        })
     }
 
     /// [`Order::Newest`] after the `position` of a cursor, if that is an Operation on `nodes`.
@@ -196,8 +212,13 @@ impl Order {
         let held = position
             .strip_prefix("longest|")
             .and_then(|held| held.split_once('|'))
-            .filter(|(as_of, _)| super::parse_time(as_of).is_ok());
-        let Some((as_of, place)) = held else {
+            .filter(|(as_of, _)| super::parse_time(as_of).is_ok())
+            .and_then(|(as_of, held)| Some((as_of, held.split_once('|')?)));
+        let Some((as_of, (running, place))) = held else {
+            return Ok(None);
+        };
+        let running = running.split(',').filter(|id| !id.is_empty());
+        let Ok(running) = running.map(str::parse).collect() else {
             return Ok(None);
         };
         let after = match place.split_once('|') {
@@ -216,9 +237,17 @@ impl Order {
         };
         Ok(after.map(|after| Self::Longest {
             as_of: as_of.to_owned(),
+            running,
             after: Some(after),
         }))
     }
+}
+
+/// Those of `rows` that had no end when they were read.
+fn without_end(rows: &[Listed]) -> impl Iterator<Item = Uuid> {
+    rows.iter()
+        .filter(|row| row.duration_ms.is_none())
+        .map(|row| row.operation.id)
 }
 
 /// The rowid of Operation `id`, if it is on `nodes`.
@@ -441,7 +470,11 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
             }
             search.rows(index, &lanes, ENDED, limit).await
         }
-        Order::Longest { as_of, after } => {
+        Order::Longest {
+            as_of,
+            running,
+            after,
+        } => {
             let mut rows = Vec::new();
             if !matches!(after, Some(LongestPlace::Ended { .. })) {
                 let mut open = Search::matching(f, false);
@@ -465,6 +498,16 @@ pub async fn list(f: &Filter<'_>, order: &Order, limit: usize) -> Result<Vec<Lis
                 ended
                     .conditions
                     .push(format!("duration_ms IS NOT NULL AND finished_at <= {at}"));
+                let shown: Vec<String> = running
+                    .iter()
+                    .copied()
+                    .chain(without_end(&rows))
+                    .map(|id| id.to_string())
+                    .collect();
+                let shown = ended.text(json_list(&shown)?);
+                ended
+                    .conditions
+                    .push(format!("id NOT IN (SELECT value FROM json_each({shown}))"));
                 if let Some(LongestPlace::Ended { duration_ms, id }) = after {
                     let (ms, id) = (ended.number(*duration_ms), ended.text(id));
                     ended.conditions.push(format!(

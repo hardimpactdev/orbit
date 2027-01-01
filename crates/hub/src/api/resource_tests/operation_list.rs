@@ -616,6 +616,52 @@ async fn pages_by_duration_stay_while_operations_come_and_go(app: Application) {
     assert_eq!(ids(&read(&app, SERVING_IP, &query).await), equal[3..]);
 }
 
+/// An end is recorded a moment after the time it gives. One that gives a time from before the first page, and is recorded after the
+/// page that showed it as running, is not shown again among those that ended.
+#[laravel::test(app = crate::app::testing)]
+async fn pages_by_duration_show_an_operation_once_when_its_end_is_recorded_late(app: Application) {
+    fleet(&app).await;
+    for limit in 1..=5 {
+        db::sql("DELETE FROM operations")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        let mut all = Vec::new();
+        for age in [90, 80, 70] {
+            all.push(past("sabre", "node.action", "running", age, None).await);
+        }
+        all.reverse();
+        // What each that runs takes is between the first and the second of these.
+        for took in [600_000, 60_000, 50_000] {
+            all.push(past("sabre", "node.action", "succeeded", 9000, Some(took)).await);
+        }
+        let mut ending = Vec::new();
+        for id in &all[..3] {
+            let mut op = db::get_operation(*id).await.unwrap().unwrap();
+            operations::conclude(&mut op, Ok(Value::Null));
+            ending.push(op);
+        }
+
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let uri = format!("?sort=-duration&limit={limit}{cursor}");
+            let body = read(&app, SERVING_IP, &uri).await;
+            found.extend(ids(&body));
+            // One for each page, so that some are recorded while those that ended are read.
+            if let Some(at) = ending.iter().position(|op| found.contains(&op.id)) {
+                db::finish_operation(&ending.remove(at)).await.unwrap();
+            }
+            let Some(next) = body["meta"]["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = format!("&cursor={next}");
+        }
+        assert_eq!(found, all, "limit {limit}");
+    }
+}
+
 /// The cursor stands at each place once, and new Operations with IDs on both sides of every tie, and ends that took as long as what
 /// is still to be read, move nothing.
 #[laravel::test(app = crate::app::testing)]
@@ -986,7 +1032,12 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
             let last = found.last().unwrap().to_string();
             match held[..] {
                 [id] if sort.is_empty() => assert_eq!(id, last),
-                ["longest", _, id] if !sort.is_empty() => assert_eq!(id, last),
+                ["longest", _, running, id] if !sort.is_empty() => {
+                    assert_eq!(id, last);
+                    let running: Vec<Uuid> =
+                        running.split(',').map(|id| id.parse().unwrap()).collect();
+                    assert_eq!(running, found);
+                }
                 _ => panic!("{sort}: {held:?}"),
             }
             cursor = format!("&cursor={next}");
@@ -999,7 +1050,7 @@ async fn a_cursor_tells_nothing_of_hidden_operations(app: Application) {
             ("", place.clone()),
             (
                 "&sort=-duration",
-                format!("longest|{}|{place}", db::ts(Utc::now())),
+                format!("longest|{}||{place}", db::ts(Utc::now())),
             ),
         ] {
             let cursor: String = place.bytes().map(|byte| format!("{byte:02x}")).collect();
